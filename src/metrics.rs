@@ -1,22 +1,37 @@
 use dashmap::DashMap;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
 /// Latency histogram upper bounds in milliseconds.
 const LATENCY_BUCKETS_MS: [f64; 10] = [1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0];
 
-pub struct EndpointMetrics {
-    pub requests: AtomicU64,
-    pub status_2xx: AtomicU64,
-    pub status_3xx: AtomicU64,
-    pub status_4xx: AtomicU64,
-    pub status_5xx: AtomicU64,
-    pub latency_sum_us: AtomicU64,
+/// Number of cache-line-aligned shards to eliminate cross-core false sharing on hot counters.
+const NUM_SHARDS: usize = 16;
+
+static NEXT_SHARD_ID: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static THREAD_SHARD: usize = NEXT_SHARD_ID.fetch_add(1, Ordering::Relaxed) % NUM_SHARDS;
 }
 
-impl EndpointMetrics {
-    pub fn new() -> Self {
+#[inline]
+fn current_shard() -> usize {
+    THREAD_SHARD.with(|&id| id)
+}
+
+#[repr(align(64))]
+struct EndpointShard {
+    requests: AtomicU64,
+    status_2xx: AtomicU64,
+    status_3xx: AtomicU64,
+    status_4xx: AtomicU64,
+    status_5xx: AtomicU64,
+    latency_sum_us: AtomicU64,
+}
+
+impl EndpointShard {
+    fn new() -> Self {
         Self {
             requests: AtomicU64::new(0),
             status_2xx: AtomicU64::new(0),
@@ -26,25 +41,50 @@ impl EndpointMetrics {
             latency_sum_us: AtomicU64::new(0),
         }
     }
+}
+
+pub struct EndpointMetrics {
+    shards: [EndpointShard; NUM_SHARDS],
+}
+
+impl EndpointMetrics {
+    pub fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| EndpointShard::new()),
+        }
+    }
 
     #[inline]
     pub fn record(&self, status: u16, elapsed_us: u64) {
-        self.requests.fetch_add(1, Ordering::Relaxed);
+        let s = &self.shards[current_shard()];
+        s.requests.fetch_add(1, Ordering::Relaxed);
         match status {
             200..=299 => {
-                self.status_2xx.fetch_add(1, Ordering::Relaxed);
+                s.status_2xx.fetch_add(1, Ordering::Relaxed);
             }
             300..=399 => {
-                self.status_3xx.fetch_add(1, Ordering::Relaxed);
+                s.status_3xx.fetch_add(1, Ordering::Relaxed);
             }
             400..=499 => {
-                self.status_4xx.fetch_add(1, Ordering::Relaxed);
+                s.status_4xx.fetch_add(1, Ordering::Relaxed);
             }
             _ => {
-                self.status_5xx.fetch_add(1, Ordering::Relaxed);
+                s.status_5xx.fetch_add(1, Ordering::Relaxed);
             }
         }
-        self.latency_sum_us.fetch_add(elapsed_us, Ordering::Relaxed);
+        s.latency_sum_us.fetch_add(elapsed_us, Ordering::Relaxed);
+    }
+
+    fn totals(&self) -> (u64, u64, u64, u64, u64) {
+        let (mut s2, mut s3, mut s4, mut s5, mut lat) = (0, 0, 0, 0, 0);
+        for s in &self.shards {
+            s2 += s.status_2xx.load(Ordering::Relaxed);
+            s3 += s.status_3xx.load(Ordering::Relaxed);
+            s4 += s.status_4xx.load(Ordering::Relaxed);
+            s5 += s.status_5xx.load(Ordering::Relaxed);
+            lat += s.latency_sum_us.load(Ordering::Relaxed);
+        }
+        (s2, s3, s4, s5, lat)
     }
 }
 
@@ -54,26 +94,49 @@ impl Default for EndpointMetrics {
     }
 }
 
-/// Lock-free atomic Prometheus metrics collector (global + per-endpoint).
+#[repr(align(64))]
+struct HotMetricsShard {
+    requests_total: AtomicU64,
+    in_flight: AtomicI64,
+    status_2xx: AtomicU64,
+    status_3xx: AtomicU64,
+    status_4xx: AtomicU64,
+    status_5xx: AtomicU64,
+    cache_hits: AtomicU64,
+    cache_misses: AtomicU64,
+    backend_requests: AtomicU64,
+    latency_sum_us: AtomicU64,
+    latency_buckets: [AtomicU64; 11],
+}
+
+impl HotMetricsShard {
+    fn new() -> Self {
+        Self {
+            requests_total: AtomicU64::new(0),
+            in_flight: AtomicI64::new(0),
+            status_2xx: AtomicU64::new(0),
+            status_3xx: AtomicU64::new(0),
+            status_4xx: AtomicU64::new(0),
+            status_5xx: AtomicU64::new(0),
+            cache_hits: AtomicU64::new(0),
+            cache_misses: AtomicU64::new(0),
+            backend_requests: AtomicU64::new(0),
+            latency_sum_us: AtomicU64::new(0),
+            latency_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+}
+
+/// Lock-free, cache-line sharded Prometheus metrics collector (global + per-endpoint).
 pub struct Metrics {
     started_at: Instant,
-    pub requests_total: AtomicU64,
-    pub in_flight: AtomicI64,
-    pub status_2xx: AtomicU64,
-    pub status_3xx: AtomicU64,
-    pub status_4xx: AtomicU64,
-    pub status_5xx: AtomicU64,
+    shards: [HotMetricsShard; NUM_SHARDS],
     pub rate_limited: AtomicU64,
     pub auth_rejected: AtomicU64,
     pub circuit_open_rejections: AtomicU64,
-    pub cache_hits: AtomicU64,
-    pub cache_misses: AtomicU64,
-    pub backend_requests: AtomicU64,
     pub backend_retries: AtomicU64,
     pub backend_errors: AtomicU64,
     pub config_reloads: AtomicU64,
-    latency_buckets: [AtomicU64; 11], // 10 finite bounds + +Inf
-    latency_sum_us: AtomicU64,
     per_endpoint: DashMap<String, Arc<EndpointMetrics>>,
 }
 
@@ -81,25 +144,57 @@ impl Metrics {
     pub fn new() -> Self {
         Self {
             started_at: Instant::now(),
-            requests_total: AtomicU64::new(0),
-            in_flight: AtomicI64::new(0),
-            status_2xx: AtomicU64::new(0),
-            status_3xx: AtomicU64::new(0),
-            status_4xx: AtomicU64::new(0),
-            status_5xx: AtomicU64::new(0),
+            shards: std::array::from_fn(|_| HotMetricsShard::new()),
             rate_limited: AtomicU64::new(0),
             auth_rejected: AtomicU64::new(0),
             circuit_open_rejections: AtomicU64::new(0),
-            cache_hits: AtomicU64::new(0),
-            cache_misses: AtomicU64::new(0),
-            backend_requests: AtomicU64::new(0),
             backend_retries: AtomicU64::new(0),
             backend_errors: AtomicU64::new(0),
             config_reloads: AtomicU64::new(0),
-            latency_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
-            latency_sum_us: AtomicU64::new(0),
             per_endpoint: DashMap::with_capacity(64),
         }
+    }
+
+    #[inline]
+    pub fn inc_request_start(&self) {
+        let s = &self.shards[current_shard()];
+        s.requests_total.fetch_add(1, Ordering::Relaxed);
+        s.in_flight.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn dec_in_flight(&self) {
+        self.shards[current_shard()]
+            .in_flight
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn inc_cache_hit(&self) {
+        self.shards[current_shard()]
+            .cache_hits
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn inc_cache_miss(&self) {
+        self.shards[current_shard()]
+            .cache_misses
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn inc_backend_request(&self) {
+        self.shards[current_shard()]
+            .backend_requests
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn in_flight_count(&self) -> i64 {
+        self.shards
+            .iter()
+            .map(|s| s.in_flight.load(Ordering::Relaxed))
+            .sum()
     }
 
     pub fn register_endpoint(&self, method: &str, path: &str) -> Arc<EndpointMetrics> {
@@ -117,28 +212,29 @@ impl Metrics {
         elapsed_us: u64,
         endpoint_metrics: Option<&EndpointMetrics>,
     ) {
+        let s = &self.shards[current_shard()];
         match status {
             200..=299 => {
-                self.status_2xx.fetch_add(1, Ordering::Relaxed);
+                s.status_2xx.fetch_add(1, Ordering::Relaxed);
             }
             300..=399 => {
-                self.status_3xx.fetch_add(1, Ordering::Relaxed);
+                s.status_3xx.fetch_add(1, Ordering::Relaxed);
             }
             400..=499 => {
-                self.status_4xx.fetch_add(1, Ordering::Relaxed);
+                s.status_4xx.fetch_add(1, Ordering::Relaxed);
             }
             _ => {
-                self.status_5xx.fetch_add(1, Ordering::Relaxed);
+                s.status_5xx.fetch_add(1, Ordering::Relaxed);
             }
         }
 
-        self.latency_sum_us.fetch_add(elapsed_us, Ordering::Relaxed);
+        s.latency_sum_us.fetch_add(elapsed_us, Ordering::Relaxed);
         let ms = elapsed_us as f64 / 1000.0;
         let idx = LATENCY_BUCKETS_MS
             .iter()
             .position(|&bound| ms <= bound)
             .unwrap_or(LATENCY_BUCKETS_MS.len());
-        self.latency_buckets[idx].fetch_add(1, Ordering::Relaxed);
+        s.latency_buckets[idx].fetch_add(1, Ordering::Relaxed);
 
         if let Some(em) = endpoint_metrics {
             em.record(status, elapsed_us);
@@ -153,22 +249,41 @@ impl Metrics {
     pub fn render_prometheus(&self) -> String {
         let mut out = String::with_capacity(4096);
 
-        let total = self.requests_total.load(Ordering::Relaxed);
-        let in_flight = self.in_flight.load(Ordering::Relaxed);
-        let s2 = self.status_2xx.load(Ordering::Relaxed);
-        let s3 = self.status_3xx.load(Ordering::Relaxed);
-        let s4 = self.status_4xx.load(Ordering::Relaxed);
-        let s5 = self.status_5xx.load(Ordering::Relaxed);
+        let mut total = 0u64;
+        let mut in_flight = 0i64;
+        let mut s2 = 0u64;
+        let mut s3 = 0u64;
+        let mut s4 = 0u64;
+        let mut s5 = 0u64;
+        let mut ch = 0u64;
+        let mut cm = 0u64;
+        let mut breq = 0u64;
+        let mut lat_sum_us = 0u64;
+        let mut buckets = [0u64; 11];
+
+        for s in &self.shards {
+            total += s.requests_total.load(Ordering::Relaxed);
+            in_flight += s.in_flight.load(Ordering::Relaxed);
+            s2 += s.status_2xx.load(Ordering::Relaxed);
+            s3 += s.status_3xx.load(Ordering::Relaxed);
+            s4 += s.status_4xx.load(Ordering::Relaxed);
+            s5 += s.status_5xx.load(Ordering::Relaxed);
+            ch += s.cache_hits.load(Ordering::Relaxed);
+            cm += s.cache_misses.load(Ordering::Relaxed);
+            breq += s.backend_requests.load(Ordering::Relaxed);
+            lat_sum_us += s.latency_sum_us.load(Ordering::Relaxed);
+            for (i, b) in buckets.iter_mut().enumerate() {
+                *b += s.latency_buckets[i].load(Ordering::Relaxed);
+            }
+        }
+
         let rl = self.rate_limited.load(Ordering::Relaxed);
         let auth = self.auth_rejected.load(Ordering::Relaxed);
         let cb = self.circuit_open_rejections.load(Ordering::Relaxed);
-        let ch = self.cache_hits.load(Ordering::Relaxed);
-        let cm = self.cache_misses.load(Ordering::Relaxed);
-        let breq = self.backend_requests.load(Ordering::Relaxed);
         let bretry = self.backend_retries.load(Ordering::Relaxed);
         let berr = self.backend_errors.load(Ordering::Relaxed);
         let reloads = self.config_reloads.load(Ordering::Relaxed);
-        let sum_sec = self.latency_sum_us.load(Ordering::Relaxed) as f64 / 1_000_000.0;
+        let sum_sec = lat_sum_us as f64 / 1_000_000.0;
 
         out.push_str("# HELP axle_uptime_seconds Gateway process uptime in seconds.\n");
         out.push_str("# TYPE axle_uptime_seconds gauge\n");
@@ -226,13 +341,13 @@ impl Metrics {
         out.push_str("# TYPE axle_request_duration_seconds histogram\n");
         let mut cumulative = 0u64;
         for (i, &ms) in LATENCY_BUCKETS_MS.iter().enumerate() {
-            cumulative += self.latency_buckets[i].load(Ordering::Relaxed);
+            cumulative += buckets[i];
             out.push_str(&format!(
                 "axle_request_duration_seconds_bucket{{le=\"{}\"}} {cumulative}\n",
                 ms / 1000.0
             ));
         }
-        cumulative += self.latency_buckets[LATENCY_BUCKETS_MS.len()].load(Ordering::Relaxed);
+        cumulative += buckets[LATENCY_BUCKETS_MS.len()];
         out.push_str(&format!(
             "axle_request_duration_seconds_bucket{{le=\"+Inf\"}} {cumulative}\n"
         ));
@@ -252,12 +367,11 @@ impl Metrics {
                 .collect();
             entries.sort_by(|a, b| a.0.cmp(&b.0));
 
+            let mut latency_lines = Vec::with_capacity(entries.len());
+
             for (ep_key, em) in &entries {
                 let escaped = ep_key.replace('\\', "\\\\").replace('"', "\\\"");
-                let e2 = em.status_2xx.load(Ordering::Relaxed);
-                let e3 = em.status_3xx.load(Ordering::Relaxed);
-                let e4 = em.status_4xx.load(Ordering::Relaxed);
-                let e5 = em.status_5xx.load(Ordering::Relaxed);
+                let (e2, e3, e4, e5, lat_us) = em.totals();
                 if e2 > 0 {
                     out.push_str(&format!(
                         "axle_endpoint_requests_total{{endpoint=\"{escaped}\",class=\"2xx\"}} {e2}\n"
@@ -278,13 +392,12 @@ impl Metrics {
                         "axle_endpoint_requests_total{{endpoint=\"{escaped}\",class=\"5xx\"}} {e5}\n"
                     ));
                 }
+                latency_lines.push((escaped, lat_us as f64 / 1_000_000.0));
             }
 
             out.push_str("# HELP axle_endpoint_duration_seconds_sum Per-endpoint cumulative latency in seconds.\n");
             out.push_str("# TYPE axle_endpoint_duration_seconds_sum counter\n");
-            for (ep_key, em) in &entries {
-                let escaped = ep_key.replace('\\', "\\\\").replace('"', "\\\"");
-                let sec = em.latency_sum_us.load(Ordering::Relaxed) as f64 / 1_000_000.0;
+            for (escaped, sec) in latency_lines {
                 out.push_str(&format!(
                     "axle_endpoint_duration_seconds_sum{{endpoint=\"{escaped}\"}} {sec:.6}\n"
                 ));

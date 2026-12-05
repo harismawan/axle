@@ -1,8 +1,9 @@
+use crate::middleware::compression::{CompiledCompression, Encoding};
 use bytes::Bytes;
 use dashmap::DashMap;
 use http::header::HeaderMap;
 use http::StatusCode;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 const MAX_CACHE_ENTRIES: usize = 10_000;
@@ -12,6 +13,21 @@ pub struct CachedResponse {
     pub headers: HeaderMap,
     pub body: Bytes,
     pub expires_at: Instant,
+    gzip_body: OnceLock<Option<Bytes>>,
+    br_body: OnceLock<Option<Bytes>>,
+}
+
+impl CachedResponse {
+    /// Lazily compress & memoize this cached response for `enc` so subsequent cache HITs are zero-copy.
+    #[inline]
+    pub fn get_or_compress(&self, comp: &CompiledCompression, enc: Encoding) -> Option<Bytes> {
+        let slot = match enc {
+            Encoding::Gzip => &self.gzip_body,
+            Encoding::Brotli => &self.br_body,
+        };
+        slot.get_or_init(|| comp.compress_bytes(enc, &self.body))
+            .clone()
+    }
 }
 
 pub struct ResponseCache {
@@ -56,6 +72,8 @@ impl ResponseCache {
                 headers,
                 body,
                 expires_at: now + self.ttl,
+                gzip_body: OnceLock::new(),
+                br_body: OnceLock::new(),
             }),
         );
     }

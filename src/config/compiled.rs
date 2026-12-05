@@ -376,6 +376,17 @@ impl CompiledBackend {
         rendered.parse::<Uri>()
     }
 
+    /// Whether this backend requires JSON parsing & transformation (vs raw JSON bytes pass-through).
+    #[inline]
+    pub fn needs_json_transform(&self) -> bool {
+        !self.target_path.is_empty()
+            || self.is_collection
+            || self.allow.is_some()
+            || self.deny.is_some()
+            || !self.mapping.is_empty()
+            || self.group.is_some()
+    }
+
     /// Whether a request method is eligible for automatic retries on this backend.
     #[inline]
     pub fn can_retry_method(&self, method: &Method) -> bool {

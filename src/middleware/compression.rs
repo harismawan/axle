@@ -14,6 +14,7 @@ pub enum Encoding {
 }
 
 impl Encoding {
+    #[inline]
     pub fn header_value(self) -> HeaderValue {
         match self {
             Self::Brotli => HeaderValue::from_static("br"),
@@ -30,6 +31,12 @@ pub struct CompiledCompression {
     pub brotli: bool,
 }
 
+#[inline]
+fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
+    haystack.len() >= prefix.len()
+        && haystack.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
 impl CompiledCompression {
     pub fn compile(cfg: &CompressionConfig) -> Self {
         Self {
@@ -41,21 +48,33 @@ impl CompiledCompression {
     }
 
     /// Pick the best enabled encoding accepted by the client (`br` preferred over `gzip`).
+    #[inline]
     pub fn negotiate(&self, req_headers: &HeaderMap) -> Option<Encoding> {
         if !self.enabled {
             return None;
         }
         let ae = req_headers.get(ACCEPT_ENCODING)?.to_str().ok()?;
+
+        // Ultra-fast paths for the two most common single-token headers
+        if ae.eq_ignore_ascii_case("gzip") {
+            return self.gzip.then_some(Encoding::Gzip);
+        }
+        if ae.eq_ignore_ascii_case("br") {
+            return self.brotli.then_some(Encoding::Brotli);
+        }
+
         let mut wants_br = false;
         let mut wants_gzip = false;
 
         for token in ae.split(',') {
             let mut parts = token.trim().split(';');
             let enc = parts.next().unwrap_or("").trim();
-            // Respect q=0 rejection
             let rejected = parts.any(|p| {
                 let p = p.trim();
-                p.starts_with("q=0") && !p.starts_with("q=0.") || p == "q=0.0" || p == "q=0.00" || p == "q=0.000"
+                (p.starts_with("q=0") && !p.starts_with("q=0."))
+                    || p == "q=0.0"
+                    || p == "q=0.00"
+                    || p == "q=0.000"
             });
             if rejected {
                 continue;
@@ -76,6 +95,7 @@ impl CompiledCompression {
         }
     }
 
+    #[inline]
     pub fn should_compress(&self, body_len: usize, resp_headers: &HeaderMap) -> bool {
         if !self.enabled || body_len < self.min_bytes {
             return false;
@@ -84,18 +104,30 @@ impl CompiledCompression {
             return false;
         }
         if let Some(ct) = resp_headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
-            let ct = ct.to_ascii_lowercase();
-            if ct.starts_with("image/")
-                || ct.starts_with("video/")
-                || ct.starts_with("audio/")
-                || ct.starts_with("application/zip")
-                || ct.starts_with("application/gzip")
-                || ct.starts_with("application/octet-stream")
+            if starts_with_ignore_ascii_case(ct, "image/")
+                || starts_with_ignore_ascii_case(ct, "video/")
+                || starts_with_ignore_ascii_case(ct, "audio/")
+                || starts_with_ignore_ascii_case(ct, "application/zip")
+                || starts_with_ignore_ascii_case(ct, "application/gzip")
+                || starts_with_ignore_ascii_case(ct, "application/octet-stream")
             {
                 return false;
             }
         }
         true
+    }
+
+    /// Compress raw bytes using `enc`, returning `Some(compressed)` only if strictly smaller.
+    #[inline]
+    pub fn compress_bytes(&self, enc: Encoding, input: &[u8]) -> Option<Bytes> {
+        let compressed = match enc {
+            Encoding::Gzip => compress_gzip(input),
+            Encoding::Brotli => compress_brotli(input),
+        };
+        match compressed {
+            Ok(out) if out.len() < input.len() => Some(Bytes::from(out)),
+            _ => None,
+        }
     }
 
     pub fn compress_body(
@@ -111,32 +143,45 @@ impl CompiledCompression {
             return body;
         }
 
-        let compressed = match enc {
-            Encoding::Gzip => compress_gzip(&body),
-            Encoding::Brotli => compress_brotli(&body),
-        };
-
-        match compressed {
-            Ok(out) if out.len() < body.len() => {
-                resp_headers.insert(CONTENT_ENCODING, enc.header_value());
-                resp_headers.append(VARY, HeaderValue::from_static("Accept-Encoding"));
-                Bytes::from(out)
-            }
-            _ => body,
+        if let Some(out) = self.compress_bytes(enc, &body) {
+            resp_headers.insert(CONTENT_ENCODING, enc.header_value());
+            resp_headers.append(VARY, HeaderValue::from_static("Accept-Encoding"));
+            out
+        } else {
+            body
         }
     }
 }
 
+#[inline]
 fn compress_gzip(input: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut encoder = GzEncoder::new(Vec::with_capacity(input.len() / 2), Compression::fast());
     encoder.write_all(input)?;
     encoder.finish()
 }
 
+/// Adaptive Brotli window size (`lgwin` in 12..=22) avoids allocating a 4 MiB ring buffer
+/// for small JSON payloads while keeping full window size for large responses.
+#[inline]
+fn adaptive_lgwin(len: usize) -> u32 {
+    if len <= 4 * 1024 {
+        12 // 4 KiB window
+    } else if len <= 16 * 1024 {
+        14 // 16 KiB window
+    } else if len <= 64 * 1024 {
+        16 // 64 KiB window
+    } else if len <= 256 * 1024 {
+        18 // 256 KiB window
+    } else {
+        22 // 4 MiB window
+    }
+}
+
+#[inline]
 fn compress_brotli(input: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut out = Vec::with_capacity(input.len() / 2);
-    // Quality 4 gives fast CPU latency with strong compression on JSON payloads
-    let mut writer = brotli::CompressorWriter::new(&mut out, 4096, 4, 22);
+    let lgwin = adaptive_lgwin(input.len());
+    let mut writer = brotli::CompressorWriter::new(&mut out, input.len().min(4096).max(256), 4, lgwin);
     writer.write_all(input)?;
     drop(writer);
     Ok(out)

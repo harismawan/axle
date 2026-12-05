@@ -169,7 +169,7 @@ pub async fn execute_passthrough(
             out_hdrs.append(name.clone(), value.clone());
         }
 
-        metrics.backend_requests.fetch_add(1, Ordering::Relaxed);
+        metrics.inc_backend_request();
 
         let resp_res = if need_inner_timeout {
             match tokio::time::timeout(backend.timeout, client.request(upstream_req)).await {

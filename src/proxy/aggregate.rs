@@ -38,6 +38,53 @@ pub async fn execute_aggregate(
     // Single-backend fast path: direct `.await` avoids `join_all` Vec/state-machine allocation
     if endpoint.backends.len() == 1 {
         let backend = &endpoint.backends[0];
+        let needs_transform = backend.needs_json_transform();
+
+        if !needs_transform {
+            let res = call_backend_raw(
+                client,
+                metrics,
+                endpoint,
+                backend,
+                req_method,
+                req_headers,
+                propagated_headers,
+                params,
+                filtered_query,
+                req_body,
+                max_body_bytes,
+                true,
+            )
+            .await;
+
+            return match res {
+                Ok((status, body)) => Ok(AggregatedResponse {
+                    status,
+                    body: if body.is_empty() {
+                        Bytes::from_static(b"{}")
+                    } else {
+                        body
+                    },
+                }),
+                Err(err) => {
+                    if let Some(fb) = &backend.fallback {
+                        let bytes = encode_json_presized(fb, 256)?;
+                        return Ok(AggregatedResponse {
+                            status: StatusCode::OK,
+                            body: bytes,
+                        });
+                    }
+                    if backend.on_error == ErrorStrategy::Ignore {
+                        return Ok(AggregatedResponse {
+                            status: StatusCode::OK,
+                            body: Bytes::from_static(b"{}"),
+                        });
+                    }
+                    Err(err)
+                }
+            };
+        }
+
         let res = call_and_transform_backend(
             client,
             metrics,
@@ -55,27 +102,18 @@ pub async fn execute_aggregate(
         .await;
 
         return match res {
-            Ok((status, val)) => {
+            Ok((status, val, raw_len)) => {
                 let final_val = wrap_group(val, backend.group.as_deref());
-                let bytes = serde_json::to_vec(&final_val).map_err(|e| BackendCallError {
-                    status: StatusCode::INTERNAL_SERVER_ERROR,
-                    message: format!("failed to encode response JSON: {e}"),
-                })?;
-                Ok(AggregatedResponse {
-                    status,
-                    body: Bytes::from(bytes),
-                })
+                let body = encode_json_presized(&final_val, raw_len)?;
+                Ok(AggregatedResponse { status, body })
             }
             Err(err) => {
                 if let Some(fb) = &backend.fallback {
                     let final_val = wrap_group(fb.clone(), backend.group.as_deref());
-                    let bytes = serde_json::to_vec(&final_val).map_err(|e| BackendCallError {
-                        status: StatusCode::INTERNAL_SERVER_ERROR,
-                        message: format!("failed to encode fallback JSON: {e}"),
-                    })?;
+                    let body = encode_json_presized(&final_val, 256)?;
                     return Ok(AggregatedResponse {
                         status: StatusCode::OK,
-                        body: Bytes::from(bytes),
+                        body,
                     });
                 }
                 if backend.on_error == ErrorStrategy::Ignore {
@@ -109,10 +147,14 @@ pub async fn execute_aggregate(
 
     let results = join_all(futures).await;
     let mut merged = Map::with_capacity(endpoint.backends.len() * 4);
+    let mut estimated_bytes = 64usize;
 
     for (backend, result) in endpoint.backends.iter().zip(results) {
         match result {
-            Ok((_status, val)) => merge_value(&mut merged, val, backend.group.as_deref()),
+            Ok((_status, val, raw_len)) => {
+                estimated_bytes = estimated_bytes.saturating_add(raw_len);
+                merge_value(&mut merged, val, backend.group.as_deref());
+            }
             Err(err) => {
                 if let Some(fb) = &backend.fallback {
                     merge_value(&mut merged, fb.clone(), backend.group.as_deref());
@@ -123,15 +165,21 @@ pub async fn execute_aggregate(
         }
     }
 
-    let bytes = serde_json::to_vec(&Value::Object(merged)).map_err(|e| BackendCallError {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        message: format!("failed to serialize aggregated JSON: {e}"),
-    })?;
-
+    let body = encode_json_presized(&Value::Object(merged), estimated_bytes)?;
     Ok(AggregatedResponse {
         status: StatusCode::OK,
-        body: Bytes::from(bytes),
+        body,
     })
+}
+
+#[inline]
+fn encode_json_presized(val: &Value, cap_hint: usize) -> Result<Bytes, BackendCallError> {
+    let mut buf = Vec::with_capacity(cap_hint.clamp(128, 1024 * 1024));
+    serde_json::to_writer(&mut buf, val).map_err(|e| BackendCallError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: format!("failed to serialize JSON: {e}"),
+    })?;
+    Ok(Bytes::from(buf))
 }
 
 #[inline]
@@ -172,7 +220,52 @@ async fn call_and_transform_backend(
     req_body: &Bytes,
     max_body_bytes: usize,
     is_single_backend: bool,
-) -> Result<(StatusCode, Value), BackendCallError> {
+) -> Result<(StatusCode, Value, usize), BackendCallError> {
+    let (status, body_bytes) = call_backend_raw(
+        client,
+        metrics,
+        endpoint,
+        backend,
+        req_method,
+        req_headers,
+        propagated_headers,
+        params,
+        filtered_query,
+        req_body,
+        max_body_bytes,
+        is_single_backend,
+    )
+    .await?;
+
+    let raw_len = body_bytes.len();
+    let json_val: Value = if body_bytes.is_empty() {
+        Value::Object(Map::new())
+    } else {
+        serde_json::from_slice(&body_bytes).map_err(|e| BackendCallError {
+            status: StatusCode::BAD_GATEWAY,
+            message: format!("upstream returned invalid JSON: {e}"),
+        })?
+    };
+
+    let transformed = transform_value(json_val, backend);
+    Ok((status, transformed, raw_len))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn call_backend_raw(
+    client: &UpstreamClient,
+    metrics: &Metrics,
+    endpoint: &CompiledEndpoint,
+    backend: &CompiledBackend,
+    req_method: &Method,
+    req_headers: &HeaderMap,
+    propagated_headers: &[(HeaderName, HeaderValue)],
+    params: &[(&str, &str)],
+    filtered_query: Option<&str>,
+    req_body: &Bytes,
+    max_body_bytes: usize,
+    is_single_backend: bool,
+) -> Result<(StatusCode, Bytes), BackendCallError> {
     if let Some(cb) = &backend.circuit_breaker {
         if !cb.allow_request() {
             metrics
@@ -246,7 +339,7 @@ async fn call_and_transform_backend(
             out_hdrs.append(name.clone(), value.clone());
         }
 
-        metrics.backend_requests.fetch_add(1, Ordering::Relaxed);
+        metrics.inc_backend_request();
 
         let resp_res = if need_inner_timeout {
             match tokio::time::timeout(backend.timeout, client.request(upstream_req)).await {
@@ -292,17 +385,7 @@ async fn call_and_transform_backend(
         }
 
         let body_bytes = read_limited_body(resp.into_body(), max_body_bytes).await?;
-        let json_val: Value = if body_bytes.is_empty() {
-            Value::Object(Map::new())
-        } else {
-            serde_json::from_slice(&body_bytes).map_err(|e| BackendCallError {
-                status: StatusCode::BAD_GATEWAY,
-                message: format!("upstream returned invalid JSON: {e}"),
-            })?
-        };
-
-        let transformed = transform_value(json_val, backend);
-        return Ok((status, transformed));
+        return Ok((status, body_bytes));
     }
 
     if let Some(cb) = &backend.circuit_breaker {

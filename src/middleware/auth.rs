@@ -198,6 +198,9 @@ struct CompiledJwt {
     propagate_claims: Vec<(String, HeaderName)>,
 }
 
+#[derive(Deserialize)]
+struct EmptyClaims {}
+
 impl CompiledAuth {
     pub fn compile(cfg: &AuthConfig) -> Result<Self, ConfigError> {
         let api_key = match &cfg.api_key {
@@ -257,21 +260,27 @@ impl CompiledAuth {
                 }
             };
 
-            let token_data = jsonwebtoken::decode::<HashMap<String, Value>>(
-                token,
-                &decoding_key,
-                &jwt.validation,
-            )
-            .map_err(|_| "invalid or expired JWT")?;
+            if jwt.propagate_claims.is_empty() {
+                // Zero-allocation fast path: skip deserializing claims into HashMap<String, Value>
+                jsonwebtoken::decode::<EmptyClaims>(token, &decoding_key, &jwt.validation)
+                    .map_err(|_| "invalid or expired JWT")?;
+            } else {
+                let token_data = jsonwebtoken::decode::<HashMap<String, Value>>(
+                    token,
+                    &decoding_key,
+                    &jwt.validation,
+                )
+                .map_err(|_| "invalid or expired JWT")?;
 
-            for (claim_key, target_header) in &jwt.propagate_claims {
-                if let Some(claim_val) = token_data.claims.get(claim_key) {
-                    let s = match claim_val {
-                        Value::String(s) => s.clone(),
-                        other => other.to_string(),
-                    };
-                    if let Ok(hv) = HeaderValue::from_str(&s) {
-                        propagated.push((target_header.clone(), hv));
+                for (claim_key, target_header) in &jwt.propagate_claims {
+                    if let Some(claim_val) = token_data.claims.get(claim_key) {
+                        let s = match claim_val {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        };
+                        if let Ok(hv) = HeaderValue::from_str(&s) {
+                            propagated.push((target_header.clone(), hv));
+                        }
                     }
                 }
             }

@@ -11,15 +11,18 @@ use crate::proxy::client::UpstreamClient;
 use crate::proxy::passthrough::{execute_passthrough, is_websocket_upgrade, PassthroughBody};
 use crate::router::Router;
 use bytes::Bytes;
-use http::header::{HeaderMap, HeaderName, HeaderValue, ACCESS_CONTROL_REQUEST_METHOD, CONTENT_TYPE};
+use http::header::{
+    HeaderMap, HeaderName, HeaderValue, ACCESS_CONTROL_REQUEST_METHOD, CONTENT_ENCODING,
+    CONTENT_TYPE, VARY,
+};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Incoming};
 use hyper::upgrade::OnUpgrade;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use tracing::info;
 use uuid::Uuid;
@@ -61,11 +64,35 @@ impl GatewayState {
     }
 }
 
+static REQ_ID_BOOT_PREFIX: OnceLock<[u8; 16]> = OnceLock::new();
+static REQ_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+/// Lock-free, zero-RNG correlation ID: 64-bit random boot nonce + 64-bit atomic counter (32 hex chars).
 #[inline]
 fn generate_request_id_header() -> HeaderValue {
-    let mut buf = [0u8; 36];
-    let encoded = Uuid::new_v4().hyphenated().encode_lower(&mut buf);
-    HeaderValue::from_bytes(encoded.as_bytes()).unwrap_or_else(|_| HeaderValue::from_static("unknown"))
+    let prefix = REQ_ID_BOOT_PREFIX.get_or_init(|| {
+        let raw = Uuid::new_v4().as_u128() as u64;
+        let mut p = [0u8; 16];
+        for (i, chunk) in p.chunks_exact_mut(2).enumerate() {
+            let byte = ((raw >> (56 - i * 8)) & 0xff) as usize;
+            chunk[0] = HEX_LOWER[byte >> 4];
+            chunk[1] = HEX_LOWER[byte & 0x0f];
+        }
+        p
+    });
+
+    let seq = REQ_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut buf = [0u8; 32];
+    buf[..16].copy_from_slice(prefix);
+    for i in 0..8 {
+        let byte = ((seq >> (56 - i * 8)) & 0xff) as usize;
+        buf[16 + i * 2] = HEX_LOWER[byte >> 4];
+        buf[16 + i * 2 + 1] = HEX_LOWER[byte & 0x0f];
+    }
+    // Safe: all 32 bytes are valid ASCII hex digits
+    HeaderValue::from_bytes(&buf).unwrap()
 }
 
 pub async fn handle_request(
@@ -83,7 +110,7 @@ pub async fn handle_request(
                 r#"{{"status":"ok","gateway":"{}","uptime_seconds":{},"in_flight":{}}}"#,
                 state.config.name,
                 state.metrics.uptime_secs(),
-                state.metrics.in_flight.load(Ordering::Relaxed)
+                state.metrics.in_flight_count()
             );
             return Ok(json_response(StatusCode::OK, Bytes::from(body)));
         }
@@ -101,8 +128,7 @@ pub async fn handle_request(
         }
     }
 
-    state.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
-    state.metrics.in_flight.fetch_add(1, Ordering::Relaxed);
+    state.metrics.inc_request_start();
 
     // Resolve real client IP honoring trusted_proxies
     let client_ip = state
@@ -215,7 +241,7 @@ fn finish_request(
     request_id: &HeaderValue,
 ) {
     let elapsed_us = start.elapsed().as_micros() as u64;
-    state.metrics.in_flight.fetch_sub(1, Ordering::Relaxed);
+    state.metrics.dec_in_flight();
     state
         .metrics
         .record_response(status, elapsed_us, endpoint.map(|e| e.metrics.as_ref()));
@@ -322,27 +348,42 @@ async fn dispatch_request(
         None
     };
 
-    // 5. Check stateless in-memory response cache (Arc<CachedResponse> zero-copy hit)
+    // 5. Check stateless in-memory response cache (Arc<CachedResponse> + memoized compressed body)
     if let (Some(cache), Some(key)) = (&endpoint.cache, &cache_key) {
         if let Some(cached) = cache.get(key) {
-            state.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
+            state.metrics.inc_cache_hit();
             let mut resp_headers = cached.headers.clone();
             resp_headers.insert(
                 HeaderName::from_static("x-axle-cache"),
                 HeaderValue::from_static("HIT"),
             );
-            let out_bytes = maybe_compress(
-                endpoint.compression.as_ref(),
-                &parts.headers,
-                &mut resp_headers,
-                cached.body.clone(),
-            );
+
+            let out_bytes = if let Some(comp) = endpoint.compression.as_ref() {
+                if let Some(enc) = comp.negotiate(&parts.headers) {
+                    if comp.should_compress(cached.body.len(), &resp_headers) {
+                        if let Some(compressed) = cached.get_or_compress(comp, enc) {
+                            resp_headers.insert(CONTENT_ENCODING, enc.header_value());
+                            resp_headers.append(VARY, HeaderValue::from_static("Accept-Encoding"));
+                            compressed
+                        } else {
+                            cached.body.clone()
+                        }
+                    } else {
+                        cached.body.clone()
+                    }
+                } else {
+                    cached.body.clone()
+                }
+            } else {
+                cached.body.clone()
+            };
+
             let mut resp = Response::new(full_body(out_bytes));
             *resp.status_mut() = cached.status;
             *resp.headers_mut() = resp_headers;
             return (resp, matched_ep);
         }
-        state.metrics.cache_misses.fetch_add(1, Ordering::Relaxed);
+        state.metrics.inc_cache_miss();
     }
 
     // 6. Read incoming body with effective per-endpoint max_body_bytes limit
