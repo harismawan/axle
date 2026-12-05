@@ -1,0 +1,131 @@
+version: 1
+name: axle-gateway
+
+server:
+  listen: "0.0.0.0:8080"
+  timeout: "3s"
+  max_body_bytes: 4194304 # 4 MiB
+  pool_max_idle_per_host: 128
+  pool_idle_timeout: "90s"
+  tcp_nodelay: true
+  metrics_enabled: true # GET /__metrics (Prometheus format, global + per-endpoint)
+  health_enabled: true  # GET /__health
+  shutdown_timeout: "10s"
+  access_log: false
+  request_id_header: "X-Request-Id"
+  # Trust upstream reverse proxies for real client IP extraction (X-Forwarded-For)
+  trusted_proxies:
+    - "127.0.0.1/32"
+    - "10.0.0.0/8"
+  # Optional response compression for JSON/buffered payloads
+  compression:
+    enabled: true
+    min_bytes: 1024
+    gzip: true
+    brotli: true
+  # Optional TLS termination (HTTPS + HTTP/2 ALPN)
+  # tls:
+  #   cert_path: "/etc/axle/tls.crt"
+  #   key_path: "/etc/axle/tls.key"
+
+logging:
+  level: "info"
+  format: "pretty" # "pretty" | "json"
+
+cors:
+  allow_origins: ["*"]
+  allow_methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+  allow_headers: ["Authorization", "Content-Type", "X-API-Key"]
+  expose_headers: ["X-Axle-Cache", "X-Request-Id"]
+  max_age: "12h"
+
+# Global stateless token-bucket rate limiter
+rate_limit:
+  per_second: 5000
+  burst: 10000
+  strategy: "ip" # "global" | "ip"
+
+endpoints:
+  # 1. BFF fan-out & response aggregation (parallel backend calls + nested mapping + fallback + retries)
+  - path: "/v1/users/{id}/summary"
+    method: "GET"
+    timeout: "2s"
+    output_encoding: "json"
+    cache_ttl: "10s"
+    input_headers: ["Accept", "X-Request-Id"]
+    input_query_strings: ["lang"]
+    response_headers:
+      X-Gateway: "axle"
+    backends:
+      - hosts:
+          - "${USERS_HOST:-https://jsonplaceholder.typicode.com}"
+        url_pattern: "/users/{id}"
+        group: "user"
+        retries: 2
+        retry_backoff: "50ms"
+        allow: ["id", "name", "username", "email", "address.city"]
+        mapping:
+          email: "contact.email"
+          address.city: "city"
+        circuit_breaker:
+          max_errors: 5
+          timeout: "30s"
+
+      - hosts:
+          - "${POSTS_HOST:-https://jsonplaceholder.typicode.com}"
+        url_pattern: "/posts?userId={id}"
+        group: "posts"
+        is_collection: true
+        # Static fallback JSON if posts service fails
+        fallback:
+          collection: []
+          degraded: true
+
+  # 2. Protected endpoint with JWT + claim propagation (also supports jwks_url)
+  - path: "/v1/private/profile/{id}"
+    method: "GET"
+    output_encoding: "json"
+    auth:
+      jwt:
+        secret: "${JWT_SECRET:-dev-secret-change-me}"
+        # jwks_url: "https://auth.example.com/.well-known/jwks.json"
+        # jwks_refresh_interval: "5m"
+        algorithm: "HS256"
+        header: "Authorization"
+        propagate_claims:
+          sub: "X-Auth-Subject"
+          role: "X-Auth-Role"
+    rate_limit:
+      per_second: 100
+      burst: 200
+      strategy: "ip"
+    backends:
+      - hosts:
+          - "${USERS_HOST:-https://jsonplaceholder.typicode.com}"
+        url_pattern: "/users/{id}"
+        deny: ["address.geo", "company"]
+
+  # 3. Protected endpoint with API Key
+  - path: "/v1/internal/todos/{id}"
+    method: "GET"
+    output_encoding: "json"
+    auth:
+      api_key:
+        header: "X-API-Key"
+        keys:
+          - "${INTERNAL_API_KEY:-axle-dev-key}"
+    backends:
+      - hosts:
+          - "${USERS_HOST:-https://jsonplaceholder.typicode.com}"
+        url_pattern: "/todos/{id}"
+
+  # 4. Zero-copy streaming No-Op pass-through (supports raw HTTP, SSE, WebSocket & gRPC/H2 trailers)
+  - path: "/v1/proxy/{*rest}"
+    method: "ANY"
+    output_encoding: "no-op"
+    input_headers: ["*"]
+    input_query_strings: ["*"]
+    backends:
+      - hosts:
+          - "${UPSTREAM_HOST:-https://jsonplaceholder.typicode.com}"
+        url_pattern: "/{rest}"

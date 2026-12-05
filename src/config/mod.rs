@@ -1,0 +1,520 @@
+pub mod compiled;
+pub mod validate;
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::Duration;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("failed to read config file '{path}': {source}")]
+    Io {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("failed to parse YAML config: {0}")]
+    Yaml(#[from] serde_yaml::Error),
+    #[error("config validation failed:\n{}", .0.join("\n"))]
+    Validation(Vec<String>),
+    #[error("config compilation failed: {0}")]
+    Compile(String),
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct GatewayConfig {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    #[serde(default = "default_name")]
+    pub name: String,
+    #[serde(default)]
+    pub server: ServerConfig,
+    #[serde(default)]
+    pub logging: LoggingConfig,
+    /// Global default CORS policy (overridable or disableable per endpoint)
+    #[serde(default)]
+    pub cors: Option<CorsConfig>,
+    /// Global default rate limit (overridable or disableable per endpoint)
+    #[serde(default)]
+    pub rate_limit: Option<RateLimitConfig>,
+    /// Global default authentication (overridable or disableable per endpoint)
+    #[serde(default)]
+    pub auth: Option<AuthConfig>,
+    /// Global default whitelisted incoming headers forwarded to backends
+    #[serde(default)]
+    pub input_headers: Vec<String>,
+    /// Global default whitelisted incoming query strings forwarded to backends
+    #[serde(default)]
+    pub input_query_strings: Vec<String>,
+    /// Global default static headers added to responses (merged with endpoint response_headers)
+    #[serde(default)]
+    pub response_headers: HashMap<String, String>,
+    #[serde(default)]
+    pub endpoints: Vec<EndpointConfig>,
+}
+
+fn default_version() -> u32 {
+    1
+}
+
+fn default_name() -> String {
+    "axle".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TlsConfig {
+    pub cert_path: String,
+    pub key_path: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CompressionConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_compression_min_bytes")]
+    pub min_bytes: usize,
+    #[serde(default = "default_true")]
+    pub gzip: bool,
+    #[serde(default = "default_true")]
+    pub brotli: bool,
+}
+
+fn default_compression_min_bytes() -> usize {
+    1024
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ServerConfig {
+    #[serde(default = "default_listen")]
+    pub listen: String,
+    #[serde(default = "default_timeout", with = "humantime_serde")]
+    pub timeout: Duration,
+    #[serde(default = "default_max_body_bytes")]
+    pub max_body_bytes: usize,
+    #[serde(default = "default_pool_max_idle_per_host")]
+    pub pool_max_idle_per_host: usize,
+    #[serde(default = "default_pool_idle_timeout", with = "humantime_serde")]
+    pub pool_idle_timeout: Duration,
+    #[serde(default = "default_true")]
+    pub tcp_nodelay: bool,
+    #[serde(default = "default_true")]
+    pub metrics_enabled: bool,
+    #[serde(default = "default_true")]
+    pub health_enabled: bool,
+    #[serde(default = "default_shutdown_timeout", with = "humantime_serde")]
+    pub shutdown_timeout: Duration,
+    /// CIDR subnets or IPs trusted to supply X-Forwarded-For / X-Real-IP headers
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
+    /// Optional TLS termination (HTTPS + HTTP/2 ALPN)
+    #[serde(default)]
+    pub tls: Option<TlsConfig>,
+    /// Optional response compression (gzip / brotli)
+    #[serde(default)]
+    pub compression: Option<CompressionConfig>,
+    /// Emit structured per-request access logs via tracing
+    #[serde(default)]
+    pub access_log: bool,
+    /// Header used to propagate or auto-generate request correlation IDs
+    #[serde(default = "default_request_id_header")]
+    pub request_id_header: String,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            listen: default_listen(),
+            timeout: default_timeout(),
+            max_body_bytes: default_max_body_bytes(),
+            pool_max_idle_per_host: default_pool_max_idle_per_host(),
+            pool_idle_timeout: default_pool_idle_timeout(),
+            tcp_nodelay: true,
+            metrics_enabled: true,
+            health_enabled: true,
+            shutdown_timeout: default_shutdown_timeout(),
+            trusted_proxies: Vec::new(),
+            tls: None,
+            compression: None,
+            access_log: false,
+            request_id_header: default_request_id_header(),
+        }
+    }
+}
+
+fn default_request_id_header() -> String {
+    "X-Request-Id".to_string()
+}
+
+fn default_listen() -> String {
+    "0.0.0.0:8080".to_string()
+}
+fn default_timeout() -> Duration {
+    Duration::from_secs(3)
+}
+fn default_max_body_bytes() -> usize {
+    4 * 1024 * 1024 // 4 MiB
+}
+fn default_pool_max_idle_per_host() -> usize {
+    128
+}
+fn default_pool_idle_timeout() -> Duration {
+    Duration::from_secs(90)
+}
+fn default_shutdown_timeout() -> Duration {
+    Duration::from_secs(10)
+}
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct LoggingConfig {
+    #[serde(default = "default_log_level")]
+    pub level: String,
+    #[serde(default = "default_log_format")]
+    pub format: LogFormat,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            level: default_log_level(),
+            format: default_log_format(),
+        }
+    }
+}
+
+fn default_log_level() -> String {
+    "info".to_string()
+}
+fn default_log_format() -> LogFormat {
+    LogFormat::Pretty
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    Pretty,
+    Json,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CorsConfig {
+    /// Set true on an endpoint to explicitly disable global CORS
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default = "default_allow_all")]
+    pub allow_origins: Vec<String>,
+    #[serde(default = "default_cors_methods")]
+    pub allow_methods: Vec<String>,
+    #[serde(default = "default_cors_headers")]
+    pub allow_headers: Vec<String>,
+    #[serde(default)]
+    pub expose_headers: Vec<String>,
+    #[serde(default)]
+    pub allow_credentials: bool,
+    #[serde(default = "default_cors_max_age", with = "humantime_serde")]
+    pub max_age: Duration,
+}
+
+fn default_allow_all() -> Vec<String> {
+    vec!["*".to_string()]
+}
+fn default_cors_methods() -> Vec<String> {
+    vec![
+        "GET".into(),
+        "POST".into(),
+        "PUT".into(),
+        "PATCH".into(),
+        "DELETE".into(),
+        "OPTIONS".into(),
+    ]
+}
+fn default_cors_headers() -> Vec<String> {
+    vec![
+        "Authorization".into(),
+        "Content-Type".into(),
+        "X-API-Key".into(),
+    ]
+}
+fn default_cors_max_age() -> Duration {
+    Duration::from_secs(12 * 3600)
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct RateLimitConfig {
+    /// Set true on an endpoint to explicitly disable global rate limiting
+    #[serde(default)]
+    pub disabled: bool,
+    /// Allowed requests per second (sustained rate)
+    #[serde(default)]
+    pub per_second: f64,
+    /// Burst capacity (defaults to max(1, ceil(per_second)))
+    #[serde(default)]
+    pub burst: Option<u32>,
+    /// "global" (shared across all callers) or "ip" (per client IP)
+    #[serde(default)]
+    pub strategy: RateLimitStrategy,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RateLimitStrategy {
+    #[default]
+    Global,
+    Ip,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct AuthConfig {
+    /// Set true on an endpoint to explicitly disable global authentication
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default)]
+    pub api_key: Option<ApiKeyAuthConfig>,
+    #[serde(default)]
+    pub jwt: Option<JwtAuthConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ApiKeyAuthConfig {
+    #[serde(default = "default_api_key_header")]
+    pub header: String,
+    pub keys: Vec<String>,
+}
+
+fn default_api_key_header() -> String {
+    "X-API-Key".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct JwtAuthConfig {
+    /// Static HMAC secret (HS256..512) or PEM public key (RS256..512 / ES256..384)
+    #[serde(default)]
+    pub secret: Option<String>,
+    /// Optional JWKS endpoint URL for automatic public key discovery & rotation
+    #[serde(default)]
+    pub jwks_url: Option<String>,
+    /// Refresh interval for JWKS keys (default: 5m)
+    #[serde(default = "default_jwks_refresh", with = "humantime_serde")]
+    pub jwks_refresh_interval: Duration,
+    #[serde(default = "default_jwt_alg")]
+    pub algorithm: String,
+    #[serde(default = "default_jwt_header")]
+    pub header: String,
+    #[serde(default)]
+    pub issuer: Option<String>,
+    #[serde(default)]
+    pub audience: Option<Vec<String>>,
+    /// Map of JWT claim name -> upstream HTTP header name
+    #[serde(default)]
+    pub propagate_claims: HashMap<String, String>,
+}
+
+fn default_jwks_refresh() -> Duration {
+    Duration::from_secs(300)
+}
+
+fn default_jwt_alg() -> String {
+    "HS256".to_string()
+}
+fn default_jwt_header() -> String {
+    "Authorization".to_string()
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OutputEncoding {
+    #[default]
+    Json,
+    NoOp,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ErrorStrategy {
+    #[default]
+    Fail,
+    Ignore,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CircuitBreakerConfig {
+    /// Consecutive failures before tripping open
+    #[serde(default = "default_cb_max_errors")]
+    pub max_errors: u32,
+    /// Duration the breaker remains open before trying a half-open probe
+    #[serde(default = "default_cb_timeout", with = "humantime_serde")]
+    pub timeout: Duration,
+}
+
+fn default_cb_max_errors() -> u32 {
+    5
+}
+fn default_cb_timeout() -> Duration {
+    Duration::from_secs(30)
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct EndpointConfig {
+    /// Route path, e.g. "/v1/users/{id}" or "/v1/files/{*rest}"
+    pub path: String,
+    /// HTTP method: GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS, or ANY
+    #[serde(default = "default_method")]
+    pub method: String,
+    /// Per-endpoint timeout override
+    #[serde(default, with = "humantime_serde")]
+    pub timeout: Option<Duration>,
+    /// Per-endpoint max_body_bytes override
+    #[serde(default)]
+    pub max_body_bytes: Option<usize>,
+    /// Per-endpoint access_log override
+    #[serde(default)]
+    pub access_log: Option<bool>,
+    /// Per-endpoint compression override (set `enabled: false` to disable global compression)
+    #[serde(default)]
+    pub compression: Option<CompressionConfig>,
+    /// Per-endpoint CORS override (set `disabled: true` to disable global CORS)
+    #[serde(default)]
+    pub cors: Option<CorsConfig>,
+    /// Output encoding: "json" (aggregate/transform) or "no-op" (zero-copy passthrough)
+    #[serde(default)]
+    pub output_encoding: OutputEncoding,
+    /// Override global whitelisted incoming headers forwarded to backends ("*" forwards all non-hop-by-hop)
+    #[serde(default)]
+    pub input_headers: Option<Vec<String>>,
+    /// Override global whitelisted incoming query params forwarded to backends ("*" forwards all)
+    #[serde(default)]
+    pub input_query_strings: Option<Vec<String>>,
+    /// Static headers added to every response from this endpoint (merged over global response_headers)
+    #[serde(default)]
+    pub response_headers: HashMap<String, String>,
+    /// Optional stateless in-memory TTL cache (GET/HEAD only)
+    #[serde(default, with = "humantime_serde")]
+    pub cache_ttl: Option<Duration>,
+    /// Per-endpoint rate limit override (set `disabled: true` to disable global rate limit)
+    #[serde(default)]
+    pub rate_limit: Option<RateLimitConfig>,
+    /// Per-endpoint auth override (set `disabled: true` to disable global auth)
+    #[serde(default)]
+    pub auth: Option<AuthConfig>,
+    /// Upstream backend definitions (executed concurrently on fan-out)
+    pub backends: Vec<BackendConfig>,
+}
+
+fn default_method() -> String {
+    "GET".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct BackendConfig {
+    /// List of upstream base URLs, load-balanced via lock-free round-robin
+    pub hosts: Vec<String>,
+    /// Upstream URL path/query template supporting `{param}` substitution
+    pub url_pattern: String,
+    /// Optional HTTP method override (defaults to incoming request method)
+    #[serde(default)]
+    pub method: Option<String>,
+    /// Optional per-backend timeout override
+    #[serde(default, with = "humantime_serde")]
+    pub timeout: Option<Duration>,
+    /// Nest this backend's JSON response under a key in the merged response
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Extract a nested key (dot-separated, e.g. "data.user") from backend JSON response
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Wrap a JSON array response into `{"collection": [...]}`
+    #[serde(default)]
+    pub is_collection: bool,
+    /// Allowlist of top-level keys to keep from this backend's JSON object
+    #[serde(default)]
+    pub allow: Vec<String>,
+    /// Denylist of top-level keys to remove from this backend's JSON object
+    #[serde(default)]
+    pub deny: Vec<String>,
+    /// Rename keys in this backend's JSON object (`old_name: new_name`)
+    #[serde(default)]
+    pub mapping: HashMap<String, String>,
+    /// Static headers injected on requests to this backend
+    #[serde(default)]
+    pub extra_headers: HashMap<String, String>,
+    /// Behavior when this backend fails: "fail" (default) or "ignore" (partial response)
+    #[serde(default)]
+    pub on_error: ErrorStrategy,
+    /// Optional static JSON fallback returned when this backend fails (in json encoding mode)
+    #[serde(default)]
+    pub fallback: Option<serde_json::Value>,
+    /// Number of retry attempts across hosts on network/5xx failure (default: 0)
+    #[serde(default)]
+    pub retries: u32,
+    /// Base backoff duration between retries (exponential: backoff * 2^(attempt-1))
+    #[serde(default = "default_retry_backoff", with = "humantime_serde")]
+    pub retry_backoff: Duration,
+    /// Allow retrying non-idempotent methods (POST/PATCH). Default false (only GET/HEAD/PUT/DELETE/OPTIONS).
+    #[serde(default)]
+    pub retry_non_idempotent: bool,
+    /// Optional per-backend circuit breaker
+    #[serde(default)]
+    pub circuit_breaker: Option<CircuitBreakerConfig>,
+}
+
+fn default_retry_backoff() -> Duration {
+    Duration::from_millis(50)
+}
+
+/// Interpolate `${VAR}` and `${VAR:-default}` placeholders using process environment variables.
+pub fn interpolate_env(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            if let Some(end_rel) = input[i + 2..].find('}') {
+                let expr = &input[i + 2..i + 2 + end_rel];
+                let (var_name, default_val) = match expr.split_once(":-") {
+                    Some((k, d)) => (k.trim(), Some(d)),
+                    None => (expr.trim(), None),
+                };
+                if !var_name.is_empty() {
+                    match std::env::var(var_name) {
+                        Ok(val) if !val.is_empty() => out.push_str(&val),
+                        _ => {
+                            if let Some(def) = default_val {
+                                out.push_str(def);
+                            }
+                        }
+                    }
+                    i += 2 + end_rel + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+impl GatewayConfig {
+    pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, ConfigError> {
+        let path_str = path.as_ref().display().to_string();
+        let raw = std::fs::read_to_string(&path).map_err(|source| ConfigError::Io {
+            path: path_str,
+            source,
+        })?;
+        Self::from_yaml_str(&raw)
+    }
+
+    pub fn from_yaml_str(raw: &str) -> Result<Self, ConfigError> {
+        let interpolated = interpolate_env(raw);
+        let cfg: GatewayConfig = serde_yaml::from_str(&interpolated)?;
+        validate::validate_config(&cfg)?;
+        Ok(cfg)
+    }
+}

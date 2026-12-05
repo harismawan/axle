@@ -1,0 +1,64 @@
+[package]
+name = "axle"
+version = "0.1.0"
+edition = "2021"
+description = "High-performance stateless YAML-configured API Gateway"
+
+[dependencies]
+# Async runtime & HTTP stack (direct hyper 1.x for minimal overhead)
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "io-util"] }
+hyper = { version = "1", features = ["server", "client", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "client-legacy", "http1", "http2"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "ring", "webpki-roots", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls-pemfile = "2"
+http = "1"
+http-body-util = "0.1"
+bytes = "1"
+futures-util = "0.3"
+
+# Ultra-fast radix-tree HTTP router
+matchit = "0.8"
+
+# Config & JSON/YAML serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+humantime-serde = "1"
+
+# Lock-free / low-contention concurrency primitives
+dashmap = "6"
+parking_lot = "0.12"
+arc-swap = "1"
+
+# Networking, Compression & Request IDs
+ipnet = "2"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+brotli = { version = "7", default-features = false, features = ["std"] }
+uuid = { version = "1", features = ["v4", "fast-rng"] }
+smallvec = "1"
+mimalloc = { version = "0.1", default-features = false }
+
+# Auth (JWT & JWKS stateless validation)
+jsonwebtoken = "9"
+
+# CLI & Logging
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+thiserror = "2"
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "gzip", "brotli", "rustls-tls"] }
+rcgen = "0.13"
+rsa = { version = "0.9", features = ["pem"] }
+rand = "0.8"
+base64 = "0.22"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,640 @@
+# Axle Usage & Configuration Guide
+
+Panduan lengkap menjalankan **Axle API Gateway** beserta penjelasan seluruh opsi konfigurasi YAML, aturan override global → endpoint, pipeline transformasi JSON, autentikasi, resilience, dan observability.
+
+---
+
+## Daftar Isi
+
+1. [CLI Commands & Signal Handling](#1-cli-commands--signal-handling)
+2. [Interpolasi Environment Variable](#2-interpolasi-environment-variable)
+3. [Struktur Global Config (Root)](#3-struktur-global-config-root)
+4. [`server`](#4-server)
+   - [`server.tls`](#41-servertls)
+   - [`server.compression`](#42-servercompression)
+5. [`logging`](#5-logging)
+6. [`cors`](#6-cors)
+7. [`rate_limit`](#7-rate_limit)
+8. [`auth`](#8-auth)
+   - [`auth.api_key`](#81-authapi_key)
+   - [`auth.jwt`](#82-authjwt)
+9. [`endpoints[]`](#9-endpoints)
+   - [Aturan Inheritance & Override Global → Endpoint](#91-aturan-inheritance--override-global--endpoint)
+   - [Syntax Route Path](#92-syntax-route-path)
+   - [Mode `output_encoding` (`json` vs `no-op`)](#93-mode-output_encoding-json-vs-no-op)
+10. [`endpoints[].backends[]`](#10-endpointsbackends)
+    - [Urutan Pipeline Transformasi JSON](#101-urutan-pipeline-transformasi-json)
+    - [Nested Dot-Notation (`target`, `allow`, `deny`, `mapping`)](#102-nested-dot-notation-target-allow-deny-mapping)
+    - [Retry, Failover, Circuit Breaker, & Fallback](#103-retry-failover-circuit-breaker--fallback)
+    - [`circuit_breaker`](#104-circuit_breaker)
+11. [Built-in Operational Endpoints (`/__health` & `/__metrics`)](#11-built-in-operational-endpoints-__health--__metrics)
+12. [Contoh Konfigurasi Lengkap](#12-contoh-konfigurasi-lengkap)
+
+---
+
+## 1. CLI Commands & Signal Handling
+
+### Build Binary (Release)
+
+```bash
+cargo build --release
+# Binary tersedia di: ./target/release/axle
+```
+
+### Validasi Konfigurasi (`check`)
+
+Memeriksa sintaks YAML, validasi seluruh field, duplikasi route, format URI host, format dot-path, serta kompilasi router & middleware tanpa menyalakan server:
+
+```bash
+axle check -c axle.yaml
+```
+
+### Menjalankan Gateway (`run`)
+
+```bash
+axle run -c axle.yaml
+```
+
+Flag `-c` / `--config` bersifat opsional (default: `axle.yaml`).
+
+### Zero-Downtime Hot Reload (`SIGHUP`)
+
+Pada Linux/macOS, kirim `SIGHUP` setelah mengubah file YAML:
+
+```bash
+kill -HUP $(pidof axle)
+```
+
+- Axle membaca ulang, memvalidasi, dan mengompilasi konfigurasi baru.
+- Jika valid, state aktif langsung ditukar secara atomic (`ArcSwap`) **tanpa memutus koneksi berjalan** dan tetap mempertahankan counter metrik (`axle_config_reloads_total` bertambah).
+- Jika file YAML baru error/tidak valid, Axle mencatat error di log dan **tetap memakai konfigurasi lama**.
+- Catatan: perubahan `server.listen` atau `server.tls` tetap membutuhkan restart proses karena socket listener sudah terikat saat startup.
+
+### Graceful Shutdown (`SIGINT` / `SIGTERM`)
+
+Saat menerima `Ctrl+C` (`SIGINT`) atau `SIGTERM`, Axle berhenti menerima koneksi baru lalu menunggu koneksi aktif selesai hingga batas `server.shutdown_timeout`.
+
+---
+
+## 2. Interpolasi Environment Variable
+
+Semua file YAML diproses dengan interpolasi environment variable sebelum di-parse, sehingga secret dan host tidak perlu di-hardcode:
+
+- `${VAR}` — diganti dengan isi env var `VAR` (kosong jika tidak diset).
+- `${VAR:-default_value}` — memakai isi `VAR`, atau `default_value` jika `VAR` tidak diset / kosong.
+
+```yaml
+auth:
+  jwt:
+    secret: "${JWT_SECRET:-dev-only-secret}"
+
+endpoints:
+  - path: "/v1/users/{id}"
+    backends:
+      - hosts: ["${USERS_SVC_URL:-http://127.0.0.1:9001}"]
+        url_pattern: "/users/{id}"
+```
+
+### Format Durasi
+
+Semua field bertipe `Duration` memakai format human-readable (`humantime`):
+- Contoh valid: `"50ms"`, `"500ms"`, `"2s"`, `"5m"`, `"12h"`, `"1h30m"`.
+
+---
+
+## 3. Struktur Global Config (Root)
+
+| Field | Tipe | Wajib | Default | Keterangan |
+| --- | --- | --- | --- | --- |
+| `version` | `u32` | Tidak | `1` | Versi skema config (saat ini hanya mendukung `1`). |
+| `name` | `string` | Tidak | `"axle"` | Nama instance gateway (ditampilkan di `/__health` dan startup log). |
+| `server` | `ServerConfig` | Tidak | lihat [§4](#4-server) | Pengaturan HTTP/HTTPS listener, timeout, connection pool, proxy, & kompresi. |
+| `logging` | `LoggingConfig` | Tidak | lihat [§5](#5-logging) | Level & format log aplikasi. |
+| `cors` | `CorsConfig` | Tidak | `null` (mati) | Kebijakan CORS default global (bisa dioverride/dimatikan per endpoint). |
+| `rate_limit` | `RateLimitConfig` | Tidak | `null` (mati) | Rate limiter default global (bisa dioverride/dimatikan per endpoint; tetap melindungi route 404/405). |
+| `auth` | `AuthConfig` | Tidak | `null` (mati) | Autentikasi default global (bisa dioverride/dimatikan per endpoint; JWKS cache dishare). |
+| `input_headers` | `string[]` | Tidak | `[]` | Whitelist header incoming global yang diteruskan ke backend (`["*"]` = semua non-hop-by-hop). Bisa dioverride per endpoint. |
+| `input_query_strings` | `string[]` | Tidak | `[]` | Whitelist query parameter incoming global yang diteruskan ke backend (`["*"]` = semua). Bisa dioverride per endpoint. |
+| `response_headers` | `map<string, string>` | Tidak | `{}` | Header statis yang ditambahkan ke semua response endpoint (di-merge dengan `endpoints[].response_headers`). |
+| `endpoints` | `EndpointConfig[]` | **Ya** | — | Daftar definisi endpoint (minimal 1 endpoint). |
+
+---
+
+## 4. `server`
+
+| Field | Tipe | Default | Override per Endpoint? | Keterangan |
+| --- | --- | --- | --- | --- |
+| `listen` | `string` (`ip:port`) | `"0.0.0.0:8080"` | Tidak | Alamat bind TCP server (harus `SocketAddr` valid). |
+| `timeout` | `duration` | `"3s"` | **Ya** (`endpoints[].timeout` & `backends[].timeout`) | Timeout default untuk request endpoint, backend, dan connect timeout upstream. Harus `> 0`. |
+| `max_body_bytes` | `usize` | `4194304` (4 MiB) | **Ya** (`endpoints[].max_body_bytes`) | Batas ukuran maksimum body request incoming (balas `413` jika lewat) dan body response upstream yang di-buffer (`502` jika lewat). Harus `> 0`. |
+| `pool_max_idle_per_host` | `usize` | `128` | Tidak (shared pool) | Jumlah maksimum koneksi keep-alive idle per host upstream. |
+| `pool_idle_timeout` | `duration` | `"90s"` | Tidak (shared pool) | Durasi koneksi idle di upstream pool sebelum ditutup. |
+| `tcp_nodelay` | `bool` | `true` | Tidak | Mengaktifkan `TCP_NODELAY` (mematikan Nagle's algorithm) di server & upstream client untuk latensi rendah. |
+| `metrics_enabled` | `bool` | `true` | Tidak | Mengaktifkan endpoint `GET /__metrics` (format Prometheus). |
+| `health_enabled` | `bool` | `true` | Tidak | Mengaktifkan endpoint `GET /__health`. |
+| `shutdown_timeout` | `duration` | `"10s"` | Tidak | Batas waktu tunggu connection draining saat graceful shutdown. |
+| `trusted_proxies` | `string[]` | `[]` | Tidak | Daftar IP atau CIDR proxy terpercaya (mis. `"127.0.0.1/32"`, `"10.0.0.0/8"`). Jika peer socket termasuk dalam daftar ini, Axle membaca IP client asli dari `X-Forwarded-For` (right-to-left, hop pertama yang bukan trusted proxy) atau `X-Real-IP`. |
+| `tls` | `TlsConfig` | `null` | Tidak | Jika diset, server berjalan dalam mode HTTPS + HTTP/2 ALPN. |
+| `compression` | `CompressionConfig` | `null` | **Ya** (`endpoints[].compression`) | Kompresi response otomatis (`br` / `gzip`) untuk response buffered. |
+| `access_log` | `bool` | `false` | **Ya** (`endpoints[].access_log`) | Mencatat structured access log per request (`request_id`, `client_ip`, `method`, `path`, `status`, `latency_ms`). Default `false` agar throughput maksimal. |
+| `request_id_header` | `string` | `"X-Request-Id"` | Tidak | Nama header correlation ID. Jika client tidak mengirim, Axle otomatis men-generate UUID v4, meneruskannya ke semua backend, dan mengembalikannya di header response. |
+
+### 4.1 `server.tls`
+
+```yaml
+server:
+  tls:
+    cert_path: "/etc/axle/fullchain.pem"
+    key_path: "/etc/axle/privkey.pem"
+```
+
+| Field | Tipe | Wajib | Keterangan |
+| --- | --- | --- | --- |
+| `cert_path` | `string` | Ya | Path file sertifikat PEM (bisa berisi chain). |
+| `key_path` | `string` | Ya | Path file private key PEM (PKCS#8 / PKCS#1 / SEC1). |
+
+Server otomatis mengiklankan ALPN `["h2", "http/1.1"]` menggunakan pure-Rust `rustls`.
+
+### 4.2 `server.compression`
+
+```yaml
+server:
+  compression:
+    enabled: true
+    min_bytes: 1024
+    gzip: true
+    brotli: true
+```
+
+| Field | Tipe | Default | Keterangan |
+| --- | --- | --- | --- |
+| `enabled` | `bool` | `true` | Aktif/nonaktif kompresi. Bisa diset `false` di level endpoint untuk mematikan kompresi global. |
+| `min_bytes` | `usize` | `1024` | Ukuran minimum body (byte) agar dikompresi. |
+| `gzip` | `bool` | `true` | Mengizinkan encoding `gzip`. |
+| `brotli` | `bool` | `true` | Mengizinkan encoding `br` (diprioritaskan di atas `gzip` bila client mendukung keduanya). |
+
+Catatan perilaku:
+- Hanya berlaku pada response buffered (`output_encoding: json`, cached response, dll.). Streaming `no-op` dilewatkan apa adanya.
+- Otomatis melewati response yang sudah punya `Content-Encoding` atau bertipe biner (`image/*`, `video/*`, `audio/*`, `application/zip`, `application/gzip`, `application/octet-stream`).
+- Jika hasil kompresi tidak lebih kecil dari ukuran asli, payload asli yang dikirim.
+- Menambahkan header `Content-Encoding` dan `Vary: Accept-Encoding`.
+
+---
+
+## 5. `logging`
+
+```yaml
+logging:
+  level: "info"
+  format: "pretty"
+```
+
+| Field | Tipe | Default | Keterangan |
+| --- | --- | --- | --- |
+| `level` | `string` | `"info"` | Level filter `tracing` (`trace`, `debug`, `info`, `warn`, `error`). Bisa dioverride via env var `RUST_LOG`. |
+| `format` | `"pretty" \| "json"` | `"pretty"` | Format output log: `pretty` (ringkas untuk terminal) atau `json` (structured JSON untuk log aggregator). |
+
+---
+
+## 6. `cors`
+
+Dapat dipasang secara global di root YAML maupun dioverride/dimatikan di masing-masing endpoint.
+
+```yaml
+cors:
+  allow_origins: ["https://app.example.com", "https://admin.example.com"]
+  allow_methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+  allow_headers: ["Authorization", "Content-Type", "X-API-Key"]
+  expose_headers: ["X-Request-Id", "X-Axle-Cache"]
+  allow_credentials: true
+  max_age: "12h"
+```
+
+| Field | Tipe | Default | Keterangan |
+| --- | --- | --- | --- |
+| `disabled` | `bool` | `false` | Set `true` di level endpoint untuk mematikan CORS global pada endpoint tersebut (termasuk preflight `OPTIONS`). |
+| `allow_origins` | `string[]` | `["*"]` | Daftar origin yang diizinkan (`["*"]` mengizinkan semua origin; jika `allow_credentials: true`, origin dari request akan di-echo dengan header `Vary: Origin`). |
+| `allow_methods` | `string[]` | `["GET","POST","PUT","PATCH","DELETE","OPTIONS"]` | Nilai `Access-Control-Allow-Methods` pada response preflight `OPTIONS`. |
+| `allow_headers` | `string[]` | `["Authorization","Content-Type","X-API-Key"]` | Nilai `Access-Control-Allow-Headers` pada preflight. |
+| `expose_headers` | `string[]` | `[]` | Nilai `Access-Control-Expose-Headers` pada response normal. |
+| `allow_credentials` | `bool` | `false` | Menambahkan `Access-Control-Allow-Credentials: true`. |
+| `max_age` | `duration` | `"12h"` | Durasi cache preflight (`Access-Control-Max-Age` dalam detik). |
+
+---
+
+## 7. `rate_limit`
+
+Menggunakan algoritma **Token Bucket** stateless (in-memory, lock-free/sharded `DashMap` untuk `strategy: ip` dengan batas 100.000 bucket agar aman dari spoofed-IP flood).
+
+```yaml
+rate_limit:
+  per_second: 100
+  burst: 200
+  strategy: "ip"
+```
+
+| Field | Tipe | Default | Keterangan |
+| --- | --- | --- | --- |
+| `disabled` | `bool` | `false` | Set `true` di level endpoint untuk mematikan rate limit global pada endpoint tersebut. |
+| `per_second` | `f64` | Wajib (kecuali `disabled: true`) | Laju pengisian token per detik (harus `> 0` dan finite). |
+| `burst` | `u32` | `ceil(per_second)` (min `1`) | Kapasitas burst maksimum. Jika diset, harus `>= 1`. |
+| `strategy` | `"global" \| "ip"` | `"global"` | `"global"` = satu bucket bersama untuk semua caller; `"ip"` = satu bucket per IP client (menghormati `server.trusted_proxies`). |
+
+Request yang melewati batas dibalas `429 Too Many Requests` dan dicatat di metrik `axle_rate_limited_total`.
+
+---
+
+## 8. `auth`
+
+Dapat dipasang secara global di root YAML maupun dioverride/dimatikan di masing-masing endpoint. Jika `api_key` dan `jwt` keduanya diisi pada blok yang sama, **keduanya** harus valid.
+
+```yaml
+auth:
+  disabled: false
+  api_key: ...
+  jwt: ...
+```
+
+| Field | Tipe | Default | Keterangan |
+| --- | --- | --- | --- |
+| `disabled` | `bool` | `false` | Set `true` di level endpoint untuk mematikan auth global (mis. endpoint `/login` atau `/public/*`). |
+| `api_key` | `ApiKeyAuthConfig` | `null` | Validasi static API key di header. |
+| `jwt` | `JwtAuthConfig` | `null` | Validasi stateless JWT (static secret/PEM atau JWKS auto-refresh) + propagasi claim. |
+
+Request yang gagal autentikasi dibalas `401 Unauthorized` dan dicatat di `axle_auth_rejected_total`.
+
+### 8.1 `auth.api_key`
+
+```yaml
+auth:
+  api_key:
+    header: "X-API-Key"
+    keys:
+      - "${API_KEY_1}"
+      - "${API_KEY_2}"
+```
+
+| Field | Tipe | Wajib | Default | Keterangan |
+| --- | --- | --- | --- | --- |
+| `header` | `string` | Tidak | `"X-API-Key"` | Nama header tempat API key dibaca. |
+| `keys` | `string[]` | **Ya** | — | Daftar API key yang valid (tidak boleh kosong). |
+
+### 8.2 `auth.jwt`
+
+Mendukung dua sumber key (pilih tepat satu: `secret` **atau** `jwks_url`):
+
+#### Mode A: Static Secret / Public Key PEM
+
+```yaml
+auth:
+  jwt:
+    secret: "${JWT_SECRET}"
+    algorithm: "HS256"
+    header: "Authorization"
+    issuer: "https://auth.example.com"
+    audience: ["my-api"]
+    propagate_claims:
+      sub: "X-User-Id"
+      role: "X-User-Role"
+```
+
+#### Mode B: Dynamic JWKS (`jwks_url`)
+
+```yaml
+auth:
+  jwt:
+    jwks_url: "https://auth.example.com/.well-known/jwks.json"
+    jwks_refresh_interval: "5m"
+    algorithm: "RS256"
+    issuer: "https://auth.example.com"
+    audience: ["my-api"]
+    propagate_claims:
+      sub: "X-User-Id"
+```
+
+| Field | Tipe | Default | Keterangan |
+| --- | --- | --- | --- |
+| `secret` | `string` | `null` | HMAC secret (untuk `HS*`) atau Public Key PEM (untuk `RS*`/`ES*`). Mutually exclusive dengan `jwks_url`. |
+| `jwks_url` | `string` | `null` | URL endpoint JWKS (`http://` atau `https://`). Mendukung key RSA (`kty: RSA`) dan EC (`kty: EC`), lookup by `kid`, cache lock-free (`ArcSwap`), dan cooldown 5 detik anti-storm. Mutually exclusive dengan `secret`. |
+| `jwks_refresh_interval` | `duration` | `"5m"` | Interval refresh cache JWKS. Harus `> 0`. |
+| `algorithm` | `string` | `"HS256"` | Algoritma JWT yang diizinkan: `HS256`, `HS384`, `HS512`, `RS256`, `RS384`, `RS512`, `ES256`, `ES384`. |
+| `header` | `string` | `"Authorization"` | Header sumber token (otomatis menghapus prefix `Bearer ` / `bearer ` jika ada). |
+| `issuer` | `string` | `null` | Jika diset, memvalidasi claim `iss` harus cocok. |
+| `audience` | `string[]` | `null` | Jika diset, memvalidasi claim `aud` harus cocok dengan salah satu nilai. |
+| `propagate_claims` | `map<string, string>` | `{}` | Peta `nama_claim_jwt: Nama-Header-Upstream` untuk meneruskan hasil verifikasi claim ke backend (mis. `sub: X-User-Id`). |
+
+---
+
+## 9. `endpoints[]`
+
+| Field | Tipe | Wajib | Default / Inheritance | Keterangan |
+| --- | --- | --- | --- | --- |
+| `path` | `string` | **Ya** | — | Pattern URL route (harus diawali `/`). |
+| `method` | `string` | Tidak | `"GET"` | HTTP method: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`, atau `ANY`. Kombinasi `(method, path)` harus unik. |
+| `timeout` | `duration` | Tidak | Inherit `server.timeout` | Batas waktu eksekusi total endpoint (mencakup semua backend fan-out). |
+| `max_body_bytes` | `usize` | Tidak | Inherit `server.max_body_bytes` | Batas maksimum body request & response buffered untuk endpoint ini. |
+| `access_log` | `bool` | Tidak | Inherit `server.access_log` | Aktif/nonaktif structured access log khusus endpoint ini. |
+| `compression` | `CompressionConfig` | Tidak | Inherit `server.compression` | Override kompresi khusus endpoint ini (`enabled: false` untuk mematikan). |
+| `cors` | `CorsConfig` | Tidak | Inherit global `cors` | Override CORS khusus endpoint ini (`disabled: true` untuk mematikan). |
+| `output_encoding` | `"json" \| "no-op"` | Tidak | `"json"` | Mode pemrosesan response (lihat [§9.3](#93-mode-output_encoding-json-vs-no-op)). |
+| `input_headers` | `string[]` | Tidak | Inherit global `input_headers` | Whitelist header request yang diteruskan ke backend. Isi `["*"]` untuk meneruskan semua non-hop-by-hop, atau `[]` untuk mengosongkan. |
+| `input_query_strings` | `string[]` | Tidak | Inherit global `input_query_strings` | Whitelist query string yang diteruskan ke backend. Isi `["*"]` untuk semua, atau `[]` untuk mengosongkan. |
+| `response_headers` | `map<string, string>` | Tidak | Merge dgn global `response_headers` | Header statis pada response. Jika key sama dengan global (case-insensitive), nilai endpoint menang. |
+| `cache_ttl` | `duration` | Tidak | `null` (mati) | Stateless in-memory TTL response cache (hanya untuk `GET` & `HEAD` dengan response `2xx`, maks 10.000 entri per endpoint). Menambahkan header `X-Axle-Cache: HIT \| MISS`. |
+| `rate_limit` | `RateLimitConfig` | Tidak | Inherit global `rate_limit` | Override rate limiter (`disabled: true` untuk mematikan). |
+| `auth` | `AuthConfig` | Tidak | Inherit global `auth` | Override auth (`disabled: true` untuk mematikan). |
+| `backends` | `BackendConfig[]` | **Ya** | — | Daftar upstream backend (minimal 1; khusus `output_encoding: no-op` wajib tepat 1 backend). |
+
+### 9.1 Aturan Inheritance & Override Global → Endpoint
+
+- **Tidak diset di endpoint** → otomatis mewarisi nilai global (shared `Arc` untuk `auth`, `rate_limit`, dan `cors`).
+- **Diset dengan value baru di endpoint** → menggantikan (replace) konfigurasi global untuk blok tersebut.
+  - Khusus `response_headers`, perilaku adalah **merge**: seluruh header global tetap ikut, dan key yang sama akan ditimpa nilai dari endpoint.
+- **Dimatikan di endpoint**:
+  - `auth: { disabled: true }`
+  - `rate_limit: { disabled: true }`
+  - `cors: { disabled: true }`
+  - `compression: { enabled: false }`
+  - `access_log: false`
+  - `input_headers: []` / `input_query_strings: []`
+
+### 9.2 Syntax Route Path
+
+Menggunakan radix-tree router `matchit`:
+- **Named parameter**: `/v1/users/{id}/orders/{order_id}` → parameter `{id}` dan `{order_id}` bisa disubstitusikan di `backends[].url_pattern`.
+- **Catch-all wildcard**: `/v1/proxy/{*rest}` → menangkap seluruh sisa path (termasuk `/`), dan di `url_pattern` direferensikan sebagai `/{rest}`.
+
+### 9.3 Mode `output_encoding` (`json` vs `no-op`)
+
+- **`json` (default)**:
+  - Menjalankan seluruh `backends[]` secara paralel (fan-out), melakukan transformasi JSON (`target`, `is_collection`, `allow`/`deny`, `mapping`), lalu menggabungkannya menjadi satu payload JSON.
+  - Mendukung `group`, `on_error: ignore`, `fallback`, dan response compression.
+- **`no-op` (zero-copy streaming pass-through)**:
+  - Wajib memiliki tepat **1 backend**.
+  - Melewati parsing/serialisasi JSON sepenuhnya; meneruskan status code, header upstream, dan frame body secara **streaming chunk-by-chunk** (termasuk HTTP/2 trailers untuk **gRPC** dan **SSE**).
+  - Mendukung full-duplex **WebSocket upgrade** (`Connection: Upgrade`, `Upgrade: websocket` → `101 Switching Protocols`).
+  - Jika `cache_ttl` diaktifkan pada endpoint `no-op`, response di-buffer untuk disimpan ke cache.
+
+---
+
+## 10. `endpoints[].backends[]`
+
+| Field | Tipe | Wajib | Default | Keterangan |
+| --- | --- | --- | --- | --- |
+| `hosts` | `string[]` | **Ya** | — | Daftar base URL upstream (`http://...` atau `https://...`, minimal 1). Otomatis di-load-balance dengan lock-free round-robin. |
+| `url_pattern` | `string` | **Ya** | — | Path/query template upstream (harus diawali `/`). Mendukung substitusi parameter route `{param}`, mis. `/users/{id}?org={org}`. |
+| `method` | `string` | Tidak | Method request masuk | Override HTTP method saat memanggil backend (mis. client `POST`, backend dipanggil `GET`). |
+| `timeout` | `duration` | Tidak | Inherit `endpoints[].timeout` | Override timeout khusus pemanggilan backend ini. Harus `> 0`. |
+| `group` | `string` | Tidak | `null` | Membungkus hasil JSON backend ini di bawah key tertentu pada response gabungan (mis. `group: "profile"` → `{"profile": {...}}`). |
+| `target` | `string` | Tidak | `null` | Mengekstrak sub-object bersarang (dot-notation, mis. `"data.user"`) dari JSON upstream sebelum transformasi lain. |
+| `is_collection` | `bool` | Tidak | `false` | Jika response backend berupa JSON array `[...]`, membungkusnya menjadi `{"collection": [...]}`. |
+| `allow` | `string[]` | Tidak | `[]` | Whitelist field JSON yang dipertahankan (mendukung dot-notation & array of objects). Tidak boleh dipakai bersamaan dengan `deny`. |
+| `deny` | `string[]` | Tidak | `[]` | Blacklist field JSON yang dihapus (mendukung dot-notation & array of objects). Tidak boleh dipakai bersamaan dengan `allow`. |
+| `mapping` | `map<string, string>` | Tidak | `{}` | Mengubah nama / memindahkan field JSON `source_path: target_path` (mendukung dot-notation penuh). |
+| `extra_headers` | `map<string, string>` | Tidak | `{}` | Header statis yang selalu disuntikkan ke request menuju backend ini. |
+| `on_error` | `"fail" \| "ignore"` | Tidak | `"fail"` | `"fail"` = gagal jika backend error; `"ignore"` = abaikan backend yang gagal dan tetap kembalikan hasil backend lain (graceful degradation). |
+| `fallback` | `any (JSON)` | Tidak | `null` | Nilai JSON statis yang dikembalikan jika backend gagal (hanya mode `json`). Jika `group` diset, fallback dibungkus dalam `group` tersebut. Prioritas lebih tinggi daripada `on_error: ignore`. |
+| `retries` | `u32` | Tidak | `0` | Jumlah percobaan ulang saat network error, timeout, atau HTTP `5xx`. Setiap retry otomatis berpindah ke host berikutnya di `hosts[]` (failover). |
+| `retry_backoff` | `duration` | Tidak | `"50ms"` | Jeda dasar antar retry dengan exponential backoff (`retry_backoff * 2^(attempt-1)`, cap `2^5`). Set `"0ms"` untuk failover instan ke host lain. |
+| `retry_non_idempotent` | `bool` | Tidak | `false` | Default hanya method idempotent (`GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`) yang di-retry. Set `true` untuk mengizinkan retry pada `POST`/`PATCH`. |
+| `circuit_breaker` | `CircuitBreakerConfig` | Tidak | `null` | Circuit breaker lock-free per backend. |
+
+### 10.1 Urutan Pipeline Transformasi JSON
+
+Untuk setiap backend pada endpoint `output_encoding: json`, transformasi dijalankan dengan urutan tetap berikut:
+
+1. **`target`** — unwrap sub-object bersarang (mis. `data.user`)
+2. **`is_collection`** — jika hasil berupa array, bungkus ke `{"collection": [...]}`
+3. **`allow` atau `deny`** — filter field (mendukung nested object & array of objects)
+4. **`mapping`** — rename / pindah posisi field (flat ↔ nested)
+5. **`group` & merge** — bungkus ke key `group` (bila ada) lalu gabungkan semua backend menjadi satu JSON response
+
+### 10.2 Nested Dot-Notation (`target`, `allow`, `deny`, `mapping`)
+
+Semua path dot-notation divalidasi saat `axle check` (tidak boleh kosong, diawali/diakhiri `.`, atau memiliki `..`).
+
+- **Nested `allow` & `deny`** (bekerja pada nested object maupun array of objects):
+  ```yaml
+  allow:
+    - "id"
+    - "address.city"        # hanya ambil key `city` di dalam `address`
+    - "address.geo.lat"     # nested lebih dalam
+    - "items.name"          # jika `items` adalah array of objects, setiap elemen hanya disisakan `name`
+  ```
+- **Nested `mapping`** (mendukung 3 arah transformasi sekaligus otomatis menghapus parent object kosong yang ditinggalkan):
+  ```yaml
+  mapping:
+    email: "contact.email"              # flat -> nested
+    address.city: "city"                # nested -> flatten ke top-level
+    address.geo.lat: "location.lat"     # nested -> nested
+  ```
+
+### 10.3 Retry, Failover, Circuit Breaker, & Fallback
+
+Alur saat backend dipanggil:
+1. Jika `circuit_breaker` sedang **Open**, request langsung ditolak (`503`) tanpa menghubungi upstream (dan masuk ke `fallback` / `on_error: ignore` jika ada).
+2. Jika `retries > 0` dan method eligible, kegagalan koneksi / timeout / `5xx` akan dicoba ulang ke host berikutnya di `hosts[]` (`(start_idx + attempt) % hosts.len()`). Response `4xx` tidak di-retry.
+3. Jika semua percobaan gagal, `circuit_breaker` mencatat 1 kegagalan.
+4. Pada mode `json`: jika `fallback` diset → pakai JSON fallback (`200 OK`); jika tidak ada `fallback` dan `on_error: ignore` → field backend dilewati; selain itu → kembalikan status error (`502` / `503` / `504`).
+
+### 10.4 `circuit_breaker`
+
+```yaml
+circuit_breaker:
+  max_errors: 5
+  timeout: "30s"
+```
+
+| Field | Tipe | Default | Keterangan |
+| --- | --- | --- | --- |
+| `max_errors` | `u32` | `5` | Jumlah kegagalan berturut-turut sebelum circuit berpindah dari `Closed` → `Open`. Harus `>= 1`. |
+| `timeout` | `duration` | `"30s"` | Durasi circuit bertahan `Open` sebelum mengirim 1 request probe (`HalfOpen`). Jika probe sukses → kembali `Closed`; jika gagal → kembali `Open`. Harus `> 0`. |
+
+---
+
+## 11. Built-in Operational Endpoints (`/__health` & `/__metrics`)
+
+Kedua endpoint ini tidak terkena auth, rate limit, ataupun mengotori metrik request bisnis.
+
+### `GET /__health`
+
+Aktif saat `server.health_enabled: true`:
+
+```json
+{
+  "status": "ok",
+  "gateway": "axle-gateway",
+  "uptime_seconds": 3621,
+  "in_flight": 4
+}
+```
+
+### `GET /__metrics`
+
+Aktif saat `server.metrics_enabled: true`, mengembalikan format teks **Prometheus 0.0.4**:
+
+| Metric | Tipe | Keterangan |
+| --- | --- | --- |
+| `axle_uptime_seconds` | gauge | Uptime proses gateway (detik). |
+| `axle_config_reloads_total` | counter | Jumlah hot reload `SIGHUP` yang berhasil. |
+| `axle_http_requests_total` | counter | Total request HTTP yang masuk. |
+| `axle_http_in_flight_requests` | gauge | Jumlah request yang sedang diproses saat ini. |
+| `axle_http_responses_total{class="2xx\|3xx\|4xx\|5xx"}` | counter | Total response berdasarkan status class. |
+| `axle_rate_limited_total` | counter | Total request ditolak oleh rate limiter (`429`). |
+| `axle_auth_rejected_total` | counter | Total request ditolak oleh auth (`401`). |
+| `axle_circuit_open_total` | counter | Total call upstream yang diputus circuit breaker (`503`). |
+| `axle_cache_requests_total{result="hit\|miss"}` | counter | Statistik hit/miss in-memory response cache. |
+| `axle_backend_requests_total` | counter | Total call keluar ke upstream backend. |
+| `axle_backend_retries_total` | counter | Total percobaan retry ke upstream. |
+| `axle_backend_errors_total` | counter | Total error/timeout/5xx dari upstream. |
+| `axle_request_duration_seconds` | histogram | Histogram latensi end-to-end (bucket 1ms s.d. 1000ms + `+Inf`). |
+| `axle_endpoint_requests_total{endpoint="...",class="..."}` | counter | Breakdown request per endpoint & status class. |
+| `axle_endpoint_duration_seconds_sum{endpoint="..."}` | counter | Akumulasi latensi per endpoint (detik). |
+
+---
+
+## 12. Contoh Konfigurasi Lengkap
+
+```yaml
+version: 1
+name: axle-prod
+
+server:
+  listen: "0.0.0.0:8443"
+  timeout: "3s"
+  max_body_bytes: 2097152 # 2 MiB
+  pool_max_idle_per_host: 128
+  pool_idle_timeout: "90s"
+  tcp_nodelay: true
+  metrics_enabled: true
+  health_enabled: true
+  shutdown_timeout: "15s"
+  access_log: true
+  request_id_header: "X-Request-Id"
+  trusted_proxies:
+    - "10.0.0.0/8"
+    - "127.0.0.1/32"
+  compression:
+    enabled: true
+    min_bytes: 1024
+    gzip: true
+    brotli: true
+  tls:
+    cert_path: "${TLS_CERT_PATH:-/etc/axle/tls.crt}"
+    key_path: "${TLS_KEY_PATH:-/etc/axle/tls.key}"
+
+logging:
+  level: "info"
+  format: "json"
+
+# Global defaults (diwarisi semua endpoint kecuali dioverride / disabled)
+cors:
+  allow_origins: ["https://app.example.com"]
+  allow_methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+  allow_headers: ["Authorization", "Content-Type", "X-API-Key"]
+  expose_headers: ["X-Request-Id", "X-Axle-Cache"]
+  allow_credentials: true
+  max_age: "12h"
+
+rate_limit:
+  per_second: 200
+  burst: 400
+  strategy: "ip"
+
+auth:
+  jwt:
+    jwks_url: "${JWKS_URL:-https://auth.example.com/.well-known/jwks.json}"
+    jwks_refresh_interval: "5m"
+    algorithm: "RS256"
+    issuer: "https://auth.example.com"
+    audience: ["axle-api"]
+    propagate_claims:
+      sub: "X-User-Id"
+      role: "X-User-Role"
+
+input_headers: ["Accept", "Accept-Language", "X-Request-Id"]
+input_query_strings: ["lang"]
+response_headers:
+  X-Gateway: "axle"
+  X-Content-Type-Options: "nosniff"
+
+endpoints:
+  # 1. BFF Aggregation: inherit global auth/cors/rate_limit, tambah cache & nested mapping
+  - path: "/v1/dashboard/{id}"
+    method: "GET"
+    timeout: "2s"
+    cache_ttl: "15s"
+    input_query_strings: ["lang", "limit"]
+    backends:
+      - hosts:
+          - "http://users-1.internal:8080"
+          - "http://users-2.internal:8080"
+        url_pattern: "/api/users/{id}"
+        group: "profile"
+        target: "data"
+        retries: 1
+        retry_backoff: "20ms"
+        allow: ["id", "name", "email", "address.city"]
+        mapping:
+          email: "contact.email"
+          address.city: "city"
+        extra_headers:
+          X-Internal-Source: "axle"
+        circuit_breaker:
+          max_errors: 5
+          timeout: "30s"
+
+      - hosts: ["http://orders.internal:8080"]
+        url_pattern: "/orders?user_id={id}"
+        group: "orders"
+        is_collection: true
+        deny: ["collection.internal_cost"]
+        fallback:
+          collection: []
+          degraded: true
+
+  # 2. Public endpoint: matikan auth global, override rate limit lebih ketat
+  - path: "/v1/public/catalog"
+    method: "GET"
+    auth:
+      disabled: true
+    rate_limit:
+      per_second: 50
+      burst: 100
+      strategy: "ip"
+    cors:
+      allow_origins: ["*"]
+    backends:
+      - hosts: ["http://catalog.internal:8080"]
+        url_pattern: "/catalog"
+
+  # 3. Upload endpoint: override max_body_bytes besar, timeout panjang, matikan kompresi, ganti auth ke API Key
+  - path: "/v1/files/upload"
+    method: "POST"
+    timeout: "30s"
+    max_body_bytes: 52428800 # 50 MiB
+    output_encoding: "no-op"
+    compression:
+      enabled: false
+    auth:
+      api_key:
+        header: "X-API-Key"
+        keys: ["${UPLOAD_API_KEY}"]
+    input_headers: ["Content-Type", "X-File-Name"]
+    backends:
+      - hosts: ["http://storage.internal:9000"]
+        url_pattern: "/upload"
+
+  # 4. Realtime WebSocket / gRPC / SSE streaming pass-through
+  - path: "/v1/realtime/{*rest}"
+    method: "ANY"
+    timeout: "1h"
+    output_encoding: "no-op"
+    cors:
+      disabled: true
+    input_headers: ["*"]
+    input_query_strings: ["*"]
+    backends:
+      - hosts: ["http://realtime.internal:9001"]
+        url_pattern: "/{rest}"
+```

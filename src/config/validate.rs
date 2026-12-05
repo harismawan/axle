@@ -1,0 +1,355 @@
+use super::{
+    AuthConfig, ConfigError, GatewayConfig, OutputEncoding, RateLimitConfig,
+};
+use http::header::{HeaderName, HeaderValue};
+use http::{Method, Uri};
+use ipnet::IpNet;
+use std::collections::HashSet;
+use std::net::{IpAddr, SocketAddr};
+
+const SUPPORTED_JWT_ALGS: &[&str] = &[
+    "HS256", "HS384", "HS512", "RS256", "RS384", "RS512", "ES256", "ES384",
+];
+
+pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
+    let mut errors = Vec::new();
+
+    if cfg.version != 1 {
+        errors.push(format!(
+            "unsupported config version {} (supported: 1)",
+            cfg.version
+        ));
+    }
+
+    if cfg.server.listen.parse::<SocketAddr>().is_err() {
+        errors.push(format!(
+            "server.listen '{}' is not a valid socket address (expected ip:port)",
+            cfg.server.listen
+        ));
+    }
+
+    if cfg.server.timeout.is_zero() {
+        errors.push("server.timeout must be greater than 0".into());
+    }
+
+    if cfg.server.max_body_bytes == 0 {
+        errors.push("server.max_body_bytes must be greater than 0".into());
+    }
+
+    if HeaderName::from_bytes(cfg.server.request_id_header.as_bytes()).is_err() {
+        errors.push(format!(
+            "server.request_id_header '{}' is not a valid header name",
+            cfg.server.request_id_header
+        ));
+    }
+
+    for cidr in &cfg.server.trusted_proxies {
+        if cidr.parse::<IpNet>().is_err() && cidr.parse::<IpAddr>().is_err() {
+            errors.push(format!(
+                "server.trusted_proxies entry '{}' is not a valid IP or CIDR",
+                cidr
+            ));
+        }
+    }
+
+    if let Some(tls) = &cfg.server.tls {
+        if tls.cert_path.trim().is_empty() || tls.key_path.trim().is_empty() {
+            errors.push("server.tls requires non-empty cert_path and key_path".into());
+        }
+    }
+
+    if let Some(rl) = &cfg.rate_limit {
+        validate_rate_limit("rate_limit", rl, &mut errors);
+    }
+
+    if let Some(auth) = &cfg.auth {
+        validate_auth("auth", auth, &mut errors);
+    }
+
+    for hdr in &cfg.input_headers {
+        if hdr != "*" && HeaderName::from_bytes(hdr.as_bytes()).is_err() {
+            errors.push(format!("input_headers: invalid header name '{hdr}'"));
+        }
+    }
+
+    for (k, v) in &cfg.response_headers {
+        if HeaderName::from_bytes(k.as_bytes()).is_err() {
+            errors.push(format!("response_headers: invalid header name '{k}'"));
+        }
+        if HeaderValue::from_str(v).is_err() {
+            errors.push(format!("response_headers: invalid header value for '{k}'"));
+        }
+    }
+
+    if cfg.endpoints.is_empty() {
+        errors.push("endpoints must contain at least one endpoint definition".into());
+    }
+
+    let mut seen_routes: HashSet<(String, String)> = HashSet::new();
+
+    for (ep_idx, ep) in cfg.endpoints.iter().enumerate() {
+        let prefix = format!("endpoints[{ep_idx}] ({})", ep.path);
+
+        if !ep.path.starts_with('/') {
+            errors.push(format!("{prefix}: path must start with '/'"));
+        }
+
+        let method_upper = ep.method.to_uppercase();
+        if method_upper != "ANY" && Method::from_bytes(method_upper.as_bytes()).is_err() {
+            errors.push(format!(
+                "{prefix}: invalid HTTP method '{}'",
+                ep.method
+            ));
+        }
+
+        if !seen_routes.insert((method_upper.clone(), ep.path.clone())) {
+            errors.push(format!(
+                "{prefix}: duplicate route for {} {}",
+                method_upper, ep.path
+            ));
+        }
+
+        if let Some(t) = ep.timeout {
+            if t.is_zero() {
+                errors.push(format!("{prefix}: timeout must be greater than 0"));
+            }
+        }
+
+        if let Some(max_b) = ep.max_body_bytes {
+            if max_b == 0 {
+                errors.push(format!("{prefix}: max_body_bytes must be greater than 0"));
+            }
+        }
+
+        if let Some(hdrs) = &ep.input_headers {
+            for hdr in hdrs {
+                if hdr != "*" && HeaderName::from_bytes(hdr.as_bytes()).is_err() {
+                    errors.push(format!(
+                        "{prefix}.input_headers: invalid header name '{hdr}'"
+                    ));
+                }
+            }
+        }
+
+        if let Some(ttl) = ep.cache_ttl {
+            if ttl.is_zero() {
+                errors.push(format!("{prefix}: cache_ttl must be greater than 0"));
+            }
+        }
+
+        if let Some(rl) = &ep.rate_limit {
+            validate_rate_limit(&format!("{prefix}.rate_limit"), rl, &mut errors);
+        }
+
+        if let Some(auth) = &ep.auth {
+            validate_auth(&format!("{prefix}.auth"), auth, &mut errors);
+        }
+
+        for (k, v) in &ep.response_headers {
+            if HeaderName::from_bytes(k.as_bytes()).is_err() {
+                errors.push(format!("{prefix}.response_headers: invalid header name '{k}'"));
+            }
+            if HeaderValue::from_str(v).is_err() {
+                errors.push(format!("{prefix}.response_headers: invalid header value for '{k}'"));
+            }
+        }
+
+        if ep.backends.is_empty() {
+            errors.push(format!("{prefix}: must define at least one backend"));
+        }
+
+        if ep.output_encoding == OutputEncoding::NoOp && ep.backends.len() != 1 {
+            errors.push(format!(
+                "{prefix}: output_encoding 'no-op' requires exactly 1 backend (found {})",
+                ep.backends.len()
+            ));
+        }
+
+        for (b_idx, backend) in ep.backends.iter().enumerate() {
+            let b_prefix = format!("{prefix}.backends[{b_idx}]");
+
+            if backend.hosts.is_empty() {
+                errors.push(format!("{b_prefix}: hosts must not be empty"));
+            }
+
+            for host in &backend.hosts {
+                if !host.starts_with("http://") && !host.starts_with("https://") {
+                    errors.push(format!(
+                        "{b_prefix}: host '{host}' must start with http:// or https://"
+                    ));
+                } else if host.parse::<Uri>().is_err() {
+                    errors.push(format!("{b_prefix}: host '{host}' is not a valid URI"));
+                }
+            }
+
+            if !backend.url_pattern.starts_with('/') {
+                errors.push(format!(
+                    "{b_prefix}: url_pattern '{}' must start with '/'",
+                    backend.url_pattern
+                ));
+            }
+
+            if let Some(m) = &backend.method {
+                if Method::from_bytes(m.to_uppercase().as_bytes()).is_err() {
+                    errors.push(format!("{b_prefix}: invalid HTTP method '{m}'"));
+                }
+            }
+
+            if let Some(t) = backend.timeout {
+                if t.is_zero() {
+                    errors.push(format!("{b_prefix}: timeout must be greater than 0"));
+                }
+            }
+
+            if !backend.allow.is_empty() && !backend.deny.is_empty() {
+                errors.push(format!(
+                    "{b_prefix}: cannot set both 'allow' and 'deny' on the same backend"
+                ));
+            }
+
+            if let Some(target) = &backend.target {
+                if !is_valid_field_path(target) {
+                    errors.push(format!("{b_prefix}.target: invalid field path '{target}'"));
+                }
+            }
+
+            for path in &backend.allow {
+                if !is_valid_field_path(path) {
+                    errors.push(format!("{b_prefix}.allow: invalid field path '{path}'"));
+                }
+            }
+
+            for path in &backend.deny {
+                if !is_valid_field_path(path) {
+                    errors.push(format!("{b_prefix}.deny: invalid field path '{path}'"));
+                }
+            }
+
+            for (from, to) in &backend.mapping {
+                if !is_valid_field_path(from) {
+                    errors.push(format!(
+                        "{b_prefix}.mapping: invalid source field path '{from}'"
+                    ));
+                }
+                if !is_valid_field_path(to) {
+                    errors.push(format!(
+                        "{b_prefix}.mapping: invalid target field path '{to}'"
+                    ));
+                }
+            }
+
+            for (k, v) in &backend.extra_headers {
+                if HeaderName::from_bytes(k.as_bytes()).is_err() {
+                    errors.push(format!("{b_prefix}.extra_headers: invalid header name '{k}'"));
+                }
+                if HeaderValue::from_str(v).is_err() {
+                    errors.push(format!("{b_prefix}.extra_headers: invalid header value for '{k}'"));
+                }
+            }
+
+            if let Some(cb) = &backend.circuit_breaker {
+                if cb.max_errors == 0 {
+                    errors.push(format!("{b_prefix}.circuit_breaker.max_errors must be >= 1"));
+                }
+                if cb.timeout.is_zero() {
+                    errors.push(format!("{b_prefix}.circuit_breaker.timeout must be > 0"));
+                }
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(ConfigError::Validation(errors))
+    }
+}
+
+fn is_valid_field_path(path: &str) -> bool {
+    !path.is_empty() && path.split('.').all(|seg| !seg.is_empty())
+}
+
+fn validate_rate_limit(prefix: &str, rl: &RateLimitConfig, errors: &mut Vec<String>) {
+    if rl.disabled {
+        return;
+    }
+    if !rl.per_second.is_finite() || rl.per_second <= 0.0 {
+        errors.push(format!("{prefix}.per_second must be a positive finite number"));
+    }
+    if let Some(burst) = rl.burst {
+        if burst == 0 {
+            errors.push(format!("{prefix}.burst must be >= 1"));
+        }
+    }
+}
+
+fn validate_auth(prefix: &str, auth: &AuthConfig, errors: &mut Vec<String>) {
+    if auth.disabled {
+        return;
+    }
+    if auth.api_key.is_none() && auth.jwt.is_none() {
+        errors.push(format!("{prefix}: must configure either 'api_key' or 'jwt'"));
+    }
+    if let Some(ak) = &auth.api_key {
+        if ak.keys.is_empty() {
+            errors.push(format!("{prefix}.api_key.keys must not be empty"));
+        }
+        if HeaderName::from_bytes(ak.header.as_bytes()).is_err() {
+            errors.push(format!(
+                "{prefix}.api_key.header '{}' is not a valid header name",
+                ak.header
+            ));
+        }
+    }
+    if let Some(jwt) = &auth.jwt {
+        let has_secret = jwt.secret.as_deref().is_some_and(|s| !s.is_empty());
+        let has_jwks = jwt.jwks_url.as_deref().is_some_and(|s| !s.is_empty());
+        if !has_secret && !has_jwks {
+            errors.push(format!(
+                "{prefix}.jwt: must configure either 'secret' or 'jwks_url'"
+            ));
+        }
+        if has_secret && has_jwks {
+            errors.push(format!(
+                "{prefix}.jwt: cannot set both 'secret' and 'jwks_url'"
+            ));
+        }
+        if let Some(url) = &jwt.jwks_url {
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                errors.push(format!(
+                    "{prefix}.jwt.jwks_url '{url}' must start with http:// or https://"
+                ));
+            } else if url.parse::<Uri>().is_err() {
+                errors.push(format!(
+                    "{prefix}.jwt.jwks_url '{url}' is not a valid URI"
+                ));
+            }
+            if jwt.jwks_refresh_interval.is_zero() {
+                errors.push(format!(
+                    "{prefix}.jwt.jwks_refresh_interval must be greater than 0"
+                ));
+            }
+        }
+        let alg = jwt.algorithm.to_uppercase();
+        if !SUPPORTED_JWT_ALGS.contains(&alg.as_str()) {
+            errors.push(format!(
+                "{prefix}.jwt.algorithm '{}' is unsupported (supported: {})",
+                jwt.algorithm,
+                SUPPORTED_JWT_ALGS.join(", ")
+            ));
+        }
+        if HeaderName::from_bytes(jwt.header.as_bytes()).is_err() {
+            errors.push(format!(
+                "{prefix}.jwt.header '{}' is not a valid header name",
+                jwt.header
+            ));
+        }
+        for hdr in jwt.propagate_claims.values() {
+            if HeaderName::from_bytes(hdr.as_bytes()).is_err() {
+                errors.push(format!(
+                    "{prefix}.jwt.propagate_claims contains invalid header name '{hdr}'"
+                ));
+            }
+        }
+    }
+}

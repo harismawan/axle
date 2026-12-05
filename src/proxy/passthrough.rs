@@ -1,0 +1,276 @@
+use crate::config::compiled::CompiledEndpoint;
+use crate::metrics::Metrics;
+use crate::proxy::aggregate::{read_limited_body, BackendCallError};
+use crate::proxy::client::{is_hop_by_hop_header, UpstreamClient};
+use crate::proxy::{full_body, ProxyBody};
+use bytes::Bytes;
+use http::header::{HeaderMap, HeaderName, HeaderValue, CONNECTION, CONTENT_TYPE, UPGRADE};
+use http::{Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper::upgrade::OnUpgrade;
+use hyper_util::rt::TokioIo;
+use std::sync::atomic::Ordering;
+use tracing::debug;
+
+pub enum PassthroughBody {
+    /// Zero-copy streaming body directly from upstream (preserves HTTP/2 trailers for gRPC & SSE)
+    Stream(ProxyBody),
+    /// Buffered bytes (used when endpoint response caching is enabled)
+    Buffered(Bytes),
+}
+
+pub struct PassthroughResponse {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: PassthroughBody,
+}
+
+#[inline]
+pub fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
+    let has_upgrade_ws = headers
+        .get(UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    let has_conn_upgrade = headers
+        .get(CONNECTION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("upgrade"))
+        });
+    has_upgrade_ws && has_conn_upgrade
+}
+
+#[inline]
+fn strip_hop_by_hop_in_place(headers: &mut HeaderMap, preserve_ws: bool) {
+    // Fast fixed-list removal without scanning/cloning the entire HeaderMap
+    const HOP_HEADERS: &[&str] = &[
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "host",
+        "content-length",
+    ];
+    for name in HOP_HEADERS {
+        headers.remove(*name);
+    }
+    if !preserve_ws {
+        headers.remove(CONNECTION);
+        headers.remove(UPGRADE);
+    }
+}
+
+/// Zero-copy `no-op` proxy fast path:
+/// - Streams upstream frames (including HTTP/2 trailers for gRPC and chunked SSE) without buffering.
+/// - Mutates upstream `HeaderMap` in-place (zero header table clones).
+/// - Uses pre-parsed `Uri` when `url_pattern` has no path params.
+/// - Supports full-duplex WebSocket upgrades via `hyper::upgrade`.
+/// - Supports multi-host retry & failover.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_passthrough(
+    client: &UpstreamClient,
+    metrics: &Metrics,
+    endpoint: &CompiledEndpoint,
+    req_method: &Method,
+    req_headers: &HeaderMap,
+    propagated_headers: &[(HeaderName, HeaderValue)],
+    params: &[(&str, &str)],
+    filtered_query: Option<&str>,
+    req_body: Bytes,
+    client_upgrade: Option<OnUpgrade>,
+    buffer_for_cache: bool,
+    max_body_bytes: usize,
+) -> Result<PassthroughResponse, BackendCallError> {
+    let backend = &endpoint.backends[0];
+
+    if let Some(cb) = &backend.circuit_breaker {
+        if !cb.allow_request() {
+            metrics
+                .circuit_open_rejections
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(BackendCallError {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                message: "upstream circuit breaker is open".into(),
+            });
+        }
+    }
+
+    let is_ws = client_upgrade.is_some() && is_websocket_upgrade(req_headers);
+    let method = backend
+        .method_override
+        .as_ref()
+        .unwrap_or(req_method);
+
+    let start_host_idx = backend.next_host_index();
+    let max_attempts = if !is_ws && backend.can_retry_method(method) {
+        backend.retries + 1
+    } else {
+        1
+    };
+    // Skip redundant inner timer when outer endpoint.timeout already enforces the exact bound
+    let need_inner_timeout = max_attempts > 1 || backend.timeout < endpoint.timeout;
+    let scan_req_headers = is_ws || !endpoint.input_headers.is_none();
+
+    let mut last_err = None;
+
+    for attempt in 0..max_attempts {
+        if attempt > 0 {
+            metrics.backend_retries.fetch_add(1, Ordering::Relaxed);
+            if !backend.retry_backoff.is_zero() {
+                let shift = (attempt - 1).min(5);
+                let delay = backend.retry_backoff.saturating_mul(1u32 << shift);
+                tokio::time::sleep(delay).await;
+            }
+        }
+
+        let target_uri = backend
+            .resolve_uri(start_host_idx, attempt, params, filtered_query)
+            .map_err(|e| BackendCallError {
+                status: StatusCode::BAD_GATEWAY,
+                message: format!("invalid upstream URI: {e}"),
+            })?;
+
+        let mut upstream_req = Request::new(Full::new(req_body.clone()));
+        *upstream_req.method_mut() = method.clone();
+        *upstream_req.uri_mut() = target_uri;
+        let out_hdrs = upstream_req.headers_mut();
+
+        if scan_req_headers {
+            for (name, value) in req_headers {
+                let lower = name.as_str();
+                if is_ws
+                    && (lower == "connection"
+                        || lower == "upgrade"
+                        || lower.starts_with("sec-websocket-"))
+                {
+                    out_hdrs.append(name.clone(), value.clone());
+                    continue;
+                }
+                if !is_hop_by_hop_header(lower) && endpoint.input_headers.allows(name) {
+                    out_hdrs.append(name.clone(), value.clone());
+                }
+            }
+        }
+
+        if !req_body.is_empty() {
+            if let Some(ct) = req_headers.get(CONTENT_TYPE) {
+                out_hdrs.insert(CONTENT_TYPE, ct.clone());
+            }
+        }
+
+        for (name, value) in propagated_headers {
+            out_hdrs.append(name.clone(), value.clone());
+        }
+
+        for (name, value) in &backend.extra_headers {
+            out_hdrs.append(name.clone(), value.clone());
+        }
+
+        metrics.backend_requests.fetch_add(1, Ordering::Relaxed);
+
+        let resp_res = if need_inner_timeout {
+            match tokio::time::timeout(backend.timeout, client.request(upstream_req)).await {
+                Ok(r) => r.map_err(|e| (StatusCode::BAD_GATEWAY, format!("upstream request failed: {e}"))),
+                Err(_) => Err((StatusCode::GATEWAY_TIMEOUT, "upstream request timed out".into())),
+            }
+        } else {
+            client
+                .request(upstream_req)
+                .await
+                .map_err(|e| (StatusCode::BAD_GATEWAY, format!("upstream request failed: {e}")))
+        };
+
+        let mut resp = match resp_res {
+            Ok(r) => r,
+            Err((status, message)) => {
+                metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+                last_err = Some(BackendCallError { status, message });
+                continue;
+            }
+        };
+
+        let status = resp.status();
+
+        if status.is_server_error() && attempt + 1 < max_attempts {
+            metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+            last_err = Some(BackendCallError {
+                status,
+                message: format!("upstream returned status {}", status.as_u16()),
+            });
+            continue;
+        }
+
+        if status.is_server_error() {
+            metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+            if let Some(cb) = &backend.circuit_breaker {
+                cb.record_failure();
+            }
+        } else if let Some(cb) = &backend.circuit_breaker {
+            cb.record_success();
+        }
+
+        // Full-duplex WebSocket tunnel on 101 Switching Protocols
+        if is_ws && status == StatusCode::SWITCHING_PROTOCOLS {
+            let upstream_upgrade = hyper::upgrade::on(&mut resp);
+            let (mut resp_parts, _) = resp.into_parts();
+            strip_hop_by_hop_in_place(&mut resp_parts.headers, true);
+
+            if let Some(client_upg) = client_upgrade {
+                tokio::spawn(async move {
+                    match tokio::try_join!(client_upg, upstream_upgrade) {
+                        Ok((client_upgraded, upstream_upgraded)) => {
+                            let mut client_io = TokioIo::new(client_upgraded);
+                            let mut upstream_io = TokioIo::new(upstream_upgraded);
+                            if let Err(err) =
+                                tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io)
+                                    .await
+                            {
+                                debug!(error = %err, "websocket tunnel closed");
+                            }
+                        }
+                        Err(err) => {
+                            debug!(error = %err, "websocket upgrade handshake failed");
+                        }
+                    }
+                });
+            }
+
+            return Ok(PassthroughResponse {
+                status,
+                headers: resp_parts.headers,
+                body: PassthroughBody::Stream(full_body(Bytes::new())),
+            });
+        }
+
+        let (mut resp_parts, resp_body) = resp.into_parts();
+        strip_hop_by_hop_in_place(&mut resp_parts.headers, false);
+
+        if buffer_for_cache {
+            let body = read_limited_body(resp_body, max_body_bytes).await?;
+            return Ok(PassthroughResponse {
+                status,
+                headers: resp_parts.headers,
+                body: PassthroughBody::Buffered(body),
+            });
+        }
+
+        // True zero-copy streaming (DATA + HTTP/2 TRAILERS passed straight through)
+        return Ok(PassthroughResponse {
+            status,
+            headers: resp_parts.headers,
+            body: PassthroughBody::Stream(resp_body.boxed()),
+        });
+    }
+
+    if let Some(cb) = &backend.circuit_breaker {
+        cb.record_failure();
+    }
+
+    Err(last_err.unwrap_or_else(|| BackendCallError {
+        status: StatusCode::BAD_GATEWAY,
+        message: "upstream request failed".into(),
+    }))
+}
