@@ -3710,3 +3710,144 @@ endpoints:
     let _ = std::fs::remove_file(&cert_path);
     let _ = std::fs::remove_file(&key_path);
 }
+
+#[tokio::test]
+async fn test_group4_fanout_short_circuit_and_large_compression() {
+    let upstream_url = spawn_mock_server(|req| async move {
+        match req.uri().path() {
+            "/fail-fast" => Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .body(Full::new(Bytes::from_static(b"boom")))
+                .unwrap(),
+            "/sleep-long" => {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from_static(br#"{"slow":true}"#)))
+                    .unwrap()
+            }
+            "/healthy-delayed" => {
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+                    .unwrap()
+            }
+            "/large-json" => {
+                let big = serde_json::json!({
+                    "data": "compressible-large-payload-segment-".repeat(3000)
+                });
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from(serde_json::to_vec(&big).unwrap())))
+                    .unwrap()
+            }
+            _ => Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        }
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  compression:
+    enabled: true
+    min_bytes: 256
+    gzip: true
+    brotli: true
+endpoints:
+  - path: "/short-circuit"
+    method: "GET"
+    timeout: "3s"
+    output_encoding: "json"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/fail-fast"
+        group: "a"
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/sleep-long"
+        group: "b"
+  - path: "/fallback-waits"
+    method: "GET"
+    timeout: "2s"
+    output_encoding: "json"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/fail-fast"
+        group: "a"
+        fallback:
+          degraded: true
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/healthy-delayed"
+        group: "b"
+  - path: "/large"
+    method: "GET"
+    output_encoding: "json"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/large-json"
+"#
+    );
+
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let client = reqwest::Client::new();
+
+    // 4b: Fatal backend failure short-circuits immediately instead of waiting for 5s sibling / 3s timeout
+    let t0 = std::time::Instant::now();
+    let r_sc = client
+        .get(format!("{gw_url}/short-circuit"))
+        .send()
+        .await
+        .unwrap();
+    let elapsed = t0.elapsed();
+    assert_eq!(r_sc.status(), 502);
+    assert!(
+        elapsed < std::time::Duration::from_millis(500),
+        "fan-out should short-circuit fast on fatal failure (took {elapsed:?})"
+    );
+
+    // 4b: Backend with fallback does NOT short-circuit healthy sibling
+    let r_fb = client
+        .get(format!("{gw_url}/fallback-waits"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_fb.status(), 200);
+    let body_fb: Value = r_fb.json().await.unwrap();
+    assert_eq!(body_fb["a"]["degraded"], true);
+    assert_eq!(body_fb["b"]["ok"], true);
+
+    // 4a: Large body (> 64 KiB) compressed via spawn_blocking offload path
+    let raw_client = reqwest::Client::builder()
+        .no_gzip()
+        .no_brotli()
+        .build()
+        .unwrap();
+    let r_big = raw_client
+        .get(format!("{gw_url}/large"))
+        .header("Accept-Encoding", "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_big.status(), 200);
+    assert_eq!(
+        r_big.headers().get("content-encoding").and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+    let gz_bytes = r_big.bytes().await.unwrap();
+    let mut dec = flate2::read::GzDecoder::new(gz_bytes.as_ref());
+    let mut out = String::new();
+    std::io::Read::read_to_string(&mut dec, &mut out).unwrap();
+    let parsed: Value = serde_json::from_str(&out).unwrap();
+    assert!(parsed["data"].as_str().unwrap().len() > 64 * 1024);
+
+    let _ = shutdown.send(());
+}

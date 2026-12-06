@@ -189,6 +189,7 @@ Catatan perilaku:
 - Hanya berlaku pada response buffered (`output_encoding: json`, cached response, dll.). Streaming `no-op` dilewatkan apa adanya.
 - Otomatis melewati response yang sudah punya `Content-Encoding` atau bertipe biner (`image/*`, `video/*`, `audio/*`, `application/zip`, `application/gzip`, `application/octet-stream`).
 - Jika hasil kompresi tidak lebih kecil dari ukuran asli, payload asli yang dikirim.
+- Body berukuran >= 64 KiB di-offload ke `tokio::task::spawn_blocking` agar kompresi payload besar tidak memblokir thread async reactor.
 - Menambahkan `Vary: Accept-Encoding` pada setiap response yang memenuhi syarat kompresi (meski client tidak mengirim `Accept-Encoding` atau hasil kompresi tidak lebih kecil), dan menambahkan `Content-Encoding` bila terkompresi.
 - Pada mode `output_encoding: json`, header `Accept-Encoding` client tidak pernah diteruskan ke upstream agar backend selalu mengembalikan JSON mentah yang dapat di-parse/transformasi.
 

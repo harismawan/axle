@@ -698,7 +698,7 @@ async fn dispatch_request(
                 if comp.should_compress(cached.body.len(), &resp_headers) {
                     ensure_vary_accept_encoding(&mut resp_headers);
                     if let Some(enc) = comp.negotiate(&parts.headers) {
-                        if let Some(compressed) = cached.get_or_compress(comp, enc) {
+                        if let Some(compressed) = cached.get_or_compress_async(comp, enc).await {
                             resp_headers.insert(CONTENT_ENCODING, enc.header_value());
                             compressed
                         } else {
@@ -900,12 +900,13 @@ async fn dispatch_request(
                 );
             }
 
-            let out_bytes = maybe_compress(
+            let out_bytes = maybe_compress_async(
                 endpoint.compression.as_ref(),
                 &parts.headers,
                 &mut headers,
                 body,
-            );
+            )
+            .await;
             let resp_body = if is_head {
                 headers.insert(CONTENT_LENGTH, HeaderValue::from(out_bytes.len()));
                 full_body(Bytes::new())
@@ -921,14 +922,14 @@ async fn dispatch_request(
 }
 
 #[inline]
-fn maybe_compress(
+async fn maybe_compress_async(
     compression: Option<&CompiledCompression>,
     req_headers: &HeaderMap,
     resp_headers: &mut HeaderMap,
     body: Bytes,
 ) -> Bytes {
     match compression {
-        Some(comp) => comp.compress_body(req_headers, resp_headers, body),
+        Some(comp) => comp.compress_body_async(req_headers, resp_headers, body).await,
         None => body,
     }
 }

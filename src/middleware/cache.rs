@@ -1,4 +1,6 @@
-use crate::middleware::compression::{CompiledCompression, Encoding};
+use crate::middleware::compression::{
+    CompiledCompression, Encoding, COMPRESS_OFFLOAD_THRESHOLD,
+};
 use bytes::Bytes;
 use dashmap::DashMap;
 use http::header::HeaderMap;
@@ -48,6 +50,33 @@ impl CachedResponse {
             compressed
         })
         .clone()
+    }
+
+    /// Async variant of `get_or_compress` that offloads compression to `spawn_blocking`
+    /// when the uncached compressed variant is >= `COMPRESS_OFFLOAD_THRESHOLD` (64 KiB).
+    pub async fn get_or_compress_async(
+        &self,
+        comp: &CompiledCompression,
+        enc: Encoding,
+    ) -> Option<Bytes> {
+        let slot = match enc {
+            Encoding::Gzip => &self.gzip_body,
+            Encoding::Brotli => &self.br_body,
+        };
+        if let Some(existing) = slot.get() {
+            return existing.clone();
+        }
+        if self.body.len() < COMPRESS_OFFLOAD_THRESHOLD {
+            return self.get_or_compress(comp, enc);
+        }
+        let compressed = CompiledCompression::compress_bytes_async(enc, self.body.clone()).await;
+        if slot.set(compressed).is_ok() {
+            if let Some(Some(b)) = slot.get() {
+                self.extra_bytes.fetch_add(b.len(), Ordering::Relaxed);
+                self.cache_bytes.fetch_add(b.len(), Ordering::Relaxed);
+            }
+        }
+        slot.get().cloned().flatten()
     }
 }
 
