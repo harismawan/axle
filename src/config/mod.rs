@@ -317,6 +317,14 @@ pub struct RateLimitConfig {
     /// "global" (shared across all callers) or "ip" (per client IP)
     #[serde(default)]
     pub strategy: RateLimitStrategy,
+    /// Multiplier applied to per_second and burst for the shared per-IP overflow bucket
+    /// when the per-IP table is saturated (default: 10, must be >= 1)
+    #[serde(default = "default_overflow_multiplier")]
+    pub overflow_multiplier: u32,
+}
+
+fn default_overflow_multiplier() -> u32 {
+    10
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]

@@ -246,13 +246,14 @@ cors:
 
 ## 7. `rate_limit`
 
-Stateless in-memory rate limiter. `strategy: global` uses a lock-free atomic GCRA (Generic Cell Rate Algorithm) bucket with the same sustained `per_second` and `burst` semantics as a token bucket. For `strategy: ip`, buckets are stored in a sharded `DashMap` with a hard cap of `100,000` buckets: IPv6 clients are keyed by their `/64` prefix (IPv4-mapped IPv6 addresses normalize to IPv4), stale buckets (>60s idle) are swept at most once per second, and when all buckets are active and full, unknown IPs are routed through a lock-free shared overflow bucket so memory stays strictly bounded without locking out new callers.
+Stateless in-memory rate limiter. `strategy: global` uses a lock-free atomic GCRA (Generic Cell Rate Algorithm) bucket with the same sustained `per_second` and `burst` semantics as a token bucket. For `strategy: ip`, buckets are stored in a sharded `DashMap` with a hard cap of `100,000` buckets: IPv6 clients are keyed by their `/64` prefix (IPv4-mapped IPv6 addresses normalize to IPv4), stale buckets (>60s idle) are swept at most once per second, and when all buckets are active and full, unknown IPs are routed through a lock-free shared overflow bucket scaled by `overflow_multiplier` (`per_second * overflow_multiplier`, `burst * overflow_multiplier`) while emitting a rate-limited `WARN` log (at most once every 10 seconds). Trade-off: a higher `overflow_multiplier` preserves headroom for legitimate new callers during an IP/prefix spray without growing memory, while granting a proportionally larger shared cap to overflow traffic.
 
 ```yaml
 rate_limit:
   per_second: 100
   burst: 200
   strategy: "ip"
+  overflow_multiplier: 10
 ```
 
 | Field | Type | Default | Description |
@@ -260,7 +261,8 @@ rate_limit:
 | `disabled` | `bool` | `false` | Set `true` at the endpoint level to disable global rate limiting for that endpoint. |
 | `per_second` | `f64` | Required (unless `disabled: true`) | Token refill rate per second (must be finite and `> 0`). |
 | `burst` | `u32` | `max(1, ceil(per_second))` | Maximum burst capacity. Must be `>= 1` if set. |
-| `strategy` | `"global" \| "ip"` | `"global"` | `"global"` = one shared bucket across all callers; `"ip"` = one bucket per client IP (honoring `server.trusted_proxies`). |
+| `strategy` | `"global" \| "ip"` | `"global"` | `"global"` = one shared lock-free GCRA bucket across all callers; `"ip"` = one bucket per client IP (honoring `server.trusted_proxies`). |
+| `overflow_multiplier` | `u32` | `10` | Scales `per_second` and `burst` for the shared per-IP overflow bucket when the `100,000`-entry IP table is saturated. Must be `>= 1`. |
 
 Rate-limited requests receive `429 Too Many Requests` and increment `axle_rate_limited_total`.
 

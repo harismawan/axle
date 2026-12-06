@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 const MAX_IP_BUCKETS: usize = 100_000;
 const SWEEP_INTERVAL_MS: u64 = 1_000;
 const STALE_BUCKET_SECS: u64 = 60;
+const OVERFLOW_WARN_INTERVAL_MS: u64 = 10_000;
 
 /// Bucket key for per-IP rate limiting.
 /// IPv6 clients are grouped by their /64 network prefix (IPv4-mapped IPv6 normalizes to IPv4).
@@ -126,9 +127,15 @@ enum RateLimiterInner {
         stale_after: Duration,
         epoch: Instant,
         last_sweep_ms: AtomicU64,
+        overflow_multiplier: u32,
+        overflow_warn_interval_ms: u64,
+        last_overflow_warn_ms: AtomicU64,
+        #[cfg(test)]
+        overflow_warn_count: AtomicU64,
         buckets: DashMap<IpBucketKey, BucketState>,
         /// Lock-free shared overflow bucket used when `buckets` is saturated at `max_buckets`,
-        /// preventing new legitimate clients from being locked out while keeping memory strictly bounded.
+        /// scaled by `overflow_multiplier` to preserve headroom for legitimate new callers while
+        /// keeping memory strictly bounded.
         overflow: AtomicGcraBucket,
     },
 }
@@ -140,6 +147,7 @@ impl RateLimiter {
             MAX_IP_BUCKETS,
             SWEEP_INTERVAL_MS,
             Duration::from_secs(STALE_BUCKET_SECS),
+            OVERFLOW_WARN_INTERVAL_MS,
         )
     }
 
@@ -148,6 +156,7 @@ impl RateLimiter {
         max_buckets: usize,
         sweep_interval_ms: u64,
         stale_after: Duration,
+        overflow_warn_interval_ms: u64,
     ) -> Self {
         let rate = cfg.per_second;
         let burst = cfg
@@ -156,6 +165,7 @@ impl RateLimiter {
             .unwrap_or_else(|| rate.ceil().max(1.0) as u64)
             .max(1);
         let capacity = burst as f64;
+        let overflow_multiplier = cfg.overflow_multiplier.max(1);
         let now = Instant::now();
 
         let inner = match cfg.strategy {
@@ -170,8 +180,17 @@ impl RateLimiter {
                 stale_after,
                 epoch: now,
                 last_sweep_ms: AtomicU64::new(0),
+                overflow_multiplier,
+                overflow_warn_interval_ms: overflow_warn_interval_ms.max(1),
+                last_overflow_warn_ms: AtomicU64::new(0),
+                #[cfg(test)]
+                overflow_warn_count: AtomicU64::new(0),
                 buckets: DashMap::with_capacity(max_buckets.min(1024)),
-                overflow: AtomicGcraBucket::new(rate, burst, now),
+                overflow: AtomicGcraBucket::new(
+                    rate * overflow_multiplier as f64,
+                    burst.saturating_mul(overflow_multiplier as u64),
+                    now,
+                ),
             },
         };
         Self(inner)
@@ -195,6 +214,11 @@ impl RateLimiter {
                 stale_after,
                 epoch,
                 last_sweep_ms,
+                overflow_multiplier,
+                overflow_warn_interval_ms,
+                last_overflow_warn_ms,
+                #[cfg(test)]
+                overflow_warn_count,
                 buckets,
                 overflow,
             } => {
@@ -219,6 +243,27 @@ impl RateLimiter {
                     }
 
                     if buckets.len() >= *max_buckets {
+                        let warn_ts = now_ms.saturating_add(1);
+                        let last_warn = last_overflow_warn_ms.load(Ordering::Acquire);
+                        if (last_warn == 0
+                            || warn_ts.saturating_sub(last_warn) >= *overflow_warn_interval_ms)
+                            && last_overflow_warn_ms
+                                .compare_exchange(
+                                    last_warn,
+                                    warn_ts,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                )
+                                .is_ok()
+                        {
+                            #[cfg(test)]
+                            overflow_warn_count.fetch_add(1, Ordering::Relaxed);
+                            tracing::warn!(
+                                max_buckets = *max_buckets,
+                                overflow_multiplier = *overflow_multiplier,
+                                "per-IP rate limiter table saturated; routing unknown IPs to shared overflow bucket"
+                            );
+                        }
                         return overflow.try_acquire(now);
                     }
                 }
@@ -238,6 +283,17 @@ impl RateLimiter {
             RateLimiterInner::PerIp { buckets, .. } => buckets.len(),
         }
     }
+
+    #[cfg(test)]
+    fn overflow_warn_count(&self) -> u64 {
+        match &self.0 {
+            RateLimiterInner::Global(_) => 0,
+            RateLimiterInner::PerIp {
+                overflow_warn_count,
+                ..
+            } => overflow_warn_count.load(Ordering::Relaxed),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -251,6 +307,7 @@ mod tests {
             per_second,
             burst: Some(burst),
             strategy: RateLimitStrategy::Ip,
+            overflow_multiplier: 1,
         }
     }
 
@@ -286,6 +343,7 @@ mod tests {
             3,
             20,
             Duration::from_millis(30),
+            OVERFLOW_WARN_INTERVAL_MS,
         );
 
         let a: IpAddr = "10.0.0.1".parse().unwrap();
@@ -316,12 +374,58 @@ mod tests {
     }
 
     #[test]
+    fn overflow_multiplier_scales_shared_bucket_and_rate_limits_warning() {
+        let cfg = RateLimitConfig {
+            disabled: false,
+            per_second: 10.0,
+            burst: Some(2),
+            strategy: RateLimitStrategy::Ip,
+            overflow_multiplier: 5,
+        };
+        let rl = RateLimiter::from_config_with_limits(
+            &cfg,
+            2,
+            10_000,
+            Duration::from_secs(60),
+            50,
+        );
+
+        // Fill tracked table to max_buckets = 2
+        assert!(rl.check("10.0.0.1".parse().unwrap()));
+        assert!(rl.check("10.0.0.2".parse().unwrap()));
+        assert_eq!(rl.bucket_count(), 2);
+        assert_eq!(rl.overflow_warn_count(), 0);
+
+        // Overflow bucket has burst = 2 * 5 = 10, rate = 10 * 5 = 50 req/s (20ms/req)
+        let overflow_ip: IpAddr = "10.0.0.99".parse().unwrap();
+        for i in 0..10 {
+            assert!(
+                rl.check(overflow_ip),
+                "expected overflow request {i} to be admitted under 5x multiplier"
+            );
+        }
+        assert!(
+            !rl.check(overflow_ip),
+            "11th immediate overflow request must be rejected"
+        );
+        // Warning is rate-limited to once per interval despite 11 overflow requests
+        assert_eq!(rl.overflow_warn_count(), 1);
+
+        // Wait past the 50ms warn interval (which also refills ~2.5 tokens at 50 req/s)
+        std::thread::sleep(Duration::from_millis(65));
+        assert!(rl.check(overflow_ip));
+        assert!(rl.check(overflow_ip));
+        assert_eq!(rl.overflow_warn_count(), 2);
+    }
+
+    #[test]
     fn global_gcra_matches_token_bucket_burst_and_sustained_rate() {
         let cfg = RateLimitConfig {
             disabled: false,
             per_second: 50.0, // 20ms per token
             burst: Some(4),
             strategy: RateLimitStrategy::Global,
+            overflow_multiplier: 10,
         };
         let rl = RateLimiter::from_config(&cfg);
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
@@ -358,6 +462,7 @@ mod tests {
             per_second: rate,
             burst: Some(burst),
             strategy: RateLimitStrategy::Global,
+            overflow_multiplier: 10,
         };
         let rl = Arc::new(RateLimiter::from_config(&cfg));
         let admitted = Arc::new(AtomicUsize::new(0));
