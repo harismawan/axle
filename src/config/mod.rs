@@ -522,6 +522,9 @@ pub struct BackendConfig {
     /// Optional per-backend circuit breaker
     #[serde(default)]
     pub circuit_breaker: Option<CircuitBreakerConfig>,
+    /// Use prior-knowledge HTTP/2 (h2c for http:// upstreams, HTTP/2-only for https://)
+    #[serde(default)]
+    pub http2_only: bool,
 }
 
 fn default_retry_backoff() -> Duration {

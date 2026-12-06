@@ -110,6 +110,7 @@ See [USAGE.md](./USAGE.md) for the complete reference of every configuration opt
 | `backends[].on_error` | `fail` (default) or `ignore` (partial response degradation) |
 | `backends[].fallback` | Static JSON value returned when this backend fails |
 | `backends[].circuit_breaker` | Per-backend lock-free circuit breaker (`max_errors`, `timeout`) |
+| `backends[].http2_only` | Enable prior-knowledge HTTP/2 (h2c on `http://` upstreams, HTTP/2-only on `https://`) for gRPC/HTTP/2 backends |
 
 ## Tests & Local Benchmark
 

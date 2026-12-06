@@ -152,6 +152,16 @@ pub type UpstreamClient = Client<HttpsConnector<HttpConnector>, UpstreamBody>;
 static INIT_CRYPTO: Once = Once::new();
 
 pub fn build_upstream_client(cfg: &ServerConfig) -> UpstreamClient {
+    build_upstream_client_inner(cfg, false)
+}
+
+/// Build an upstream client configured for prior-knowledge HTTP/2 (supports h2c on `http://`
+/// upstreams as well as HTTP/2-only over `https://`).
+pub fn build_upstream_client_h2c(cfg: &ServerConfig) -> UpstreamClient {
+    build_upstream_client_inner(cfg, true)
+}
+
+fn build_upstream_client_inner(cfg: &ServerConfig, http2_only: bool) -> UpstreamClient {
     #[allow(deprecated)]
     INIT_CRYPTO.call_once(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -169,10 +179,14 @@ pub fn build_upstream_client(cfg: &ServerConfig) -> UpstreamClient {
         .enable_http2()
         .wrap_connector(http);
 
-    Client::builder(TokioExecutor::new())
+    let mut builder = Client::builder(TokioExecutor::new());
+    builder
         .pool_max_idle_per_host(cfg.pool_max_idle_per_host)
-        .pool_idle_timeout(cfg.pool_idle_timeout)
-        .build(https)
+        .pool_idle_timeout(cfg.pool_idle_timeout);
+    if http2_only {
+        builder.http2_only(true);
+    }
+    builder.build(https)
 }
 
 /// Hop-by-hop headers defined by RFC 7230 that must not be forwarded by a proxy.

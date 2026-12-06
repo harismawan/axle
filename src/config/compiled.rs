@@ -398,6 +398,7 @@ pub struct CompiledBackend {
     pub retry_backoff: Duration,
     pub retry_non_idempotent: bool,
     pub circuit_breaker: Option<CircuitBreaker>,
+    pub http2_only: bool,
 }
 
 impl CompiledBackend {
@@ -488,6 +489,7 @@ impl CompiledBackend {
             retry_backoff: cfg.retry_backoff,
             retry_non_idempotent: cfg.retry_non_idempotent,
             circuit_breaker: cfg.circuit_breaker.as_ref().map(CircuitBreaker::from_config),
+            http2_only: cfg.http2_only,
         })
     }
 

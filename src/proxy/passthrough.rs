@@ -7,7 +7,7 @@ use crate::proxy::client::{
 };
 use crate::proxy::{full_body, ProxyBody};
 use bytes::Bytes;
-use http::header::{HeaderMap, HeaderName, HeaderValue, CONNECTION, CONTENT_TYPE, UPGRADE};
+use http::header::{HeaderMap, HeaderName, HeaderValue, CONNECTION, CONTENT_TYPE, TE, UPGRADE};
 use http::{Method, Request, StatusCode};
 use hyper::body::Incoming;
 use hyper::upgrade::OnUpgrade;
@@ -243,6 +243,20 @@ pub async fn execute_passthrough(
         if is_streamed {
             if let Some(ct) = req_headers.get(CONTENT_TYPE) {
                 out_hdrs.insert(CONTENT_TYPE, ct.clone());
+            }
+        }
+
+        // RFC 9113 §8.2.2 / gRPC: forward `TE: trailers` ONLY when every TE value is exactly
+        // "trailers" (strip all other TE values as hop-by-hop).
+        if req_headers.contains_key(TE)
+            && (backend.http2_only || endpoint.input_headers.allows(&TE))
+        {
+            let only_trailers = req_headers
+                .get_all(TE)
+                .iter()
+                .all(|v| v.to_str().is_ok_and(|s| s.trim().eq_ignore_ascii_case("trailers")));
+            if only_trailers {
+                out_hdrs.insert(TE, HeaderValue::from_static("trailers"));
             }
         }
 

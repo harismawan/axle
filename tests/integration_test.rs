@@ -4330,3 +4330,277 @@ endpoints:
 
     let _ = shutdown.send(());
 }
+
+struct MpscFrameBody {
+    rx: tokio::sync::mpsc::UnboundedReceiver<hyper::body::Frame<Bytes>>,
+}
+
+impl hyper::body::Body for MpscFrameBody {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        match self.rx.poll_recv(cx) {
+            std::task::Poll::Ready(Some(frame)) => std::task::Poll::Ready(Some(Ok(frame))),
+            std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_item1_grpc_bidi_and_client_streaming_over_h2c() {
+    use http_body_util::BodyExt as _;
+    use hyper::body::Frame;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+
+    // Spawn a real HTTP/2-only (h2c) mock gRPC server
+    let h2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h2_addr = h2_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = h2_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = hyper::service::service_fn(|req: hyper::Request<hyper::body::Incoming>| async move {
+                    let path = req.uri().path().to_string();
+                    let te_header = req
+                        .headers()
+                        .get("te")
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.to_string());
+
+                    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Frame<Bytes>>();
+
+                    match path.as_str() {
+                        "/grpc.Echo/Bidi" => {
+                            let mut in_body = req.into_body();
+                            tokio::spawn(async move {
+                                let mut seen_req_trailer = String::new();
+                                while let Some(Ok(frame)) = in_body.frame().await {
+                                    if let Some(data) = frame.data_ref() {
+                                        let mut echoed = Vec::with_capacity(5 + data.len());
+                                        echoed.extend_from_slice(b"echo:");
+                                        echoed.extend_from_slice(data);
+                                        let _ = tx.send(Frame::data(Bytes::from(echoed)));
+                                    } else if let Some(tr) = frame.trailers_ref() {
+                                        if let Some(v) = tr.get("x-req-trailer").and_then(|v| v.to_str().ok()) {
+                                            seen_req_trailer = v.to_string();
+                                        }
+                                    }
+                                }
+                                let mut resp_tr = http::HeaderMap::new();
+                                resp_tr.insert("grpc-status", http::HeaderValue::from_static("0"));
+                                if let Ok(hv) = http::HeaderValue::from_str(&seen_req_trailer) {
+                                    resp_tr.insert("x-echoed-trailer", hv);
+                                }
+                                if let Some(te) = te_header {
+                                    if let Ok(hv) = http::HeaderValue::from_str(&te) {
+                                        resp_tr.insert("x-saw-te", hv);
+                                    }
+                                }
+                                let _ = tx.send(Frame::trailers(resp_tr));
+                            });
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_TYPE, "application/grpc")
+                                    .body(MpscFrameBody { rx })
+                                    .unwrap(),
+                            )
+                        }
+                        "/grpc.Echo/ClientStream" => {
+                            let mut in_body = req.into_body();
+                            let mut parts = Vec::new();
+                            let mut cs_trailer = String::new();
+                            while let Some(Ok(frame)) = in_body.frame().await {
+                                if let Some(data) = frame.data_ref() {
+                                    parts.push(String::from_utf8_lossy(data).to_string());
+                                } else if let Some(tr) = frame.trailers_ref() {
+                                    if let Some(v) = tr.get("x-cs-trailer").and_then(|v| v.to_str().ok()) {
+                                        cs_trailer = v.to_string();
+                                    }
+                                }
+                            }
+                            let summary = format!(
+                                "{}|tr={}|te={}",
+                                parts.join(","),
+                                cs_trailer,
+                                te_header.as_deref().unwrap_or("none")
+                            );
+                            let _ = tx.send(Frame::data(Bytes::from(summary)));
+                            let mut resp_tr = http::HeaderMap::new();
+                            resp_tr.insert("grpc-status", http::HeaderValue::from_static("0"));
+                            let _ = tx.send(Frame::trailers(resp_tr));
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_TYPE, "application/grpc")
+                                    .body(MpscFrameBody { rx })
+                                    .unwrap(),
+                            )
+                        }
+                        _ => {
+                            let body_str = te_header.unwrap_or_else(|| "none".to_string());
+                            let _ = tx.send(Frame::data(Bytes::from(body_str)));
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(MpscFrameBody { rx })
+                                    .unwrap(),
+                            )
+                        }
+                    }
+                });
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+endpoints:
+  - path: "/{{*rest}}"
+    method: "ANY"
+    timeout: "5s"
+    output_encoding: "no-op"
+    input_headers: ["*"]
+    backends:
+      - hosts: ["http://{h2_addr}"]
+        url_pattern: "/{{rest}}"
+        http2_only: true
+"#
+    );
+
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let gw_addr = gw_url.strip_prefix("http://").unwrap();
+
+    // Connect an HTTP/2 (h2c) client directly to Axle
+    let tcp = TcpStream::connect(gw_addr).await.unwrap();
+    let (mut sender, h2_conn) = hyper::client::conn::http2::handshake(
+        TokioExecutor::new(),
+        TokioIo::new(tcp),
+    )
+    .await
+    .unwrap();
+    tokio::spawn(async move {
+        let _ = h2_conn.await;
+    });
+
+    // (a) Bidi gRPC streaming: verify frames are echoed incrementally BEFORE client finishes!
+    let (req_tx, req_rx) = tokio::sync::mpsc::unbounded_channel::<Frame<Bytes>>();
+    let bidi_req = hyper::Request::builder()
+        .method("POST")
+        .uri("/grpc.Echo/Bidi")
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .body(MpscFrameBody { rx: req_rx })
+        .unwrap();
+
+    let mut bidi_resp = sender.send_request(bidi_req).await.unwrap();
+    assert_eq!(bidi_resp.status(), StatusCode::OK);
+
+    // Send frame 1 and verify echo arrives BEFORE sending frame 2
+    req_tx.send(Frame::data(Bytes::from_static(b"msg-1"))).unwrap();
+    let f1 = tokio::time::timeout(std::time::Duration::from_secs(2), bidi_resp.frame())
+        .await
+        .expect("bidi frame 1 must arrive incrementally before client finishes")
+        .unwrap()
+        .unwrap();
+    assert_eq!(f1.into_data().unwrap(), Bytes::from_static(b"echo:msg-1"));
+
+    // Send frame 2 and verify echo arrives BEFORE closing request stream
+    req_tx.send(Frame::data(Bytes::from_static(b"msg-2"))).unwrap();
+    let f2 = tokio::time::timeout(std::time::Duration::from_secs(2), bidi_resp.frame())
+        .await
+        .expect("bidi frame 2 must arrive incrementally")
+        .unwrap()
+        .unwrap();
+    assert_eq!(f2.into_data().unwrap(), Bytes::from_static(b"echo:msg-2"));
+
+    // Send request trailer and finish client stream
+    let mut req_tr = http::HeaderMap::new();
+    req_tr.insert("x-req-trailer", http::HeaderValue::from_static("bidi-ok"));
+    req_tx.send(Frame::trailers(req_tr)).unwrap();
+    drop(req_tx);
+
+    // Receive response trailers including grpc-status and echoed request trailer
+    let f_tr = tokio::time::timeout(std::time::Duration::from_secs(2), bidi_resp.frame())
+        .await
+        .expect("bidi response trailers must arrive")
+        .unwrap()
+        .unwrap();
+    let tr = f_tr.into_trailers().expect("expected response trailers frame");
+    assert_eq!(tr.get("grpc-status").unwrap(), "0");
+    assert_eq!(tr.get("x-echoed-trailer").unwrap(), "bidi-ok");
+    assert_eq!(tr.get("x-saw-te").unwrap(), "trailers");
+
+    // (b) Client-streaming gRPC over h2c with request trailers + response grpc-status trailer
+    let (cs_tx, cs_rx) = tokio::sync::mpsc::unbounded_channel::<Frame<Bytes>>();
+    let cs_req = hyper::Request::builder()
+        .method("POST")
+        .uri("/grpc.Echo/ClientStream")
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .body(MpscFrameBody { rx: cs_rx })
+        .unwrap();
+    let cs_fut = sender.send_request(cs_req);
+    cs_tx.send(Frame::data(Bytes::from_static(b"a"))).unwrap();
+    cs_tx.send(Frame::data(Bytes::from_static(b"b"))).unwrap();
+    let mut cs_tr = http::HeaderMap::new();
+    cs_tr.insert("x-cs-trailer", http::HeaderValue::from_static("fin"));
+    cs_tx.send(Frame::trailers(cs_tr)).unwrap();
+    drop(cs_tx);
+
+    let mut cs_resp = cs_fut.await.unwrap();
+    assert_eq!(cs_resp.status(), StatusCode::OK);
+    let mut cs_data = Vec::new();
+    let mut cs_grpc_status = None;
+    while let Some(Ok(frame)) = cs_resp.frame().await {
+        if let Some(d) = frame.data_ref() {
+            cs_data.extend_from_slice(d);
+        } else if let Some(t) = frame.trailers_ref() {
+            cs_grpc_status = t.get("grpc-status").and_then(|v| v.to_str().ok()).map(String::from);
+        }
+    }
+    assert_eq!(String::from_utf8(cs_data).unwrap(), "a,b|tr=fin|te=trailers");
+    assert_eq!(cs_grpc_status.as_deref(), Some("0"));
+
+    // (c) Non-"trailers" TE values must be stripped (even over HTTP/1.1 with input_headers: ["*"])
+    let http1_client = reqwest::Client::new();
+    let r_bad_te = http1_client
+        .get(format!("{gw_url}/grpc.Echo/CheckTe"))
+        .header("TE", "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bad_te.text().await.unwrap(), "none");
+
+    let r_mixed_te = http1_client
+        .get(format!("{gw_url}/grpc.Echo/CheckTe"))
+        .header("TE", "deflate, trailers")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_mixed_te.text().await.unwrap(), "none");
+
+    let r_ok_te = http1_client
+        .get(format!("{gw_url}/grpc.Echo/CheckTe"))
+        .header("TE", "trailers")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ok_te.text().await.unwrap(), "trailers");
+
+    let _ = shutdown.send(());
+}

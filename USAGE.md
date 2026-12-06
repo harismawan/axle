@@ -387,7 +387,7 @@ Menggunakan radix-tree router `matchit`:
   - Mendukung `group`, `on_error: ignore`, `fallback`, dan response compression.
 - **`no-op` (zero-copy streaming pass-through)**:
   - Wajib memiliki tepat **1 backend**.
-  - Melewati parsing/serialisasi JSON sepenuhnya; meneruskan **request body maupun response body** secara **streaming chunk-by-chunk** tanpa buffering (sambil membatasi `max_body_bytes` secara inkremental dan mengembalikan `413` bila terlampaui sebelum response dimulai), termasuk HTTP/2 trailers untuk **gRPC** dan **SSE**.
+  - Melewati parsing/serialisasi JSON sepenuhnya; meneruskan **request body maupun response body** secara **streaming chunk-by-chunk** tanpa buffering (sambil membatasi `max_body_bytes` secara inkremental dan mengembalikan `413` bila terlampaui sebelum response dimulai), termasuk request/response HTTP/2 trailers dan header `te: trailers` untuk **gRPC** (unary, client-streaming, server-streaming, & bidi, termasuk h2c via `backends[].http2_only: true`) serta **SSE**.
   - Mendukung full-duplex **WebSocket upgrade** (`Connection: Upgrade`, `Upgrade: websocket` -> `101 Switching Protocols`).
   - Retry pada mode `no-op` hanya berlaku ketika request body tidak di-stream (mis. `GET`/`HEAD` atau body kosong).
   - Jika `cache_ttl` diaktifkan pada endpoint `no-op`, response di-buffer untuk disimpan ke cache.
@@ -434,6 +434,7 @@ Menggunakan radix-tree router `matchit`:
 | `retry_backoff` | `duration` | Tidak | `"50ms"` | Jeda dasar antar retry dengan exponential backoff (`retry_backoff * 2^(attempt-1)`, cap `2^5`). Set `"0ms"` untuk failover instan ke host lain. |
 | `retry_non_idempotent` | `bool` | Tidak | `false` | Default hanya method idempotent (`GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`) yang di-retry. Set `true` untuk mengizinkan retry pada `POST`/`PATCH`. |
 | `circuit_breaker` | `CircuitBreakerConfig` | Tidak | `null` | Circuit breaker lock-free per backend. |
+| `http2_only` | `bool` | Tidak | `false` | Memaksa koneksi upstream memakai prior-knowledge HTTP/2 (mendukung h2c ke upstream `http://` maupun HTTP/2-only ke `https://`, cocok untuk gRPC). Header `te: trailers` diteruskan otomatis, sedangkan nilai `te` lain dihapus. |
 
 ### 10.1 Urutan Pipeline Transformasi JSON
 

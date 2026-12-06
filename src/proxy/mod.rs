@@ -109,6 +109,7 @@ pub struct GatewayState {
     pub config: CompiledGateway,
     pub router: Router,
     pub client: UpstreamClient,
+    pub h2_client: UpstreamClient,
     pub metrics: Arc<Metrics>,
 }
 
@@ -126,10 +127,12 @@ impl GatewayState {
         let compiled = CompiledGateway::compile(cfg, &metrics)?;
         let router = Router::build(&compiled.endpoints)?;
         let client = client::build_upstream_client(&compiled.server);
+        let h2_client = client::build_upstream_client_h2c(&compiled.server);
         Ok(Self {
             config: compiled,
             router,
             client,
+            h2_client,
             metrics,
         })
     }
@@ -820,8 +823,13 @@ async fn dispatch_request(
     let exec_result = tokio::time::timeout_at(outer_safety_deadline, async {
         match prepared_body {
             PreparedReqBody::Passthrough(req_body) => {
+                let upstream_client = if endpoint.backends[0].http2_only {
+                    &state.h2_client
+                } else {
+                    &state.client
+                };
                 let res = execute_passthrough(
-                    &state.client,
+                    upstream_client,
                     &state.metrics,
                     endpoint,
                     upstream_method,
@@ -858,6 +866,7 @@ async fn dispatch_request(
             PreparedReqBody::Buffered(req_body) => {
                 let res = execute_aggregate(
                     &state.client,
+                    &state.h2_client,
                     &state.metrics,
                     endpoint,
                     upstream_method,
