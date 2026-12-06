@@ -44,6 +44,18 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         errors.push("server.tls_handshake_timeout must be greater than 0".into());
     }
 
+    if cfg.server.http2_keep_alive_interval.is_zero() {
+        errors.push("server.http2_keep_alive_interval must be greater than 0".into());
+    }
+
+    if cfg.server.http2_keep_alive_timeout.is_zero() {
+        errors.push("server.http2_keep_alive_timeout must be greater than 0".into());
+    }
+
+    if cfg.server.idle_timeout.is_zero() {
+        errors.push("server.idle_timeout must be greater than 0".into());
+    }
+
     if cfg.server.max_connections == 0 {
         errors.push("server.max_connections must be >= 1".into());
     }

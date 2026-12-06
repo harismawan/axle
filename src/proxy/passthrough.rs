@@ -284,7 +284,9 @@ pub async fn execute_passthrough(
         strip_hop_by_hop_in_place(&mut resp_parts.headers, false);
 
         if buffer_for_cache {
-            let body = read_limited_body(resp_body, max_body_bytes).await?;
+            let body = read_limited_body(resp_body, max_body_bytes)
+                .await
+                .map_err(|e| e.into_call_error())?;
             return Ok(PassthroughResponse {
                 status,
                 headers: resp_parts.headers,

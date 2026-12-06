@@ -2024,7 +2024,7 @@ endpoints:
     let resp_tls: Value = https_client
         .get(format!("https://{addr}/echo"))
         .header("X-Forwarded-For", "203.0.113.5")
-        .header("X-Forwarded-Proto", "http")
+        .header("X-Forwarded-Proto", "invalid-proto")
         .header("Forwarded", "for=9.9.9.9")
         .send()
         .await
@@ -2129,13 +2129,20 @@ endpoints:
             timeout: std::time::Duration::from_millis(80),
         },
     );
-    // Dropping permit without recording outcome trips the breaker
+    // Dropping a CLOSED permit without outcome (e.g. client disconnect) must NOT trip breaker
     {
         let _permit = cb.acquire().expect("closed allows acquire");
     }
-    assert!(cb.is_open(), "dropping permit must record failure and trip open");
+    assert!(
+        !cb.is_open(),
+        "dropping CLOSED permit must not trip circuit breaker"
+    );
 
-    // Wait for HALF_OPEN, acquire probe, then drop without outcome -> must go back to OPEN
+    // Explicit failure trips breaker OPEN
+    cb.acquire().expect("closed allows acquire").record_failure();
+    assert!(cb.is_open(), "explicit failure must trip breaker open");
+
+    // Wait for HALF_OPEN, acquire probe, then drop without outcome -> must return to OPEN
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     {
         let _probe = cb.acquire().expect("half-open probe allowed after timeout");
@@ -2317,4 +2324,546 @@ endpoints:
     let _ = shutdown.send(());
     let _ = std::fs::remove_file(cert_path);
     let _ = std::fs::remove_file(key_path);
+}
+
+/// Regression test for Review Fix 1: client disconnects while upstream is still processing
+/// must never increment circuit breaker failures or trip the breaker OPEN.
+#[tokio::test]
+async fn test_regression_client_disconnect_does_not_trip_breaker() {
+    let slow_mode = Arc::new(AtomicUsize::new(1));
+    let sm = Arc::clone(&slow_mode);
+    let upstream_url = spawn_mock_server(move |_req| {
+        let sm = Arc::clone(&sm);
+        async move {
+            if sm.load(Ordering::Relaxed) == 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            }
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(b"{\"healthy\":true}")))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+endpoints:
+  - path: "/slow-healthy"
+    method: "GET"
+    timeout: "3s"
+    output_encoding: "json"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/data"
+        circuit_breaker:
+          max_errors: 2
+          timeout: "5s"
+"#
+    );
+
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let gw_addr = gw_url.strip_prefix("http://").unwrap();
+
+    // Send 3 requests and abruptly drop client sockets after 60ms while backend is sleeping
+    for _ in 0..3 {
+        let mut s = TcpStream::connect(gw_addr).await.unwrap();
+        let req = format!("GET /slow-healthy HTTP/1.1\r\nHost: {gw_addr}\r\nConnection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        drop(s);
+    }
+
+    // Give server tasks a moment to observe client disconnects and drop service futures
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    // Healthy backend must still be reachable (breaker must NOT be OPEN / 503)
+    slow_mode.store(0, Ordering::Relaxed);
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(format!("{gw_url}/slow-healthy"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "client disconnects must not open the circuit breaker");
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["healthy"], true);
+
+    let _ = shutdown.send(());
+}
+
+/// Regression test for Review Fix 2: idle TCP sockets that never send a byte and idle HTTP/2
+/// connections with no active streams must be closed within timeout so they cannot exhaust max_connections.
+#[tokio::test]
+async fn test_regression_idle_sockets_and_h2_do_not_exhaust_max_connections() {
+    // Validate new server timeout fields reject 0s
+    let bad_yaml = r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  http2_keep_alive_interval: "0s"
+  http2_keep_alive_timeout: "0s"
+  idle_timeout: "0s"
+endpoints:
+  - path: "/ok"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/ok"
+"#;
+    let err = GatewayConfig::from_yaml_str(bad_yaml).unwrap_err().to_string();
+    assert!(err.contains("http2_keep_alive_interval"));
+    assert!(err.contains("http2_keep_alive_timeout"));
+    assert!(err.contains("idle_timeout"));
+
+    let upstream_url = spawn_mock_server(|_req| async move {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(b"{\"ok\":true}")))
+            .unwrap()
+    })
+    .await;
+
+    // (a) 3 silent TCP sockets (0 bytes sent) with max_connections=3 must time out and free slots
+    let yaml_idle = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  header_read_timeout: "150ms"
+  http2_keep_alive_interval: "1s"
+  http2_keep_alive_timeout: "1s"
+  idle_timeout: "150ms"
+  max_connections: 3
+endpoints:
+  - path: "/ok"
+    method: "GET"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/ok"
+"#
+    );
+
+    let (gw_url, shutdown_a) = start_gateway(&yaml_idle).await;
+    let gw_addr = gw_url.strip_prefix("http://").unwrap();
+
+    let mut idle_sockets = Vec::new();
+    for _ in 0..3 {
+        idle_sockets.push(TcpStream::connect(gw_addr).await.unwrap());
+    }
+
+    // All 3 silent sockets must be closed by server after header_read_timeout (~150ms)
+    for (idx, sock) in idle_sockets.iter_mut().enumerate() {
+        let mut buf = [0u8; 32];
+        let n = tokio::time::timeout(std::time::Duration::from_millis(800), sock.read(&mut buf))
+            .await
+            .unwrap_or_else(|_| panic!("idle socket {idx} was not closed within header_read_timeout"))
+            .unwrap();
+        assert_eq!(n, 0, "idle socket {idx} should close with EOF");
+    }
+
+    // A new request must now succeed immediately (permits were released)
+    let status = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        raw_http_get_status(gw_addr, "/ok"),
+    )
+    .await
+    .expect("new request must not hang after idle sockets time out");
+    assert_eq!(status, 200);
+    drop(idle_sockets);
+    let _ = shutdown_a.send(());
+
+    // (b) Idle HTTP/2 connection with max_connections=1 must close after idle_timeout and release permit
+    let yaml_h2 = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  header_read_timeout: "500ms"
+  http2_keep_alive_interval: "1s"
+  http2_keep_alive_timeout: "1s"
+  idle_timeout: "150ms"
+  max_connections: 1
+endpoints:
+  - path: "/ok"
+    method: "GET"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/ok"
+"#
+    );
+    let (gw_h2_url, shutdown_b) = start_gateway(&yaml_h2).await;
+    let gw_h2_addr = gw_h2_url.strip_prefix("http://").unwrap();
+
+    let tcp = TcpStream::connect(gw_h2_addr).await.unwrap();
+    let (mut sender, h2_conn) =
+        hyper::client::conn::http2::handshake(hyper_util::rt::TokioExecutor::new(), TokioIo::new(tcp))
+            .await
+            .unwrap();
+    let h2_task = tokio::spawn(async move {
+        let _ = h2_conn.await;
+    });
+
+    let req = Request::builder()
+        .method("GET")
+        .uri("/ok")
+        .header("host", gw_h2_addr)
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let h2_resp = sender.send_request(req).await.unwrap();
+    assert_eq!(h2_resp.status(), 200);
+
+    // Keep `sender` alive (idle H2 connection with 0 active streams): server must close it after idle_timeout
+    // so a 2nd independent connection succeeds despite max_connections=1.
+    let second_status = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        raw_http_get_status(gw_h2_addr, "/ok"),
+    )
+    .await
+    .expect("idle HTTP/2 connection must close and release max_connections slot");
+    assert_eq!(second_status, 200);
+
+    drop(sender);
+    let _ = h2_task.await;
+    let _ = shutdown_b.send(());
+}
+
+/// Regression test for Review Fix 3: matrix-parameter dot-segments (`..;`, `.;`, `..;x`,
+/// `%2e%2e;`, `..%3b`) must be rejected with 400 and never reach upstream.
+#[tokio::test]
+async fn test_regression_semicolon_matrix_traversal_rejected() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = Arc::clone(&hits);
+    let upstream_url = spawn_mock_server(move |_req| {
+        let h = Arc::clone(&h);
+        async move {
+            h.fetch_add(1, Ordering::Relaxed);
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(b"{\"reached\":true}")))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+endpoints:
+  - path: "/v1/users/{{id}}"
+    method: "GET"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/users/{{id}}"
+  - path: "/v1/proxy/{{*rest}}"
+    method: "GET"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/public/{{rest}}"
+"#
+    );
+
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let gw_addr = gw_url.strip_prefix("http://").unwrap();
+
+    let targets = [
+        "/v1/proxy/..;/admin",
+        "/v1/proxy/.;/admin",
+        "/v1/proxy/..;x/admin",
+        "/v1/proxy/..;jsessionid=abc/admin",
+        "/v1/proxy/%2e%2e;/admin",
+        "/v1/proxy/..%3b/admin",
+        "/v1/proxy/..%3Bfoo/admin",
+        "/v1/proxy/%2e%3b/admin",
+        "/v1/users/..;",
+        "/v1/users/.;",
+        "/v1/users/..;x",
+        "/v1/users/%2e%2e;",
+        "/v1/users/..%3b",
+    ];
+
+    for target in targets {
+        let status = raw_http_get_status(gw_addr, target).await;
+        assert_eq!(status, 400, "expected 400 for matrix traversal '{target}'");
+    }
+    assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+    // Non-dot segment with semicolon remains allowed
+    let ok = raw_http_get_status(gw_addr, "/v1/proxy/docs/file;v=1").await;
+    assert_eq!(ok, 200);
+    assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+    let _ = shutdown.send(());
+}
+
+/// Regression test for Review Fix 4: cache key must exclude request_id_header so endpoints
+/// forwarding X-Request-Id still get cache HITs, and input_headers "*" must bypass caching.
+#[tokio::test]
+async fn test_regression_cache_excludes_request_id_and_bypasses_wildcard_headers() {
+    let rid_hits = Arc::new(AtomicUsize::new(0));
+    let wild_hits = Arc::new(AtomicUsize::new(0));
+
+    let rh = Arc::clone(&rid_hits);
+    let wh = Arc::clone(&wild_hits);
+    let upstream_url = spawn_mock_server(move |req| {
+        let rh = Arc::clone(&rh);
+        let wh = Arc::clone(&wh);
+        async move {
+            if req.uri().path() == "/rid" {
+                rh.fetch_add(1, Ordering::Relaxed);
+            } else {
+                wh.fetch_add(1, Ordering::Relaxed);
+            }
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(b"{\"ok\":true}")))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  request_id_header: "X-Request-Id"
+endpoints:
+  - path: "/cached-with-rid"
+    method: "GET"
+    cache_ttl: "30s"
+    input_headers: ["Accept", "X-Request-Id"]
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/rid"
+  - path: "/cached-wildcard"
+    method: "GET"
+    cache_ttl: "30s"
+    input_headers: ["*"]
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/wild"
+"#
+    );
+
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let client = reqwest::Client::new();
+
+    // (a) Different X-Request-Id values must still share the same cache entry
+    let r1 = client
+        .get(format!("{gw_url}/cached-with-rid"))
+        .header("Accept", "application/json")
+        .header("X-Request-Id", "req-aaa")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+    assert_eq!(r1.headers().get("x-axle-cache").unwrap(), "MISS");
+
+    let r2 = client
+        .get(format!("{gw_url}/cached-with-rid"))
+        .header("Accept", "application/json")
+        .header("X-Request-Id", "req-bbb")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+    assert_eq!(
+        r2.headers().get("x-axle-cache").unwrap(),
+        "HIT",
+        "varying X-Request-Id must not bust cache"
+    );
+    assert_eq!(rid_hits.load(Ordering::Relaxed), 1);
+
+    // (b) input_headers: ["*"] must bypass caching completely
+    let w1 = client
+        .get(format!("{gw_url}/cached-wildcard"))
+        .header("User-Agent", "agent-1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(w1.status(), 200);
+    assert!(w1.headers().get("x-axle-cache").is_none());
+
+    let w2 = client
+        .get(format!("{gw_url}/cached-wildcard"))
+        .header("User-Agent", "agent-1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(w2.status(), 200);
+    assert!(w2.headers().get("x-axle-cache").is_none());
+    assert_eq!(wild_hits.load(Ordering::Relaxed), 2);
+
+    let _ = shutdown.send(());
+}
+
+/// Regression test for Review Fix 5: behind a trusted TLS-terminating LB, valid
+/// X-Forwarded-Proto (http/https) and X-Forwarded-Host must be preserved; invalid proto falls back.
+#[tokio::test]
+async fn test_regression_trusted_proxy_preserves_xf_proto_and_host() {
+    let echo_url = spawn_mock_server(|req| async move {
+        let get_one = |name: &str| -> String {
+            req.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string()
+        };
+        let body = json!({
+            "xff": get_one("x-forwarded-for"),
+            "xf_proto": get_one("x-forwarded-proto"),
+            "xf_host": get_one("x-forwarded-host"),
+            "x_real_ip": get_one("x-real-ip"),
+        });
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+            .unwrap()
+    })
+    .await;
+
+    // Plain HTTP listener behind trusted proxy 127.0.0.1/32
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  trusted_proxies: ["127.0.0.1/32"]
+endpoints:
+  - path: "/echo"
+    method: "GET"
+    backends:
+      - hosts: ["{echo_url}"]
+        url_pattern: "/echo"
+"#
+    );
+
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let client = reqwest::Client::new();
+
+    // Valid X-Forwarded-Proto: https and X-Forwarded-Host from trusted LB are preserved
+    let r1: Value = client
+        .get(format!("{gw_url}/echo"))
+        .header("X-Forwarded-For", "198.51.100.42")
+        .header("X-Forwarded-Proto", "https")
+        .header("X-Forwarded-Host", "api.example.com")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r1["xff"], "198.51.100.42, 127.0.0.1");
+    assert_eq!(r1["x_real_ip"], "198.51.100.42");
+    assert_eq!(r1["xf_proto"], "https");
+    assert_eq!(r1["xf_host"], "api.example.com");
+
+    // Invalid X-Forwarded-Proto falls back to gateway's own TLS state ("http")
+    let r2: Value = client
+        .get(format!("{gw_url}/echo"))
+        .header("X-Forwarded-Proto", "javascript")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r2["xf_proto"], "http");
+
+    let _ = shutdown.send(());
+}
+
+/// Regression test for Review Fix 6: oversized upstream responses exceeding max_body_bytes
+/// must fail immediately without retrying and without tripping the circuit breaker.
+#[tokio::test]
+async fn test_regression_oversized_upstream_body_not_retried_or_tripping_breaker() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let send_large = Arc::new(AtomicUsize::new(1));
+
+    let h = Arc::clone(&hits);
+    let sl = Arc::clone(&send_large);
+    let upstream_url = spawn_mock_server(move |_req| {
+        let h = Arc::clone(&h);
+        let sl = Arc::clone(&sl);
+        async move {
+            h.fetch_add(1, Ordering::Relaxed);
+            let body = if sl.load(Ordering::Relaxed) == 1 {
+                Bytes::from(format!(r#"{{"pad":"{}"}}"#, "x".repeat(128)))
+            } else {
+                Bytes::from_static(br#"{"ok":1}"#)
+            };
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(body))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+endpoints:
+  - path: "/bounded"
+    method: "GET"
+    max_body_bytes: 32
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/data"
+        retries: 2
+        retry_backoff: "1ms"
+        circuit_breaker:
+          max_errors: 1
+          timeout: "5s"
+"#
+    );
+
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let client = reqwest::Client::new();
+
+    // Oversized body must fail once (502), NOT retry, and NOT trip circuit breaker
+    let r1 = client.get(format!("{gw_url}/bounded")).send().await.unwrap();
+    assert_eq!(r1.status(), 502);
+    assert_eq!(
+        hits.load(Ordering::Relaxed),
+        1,
+        "oversized upstream body must not be retried"
+    );
+
+    // Next normal-sized response must succeed (breaker must still be CLOSED)
+    send_large.store(0, Ordering::Relaxed);
+    let r2 = client.get(format!("{gw_url}/bounded")).send().await.unwrap();
+    assert_eq!(
+        r2.status(),
+        200,
+        "oversized upstream body must not trip circuit breaker"
+    );
+    assert_eq!(hits.load(Ordering::Relaxed), 2);
+
+    let metrics = client
+        .get(format!("{gw_url}/__metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(metrics.contains("axle_backend_retries_total 0"));
+    assert!(metrics.contains("axle_circuit_open_total 0"));
+
+    let _ = shutdown.send(());
 }

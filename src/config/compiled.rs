@@ -125,12 +125,15 @@ fn has_encoded_byte(input: &str, pred: impl Fn(u8) -> bool) -> bool {
     false
 }
 
+/// Detect `.` / `..` segments including percent-encoded forms (`%2e`, `%2E`, mixed)
+/// and servlet matrix-parameter bypasses (`..;`, `.;`, `..;x`, `%2e%2e;`, `..%3b`).
 fn is_dot_segment(seg: &str) -> bool {
-    if seg == "." || seg == ".." {
-        return true;
-    }
     let decoded = percent_decode_bytes(seg);
-    decoded == b"." || decoded == b".."
+    let base = match decoded.iter().position(|&b| b == b';') {
+        Some(idx) => &decoded[..idx],
+        None => decoded.as_slice(),
+    };
+    base == b"." || base == b".."
 }
 
 /// Validate a matched route parameter against path traversal and unsafe encodings.

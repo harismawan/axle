@@ -22,6 +22,27 @@ pub struct BackendCallError {
     pub message: String,
 }
 
+#[derive(Debug)]
+pub enum BodyReadError {
+    TooLarge,
+    Io(String),
+}
+
+impl BodyReadError {
+    pub fn into_call_error(self) -> BackendCallError {
+        match self {
+            Self::TooLarge => BackendCallError {
+                status: StatusCode::BAD_GATEWAY,
+                message: "upstream response exceeded max_body_bytes".into(),
+            },
+            Self::Io(msg) => BackendCallError {
+                status: StatusCode::BAD_GATEWAY,
+                message: msg,
+            },
+        }
+    }
+}
+
 /// Execute all configured backends concurrently (fan-out) and merge JSON payloads.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_aggregate(
@@ -450,14 +471,31 @@ async fn call_backend_raw(
             )
             .await
             {
-                Ok(r) => r,
+                Ok(Ok(b)) => Ok(b),
+                Ok(Err(BodyReadError::TooLarge)) => {
+                    // Local max_body_bytes limit is not an upstream outage: do not retry or trip breaker.
+                    if let Some(permit) = cb_permit.take() {
+                        permit.disarm_non_failure();
+                    }
+                    return Err(BodyReadError::TooLarge.into_call_error());
+                }
+                Ok(Err(err @ BodyReadError::Io(_))) => Err(err.into_call_error()),
                 Err(_) => Err(BackendCallError {
                     status: StatusCode::GATEWAY_TIMEOUT,
                     message: "upstream body read timed out".into(),
                 }),
             }
         } else {
-            read_limited_body(resp_body, max_body_bytes).await
+            match read_limited_body(resp_body, max_body_bytes).await {
+                Ok(b) => Ok(b),
+                Err(BodyReadError::TooLarge) => {
+                    if let Some(permit) = cb_permit.take() {
+                        permit.disarm_non_failure();
+                    }
+                    return Err(BodyReadError::TooLarge.into_call_error());
+                }
+                Err(err @ BodyReadError::Io(_)) => Err(err.into_call_error()),
+            }
         };
 
         let body_bytes = match body_res {
@@ -486,7 +524,7 @@ async fn call_backend_raw(
 }
 
 /// Zero-copy fast path for single-frame bodies; falls back to bounded `Vec<u8>` for multi-frame bodies.
-pub async fn read_limited_body<B>(mut body: B, max_bytes: usize) -> Result<Bytes, BackendCallError>
+pub async fn read_limited_body<B>(mut body: B, max_bytes: usize) -> Result<Bytes, BodyReadError>
 where
     B: hyper::body::Body<Data = Bytes> + Unpin,
     B::Error: std::fmt::Display,
@@ -495,10 +533,7 @@ where
     let mut collected: Option<Vec<u8>> = None;
 
     while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|e| BackendCallError {
-            status: StatusCode::BAD_GATEWAY,
-            message: format!("error reading upstream body: {e}"),
-        })?;
+        let frame = frame.map_err(|e| BodyReadError::Io(format!("error reading upstream body: {e}")))?;
         let Ok(data) = frame.into_data() else {
             continue;
         };
@@ -508,18 +543,12 @@ where
 
         if let Some(buf) = &mut collected {
             if buf.len() + data.len() > max_bytes {
-                return Err(BackendCallError {
-                    status: StatusCode::BAD_GATEWAY,
-                    message: "upstream response exceeded max_body_bytes".into(),
-                });
+                return Err(BodyReadError::TooLarge);
             }
             buf.extend_from_slice(&data);
         } else if let Some(prev) = first.take() {
             if prev.len() + data.len() > max_bytes {
-                return Err(BackendCallError {
-                    status: StatusCode::BAD_GATEWAY,
-                    message: "upstream response exceeded max_body_bytes".into(),
-                });
+                return Err(BodyReadError::TooLarge);
             }
             let mut buf = Vec::with_capacity(prev.len() + data.len());
             buf.extend_from_slice(&prev);
@@ -527,10 +556,7 @@ where
             collected = Some(buf);
         } else {
             if data.len() > max_bytes {
-                return Err(BackendCallError {
-                    status: StatusCode::BAD_GATEWAY,
-                    message: "upstream response exceeded max_body_bytes".into(),
-                });
+                return Err(BodyReadError::TooLarge);
             }
             first = Some(data);
         }

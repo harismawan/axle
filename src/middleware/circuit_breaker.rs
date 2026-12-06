@@ -18,11 +18,16 @@ pub struct CircuitBreaker {
 }
 
 /// RAII guard for an acquired circuit breaker slot.
-/// If dropped without calling `record_success` or `record_failure` (for example,
-/// when a future is cancelled by an outer timeout or client disconnect), it records
-/// a failure so a half-open probe can never leave the breaker stuck in `HALF_OPEN`.
+///
+/// - If dropped without an explicit outcome while acquired in `CLOSED` state
+///   (for example, client disconnect cancels the request future), nothing is recorded
+///   so external callers cannot trip the breaker by aborting requests.
+/// - If dropped without an explicit outcome while holding the `HALF_OPEN` probe slot,
+///   the breaker returns to `OPEN` and restarts the open timer without incrementing
+///   `consecutive_errors`, preventing the breaker from staying stuck in `HALF_OPEN`.
 pub struct CircuitPermit<'a> {
     breaker: &'a CircuitBreaker,
+    is_half_open_probe: bool,
     finished: bool,
 }
 
@@ -38,12 +43,23 @@ impl<'a> CircuitPermit<'a> {
         self.finished = true;
         self.breaker.record_failure();
     }
+
+    /// Finish without recording a failure (used for non-upstream-health errors such as
+    /// local `max_body_bytes` rejection). Closes a half-open probe since upstream responded,
+    /// and leaves `CLOSED` error counters unchanged.
+    #[inline]
+    pub fn disarm_non_failure(mut self) {
+        self.finished = true;
+        if self.is_half_open_probe {
+            self.breaker.record_success();
+        }
+    }
 }
 
 impl Drop for CircuitPermit<'_> {
     fn drop(&mut self) {
-        if !self.finished {
-            self.breaker.record_failure();
+        if !self.finished && self.is_half_open_probe {
+            self.breaker.reopen_from_aborted_probe();
         }
     }
 }
@@ -74,6 +90,7 @@ impl CircuitBreaker {
         if state == STATE_CLOSED {
             return Some(CircuitPermit {
                 breaker: self,
+                is_half_open_probe: false,
                 finished: false,
             });
         }
@@ -97,6 +114,7 @@ impl CircuitBreaker {
                     self.probe_started_at_ms.store(now, Ordering::Release);
                     return Some(CircuitPermit {
                         breaker: self,
+                        is_half_open_probe: true,
                         finished: false,
                     });
                 }
@@ -115,11 +133,23 @@ impl CircuitBreaker {
         {
             return Some(CircuitPermit {
                 breaker: self,
+                is_half_open_probe: true,
                 finished: false,
             });
         }
 
         None
+    }
+
+    #[inline]
+    fn reopen_from_aborted_probe(&self) {
+        self.opened_at_ms.store(self.now_ms(), Ordering::Release);
+        let _ = self.state.compare_exchange(
+            STATE_HALF_OPEN,
+            STATE_OPEN,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 
     #[inline]

@@ -342,6 +342,8 @@ fn finish_request(
 }
 
 /// Build gateway-controlled forwarding headers (never forwarding spoofed client values).
+/// When `peer_ip` is in `trusted_proxies`, existing `X-Forwarded-For` chain is extended and
+/// valid `X-Forwarded-Proto` (`http`/`https`) and `X-Forwarded-Host` values are preserved.
 fn build_forwarding_headers(
     state: &GatewayState,
     parts: &http::request::Parts,
@@ -350,9 +352,10 @@ fn build_forwarding_headers(
     is_tls: bool,
 ) -> Vec<(HeaderName, HeaderValue)> {
     let mut hdrs = Vec::with_capacity(4);
+    let is_trusted = state.config.trusted_proxies.is_trusted(peer_ip);
 
     // X-Forwarded-For: preserve existing chain only when peer_ip is a trusted proxy, then append peer_ip
-    let xff_str = if state.config.trusted_proxies.is_trusted(peer_ip) {
+    let xff_str = if is_trusted {
         match parts
             .headers
             .get("x-forwarded-for")
@@ -369,15 +372,43 @@ fn build_forwarding_headers(
         hdrs.push((HeaderName::from_static("x-forwarded-for"), hv));
     }
 
-    // X-Forwarded-Proto: derived strictly from TLS termination state
-    let proto = if is_tls { "https" } else { "http" };
+    // X-Forwarded-Proto: trust valid http/https from trusted proxy, otherwise derive from TLS state
+    let derived_proto = if is_tls { "https" } else { "http" };
+    let proto = if is_trusted {
+        match parts
+            .headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+        {
+            Some(p) if p.eq_ignore_ascii_case("https") => "https",
+            Some(p) if p.eq_ignore_ascii_case("http") => "http",
+            _ => derived_proto,
+        }
+    } else {
+        derived_proto
+    };
     hdrs.push((
         HeaderName::from_static("x-forwarded-proto"),
         HeaderValue::from_static(proto),
     ));
 
-    // X-Forwarded-Host: original Host header or HTTP/2 URI authority
-    if let Some(host) = parts.headers.get(HOST) {
+    // X-Forwarded-Host: preserve from trusted proxy when present, otherwise use original Host / authority
+    let trusted_xf_host = if is_trusted {
+        parts
+            .headers
+            .get("x-forwarded-host")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| HeaderValue::from_str(s).ok())
+    } else {
+        None
+    };
+
+    if let Some(xf_host) = trusted_xf_host {
+        hdrs.push((HeaderName::from_static("x-forwarded-host"), xf_host));
+    } else if let Some(host) = parts.headers.get(HOST) {
         hdrs.push((HeaderName::from_static("x-forwarded-host"), host.clone()));
     } else if let Some(auth) = parts.uri.authority() {
         if let Ok(hv) = HeaderValue::from_str(auth.as_str()) {
@@ -393,11 +424,13 @@ fn build_forwarding_headers(
     hdrs
 }
 
-/// Build a deterministic cache key including method, path, filtered query, and forwarded request headers.
+/// Build a deterministic cache key including method, path, filtered query, and allowlisted
+/// forwarded request headers (always excluding `request_id_header`).
 fn build_cache_key(
     endpoint: &CompiledEndpoint,
     parts: &http::request::Parts,
     filtered_query: Option<&str>,
+    req_id_header: &HeaderName,
 ) -> String {
     let path = parts.uri.path();
     let mut key = String::with_capacity(path.len() + 64);
@@ -409,38 +442,20 @@ fn build_cache_key(
         key.push_str(q);
     }
 
-    match &endpoint.input_headers {
-        HeaderFilter::None => {}
-        HeaderFilter::AllowList { sorted, .. } => {
-            for name in sorted {
-                let lower = name.as_str();
-                if is_hop_by_hop_header(lower) || is_forwarding_header(lower) {
-                    continue;
-                }
-                for val in parts.headers.get_all(name) {
-                    key.push('\n');
-                    key.push_str(lower);
-                    key.push(':');
-                    key.push_str(&String::from_utf8_lossy(val.as_bytes()));
-                }
+    if let HeaderFilter::AllowList { sorted, .. } = &endpoint.input_headers {
+        for name in sorted {
+            if name == req_id_header {
+                continue;
             }
-        }
-        HeaderFilter::All => {
-            let mut forwarded: Vec<(&str, &[u8])> = parts
-                .headers
-                .iter()
-                .filter(|(name, _)| {
-                    let lower = name.as_str();
-                    !is_hop_by_hop_header(lower) && !is_forwarding_header(lower)
-                })
-                .map(|(name, val)| (name.as_str(), val.as_bytes()))
-                .collect();
-            forwarded.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
-            for (name, val) in forwarded {
+            let lower = name.as_str();
+            if is_hop_by_hop_header(lower) || is_forwarding_header(lower) {
+                continue;
+            }
+            for val in parts.headers.get_all(name) {
                 key.push('\n');
-                key.push_str(name);
+                key.push_str(lower);
                 key.push(':');
-                key.push_str(&String::from_utf8_lossy(val));
+                key.push_str(&String::from_utf8_lossy(val.as_bytes()));
             }
         }
     }
@@ -522,15 +537,22 @@ async fn dispatch_request(
     propagated_headers.push((req_id_header.clone(), request_id_val.clone()));
 
     // 5. Filtered query string & cache key
-    // Never cache authenticated endpoints to prevent cross-user response leaks.
+    // Bypass cache when endpoint has auth (prevent cross-user leaks) or wildcard input_headers "*"
+    // (prevent unbounded cache cardinality via User-Agent, Cookie, or arbitrary headers).
     let filtered_query = endpoint.input_query_strings.filter_query(parts.uri.query());
     let is_cacheable = endpoint.cache.is_some()
         && endpoint.auth.is_none()
+        && !matches!(endpoint.input_headers, HeaderFilter::All)
         && client_upgrade.is_none()
         && (parts.method == Method::GET || parts.method == Method::HEAD);
 
     let cache_key = if is_cacheable {
-        Some(build_cache_key(endpoint, parts, filtered_query.as_deref()))
+        Some(build_cache_key(
+            endpoint,
+            parts,
+            filtered_query.as_deref(),
+            req_id_header,
+        ))
     } else {
         None
     };
