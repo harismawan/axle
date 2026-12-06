@@ -68,7 +68,11 @@ pub async fn execute_aggregate(
     // Single-backend fast path: direct `.await` avoids `FuturesUnordered` allocation
     if endpoint.backends.len() == 1 {
         let backend = &endpoint.backends[0];
-        let b_client = if backend.http2_only { h2_client } else { client };
+        let b_client = backend.client.as_deref().unwrap_or(if backend.http2_only {
+            h2_client
+        } else {
+            client
+        });
         let needs_transform = backend.needs_json_transform();
 
         if !needs_transform {
@@ -176,7 +180,11 @@ pub async fn execute_aggregate(
         .iter()
         .enumerate()
         .map(|(idx, backend)| async move {
-            let b_client = if backend.http2_only { h2_client } else { client };
+            let b_client = backend.client.as_deref().unwrap_or(if backend.http2_only {
+                h2_client
+            } else {
+                client
+            });
             let res = call_and_transform_backend(
                 b_client,
                 metrics,

@@ -823,11 +823,12 @@ async fn dispatch_request(
     let exec_result = tokio::time::timeout_at(outer_safety_deadline, async {
         match prepared_body {
             PreparedReqBody::Passthrough(req_body) => {
-                let upstream_client = if endpoint.backends[0].http2_only {
+                let backend0 = &endpoint.backends[0];
+                let upstream_client = backend0.client.as_deref().unwrap_or(if backend0.http2_only {
                     &state.h2_client
                 } else {
                     &state.client
-                };
+                });
                 let res = execute_passthrough(
                     upstream_client,
                     &state.metrics,

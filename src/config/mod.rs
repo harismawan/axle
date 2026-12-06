@@ -471,6 +471,25 @@ fn default_method() -> String {
     "GET".to_string()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Deserialize, Serialize)]
+pub struct BackendTlsConfig {
+    /// Path to a PEM CA certificate bundle trusted when verifying upstream TLS certificates
+    #[serde(default)]
+    pub ca_file: Option<String>,
+    /// Path to a PEM client certificate chain for upstream mTLS
+    #[serde(default)]
+    pub client_cert_file: Option<String>,
+    /// Path to a PEM client private key for upstream mTLS
+    #[serde(default)]
+    pub client_key_file: Option<String>,
+    /// Override TLS SNI and server certificate verification hostname
+    #[serde(default)]
+    pub server_name: Option<String>,
+    /// Skip upstream server certificate verification (INSECURE; logs a startup warning)
+    #[serde(default)]
+    pub insecure_skip_verify: bool,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct BackendConfig {
     /// List of upstream base URLs, load-balanced via lock-free round-robin
@@ -525,6 +544,9 @@ pub struct BackendConfig {
     /// Use prior-knowledge HTTP/2 (h2c for http:// upstreams, HTTP/2-only for https://)
     #[serde(default)]
     pub http2_only: bool,
+    /// Optional per-backend upstream TLS / mTLS configuration
+    #[serde(default)]
+    pub tls: Option<BackendTlsConfig>,
 }
 
 fn default_retry_backoff() -> Duration {

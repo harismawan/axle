@@ -333,6 +333,38 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
                     errors.push(format!("{b_prefix}.circuit_breaker.timeout must be > 0"));
                 }
             }
+
+            if let Some(tls) = &backend.tls {
+                if tls.client_cert_file.is_some() != tls.client_key_file.is_some() {
+                    errors.push(format!(
+                        "{b_prefix}.tls: client_cert_file and client_key_file must both be set together for mTLS"
+                    ));
+                }
+                if let Some(p) = &tls.ca_file {
+                    if p.trim().is_empty() {
+                        errors.push(format!("{b_prefix}.tls.ca_file must not be empty"));
+                    }
+                }
+                if let Some(p) = &tls.client_cert_file {
+                    if p.trim().is_empty() {
+                        errors.push(format!("{b_prefix}.tls.client_cert_file must not be empty"));
+                    }
+                }
+                if let Some(p) = &tls.client_key_file {
+                    if p.trim().is_empty() {
+                        errors.push(format!("{b_prefix}.tls.client_key_file must not be empty"));
+                    }
+                }
+                if let Some(sn) = &tls.server_name {
+                    if sn.trim().is_empty() {
+                        errors.push(format!("{b_prefix}.tls.server_name must not be empty"));
+                    } else if rustls::pki_types::ServerName::try_from(sn.clone()).is_err() {
+                        errors.push(format!(
+                            "{b_prefix}.tls.server_name '{sn}' is not a valid DNS name or IP"
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -684,5 +716,42 @@ endpoints:
             .unwrap_err()
             .to_string();
         assert!(err.contains("server.cache_total_max_bytes"), "got: {err}");
+    }
+
+    #[test]
+    fn validates_backend_tls_config() {
+        let yaml_half_mtls = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["https://127.0.0.1:9443"]
+        url_pattern: "/a"
+        tls:
+          client_cert_file: "/tmp/client.pem"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_half_mtls)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("client_cert_file and client_key_file"), "got: {err}");
+
+        let yaml_bad_sni = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["https://127.0.0.1:9443"]
+        url_pattern: "/a"
+        tls:
+          server_name: "bad host name!"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_bad_sni)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("server_name"), "got: {err}");
     }
 }

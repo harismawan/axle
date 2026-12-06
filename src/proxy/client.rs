@@ -1,18 +1,24 @@
-use crate::config::ServerConfig;
+use crate::config::{BackendTlsConfig, ConfigError, ServerConfig};
 use bytes::Bytes;
 use http::header::{HeaderMap, HeaderName, CONNECTION};
 use http_body_util::Full;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
-use hyper_rustls::HttpsConnector;
+use hyper_rustls::{ConfigBuilderExt, FixedServerNameResolver, HttpsConnector};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, SignatureScheme};
 use smallvec::SmallVec;
 use std::fmt;
+use std::fs::File;
+use std::io::BufReader;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
 use std::task::{Context, Poll};
+use tracing::warn;
 
 #[derive(Debug)]
 pub enum UpstreamBodyError {
@@ -187,6 +193,174 @@ fn build_upstream_client_inner(cfg: &ServerConfig, http2_only: bool) -> Upstream
         builder.http2_only(true);
     }
     builder.build(https)
+}
+
+#[derive(Debug)]
+struct NoCertificateVerification;
+
+impl ServerCertVerifier for NoCertificateVerification {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        #[allow(deprecated)]
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Build an `UpstreamClient` with per-backend TLS options (custom CA, mTLS client cert,
+/// SNI/server_name override, and/or insecure_skip_verify). Compiled once per distinct TLS config.
+pub fn build_custom_upstream_client(
+    cfg: &ServerConfig,
+    tls: &BackendTlsConfig,
+    http2_only: bool,
+) -> Result<UpstreamClient, ConfigError> {
+    #[allow(deprecated)]
+    INIT_CRYPTO.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+
+    let wants_auth = if tls.insecure_skip_verify {
+        warn!(
+            server_name = ?tls.server_name,
+            "upstream backend TLS has insecure_skip_verify enabled; server certificate verification is disabled"
+        );
+        rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
+    } else if let Some(ca_path) = &tls.ca_file {
+        let f = File::open(ca_path).map_err(|e| {
+            ConfigError::Compile(format!("failed to open backend tls.ca_file '{ca_path}': {e}"))
+        })?;
+        let mut reader = BufReader::new(f);
+        let certs: Vec<_> = rustls_pemfile::certs(&mut reader)
+            .collect::<Result<_, _>>()
+            .map_err(|e| {
+                ConfigError::Compile(format!(
+                    "failed to parse PEM certs in backend tls.ca_file '{ca_path}': {e}"
+                ))
+            })?;
+        if certs.is_empty() {
+            return Err(ConfigError::Compile(format!(
+                "no CA certificates found in backend tls.ca_file '{ca_path}'"
+            )));
+        }
+        let mut roots = rustls::RootCertStore::empty();
+        let (added, _ignored) = roots.add_parsable_certificates(certs);
+        if added == 0 {
+            return Err(ConfigError::Compile(format!(
+                "no valid CA certificates found in backend tls.ca_file '{ca_path}'"
+            )));
+        }
+        rustls::ClientConfig::builder().with_root_certificates(roots)
+    } else {
+        rustls::ClientConfig::builder().with_webpki_roots()
+    };
+
+    let client_tls_cfg = match (&tls.client_cert_file, &tls.client_key_file) {
+        (Some(cert_path), Some(key_path)) => {
+            let cf = File::open(cert_path).map_err(|e| {
+                ConfigError::Compile(format!(
+                    "failed to open backend tls.client_cert_file '{cert_path}': {e}"
+                ))
+            })?;
+            let mut cert_reader = BufReader::new(cf);
+            let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+                .collect::<Result<_, _>>()
+                .map_err(|e| {
+                    ConfigError::Compile(format!(
+                        "failed to parse PEM in backend tls.client_cert_file '{cert_path}': {e}"
+                    ))
+                })?;
+            if certs.is_empty() {
+                return Err(ConfigError::Compile(format!(
+                    "no client certificates found in backend tls.client_cert_file '{cert_path}'"
+                )));
+            }
+
+            let kf = File::open(key_path).map_err(|e| {
+                ConfigError::Compile(format!(
+                    "failed to open backend tls.client_key_file '{key_path}': {e}"
+                ))
+            })?;
+            let mut key_reader = BufReader::new(kf);
+            let key = rustls_pemfile::private_key(&mut key_reader)
+                .map_err(|e| {
+                    ConfigError::Compile(format!(
+                        "failed to parse private key in backend tls.client_key_file '{key_path}': {e}"
+                    ))
+                })?
+                .ok_or_else(|| {
+                    ConfigError::Compile(format!(
+                        "no private key found in backend tls.client_key_file '{key_path}'"
+                    ))
+                })?;
+
+            wants_auth
+                .with_client_auth_cert(certs, key)
+                .map_err(|e| ConfigError::Compile(format!("invalid backend mTLS client cert/key: {e}")))?
+        }
+        _ => wants_auth.with_no_client_auth(),
+    };
+
+    let mut http = HttpConnector::new();
+    http.set_nodelay(cfg.tcp_nodelay);
+    http.enforce_http(false);
+    http.set_connect_timeout(Some(cfg.timeout));
+
+    let connector_builder = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_tls_config(client_tls_cfg)
+        .https_or_http();
+    let connector_builder = if let Some(sn) = &tls.server_name {
+        let server_name = ServerName::try_from(sn.clone()).map_err(|e| {
+            ConfigError::Compile(format!("invalid backend tls.server_name '{sn}': {e}"))
+        })?;
+        connector_builder.with_server_name_resolver(FixedServerNameResolver::new(server_name))
+    } else {
+        connector_builder
+    };
+
+    let https = connector_builder
+        .enable_http1()
+        .enable_http2()
+        .wrap_connector(http);
+
+    let mut builder = Client::builder(TokioExecutor::new());
+    builder
+        .pool_max_idle_per_host(cfg.pool_max_idle_per_host)
+        .pool_idle_timeout(cfg.pool_idle_timeout);
+    if http2_only {
+        builder.http2_only(true);
+    }
+    Ok(builder.build(https))
 }
 
 /// Hop-by-hop headers defined by RFC 7230 that must not be forwarded by a proxy.

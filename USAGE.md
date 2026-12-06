@@ -435,6 +435,7 @@ Menggunakan radix-tree router `matchit`:
 | `retry_non_idempotent` | `bool` | Tidak | `false` | Default hanya method idempotent (`GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`) yang di-retry. Set `true` untuk mengizinkan retry pada `POST`/`PATCH`. |
 | `circuit_breaker` | `CircuitBreakerConfig` | Tidak | `null` | Circuit breaker lock-free per backend. |
 | `http2_only` | `bool` | Tidak | `false` | Memaksa koneksi upstream memakai prior-knowledge HTTP/2 (mendukung h2c ke upstream `http://` maupun HTTP/2-only ke `https://`, cocok untuk gRPC). Header `te: trailers` diteruskan otomatis, sedangkan nilai `te` lain dihapus. |
+| `tls` | `BackendTlsConfig` | Tidak | `null` | Konfigurasi TLS/mTLS khusus backend ini: `ca_file` (PEM CA kustom), `client_cert_file` + `client_key_file` (wajib berpasangan untuk mTLS), `server_name` (override SNI/verifikasi sertifikat), dan `insecure_skip_verify` (default `false`; mencatat peringatan saat startup jika `true`). Satu HTTP client dibangun & dipakai ulang per konfigurasi TLS unik saat kompilasi. |
 
 ### 10.1 Urutan Pipeline Transformasi JSON
 

@@ -4604,3 +4604,220 @@ endpoints:
 
     let _ = shutdown.send(());
 }
+
+#[tokio::test]
+async fn test_item4_upstream_tls_custom_ca_mtls_server_name_and_skip_verify() {
+    use hyper_util::rt::TokioIo;
+    use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair};
+    use tokio_rustls::TlsAcceptor;
+
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    // 1. Generate a private CA
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let mut ca_dn = DistinguishedName::new();
+    ca_dn.push(DnType::CommonName, "Axle Test CA");
+    ca_params.distinguished_name = ca_dn;
+    let ca_key = KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+    // 2. Generate a server cert signed by our CA with SAN = "upstream.internal" (NOT 127.0.0.1)
+    let mut srv_params = CertificateParams::new(vec!["upstream.internal".to_string()]).unwrap();
+    let mut srv_dn = DistinguishedName::new();
+    srv_dn.push(DnType::CommonName, "upstream.internal");
+    srv_params.distinguished_name = srv_dn;
+    let srv_key = KeyPair::generate().unwrap();
+    let srv_cert = srv_params.signed_by(&srv_key, &ca_cert, &ca_key).unwrap();
+
+    // 3. Generate a client cert signed by our CA for mTLS
+    let mut cli_params = CertificateParams::new(vec!["axle-client".to_string()]).unwrap();
+    let mut cli_dn = DistinguishedName::new();
+    cli_dn.push(DnType::CommonName, "axle-client");
+    cli_params.distinguished_name = cli_dn;
+    let cli_key = KeyPair::generate().unwrap();
+    let cli_cert = cli_params.signed_by(&cli_key, &ca_cert, &ca_key).unwrap();
+
+    // Write PEM files to temp dir
+    let tmp_dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let ca_path = tmp_dir.join(format!("axle_up_ca_{pid}.pem"));
+    let cli_cert_path = tmp_dir.join(format!("axle_up_cli_cert_{pid}.pem"));
+    let cli_key_path = tmp_dir.join(format!("axle_up_cli_key_{pid}.pem"));
+    std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+    std::fs::write(&cli_cert_path, cli_cert.pem()).unwrap();
+    std::fs::write(&cli_key_path, cli_key.serialize_pem()).unwrap();
+
+    // Helper to spawn an HTTPS upstream server (optionally requiring client mTLS cert)
+    let spawn_tls_upstream = |require_client_cert: bool| {
+        let srv_cert_der = srv_cert.der().clone();
+        let srv_key_der =
+            rustls::pki_types::PrivateKeyDer::try_from(srv_key.serialize_der()).unwrap();
+        let ca_der = ca_cert.der().clone();
+
+        async move {
+            let mut srv_cfg = if require_client_cert {
+                let mut client_roots = rustls::RootCertStore::empty();
+                client_roots.add(ca_der).unwrap();
+                let verifier =
+                    rustls::server::WebPkiClientVerifier::builder(Arc::new(client_roots))
+                        .build()
+                        .unwrap();
+                rustls::ServerConfig::builder()
+                    .with_client_cert_verifier(verifier)
+                    .with_single_cert(vec![srv_cert_der], srv_key_der)
+                    .unwrap()
+            } else {
+                rustls::ServerConfig::builder()
+                    .with_no_client_auth()
+                    .with_single_cert(vec![srv_cert_der], srv_key_der)
+                    .unwrap()
+            };
+            srv_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+            let acceptor = TlsAcceptor::from(Arc::new(srv_cfg));
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let acc = acceptor.clone();
+                    tokio::spawn(async move {
+                        let Ok(tls_stream) = acc.accept(stream).await else {
+                            return;
+                        };
+                        let io = TokioIo::new(tls_stream);
+                        let svc = hyper::service::service_fn(|_req| async {
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_TYPE, "application/json")
+                                    .body(Full::new(Bytes::from_static(br#"{"tls":"ok"}"#)))
+                                    .unwrap(),
+                            )
+                        });
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(io, svc)
+                            .await;
+                    });
+                }
+            });
+            format!("https://{addr}")
+        }
+    };
+
+    let tls_upstream = spawn_tls_upstream(false).await;
+    let mtls_upstream = spawn_tls_upstream(true).await;
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+endpoints:
+  - path: "/untrusted"
+    method: "GET"
+    backends:
+      - hosts: ["{tls_upstream}"]
+        url_pattern: "/ok"
+  - path: "/custom-ca"
+    method: "GET"
+    backends:
+      - hosts: ["{tls_upstream}"]
+        url_pattern: "/ok"
+        tls:
+          ca_file: "{ca}"
+          server_name: "upstream.internal"
+  - path: "/custom-ca-dup"
+    method: "GET"
+    backends:
+      - hosts: ["{tls_upstream}"]
+        url_pattern: "/ok"
+        tls:
+          ca_file: "{ca}"
+          server_name: "upstream.internal"
+  - path: "/mtls-missing-client-cert"
+    method: "GET"
+    backends:
+      - hosts: ["{mtls_upstream}"]
+        url_pattern: "/ok"
+        tls:
+          ca_file: "{ca}"
+          server_name: "upstream.internal"
+  - path: "/mtls-ok"
+    method: "GET"
+    backends:
+      - hosts: ["{mtls_upstream}"]
+        url_pattern: "/ok"
+        tls:
+          ca_file: "{ca}"
+          client_cert_file: "{cc}"
+          client_key_file: "{ck}"
+          server_name: "upstream.internal"
+  - path: "/skip-verify"
+    method: "GET"
+    backends:
+      - hosts: ["{tls_upstream}"]
+        url_pattern: "/ok"
+        tls:
+          insecure_skip_verify: true
+"#,
+        ca = ca_path.display(),
+        cc = cli_cert_path.display(),
+        ck = cli_key_path.display(),
+    );
+
+    // Verify two backends with identical TLS config share the exact same compiled Arc<UpstreamClient>
+    let cfg = GatewayConfig::from_yaml_str(&yaml).unwrap();
+    let state = GatewayState::from_config(&cfg).unwrap();
+    let c1 = state.config.endpoints[1].backends[0].client.as_ref().unwrap();
+    let c2 = state.config.endpoints[2].backends[0].client.as_ref().unwrap();
+    assert!(
+        Arc::ptr_eq(c1, c2),
+        "identical backend TLS configs must reuse one compiled UpstreamClient"
+    );
+    drop(state);
+
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let client = reqwest::Client::new();
+
+    // 1. Default client rejects private CA cert -> 502
+    assert_eq!(
+        client.get(format!("{gw_url}/untrusted")).send().await.unwrap().status(),
+        502
+    );
+
+    // 2. Custom CA + server_name override succeeds -> 200
+    let r_ca = client.get(format!("{gw_url}/custom-ca")).send().await.unwrap();
+    assert_eq!(r_ca.status(), 200);
+    assert_eq!(r_ca.json::<Value>().await.unwrap()["tls"], "ok");
+
+    // 3. mTLS upstream rejects connection without client cert -> 502
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/mtls-missing-client-cert"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        502
+    );
+
+    // 4. mTLS with valid client cert + key + custom CA succeeds -> 200
+    let r_mtls = client.get(format!("{gw_url}/mtls-ok")).send().await.unwrap();
+    assert_eq!(r_mtls.status(), 200);
+    assert_eq!(r_mtls.json::<Value>().await.unwrap()["tls"], "ok");
+
+    // 5. insecure_skip_verify succeeds against untrusted self-signed cert -> 200
+    let r_skip = client.get(format!("{gw_url}/skip-verify")).send().await.unwrap();
+    assert_eq!(r_skip.status(), 200);
+    assert_eq!(r_skip.json::<Value>().await.unwrap()["tls"], "ok");
+
+    let _ = shutdown.send(());
+    let _ = std::fs::remove_file(&ca_path);
+    let _ = std::fs::remove_file(&cli_cert_path);
+    let _ = std::fs::remove_file(&cli_key_path);
+}

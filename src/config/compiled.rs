@@ -1,6 +1,6 @@
 use super::{
-    BackendConfig, ConfigError, EndpointConfig, ErrorStrategy, GatewayConfig, OutputEncoding,
-    ServerConfig,
+    BackendConfig, BackendTlsConfig, ConfigError, EndpointConfig, ErrorStrategy, GatewayConfig,
+    OutputEncoding, ServerConfig,
 };
 use crate::metrics::{EndpointMetrics, Metrics};
 use crate::middleware::auth::CompiledAuth;
@@ -10,6 +10,7 @@ use crate::middleware::compression::CompiledCompression;
 use crate::middleware::cors::CompiledCors;
 use crate::middleware::rate_limit::RateLimiter;
 use crate::middleware::trusted_proxy::TrustedProxies;
+use crate::proxy::client::{build_custom_upstream_client, UpstreamClient};
 use http::header::{HeaderName, HeaderValue};
 use http::{Method, Uri};
 use std::collections::{HashMap, HashSet};
@@ -399,10 +400,17 @@ pub struct CompiledBackend {
     pub retry_non_idempotent: bool,
     pub circuit_breaker: Option<CircuitBreaker>,
     pub http2_only: bool,
+    /// Optional per-backend custom TLS client (deduplicated at compile time across identical TLS configs).
+    pub client: Option<Arc<UpstreamClient>>,
 }
 
 impl CompiledBackend {
-    pub fn compile(cfg: &BackendConfig, default_timeout: Duration) -> Result<Self, ConfigError> {
+    pub fn compile(
+        cfg: &BackendConfig,
+        default_timeout: Duration,
+        server_cfg: &ServerConfig,
+        tls_clients: &mut HashMap<(BackendTlsConfig, bool), Arc<UpstreamClient>>,
+    ) -> Result<Self, ConfigError> {
         let hosts: Vec<String> = cfg
             .hosts
             .iter()
@@ -469,6 +477,23 @@ impl CompiledBackend {
             None
         };
 
+        let client = if let Some(tls_cfg) = &cfg.tls {
+            let key = (tls_cfg.clone(), cfg.http2_only);
+            if let Some(existing) = tls_clients.get(&key) {
+                Some(Arc::clone(existing))
+            } else {
+                let built = Arc::new(build_custom_upstream_client(
+                    server_cfg,
+                    tls_cfg,
+                    cfg.http2_only,
+                )?);
+                tls_clients.insert(key, Arc::clone(&built));
+                Some(built)
+            }
+        } else {
+            None
+        };
+
         Ok(Self {
             hosts,
             static_uris,
@@ -490,6 +515,7 @@ impl CompiledBackend {
             retry_non_idempotent: cfg.retry_non_idempotent,
             circuit_breaker: cfg.circuit_breaker.as_ref().map(CircuitBreaker::from_config),
             http2_only: cfg.http2_only,
+            client,
         })
     }
 
@@ -614,6 +640,7 @@ impl CompiledEndpoint {
 }
 
 struct GlobalDefaults<'a> {
+    server: &'a ServerConfig,
     timeout: Duration,
     max_body_bytes: usize,
     cache_max_bytes: usize,
@@ -633,6 +660,7 @@ impl CompiledEndpoint {
         cfg: &EndpointConfig,
         defaults: &GlobalDefaults<'_>,
         registry: &Metrics,
+        tls_clients: &mut HashMap<(BackendTlsConfig, bool), Arc<UpstreamClient>>,
     ) -> Result<Self, ConfigError> {
         let ep_timeout = cfg.timeout.unwrap_or(defaults.timeout);
         let max_body_bytes = cfg.max_body_bytes.unwrap_or(defaults.max_body_bytes);
@@ -696,7 +724,12 @@ impl CompiledEndpoint {
 
         let mut backends = Vec::with_capacity(cfg.backends.len());
         for b in &cfg.backends {
-            backends.push(CompiledBackend::compile(b, ep_timeout)?);
+            backends.push(CompiledBackend::compile(
+                b,
+                ep_timeout,
+                defaults.server,
+                tls_clients,
+            )?);
         }
 
         let method = cfg.method.to_uppercase();
@@ -769,6 +802,7 @@ impl CompiledGateway {
         let global_cache_budget = GlobalCacheBudget::new(cfg.server.cache_total_max_bytes);
 
         let defaults = GlobalDefaults {
+            server: &cfg.server,
             timeout: cfg.server.timeout,
             max_body_bytes: cfg.server.max_body_bytes,
             cache_max_bytes: cfg.server.cache_max_bytes,
@@ -783,9 +817,15 @@ impl CompiledGateway {
             response_headers: &cfg.response_headers,
         };
 
+        let mut tls_clients: HashMap<(BackendTlsConfig, bool), Arc<UpstreamClient>> = HashMap::new();
         let mut endpoints = Vec::with_capacity(cfg.endpoints.len());
         for ep in &cfg.endpoints {
-            endpoints.push(Arc::new(CompiledEndpoint::compile(ep, &defaults, metrics)?));
+            endpoints.push(Arc::new(CompiledEndpoint::compile(
+                ep,
+                &defaults,
+                metrics,
+                &mut tls_clients,
+            )?));
         }
 
         Ok(Self {
