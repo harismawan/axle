@@ -491,6 +491,66 @@ pub struct BackendTlsConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct HealthCheckConfig {
+    /// Upstream HTTP path probed via GET (must start with '/')
+    pub path: String,
+    /// Interval between probes (default: 10s)
+    #[serde(default = "default_hc_interval", with = "humantime_serde")]
+    pub interval: Duration,
+    /// Timeout per probe request (default: 2s)
+    #[serde(default = "default_hc_timeout", with = "humantime_serde")]
+    pub timeout: Duration,
+    /// Consecutive successes required to mark an unhealthy host healthy (default: 2)
+    #[serde(default = "default_hc_healthy_threshold")]
+    pub healthy_threshold: u32,
+    /// Consecutive failures required to mark a healthy host unhealthy (default: 3)
+    #[serde(default = "default_hc_unhealthy_threshold")]
+    pub unhealthy_threshold: u32,
+    /// Expected HTTP status code for a healthy probe (default: 200)
+    #[serde(default = "default_hc_expected_status")]
+    pub expected_status: u16,
+}
+
+fn default_hc_interval() -> Duration {
+    Duration::from_secs(10)
+}
+fn default_hc_timeout() -> Duration {
+    Duration::from_secs(2)
+}
+fn default_hc_healthy_threshold() -> u32 {
+    2
+}
+fn default_hc_unhealthy_threshold() -> u32 {
+    3
+}
+fn default_hc_expected_status() -> u16 {
+    200
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct OutlierDetectionConfig {
+    /// Consecutive connect/timeout/5xx failures before ejecting a host (default: 5)
+    #[serde(default = "default_od_consecutive_failures")]
+    pub consecutive_failures: u32,
+    /// Initial ejection duration (default: 30s)
+    #[serde(default = "default_od_base_ejection_time", with = "humantime_serde")]
+    pub base_ejection_time: Duration,
+    /// Maximum ejection duration under exponential backoff (default: 300s)
+    #[serde(default = "default_od_max_ejection_time", with = "humantime_serde")]
+    pub max_ejection_time: Duration,
+}
+
+fn default_od_consecutive_failures() -> u32 {
+    5
+}
+fn default_od_base_ejection_time() -> Duration {
+    Duration::from_secs(30)
+}
+fn default_od_max_ejection_time() -> Duration {
+    Duration::from_secs(300)
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct BackendConfig {
     /// List of upstream base URLs, load-balanced via lock-free round-robin
     pub hosts: Vec<String>,
@@ -553,6 +613,12 @@ pub struct BackendConfig {
     /// Forward incoming client's `Host` header to upstream (mutually exclusive with `host_header`)
     #[serde(default)]
     pub preserve_host: bool,
+    /// Optional active background HTTP health check per host
+    #[serde(default)]
+    pub health_check: Option<HealthCheckConfig>,
+    /// Optional passive outlier detection (ejection on consecutive connect/5xx errors)
+    #[serde(default)]
+    pub outlier_detection: Option<OutlierDetectionConfig>,
 }
 
 fn default_retry_backoff() -> Duration {

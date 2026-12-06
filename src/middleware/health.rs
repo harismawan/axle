@@ -1,0 +1,382 @@
+use crate::config::compiled::HostOverride;
+use crate::config::{HealthCheckConfig, OutlierDetectionConfig};
+use crate::proxy::client::{UpstreamBody, UpstreamClient};
+use arc_swap::ArcSwap;
+use http::header::HOST;
+use http::{Method, Request, Uri};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::task::JoinHandle;
+use tracing::{debug, warn};
+
+/// RAII container of background tasks (health probes, DNS discovery) tied to a `GatewayState`.
+/// Dropping the `GatewayState` (e.g. after SIGHUP reload or shutdown) aborts every task cleanly.
+#[derive(Default)]
+pub struct BackgroundTaskGuard {
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl BackgroundTaskGuard {
+    pub fn new() -> Self {
+        Self {
+            handles: Vec::new(),
+        }
+    }
+
+    pub fn push(&mut self, handle: JoinHandle<()>) {
+        self.handles.push(handle);
+    }
+
+    pub fn len(&self) -> usize {
+        self.handles.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.handles.is_empty()
+    }
+}
+
+impl Drop for BackgroundTaskGuard {
+    fn drop(&mut self) {
+        for handle in &self.handles {
+            handle.abort();
+        }
+    }
+}
+
+/// Per-host health and passive outlier state.
+pub struct HostSlot {
+    pub host: String,
+    pub static_uri: Option<Uri>,
+    active_healthy: AtomicBool,
+    active_successes: AtomicU32,
+    active_failures: AtomicU32,
+    outlier_failures: AtomicU32,
+    ejection_count: AtomicU32,
+    /// Ejection deadline in milliseconds since `HostHealthPool::epoch` (0 = not ejected).
+    ejected_until_ms: AtomicU64,
+}
+
+impl HostSlot {
+    pub fn new(host: String, static_uri: Option<Uri>) -> Self {
+        Self {
+            host,
+            static_uri,
+            active_healthy: AtomicBool::new(true),
+            active_successes: AtomicU32::new(0),
+            active_failures: AtomicU32::new(0),
+            outlier_failures: AtomicU32::new(0),
+            ejection_count: AtomicU32::new(0),
+            ejected_until_ms: AtomicU64::new(0),
+        }
+    }
+
+    /// Returns `true` when this host is actively healthy AND not currently ejected by outlier detection.
+    #[inline]
+    pub fn is_available(&self, now_ms: u64) -> bool {
+        if !self.active_healthy.load(Ordering::Relaxed) {
+            return false;
+        }
+        let until = self.ejected_until_ms.load(Ordering::Relaxed);
+        until == 0 || now_ms >= until
+    }
+
+    /// Update active health state from a single probe result.
+    pub fn record_active_result(&self, ok: bool, cfg: &HealthCheckConfig) {
+        if ok {
+            self.active_failures.store(0, Ordering::Relaxed);
+            let succ = self.active_successes.fetch_add(1, Ordering::Relaxed) + 1;
+            if succ >= cfg.healthy_threshold {
+                self.active_healthy.store(true, Ordering::Relaxed);
+            }
+        } else {
+            self.active_successes.store(0, Ordering::Relaxed);
+            let fail = self.active_failures.fetch_add(1, Ordering::Relaxed) + 1;
+            if fail >= cfg.unhealthy_threshold {
+                self.active_healthy.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Record a successful proxied response (resets consecutive outlier failures and backoff).
+    #[inline]
+    pub fn record_passive_success(&self) {
+        if self.outlier_failures.load(Ordering::Relaxed) != 0 {
+            self.outlier_failures.store(0, Ordering::Relaxed);
+        }
+        if self.ejection_count.load(Ordering::Relaxed) != 0 {
+            self.ejection_count.store(0, Ordering::Relaxed);
+        }
+        if self.ejected_until_ms.load(Ordering::Relaxed) != 0 {
+            self.ejected_until_ms.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Record a connect/timeout/5xx failure for passive outlier detection with exponential ejection.
+    #[inline]
+    pub fn record_passive_failure(&self, now_ms: u64, cfg: &OutlierDetectionConfig) {
+        let fails = self.outlier_failures.fetch_add(1, Ordering::Relaxed) + 1;
+        if fails >= cfg.consecutive_failures {
+            self.outlier_failures.store(0, Ordering::Relaxed);
+            let prev_ejects = self.ejection_count.fetch_add(1, Ordering::Relaxed);
+            let shift = prev_ejects.min(16);
+            let dur = cfg
+                .base_ejection_time
+                .saturating_mul(1u32 << shift)
+                .min(cfg.max_ejection_time);
+            let until = now_ms.saturating_add(dur.as_millis().max(1) as u64);
+            self.ejected_until_ms.store(until, Ordering::Relaxed);
+            warn!(
+                host = %self.host,
+                ejection_ms = dur.as_millis() as u64,
+                ejections = prev_ejects + 1,
+                "passive outlier detection ejected upstream host"
+            );
+        }
+    }
+}
+
+/// Lock-free host pool supporting active health checks, passive outlier detection,
+/// fail-open round-robin selection, and atomic host list replacement (for DNS discovery).
+pub struct HostHealthPool {
+    pub hosts: ArcSwap<Vec<Arc<HostSlot>>>,
+    epoch: Instant,
+    pub health_check: Option<HealthCheckConfig>,
+    pub outlier_detection: Option<OutlierDetectionConfig>,
+    rr_counter: AtomicUsize,
+}
+
+impl HostHealthPool {
+    pub fn new(
+        initial_slots: Vec<Arc<HostSlot>>,
+        health_check: Option<HealthCheckConfig>,
+        outlier_detection: Option<OutlierDetectionConfig>,
+    ) -> Self {
+        Self {
+            hosts: ArcSwap::from_pointee(initial_slots),
+            epoch: Instant::now(),
+            health_check,
+            outlier_detection,
+            rr_counter: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn now_ms(&self) -> u64 {
+        // +1 so valid ejection deadlines are always non-zero (0 means not ejected)
+        (self.epoch.elapsed().as_millis() as u64).saturating_add(1)
+    }
+
+    /// Pick a starting round-robin cursor for a new request.
+    #[inline]
+    pub fn next_cursor(&self) -> usize {
+        self.rr_counter.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Select a host for `(start_cursor, attempt)`:
+    /// - Skips unhealthy or currently ejected hosts.
+    /// - If ALL hosts are unhealthy/ejected, fails open and returns the round-robin host anyway.
+    /// - Returns `None` only when the host list is empty (e.g. unresolved DNS discovery).
+    pub fn select_host(&self, start_cursor: usize, attempt: u32) -> Option<Arc<HostSlot>> {
+        let list = self.hosts.load();
+        let len = list.len();
+        if len == 0 {
+            return None;
+        }
+        let now_ms = self.now_ms();
+        let base = (start_cursor.wrapping_add(attempt as usize)) % len;
+        if len == 1 {
+            return Some(Arc::clone(&list[0]));
+        }
+        for offset in 0..len {
+            let idx = (base + offset) % len;
+            let slot = &list[idx];
+            if slot.is_available(now_ms) {
+                return Some(Arc::clone(slot));
+            }
+        }
+        // Fail open: all hosts are marked unhealthy/ejected, try them round-robin anyway
+        Some(Arc::clone(&list[base]))
+    }
+
+    /// Replace the active host list atomically (used by DNS discovery), preserving existing
+    /// health/outlier state for hosts that remain in the new set.
+    pub fn replace_hosts(&self, new_hosts: Vec<(String, Option<Uri>)>) {
+        let current = self.hosts.load();
+        let mut existing_by_host: HashMap<&str, &Arc<HostSlot>> =
+            HashMap::with_capacity(current.len());
+        for slot in current.iter() {
+            existing_by_host.insert(slot.host.as_str(), slot);
+        }
+
+        let mut next = Vec::with_capacity(new_hosts.len());
+        for (host, static_uri) in new_hosts {
+            if let Some(prev) = existing_by_host.get(host.as_str()) {
+                next.push(Arc::clone(prev));
+            } else {
+                next.push(Arc::new(HostSlot::new(host, static_uri)));
+            }
+        }
+        self.hosts.store(Arc::new(next));
+    }
+
+    /// Record a passive request outcome on `slot` if outlier detection is configured.
+    #[inline]
+    pub fn record_passive_outcome(&self, slot: &HostSlot, failed: bool) {
+        if let Some(cfg) = &self.outlier_detection {
+            if failed {
+                slot.record_passive_failure(self.now_ms(), cfg);
+            } else {
+                slot.record_passive_success();
+            }
+        }
+    }
+
+    /// Snapshot `(host, is_healthy)` pairs for `/__metrics`.
+    pub fn metrics_snapshot(&self) -> Vec<(String, bool)> {
+        let list = self.hosts.load();
+        let now_ms = self.now_ms();
+        list.iter()
+            .map(|s| (s.host.clone(), s.is_available(now_ms)))
+            .collect()
+    }
+}
+
+/// Spawn a background active health-check loop for `pool`.
+/// Returns a `JoinHandle` that MUST be stored in `BackgroundTaskGuard` so it aborts on SIGHUP/drop.
+pub fn spawn_health_check_task(
+    pool: Arc<HostHealthPool>,
+    hc: HealthCheckConfig,
+    client: UpstreamClient,
+    host_override: HostOverride,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(hc.interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            ticker.tick().await;
+            let snapshot = pool.hosts.load_full();
+            for slot in snapshot.iter() {
+                let probe_url = format!("{}{}", slot.host, hc.path);
+                let ok = probe_single_host(&client, &probe_url, &hc, &host_override).await;
+                slot.record_active_result(ok, &hc);
+            }
+        }
+    })
+}
+
+async fn probe_single_host(
+    client: &UpstreamClient,
+    probe_url: &str,
+    hc: &HealthCheckConfig,
+    host_override: &HostOverride,
+) -> bool {
+    let mut builder = Request::builder().method(Method::GET).uri(probe_url);
+    if let HostOverride::Fixed(hv) = host_override {
+        builder = builder.header(HOST, hv.clone());
+    }
+    let Ok(req) = builder.body(UpstreamBody::empty()) else {
+        return false;
+    };
+
+    match tokio::time::timeout(hc.timeout, client.request(req)).await {
+        Ok(Ok(resp)) => {
+            let status = resp.status().as_u16();
+            let ok = status == hc.expected_status;
+            if !ok {
+                debug!(
+                    url = probe_url,
+                    status,
+                    expected = hc.expected_status,
+                    "active health probe returned unexpected status"
+                );
+            }
+            ok
+        }
+        Ok(Err(err)) => {
+            debug!(url = probe_url, error = %err, "active health probe request failed");
+            false
+        }
+        Err(_) => {
+            debug!(url = probe_url, "active health probe timed out");
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn outlier_detection_ejects_with_exponential_backoff_and_recovers() {
+        let od = OutlierDetectionConfig {
+            consecutive_failures: 2,
+            base_ejection_time: Duration::from_millis(40),
+            max_ejection_time: Duration::from_millis(100),
+        };
+        let s1 = Arc::new(HostSlot::new("http://h1".into(), None));
+        let s2 = Arc::new(HostSlot::new("http://h2".into(), None));
+        let pool = HostHealthPool::new(vec![Arc::clone(&s1), Arc::clone(&s2)], None, Some(od));
+
+        // 1 failure does not eject yet
+        pool.record_passive_outcome(&s1, true);
+        assert!(s1.is_available(pool.now_ms()));
+
+        // 2nd consecutive failure ejects s1 for 40ms
+        pool.record_passive_outcome(&s1, true);
+        assert!(!s1.is_available(pool.now_ms()));
+
+        // Round-robin skips ejected s1 and selects s2
+        for _ in 0..4 {
+            let picked = pool.select_host(pool.next_cursor(), 0).unwrap();
+            assert_eq!(picked.host, "http://h2");
+        }
+
+        // Wait past first ejection (40ms): s1 becomes available again
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(s1.is_available(pool.now_ms()));
+
+        // Two more failures eject s1 again with doubled backoff (80ms)
+        pool.record_passive_outcome(&s1, true);
+        pool.record_passive_outcome(&s1, true);
+        assert!(!s1.is_available(pool.now_ms()));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            !s1.is_available(pool.now_ms()),
+            "second ejection must last ~80ms (exponential backoff)"
+        );
+        std::thread::sleep(Duration::from_millis(45));
+        assert!(s1.is_available(pool.now_ms()));
+
+        // Passive success resets ejection count
+        pool.record_passive_outcome(&s1, false);
+        assert_eq!(s1.ejection_count.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn fails_open_when_all_hosts_are_unhealthy() {
+        let hc = HealthCheckConfig {
+            path: "/health".into(),
+            interval: Duration::from_secs(1),
+            timeout: Duration::from_secs(1),
+            healthy_threshold: 1,
+            unhealthy_threshold: 1,
+            expected_status: 200,
+        };
+        let s1 = Arc::new(HostSlot::new("http://h1".into(), None));
+        let s2 = Arc::new(HostSlot::new("http://h2".into(), None));
+        s1.record_active_result(false, &hc);
+        s2.record_active_result(false, &hc);
+
+        let pool = HostHealthPool::new(vec![s1, s2], Some(hc), None);
+        let first = pool.select_host(0, 0).unwrap();
+        let second = pool.select_host(1, 0).unwrap();
+        assert_eq!(first.host, "http://h1");
+        assert_eq!(second.host, "http://h2");
+    }
+}

@@ -1,5 +1,5 @@
 use crate::config::compiled::{
-    CompiledBackend, CompiledEndpoint, CompiledMapping, FieldTree, HostOverride,
+    CompiledBackend, CompiledEndpoint, CompiledMapping, FieldTree, HostOverride, ResolveUriError,
 };
 use crate::config::ErrorStrategy;
 use crate::metrics::Metrics;
@@ -434,11 +434,17 @@ async fn call_backend_raw(
         }
         let attempt_deadline = (attempt_start + backend.timeout).min(endpoint_deadline);
 
-        let target_uri = backend
-            .resolve_uri(start_host_idx, attempt, params, filtered_query)
-            .map_err(|e| BackendCallError {
-                status: StatusCode::BAD_GATEWAY,
-                message: format!("invalid upstream URI: {e}"),
+        let (target_uri, host_slot) = backend
+            .resolve_uri_with_slot(start_host_idx, attempt, params, filtered_query)
+            .map_err(|e| match e {
+                ResolveUriError::NoAvailableHosts => BackendCallError {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    message: "no upstream hosts available from discovery".into(),
+                },
+                ResolveUriError::InvalidUri(err) => BackendCallError {
+                    status: StatusCode::BAD_GATEWAY,
+                    message: format!("invalid upstream URI: {err}"),
+                },
             })?;
 
         let mut upstream_req = Request::new(UpstreamBody::full(req_body.clone()));
@@ -525,6 +531,7 @@ async fn call_backend_raw(
             Ok(r) => r,
             Err((status, message)) => {
                 metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+                backend.record_passive_outcome(host_slot.as_deref(), true);
                 last_err = Some(BackendCallError { status, message });
                 continue;
             }
@@ -534,12 +541,15 @@ async fn call_backend_raw(
 
         if status.is_server_error() {
             metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+            backend.record_passive_outcome(host_slot.as_deref(), true);
             last_err = Some(BackendCallError {
                 status: StatusCode::BAD_GATEWAY,
                 message: format!("upstream returned status {}", status.as_u16()),
             });
             continue;
         }
+
+        backend.record_passive_outcome(host_slot.as_deref(), false);
 
         if !status.is_success() {
             if let Some(permit) = cb_permit.take() {

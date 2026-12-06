@@ -381,6 +381,55 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
                     ));
                 }
             }
+
+            if let Some(hc) = &backend.health_check {
+                if !hc.path.starts_with('/') {
+                    errors.push(format!(
+                        "{b_prefix}.health_check.path '{}' must start with '/'",
+                        hc.path
+                    ));
+                }
+                if hc.interval.is_zero() {
+                    errors.push(format!("{b_prefix}.health_check.interval must be > 0"));
+                }
+                if hc.timeout.is_zero() {
+                    errors.push(format!("{b_prefix}.health_check.timeout must be > 0"));
+                }
+                if hc.healthy_threshold == 0 {
+                    errors.push(format!(
+                        "{b_prefix}.health_check.healthy_threshold must be >= 1"
+                    ));
+                }
+                if hc.unhealthy_threshold == 0 {
+                    errors.push(format!(
+                        "{b_prefix}.health_check.unhealthy_threshold must be >= 1"
+                    ));
+                }
+                if !(100..=599).contains(&hc.expected_status) {
+                    errors.push(format!(
+                        "{b_prefix}.health_check.expected_status {} must be between 100 and 599",
+                        hc.expected_status
+                    ));
+                }
+            }
+
+            if let Some(od) = &backend.outlier_detection {
+                if od.consecutive_failures == 0 {
+                    errors.push(format!(
+                        "{b_prefix}.outlier_detection.consecutive_failures must be >= 1"
+                    ));
+                }
+                if od.base_ejection_time.is_zero() {
+                    errors.push(format!(
+                        "{b_prefix}.outlier_detection.base_ejection_time must be > 0"
+                    ));
+                }
+                if od.max_ejection_time < od.base_ejection_time {
+                    errors.push(format!(
+                        "{b_prefix}.outlier_detection.max_ejection_time must be >= base_ejection_time"
+                    ));
+                }
+            }
         }
     }
 
@@ -805,5 +854,41 @@ endpoints:
             .unwrap_err()
             .to_string();
         assert!(err.contains("host_header"), "got: {err}");
+    }
+
+    #[test]
+    fn validates_health_check_and_outlier_detection() {
+        let yaml_bad = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+        health_check:
+          path: "no-slash"
+          interval: "0s"
+          timeout: "0s"
+          healthy_threshold: 0
+          unhealthy_threshold: 0
+          expected_status: 99
+        outlier_detection:
+          consecutive_failures: 0
+          base_ejection_time: "10s"
+          max_ejection_time: "5s"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_bad)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("health_check.path"), "got: {err}");
+        assert!(err.contains("health_check.interval"), "got: {err}");
+        assert!(err.contains("health_check.timeout"), "got: {err}");
+        assert!(err.contains("health_check.healthy_threshold"), "got: {err}");
+        assert!(err.contains("health_check.unhealthy_threshold"), "got: {err}");
+        assert!(err.contains("health_check.expected_status"), "got: {err}");
+        assert!(err.contains("outlier_detection.consecutive_failures"), "got: {err}");
+        assert!(err.contains("outlier_detection.max_ejection_time"), "got: {err}");
     }
 }

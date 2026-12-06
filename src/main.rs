@@ -124,7 +124,7 @@ async fn main() -> ExitCode {
 
     match cli.command {
         Commands::Check { config } => match GatewayConfig::from_file(&config) {
-            Ok(cfg) => match GatewayState::from_config(&cfg) {
+            Ok(cfg) => match GatewayState::from_config_for_check(&cfg) {
                 Ok(_) => {
                     println!(
                         "OK: '{}' is valid ({} endpoints, listen={})",

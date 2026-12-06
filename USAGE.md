@@ -438,6 +438,8 @@ Menggunakan radix-tree router `matchit`:
 | `tls` | `BackendTlsConfig` | Tidak | `null` | Konfigurasi TLS/mTLS khusus backend ini: `ca_file` (PEM CA kustom), `client_cert_file` + `client_key_file` (wajib berpasangan untuk mTLS), `server_name` (override SNI/verifikasi sertifikat), dan `insecure_skip_verify` (default `false`; mencatat peringatan saat startup jika `true`). Satu HTTP client dibangun & dipakai ulang per konfigurasi TLS unik saat kompilasi. |
 | `host_header` | `string` | Tidak | `null` | Mengirim nilai header `Host` tetap ke upstream (mutually exclusive dengan `preserve_host: true`). Default: `Host` diturunkan dari URL upstream. |
 | `preserve_host` | `bool` | Tidak | `false` | Meneruskan header `Host` / `:authority` asli client ke upstream (mutually exclusive dengan `host_header`). |
+| `health_check` | `HealthCheckConfig` | Tidak | `null` | Active HTTP health check periodik per host di background (`path`, `interval` default `10s`, `timeout` default `2s`, `healthy_threshold` default `2`, `unhealthy_threshold` default `3`, `expected_status` default `200`). Task otomatis dihentikan saat `SIGHUP` reload; status diekspos via `axle_backend_host_healthy` di `/__metrics`. |
+| `outlier_detection` | `OutlierDetectionConfig` | Tidak | `null` | Passive outlier detection: mengeluarkan (eject) host setelah `consecutive_failures` (default `5`) error koneksi/timeout/`5xx` berturut-turut dengan durasi eksponensial `base_ejection_time` (default `30s`) s.d. `max_ejection_time` (default `300s`). Round-robin melewati host yang unhealthy/ejected; jika **semua** host unhealthy, gateway **fail open** (tetap mencoba host secara round-robin). |
 
 ### 10.1 Urutan Pipeline Transformasi JSON
 
@@ -530,6 +532,7 @@ Aktif saat `server.metrics_enabled: true`, mengembalikan format teks **Prometheu
 | `axle_request_duration_seconds` | histogram | Histogram latensi end-to-end (bucket 1ms s.d. 1000ms + `+Inf`). |
 | `axle_endpoint_requests_total{endpoint="...",class="..."}` | counter | Breakdown request per endpoint & status class. |
 | `axle_endpoint_duration_seconds_sum{endpoint="..."}` | counter | Akumulasi latensi per endpoint (detik). |
+| `axle_backend_host_healthy{endpoint="...",backend="...",host="..."}` | gauge | Status kesehatan per host upstream (`1` = sehat & aktif, `0` = unhealthy atau ejected). |
 
 ---
 

@@ -8,6 +8,7 @@ use crate::config::compiled::{
 use crate::config::{ConfigError, GatewayConfig, OutputEncoding};
 use crate::metrics::Metrics;
 use crate::middleware::compression::{ensure_vary_accept_encoding, CompiledCompression};
+use crate::middleware::health::{spawn_health_check_task, BackgroundTaskGuard};
 use crate::proxy::aggregate::execute_aggregate;
 use crate::proxy::client::{
     is_forwarding_header, is_hop_by_hop_header, parse_connection_headers, UpstreamClient,
@@ -113,6 +114,7 @@ pub struct GatewayState {
     pub client: UpstreamClient,
     pub h2_client: UpstreamClient,
     pub metrics: Arc<Metrics>,
+    pub _bg_tasks: BackgroundTaskGuard,
 }
 
 impl GatewayState {
@@ -121,21 +123,65 @@ impl GatewayState {
         Self::from_config_with_metrics(cfg, metrics)
     }
 
+    /// Compile and validate `GatewayState` without spawning background probe/discovery tasks
+    /// (used by `axle check` dry-run validation).
+    pub fn from_config_for_check(cfg: &GatewayConfig) -> Result<Self, ConfigError> {
+        let metrics = Arc::new(Metrics::new());
+        Self::build_state(cfg, metrics, false)
+    }
+
     /// Build a fresh `GatewayState` preserving an existing `Metrics` registry (used for SIGHUP reload).
     pub fn from_config_with_metrics(
         cfg: &GatewayConfig,
         metrics: Arc<Metrics>,
     ) -> Result<Self, ConfigError> {
+        Self::build_state(cfg, metrics, true)
+    }
+
+    fn build_state(
+        cfg: &GatewayConfig,
+        metrics: Arc<Metrics>,
+        spawn_bg: bool,
+    ) -> Result<Self, ConfigError> {
         let compiled = CompiledGateway::compile(cfg, &metrics)?;
         let router = Router::build(&compiled.endpoints)?;
         let client = client::build_upstream_client(&compiled.server);
         let h2_client = client::build_upstream_client_h2c(&compiled.server);
+        let mut bg_tasks = BackgroundTaskGuard::new();
+
+        if spawn_bg && tokio::runtime::Handle::try_current().is_ok() {
+            for ep in &compiled.endpoints {
+                for backend in &ep.backends {
+                    if let Some(pool) = &backend.health_pool {
+                        if let Some(hc) = &pool.health_check {
+                            let probe_client = backend
+                                .client
+                                .as_deref()
+                                .unwrap_or(if backend.http2_only {
+                                    &h2_client
+                                } else {
+                                    &client
+                                })
+                                .clone();
+                            bg_tasks.push(spawn_health_check_task(
+                                Arc::clone(pool),
+                                hc.clone(),
+                                probe_client,
+                                backend.host_override.clone(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(Self {
             config: compiled,
             router,
             client,
             h2_client,
             metrics,
+            _bg_tasks: bg_tasks,
         })
     }
 }
@@ -214,7 +260,8 @@ fn try_serve_operational(
         return Some(json_response(StatusCode::OK, Bytes::from(body)));
     }
     if state.config.server.metrics_enabled && path == "/__metrics" {
-        let text = state.metrics.render_prometheus();
+        let mut text = state.metrics.render_prometheus();
+        append_host_health_metrics(state, &mut text);
         let resp = Response::builder()
             .status(StatusCode::OK)
             .header(
@@ -226,6 +273,41 @@ fn try_serve_operational(
         return Some(resp);
     }
     None
+}
+
+fn escape_prom_label(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
+fn append_host_health_metrics(state: &GatewayState, out: &mut String) {
+    let mut header_written = false;
+    for ep in &state.config.endpoints {
+        let ep_label = escape_prom_label(&format!("{} {}", ep.method, ep.path));
+        for (b_idx, backend) in ep.backends.iter().enumerate() {
+            let Some(pool) = &backend.health_pool else {
+                continue;
+            };
+            let snap = pool.metrics_snapshot();
+            if snap.is_empty() {
+                continue;
+            }
+            if !header_written {
+                out.push_str("# HELP axle_backend_host_healthy Whether a backend upstream host is currently healthy and not ejected (1=healthy, 0=unhealthy/ejected).\n");
+                out.push_str("# TYPE axle_backend_host_healthy gauge\n");
+                header_written = true;
+            }
+            for (host, healthy) in snap {
+                let h_label = escape_prom_label(&host);
+                let val = if healthy { 1 } else { 0 };
+                let _ = writeln!(
+                    out,
+                    "axle_backend_host_healthy{{endpoint=\"{ep_label}\",backend=\"{b_idx}\",host=\"{h_label}\"}} {val}"
+                );
+            }
+        }
+    }
 }
 
 /// Request handler for the dedicated admin listener (`server.admin_listen`).

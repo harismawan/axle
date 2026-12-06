@@ -4947,3 +4947,275 @@ endpoints:
 
     let _ = shutdown.send(());
 }
+
+#[tokio::test]
+async fn test_item5_active_health_check_outlier_detection_metrics_and_reload_cleanup() {
+    use std::sync::atomic::AtomicBool;
+    let up1_health_ok = Arc::new(AtomicBool::new(true));
+    let up2_health_ok = Arc::new(AtomicBool::new(true));
+    let up1_probes = Arc::new(AtomicUsize::new(0));
+    let up2_probes = Arc::new(AtomicUsize::new(0));
+
+    let h1 = Arc::clone(&up1_health_ok);
+    let p1 = Arc::clone(&up1_probes);
+    let up1 = spawn_mock_server(move |req| {
+        let h1 = Arc::clone(&h1);
+        let p1 = Arc::clone(&p1);
+        async move {
+            if req.uri().path() == "/health" {
+                p1.fetch_add(1, Ordering::Relaxed);
+                let code = if h1.load(Ordering::Relaxed) {
+                    StatusCode::OK
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                };
+                Response::builder()
+                    .status(code)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap()
+            } else {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from_static(br#"{"host":"up1"}"#)))
+                    .unwrap()
+            }
+        }
+    })
+    .await;
+
+    let h2 = Arc::clone(&up2_health_ok);
+    let p2 = Arc::clone(&up2_probes);
+    let up2 = spawn_mock_server(move |req| {
+        let h2 = Arc::clone(&h2);
+        let p2 = Arc::clone(&p2);
+        async move {
+            if req.uri().path() == "/health" {
+                p2.fetch_add(1, Ordering::Relaxed);
+                let code = if h2.load(Ordering::Relaxed) {
+                    StatusCode::OK
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                };
+                Response::builder()
+                    .status(code)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap()
+            } else {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from_static(br#"{"host":"up2"}"#)))
+                    .unwrap()
+            }
+        }
+    })
+    .await;
+
+    let od_good = spawn_mock_server(|_req| async move {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"host":"good"}"#)))
+            .unwrap()
+    })
+    .await;
+
+    let od_bad_hits = Arc::new(AtomicUsize::new(0));
+    let b_hits = Arc::clone(&od_bad_hits);
+    let od_bad = spawn_mock_server(move |_req| {
+        let b_hits = Arc::clone(&b_hits);
+        async move {
+            b_hits.fetch_add(1, Ordering::Relaxed);
+            Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .body(Full::new(Bytes::from_static(b"err")))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let yaml_v1 = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  metrics_enabled: true
+endpoints:
+  - path: "/active"
+    method: "GET"
+    output_encoding: "json"
+    backends:
+      - hosts: ["{up1}", "{up2}"]
+        url_pattern: "/data"
+        health_check:
+          path: "/health"
+          interval: "35ms"
+          timeout: "500ms"
+          healthy_threshold: 2
+          unhealthy_threshold: 2
+          expected_status: 200
+  - path: "/outlier"
+    method: "GET"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["{od_bad}", "{od_good}"]
+        url_pattern: "/data"
+        outlier_detection:
+          consecutive_failures: 2
+          base_ejection_time: "2s"
+          max_ejection_time: "10s"
+"#
+    );
+
+    let cfg1 = GatewayConfig::from_yaml_str(&yaml_v1).unwrap();
+    let holder = Arc::new(ArcSwap::from_pointee(GatewayState::from_config(&cfg1).unwrap()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    let h_srv = Arc::clone(&holder);
+    tokio::spawn(async move {
+        let _ = serve_with_listener(listener, h_srv, None, async {
+            let _ = rx.await;
+        })
+        .await;
+    });
+
+    let client = reqwest::Client::new();
+    let gw_url = format!("http://{addr}");
+
+    // 1. Mark up2 unhealthy via active health check -> traffic routes exclusively to up1
+    up2_health_ok.store(false, Ordering::Relaxed);
+    tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+
+    let metrics_1 = client
+        .get(format!("{gw_url}/__metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        metrics_1.contains(&format!(
+            "axle_backend_host_healthy{{endpoint=\"GET /active\",backend=\"0\",host=\"{up1}\"}} 1"
+        )),
+        "expected up1 healthy=1 in metrics:\n{metrics_1}"
+    );
+    assert!(
+        metrics_1.contains(&format!(
+            "axle_backend_host_healthy{{endpoint=\"GET /active\",backend=\"0\",host=\"{up2}\"}} 0"
+        )),
+        "expected up2 healthy=0 in metrics:\n{metrics_1}"
+    );
+
+    for _ in 0..6 {
+        let v: Value = client
+            .get(format!("{gw_url}/active"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(v["host"], "up1", "unhealthy up2 must be skipped");
+    }
+
+    // 2. Mark up1 unhealthy too -> all hosts unhealthy -> fail open still serves 200
+    up1_health_ok.store(false, Ordering::Relaxed);
+    tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+    let r_fail_open = client.get(format!("{gw_url}/active")).send().await.unwrap();
+    assert_eq!(
+        r_fail_open.status(),
+        200,
+        "all hosts unhealthy must fail open and still try hosts"
+    );
+
+    // 3. Recover both hosts -> up2 becomes healthy again
+    up1_health_ok.store(true, Ordering::Relaxed);
+    up2_health_ok.store(true, Ordering::Relaxed);
+    tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+    let mut seen_up2 = false;
+    for _ in 0..6 {
+        let v: Value = client
+            .get(format!("{gw_url}/active"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if v["host"] == "up2" {
+            seen_up2 = true;
+        }
+    }
+    assert!(seen_up2, "recovered up2 must re-enter round-robin");
+
+    // 4. Passive outlier detection: 2 consecutive 5xx on od_bad ejects it
+    // Trigger enough requests for od_bad to receive 2 5xx responses
+    for _ in 0..4 {
+        let _ = client.get(format!("{gw_url}/outlier")).send().await.unwrap();
+    }
+    assert_eq!(
+        od_bad_hits.load(Ordering::Relaxed),
+        2,
+        "od_bad should be ejected right after 2 consecutive 5xx failures"
+    );
+    // Next 5 requests must ALL hit od_good (od_bad stays ejected)
+    for _ in 0..5 {
+        let r = client.get(format!("{gw_url}/outlier")).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["host"], "good");
+    }
+    assert_eq!(od_bad_hits.load(Ordering::Relaxed), 2);
+
+    let metrics_2 = client
+        .get(format!("{gw_url}/__metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        metrics_2.contains(&format!(
+            "axle_backend_host_healthy{{endpoint=\"GET /outlier\",backend=\"0\",host=\"{od_bad}\"}} 0"
+        )),
+        "ejected outlier host must report 0 in metrics:\n{metrics_2}"
+    );
+
+    // 5. Reload config removing health-checked backend -> old probe tasks MUST abort (no leak)
+    let yaml_v2 = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+endpoints:
+  - path: "/simple"
+    method: "GET"
+    backends:
+      - hosts: ["{od_good}"]
+        url_pattern: "/data"
+"#
+    );
+    let cfg2 = GatewayConfig::from_yaml_str(&yaml_v2).unwrap();
+    reload_state_from_config(&holder, &cfg2).unwrap();
+    // Wait a tick for aborted tasks to drop cleanly, then snapshot probe counts
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let p1_after = up1_probes.load(Ordering::Relaxed);
+    let p2_after = up2_probes.load(Ordering::Relaxed);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(
+        up1_probes.load(Ordering::Relaxed),
+        p1_after,
+        "old health check probe task for up1 leaked after reload"
+    );
+    assert_eq!(
+        up2_probes.load(Ordering::Relaxed),
+        p2_after,
+        "old health check probe task for up2 leaked after reload"
+    );
+
+    let _ = tx.send(());
+}

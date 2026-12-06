@@ -1,4 +1,4 @@
-use crate::config::compiled::{CompiledEndpoint, HostOverride};
+use crate::config::compiled::{CompiledEndpoint, HostOverride, ResolveUriError};
 use crate::metrics::Metrics;
 use crate::proxy::aggregate::{read_limited_body, BackendCallError};
 use crate::proxy::client::{
@@ -200,11 +200,17 @@ pub async fn execute_passthrough(
         }
         let attempt_deadline = (attempt_start + backend.timeout).min(endpoint_deadline);
 
-        let target_uri = backend
-            .resolve_uri(start_host_idx, attempt, params, filtered_query)
-            .map_err(|e| BackendCallError {
-                status: StatusCode::BAD_GATEWAY,
-                message: format!("invalid upstream URI: {e}"),
+        let (target_uri, host_slot) = backend
+            .resolve_uri_with_slot(start_host_idx, attempt, params, filtered_query)
+            .map_err(|e| match e {
+                ResolveUriError::NoAvailableHosts => BackendCallError {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    message: "no upstream hosts available from discovery".into(),
+                },
+                ResolveUriError::InvalidUri(err) => BackendCallError {
+                    status: StatusCode::BAD_GATEWAY,
+                    message: format!("invalid upstream URI: {err}"),
+                },
             })?;
 
         let out_body = match streamed_body.take() {
@@ -332,6 +338,7 @@ pub async fn execute_passthrough(
                     });
                 }
                 metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+                backend.record_passive_outcome(host_slot.as_deref(), true);
                 last_err = Some(BackendCallError { status, message });
                 continue;
             }
@@ -341,6 +348,7 @@ pub async fn execute_passthrough(
 
         if status.is_server_error() && attempt + 1 < max_attempts {
             metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+            backend.record_passive_outcome(host_slot.as_deref(), true);
             last_err = Some(BackendCallError {
                 status,
                 message: format!("upstream returned status {}", status.as_u16()),
@@ -350,11 +358,15 @@ pub async fn execute_passthrough(
 
         if status.is_server_error() {
             metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+            backend.record_passive_outcome(host_slot.as_deref(), true);
             if let Some(permit) = cb_permit.take() {
                 permit.record_failure();
             }
-        } else if let Some(permit) = cb_permit.take() {
-            permit.record_success();
+        } else {
+            backend.record_passive_outcome(host_slot.as_deref(), false);
+            if let Some(permit) = cb_permit.take() {
+                permit.record_success();
+            }
         }
 
         // Full-duplex WebSocket tunnel on 101 Switching Protocols
