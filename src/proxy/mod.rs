@@ -10,7 +10,9 @@ use crate::proxy::aggregate::execute_aggregate;
 use crate::proxy::client::{
     is_forwarding_header, is_hop_by_hop_header, parse_connection_headers, UpstreamClient,
 };
-use crate::proxy::passthrough::{execute_passthrough, is_websocket_upgrade, PassthroughBody};
+use crate::proxy::passthrough::{
+    execute_passthrough, is_websocket_upgrade, PassthroughBody, PassthroughReqBody,
+};
 use crate::router::Router;
 use bytes::Bytes;
 use http::header::{
@@ -729,31 +731,67 @@ async fn dispatch_request(
         state.metrics.inc_cache_miss();
     }
 
-    // 7. Read incoming body with effective per-endpoint max_body_bytes and remaining endpoint deadline
-    // Fast path: skip async frame polling completely for bodyless GET/HEAD requests
+    // 7. Prepare incoming request body:
+    // - `no-op` mode streams request bodies directly to upstream without buffering (checking
+    //   Content-Length up front for fast 413 and enforcing max_body_bytes incrementally while streaming).
+    // - `json` mode buffers the incoming body because fan-out may send it to multiple backends.
     let max_body = endpoint.max_body_bytes;
-    let req_body = if client_upgrade.is_some() || incoming_body.is_end_stream() {
-        Bytes::new()
-    } else {
-        match tokio::time::timeout_at(
-            endpoint_deadline,
-            read_incoming_body(incoming_body, max_body),
-        )
-        .await
-        {
-            Ok(Ok(b)) => b,
-            Ok(Err(status)) => {
-                return (
-                    error_json(status, "request body too large or unreadable"),
-                    matched_ep,
-                );
+    enum PreparedReqBody {
+        Buffered(Bytes),
+        Passthrough(PassthroughReqBody),
+    }
+
+    let prepared_body = match endpoint.output_encoding {
+        OutputEncoding::NoOp => {
+            if client_upgrade.is_some() || incoming_body.is_end_stream() {
+                PreparedReqBody::Passthrough(PassthroughReqBody::Empty)
+            } else {
+                // Fast pre-flight 413 if Content-Length header already exceeds max_body_bytes
+                if let Some(cl) = parts
+                    .headers
+                    .get(CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                {
+                    if cl > max_body {
+                        return (
+                            error_json(
+                                StatusCode::PAYLOAD_TOO_LARGE,
+                                "request body too large or unreadable",
+                            ),
+                            matched_ep,
+                        );
+                    }
+                }
+                PreparedReqBody::Passthrough(PassthroughReqBody::Stream(incoming_body))
             }
-            Err(_) => {
-                return (
-                    error_json(StatusCode::REQUEST_TIMEOUT, "request body read timed out"),
-                    matched_ep,
-                );
-            }
+        }
+        OutputEncoding::Json => {
+            let req_body = if client_upgrade.is_some() || incoming_body.is_end_stream() {
+                Bytes::new()
+            } else {
+                match tokio::time::timeout_at(
+                    endpoint_deadline,
+                    read_incoming_body(incoming_body, max_body),
+                )
+                .await
+                {
+                    Ok(Ok(b)) => b,
+                    Ok(Err(status)) => {
+                        return (
+                            error_json(status, "request body too large or unreadable"),
+                            matched_ep,
+                        );
+                    }
+                    Err(_) => {
+                        return (
+                            error_json(StatusCode::REQUEST_TIMEOUT, "request body read timed out"),
+                            matched_ep,
+                        );
+                    }
+                }
+            };
+            PreparedReqBody::Buffered(req_body)
         }
     };
 
@@ -780,8 +818,8 @@ async fn dispatch_request(
 
     let outer_safety_deadline = endpoint_deadline + Duration::from_millis(50);
     let exec_result = tokio::time::timeout_at(outer_safety_deadline, async {
-        match endpoint.output_encoding {
-            OutputEncoding::NoOp => {
+        match prepared_body {
+            PreparedReqBody::Passthrough(req_body) => {
                 let res = execute_passthrough(
                     &state.client,
                     &state.metrics,
@@ -817,7 +855,7 @@ async fn dispatch_request(
                     }),
                 }
             }
-            OutputEncoding::Json => {
+            PreparedReqBody::Buffered(req_body) => {
                 let res = execute_aggregate(
                     &state.client,
                     &state.metrics,

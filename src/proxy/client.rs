@@ -2,14 +2,152 @@ use crate::config::ServerConfig;
 use bytes::Bytes;
 use http::header::{HeaderMap, HeaderName, CONNECTION};
 use http_body_util::Full;
+use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use smallvec::SmallVec;
-use std::sync::Once;
+use std::fmt;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Once};
+use std::task::{Context, Poll};
 
-pub type UpstreamClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
+#[derive(Debug)]
+pub enum UpstreamBodyError {
+    PayloadTooLarge,
+    Hyper(hyper::Error),
+}
+
+impl fmt::Display for UpstreamBodyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PayloadTooLarge => write!(f, "request body exceeded max_body_bytes"),
+            Self::Hyper(e) => write!(f, "request body stream error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for UpstreamBodyError {}
+
+/// Zero-Box wrapper around `hyper::body::Incoming` that enforces `max_body_bytes`
+/// while streaming DATA frames (and passing TRAILERS straight through).
+pub struct LimitedStreamBody {
+    inner: Incoming,
+    remaining: usize,
+    exceeded: Arc<AtomicBool>,
+}
+
+impl Body for LimitedStreamBody {
+    type Data = Bytes;
+    type Error = UpstreamBodyError;
+
+    #[inline]
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    if data.len() > this.remaining {
+                        this.exceeded.store(true, Ordering::Release);
+                        return Poll::Ready(Some(Err(UpstreamBodyError::PayloadTooLarge)));
+                    }
+                    this.remaining -= data.len();
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(UpstreamBodyError::Hyper(e)))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    #[inline]
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> SizeHint {
+        let mut hint = self.inner.size_hint();
+        if let Some(upper) = hint.upper() {
+            if upper > self.remaining as u64 {
+                hint.set_upper(self.remaining as u64);
+            }
+        }
+        hint
+    }
+}
+
+/// Zero-Box upstream request body supporting both buffered `Full<Bytes>` and streamed `Incoming`.
+pub enum UpstreamBody {
+    Full(Full<Bytes>),
+    Stream(LimitedStreamBody),
+}
+
+impl UpstreamBody {
+    #[inline]
+    pub fn empty() -> Self {
+        Self::Full(Full::new(Bytes::new()))
+    }
+
+    #[inline]
+    pub fn full(bytes: Bytes) -> Self {
+        Self::Full(Full::new(bytes))
+    }
+
+    #[inline]
+    pub fn stream(inner: Incoming, max_bytes: usize, exceeded: Arc<AtomicBool>) -> Self {
+        Self::Stream(LimitedStreamBody {
+            inner,
+            remaining: max_bytes,
+            exceeded,
+        })
+    }
+}
+
+impl Body for UpstreamBody {
+    type Data = Bytes;
+    type Error = UpstreamBodyError;
+
+    #[inline]
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.get_mut() {
+            Self::Full(full) => match Pin::new(full).poll_frame(cx) {
+                Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
+                Poll::Ready(Some(Err(never))) => match never {},
+                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            },
+            Self::Stream(stream) => Pin::new(stream).poll_frame(cx),
+        }
+    }
+
+    #[inline]
+    fn is_end_stream(&self) -> bool {
+        match self {
+            Self::Full(full) => full.is_end_stream(),
+            Self::Stream(stream) => stream.is_end_stream(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            Self::Full(full) => full.size_hint(),
+            Self::Stream(stream) => stream.size_hint(),
+        }
+    }
+}
+
+pub type UpstreamClient = Client<HttpsConnector<HttpConnector>, UpstreamBody>;
 
 static INIT_CRYPTO: Once = Once::new();
 

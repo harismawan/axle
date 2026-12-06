@@ -387,8 +387,9 @@ Menggunakan radix-tree router `matchit`:
   - Mendukung `group`, `on_error: ignore`, `fallback`, dan response compression.
 - **`no-op` (zero-copy streaming pass-through)**:
   - Wajib memiliki tepat **1 backend**.
-  - Melewati parsing/serialisasi JSON sepenuhnya; meneruskan status code, header upstream, dan frame body secara **streaming chunk-by-chunk** (termasuk HTTP/2 trailers untuk **gRPC** dan **SSE**).
-  - Mendukung full-duplex **WebSocket upgrade** (`Connection: Upgrade`, `Upgrade: websocket` → `101 Switching Protocols`).
+  - Melewati parsing/serialisasi JSON sepenuhnya; meneruskan **request body maupun response body** secara **streaming chunk-by-chunk** tanpa buffering (sambil membatasi `max_body_bytes` secara inkremental dan mengembalikan `413` bila terlampaui sebelum response dimulai), termasuk HTTP/2 trailers untuk **gRPC** dan **SSE**.
+  - Mendukung full-duplex **WebSocket upgrade** (`Connection: Upgrade`, `Upgrade: websocket` -> `101 Switching Protocols`).
+  - Retry pada mode `no-op` hanya berlaku ketika request body tidak di-stream (mis. `GET`/`HEAD` atau body kosong).
   - Jika `cache_ttl` diaktifkan pada endpoint `no-op`, response di-buffer untuk disimpan ke cache.
 
 ### 9.4 Keamanan Cache, Forwarding Headers, & Validasi Route Params
@@ -429,7 +430,7 @@ Menggunakan radix-tree router `matchit`:
 | `extra_headers` | `map<string, string>` | Tidak | `{}` | Header statis yang selalu disuntikkan ke request menuju backend ini. |
 | `on_error` | `"fail" \| "ignore"` | Tidak | `"fail"` | `"fail"` = gagal jika backend error; `"ignore"` = abaikan backend yang gagal dan tetap kembalikan hasil backend lain (graceful degradation). |
 | `fallback` | `any (JSON)` | Tidak | `null` | Nilai JSON statis yang dikembalikan jika backend gagal (hanya mode `json`). Jika `group` diset, fallback dibungkus dalam `group` tersebut. Prioritas lebih tinggi daripada `on_error: ignore`. |
-| `retries` | `u32` | Tidak | `0` | Jumlah percobaan ulang saat network error, timeout, atau HTTP `5xx`. Setiap retry otomatis berpindah ke host berikutnya di `hosts[]` (failover). |
+| `retries` | `u32` | Tidak | `0` | Jumlah percobaan ulang saat network error, timeout, atau HTTP `5xx`. Setiap retry otomatis berpindah ke host berikutnya di `hosts[]` (failover). Pada mode `no-op`, retry hanya aktif bila request body tidak di-stream (body kosong / `GET` / `HEAD`). |
 | `retry_backoff` | `duration` | Tidak | `"50ms"` | Jeda dasar antar retry dengan exponential backoff (`retry_backoff * 2^(attempt-1)`, cap `2^5`). Set `"0ms"` untuk failover instan ke host lain. |
 | `retry_non_idempotent` | `bool` | Tidak | `false` | Default hanya method idempotent (`GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`) yang di-retry. Set `true` untuk mengizinkan retry pada `POST`/`PATCH`. |
 | `circuit_breaker` | `CircuitBreakerConfig` | Tidak | `null` | Circuit breaker lock-free per backend. |

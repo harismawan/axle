@@ -1,11 +1,9 @@
 use crate::config::{ApiKeyAuthConfig, AuthConfig, ConfigError, JwtAuthConfig};
 use crate::proxy::aggregate::{read_limited_body, BodyReadError};
-use crate::proxy::client::UpstreamClient;
+use crate::proxy::client::{UpstreamBody, UpstreamClient};
 use arc_swap::ArcSwap;
-use bytes::Bytes;
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 use http::{Method, Request};
-use http_body_util::Full;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
 use serde_json::Value;
@@ -170,7 +168,7 @@ impl JwksCache {
         let req = Request::builder()
             .method(Method::GET)
             .uri(&self.url)
-            .body(Full::new(Bytes::new()))
+            .body(UpstreamBody::empty())
             .map_err(|e| format!("invalid jwks request: {e}"))?;
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -529,7 +527,9 @@ mod tests {
     async fn jwks_failure_cooldown_serves_stale_keys_and_caps_body_size() {
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         use base64::Engine as _;
+        use bytes::Bytes;
         use http::{Response, StatusCode};
+        use http_body_util::Full;
         use hyper::service::service_fn;
         use hyper_util::rt::TokioIo;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -632,7 +632,9 @@ mod tests {
     async fn jwks_unknown_kid_triggers_rotation_refresh_and_respects_cooldown() {
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         use base64::Engine as _;
+        use bytes::Bytes;
         use http::{Response, StatusCode};
+        use http_body_util::Full;
         use hyper::service::service_fn;
         use hyper_util::rt::TokioIo;
         use std::sync::atomic::{AtomicUsize, Ordering};

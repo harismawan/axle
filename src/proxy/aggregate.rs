@@ -2,13 +2,14 @@ use crate::config::compiled::{CompiledBackend, CompiledEndpoint, CompiledMapping
 use crate::config::ErrorStrategy;
 use crate::metrics::Metrics;
 use crate::proxy::client::{
-    is_forwarding_header, is_hop_by_hop_header, parse_connection_headers, UpstreamClient,
+    is_forwarding_header, is_hop_by_hop_header, parse_connection_headers, UpstreamBody,
+    UpstreamClient,
 };
 use bytes::Bytes;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use http::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
 use http::{Method, Request, StatusCode};
-use http_body_util::{BodyExt, Full};
+use http_body_util::BodyExt;
 use serde_json::{Map, Value};
 use std::sync::atomic::Ordering;
 
@@ -420,7 +421,7 @@ async fn call_backend_raw(
                 message: format!("invalid upstream URI: {e}"),
             })?;
 
-        let mut upstream_req = Request::new(Full::new(req_body.clone()));
+        let mut upstream_req = Request::new(UpstreamBody::full(req_body.clone()));
         *upstream_req.method_mut() = method.clone();
         *upstream_req.uri_mut() = target_uri;
         let out_hdrs = upstream_req.headers_mut();

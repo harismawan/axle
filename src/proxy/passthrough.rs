@@ -2,17 +2,24 @@ use crate::config::compiled::CompiledEndpoint;
 use crate::metrics::Metrics;
 use crate::proxy::aggregate::{read_limited_body, BackendCallError};
 use crate::proxy::client::{
-    is_forwarding_header, is_hop_by_hop_header, parse_connection_headers, UpstreamClient,
+    is_forwarding_header, is_hop_by_hop_header, parse_connection_headers, UpstreamBody,
+    UpstreamClient,
 };
 use crate::proxy::{full_body, ProxyBody};
 use bytes::Bytes;
 use http::header::{HeaderMap, HeaderName, HeaderValue, CONNECTION, CONTENT_TYPE, UPGRADE};
 use http::{Method, Request, StatusCode};
-use http_body_util::Full;
+use hyper::body::Incoming;
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tracing::debug;
+
+pub enum PassthroughReqBody {
+    Empty,
+    Stream(Incoming),
+}
 
 pub enum PassthroughBody {
     /// Zero-copy streaming body directly from upstream (preserves HTTP/2 trailers for gRPC & SSE)
@@ -94,7 +101,7 @@ pub async fn execute_passthrough(
     propagated_headers: &[(HeaderName, HeaderValue)],
     params: &[(&str, &str)],
     filtered_query: Option<&str>,
-    req_body: Bytes,
+    req_body: PassthroughReqBody,
     client_upgrade: Option<OnUpgrade>,
     buffer_for_cache: bool,
     preserve_content_length: bool,
@@ -135,8 +142,20 @@ pub async fn execute_passthrough(
         .as_ref()
         .unwrap_or(req_method);
 
+    let mut streamed_body = match req_body {
+        PassthroughReqBody::Empty => None,
+        PassthroughReqBody::Stream(incoming) => Some(incoming),
+    };
+    let is_streamed = streamed_body.is_some();
+    let body_exceeded = if is_streamed {
+        Some(Arc::new(AtomicBool::new(false)))
+    } else {
+        None
+    };
+
     let start_host_idx = backend.next_host_index();
-    let max_attempts = if !is_ws && backend.can_retry_method(method) {
+    // Retries are only possible when the request body is not streamed (e.g., empty body or GET/HEAD)
+    let max_attempts = if !is_ws && !is_streamed && backend.can_retry_method(method) {
         backend.retries + 1
     } else {
         1
@@ -187,7 +206,15 @@ pub async fn execute_passthrough(
                 message: format!("invalid upstream URI: {e}"),
             })?;
 
-        let mut upstream_req = Request::new(Full::new(req_body.clone()));
+        let out_body = match streamed_body.take() {
+            Some(incoming) => UpstreamBody::stream(
+                incoming,
+                max_body_bytes,
+                Arc::clone(body_exceeded.as_ref().unwrap()),
+            ),
+            None => UpstreamBody::empty(),
+        };
+        let mut upstream_req = Request::new(out_body);
         *upstream_req.method_mut() = method.clone();
         *upstream_req.uri_mut() = target_uri;
         let out_hdrs = upstream_req.headers_mut();
@@ -213,7 +240,7 @@ pub async fn execute_passthrough(
             }
         }
 
-        if !req_body.is_empty() {
+        if is_streamed {
             if let Some(ct) = req_headers.get(CONTENT_TYPE) {
                 out_hdrs.insert(CONTENT_TYPE, ct.clone());
             }
@@ -258,6 +285,20 @@ pub async fn execute_passthrough(
         let mut resp = match resp_res {
             Ok(r) => r,
             Err((status, message)) => {
+                // If the streamed client request body exceeded max_body_bytes, return 413
+                // directly without blaming the upstream backend or circuit breaker.
+                if body_exceeded
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Acquire))
+                {
+                    if let Some(permit) = cb_permit.take() {
+                        drop(permit);
+                    }
+                    return Err(BackendCallError {
+                        status: StatusCode::PAYLOAD_TOO_LARGE,
+                        message: "request body exceeded max_body_bytes".into(),
+                    });
+                }
                 metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
                 last_err = Some(BackendCallError { status, message });
                 continue;

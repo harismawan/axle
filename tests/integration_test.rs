@@ -4213,3 +4213,120 @@ endpoints:
 
     let _ = tx.send(());
 }
+
+#[tokio::test]
+async fn test_item3_noop_streams_request_body_and_enforces_max_body_bytes() {
+    use http_body_util::BodyExt as _;
+
+    // Signal fired by upstream as soon as it receives the FIRST chunk, BEFORE client finishes sending.
+    let (chunk1_tx, chunk1_rx) = tokio::sync::oneshot::channel::<()>();
+    let chunk1_tx = Arc::new(parking_lot::Mutex::new(Some(chunk1_tx)));
+
+    let c1_tx = Arc::clone(&chunk1_tx);
+    let upstream_url = spawn_mock_server(move |req| {
+        let c1_tx = Arc::clone(&c1_tx);
+        async move {
+            let mut body = req.into_body();
+            let mut total = Vec::new();
+            while let Some(frame_res) = body.frame().await {
+                match frame_res {
+                    Ok(frame) => {
+                        if let Some(data) = frame.data_ref() {
+                            if !data.is_empty() {
+                                total.extend_from_slice(data);
+                                if let Some(tx) = c1_tx.lock().take() {
+                                    let _ = tx.send(());
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        return Response::builder()
+                            .status(StatusCode::BAD_REQUEST)
+                            .body(Full::new(Bytes::from_static(b"stream-aborted")))
+                            .unwrap();
+                    }
+                }
+            }
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/octet-stream")
+                .body(Full::new(Bytes::from(total)))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+endpoints:
+  - path: "/upload"
+    method: "POST"
+    timeout: "5s"
+    max_body_bytes: 64
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/upload"
+"#
+    );
+
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let gw_addr = gw_url.strip_prefix("http://").unwrap();
+
+    // (a) Incremental streaming test: send chunk 1, wait for upstream to observe chunk 1 BEFORE
+    // sending chunk 2 and terminating chunked encoding. If Axle buffered, this would deadlock/timeout!
+    let mut sock = TcpStream::connect(gw_addr).await.unwrap();
+    let head_and_c1 = format!(
+        "POST /upload HTTP/1.1\r\nHost: {gw_addr}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n"
+    );
+    sock.write_all(head_and_c1.as_bytes()).await.unwrap();
+    sock.flush().await.unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), chunk1_rx)
+        .await
+        .expect("upstream must receive first chunk before client finishes body (no buffering)")
+        .unwrap();
+
+    // Now send chunk 2 and end-of-stream
+    sock.write_all(b"6\r\n world\r\n0\r\n\r\n").await.unwrap();
+    sock.flush().await.unwrap();
+
+    let mut resp_buf = Vec::new();
+    sock.read_to_end(&mut resp_buf).await.unwrap();
+    let resp_str = String::from_utf8_lossy(&resp_buf);
+    assert!(resp_str.starts_with("HTTP/1.1 200 OK"), "got: {resp_str}");
+    assert!(resp_str.ends_with("hello world"), "got: {resp_str}");
+
+    // (b) Streaming chunked upload exceeding max_body_bytes (64) without Content-Length -> 413
+    let mut sock2 = TcpStream::connect(gw_addr).await.unwrap();
+    let chunk_50 = "a".repeat(50);
+    let oversized_chunked = format!(
+        "POST /upload HTTP/1.1\r\nHost: {gw_addr}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n32\r\n{chunk_50}\r\n32\r\n{chunk_50}\r\n0\r\n\r\n"
+    );
+    sock2.write_all(oversized_chunked.as_bytes()).await.unwrap();
+    sock2.flush().await.unwrap();
+
+    let mut resp2_buf = Vec::new();
+    sock2.read_to_end(&mut resp2_buf).await.unwrap();
+    let resp2_str = String::from_utf8_lossy(&resp2_buf);
+    assert!(
+        resp2_str.starts_with("HTTP/1.1 413 "),
+        "chunked upload exceeding max_body_bytes should return 413, got: {resp2_str}"
+    );
+
+    // (c) Upload with Content-Length > max_body_bytes -> immediate 413
+    let client = reqwest::Client::new();
+    let r_cl = client
+        .post(format!("{gw_url}/upload"))
+        .body(vec![b'z'; 100])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_cl.status(), 413);
+
+    let _ = shutdown.send(());
+}

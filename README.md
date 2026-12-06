@@ -7,7 +7,7 @@ High-performance, stateless, YAML-configured API Gateway built in Rust.
 - **Stateless by default**: Single declarative YAML file (`axle.yaml`) with `${ENV_VAR:-default}` interpolation and zero-downtime `SIGHUP` hot-reload (`ArcSwap`). No database or control plane needed.
 - **Performance-first HTTP stack**: Built directly on `hyper 1.x` + `tokio` multi-threaded runtime + `matchit` zero-allocation radix-tree router.
 - **Pre-compiled hot path**: At startup, routes, URL templates, nested `allow`/`deny` prefix trees, `mapping` paths, header filters, CORS headers, JWT/JWKS validators, trusted proxy CIDRs, rate limiters, and circuit breakers are compiled into immutable in-memory structures.
-- **True zero-copy streaming pass-through (`output_encoding: no-op`)**: Streams frames chunk-by-chunk directly from upstream without buffering (preserving HTTP/2 trailers for gRPC, SSE streams, large files, and full-duplex WebSocket upgrades).
+- **True zero-copy streaming pass-through (`output_encoding: no-op`)**: Streams both request and response frames chunk-by-chunk directly without buffering (enforcing `max_body_bytes` incrementally, preserving HTTP/2 trailers for gRPC, SSE streams, large uploads/downloads, and full-duplex WebSocket upgrades). Retries apply only when the request body is not streamed (e.g. `GET`/`HEAD` or empty body).
 - **BFF Aggregation (`output_encoding: json`)**: Concurrent fan-out to multiple upstream services with `group`, `target`, `is_collection`, nested `allow`/`deny`/`mapping`, graceful degradation (`on_error: ignore`), and static `fallback` JSON.
 - **Production-ready resilience, security & observability**:
   - Lock-free atomic **Circuit Breaker** per backend (`Closed -> Open -> HalfOpen`)
