@@ -33,6 +33,11 @@ struct ConnActivity {
     seen_first: AtomicBool,
     in_flight: AtomicUsize,
     last_activity_ms: AtomicU64,
+    /// Non-zero (`now_ms + 1`) while a response frame has been handed to hyper and hyper has
+    /// not polled `TrackedBody::poll_frame` again yet (slow/stalled client reader detection).
+    /// Cleared to `0` on the next `poll_frame` call, end-of-stream, error, or body drop so
+    /// quiet upstreams returning `Poll::Pending` (e.g. idle SSE streams) are never disconnected.
+    pending_write_since_ms: AtomicU64,
     first_notify: Notify,
 }
 
@@ -43,6 +48,7 @@ impl ConnActivity {
             seen_first: AtomicBool::new(false),
             in_flight: AtomicUsize::new(0),
             last_activity_ms: AtomicU64::new(0),
+            pending_write_since_ms: AtomicU64::new(0),
             first_notify: Notify::new(),
         }
     }
@@ -77,20 +83,50 @@ impl RequestActivityGuard {
             .last_activity_ms
             .store(self.activity.now_ms(), Ordering::Release);
     }
+
+    #[inline]
+    fn mark_pending_write(&self) {
+        let now = self.activity.now_ms();
+        self.activity.last_activity_ms.store(now, Ordering::Release);
+        self.activity
+            .pending_write_since_ms
+            .store(now.saturating_add(1), Ordering::Release);
+    }
+
+    #[inline]
+    fn clear_pending_write(&self) {
+        self.activity
+            .pending_write_since_ms
+            .store(0, Ordering::Release);
+    }
 }
 
 impl Drop for RequestActivityGuard {
     fn drop(&mut self) {
         self.touch();
-        self.activity.in_flight.fetch_sub(1, Ordering::AcqRel);
+        if self.activity.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.clear_pending_write();
+        }
     }
 }
 
 /// Zero-Box response body wrapper that keeps `RequestActivityGuard` alive (and refreshes
-/// `last_activity_ms` on every yielded frame) until the response body finishes or is dropped.
+/// `last_activity_ms` and `pending_write_since_ms` on every yielded frame) until the
+/// response body finishes or is dropped.
 struct TrackedBody<B> {
     inner: B,
     guard: Option<RequestActivityGuard>,
+    waiting_drain: bool,
+}
+
+impl<B> Drop for TrackedBody<B> {
+    fn drop(&mut self) {
+        if self.waiting_drain {
+            if let Some(g) = &self.guard {
+                g.clear_pending_write();
+            }
+        }
+    }
 }
 
 impl<B: Body + Unpin> Body for TrackedBody<B> {
@@ -103,16 +139,26 @@ impl<B: Body + Unpin> Body for TrackedBody<B> {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
+        if this.waiting_drain {
+            this.waiting_drain = false;
+            if let Some(g) = &this.guard {
+                g.clear_pending_write();
+            }
+        }
         let poll = Pin::new(&mut this.inner).poll_frame(cx);
         match &poll {
             Poll::Ready(Some(Ok(_))) => {
+                this.waiting_drain = true;
                 if let Some(g) = &this.guard {
-                    g.touch();
+                    g.mark_pending_write();
                 }
             }
             Poll::Ready(None) | Poll::Ready(Some(Err(_))) => {
-                // End-of-stream or stream error: release in-flight counter immediately
-                this.guard.take();
+                // End-of-stream or stream error: clear pending write and release in-flight counter
+                this.waiting_drain = false;
+                if let Some(g) = this.guard.take() {
+                    g.clear_pending_write();
+                }
             }
             Poll::Pending => {}
         }
@@ -136,6 +182,7 @@ struct ConnTimeouts {
     http2_keep_alive_interval: Duration,
     http2_keep_alive_timeout: Duration,
     idle: Duration,
+    write: Duration,
 }
 
 #[derive(Clone, Copy)]
@@ -186,6 +233,7 @@ async fn serve_connection_bounded<I>(
                 TrackedBody {
                     inner: body,
                     guard: body_guard,
+                    waiting_drain: false,
                 },
             ))
         }
@@ -234,17 +282,33 @@ async fn serve_connection_bounded<I>(
         }
     }
 
-    // Phase 2: serve keep-alive HTTP/1.1 and HTTP/2 streams with an idle connection cap.
+    // Phase 2: serve keep-alive HTTP/1.1 and HTTP/2 streams with idle and slow-reader write caps.
     let idle_ms = timeouts.idle.as_millis().max(1) as u64;
+    let write_ms = timeouts.write.as_millis().max(1) as u64;
     loop {
-        let last_ms = activity.last_activity_ms.load(Ordering::Acquire);
         let now_ms = activity.now_ms();
-        let wait_ms = if activity.in_flight.load(Ordering::Acquire) > 0 {
-            idle_ms
+        let pending_since = activity.pending_write_since_ms.load(Ordering::Acquire);
+        if pending_since != 0 && now_ms.saturating_sub(pending_since - 1) >= write_ms {
+            debug!(
+                peer = %peer_addr,
+                tls = is_tls,
+                "closing connection due to write_timeout (slow reader)"
+            );
+            return;
+        }
+
+        let wait_ms = if pending_since != 0 {
+            let elapsed = now_ms.saturating_sub(pending_since - 1);
+            write_ms.saturating_sub(elapsed).max(1)
+        } else if activity.in_flight.load(Ordering::Acquire) > 0 {
+            // Active response stream: wake within half a write_timeout so a newly stalled
+            // frame is caught promptly without per-frame Notify overhead on the hot path.
+            (write_ms / 2).max(1).min(idle_ms)
         } else {
-            idle_ms.saturating_sub(now_ms.saturating_sub(last_ms))
+            let last_ms = activity.last_activity_ms.load(Ordering::Acquire);
+            idle_ms.saturating_sub(now_ms.saturating_sub(last_ms)).max(1)
         };
-        let idle_sleep = tokio::time::sleep(Duration::from_millis(wait_ms.max(1)));
+        let idle_sleep = tokio::time::sleep(Duration::from_millis(wait_ms));
 
         tokio::select! {
             res = conn.as_mut() => {
@@ -261,9 +325,19 @@ async fn serve_connection_bounded<I>(
                 return;
             }
             _ = idle_sleep => {
+                let now_ms = activity.now_ms();
+                let pending_since = activity.pending_write_since_ms.load(Ordering::Acquire);
+                if pending_since != 0 && now_ms.saturating_sub(pending_since - 1) >= write_ms {
+                    debug!(
+                        peer = %peer_addr,
+                        tls = is_tls,
+                        "closing connection due to write_timeout (slow reader)"
+                    );
+                    return;
+                }
                 if activity.in_flight.load(Ordering::Acquire) == 0 {
                     let latest = activity.last_activity_ms.load(Ordering::Acquire);
-                    if activity.now_ms().saturating_sub(latest) >= idle_ms {
+                    if now_ms.saturating_sub(latest) >= idle_ms {
                         debug!(peer = %peer_addr, tls = is_tls, "closing idle keep-alive connection");
                         conn.as_mut().graceful_shutdown();
                         let _ = tokio::time::timeout(IDLE_GRACEFUL_DRAIN_CAP, conn.as_mut()).await;
@@ -342,6 +416,9 @@ pub fn diff_restart_required_server_fields(
     }
     if old.idle_timeout != new.idle_timeout {
         changed.push("server.idle_timeout");
+    }
+    if old.write_timeout != new.write_timeout {
+        changed.push("server.write_timeout");
     }
     if old.tcp_nodelay != new.tcp_nodelay {
         changed.push("server.tcp_nodelay");
@@ -603,6 +680,7 @@ async fn serve_listener_inner(
         http2_keep_alive_interval: initial.config.server.http2_keep_alive_interval,
         http2_keep_alive_timeout: initial.config.server.http2_keep_alive_timeout,
         idle: initial.config.server.idle_timeout,
+        write: initial.config.server.write_timeout,
     };
     drop(initial);
 

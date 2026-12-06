@@ -77,6 +77,10 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         errors.push("server.idle_timeout must be greater than 0".into());
     }
 
+    if cfg.server.write_timeout.is_zero() {
+        errors.push("server.write_timeout must be greater than 0".into());
+    }
+
     if cfg.server.max_connections == 0 {
         errors.push("server.max_connections must be >= 1".into());
     }
@@ -1046,5 +1050,40 @@ endpoints:
 "#;
         let cfg = GatewayConfig::from_yaml_str(yaml_default).unwrap();
         assert_eq!(cfg.rate_limit.unwrap().overflow_multiplier, 10);
+    }
+
+    #[test]
+    fn validates_server_write_timeout() {
+        let yaml_zero = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+  write_timeout: "0s"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_zero)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("server.write_timeout must be greater than 0"),
+            "got: {err}"
+        );
+
+        let yaml_default = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let cfg = GatewayConfig::from_yaml_str(yaml_default).unwrap();
+        assert_eq!(cfg.server.write_timeout, std::time::Duration::from_secs(60));
     }
 }

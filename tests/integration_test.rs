@@ -5690,3 +5690,180 @@ endpoints:
     let _ = shutdown.send(());
     let _ = std::fs::remove_file(&ca_path);
 }
+
+#[tokio::test]
+async fn test_slow_reader_disconnected_by_write_timeout_and_releases_permit() {
+    // Raw HTTP/1.1 upstream serving:
+    // - GET /stream: large chunked stream (up to 32 MiB in 64 KiB chunks) to fill loopback TCP buffers
+    // - GET /ok: tiny JSON 200 response
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let payload = vec![b'x'; 64 * 1024];
+        let chunk_header = format!("{:x}\r\n", payload.len());
+        while let Ok((mut sock, _)) = up_listener.accept().await {
+            let payload = payload.clone();
+            let chunk_header = chunk_header.clone();
+            tokio::spawn(async move {
+                let mut req_buf = [0u8; 1024];
+                let n = match sock.read(&mut req_buf).await {
+                    Ok(n) if n > 0 => n,
+                    _ => return,
+                };
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                if req_str.starts_with("GET /ok ") {
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+                if sock.write_all(head.as_bytes()).await.is_err() {
+                    return;
+                }
+                for _ in 0..512 {
+                    if sock.write_all(chunk_header.as_bytes()).await.is_err()
+                        || sock.write_all(&payload).await.is_err()
+                        || sock.write_all(b"\r\n").await.is_err()
+                    {
+                        return;
+                    }
+                }
+                let _ = sock.write_all(b"0\r\n\r\n").await;
+            });
+        }
+    });
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  max_connections: 1
+  write_timeout: "250ms"
+  idle_timeout: "30s"
+  header_read_timeout: "5s"
+endpoints:
+  - path: "/stream"
+    method: "GET"
+    timeout: "30s"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["http://{up_addr}"]
+        url_pattern: "/stream"
+  - path: "/ok"
+    method: "GET"
+    timeout: "5s"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["http://{up_addr}"]
+        url_pattern: "/ok"
+"#
+    );
+
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let gw_addr = gw_url.strip_prefix("http://").unwrap().to_string();
+
+    // Slow reader holds the single max_connections=1 slot, sends GET /stream, and never reads
+    let mut slow_sock = TcpStream::connect(&gw_addr).await.unwrap();
+    let req = format!("GET /stream HTTP/1.1\r\nHost: {gw_addr}\r\nConnection: close\r\n\r\n");
+    slow_sock.write_all(req.as_bytes()).await.unwrap();
+
+    // Give the gateway a moment to start streaming and fill the client socket buffer
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+    // A second client requesting /ok must succeed once write_timeout (~250ms) hard-closes the
+    // slow reader and releases its max_connections permit (far before idle_timeout=30s).
+    let t0 = std::time::Instant::now();
+    let status = tokio::time::timeout(
+        std::time::Duration::from_millis(2000),
+        raw_http_get_status(&gw_addr, "/ok"),
+    )
+    .await
+    .expect("slow reader was not disconnected by write_timeout to release max_connections permit");
+    let elapsed = t0.elapsed();
+    assert_eq!(status, 200);
+    assert!(
+        elapsed >= std::time::Duration::from_millis(150),
+        "expected write_timeout delay before permit release, elapsed={elapsed:?}"
+    );
+
+    drop(slow_sock);
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn test_quiet_sse_stream_exceeding_write_timeout_not_disconnected() {
+    // Raw chunked SSE upstream emitting 4 events spaced 400ms apart (~1.2s total).
+    // With server.write_timeout = 200ms, each quiet interval is 2x write_timeout while the
+    // client is actively reading; Poll::Pending must NOT trigger write_timeout.
+    let sse_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sse_addr = sse_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = sse_listener.accept().await {
+            tokio::spawn(async move {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let head = "HTTP/1.1 200 OK\r\n\
+                            Content-Type: text/event-stream\r\n\
+                            Cache-Control: no-cache\r\n\
+                            Transfer-Encoding: chunked\r\n\r\n";
+                if sock.write_all(head.as_bytes()).await.is_err() {
+                    return;
+                }
+                for i in 1..=4 {
+                    let event = format!("data: quiet-event-{i}\n\n");
+                    let chunk = format!("{:x}\r\n{event}\r\n", event.len());
+                    if sock.write_all(chunk.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    if i < 4 {
+                        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                    }
+                }
+                let _ = sock.write_all(b"0\r\n\r\n").await;
+            });
+        }
+    });
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  write_timeout: "200ms"
+  idle_timeout: "30s"
+  header_read_timeout: "5s"
+endpoints:
+  - path: "/quiet-sse"
+    method: "GET"
+    timeout: "10s"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["http://{sse_addr}"]
+        url_pattern: "/events"
+"#
+    );
+
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(format!("{gw_url}/quiet-sse"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let full_text = resp
+        .text()
+        .await
+        .expect("quiet SSE stream must complete cleanly without write_timeout disconnect");
+    for i in 1..=4 {
+        let expected = format!("data: quiet-event-{i}\n\n");
+        assert!(
+            full_text.contains(&expected),
+            "missing event {i} in quiet SSE stream; got:\n{full_text}"
+        );
+    }
+
+    let _ = shutdown.send(());
+}

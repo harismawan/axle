@@ -89,6 +89,7 @@ See [USAGE.md](./USAGE.md) for the complete reference of every configuration opt
 | `server.http2_keep_alive_interval` | Interval for HTTP/2 PING keep-alive frames (default `30s`) |
 | `server.http2_keep_alive_timeout` | Timeout waiting for HTTP/2 PING ACK (default `10s`) |
 | `server.idle_timeout` | Idle timeout closing keep-alive HTTP/1.1 & HTTP/2 connections with no active streams (default `60s`) |
+| `server.write_timeout` | Timeout before hard-closing connections whose client stops reading response frames (default `60s`) |
 | `server.max_connections` | Max concurrent client TCP connections (default `10000`) |
 | `server.cache_max_bytes` | Default per-endpoint response cache byte budget (default `64 MiB`) |
 | `server.cache_total_max_bytes` | Gateway-wide total response cache byte budget shared across all cached endpoints (default `256 MiB`) |
