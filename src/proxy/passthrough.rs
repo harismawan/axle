@@ -6,7 +6,7 @@ use crate::proxy::{full_body, ProxyBody};
 use bytes::Bytes;
 use http::header::{HeaderMap, HeaderName, HeaderValue, CONNECTION, CONTENT_TYPE, UPGRADE};
 use http::{Method, Request, StatusCode};
-use http_body_util::{BodyExt, Full};
+use http_body_util::Full;
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use std::sync::atomic::Ordering;
@@ -257,11 +257,11 @@ pub async fn execute_passthrough(
             });
         }
 
-        // True zero-copy streaming (DATA + HTTP/2 TRAILERS passed straight through)
+        // True zero-copy, zero-Box streaming (DATA + HTTP/2 TRAILERS passed straight through)
         return Ok(PassthroughResponse {
             status,
             headers: resp_parts.headers,
-            body: PassthroughBody::Stream(resp_body.boxed()),
+            body: PassthroughBody::Stream(ProxyBody::Stream(resp_body)),
         });
     }
 

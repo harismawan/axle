@@ -16,22 +16,65 @@ use http::header::{
     CONTENT_TYPE, VARY,
 };
 use http::{Method, Request, Response, StatusCode};
-use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
-use hyper::body::{Body, Incoming};
+use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::upgrade::OnUpgrade;
+use std::cell::Cell;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::pin::Pin;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Instant;
 use tracing::info;
 use uuid::Uuid;
 
-pub type ProxyBody = BoxBody<Bytes, hyper::Error>;
+/// Zero-allocation response body (avoids `BoxBody` heap allocation & vtable dispatch).
+pub enum ProxyBody {
+    Full(Full<Bytes>),
+    Stream(Incoming),
+}
+
+impl Body for ProxyBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    #[inline]
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.get_mut() {
+            Self::Full(full) => match Pin::new(full).poll_frame(cx) {
+                Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
+                Poll::Ready(Some(Err(never))) => match never {},
+                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            },
+            Self::Stream(incoming) => Pin::new(incoming).poll_frame(cx),
+        }
+    }
+
+    #[inline]
+    fn is_end_stream(&self) -> bool {
+        match self {
+            Self::Full(full) => full.is_end_stream(),
+            Self::Stream(incoming) => incoming.is_end_stream(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            Self::Full(full) => full.size_hint(),
+            Self::Stream(incoming) => incoming.size_hint(),
+        }
+    }
+}
 
 #[inline]
 pub fn full_body(bytes: Bytes) -> ProxyBody {
-    Full::new(bytes).map_err(|never| match never {}).boxed()
+    ProxyBody::Full(Full::new(bytes))
 }
 
 pub struct GatewayState {
@@ -64,35 +107,46 @@ impl GatewayState {
     }
 }
 
-static REQ_ID_BOOT_PREFIX: OnceLock<[u8; 16]> = OnceLock::new();
-static REQ_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
-
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
-/// Lock-free, zero-RNG correlation ID: 64-bit random boot nonce + 64-bit atomic counter (32 hex chars).
-#[inline]
-fn generate_request_id_header() -> HeaderValue {
-    let prefix = REQ_ID_BOOT_PREFIX.get_or_init(|| {
+struct ThreadReqIdState {
+    prefix: [u8; 16],
+    counter: Cell<u64>,
+}
+
+thread_local! {
+    static THREAD_REQ_ID: ThreadReqIdState = {
         let raw = Uuid::new_v4().as_u128() as u64;
-        let mut p = [0u8; 16];
-        for (i, chunk) in p.chunks_exact_mut(2).enumerate() {
+        let mut prefix = [0u8; 16];
+        for (i, chunk) in prefix.chunks_exact_mut(2).enumerate() {
             let byte = ((raw >> (56 - i * 8)) & 0xff) as usize;
             chunk[0] = HEX_LOWER[byte >> 4];
             chunk[1] = HEX_LOWER[byte & 0x0f];
         }
-        p
-    });
+        ThreadReqIdState {
+            prefix,
+            counter: Cell::new(1),
+        }
+    };
+}
 
-    let seq = REQ_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut buf = [0u8; 32];
-    buf[..16].copy_from_slice(prefix);
-    for i in 0..8 {
-        let byte = ((seq >> (56 - i * 8)) & 0xff) as usize;
-        buf[16 + i * 2] = HEX_LOWER[byte >> 4];
-        buf[16 + i * 2 + 1] = HEX_LOWER[byte & 0x0f];
-    }
-    // Safe: all 32 bytes are valid ASCII hex digits
-    HeaderValue::from_bytes(&buf).unwrap()
+/// Zero-contention, zero-RNG correlation ID: per-thread 64-bit random prefix + thread-local counter (32 hex chars).
+#[inline]
+fn generate_request_id_header() -> HeaderValue {
+    THREAD_REQ_ID.with(|st| {
+        let seq = st.counter.get();
+        st.counter.set(seq.wrapping_add(1));
+
+        let mut buf = [0u8; 32];
+        buf[..16].copy_from_slice(&st.prefix);
+        for i in 0..8 {
+            let byte = ((seq >> (56 - i * 8)) & 0xff) as usize;
+            buf[16 + i * 2] = HEX_LOWER[byte >> 4];
+            buf[16 + i * 2 + 1] = HEX_LOWER[byte & 0x0f];
+        }
+        // Safe: all 32 bytes are valid ASCII hex digits
+        HeaderValue::from_bytes(&buf).unwrap()
+    })
 }
 
 pub async fn handle_request(
