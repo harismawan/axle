@@ -17,6 +17,7 @@ use tracing::warn;
 pub struct CompiledAuth {
     api_key: Option<CompiledApiKey>,
     jwt: Option<CompiledJwt>,
+    propagated_header_names: Vec<HeaderName>,
 }
 
 struct CompiledApiKey {
@@ -211,7 +212,21 @@ impl CompiledAuth {
             Some(j) => Some(CompiledJwt::compile(j)?),
             None => None,
         };
-        Ok(Self { api_key, jwt })
+        let propagated_header_names = jwt
+            .as_ref()
+            .map(|j| j.propagate_claims.iter().map(|(_, h)| h.clone()).collect())
+            .unwrap_or_default();
+        Ok(Self {
+            api_key,
+            jwt,
+            propagated_header_names,
+        })
+    }
+
+    /// Returns all header names configured as targets of JWT claim propagation.
+    #[inline]
+    pub fn propagated_header_names(&self) -> &[HeaderName] {
+        &self.propagated_header_names
     }
 
     /// Validates incoming request headers. On success, returns any extra headers

@@ -14,6 +14,38 @@ pub struct CircuitBreaker {
     state: AtomicU8,
     consecutive_errors: AtomicU32,
     opened_at_ms: AtomicU64,
+    probe_started_at_ms: AtomicU64,
+}
+
+/// RAII guard for an acquired circuit breaker slot.
+/// If dropped without calling `record_success` or `record_failure` (for example,
+/// when a future is cancelled by an outer timeout or client disconnect), it records
+/// a failure so a half-open probe can never leave the breaker stuck in `HALF_OPEN`.
+pub struct CircuitPermit<'a> {
+    breaker: &'a CircuitBreaker,
+    finished: bool,
+}
+
+impl<'a> CircuitPermit<'a> {
+    #[inline]
+    pub fn record_success(mut self) {
+        self.finished = true;
+        self.breaker.record_success();
+    }
+
+    #[inline]
+    pub fn record_failure(mut self) {
+        self.finished = true;
+        self.breaker.record_failure();
+    }
+}
+
+impl Drop for CircuitPermit<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.breaker.record_failure();
+        }
+    }
 }
 
 impl CircuitBreaker {
@@ -25,6 +57,7 @@ impl CircuitBreaker {
             state: AtomicU8::new(STATE_CLOSED),
             consecutive_errors: AtomicU32::new(0),
             opened_at_ms: AtomicU64::new(0),
+            probe_started_at_ms: AtomicU64::new(0),
         }
     }
 
@@ -33,17 +66,23 @@ impl CircuitBreaker {
         self.epoch.elapsed().as_millis() as u64
     }
 
-    /// Returns `true` if a request is permitted to proceed to the upstream backend.
+    /// Acquire a permit to send a request to the upstream backend.
+    /// Returns `None` when the circuit is open or a half-open probe is already active.
     #[inline]
-    pub fn allow_request(&self) -> bool {
+    pub fn acquire(&self) -> Option<CircuitPermit<'_>> {
         let state = self.state.load(Ordering::Acquire);
         if state == STATE_CLOSED {
-            return true;
+            return Some(CircuitPermit {
+                breaker: self,
+                finished: false,
+            });
         }
+
+        let now = self.now_ms();
 
         if state == STATE_OPEN {
             let opened_at = self.opened_at_ms.load(Ordering::Acquire);
-            if self.now_ms().saturating_sub(opened_at) >= self.timeout_ms {
+            if now.saturating_sub(opened_at) >= self.timeout_ms {
                 // Single probe transitions Open -> HalfOpen
                 if self
                     .state
@@ -55,14 +94,32 @@ impl CircuitBreaker {
                     )
                     .is_ok()
                 {
-                    return true;
+                    self.probe_started_at_ms.store(now, Ordering::Release);
+                    return Some(CircuitPermit {
+                        breaker: self,
+                        finished: false,
+                    });
                 }
             }
-            return false;
+            return None;
         }
 
-        // STATE_HALF_OPEN: a probe is already in flight
-        false
+        // STATE_HALF_OPEN safety net: if an existing probe has been stuck longer than
+        // timeout_ms, allow a single replacement probe to proceed.
+        let started = self.probe_started_at_ms.load(Ordering::Acquire);
+        if now.saturating_sub(started) >= self.timeout_ms
+            && self
+                .probe_started_at_ms
+                .compare_exchange(started, now, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            return Some(CircuitPermit {
+                breaker: self,
+                finished: false,
+            });
+        }
+
+        None
     }
 
     #[inline]

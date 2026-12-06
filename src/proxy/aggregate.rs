@@ -1,7 +1,7 @@
 use crate::config::compiled::{CompiledBackend, CompiledEndpoint, CompiledMapping, FieldTree};
 use crate::config::ErrorStrategy;
 use crate::metrics::Metrics;
-use crate::proxy::client::{is_hop_by_hop_header, UpstreamClient};
+use crate::proxy::client::{is_forwarding_header, is_hop_by_hop_header, UpstreamClient};
 use bytes::Bytes;
 use futures_util::future::join_all;
 use http::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
@@ -13,6 +13,7 @@ use std::sync::atomic::Ordering;
 pub struct AggregatedResponse {
     pub status: StatusCode,
     pub body: Bytes,
+    pub upstream_cacheable: bool,
 }
 
 #[derive(Debug)]
@@ -29,6 +30,7 @@ pub async fn execute_aggregate(
     endpoint: &CompiledEndpoint,
     req_method: &Method,
     req_headers: &HeaderMap,
+    forwarding_headers: &[(HeaderName, HeaderValue)],
     propagated_headers: &[(HeaderName, HeaderValue)],
     params: &[(&str, &str)],
     filtered_query: Option<&str>,
@@ -48,6 +50,7 @@ pub async fn execute_aggregate(
                 backend,
                 req_method,
                 req_headers,
+                forwarding_headers,
                 propagated_headers,
                 params,
                 filtered_query,
@@ -58,13 +61,14 @@ pub async fn execute_aggregate(
             .await;
 
             return match res {
-                Ok((status, body)) => Ok(AggregatedResponse {
+                Ok((status, body, upstream_hdrs)) => Ok(AggregatedResponse {
                     status,
                     body: if body.is_empty() {
                         Bytes::from_static(b"{}")
                     } else {
                         body
                     },
+                    upstream_cacheable: crate::proxy::is_response_cacheable(&upstream_hdrs),
                 }),
                 Err(err) => {
                     if let Some(fb) = &backend.fallback {
@@ -72,12 +76,14 @@ pub async fn execute_aggregate(
                         return Ok(AggregatedResponse {
                             status: StatusCode::OK,
                             body: bytes,
+                            upstream_cacheable: false,
                         });
                     }
                     if backend.on_error == ErrorStrategy::Ignore {
                         return Ok(AggregatedResponse {
                             status: StatusCode::OK,
                             body: Bytes::from_static(b"{}"),
+                            upstream_cacheable: false,
                         });
                     }
                     Err(err)
@@ -92,6 +98,7 @@ pub async fn execute_aggregate(
             backend,
             req_method,
             req_headers,
+            forwarding_headers,
             propagated_headers,
             params,
             filtered_query,
@@ -102,10 +109,14 @@ pub async fn execute_aggregate(
         .await;
 
         return match res {
-            Ok((status, val, raw_len)) => {
+            Ok((status, val, raw_len, upstream_hdrs)) => {
                 let final_val = wrap_group(val, backend.group.as_deref());
                 let body = encode_json_presized(&final_val, raw_len)?;
-                Ok(AggregatedResponse { status, body })
+                Ok(AggregatedResponse {
+                    status,
+                    body,
+                    upstream_cacheable: crate::proxy::is_response_cacheable(&upstream_hdrs),
+                })
             }
             Err(err) => {
                 if let Some(fb) = &backend.fallback {
@@ -114,12 +125,14 @@ pub async fn execute_aggregate(
                     return Ok(AggregatedResponse {
                         status: StatusCode::OK,
                         body,
+                        upstream_cacheable: false,
                     });
                 }
                 if backend.on_error == ErrorStrategy::Ignore {
                     return Ok(AggregatedResponse {
                         status: StatusCode::OK,
                         body: Bytes::from_static(b"{}"),
+                        upstream_cacheable: false,
                     });
                 }
                 Err(err)
@@ -136,6 +149,7 @@ pub async fn execute_aggregate(
             backend,
             req_method,
             req_headers,
+            forwarding_headers,
             propagated_headers,
             params,
             filtered_query,
@@ -148,14 +162,19 @@ pub async fn execute_aggregate(
     let results = join_all(futures).await;
     let mut merged = Map::with_capacity(endpoint.backends.len() * 4);
     let mut estimated_bytes = 64usize;
+    let mut all_cacheable = true;
 
     for (backend, result) in endpoint.backends.iter().zip(results) {
         match result {
-            Ok((_status, val, raw_len)) => {
+            Ok((_status, val, raw_len, upstream_hdrs)) => {
                 estimated_bytes = estimated_bytes.saturating_add(raw_len);
+                if !crate::proxy::is_response_cacheable(&upstream_hdrs) {
+                    all_cacheable = false;
+                }
                 merge_value(&mut merged, val, backend.group.as_deref());
             }
             Err(err) => {
+                all_cacheable = false;
                 if let Some(fb) = &backend.fallback {
                     merge_value(&mut merged, fb.clone(), backend.group.as_deref());
                 } else if backend.on_error == ErrorStrategy::Fail {
@@ -169,6 +188,7 @@ pub async fn execute_aggregate(
     Ok(AggregatedResponse {
         status: StatusCode::OK,
         body,
+        upstream_cacheable: all_cacheable,
     })
 }
 
@@ -214,20 +234,22 @@ async fn call_and_transform_backend(
     backend: &CompiledBackend,
     req_method: &Method,
     req_headers: &HeaderMap,
+    forwarding_headers: &[(HeaderName, HeaderValue)],
     propagated_headers: &[(HeaderName, HeaderValue)],
     params: &[(&str, &str)],
     filtered_query: Option<&str>,
     req_body: &Bytes,
     max_body_bytes: usize,
     is_single_backend: bool,
-) -> Result<(StatusCode, Value, usize), BackendCallError> {
-    let (status, body_bytes) = call_backend_raw(
+) -> Result<(StatusCode, Value, usize, HeaderMap), BackendCallError> {
+    let (status, body_bytes, upstream_hdrs) = call_backend_raw(
         client,
         metrics,
         endpoint,
         backend,
         req_method,
         req_headers,
+        forwarding_headers,
         propagated_headers,
         params,
         filtered_query,
@@ -248,7 +270,7 @@ async fn call_and_transform_backend(
     };
 
     let transformed = transform_value(json_val, backend);
-    Ok((status, transformed, raw_len))
+    Ok((status, transformed, raw_len, upstream_hdrs))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -259,24 +281,30 @@ async fn call_backend_raw(
     backend: &CompiledBackend,
     req_method: &Method,
     req_headers: &HeaderMap,
+    forwarding_headers: &[(HeaderName, HeaderValue)],
     propagated_headers: &[(HeaderName, HeaderValue)],
     params: &[(&str, &str)],
     filtered_query: Option<&str>,
     req_body: &Bytes,
     max_body_bytes: usize,
     is_single_backend: bool,
-) -> Result<(StatusCode, Bytes), BackendCallError> {
-    if let Some(cb) = &backend.circuit_breaker {
-        if !cb.allow_request() {
-            metrics
-                .circuit_open_rejections
-                .fetch_add(1, Ordering::Relaxed);
-            return Err(BackendCallError {
-                status: StatusCode::SERVICE_UNAVAILABLE,
-                message: "upstream circuit breaker is open".into(),
-            });
+) -> Result<(StatusCode, Bytes, HeaderMap), BackendCallError> {
+    let mut cb_permit = if let Some(cb) = &backend.circuit_breaker {
+        match cb.acquire() {
+            Some(p) => Some(p),
+            None => {
+                metrics
+                    .circuit_open_rejections
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(BackendCallError {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    message: "upstream circuit breaker is open".into(),
+                });
+            }
         }
-    }
+    } else {
+        None
+    };
 
     let method = backend
         .method_override
@@ -289,8 +317,14 @@ async fn call_backend_raw(
     } else {
         1
     };
-    let need_inner_timeout = !is_single_backend || max_attempts > 1 || backend.timeout < endpoint.timeout;
+    // Always enforce per-attempt timeout when a circuit breaker is configured so hanging
+    // upstreams reliably trip the breaker before an outer timeout cancels the task.
+    let need_inner_timeout = backend.circuit_breaker.is_some()
+        || !is_single_backend
+        || max_attempts > 1
+        || backend.timeout < endpoint.timeout;
     let scan_req_headers = !endpoint.input_headers.is_none();
+    let claim_headers = endpoint.claim_header_names();
 
     let mut last_err = None;
 
@@ -319,7 +353,10 @@ async fn call_backend_raw(
         if scan_req_headers {
             for (name, value) in req_headers {
                 let lower = name.as_str();
-                if !is_hop_by_hop_header(lower) && endpoint.input_headers.allows(name) {
+                if !is_hop_by_hop_header(lower)
+                    && !is_forwarding_header(lower)
+                    && endpoint.input_headers.allows(name)
+                {
                     out_hdrs.append(name.clone(), value.clone());
                 }
             }
@@ -331,26 +368,48 @@ async fn call_backend_raw(
             }
         }
 
-        for (name, value) in propagated_headers {
-            out_hdrs.append(name.clone(), value.clone());
+        // Always strip every configured JWT claim target header even if absent from the token
+        for hdr_name in claim_headers {
+            out_hdrs.remove(hdr_name);
         }
 
+        // Gateway-controlled proxy forwarding headers (never client-supplied)
+        for (name, value) in forwarding_headers {
+            out_hdrs.insert(name.clone(), value.clone());
+        }
+
+        // Gateway-controlled propagated JWT claims and correlation ID
+        for (name, value) in propagated_headers {
+            out_hdrs.insert(name.clone(), value.clone());
+        }
+
+        // Gateway-controlled backend static extra headers override any client values
         for (name, value) in &backend.extra_headers {
-            out_hdrs.append(name.clone(), value.clone());
+            out_hdrs.insert(name.clone(), value.clone());
         }
 
         metrics.inc_backend_request();
 
         let resp_res = if need_inner_timeout {
             match tokio::time::timeout(backend.timeout, client.request(upstream_req)).await {
-                Ok(r) => r.map_err(|e| (StatusCode::BAD_GATEWAY, format!("upstream request failed: {e}"))),
-                Err(_) => Err((StatusCode::GATEWAY_TIMEOUT, "upstream request timed out".into())),
+                Ok(r) => r.map_err(|e| {
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        format!("upstream request failed: {e}"),
+                    )
+                }),
+                Err(_) => Err((
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "upstream request timed out".into(),
+                )),
             }
         } else {
-            client
-                .request(upstream_req)
-                .await
-                .map_err(|e| (StatusCode::BAD_GATEWAY, format!("upstream request failed: {e}")))
+            client.request(upstream_req).await.map_err(|e| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    format!("upstream request failed: {e}"),
+                )
+            })
         };
 
         let resp = match resp_res {
@@ -373,23 +432,51 @@ async fn call_backend_raw(
             continue;
         }
 
-        if let Some(cb) = &backend.circuit_breaker {
-            cb.record_success();
-        }
-
         if !status.is_success() {
+            if let Some(permit) = cb_permit.take() {
+                permit.record_success();
+            }
             return Err(BackendCallError {
                 status,
                 message: format!("upstream returned status {}", status.as_u16()),
             });
         }
 
-        let body_bytes = read_limited_body(resp.into_body(), max_body_bytes).await?;
-        return Ok((status, body_bytes));
+        let (resp_parts, resp_body) = resp.into_parts();
+        let body_res = if need_inner_timeout {
+            match tokio::time::timeout(
+                backend.timeout,
+                read_limited_body(resp_body, max_body_bytes),
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => Err(BackendCallError {
+                    status: StatusCode::GATEWAY_TIMEOUT,
+                    message: "upstream body read timed out".into(),
+                }),
+            }
+        } else {
+            read_limited_body(resp_body, max_body_bytes).await
+        };
+
+        let body_bytes = match body_res {
+            Ok(b) => b,
+            Err(err) => {
+                metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+                last_err = Some(err);
+                continue;
+            }
+        };
+
+        if let Some(permit) = cb_permit.take() {
+            permit.record_success();
+        }
+        return Ok((status, body_bytes, resp_parts.headers));
     }
 
-    if let Some(cb) = &backend.circuit_breaker {
-        cb.record_failure();
+    if let Some(permit) = cb_permit.take() {
+        permit.record_failure();
     }
 
     Err(last_err.unwrap_or_else(|| BackendCallError {

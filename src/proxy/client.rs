@@ -52,3 +52,16 @@ pub fn is_hop_by_hop_header(name: &str) -> bool {
             | "content-length"
     )
 }
+
+/// Client-supplied proxy forwarding headers that must never be forwarded verbatim upstream.
+#[inline]
+pub fn is_forwarding_header(name: &str) -> bool {
+    matches!(
+        name,
+        "x-forwarded-for"
+            | "x-forwarded-proto"
+            | "x-forwarded-host"
+            | "x-real-ip"
+            | "forwarded"
+    )
+}

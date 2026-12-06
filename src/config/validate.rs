@@ -36,6 +36,18 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         errors.push("server.max_body_bytes must be greater than 0".into());
     }
 
+    if cfg.server.header_read_timeout.is_zero() {
+        errors.push("server.header_read_timeout must be greater than 0".into());
+    }
+
+    if cfg.server.tls_handshake_timeout.is_zero() {
+        errors.push("server.tls_handshake_timeout must be greater than 0".into());
+    }
+
+    if cfg.server.max_connections == 0 {
+        errors.push("server.max_connections must be >= 1".into());
+    }
+
     if HeaderName::from_bytes(cfg.server.request_id_header.as_bytes()).is_err() {
         errors.push(format!(
             "server.request_id_header '{}' is not a valid header name",

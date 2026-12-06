@@ -120,6 +120,15 @@ pub struct ServerConfig {
     /// Header used to propagate or auto-generate request correlation IDs
     #[serde(default = "default_request_id_header")]
     pub request_id_header: String,
+    /// Timeout for reading incoming HTTP/1.1 request headers (Slowloris protection)
+    #[serde(default = "default_header_read_timeout", with = "humantime_serde")]
+    pub header_read_timeout: Duration,
+    /// Timeout for completing incoming TLS handshakes
+    #[serde(default = "default_tls_handshake_timeout", with = "humantime_serde")]
+    pub tls_handshake_timeout: Duration,
+    /// Maximum concurrent client TCP connections accepted by the server
+    #[serde(default = "default_max_connections")]
+    pub max_connections: usize,
 }
 
 impl Default for ServerConfig {
@@ -139,12 +148,24 @@ impl Default for ServerConfig {
             compression: None,
             access_log: false,
             request_id_header: default_request_id_header(),
+            header_read_timeout: default_header_read_timeout(),
+            tls_handshake_timeout: default_tls_handshake_timeout(),
+            max_connections: default_max_connections(),
         }
     }
 }
 
 fn default_request_id_header() -> String {
     "X-Request-Id".to_string()
+}
+fn default_header_read_timeout() -> Duration {
+    Duration::from_secs(10)
+}
+fn default_tls_handshake_timeout() -> Duration {
+    Duration::from_secs(10)
+}
+fn default_max_connections() -> usize {
+    10_000
 }
 
 fn default_listen() -> String {

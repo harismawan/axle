@@ -2,18 +2,18 @@ pub mod aggregate;
 pub mod client;
 pub mod passthrough;
 
-use crate::config::compiled::{CompiledEndpoint, CompiledGateway};
+use crate::config::compiled::{validate_route_param, CompiledEndpoint, CompiledGateway, HeaderFilter};
 use crate::config::{ConfigError, GatewayConfig, OutputEncoding};
 use crate::metrics::Metrics;
 use crate::middleware::compression::CompiledCompression;
 use crate::proxy::aggregate::execute_aggregate;
-use crate::proxy::client::UpstreamClient;
+use crate::proxy::client::{is_forwarding_header, is_hop_by_hop_header, UpstreamClient};
 use crate::proxy::passthrough::{execute_passthrough, is_websocket_upgrade, PassthroughBody};
 use crate::router::Router;
 use bytes::Bytes;
 use http::header::{
-    HeaderMap, HeaderName, HeaderValue, ACCESS_CONTROL_REQUEST_METHOD, CONTENT_ENCODING,
-    CONTENT_TYPE, VARY,
+    HeaderMap, HeaderName, HeaderValue, ACCESS_CONTROL_REQUEST_METHOD, CACHE_CONTROL,
+    CONTENT_ENCODING, CONTENT_TYPE, HOST, SET_COOKIE, VARY,
 };
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -77,6 +77,28 @@ pub fn full_body(bytes: Bytes) -> ProxyBody {
     ProxyBody::Full(Full::new(bytes))
 }
 
+/// Returns `false` if response headers contain `Set-Cookie` or `Cache-Control` with `no-store`/`private`.
+pub fn is_response_cacheable(headers: &HeaderMap) -> bool {
+    if headers.contains_key(SET_COOKIE) {
+        return false;
+    }
+    for val in headers.get_all(CACHE_CONTROL) {
+        let Ok(s) = val.to_str() else {
+            return false;
+        };
+        for directive in s.split(',') {
+            let d = directive.trim();
+            if d.eq_ignore_ascii_case("no-store")
+                || d.eq_ignore_ascii_case("private")
+                || (d.len() > 8 && d.as_bytes()[..8].eq_ignore_ascii_case(b"private="))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 pub struct GatewayState {
     pub config: CompiledGateway,
     pub router: Router,
@@ -118,7 +140,7 @@ thread_local! {
     static THREAD_REQ_ID: ThreadReqIdState = {
         let raw = Uuid::new_v4().as_u128() as u64;
         let mut prefix = [0u8; 16];
-        for (i, chunk) in prefix.chunks_exact_mut(2).enumerate() {
+        for (i, chunk) in prefix.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             let byte = ((raw >> (56 - i * 8)) & 0xff) as usize;
             chunk[0] = HEX_LOWER[byte >> 4];
             chunk[1] = HEX_LOWER[byte & 0x0f];
@@ -153,6 +175,7 @@ pub async fn handle_request(
     state: Arc<GatewayState>,
     mut req: Request<Incoming>,
     peer_addr: SocketAddr,
+    is_tls: bool,
 ) -> Result<Response<ProxyBody>, std::convert::Infallible> {
     let start = Instant::now();
 
@@ -185,12 +208,13 @@ pub async fn handle_request(
     state.metrics.inc_request_start();
 
     // Resolve real client IP honoring trusted_proxies
+    let peer_ip = peer_addr.ip();
     let client_ip = state
         .config
         .trusted_proxies
-        .resolve_client_ip(peer_addr.ip(), req.headers());
+        .resolve_client_ip(peer_ip, req.headers());
 
-    // Extract or generate correlation Request ID (stack-encoded UUID, no intermediate String)
+    // Extract or generate correlation Request ID
     let req_id_header = &state.config.request_id_header;
     let request_id_val = match req.headers().get(req_id_header) {
         Some(existing) => existing.clone(),
@@ -214,9 +238,7 @@ pub async fn handle_request(
             .get(ACCESS_CONTROL_REQUEST_METHOD)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| Method::from_bytes(s.as_bytes()).ok());
-        let preflight_ep = state
-            .router
-            .find_for_preflight(path, req_method.as_ref());
+        let preflight_ep = state.router.find_for_preflight(path, req_method.as_ref());
         let effective_cors = match preflight_ep {
             Some(ep) => ep.cors.as_ref(),
             None => state.config.cors.as_ref(),
@@ -246,7 +268,9 @@ pub async fn handle_request(
         &state,
         &parts,
         body,
+        peer_ip,
         client_ip,
+        is_tls,
         client_upgrade,
         req_id_header,
         &request_id_val,
@@ -317,11 +341,121 @@ fn finish_request(
     }
 }
 
+/// Build gateway-controlled forwarding headers (never forwarding spoofed client values).
+fn build_forwarding_headers(
+    state: &GatewayState,
+    parts: &http::request::Parts,
+    peer_ip: IpAddr,
+    client_ip: IpAddr,
+    is_tls: bool,
+) -> Vec<(HeaderName, HeaderValue)> {
+    let mut hdrs = Vec::with_capacity(4);
+
+    // X-Forwarded-For: preserve existing chain only when peer_ip is a trusted proxy, then append peer_ip
+    let xff_str = if state.config.trusted_proxies.is_trusted(peer_ip) {
+        match parts
+            .headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+        {
+            Some(existing) if !existing.is_empty() => format!("{existing}, {peer_ip}"),
+            _ => peer_ip.to_string(),
+        }
+    } else {
+        peer_ip.to_string()
+    };
+    if let Ok(hv) = HeaderValue::from_str(&xff_str) {
+        hdrs.push((HeaderName::from_static("x-forwarded-for"), hv));
+    }
+
+    // X-Forwarded-Proto: derived strictly from TLS termination state
+    let proto = if is_tls { "https" } else { "http" };
+    hdrs.push((
+        HeaderName::from_static("x-forwarded-proto"),
+        HeaderValue::from_static(proto),
+    ));
+
+    // X-Forwarded-Host: original Host header or HTTP/2 URI authority
+    if let Some(host) = parts.headers.get(HOST) {
+        hdrs.push((HeaderName::from_static("x-forwarded-host"), host.clone()));
+    } else if let Some(auth) = parts.uri.authority() {
+        if let Ok(hv) = HeaderValue::from_str(auth.as_str()) {
+            hdrs.push((HeaderName::from_static("x-forwarded-host"), hv));
+        }
+    }
+
+    // X-Real-IP: resolved client IP
+    if let Ok(hv) = HeaderValue::from_str(&client_ip.to_string()) {
+        hdrs.push((HeaderName::from_static("x-real-ip"), hv));
+    }
+
+    hdrs
+}
+
+/// Build a deterministic cache key including method, path, filtered query, and forwarded request headers.
+fn build_cache_key(
+    endpoint: &CompiledEndpoint,
+    parts: &http::request::Parts,
+    filtered_query: Option<&str>,
+) -> String {
+    let path = parts.uri.path();
+    let mut key = String::with_capacity(path.len() + 64);
+    key.push_str(parts.method.as_str());
+    key.push(':');
+    key.push_str(path);
+    if let Some(q) = filtered_query {
+        key.push('?');
+        key.push_str(q);
+    }
+
+    match &endpoint.input_headers {
+        HeaderFilter::None => {}
+        HeaderFilter::AllowList { sorted, .. } => {
+            for name in sorted {
+                let lower = name.as_str();
+                if is_hop_by_hop_header(lower) || is_forwarding_header(lower) {
+                    continue;
+                }
+                for val in parts.headers.get_all(name) {
+                    key.push('\n');
+                    key.push_str(lower);
+                    key.push(':');
+                    key.push_str(&String::from_utf8_lossy(val.as_bytes()));
+                }
+            }
+        }
+        HeaderFilter::All => {
+            let mut forwarded: Vec<(&str, &[u8])> = parts
+                .headers
+                .iter()
+                .filter(|(name, _)| {
+                    let lower = name.as_str();
+                    !is_hop_by_hop_header(lower) && !is_forwarding_header(lower)
+                })
+                .map(|(name, val)| (name.as_str(), val.as_bytes()))
+                .collect();
+            forwarded.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
+            for (name, val) in forwarded {
+                key.push('\n');
+                key.push_str(name);
+                key.push(':');
+                key.push_str(&String::from_utf8_lossy(val));
+            }
+        }
+    }
+
+    key
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_request(
     state: &GatewayState,
     parts: &http::request::Parts,
     incoming_body: Incoming,
+    peer_ip: IpAddr,
     client_ip: IpAddr,
+    is_tls: bool,
     client_upgrade: Option<OnUpgrade>,
     req_id_header: &HeaderName,
     request_id_val: &HeaderValue,
@@ -353,7 +487,14 @@ async fn dispatch_request(
     let endpoint = matched.endpoint;
     let matched_ep = Some(Arc::clone(endpoint));
 
-    // 2. Effective rate limit (endpoint override, inherited global, or None if disabled)
+    // 2. Validate route parameters against path traversal and unsafe encodings
+    for &(name, val) in &matched.params {
+        if let Err(msg) = validate_route_param(val, endpoint.is_catch_all_param(name)) {
+            return (error_json(StatusCode::BAD_REQUEST, msg), matched_ep);
+        }
+    }
+
+    // 3. Effective rate limit (endpoint override, inherited global, or None if disabled)
     if let Some(rl) = &endpoint.rate_limit {
         if !rl.check(client_ip) {
             state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
@@ -364,7 +505,7 @@ async fn dispatch_request(
         }
     }
 
-    // 3. Effective authentication (endpoint override, inherited global, or None if disabled)
+    // 4. Effective authentication (endpoint override, inherited global, or None if disabled)
     let mut propagated_headers = if let Some(auth) = &endpoint.auth {
         match auth.authenticate(&parts.headers, &state.client).await {
             Ok(hdrs) => hdrs,
@@ -377,32 +518,24 @@ async fn dispatch_request(
         Vec::new()
     };
 
-    // Always propagate correlation Request ID to backends (unless already forwarded via input_headers)
-    if !endpoint.input_headers.allows(req_id_header) {
-        propagated_headers.push((req_id_header.clone(), request_id_val.clone()));
-    }
+    // Always propagate correlation Request ID to backends
+    propagated_headers.push((req_id_header.clone(), request_id_val.clone()));
 
-    // 4. Filtered query string & cache key
+    // 5. Filtered query string & cache key
+    // Never cache authenticated endpoints to prevent cross-user response leaks.
     let filtered_query = endpoint.input_query_strings.filter_query(parts.uri.query());
     let is_cacheable = endpoint.cache.is_some()
+        && endpoint.auth.is_none()
         && client_upgrade.is_none()
         && (parts.method == Method::GET || parts.method == Method::HEAD);
 
     let cache_key = if is_cacheable {
-        let mut key = String::with_capacity(path.len() + 32);
-        key.push_str(parts.method.as_str());
-        key.push(':');
-        key.push_str(path);
-        if let Some(q) = &filtered_query {
-            key.push('?');
-            key.push_str(q);
-        }
-        Some(key)
+        Some(build_cache_key(endpoint, parts, filtered_query.as_deref()))
     } else {
         None
     };
 
-    // 5. Check stateless in-memory response cache (Arc<CachedResponse> + memoized compressed body)
+    // 6. Check stateless in-memory response cache (Arc<CachedResponse> + memoized compressed body)
     if let (Some(cache), Some(key)) = (&endpoint.cache, &cache_key) {
         if let Some(cached) = cache.get(key) {
             state.metrics.inc_cache_hit();
@@ -440,29 +573,44 @@ async fn dispatch_request(
         state.metrics.inc_cache_miss();
     }
 
-    // 6. Read incoming body with effective per-endpoint max_body_bytes limit
+    // 7. Read incoming body with effective per-endpoint max_body_bytes and timeout limits
     // Fast path: skip async frame polling completely for bodyless GET/HEAD requests
     let max_body = endpoint.max_body_bytes;
     let req_body = if client_upgrade.is_some() || incoming_body.is_end_stream() {
         Bytes::new()
     } else {
-        match read_incoming_body(incoming_body, max_body).await {
-            Ok(b) => b,
-            Err(status) => {
+        match tokio::time::timeout(
+            endpoint.timeout,
+            read_incoming_body(incoming_body, max_body),
+        )
+        .await
+        {
+            Ok(Ok(b)) => b,
+            Ok(Err(status)) => {
                 return (
                     error_json(status, "request body too large or unreadable"),
+                    matched_ep,
+                );
+            }
+            Err(_) => {
+                return (
+                    error_json(StatusCode::REQUEST_TIMEOUT, "request body read timed out"),
                     matched_ep,
                 );
             }
         }
     };
 
-    // 7. Execute backend proxy under endpoint timeout
+    // 8. Build gateway-controlled forwarding headers
+    let forwarding_headers = build_forwarding_headers(state, parts, peer_ip, client_ip, is_tls);
+
+    // 9. Execute backend proxy under endpoint timeout
     enum ExecOutput {
         Buffered {
             status: StatusCode,
             headers: HeaderMap,
             body: Bytes,
+            upstream_cacheable: bool,
         },
         Stream {
             status: StatusCode,
@@ -480,6 +628,7 @@ async fn dispatch_request(
                     endpoint,
                     &parts.method,
                     &parts.headers,
+                    &forwarding_headers,
                     &propagated_headers,
                     &matched.params,
                     filtered_query.as_deref(),
@@ -490,13 +639,15 @@ async fn dispatch_request(
                 )
                 .await?;
                 match res.body {
-                    PassthroughBody::Buffered(body) => Ok::<_, aggregate::BackendCallError>(
-                        ExecOutput::Buffered {
+                    PassthroughBody::Buffered(body) => {
+                        let upstream_cacheable = is_response_cacheable(&res.headers);
+                        Ok::<_, aggregate::BackendCallError>(ExecOutput::Buffered {
                             status: res.status,
                             headers: res.headers,
                             body,
-                        },
-                    ),
+                            upstream_cacheable,
+                        })
+                    }
                     PassthroughBody::Stream(body) => Ok(ExecOutput::Stream {
                         status: res.status,
                         headers: res.headers,
@@ -511,6 +662,7 @@ async fn dispatch_request(
                     endpoint,
                     &parts.method,
                     &parts.headers,
+                    &forwarding_headers,
                     &propagated_headers,
                     &matched.params,
                     filtered_query.as_deref(),
@@ -524,6 +676,7 @@ async fn dispatch_request(
                     status: res.status,
                     headers,
                     body: res.body,
+                    upstream_cacheable: res.upstream_cacheable,
                 })
             }
         }
@@ -559,14 +712,16 @@ async fn dispatch_request(
             status,
             mut headers,
             body,
+            upstream_cacheable,
         } => {
             for (k, v) in &endpoint.response_headers {
                 headers.append(k.clone(), v.clone());
             }
 
-            // Store uncompressed response in cache so each client negotiates its own Accept-Encoding
+            // Store uncompressed response in cache only when status is 2xx and neither upstream
+            // nor endpoint response headers forbid caching (Set-Cookie, Cache-Control: no-store/private).
             if let (Some(cache), Some(key)) = (&endpoint.cache, cache_key) {
-                if status.is_success() {
+                if status.is_success() && upstream_cacheable && is_response_cacheable(&headers) {
                     cache.insert(key, status, headers.clone(), body.clone());
                 }
             }

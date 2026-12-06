@@ -137,7 +137,10 @@ Semua field bertipe `Duration` memakai format human-readable (`humantime`):
 | `tls` | `TlsConfig` | `null` | Tidak | Jika diset, server berjalan dalam mode HTTPS + HTTP/2 ALPN. |
 | `compression` | `CompressionConfig` | `null` | **Ya** (`endpoints[].compression`) | Kompresi response otomatis (`br` / `gzip`) untuk response buffered. |
 | `access_log` | `bool` | `false` | **Ya** (`endpoints[].access_log`) | Mencatat structured access log per request (`request_id`, `client_ip`, `method`, `path`, `status`, `latency_ms`). Default `false` agar throughput maksimal. |
-| `request_id_header` | `string` | `"X-Request-Id"` | Tidak | Nama header correlation ID. Jika client tidak mengirim, Axle otomatis men-generate UUID v4, meneruskannya ke semua backend, dan mengembalikannya di header response. |
+| `request_id_header` | `string` | `"X-Request-Id"` | Tidak | Nama header correlation ID. Jika client tidak mengirim, Axle otomatis men-generate ID unik per-thread, meneruskannya ke semua backend, dan mengembalikannya di header response. |
+| `header_read_timeout` | `duration` | `"10s"` | Tidak | Timeout pembacaan header HTTP/1.1 dari client (perlindungan Slowloris). Harus `> 0`. |
+| `tls_handshake_timeout` | `duration` | `"10s"` | Tidak | Timeout penyelesaian handshake TLS saat `server.tls` aktif. Harus `> 0`. |
+| `max_connections` | `usize` | `10000` | Tidak | Batas maksimum koneksi TCP client bersamaan (dikontrol via semaphore; error `accept()` memakai exponential backoff 50ms s.d. 1s). Harus `>= 1`. |
 
 ### 4.1 `server.tls`
 
@@ -340,7 +343,7 @@ auth:
 | `input_headers` | `string[]` | Tidak | Inherit global `input_headers` | Whitelist header request yang diteruskan ke backend. Isi `["*"]` untuk meneruskan semua non-hop-by-hop, atau `[]` untuk mengosongkan. |
 | `input_query_strings` | `string[]` | Tidak | Inherit global `input_query_strings` | Whitelist query string yang diteruskan ke backend. Isi `["*"]` untuk semua, atau `[]` untuk mengosongkan. |
 | `response_headers` | `map<string, string>` | Tidak | Merge dgn global `response_headers` | Header statis pada response. Jika key sama dengan global (case-insensitive), nilai endpoint menang. |
-| `cache_ttl` | `duration` | Tidak | `null` (mati) | Stateless in-memory TTL response cache (hanya untuk `GET` & `HEAD` dengan response `2xx`, maks 10.000 entri per endpoint). Menambahkan header `X-Axle-Cache: HIT \| MISS`. |
+| `cache_ttl` | `duration` | Tidak | `null` (mati) | Stateless in-memory TTL response cache (hanya untuk `GET` & `HEAD` tanpa `auth`, response `2xx`, maks 10.000 entri per endpoint). Menambahkan header `X-Axle-Cache: HIT \| MISS`. |
 | `rate_limit` | `RateLimitConfig` | Tidak | Inherit global `rate_limit` | Override rate limiter (`disabled: true` untuk mematikan). |
 | `auth` | `AuthConfig` | Tidak | Inherit global `auth` | Override auth (`disabled: true` untuk mematikan). |
 | `backends` | `BackendConfig[]` | **Ya** | — | Daftar upstream backend (minimal 1; khusus `output_encoding: no-op` wajib tepat 1 backend). |
@@ -374,6 +377,20 @@ Menggunakan radix-tree router `matchit`:
   - Melewati parsing/serialisasi JSON sepenuhnya; meneruskan status code, header upstream, dan frame body secara **streaming chunk-by-chunk** (termasuk HTTP/2 trailers untuk **gRPC** dan **SSE**).
   - Mendukung full-duplex **WebSocket upgrade** (`Connection: Upgrade`, `Upgrade: websocket` → `101 Switching Protocols`).
   - Jika `cache_ttl` diaktifkan pada endpoint `no-op`, response di-buffer untuk disimpan ke cache.
+
+### 9.4 Keamanan Cache, Forwarding Headers, & Validasi Route Params
+
+- **Aturan Response Cache (`cache_ttl`)**:
+  - Endpoint yang memiliki `auth` aktif (baik global maupun per-endpoint) **selalu melewati cache** (bypass read & write) untuk mencegah kebocoran respons lintas user.
+  - Response yang membawa header `Set-Cookie` atau `Cache-Control` dengan direktif `no-store` / `private` **tidak pernah disimpan** ke cache.
+  - Cache key mencakup `method`, `path`, filtered query string, serta seluruh nilai header request yang diteruskan (`input_headers`, termasuk `Accept-Encoding` bila diteruskan).
+- **Anti-Spoofing Header**:
+  - Semua target header dari `auth.jwt.propagate_claims` selalu dihapus dari header client (termasuk jika claim tidak ada di token) sebelum diisi oleh gateway.
+  - `backends[].extra_headers` selalu menimpa nilai header client dengan nama yang sama.
+  - Header proxy dari client (`X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Real-IP`, `Forwarded`) tidak pernah diteruskan mentah meski `input_headers: ["*"]`. Gateway men-set nilai kanonis: `X-Forwarded-For` (mempertahankan chain lama hanya jika peer adalah `trusted_proxies`, lalu append peer IP), `X-Forwarded-Proto` (`http`/`https` sesuai TLS), `X-Forwarded-Host` (header `Host` asli), dan `X-Real-IP` (client IP hasil resolusi).
+- **Perlindungan Path Traversal & Query Injection**:
+  - Parameter route yang mengandung segmen `.` atau `..` (termasuk bentuk percent-encoded seperti `%2e`, `%2E`, campuran) serta slash/backslash ter-encode (`%2f`, `%5c`) ditolak dengan `400 Bad Request`. Catch-all `{*rest}` mengizinkan `/` tetapi tetap menolak dot-segment dan `%2f`/`%5c`.
+  - Parameter yang disubstitusi ke bagian query pada `url_pattern` otomatis di-percent-encode (`&`, `=`, `#`, `+`, `?`, spasi, dll.), sedangkan pada bagian path `?` dan `#` di-encode.
 
 ---
 

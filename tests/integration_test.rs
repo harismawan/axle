@@ -1412,3 +1412,909 @@ endpoints:
 
     let _ = shutdown.send(());
 }
+
+/// Regression test for Issue 1: client-sent claim target headers and backend extra_headers
+/// must never spoof or precede gateway-injected values (even when input_headers is "*").
+#[tokio::test]
+async fn test_regression_claim_and_extra_header_spoofing() {
+    let echo_url = spawn_mock_server(|req| async move {
+        let collect_all = |name: &str| -> Vec<String> {
+            req.headers()
+                .get_all(name)
+                .iter()
+                .filter_map(|v| v.to_str().ok().map(String::from))
+                .collect()
+        };
+        let body = json!({
+            "subject": collect_all("x-auth-subject"),
+            "role": collect_all("x-auth-role"),
+            "secret": collect_all("x-backend-secret"),
+        });
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+            .unwrap()
+    })
+    .await;
+
+    let secret = "spoof-test-jwt-secret";
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+endpoints:
+  - path: "/json-claims"
+    method: "GET"
+    output_encoding: "json"
+    input_headers: ["*"]
+    auth:
+      jwt:
+        secret: "{secret}"
+        algorithm: "HS256"
+        propagate_claims:
+          sub: "X-Auth-Subject"
+          role: "X-Auth-Role"
+    backends:
+      - hosts: ["{echo_url}"]
+        url_pattern: "/echo"
+        extra_headers:
+          X-Backend-Secret: "real-secret"
+  - path: "/noop-claims"
+    method: "GET"
+    output_encoding: "no-op"
+    input_headers: ["X-Auth-Subject", "X-Auth-Role", "X-Backend-Secret"]
+    auth:
+      jwt:
+        secret: "{secret}"
+        algorithm: "HS256"
+        propagate_claims:
+          sub: "X-Auth-Subject"
+          role: "X-Auth-Role"
+    backends:
+      - hosts: ["{echo_url}"]
+        url_pattern: "/echo"
+        extra_headers:
+          X-Backend-Secret: "real-secret"
+"#
+    );
+
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let client = reqwest::Client::new();
+
+    // JWT intentionally omits `role` claim to verify absent claims are still stripped
+    #[derive(Serialize)]
+    struct SubOnlyClaims {
+        sub: String,
+        exp: usize,
+    }
+    let token = encode(
+        &Header::default(),
+        &SubOnlyClaims {
+            sub: "alice".into(),
+            exp: 4_102_444_800,
+        },
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )
+    .unwrap();
+
+    for path in ["/json-claims", "/noop-claims"] {
+        let resp = client
+            .get(format!("{gw_url}{path}"))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("X-Auth-Subject", "admin")
+            .header("X-Auth-Role", "superadmin")
+            .header("X-Backend-Secret", "spoofed")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["subject"], json!(["alice"]), "path={path}");
+        assert_eq!(body["role"], json!([]), "absent claim header must be stripped on {path}");
+        assert_eq!(body["secret"], json!(["real-secret"]), "extra header must overwrite spoofed value on {path}");
+    }
+
+    let _ = shutdown.send(());
+}
+
+/// Regression test for Issue 2: cache must bypass authenticated endpoints, never store
+/// responses with Set-Cookie or Cache-Control: no-store/private, and vary by forwarded headers.
+#[tokio::test]
+async fn test_regression_cache_isolation_and_response_rules() {
+    let auth_hits = Arc::new(AtomicUsize::new(0));
+    let nocache_hits = Arc::new(AtomicUsize::new(0));
+    let tenant_hits = Arc::new(AtomicUsize::new(0));
+
+    let ah = Arc::clone(&auth_hits);
+    let nh = Arc::clone(&nocache_hits);
+    let th = Arc::clone(&tenant_hits);
+    let upstream_url = spawn_mock_server(move |req| {
+        let ah = Arc::clone(&ah);
+        let nh = Arc::clone(&nh);
+        let th = Arc::clone(&th);
+        async move {
+            match req.uri().path() {
+                "/me" => {
+                    ah.fetch_add(1, Ordering::Relaxed);
+                    let user = req
+                        .headers()
+                        .get("x-user-id")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Full::new(Bytes::from(
+                            serde_json::to_vec(&json!({ "user": user })).unwrap(),
+                        )))
+                        .unwrap()
+                }
+                "/set-cookie" => {
+                    nh.fetch_add(1, Ordering::Relaxed);
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "application/json")
+                        .header("Set-Cookie", "sid=abc; HttpOnly")
+                        .body(Full::new(Bytes::from_static(b"{\"cookie\":true}")))
+                        .unwrap()
+                }
+                "/private" => {
+                    nh.fetch_add(1, Ordering::Relaxed);
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "application/json")
+                        .header("Cache-Control", "private, max-age=60")
+                        .body(Full::new(Bytes::from_static(b"{\"private\":true}")))
+                        .unwrap()
+                }
+                "/no-store" => {
+                    nh.fetch_add(1, Ordering::Relaxed);
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "application/json")
+                        .header("Cache-Control", "no-store")
+                        .body(Full::new(Bytes::from_static(b"{\"nostore\":true}")))
+                        .unwrap()
+                }
+                _ => {
+                    th.fetch_add(1, Ordering::Relaxed);
+                    let tenant = req
+                        .headers()
+                        .get("x-tenant")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("default")
+                        .to_string();
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Full::new(Bytes::from(
+                            serde_json::to_vec(&json!({ "tenant": tenant })).unwrap(),
+                        )))
+                        .unwrap()
+                }
+            }
+        }
+    })
+    .await;
+
+    let secret = "cache-auth-secret";
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+endpoints:
+  - path: "/auth-cached"
+    method: "GET"
+    cache_ttl: "30s"
+    auth:
+      jwt:
+        secret: "{secret}"
+        algorithm: "HS256"
+        propagate_claims:
+          sub: "X-User-Id"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/me"
+  - path: "/cookie-cached"
+    method: "GET"
+    cache_ttl: "30s"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/set-cookie"
+  - path: "/private-cached"
+    method: "GET"
+    cache_ttl: "30s"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/private"
+  - path: "/nostore-cached"
+    method: "GET"
+    cache_ttl: "30s"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/no-store"
+  - path: "/tenant-cached"
+    method: "GET"
+    cache_ttl: "30s"
+    input_headers: ["X-Tenant"]
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/tenant"
+"#
+    );
+
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let client = reqwest::Client::new();
+
+    #[derive(Serialize)]
+    struct Claims {
+        sub: String,
+        exp: usize,
+    }
+    let make_jwt = |sub: &str| {
+        encode(
+            &Header::default(),
+            &Claims {
+                sub: sub.into(),
+                exp: 4_102_444_800,
+            },
+            &EncodingKey::from_secret(secret.as_bytes()),
+        )
+        .unwrap()
+    };
+
+    // (a) Auth endpoint bypasses cache: user B must never see user A's response
+    let r_a = client
+        .get(format!("{gw_url}/auth-cached"))
+        .header("Authorization", format!("Bearer {}", make_jwt("alice")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_a.status(), 200);
+    assert!(r_a.headers().get("x-axle-cache").is_none());
+    let body_a: Value = r_a.json().await.unwrap();
+    assert_eq!(body_a["user"], "alice");
+
+    let r_b = client
+        .get(format!("{gw_url}/auth-cached"))
+        .header("Authorization", format!("Bearer {}", make_jwt("bob")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_b.status(), 200);
+    assert!(r_b.headers().get("x-axle-cache").is_none());
+    let body_b: Value = r_b.json().await.unwrap();
+    assert_eq!(body_b["user"], "bob");
+    assert_eq!(auth_hits.load(Ordering::Relaxed), 2);
+
+    // (b) Set-Cookie, Cache-Control: private, and Cache-Control: no-store must not be cached
+    for path in ["/cookie-cached", "/private-cached", "/nostore-cached"] {
+        let before = nocache_hits.load(Ordering::Relaxed);
+        let first = client.get(format!("{gw_url}{path}")).send().await.unwrap();
+        assert_eq!(first.status(), 200);
+        let second = client.get(format!("{gw_url}{path}")).send().await.unwrap();
+        assert_eq!(second.status(), 200);
+        assert_eq!(second.headers().get("x-axle-cache").unwrap(), "MISS");
+        assert_eq!(
+            nocache_hits.load(Ordering::Relaxed),
+            before + 2,
+            "{path} must not be stored in cache"
+        );
+    }
+
+    // (c) Forwarded input_headers vary the cache key
+    let t1 = client
+        .get(format!("{gw_url}/tenant-cached"))
+        .header("X-Tenant", "alpha")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(t1.headers().get("x-axle-cache").unwrap(), "MISS");
+    assert_eq!(t1.json::<Value>().await.unwrap()["tenant"], "alpha");
+
+    let t2 = client
+        .get(format!("{gw_url}/tenant-cached"))
+        .header("X-Tenant", "beta")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(t2.headers().get("x-axle-cache").unwrap(), "MISS");
+    assert_eq!(t2.json::<Value>().await.unwrap()["tenant"], "beta");
+
+    let t3 = client
+        .get(format!("{gw_url}/tenant-cached"))
+        .header("X-Tenant", "alpha")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(t3.headers().get("x-axle-cache").unwrap(), "HIT");
+    assert_eq!(t3.json::<Value>().await.unwrap()["tenant"], "alpha");
+    assert_eq!(tenant_hits.load(Ordering::Relaxed), 2);
+
+    let _ = shutdown.send(());
+}
+
+/// Send a raw HTTP/1.1 GET without client-side URL normalization and return the HTTP status code.
+async fn raw_http_get_status(gw_addr: &str, raw_target: &str) -> u16 {
+    let mut stream = TcpStream::connect(gw_addr).await.unwrap();
+    let req = format!("GET {raw_target} HTTP/1.1\r\nHost: {gw_addr}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    let text = String::from_utf8_lossy(&buf);
+    let status_line = text.lines().next().unwrap_or("");
+    status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0)
+}
+
+/// Regression test for Issue 3: dot-segments (raw and percent-encoded) and encoded
+/// slashes/backslashes in route parameters must be rejected with 400 before hitting upstream.
+#[tokio::test]
+async fn test_regression_path_traversal_rejected() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = Arc::clone(&hits);
+    let upstream_url = spawn_mock_server(move |req| {
+        let h = Arc::clone(&h);
+        async move {
+            h.fetch_add(1, Ordering::Relaxed);
+            let path = req.uri().path().to_string();
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(
+                    serde_json::to_vec(&json!({ "path": path })).unwrap(),
+                )))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+endpoints:
+  - path: "/v1/users/{{id}}"
+    method: "GET"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/api/public/users/{{id}}"
+  - path: "/v1/proxy/{{*rest}}"
+    method: "GET"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/public/{{rest}}"
+"#
+    );
+
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let gw_addr = gw_url.strip_prefix("http://").unwrap();
+
+    let malicious_targets = [
+        "/v1/users/..",
+        "/v1/users/.",
+        "/v1/users/%2e%2e",
+        "/v1/users/%2E%2E",
+        "/v1/users/.%2e",
+        "/v1/users/%2E.",
+        "/v1/users/%2e",
+        "/v1/users/foo%2fbar",
+        "/v1/users/foo%2Fbar",
+        "/v1/users/foo%5cbar",
+        "/v1/users/foo%5Cbar",
+        "/v1/proxy/../../admin",
+        "/v1/proxy/a/%2e%2e/admin",
+        "/v1/proxy/a/.%2E/admin",
+        "/v1/proxy/a/./b",
+        "/v1/proxy/a/%2e/b",
+        "/v1/proxy/a%2f..%2fadmin",
+        "/v1/proxy/a%5cadmin",
+    ];
+
+    for target in malicious_targets {
+        let status = raw_http_get_status(gw_addr, target).await;
+        assert_eq!(status, 400, "expected 400 for traversal target '{target}'");
+    }
+    assert_eq!(
+        hits.load(Ordering::Relaxed),
+        0,
+        "upstream must not receive any traversal request"
+    );
+
+    // Legitimate catch-all path with '/' segments still succeeds
+    let ok_status = raw_http_get_status(gw_addr, "/v1/proxy/docs/v1/readme.txt").await;
+    assert_eq!(ok_status, 200);
+    assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+    let _ = shutdown.send(());
+}
+
+/// Regression test for Issue 4: params rendered into query templates must be percent-encoded
+/// so injected `&`, `=`, `+`, `#`, `?`, and spaces cannot add extra query parameters.
+#[tokio::test]
+async fn test_regression_query_injection_encoded() {
+    let upstream_url = spawn_mock_server(|req| async move {
+        let raw_query = req.uri().query().unwrap_or("").to_string();
+        let raw_path = req.uri().path().to_string();
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(
+                serde_json::to_vec(&json!({ "path": raw_path, "query": raw_query })).unwrap(),
+            )))
+            .unwrap()
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+endpoints:
+  - path: "/v1/posts/{{id}}"
+    method: "GET"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/posts?userId={{id}}"
+"#
+    );
+
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let client = reqwest::Client::new();
+
+    let resp = client
+        .get(format!("{gw_url}/v1/posts/1&admin=true"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["query"], "userId=1%26admin%3Dtrue");
+
+    let resp2 = client
+        .get(format!("{gw_url}/v1/posts/a+b"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), 200);
+    let body2: Value = resp2.json().await.unwrap();
+    assert_eq!(body2["query"], "userId=a%2Bb");
+
+    // Verify path-position `?` and `#` encoding directly on CompiledUrlTemplate
+    let tpl = axle::config::compiled::CompiledUrlTemplate::compile("/users/{id}?tag={tag}");
+    let rendered = tpl.render(
+        "http://example.com",
+        &[("id", "alice?x=1#frag"), ("tag", "a&b=c+d#e?f g")],
+        None,
+    );
+    assert_eq!(
+        rendered,
+        "http://example.com/users/alice%3Fx=1%23frag?tag=a%26b%3Dc%2Bd%23e%3Ff%20g"
+    );
+
+    let _ = shutdown.send(());
+}
+
+/// Regression test for Issue 5: client-supplied X-Forwarded-*, X-Real-IP, and Forwarded
+/// headers must never pass through verbatim; gateway sets canonical values based on
+/// trusted_proxies and TLS state.
+#[tokio::test]
+async fn test_regression_forwarding_headers_sanitized() {
+    let echo_url = spawn_mock_server(|req| async move {
+        let get_all = |name: &str| -> Vec<String> {
+            req.headers()
+                .get_all(name)
+                .iter()
+                .filter_map(|v| v.to_str().ok().map(String::from))
+                .collect()
+        };
+        let body = json!({
+            "xff": get_all("x-forwarded-for"),
+            "x_real_ip": get_all("x-real-ip"),
+            "xf_proto": get_all("x-forwarded-proto"),
+            "xf_host": get_all("x-forwarded-host"),
+            "forwarded": get_all("forwarded"),
+        });
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+            .unwrap()
+    })
+    .await;
+
+    // (a) Untrusted peer (no trusted_proxies) over plain HTTP with input_headers: ["*"]
+    let yaml_untrusted = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+endpoints:
+  - path: "/echo"
+    method: "GET"
+    output_encoding: "no-op"
+    input_headers: ["*"]
+    backends:
+      - hosts: ["{echo_url}"]
+        url_pattern: "/echo"
+"#
+    );
+
+    let (gw_url, shutdown_a) = start_gateway(&yaml_untrusted).await;
+    let client = reqwest::Client::new();
+    let resp: Value = client
+        .get(format!("{gw_url}/echo"))
+        .header("X-Forwarded-For", "1.2.3.4")
+        .header("X-Real-IP", "1.2.3.4")
+        .header("X-Forwarded-Proto", "https")
+        .header("X-Forwarded-Host", "spoofed.example.com")
+        .header("Forwarded", "for=1.2.3.4;proto=https")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(resp["xff"], json!(["127.0.0.1"]));
+    assert_eq!(resp["x_real_ip"], json!(["127.0.0.1"]));
+    assert_eq!(resp["xf_proto"], json!(["http"]));
+    let expected_host = gw_url.strip_prefix("http://").unwrap();
+    assert_eq!(resp["xf_host"], json!([expected_host]));
+    assert_eq!(resp["forwarded"], json!([]));
+    let _ = shutdown_a.send(());
+
+    // (b) Trusted proxy peer over TLS: preserves XFF chain + appends peer, sets proto=https
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])
+        .unwrap();
+    let tmp_dir = std::env::temp_dir();
+    let cert_path = tmp_dir.join(format!("axle_fwd_cert_{}.pem", std::process::id()));
+    let key_path = tmp_dir.join(format!("axle_fwd_key_{}.pem", std::process::id()));
+    std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+    std::fs::write(&key_path, cert.key_pair.serialize_pem()).unwrap();
+
+    let yaml_trusted = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  trusted_proxies: ["127.0.0.1/32"]
+endpoints:
+  - path: "/echo"
+    method: "GET"
+    input_headers: ["*"]
+    backends:
+      - hosts: ["{echo_url}"]
+        url_pattern: "/echo"
+"#
+    );
+
+    let cfg = GatewayConfig::from_yaml_str(&yaml_trusted).unwrap();
+    let tls_acceptor = build_tls_acceptor(&TlsConfig {
+        cert_path: cert_path.display().to_string(),
+        key_path: key_path.display().to_string(),
+    })
+    .unwrap();
+    let holder = Arc::new(ArcSwap::from_pointee(GatewayState::from_config(&cfg).unwrap()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx_b, rx_b) = oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        let _ = serve_with_listener(listener, holder, Some(tls_acceptor), async move {
+            let _ = rx_b.await;
+        })
+        .await;
+    });
+
+    let https_client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .build()
+        .unwrap();
+    let resp_tls: Value = https_client
+        .get(format!("https://{addr}/echo"))
+        .header("X-Forwarded-For", "203.0.113.5")
+        .header("X-Forwarded-Proto", "http")
+        .header("Forwarded", "for=9.9.9.9")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(resp_tls["xff"], json!(["203.0.113.5, 127.0.0.1"]));
+    assert_eq!(resp_tls["x_real_ip"], json!(["203.0.113.5"]));
+    assert_eq!(resp_tls["xf_proto"], json!(["https"]));
+    assert_eq!(resp_tls["xf_host"], json!([addr.to_string()]));
+    assert_eq!(resp_tls["forwarded"], json!([]));
+
+    let _ = tx_b.send(());
+    let _ = std::fs::remove_file(cert_path);
+    let _ = std::fs::remove_file(key_path);
+}
+
+/// Regression test for Issue 6: hanging backend where backend.timeout == endpoint.timeout
+/// must still trip the circuit breaker, and a dropped/cancelled HALF_OPEN probe must never
+/// leave the circuit stuck in HALF_OPEN.
+#[tokio::test]
+async fn test_regression_circuit_breaker_timeout_and_half_open_drop_guard() {
+    let hang_mode = Arc::new(AtomicUsize::new(1));
+    let hits = Arc::new(AtomicUsize::new(0));
+
+    let hm = Arc::clone(&hang_mode);
+    let h = Arc::clone(&hits);
+    let upstream_url = spawn_mock_server(move |_req| {
+        let hm = Arc::clone(&hm);
+        let h = Arc::clone(&h);
+        async move {
+            h.fetch_add(1, Ordering::Relaxed);
+            if hm.load(Ordering::Relaxed) == 1 {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(b"{\"ok\":true}")))
+                .unwrap()
+        }
+    })
+    .await;
+
+    // Notice backend.timeout is omitted so backend.timeout == endpoint.timeout (120ms)
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+endpoints:
+  - path: "/hang-noop"
+    method: "GET"
+    timeout: "120ms"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/slow"
+        circuit_breaker:
+          max_errors: 2
+          timeout: "150ms"
+"#
+    );
+
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let client = reqwest::Client::new();
+
+    // Two timeouts must trip the breaker OPEN
+    let r1 = client.get(format!("{gw_url}/hang-noop")).send().await.unwrap();
+    assert_eq!(r1.status(), 504);
+    let r2 = client.get(format!("{gw_url}/hang-noop")).send().await.unwrap();
+    assert_eq!(r2.status(), 504);
+    assert_eq!(hits.load(Ordering::Relaxed), 2);
+
+    // Third request must short-circuit with 503 without hitting upstream
+    let r3 = client.get(format!("{gw_url}/hang-noop")).send().await.unwrap();
+    assert_eq!(r3.status(), 503);
+    assert_eq!(hits.load(Ordering::Relaxed), 2);
+
+    // Wait for breaker timeout -> HALF_OPEN probe hangs and times out -> re-opens (not stuck!)
+    tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+    let r4 = client.get(format!("{gw_url}/hang-noop")).send().await.unwrap();
+    assert_eq!(r4.status(), 504);
+    assert_eq!(hits.load(Ordering::Relaxed), 3);
+
+    // Immediately after failed probe, breaker is OPEN (503)
+    let r5 = client.get(format!("{gw_url}/hang-noop")).send().await.unwrap();
+    assert_eq!(r5.status(), 503);
+
+    // Upstream recovers; after timeout, HALF_OPEN probe succeeds and closes breaker
+    hang_mode.store(0, Ordering::Relaxed);
+    tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+    let r6 = client.get(format!("{gw_url}/hang-noop")).send().await.unwrap();
+    assert_eq!(r6.status(), 200);
+
+    // Direct test of CircuitBreaker RAII Drop guard and HALF_OPEN timeout safety net
+    let cb = axle::middleware::circuit_breaker::CircuitBreaker::from_config(
+        &axle::config::CircuitBreakerConfig {
+            max_errors: 1,
+            timeout: std::time::Duration::from_millis(80),
+        },
+    );
+    // Dropping permit without recording outcome trips the breaker
+    {
+        let _permit = cb.acquire().expect("closed allows acquire");
+    }
+    assert!(cb.is_open(), "dropping permit must record failure and trip open");
+
+    // Wait for HALF_OPEN, acquire probe, then drop without outcome -> must go back to OPEN
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    {
+        let _probe = cb.acquire().expect("half-open probe allowed after timeout");
+    }
+    assert!(cb.is_open(), "dropped half-open probe must return breaker to OPEN");
+
+    // Safety net: even if a HALF_OPEN probe were leaked without Drop, timeout re-allows a probe
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let leaked_probe = cb.acquire().expect("half-open probe allowed");
+    std::mem::forget(leaked_probe);
+    assert!(cb.acquire().is_none(), "concurrent probe blocked while active");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let recovery_probe = cb
+        .acquire()
+        .expect("safety net must re-allow probe after timeout elapses");
+    recovery_probe.record_success();
+    assert!(!cb.is_open());
+
+    let _ = shutdown.send(());
+}
+
+/// Regression test for Issue 7: Slowloris header timeout, TLS handshake timeout,
+/// request body timeout, max_connections semaphore limit, and config validation.
+#[tokio::test]
+async fn test_regression_slowloris_timeouts_and_max_connections() {
+    // (a) Config validation rejects zero values for new server fields
+    let bad_cfg = r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  header_read_timeout: "0s"
+  tls_handshake_timeout: "0s"
+  max_connections: 0
+endpoints:
+  - path: "/ok"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/ok"
+"#;
+    let err = GatewayConfig::from_yaml_str(bad_cfg).unwrap_err().to_string();
+    assert!(err.contains("header_read_timeout"));
+    assert!(err.contains("tls_handshake_timeout"));
+    assert!(err.contains("max_connections"));
+
+    let upstream_url = spawn_mock_server(|_req| async move {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(b"{\"ok\":true}")))
+            .unwrap()
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  timeout: "200ms"
+  header_read_timeout: "150ms"
+  tls_handshake_timeout: "150ms"
+  max_connections: 2
+endpoints:
+  - path: "/ok"
+    method: "ANY"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/ok"
+"#
+    );
+
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let gw_addr = gw_url.strip_prefix("http://").unwrap();
+
+    // (b) Slowloris incomplete headers must be closed by header_read_timeout
+    let mut slow_hdr = TcpStream::connect(gw_addr).await.unwrap();
+    slow_hdr.write_all(b"GET /ok HTTP/1.1\r\nHost: loc").await.unwrap();
+    let mut buf = [0u8; 256];
+    let hdr_res = tokio::time::timeout(
+        std::time::Duration::from_millis(800),
+        slow_hdr.read(&mut buf),
+    )
+    .await
+    .expect("header_read_timeout must fire on slowloris header stall");
+    // Either EOF (0 bytes) or an error/408 response from hyper
+    assert!(hdr_res.is_ok());
+    drop(slow_hdr);
+
+    // (c) Slowloris stalled request body must return 408 Request Timeout under endpoint timeout
+    let mut slow_body = TcpStream::connect(gw_addr).await.unwrap();
+    let req_head = format!(
+        "POST /ok HTTP/1.1\r\nHost: {gw_addr}\r\nContent-Length: 100\r\nConnection: close\r\n\r\npart"
+    );
+    slow_body.write_all(req_head.as_bytes()).await.unwrap();
+    let mut resp_buf = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_millis(1000),
+        slow_body.read_to_end(&mut resp_buf),
+    )
+    .await
+    .expect("request body read must time out")
+    .unwrap();
+    let resp_text = String::from_utf8_lossy(&resp_buf);
+    assert!(
+        resp_text.starts_with("HTTP/1.1 408"),
+        "expected 408 Request Timeout for stalled body, got: {resp_text}"
+    );
+    drop(slow_body);
+
+    // (d) max_connections: 2 holds connection #3 until one of the 2 active connections closes
+    let mut held_1 = TcpStream::connect(gw_addr).await.unwrap();
+    let mut held_2 = TcpStream::connect(gw_addr).await.unwrap();
+    // Keep both connections active via HTTP/1.1 keep-alive requests
+    let ka_req = format!("GET /ok HTTP/1.1\r\nHost: {gw_addr}\r\n\r\n");
+    held_1.write_all(ka_req.as_bytes()).await.unwrap();
+    held_2.write_all(ka_req.as_bytes()).await.unwrap();
+    let mut tmp = [0u8; 512];
+    let _ = held_1.read(&mut tmp).await.unwrap();
+    let _ = held_2.read(&mut tmp).await.unwrap();
+
+    // 3rd request should stall while both permits are held
+    let gw_addr_owned = gw_addr.to_string();
+    let third_handle = tokio::spawn(async move { raw_http_get_status(&gw_addr_owned, "/ok").await });
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert!(
+        !third_handle.is_finished(),
+        "3rd connection must wait while max_connections=2 slots are occupied"
+    );
+
+    // Closing one held connection frees a permit and lets the 3rd request complete
+    drop(held_1);
+    let third_status = tokio::time::timeout(std::time::Duration::from_secs(2), third_handle)
+        .await
+        .expect("3rd request must complete once a slot opens")
+        .unwrap();
+    assert_eq!(third_status, 200);
+    drop(held_2);
+
+    // (e) TLS handshake timeout: stalled plain TCP socket to TLS server is dropped promptly
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])
+        .unwrap();
+    let tmp_dir = std::env::temp_dir();
+    let cert_path = tmp_dir.join(format!("axle_slowtls_cert_{}.pem", std::process::id()));
+    let key_path = tmp_dir.join(format!("axle_slowtls_key_{}.pem", std::process::id()));
+    std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+    std::fs::write(&key_path, cert.key_pair.serialize_pem()).unwrap();
+
+    let tls_cfg = GatewayConfig::from_yaml_str(&yaml).unwrap();
+    let tls_acceptor = build_tls_acceptor(&TlsConfig {
+        cert_path: cert_path.display().to_string(),
+        key_path: key_path.display().to_string(),
+    })
+    .unwrap();
+    let tls_holder = Arc::new(ArcSwap::from_pointee(
+        GatewayState::from_config(&tls_cfg).unwrap(),
+    ));
+    let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tls_addr = tls_listener.local_addr().unwrap();
+    let (tx_tls, rx_tls) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = serve_with_listener(tls_listener, tls_holder, Some(tls_acceptor), async move {
+            let _ = rx_tls.await;
+        })
+        .await;
+    });
+
+    let mut slow_tls = TcpStream::connect(tls_addr).await.unwrap();
+    let mut tls_buf = [0u8; 64];
+    let n = tokio::time::timeout(
+        std::time::Duration::from_millis(800),
+        slow_tls.read(&mut tls_buf),
+    )
+    .await
+    .expect("tls_handshake_timeout must close stalled TLS connection")
+    .unwrap();
+    assert_eq!(n, 0, "stalled TLS handshake should close with EOF");
+
+    let _ = tx_tls.send(());
+    let _ = shutdown.send(());
+    let _ = std::fs::remove_file(cert_path);
+    let _ = std::fs::remove_file(key_path);
+}

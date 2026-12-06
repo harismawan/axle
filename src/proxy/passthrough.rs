@@ -1,7 +1,7 @@
 use crate::config::compiled::CompiledEndpoint;
 use crate::metrics::Metrics;
 use crate::proxy::aggregate::{read_limited_body, BackendCallError};
-use crate::proxy::client::{is_hop_by_hop_header, UpstreamClient};
+use crate::proxy::client::{is_forwarding_header, is_hop_by_hop_header, UpstreamClient};
 use crate::proxy::{full_body, ProxyBody};
 use bytes::Bytes;
 use http::header::{HeaderMap, HeaderName, HeaderValue, CONNECTION, CONTENT_TYPE, UPGRADE};
@@ -76,6 +76,7 @@ pub async fn execute_passthrough(
     endpoint: &CompiledEndpoint,
     req_method: &Method,
     req_headers: &HeaderMap,
+    forwarding_headers: &[(HeaderName, HeaderValue)],
     propagated_headers: &[(HeaderName, HeaderValue)],
     params: &[(&str, &str)],
     filtered_query: Option<&str>,
@@ -86,17 +87,22 @@ pub async fn execute_passthrough(
 ) -> Result<PassthroughResponse, BackendCallError> {
     let backend = &endpoint.backends[0];
 
-    if let Some(cb) = &backend.circuit_breaker {
-        if !cb.allow_request() {
-            metrics
-                .circuit_open_rejections
-                .fetch_add(1, Ordering::Relaxed);
-            return Err(BackendCallError {
-                status: StatusCode::SERVICE_UNAVAILABLE,
-                message: "upstream circuit breaker is open".into(),
-            });
+    let mut cb_permit = if let Some(cb) = &backend.circuit_breaker {
+        match cb.acquire() {
+            Some(p) => Some(p),
+            None => {
+                metrics
+                    .circuit_open_rejections
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(BackendCallError {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    message: "upstream circuit breaker is open".into(),
+                });
+            }
         }
-    }
+    } else {
+        None
+    };
 
     let is_ws = client_upgrade.is_some() && is_websocket_upgrade(req_headers);
     let method = backend
@@ -110,9 +116,13 @@ pub async fn execute_passthrough(
     } else {
         1
     };
-    // Skip redundant inner timer when outer endpoint.timeout already enforces the exact bound
-    let need_inner_timeout = max_attempts > 1 || backend.timeout < endpoint.timeout;
+    // Always enforce per-attempt timeout when a circuit breaker is configured so hanging
+    // upstreams reliably trip the breaker before an outer timeout cancels the task.
+    let need_inner_timeout = backend.circuit_breaker.is_some()
+        || max_attempts > 1
+        || backend.timeout < endpoint.timeout;
     let scan_req_headers = is_ws || !endpoint.input_headers.is_none();
+    let claim_headers = endpoint.claim_header_names();
 
     let mut last_err = None;
 
@@ -149,7 +159,10 @@ pub async fn execute_passthrough(
                     out_hdrs.append(name.clone(), value.clone());
                     continue;
                 }
-                if !is_hop_by_hop_header(lower) && endpoint.input_headers.allows(name) {
+                if !is_hop_by_hop_header(lower)
+                    && !is_forwarding_header(lower)
+                    && endpoint.input_headers.allows(name)
+                {
                     out_hdrs.append(name.clone(), value.clone());
                 }
             }
@@ -161,26 +174,48 @@ pub async fn execute_passthrough(
             }
         }
 
-        for (name, value) in propagated_headers {
-            out_hdrs.append(name.clone(), value.clone());
+        // Always strip every configured JWT claim target header even if absent from the token
+        for hdr_name in claim_headers {
+            out_hdrs.remove(hdr_name);
         }
 
+        // Gateway-controlled proxy forwarding headers (never client-supplied)
+        for (name, value) in forwarding_headers {
+            out_hdrs.insert(name.clone(), value.clone());
+        }
+
+        // Gateway-controlled propagated JWT claims and correlation ID
+        for (name, value) in propagated_headers {
+            out_hdrs.insert(name.clone(), value.clone());
+        }
+
+        // Gateway-controlled backend static extra headers override any client values
         for (name, value) in &backend.extra_headers {
-            out_hdrs.append(name.clone(), value.clone());
+            out_hdrs.insert(name.clone(), value.clone());
         }
 
         metrics.inc_backend_request();
 
         let resp_res = if need_inner_timeout {
             match tokio::time::timeout(backend.timeout, client.request(upstream_req)).await {
-                Ok(r) => r.map_err(|e| (StatusCode::BAD_GATEWAY, format!("upstream request failed: {e}"))),
-                Err(_) => Err((StatusCode::GATEWAY_TIMEOUT, "upstream request timed out".into())),
+                Ok(r) => r.map_err(|e| {
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        format!("upstream request failed: {e}"),
+                    )
+                }),
+                Err(_) => Err((
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "upstream request timed out".into(),
+                )),
             }
         } else {
-            client
-                .request(upstream_req)
-                .await
-                .map_err(|e| (StatusCode::BAD_GATEWAY, format!("upstream request failed: {e}")))
+            client.request(upstream_req).await.map_err(|e| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    format!("upstream request failed: {e}"),
+                )
+            })
         };
 
         let mut resp = match resp_res {
@@ -205,11 +240,11 @@ pub async fn execute_passthrough(
 
         if status.is_server_error() {
             metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
-            if let Some(cb) = &backend.circuit_breaker {
-                cb.record_failure();
+            if let Some(permit) = cb_permit.take() {
+                permit.record_failure();
             }
-        } else if let Some(cb) = &backend.circuit_breaker {
-            cb.record_success();
+        } else if let Some(permit) = cb_permit.take() {
+            permit.record_success();
         }
 
         // Full-duplex WebSocket tunnel on 101 Switching Protocols
@@ -265,8 +300,8 @@ pub async fn execute_passthrough(
         });
     }
 
-    if let Some(cb) = &backend.circuit_breaker {
-        cb.record_failure();
+    if let Some(permit) = cb_permit.take() {
+        permit.record_failure();
     }
 
     Err(last_err.unwrap_or_else(|| BackendCallError {
