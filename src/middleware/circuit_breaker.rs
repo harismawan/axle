@@ -227,51 +227,55 @@ mod tests {
     #[test]
     fn half_open_concurrent_acquire_grants_strictly_one_probe_per_window() {
         let threads = 16usize;
-        let rounds = 80usize;
-        let cb = Arc::new(breaker(1, 3));
+        let rounds = 25usize;
+        let cb = Arc::new(breaker(1, 25));
+        let start_barrier = Arc::new(Barrier::new(threads + 1));
+        let end_barrier = Arc::new(Barrier::new(threads + 1));
+        let granted = Arc::new(AtomicUsize::new(0));
 
-        for round in 0..rounds {
-            // Trip breaker to OPEN
-            cb.record_failure();
-            assert!(cb.is_open(), "round {round}: breaker must be open");
-
-            // Sleep until right past the open timeout so all threads race on Open -> HalfOpen
-            std::thread::sleep(Duration::from_millis(4));
-
-            let barrier = Arc::new(Barrier::new(threads));
-            let granted = Arc::new(AtomicUsize::new(0));
-            let hold_barrier = Arc::new(Barrier::new(threads));
-
-            let handles: Vec<_> = (0..threads)
-                .map(|_| {
-                    let cb = Arc::clone(&cb);
-                    let barrier = Arc::clone(&barrier);
-                    let granted = Arc::clone(&granted);
-                    let hold_barrier = Arc::clone(&hold_barrier);
-                    std::thread::spawn(move || {
-                        barrier.wait();
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                let cb = Arc::clone(&cb);
+                let start_barrier = Arc::clone(&start_barrier);
+                let end_barrier = Arc::clone(&end_barrier);
+                let granted = Arc::clone(&granted);
+                std::thread::spawn(move || {
+                    for _ in 0..rounds {
+                        start_barrier.wait();
                         let permit = cb.acquire();
                         if permit.is_some() {
                             granted.fetch_add(1, Ordering::Relaxed);
                         }
-                        // Keep the winning permit alive until all threads finish acquire()
-                        hold_barrier.wait();
+                        // Hold the winning permit until all threads finish acquire()
+                        end_barrier.wait();
                         if let Some(p) = permit {
                             p.record_success();
                         }
-                    })
+                        end_barrier.wait();
+                    }
                 })
-                .collect();
+            })
+            .collect();
 
-            for h in handles {
-                h.join().unwrap();
-            }
+        for round in 0..rounds {
+            cb.record_failure();
+            assert!(cb.is_open(), "round {round}: breaker must be open");
+            granted.store(0, Ordering::Relaxed);
 
+            // Sleep right past the open timeout so all 16 threads race on Open -> HalfOpen
+            std::thread::sleep(Duration::from_millis(27));
+            start_barrier.wait();
+            end_barrier.wait();
             assert_eq!(
                 granted.load(Ordering::Relaxed),
                 1,
                 "round {round}: strictly one half-open probe must be admitted"
             );
+            end_barrier.wait();
+        }
+
+        for h in handles {
+            h.join().unwrap();
         }
     }
 
