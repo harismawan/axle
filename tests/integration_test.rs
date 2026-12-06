@@ -5867,3 +5867,343 @@ endpoints:
 
     let _ = shutdown.send(());
 }
+
+/// Spawn a raw HTTP/1.1 upstream for HTTP/2 `write_timeout` tests:
+/// - `GET /stream`: streams 32 MiB in 64 KiB chunks and notifies `stream_dropped` if aborted early
+/// - `GET /sse`: emits 4 chunked SSE events spaced 350ms apart
+/// - `GET /ok`: returns tiny `{"ok":true}` JSON response
+async fn spawn_h2_write_timeout_upstream() -> (std::net::SocketAddr, Arc<tokio::sync::Notify>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stream_dropped = Arc::new(tokio::sync::Notify::new());
+    let dropped_tx = Arc::clone(&stream_dropped);
+
+    tokio::spawn(async move {
+        let payload = vec![b'z'; 64 * 1024];
+        let chunk_header = format!("{:x}\r\n", payload.len());
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let payload = payload.clone();
+            let chunk_header = chunk_header.clone();
+            let dropped_tx = Arc::clone(&dropped_tx);
+            tokio::spawn(async move {
+                let mut req_buf = [0u8; 1024];
+                let n = match sock.read(&mut req_buf).await {
+                    Ok(n) if n > 0 => n,
+                    _ => return,
+                };
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                if req_str.starts_with("GET /ok ") {
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                if req_str.starts_with("GET /sse ") {
+                    let head = "HTTP/1.1 200 OK\r\n\
+                                Content-Type: text/event-stream\r\n\
+                                Cache-Control: no-cache\r\n\
+                                Transfer-Encoding: chunked\r\n\r\n";
+                    if sock.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    for i in 1..=4 {
+                        let event = format!("data: h2-event-{i}\n\n");
+                        let chunk = format!("{:x}\r\n{event}\r\n", event.len());
+                        if sock.write_all(chunk.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        if i < 4 {
+                            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                        }
+                    }
+                    let _ = sock.write_all(b"0\r\n\r\n").await;
+                    return;
+                }
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+                if sock.write_all(head.as_bytes()).await.is_err() {
+                    dropped_tx.notify_waiters();
+                    return;
+                }
+                for _ in 0..512 {
+                    if sock.write_all(chunk_header.as_bytes()).await.is_err()
+                        || sock.write_all(&payload).await.is_err()
+                        || sock.write_all(b"\r\n").await.is_err()
+                    {
+                        dropped_tx.notify_waiters();
+                        return;
+                    }
+                }
+                let _ = sock.write_all(b"0\r\n\r\n").await;
+            });
+        }
+    });
+
+    (addr, stream_dropped)
+}
+
+async fn connect_h2_small_window(
+    gw_addr: &str,
+) -> (
+    hyper::client::conn::http2::SendRequest<Full<Bytes>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let tcp = TcpStream::connect(gw_addr).await.unwrap();
+    let (sender, conn) =
+        hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+            .initial_stream_window_size(16 * 1024)
+            .initial_connection_window_size(1024 * 1024)
+            .handshake(TokioIo::new(tcp))
+            .await
+            .unwrap();
+    let task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    (sender, task)
+}
+
+fn h2_write_timeout_yaml(up_addr: std::net::SocketAddr) -> String {
+    format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  write_timeout: "250ms"
+  idle_timeout: "30s"
+  header_read_timeout: "5s"
+endpoints:
+  - path: "/stream"
+    method: "GET"
+    timeout: "30s"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["http://{up_addr}"]
+        url_pattern: "/stream"
+  - path: "/sse"
+    method: "GET"
+    timeout: "10s"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["http://{up_addr}"]
+        url_pattern: "/sse"
+  - path: "/ok"
+    method: "GET"
+    timeout: "5s"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["http://{up_addr}"]
+        url_pattern: "/ok"
+"#
+    )
+}
+
+#[tokio::test]
+async fn test_h2_stalled_stream_reset_without_killing_quiet_sse_stream() {
+    use http_body_util::BodyExt;
+    let (up_addr, stream_dropped) = spawn_h2_write_timeout_upstream().await;
+    let (gw_url, shutdown) = start_gateway(&h2_write_timeout_yaml(up_addr)).await;
+    let gw_addr = gw_url.strip_prefix("http://").unwrap().to_string();
+
+    let (mut sender, h2_task) = connect_h2_small_window(&gw_addr).await;
+
+    // Stream 1: large response left unread -> stalls on 16 KiB stream flow-control window
+    let req1 = Request::builder()
+        .method("GET")
+        .uri(format!("http://{gw_addr}/stream"))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let stalled_resp = sender.send_request(req1).await.unwrap();
+    assert_eq!(stalled_resp.status(), StatusCode::OK);
+
+    // Stream 2: quiet SSE stream on the SAME HTTP/2 connection (350ms gaps > 250ms write_timeout)
+    let req2 = Request::builder()
+        .method("GET")
+        .uri(format!("http://{gw_addr}/sse"))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let sse_resp = sender.send_request(req2).await.unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+
+    // Wait for Stream 1 to be reset while Stream 2 reads all 4 SSE events cleanly
+    let dropped_fut = tokio::time::timeout(
+        std::time::Duration::from_millis(1500),
+        stream_dropped.notified(),
+    );
+    let sse_fut = sse_resp.into_body().collect();
+    let (drop_res, sse_res) = tokio::join!(dropped_fut, sse_fut);
+
+    drop_res.expect("stalled HTTP/2 stream must be reset within write_timeout");
+    let sse_bytes = sse_res
+        .expect("quiet SSE stream on same HTTP/2 connection must not be killed")
+        .to_bytes();
+    let sse_text = String::from_utf8(sse_bytes.to_vec()).unwrap();
+    for i in 1..=4 {
+        let expected = format!("data: h2-event-{i}\n\n");
+        assert!(
+            sse_text.contains(&expected),
+            "missing event {i} on HTTP/2 SSE stream; got:\n{sse_text}"
+        );
+    }
+
+    // Stalled stream must report a stream reset error when drained (not the full 32 MiB stream)
+    let stalled_res = stalled_resp.into_body().collect().await;
+    assert!(
+        stalled_res.is_err(),
+        "stalled HTTP/2 stream should have been reset with RST_STREAM"
+    );
+
+    // Connection itself must still be open and serve a fresh request
+    let req3 = Request::builder()
+        .method("GET")
+        .uri(format!("http://{gw_addr}/ok"))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let ok_resp = sender.send_request(req3).await.unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let _ = ok_resp.into_body().collect().await.unwrap();
+
+    drop(sender);
+    let _ = h2_task.await;
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn test_h2_sole_stalled_stream_reset_within_write_timeout_and_releases_slot() {
+    use http_body_util::BodyExt;
+    let (up_addr, stream_dropped) = spawn_h2_write_timeout_upstream().await;
+    let (gw_url, shutdown) = start_gateway(&h2_write_timeout_yaml(up_addr)).await;
+    let gw_addr = gw_url.strip_prefix("http://").unwrap().to_string();
+
+    let (mut sender, h2_task) = connect_h2_small_window(&gw_addr).await;
+
+    // Only one stream on the HTTP/2 connection, left unread -> stalls on stream window
+    let t0 = std::time::Instant::now();
+    let req1 = Request::builder()
+        .method("GET")
+        .uri(format!("http://{gw_addr}/stream"))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let stalled_resp = sender.send_request(req1).await.unwrap();
+    assert_eq!(stalled_resp.status(), StatusCode::OK);
+
+    // Stream must be reset within ~write_timeout (250ms), far before idle_timeout (30s)
+    tokio::time::timeout(
+        std::time::Duration::from_millis(1500),
+        stream_dropped.notified(),
+    )
+    .await
+    .expect("sole stalled HTTP/2 stream was not reset within write_timeout");
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed >= std::time::Duration::from_millis(150),
+        "expected write_timeout delay before reset, elapsed={elapsed:?}"
+    );
+
+    // Draining the stalled response yields RST_STREAM error
+    let stalled_res = stalled_resp.into_body().collect().await;
+    assert!(
+        stalled_res.is_err(),
+        "sole stalled HTTP/2 stream must terminate with RST_STREAM error"
+    );
+
+    // In-flight slot is released and a new stream on the same connection succeeds immediately
+    let req2 = Request::builder()
+        .method("GET")
+        .uri(format!("http://{gw_addr}/ok"))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let ok_resp = sender.send_request(req2).await.unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let _ = ok_resp.into_body().collect().await.unwrap();
+
+    // Verify gateway in-flight gauge returned to 0
+    let metrics = reqwest::Client::new()
+        .get(format!("{gw_url}/__metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        metrics.contains("axle_http_in_flight_requests 0"),
+        "in-flight slot should be released after H2 stream reset; metrics:\n{metrics}"
+    );
+
+    drop(sender);
+    let _ = h2_task.await;
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn test_h2_busy_sibling_stream_does_not_mask_stalled_stream() {
+    use http_body_util::BodyExt;
+    let (up_addr, stream_dropped) = spawn_h2_write_timeout_upstream().await;
+    let (gw_url, shutdown) = start_gateway(&h2_write_timeout_yaml(up_addr)).await;
+    let gw_addr = gw_url.strip_prefix("http://").unwrap().to_string();
+
+    let (mut sender, h2_task) = connect_h2_small_window(&gw_addr).await;
+
+    // Stream 1: stalled unread stream
+    let req1 = Request::builder()
+        .method("GET")
+        .uri(format!("http://{gw_addr}/stream"))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let stalled_resp = sender.send_request(req1).await.unwrap();
+    assert_eq!(stalled_resp.status(), StatusCode::OK);
+
+    // Concurrently send busy /ok requests every 25ms on the SAME HTTP/2 connection.
+    // Under the old shared connection marker, these would continuously clear pending_write_since_ms
+    // and mask Stream 1's stall forever.
+    let mut busy_ok_count = 0usize;
+    let mut detected = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1500);
+    let notified = stream_dropped.notified();
+    tokio::pin!(notified);
+
+    while tokio::time::Instant::now() < deadline {
+        let req = Request::builder()
+            .method("GET")
+            .uri(format!("http://{gw_addr}/ok"))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = resp.into_body().collect().await.unwrap();
+        busy_ok_count += 1;
+
+        tokio::select! {
+            _ = &mut notified => {
+                detected = true;
+                break;
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
+        }
+    }
+
+    assert!(
+        detected,
+        "stalled HTTP/2 stream was masked by {busy_ok_count} busy sibling requests"
+    );
+    assert!(
+        busy_ok_count >= 4,
+        "expected multiple busy requests to overlap with stall detection, got {busy_ok_count}"
+    );
+
+    // Stalled stream must report RST_STREAM error, while connection keeps serving
+    assert!(
+        stalled_resp.into_body().collect().await.is_err(),
+        "stalled HTTP/2 stream must be reset even with busy sibling streams"
+    );
+    let req_after = Request::builder()
+        .method("GET")
+        .uri(format!("http://{gw_addr}/ok"))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let ok_after = sender.send_request(req_after).await.unwrap();
+    assert_eq!(ok_after.status(), StatusCode::OK);
+    let _ = ok_after.into_body().collect().await.unwrap();
+
+    drop(sender);
+    let _ = h2_task.await;
+    let _ = shutdown.send(());
+}
