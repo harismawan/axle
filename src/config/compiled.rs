@@ -614,6 +614,7 @@ impl CompiledEndpoint {
 struct GlobalDefaults<'a> {
     timeout: Duration,
     max_body_bytes: usize,
+    cache_max_bytes: usize,
     access_log: bool,
     compression: Option<&'a CompiledCompression>,
     cors: Option<&'a Arc<CompiledCors>>,
@@ -632,6 +633,7 @@ impl CompiledEndpoint {
     ) -> Result<Self, ConfigError> {
         let ep_timeout = cfg.timeout.unwrap_or(defaults.timeout);
         let max_body_bytes = cfg.max_body_bytes.unwrap_or(defaults.max_body_bytes);
+        let cache_max_bytes = cfg.cache_max_bytes.unwrap_or(defaults.cache_max_bytes);
         let access_log = cfg.access_log.unwrap_or(defaults.access_log);
 
         let compression = match &cfg.compression {
@@ -710,7 +712,7 @@ impl CompiledEndpoint {
             input_headers,
             input_query_strings,
             response_headers,
-            cache: cfg.cache_ttl.map(ResponseCache::new),
+            cache: cfg.cache_ttl.map(|ttl| ResponseCache::new(ttl, cache_max_bytes)),
             rate_limit,
             auth,
             backends,
@@ -758,6 +760,7 @@ impl CompiledGateway {
         let defaults = GlobalDefaults {
             timeout: cfg.server.timeout,
             max_body_bytes: cfg.server.max_body_bytes,
+            cache_max_bytes: cfg.server.cache_max_bytes,
             access_log: cfg.server.access_log,
             compression: compression.as_ref(),
             cors: cors.as_ref(),

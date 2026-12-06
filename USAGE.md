@@ -144,6 +144,7 @@ Semua field bertipe `Duration` memakai format human-readable (`humantime`):
 | `http2_keep_alive_timeout` | `duration` | `"10s"` | Tidak | Batas waktu tunggu balasan HTTP/2 PING sebelum koneksi ditutup. Harus `> 0`. |
 | `idle_timeout` | `duration` | `"60s"` | Tidak | Batas waktu idle untuk koneksi keep-alive HTTP/1.1 dan HTTP/2 tanpa stream aktif sebelum ditutup bersih (graceful shutdown / GOAWAY). Harus `> 0`. |
 | `max_connections` | `usize` | `10000` | Tidak | Batas maksimum koneksi TCP client bersamaan (dikontrol via semaphore; error `accept()` memakai exponential backoff 50ms s.d. 1s). Harus `>= 1`. |
+| `cache_max_bytes` | `usize` | `67108864` (64 MiB) | **Ya** (`endpoints[].cache_max_bytes`) | Anggaran memori (byte) maksimum untuk response cache per endpoint. Body lebih besar dari `min(2 MiB, cache_max_bytes / 4)` dilewati; eviction FIFO O(1) amortized saat penuh. Harus `> 0`. |
 
 ### 4.1 `server.tls`
 
@@ -230,7 +231,7 @@ cors:
 
 ## 7. `rate_limit`
 
-Menggunakan algoritma **Token Bucket** stateless (in-memory, lock-free/sharded `DashMap` untuk `strategy: ip` dengan batas 100.000 bucket agar aman dari spoofed-IP flood).
+Menggunakan algoritma **Token Bucket** stateless (in-memory, sharded `DashMap` untuk `strategy: ip` dengan hard cap 100.000 bucket; client IPv6 dikelompokkan berdasarkan prefix `/64`, sweep bucket stale maks 1x/detik, dan fail-closed untuk IP baru jika seluruh bucket masih aktif).
 
 ```yaml
 rate_limit:
@@ -346,7 +347,8 @@ auth:
 | `input_headers` | `string[]` | Tidak | Inherit global `input_headers` | Whitelist header request yang diteruskan ke backend. Isi `["*"]` untuk meneruskan semua non-hop-by-hop, atau `[]` untuk mengosongkan. |
 | `input_query_strings` | `string[]` | Tidak | Inherit global `input_query_strings` | Whitelist query string yang diteruskan ke backend. Isi `["*"]` untuk semua, atau `[]` untuk mengosongkan. |
 | `response_headers` | `map<string, string>` | Tidak | Merge dgn global `response_headers` | Header statis pada response. Jika key sama dengan global (case-insensitive), nilai endpoint menang. |
-| `cache_ttl` | `duration` | Tidak | `null` (mati) | Stateless in-memory TTL response cache (hanya untuk `GET` & `HEAD` tanpa `auth`, response `2xx`, maks 10.000 entri per endpoint). Menambahkan header `X-Axle-Cache: HIT \| MISS`. |
+| `cache_ttl` | `duration` | Tidak | `null` (mati) | Stateless in-memory TTL response cache (hanya untuk `GET` & `HEAD` tanpa `auth` dan tanpa `input_headers: ["*"]`, response `2xx`, maks 10.000 entri & batas `cache_max_bytes`). Menambahkan header `X-Axle-Cache: HIT \| MISS`. |
+| `cache_max_bytes` | `usize` | Tidak | Inherit `server.cache_max_bytes` | Override anggaran memori (byte) maksimum untuk cache endpoint ini. Harus `> 0`. |
 | `rate_limit` | `RateLimitConfig` | Tidak | Inherit global `rate_limit` | Override rate limiter (`disabled: true` untuk mematikan). |
 | `auth` | `AuthConfig` | Tidak | Inherit global `auth` | Override auth (`disabled: true` untuk mematikan). |
 | `backends` | `BackendConfig[]` | **Ya** | — | Daftar upstream backend (minimal 1; khusus `output_encoding: no-op` wajib tepat 1 backend). |

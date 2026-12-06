@@ -73,6 +73,7 @@ See [USAGE.md](./USAGE.md) for the complete reference of every configuration opt
 | `server.http2_keep_alive_timeout` | Timeout waiting for HTTP/2 PING ACK (default `10s`) |
 | `server.idle_timeout` | Idle timeout closing keep-alive HTTP/1.1 & HTTP/2 connections with no active streams (default `60s`) |
 | `server.max_connections` | Max concurrent client TCP connections (default `10000`) |
+| `server.cache_max_bytes` | Default per-endpoint response cache byte budget (default `64 MiB`; per-entry cap is `min(2 MiB, cache_max_bytes / 4)`) |
 | `server.max_body_bytes` | Max request & buffered upstream response size in bytes |
 | `server.pool_max_idle_per_host` | Upstream HTTP keep-alive pool size per host |
 | `server.trusted_proxies` | Trusted proxy IPs/CIDRs allowed to supply `X-Forwarded-For` / `X-Real-IP` |

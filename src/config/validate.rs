@@ -60,6 +60,10 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         errors.push("server.max_connections must be >= 1".into());
     }
 
+    if cfg.server.cache_max_bytes == 0 {
+        errors.push("server.cache_max_bytes must be greater than 0".into());
+    }
+
     if HeaderName::from_bytes(cfg.server.request_id_header.as_bytes()).is_err() {
         errors.push(format!(
             "server.request_id_header '{}' is not a valid header name",
@@ -158,6 +162,12 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         if let Some(ttl) = ep.cache_ttl {
             if ttl.is_zero() {
                 errors.push(format!("{prefix}: cache_ttl must be greater than 0"));
+            }
+        }
+
+        if let Some(cm) = ep.cache_max_bytes {
+            if cm == 0 {
+                errors.push(format!("{prefix}: cache_max_bytes must be greater than 0"));
             }
         }
 
