@@ -297,7 +297,7 @@ async fn test_auth_jwt_claim_propagation_and_api_key() {
     })
     .await;
 
-    let secret = "test-jwt-super-secret";
+    let secret = "test-jwt-super-secret-0123456789ab";
     let yaml = format!(
         r#"
 version: 1
@@ -1438,7 +1438,7 @@ async fn test_regression_claim_and_extra_header_spoofing() {
     })
     .await;
 
-    let secret = "spoof-test-jwt-secret";
+    let secret = "spoof-test-jwt-secret-0123456789ab";
     let yaml = format!(
         r#"
 version: 1
@@ -1600,7 +1600,7 @@ async fn test_regression_cache_isolation_and_response_rules() {
     })
     .await;
 
-    let secret = "cache-auth-secret";
+    let secret = "cache-auth-secret-0123456789abcdef";
     let yaml = format!(
         r#"
 version: 1
@@ -3170,4 +3170,112 @@ endpoints:
     assert!(body_ig.get("secondary").is_none());
 
     let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn test_admin_listen_isolates_operational_endpoints() {
+    let upstream_url = spawn_mock_server(|_req| async move {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+            .unwrap()
+    })
+    .await;
+
+    let pub_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pub_addr = pub_listener.local_addr().unwrap();
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+
+    let yaml = format!(
+        r#"
+version: 1
+name: "admin-iso-gw"
+server:
+  listen: "{pub_addr}"
+  admin_listen: "{admin_addr}"
+  metrics_enabled: true
+  health_enabled: true
+endpoints:
+  - path: "/api/ping"
+    method: "GET"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/ping"
+"#
+    );
+
+    let cfg = GatewayConfig::from_yaml_str(&yaml).unwrap();
+    let state = Arc::new(ArcSwap::from_pointee(GatewayState::from_config(&cfg).unwrap()));
+    let (pub_tx, pub_rx) = tokio::sync::oneshot::channel::<()>();
+    let (admin_tx, admin_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let pub_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        let _ = axle::server::serve_with_listener(pub_listener, pub_state, None, async {
+            let _ = pub_rx.await;
+        })
+        .await;
+    });
+    let admin_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        let _ = axle::server::serve_admin_with_listener(admin_listener, admin_state, async {
+            let _ = admin_rx.await;
+        })
+        .await;
+    });
+
+    let client = reqwest::Client::new();
+
+    // Public listener must NOT serve /__health or /__metrics
+    let pub_health = client
+        .get(format!("http://{pub_addr}/__health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pub_health.status(), 404);
+    let pub_metrics = client
+        .get(format!("http://{pub_addr}/__metrics"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pub_metrics.status(), 404);
+
+    // Public listener still serves configured proxy routes
+    let pub_api = client
+        .get(format!("http://{pub_addr}/api/ping"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pub_api.status(), 200);
+
+    // Admin listener serves /__health and /__metrics, and returns 404 for proxy routes
+    let admin_health = client
+        .get(format!("http://{admin_addr}/__health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_health.status(), 200);
+    let h_json: Value = admin_health.json().await.unwrap();
+    assert_eq!(h_json["gateway"], "admin-iso-gw");
+
+    let admin_metrics = client
+        .get(format!("http://{admin_addr}/__metrics"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_metrics.status(), 200);
+    let m_text = admin_metrics.text().await.unwrap();
+    assert!(m_text.contains("axle_http_requests_total"));
+
+    let admin_api = client
+        .get(format!("http://{admin_addr}/api/ping"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_api.status(), 404);
+
+    let _ = pub_tx.send(());
+    let _ = admin_tx.send(());
 }

@@ -173,6 +173,54 @@ fn generate_request_id_header() -> HeaderValue {
     })
 }
 
+#[inline]
+fn try_serve_operational(
+    state: &GatewayState,
+    method: &Method,
+    path: &str,
+) -> Option<Response<ProxyBody>> {
+    if *method != Method::GET {
+        return None;
+    }
+    if state.config.server.health_enabled && path == "/__health" {
+        let body = format!(
+            r#"{{"status":"ok","gateway":"{}","uptime_seconds":{},"in_flight":{}}}"#,
+            state.config.name,
+            state.metrics.uptime_secs(),
+            state.metrics.in_flight_count()
+        );
+        return Some(json_response(StatusCode::OK, Bytes::from(body)));
+    }
+    if state.config.server.metrics_enabled && path == "/__metrics" {
+        let text = state.metrics.render_prometheus();
+        let resp = Response::builder()
+            .status(StatusCode::OK)
+            .header(
+                CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+            )
+            .body(full_body(Bytes::from(text)))
+            .unwrap();
+        return Some(resp);
+    }
+    None
+}
+
+/// Request handler for the dedicated admin listener (`server.admin_listen`).
+/// Only serves built-in operational endpoints (`/__health`, `/__metrics`).
+pub async fn handle_admin_request(
+    state: Arc<GatewayState>,
+    req: Request<Incoming>,
+) -> Result<Response<ProxyBody>, std::convert::Infallible> {
+    if let Some(resp) = try_serve_operational(&state, req.method(), req.uri().path()) {
+        return Ok(resp);
+    }
+    Ok(json_response(
+        StatusCode::NOT_FOUND,
+        Bytes::from_static(br#"{"error":"not found"}"#),
+    ))
+}
+
 pub async fn handle_request(
     state: Arc<GatewayState>,
     mut req: Request<Incoming>,
@@ -181,28 +229,10 @@ pub async fn handle_request(
 ) -> Result<Response<ProxyBody>, std::convert::Infallible> {
     let start = Instant::now();
 
-    // Built-in operational endpoints (zero allocations on check)
-    if *req.method() == Method::GET {
-        let p = req.uri().path();
-        if state.config.server.health_enabled && p == "/__health" {
-            let body = format!(
-                r#"{{"status":"ok","gateway":"{}","uptime_seconds":{},"in_flight":{}}}"#,
-                state.config.name,
-                state.metrics.uptime_secs(),
-                state.metrics.in_flight_count()
-            );
-            return Ok(json_response(StatusCode::OK, Bytes::from(body)));
-        }
-        if state.config.server.metrics_enabled && p == "/__metrics" {
-            let text = state.metrics.render_prometheus();
-            let resp = Response::builder()
-                .status(StatusCode::OK)
-                .header(
-                    CONTENT_TYPE,
-                    HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
-                )
-                .body(full_body(Bytes::from(text)))
-                .unwrap();
+    // Built-in operational endpoints are served on the public listener only when
+    // no dedicated server.admin_listen is configured.
+    if state.config.server.admin_listen.is_none() {
+        if let Some(resp) = try_serve_operational(&state, req.method(), req.uri().path()) {
             return Ok(resp);
         }
     }

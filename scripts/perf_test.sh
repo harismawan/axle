@@ -9,7 +9,7 @@ CONCURRENCY="${CONCURRENCY:-100}"
 GATEWAY_PORT="${GATEWAY_PORT:-18080}"
 UPSTREAM1_PORT="${UPSTREAM1_PORT:-19001}"
 UPSTREAM2_PORT="${UPSTREAM2_PORT:-19002}"
-JWT_SECRET="axle-bench-jwt-secret-2026"
+JWT_SECRET="axle-bench-jwt-secret-2026-0123456789"
 
 if ! command -v oha >/dev/null 2>&1; then
   echo "ERROR: 'oha' not found in PATH. Install via: brew install oha / cargo install oha"

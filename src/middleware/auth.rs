@@ -362,6 +362,7 @@ impl CompiledJwt {
         };
 
         let mut validation = Validation::new(alg);
+        validation.validate_nbf = true;
         if let Some(iss) = &cfg.issuer {
             validation.set_issuer(&[iss]);
         }
@@ -385,5 +386,99 @@ impl CompiledJwt {
             validation,
             propagate_claims,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ServerConfig;
+    use crate::proxy::client::build_upstream_client;
+    use jsonwebtoken::{EncodingKey, Header};
+    use serde::Serialize;
+
+    #[derive(Serialize)]
+    struct TestClaims {
+        sub: String,
+        exp: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        nbf: Option<usize>,
+    }
+
+    #[tokio::test]
+    async fn jwt_validates_nbf_claim() {
+        let secret = "0123456789abcdef0123456789abcdef";
+        let cfg = AuthConfig {
+            disabled: false,
+            api_key: None,
+            jwt: Some(JwtAuthConfig {
+                secret: Some(secret.to_string()),
+                jwks_url: None,
+                jwks_refresh_interval: Duration::from_secs(300),
+                algorithm: "HS256".to_string(),
+                header: "Authorization".to_string(),
+                issuer: None,
+                audience: None,
+                propagate_claims: HashMap::new(),
+            }),
+        };
+        let auth = CompiledAuth::compile(&cfg).unwrap();
+        let client = build_upstream_client(&ServerConfig::default());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as usize;
+
+        // Future nbf (beyond default leeway) must be rejected
+        let future_token = jsonwebtoken::encode(
+            &Header::new(Algorithm::HS256),
+            &TestClaims {
+                sub: "alice".into(),
+                exp: now + 3600,
+                nbf: Some(now + 600),
+            },
+            &EncodingKey::from_secret(secret.as_bytes()),
+        )
+        .unwrap();
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {future_token}")).unwrap(),
+        );
+        assert!(auth.authenticate(&hdrs, &client).await.is_err());
+
+        // Past nbf must succeed
+        let valid_token = jsonwebtoken::encode(
+            &Header::new(Algorithm::HS256),
+            &TestClaims {
+                sub: "alice".into(),
+                exp: now + 3600,
+                nbf: Some(now.saturating_sub(10)),
+            },
+            &EncodingKey::from_secret(secret.as_bytes()),
+        )
+        .unwrap();
+        hdrs.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {valid_token}")).unwrap(),
+        );
+        assert!(auth.authenticate(&hdrs, &client).await.is_ok());
+
+        // Absent nbf must still succeed
+        let no_nbf_token = jsonwebtoken::encode(
+            &Header::new(Algorithm::HS256),
+            &TestClaims {
+                sub: "alice".into(),
+                exp: now + 3600,
+                nbf: None,
+            },
+            &EncodingKey::from_secret(secret.as_bytes()),
+        )
+        .unwrap();
+        hdrs.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {no_nbf_token}")).unwrap(),
+        );
+        assert!(auth.authenticate(&hdrs, &client).await.is_ok());
     }
 }

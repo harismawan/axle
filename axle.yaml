@@ -3,6 +3,8 @@ name: axle-gateway
 
 server:
   listen: "0.0.0.0:8080"
+  # Optional dedicated listener for /__health and /__metrics (recommended in production):
+  # admin_listen: "127.0.0.1:9090"
   timeout: "3s"
   max_body_bytes: 4194304 # 4 MiB
   pool_max_idle_per_host: 128
@@ -82,12 +84,13 @@ endpoints:
           degraded: true
 
   # 2. Protected endpoint with JWT + claim propagation (also supports jwks_url)
+  # Required env var: JWT_SECRET (at least 32 bytes for HS256/HS384/HS512)
   - path: "/v1/private/profile/{id}"
     method: "GET"
     output_encoding: "json"
     auth:
       jwt:
-        secret: "${JWT_SECRET:-dev-secret-change-me}"
+        secret: "${JWT_SECRET}"
         # jwks_url: "https://auth.example.com/.well-known/jwks.json"
         # jwks_refresh_interval: "5m"
         algorithm: "HS256"
@@ -106,6 +109,7 @@ endpoints:
         deny: ["address.geo", "company"]
 
   # 3. Protected endpoint with API Key
+  # Required env var: INTERNAL_API_KEY (non-empty)
   - path: "/v1/internal/todos/{id}"
     method: "GET"
     output_encoding: "json"
@@ -113,7 +117,7 @@ endpoints:
       api_key:
         header: "X-API-Key"
         keys:
-          - "${INTERNAL_API_KEY:-axle-dev-key}"
+          - "${INTERNAL_API_KEY}"
     backends:
       - hosts:
           - "${USERS_HOST:-https://jsonplaceholder.typicode.com}"

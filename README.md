@@ -25,7 +25,11 @@ High-performance, stateless, YAML-configured API Gateway built in Rust.
 
 ### 1. Validate Configuration (`axle check`)
 
+The sample `axle.yaml` requires `JWT_SECRET` (at least 32 bytes for HS256) and `INTERNAL_API_KEY` (non-empty) to be set in the environment:
+
 ```bash
+export JWT_SECRET="change-me-to-a-32-byte-or-longer-secret-key"
+export INTERNAL_API_KEY="change-me-to-an-api-key"
 cargo run --release -- check -c axle.yaml
 ```
 
@@ -66,6 +70,7 @@ See [USAGE.md](./USAGE.md) for the complete reference of every configuration opt
 | Section / Field | Description |
 | --- | --- |
 | `server.listen` | Bind address (`ip:port`), default `0.0.0.0:8080` |
+| `server.admin_listen` | Optional dedicated bind address (`ip:port`) serving `/__health` and `/__metrics` exclusively (isolated from public listener) |
 | `server.timeout` | Default request/connect/body timeout (e.g. `3s`) |
 | `server.header_read_timeout` | Timeout for reading HTTP/1.1 headers & pre-first-request idle sockets (default `10s`) |
 | `server.tls_handshake_timeout` | Timeout for incoming TLS handshakes (default `10s`) |

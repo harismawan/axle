@@ -43,9 +43,11 @@ cargo build --release
 
 ### Validasi Konfigurasi (`check`)
 
-Memeriksa sintaks YAML, validasi seluruh field, duplikasi route, format URI host, format dot-path, serta kompilasi router & middleware tanpa menyalakan server:
+Memeriksa sintaks YAML, validasi seluruh field, duplikasi route, format URI host, format dot-path, serta kompilasi router & middleware tanpa menyalakan server. Untuk contoh `axle.yaml` bawaan, set environment variable wajib `JWT_SECRET` (minimal 32 byte untuk HS256/HS384/HS512) dan `INTERNAL_API_KEY` (tidak boleh kosong):
 
 ```bash
+export JWT_SECRET="change-me-to-a-32-byte-or-longer-secret-key"
+export INTERNAL_API_KEY="change-me-to-an-api-key"
 axle check -c axle.yaml
 ```
 
@@ -86,7 +88,7 @@ Semua file YAML diproses dengan interpolasi environment variable sebelum di-pars
 ```yaml
 auth:
   jwt:
-    secret: "${JWT_SECRET:-dev-only-secret}"
+    secret: "${JWT_SECRET}" # Wajib >= 32 byte untuk HS256/HS384/HS512
 
 endpoints:
   - path: "/v1/users/{id}"
@@ -124,7 +126,8 @@ Semua field bertipe `Duration` memakai format human-readable (`humantime`):
 
 | Field | Tipe | Default | Override per Endpoint? | Keterangan |
 | --- | --- | --- | --- | --- |
-| `listen` | `string` (`ip:port`) | `"0.0.0.0:8080"` | Tidak | Alamat bind TCP server (harus `SocketAddr` valid). |
+| `listen` | `string` (`ip:port`) | `"0.0.0.0:8080"` | Tidak | Alamat bind TCP server publik (harus `SocketAddr` valid). |
+| `admin_listen` | `string` (`ip:port`) | `null` | Tidak | Alamat bind TCP terpisah khusus untuk `/__health` dan `/__metrics`. Jika diset, kedua endpoint operasional **tidak** lagi dilayani pada `server.listen`. Jika tidak diset dan `metrics_enabled: true` pada alamat non-loopback, Axle mencatat peringatan saat startup. |
 | `timeout` | `duration` | `"3s"` | **Ya** (`endpoints[].timeout` & `backends[].timeout`) | Timeout default untuk request endpoint, backend, dan connect timeout upstream. Harus `> 0`. |
 | `max_body_bytes` | `usize` | `4194304` (4 MiB) | **Ya** (`endpoints[].max_body_bytes`) | Batas ukuran maksimum body request incoming (balas `413` jika lewat) dan body response upstream yang di-buffer (`502` jika lewat). Harus `> 0`. |
 | `pool_max_idle_per_host` | `usize` | `128` | Tidak (shared pool) | Jumlah maksimum koneksi keep-alive idle per host upstream. |
@@ -220,11 +223,11 @@ cors:
 | Field | Tipe | Default | Keterangan |
 | --- | --- | --- | --- |
 | `disabled` | `bool` | `false` | Set `true` di level endpoint untuk mematikan CORS global pada endpoint tersebut (termasuk preflight `OPTIONS`). |
-| `allow_origins` | `string[]` | `["*"]` | Daftar origin yang diizinkan (`["*"]` mengizinkan semua origin; jika `allow_credentials: true`, origin dari request akan di-echo dengan header `Vary: Origin`). |
+| `allow_origins` | `string[]` | `["*"]` | Daftar origin yang diizinkan (`["*"]` mengizinkan semua origin; tidak boleh digabungkan dengan `allow_credentials: true`). |
 | `allow_methods` | `string[]` | `["GET","POST","PUT","PATCH","DELETE","OPTIONS"]` | Nilai `Access-Control-Allow-Methods` pada response preflight `OPTIONS`. |
 | `allow_headers` | `string[]` | `["Authorization","Content-Type","X-API-Key"]` | Nilai `Access-Control-Allow-Headers` pada preflight. |
 | `expose_headers` | `string[]` | `[]` | Nilai `Access-Control-Expose-Headers` pada response normal. |
-| `allow_credentials` | `bool` | `false` | Menambahkan `Access-Control-Allow-Credentials: true`. |
+| `allow_credentials` | `bool` | `false` | Menambahkan `Access-Control-Allow-Credentials: true`. Validasi menolak kombinasi `allow_origins` berisi `"*"` dengan `allow_credentials: true`. |
 | `max_age` | `duration` | `"12h"` | Durasi cache preflight (`Access-Control-Max-Age` dalam detik). |
 
 ---
@@ -284,7 +287,7 @@ auth:
 | Field | Tipe | Wajib | Default | Keterangan |
 | --- | --- | --- | --- | --- |
 | `header` | `string` | Tidak | `"X-API-Key"` | Nama header tempat API key dibaca. |
-| `keys` | `string[]` | **Ya** | — | Daftar API key yang valid (tidak boleh kosong). |
+| `keys` | `string[]` | **Ya** | — | Daftar API key yang valid (tidak boleh kosong, dan setiap elemen tidak boleh string kosong/whitespace). |
 
 ### 8.2 `auth.jwt`
 
@@ -321,7 +324,7 @@ auth:
 
 | Field | Tipe | Default | Keterangan |
 | --- | --- | --- | --- |
-| `secret` | `string` | `null` | HMAC secret (untuk `HS*`) atau Public Key PEM (untuk `RS*`/`ES*`). Mutually exclusive dengan `jwks_url`. |
+| `secret` | `string` | `null` | HMAC secret (wajib minimal 32 byte untuk `HS256`/`HS384`/`HS512`) atau Public Key PEM (untuk `RS*`/`ES*`). Mutually exclusive dengan `jwks_url`. Validasi JWT juga memeriksa claim `exp` dan `nbf` (not-before). |
 | `jwks_url` | `string` | `null` | URL endpoint JWKS (`http://` atau `https://`). Mendukung key RSA (`kty: RSA`) dan EC (`kty: EC`), lookup by `kid`, cache lock-free (`ArcSwap`), dan cooldown 5 detik anti-storm. Mutually exclusive dengan `secret`. |
 | `jwks_refresh_interval` | `duration` | `"5m"` | Interval refresh cache JWKS. Harus `> 0`. |
 | `algorithm` | `string` | `"HS256"` | Algoritma JWT yang diizinkan: `HS256`, `HS384`, `HS512`, `RS256`, `RS384`, `RS512`, `ES256`, `ES384`. |
@@ -528,6 +531,7 @@ name: axle-prod
 
 server:
   listen: "0.0.0.0:8443"
+  admin_listen: "127.0.0.1:9090"
   timeout: "3s"
   max_body_bytes: 2097152 # 2 MiB
   pool_max_idle_per_host: 128

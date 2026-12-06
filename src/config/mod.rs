@@ -89,6 +89,9 @@ fn default_compression_min_bytes() -> usize {
 pub struct ServerConfig {
     #[serde(default = "default_listen")]
     pub listen: String,
+    /// Optional separate listener address exclusively for operational endpoints (/__health, /__metrics)
+    #[serde(default)]
+    pub admin_listen: Option<String>,
     #[serde(default = "default_timeout", with = "humantime_serde")]
     pub timeout: Duration,
     #[serde(default = "default_max_body_bytes")]
@@ -147,6 +150,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             listen: default_listen(),
+            admin_listen: None,
             timeout: default_timeout(),
             max_body_bytes: default_max_body_bytes(),
             pool_max_idle_per_host: default_pool_max_idle_per_host(),

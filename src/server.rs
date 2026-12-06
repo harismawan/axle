@@ -1,5 +1,5 @@
 use crate::config::{GatewayConfig, TlsConfig};
-use crate::proxy::{handle_request, GatewayState};
+use crate::proxy::{handle_admin_request, handle_request, GatewayState};
 use arc_swap::ArcSwap;
 use hyper::body::{Body, Frame, SizeHint};
 use hyper::service::service_fn;
@@ -138,11 +138,18 @@ struct ConnTimeouts {
     idle: Duration,
 }
 
+#[derive(Clone, Copy)]
+enum ListenerMode {
+    Public,
+    Admin,
+}
+
 async fn serve_connection_bounded<I>(
     stream: I,
     holder: Arc<ArcSwap<GatewayState>>,
     peer_addr: SocketAddr,
     is_tls: bool,
+    mode: ListenerMode,
     timeouts: ConnTimeouts,
     mut conn_shutdown: watch::Receiver<bool>,
 ) where
@@ -155,9 +162,15 @@ async fn serve_connection_bounded<I>(
         let st = holder.load_full();
         let guard = svc_activity.begin_request();
         async move {
-            let resp = match handle_request(st, req, peer_addr, is_tls).await {
-                Ok(r) => r,
-                Err(never) => match never {},
+            let resp = match mode {
+                ListenerMode::Public => match handle_request(st, req, peer_addr, is_tls).await {
+                    Ok(r) => r,
+                    Err(never) => match never {},
+                },
+                ListenerMode::Admin => match handle_admin_request(st, req).await {
+                    Ok(r) => r,
+                    Err(never) => match never {},
+                },
             };
             let (parts, body) = resp.into_parts();
             let body_guard = if body.is_end_stream() {
@@ -337,6 +350,30 @@ pub async fn run_server(
     };
 
     let listener = TcpListener::bind(listen_addr).await?;
+
+    let admin_listener = match &snapshot.config.server.admin_listen {
+        Some(admin_str) => {
+            let admin_addr: SocketAddr = admin_str
+                .parse()
+                .expect("admin_listen address already validated");
+            let l = TcpListener::bind(admin_addr).await?;
+            info!(
+                admin_listen = %admin_addr,
+                "axle admin listener bound for /__health and /__metrics"
+            );
+            Some(l)
+        }
+        None => {
+            if snapshot.config.server.metrics_enabled && !listen_addr.ip().is_loopback() {
+                warn!(
+                    listen = %listen_addr,
+                    "metrics endpoint /__metrics is exposed on a non-loopback address; set server.admin_listen to isolate operational endpoints"
+                );
+            }
+            None
+        }
+    };
+
     info!(
         gateway = %snapshot.config.name,
         listen = %listen_addr,
@@ -345,13 +382,75 @@ pub async fn run_server(
         endpoints = snapshot.config.endpoints.len(),
         "axle gateway listening"
     );
-    serve_with_listener(listener, state_holder, tls_acceptor, shutdown).await
+    drop(snapshot);
+
+    if let Some(admin_listener) = admin_listener {
+        let (stop_tx, stop_rx_pub) = watch::channel(false);
+        let mut stop_rx_admin = stop_rx_pub.clone();
+        let mut stop_rx_pub = stop_rx_pub;
+
+        let admin_holder = Arc::clone(&state_holder);
+        let admin_task = tokio::spawn(async move {
+            let _ = serve_admin_with_listener(admin_listener, admin_holder, async move {
+                let _ = stop_rx_admin.changed().await;
+            })
+            .await;
+        });
+
+        let pub_task = serve_with_listener(listener, state_holder, tls_acceptor, async move {
+            let _ = stop_rx_pub.changed().await;
+        });
+
+        tokio::pin!(pub_task);
+        tokio::pin!(shutdown);
+
+        let pub_res = tokio::select! {
+            res = &mut pub_task => {
+                let _ = stop_tx.send(true);
+                res
+            }
+            _ = &mut shutdown => {
+                let _ = stop_tx.send(true);
+                pub_task.await
+            }
+        };
+        let _ = admin_task.await;
+        pub_res
+    } else {
+        serve_with_listener(listener, state_holder, tls_acceptor, shutdown).await
+    }
 }
 
 pub async fn serve_with_listener(
     listener: TcpListener,
     state_holder: Arc<ArcSwap<GatewayState>>,
     tls_acceptor: Option<TlsAcceptor>,
+    shutdown: impl Future<Output = ()>,
+) -> std::io::Result<()> {
+    serve_listener_inner(
+        listener,
+        state_holder,
+        tls_acceptor,
+        ListenerMode::Public,
+        shutdown,
+    )
+    .await
+}
+
+/// Serve only operational endpoints (`/__health`, `/__metrics`) on a dedicated admin listener.
+pub async fn serve_admin_with_listener(
+    listener: TcpListener,
+    state_holder: Arc<ArcSwap<GatewayState>>,
+    shutdown: impl Future<Output = ()>,
+) -> std::io::Result<()> {
+    serve_listener_inner(listener, state_holder, None, ListenerMode::Admin, shutdown).await
+}
+
+async fn serve_listener_inner(
+    listener: TcpListener,
+    state_holder: Arc<ArcSwap<GatewayState>>,
+    tls_acceptor: Option<TlsAcceptor>,
+    mode: ListenerMode,
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -459,6 +558,7 @@ pub async fn serve_with_listener(
                             holder,
                             peer_addr,
                             true,
+                            mode,
                             conn_timeouts,
                             conn_shutdown,
                         )
@@ -469,6 +569,7 @@ pub async fn serve_with_listener(
                             holder,
                             peer_addr,
                             false,
+                            mode,
                             conn_timeouts,
                             conn_shutdown,
                         )
