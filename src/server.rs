@@ -1,5 +1,5 @@
 use crate::config::{GatewayConfig, TlsConfig};
-use crate::proxy::{handle_request_with_peer_header, ip_to_header_value, GatewayState};
+use crate::proxy::{handle_request, GatewayState};
 use arc_swap::ArcSwap;
 use hyper::body::{Body, Frame, SizeHint};
 use hyper::service::service_fn;
@@ -29,29 +29,35 @@ const ACCEPT_ERR_BACKOFF_MAX: Duration = Duration::from_secs(1);
 const IDLE_GRACEFUL_DRAIN_CAP: Duration = Duration::from_secs(2);
 
 struct ConnActivity {
-    peer_ip_header: http::HeaderValue,
+    started: Instant,
     seen_first: AtomicBool,
     in_flight: AtomicUsize,
-    activity_epoch: AtomicU64,
+    last_activity_ms: AtomicU64,
     first_notify: Notify,
 }
 
 impl ConnActivity {
-    fn new(peer_ip: std::net::IpAddr) -> Self {
+    fn new() -> Self {
         Self {
-            peer_ip_header: ip_to_header_value(peer_ip),
+            started: Instant::now(),
             seen_first: AtomicBool::new(false),
             in_flight: AtomicUsize::new(0),
-            activity_epoch: AtomicU64::new(0),
+            last_activity_ms: AtomicU64::new(0),
             first_notify: Notify::new(),
         }
     }
 
     #[inline]
+    fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    #[inline]
     fn begin_request(self: &Arc<Self>) -> RequestActivityGuard {
-        self.in_flight.fetch_add(1, Ordering::Relaxed);
-        if !self.seen_first.load(Ordering::Relaxed) {
-            self.seen_first.store(true, Ordering::Release);
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        self.last_activity_ms
+            .store(self.now_ms(), Ordering::Release);
+        if !self.seen_first.swap(true, Ordering::AcqRel) {
             self.first_notify.notify_waiters();
         }
         RequestActivityGuard {
@@ -67,24 +73,24 @@ struct RequestActivityGuard {
 impl RequestActivityGuard {
     #[inline]
     fn touch(&self) {
-        self.activity.activity_epoch.fetch_add(1, Ordering::Relaxed);
+        self.activity
+            .last_activity_ms
+            .store(self.activity.now_ms(), Ordering::Release);
     }
 }
 
 impl Drop for RequestActivityGuard {
     fn drop(&mut self) {
-        self.activity.activity_epoch.fetch_add(1, Ordering::Relaxed);
-        self.activity.in_flight.fetch_sub(1, Ordering::Relaxed);
+        self.touch();
+        self.activity.in_flight.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-/// Zero-Box response body wrapper that keeps `RequestActivityGuard` alive until the response
-/// body finishes or is dropped, touching `activity_epoch` only on `Pending -> Ready` transitions
-/// (for slow streams) and on completion to avoid per-frame overhead on fast responses.
+/// Zero-Box response body wrapper that keeps `RequestActivityGuard` alive (and refreshes
+/// `last_activity_ms` on every yielded frame) until the response body finishes or is dropped.
 struct TrackedBody<B> {
     inner: B,
     guard: Option<RequestActivityGuard>,
-    was_pending: bool,
 }
 
 impl<B: Body + Unpin> Body for TrackedBody<B> {
@@ -100,20 +106,15 @@ impl<B: Body + Unpin> Body for TrackedBody<B> {
         let poll = Pin::new(&mut this.inner).poll_frame(cx);
         match &poll {
             Poll::Ready(Some(Ok(_))) => {
-                if this.was_pending {
-                    this.was_pending = false;
-                    if let Some(g) = &this.guard {
-                        g.touch();
-                    }
+                if let Some(g) = &this.guard {
+                    g.touch();
                 }
             }
             Poll::Ready(None) | Poll::Ready(Some(Err(_))) => {
                 // End-of-stream or stream error: release in-flight counter immediately
                 this.guard.take();
             }
-            Poll::Pending => {
-                this.was_pending = true;
-            }
+            Poll::Pending => {}
         }
         poll
     }
@@ -147,23 +148,14 @@ async fn serve_connection_bounded<I>(
 ) where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let peer_ip = peer_addr.ip();
-    let activity = Arc::new(ConnActivity::new(peer_ip));
+    let activity = Arc::new(ConnActivity::new());
     let svc_activity = Arc::clone(&activity);
 
     let service = service_fn(move |req| {
         let st = holder.load_full();
         let guard = svc_activity.begin_request();
         async move {
-            let resp = match handle_request_with_peer_header(
-                st,
-                req,
-                peer_ip,
-                &guard.activity.peer_ip_header,
-                is_tls,
-            )
-            .await
-            {
+            let resp = match handle_request(st, req, peer_addr, is_tls).await {
                 Ok(r) => r,
                 Err(never) => match never {},
             };
@@ -179,7 +171,6 @@ async fn serve_connection_bounded<I>(
                 TrackedBody {
                     inner: body,
                     guard: body_guard,
-                    was_pending: false,
                 },
             ))
         }
@@ -203,7 +194,8 @@ async fn serve_connection_bounded<I>(
     // Phase 1: bound time from accept (or post-TLS handshake) until the first request arrives.
     // Prevents silent TCP sockets stuck in hyper-util auto::Builder ReadVersion or H2 preface
     // without streams from holding max_connections permits forever.
-    let first_sleep = tokio::time::sleep_until(Instant::now() + timeouts.header_read);
+    let first_deadline = activity.started + timeouts.header_read;
+    let first_sleep = tokio::time::sleep_until(first_deadline);
     tokio::pin!(first_sleep);
 
     if !activity.seen_first.load(Ordering::Acquire) {
@@ -228,14 +220,16 @@ async fn serve_connection_bounded<I>(
     }
 
     // Phase 2: serve keep-alive HTTP/1.1 and HTTP/2 streams with an idle connection cap.
-    // Polls at half `idle_timeout` without taking timestamps on the request hot path; closes
-    // after two consecutive idle ticks (~1.0x-1.5x idle_timeout) with zero in-flight requests/bodies.
-    let check_interval = (timeouts.idle / 2).max(Duration::from_millis(10));
-    let mut last_seen_epoch = activity.activity_epoch.load(Ordering::Relaxed);
-    let mut idle_ticks: u8 = 0;
-
+    let idle_ms = timeouts.idle.as_millis().max(1) as u64;
     loop {
-        let idle_sleep = tokio::time::sleep(check_interval);
+        let last_ms = activity.last_activity_ms.load(Ordering::Acquire);
+        let now_ms = activity.now_ms();
+        let wait_ms = if activity.in_flight.load(Ordering::Acquire) > 0 {
+            idle_ms
+        } else {
+            idle_ms.saturating_sub(now_ms.saturating_sub(last_ms))
+        };
+        let idle_sleep = tokio::time::sleep(Duration::from_millis(wait_ms.max(1)));
 
         tokio::select! {
             res = conn.as_mut() => {
@@ -252,23 +246,14 @@ async fn serve_connection_bounded<I>(
                 return;
             }
             _ = idle_sleep => {
-                if activity.in_flight.load(Ordering::Relaxed) > 0 {
-                    idle_ticks = 0;
-                    last_seen_epoch = activity.activity_epoch.load(Ordering::Relaxed);
-                    continue;
-                }
-                let cur_epoch = activity.activity_epoch.load(Ordering::Relaxed);
-                if cur_epoch == last_seen_epoch {
-                    idle_ticks = idle_ticks.saturating_add(1);
-                    if idle_ticks >= 2 {
+                if activity.in_flight.load(Ordering::Acquire) == 0 {
+                    let latest = activity.last_activity_ms.load(Ordering::Acquire);
+                    if activity.now_ms().saturating_sub(latest) >= idle_ms {
                         debug!(peer = %peer_addr, tls = is_tls, "closing idle keep-alive connection");
                         conn.as_mut().graceful_shutdown();
                         let _ = tokio::time::timeout(IDLE_GRACEFUL_DRAIN_CAP, conn.as_mut()).await;
                         return;
                     }
-                } else {
-                    idle_ticks = 0;
-                    last_seen_epoch = cur_epoch;
                 }
             }
         }

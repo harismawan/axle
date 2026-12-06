@@ -19,9 +19,7 @@ use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::upgrade::OnUpgrade;
-use smallvec::SmallVec;
 use std::cell::Cell;
-use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
@@ -173,65 +171,10 @@ fn generate_request_id_header() -> HeaderValue {
     })
 }
 
-/// Stack-allocated fixed buffer implementing `fmt::Write` to avoid heap `String` formatting.
-struct StackBuf<const N: usize> {
-    buf: [u8; N],
-    len: usize,
-}
-
-impl<const N: usize> StackBuf<N> {
-    #[inline]
-    fn new() -> Self {
-        Self {
-            buf: [0u8; N],
-            len: 0,
-        }
-    }
-
-    #[inline]
-    fn as_bytes(&self) -> &[u8] {
-        &self.buf[..self.len]
-    }
-}
-
-impl<const N: usize> std::fmt::Write for StackBuf<N> {
-    #[inline]
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        let bytes = s.as_bytes();
-        if self.len + bytes.len() > N {
-            return Err(std::fmt::Error);
-        }
-        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
-        self.len += bytes.len();
-        Ok(())
-    }
-}
-
-/// Format an `IpAddr` directly into a stack buffer and convert to `HeaderValue` without `String` allocation.
-#[inline]
-pub fn ip_to_header_value(ip: IpAddr) -> HeaderValue {
-    let mut buf = StackBuf::<48>::new();
-    let _ = write!(&mut buf, "{ip}");
-    // Safe: formatted IPv4/IPv6 addresses are always valid ASCII header bytes
-    HeaderValue::from_bytes(buf.as_bytes()).unwrap()
-}
-
 pub async fn handle_request(
     state: Arc<GatewayState>,
-    req: Request<Incoming>,
-    peer_addr: SocketAddr,
-    is_tls: bool,
-) -> Result<Response<ProxyBody>, std::convert::Infallible> {
-    let peer_ip = peer_addr.ip();
-    let peer_ip_header = ip_to_header_value(peer_ip);
-    handle_request_with_peer_header(state, req, peer_ip, &peer_ip_header, is_tls).await
-}
-
-pub async fn handle_request_with_peer_header(
-    state: Arc<GatewayState>,
     mut req: Request<Incoming>,
-    peer_ip: IpAddr,
-    peer_ip_header: &HeaderValue,
+    peer_addr: SocketAddr,
     is_tls: bool,
 ) -> Result<Response<ProxyBody>, std::convert::Infallible> {
     let start = Instant::now();
@@ -265,6 +208,7 @@ pub async fn handle_request_with_peer_header(
     state.metrics.inc_request_start();
 
     // Resolve real client IP honoring trusted_proxies
+    let peer_ip = peer_addr.ip();
     let client_ip = state
         .config
         .trusted_proxies
@@ -325,7 +269,6 @@ pub async fn handle_request_with_peer_header(
         &parts,
         body,
         peer_ip,
-        peer_ip_header,
         client_ip,
         is_tls,
         client_upgrade,
@@ -399,42 +342,33 @@ fn finish_request(
 }
 
 /// Build gateway-controlled forwarding headers (never forwarding spoofed client values).
-/// Uses a stack-allocated `SmallVec` and pre-formatted `peer_ip_header` so the common direct
-/// (untrusted peer) path performs zero heap allocations.
+/// When `peer_ip` is in `trusted_proxies`, existing `X-Forwarded-For` chain is extended and
+/// valid `X-Forwarded-Proto` (`http`/`https`) and `X-Forwarded-Host` values are preserved.
 fn build_forwarding_headers(
     state: &GatewayState,
     parts: &http::request::Parts,
     peer_ip: IpAddr,
-    peer_ip_header: &HeaderValue,
     client_ip: IpAddr,
     is_tls: bool,
-) -> SmallVec<[(HeaderName, HeaderValue); 4]> {
-    let mut hdrs = SmallVec::new();
+) -> Vec<(HeaderName, HeaderValue)> {
+    let mut hdrs = Vec::with_capacity(4);
     let is_trusted = state.config.trusted_proxies.is_trusted(peer_ip);
 
     // X-Forwarded-For: preserve existing chain only when peer_ip is a trusted proxy, then append peer_ip
-    let xff_val = if is_trusted {
+    let xff_str = if is_trusted {
         match parts
             .headers
             .get("x-forwarded-for")
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
         {
-            Some(existing) if !existing.is_empty() => {
-                let mut stack = StackBuf::<256>::new();
-                if write!(&mut stack, "{existing}, {peer_ip}").is_ok() {
-                    HeaderValue::from_bytes(stack.as_bytes()).ok()
-                } else {
-                    let s = format!("{existing}, {peer_ip}");
-                    HeaderValue::from_str(&s).ok()
-                }
-            }
-            _ => Some(peer_ip_header.clone()),
+            Some(existing) if !existing.is_empty() => format!("{existing}, {peer_ip}"),
+            _ => peer_ip.to_string(),
         }
     } else {
-        Some(peer_ip_header.clone())
+        peer_ip.to_string()
     };
-    if let Some(hv) = xff_val {
+    if let Ok(hv) = HeaderValue::from_str(&xff_str) {
         hdrs.push((HeaderName::from_static("x-forwarded-for"), hv));
     }
 
@@ -459,7 +393,7 @@ fn build_forwarding_headers(
         HeaderValue::from_static(proto),
     ));
 
-    // X-Forwarded-Host: preserve from trusted proxy when present, otherwise reuse incoming Host HeaderValue
+    // X-Forwarded-Host: preserve from trusted proxy when present, otherwise use original Host / authority
     let trusted_xf_host = if is_trusted {
         parts
             .headers
@@ -482,13 +416,10 @@ fn build_forwarding_headers(
         }
     }
 
-    // X-Real-IP: reuse pre-formatted peer header when client_ip == peer_ip, else format on stack
-    let real_ip_val = if client_ip == peer_ip {
-        peer_ip_header.clone()
-    } else {
-        ip_to_header_value(client_ip)
-    };
-    hdrs.push((HeaderName::from_static("x-real-ip"), real_ip_val));
+    // X-Real-IP: resolved client IP
+    if let Ok(hv) = HeaderValue::from_str(&client_ip.to_string()) {
+        hdrs.push((HeaderName::from_static("x-real-ip"), hv));
+    }
 
     hdrs
 }
@@ -538,7 +469,6 @@ async fn dispatch_request(
     parts: &http::request::Parts,
     incoming_body: Incoming,
     peer_ip: IpAddr,
-    peer_ip_header: &HeaderValue,
     client_ip: IpAddr,
     is_tls: bool,
     client_upgrade: Option<OnUpgrade>,
@@ -571,13 +501,9 @@ async fn dispatch_request(
 
     let endpoint = matched.endpoint;
     let matched_ep = Some(Arc::clone(endpoint));
-    // Capture endpoint deadline before auth when auth is configured (e.g. JWKS fetch);
-    // for unauthenticated endpoints, defer `Instant::now()` until after the cache HIT fast path.
-    let endpoint_deadline = if endpoint.auth.is_some() {
-        Some(tokio::time::Instant::now() + endpoint.timeout)
-    } else {
-        None
-    };
+    // Capture a single shared endpoint deadline before auth/body read so backend calls
+    // clamp strictly to the remaining budget and always record breaker failures before any outer timeout.
+    let endpoint_deadline = tokio::time::Instant::now() + endpoint.timeout;
 
     // 2. Validate route parameters against path traversal and unsafe encodings
     for &(name, val) in &matched.params {
@@ -598,18 +524,17 @@ async fn dispatch_request(
     }
 
     // 4. Effective authentication (endpoint override, inherited global, or None if disabled)
-    let mut propagated_headers: SmallVec<[(HeaderName, HeaderValue); 4]> =
-        if let Some(auth) = &endpoint.auth {
-            match auth.authenticate(&parts.headers, &state.client).await {
-                Ok(hdrs) => SmallVec::from_vec(hdrs),
-                Err(reason) => {
-                    state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
-                    return (error_json(StatusCode::UNAUTHORIZED, reason), matched_ep);
-                }
+    let mut propagated_headers = if let Some(auth) = &endpoint.auth {
+        match auth.authenticate(&parts.headers, &state.client).await {
+            Ok(hdrs) => hdrs,
+            Err(reason) => {
+                state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+                return (error_json(StatusCode::UNAUTHORIZED, reason), matched_ep);
             }
-        } else {
-            SmallVec::new()
-        };
+        }
+    } else {
+        Vec::new()
+    };
 
     // Always propagate correlation Request ID to backends
     propagated_headers.push((req_id_header.clone(), request_id_val.clone()));
@@ -675,8 +600,6 @@ async fn dispatch_request(
 
     // 7. Read incoming body with effective per-endpoint max_body_bytes and remaining endpoint deadline
     // Fast path: skip async frame polling completely for bodyless GET/HEAD requests
-    let endpoint_deadline =
-        endpoint_deadline.unwrap_or_else(|| tokio::time::Instant::now() + endpoint.timeout);
     let max_body = endpoint.max_body_bytes;
     let req_body = if client_upgrade.is_some() || incoming_body.is_end_stream() {
         Bytes::new()
@@ -703,15 +626,13 @@ async fn dispatch_request(
         }
     };
 
-    // 8. Build gateway-controlled forwarding headers (stack SmallVec, zero alloc on direct path)
-    let forwarding_headers =
-        build_forwarding_headers(state, parts, peer_ip, peer_ip_header, client_ip, is_tls);
+    // 8. Build gateway-controlled forwarding headers
+    let forwarding_headers = build_forwarding_headers(state, parts, peer_ip, client_ip, is_tls);
 
     // 9. Execute backend proxy bounded by endpoint_deadline.
-    // When a backend has a circuit breaker, inner attempts clamp strictly to `endpoint_deadline`
-    // and the outer deadline carries a +50ms safety-net margin so inner timers always record
-    // breaker failures deterministically. When no breaker is configured, the outer timer uses
-    // `endpoint_deadline` directly and single-attempt backends skip the redundant inner timer.
+    // Inner backend attempts clamp strictly to `endpoint_deadline` so they fire first and
+    // record circuit breaker failures deterministically; the outer deadline carries a small
+    // safety-net margin so it never races with the inner timer on the same tick.
     enum ExecOutput {
         Buffered {
             status: StatusCode,
@@ -726,12 +647,8 @@ async fn dispatch_request(
         },
     }
 
-    let outer_deadline = if endpoint.has_circuit_breaker {
-        endpoint_deadline + Duration::from_millis(50)
-    } else {
-        endpoint_deadline
-    };
-    let exec_result = tokio::time::timeout_at(outer_deadline, async {
+    let outer_safety_deadline = endpoint_deadline + Duration::from_millis(50);
+    let exec_result = tokio::time::timeout_at(outer_safety_deadline, async {
         match endpoint.output_encoding {
             OutputEncoding::NoOp => {
                 let res = execute_passthrough(
@@ -753,7 +670,7 @@ async fn dispatch_request(
                 .await?;
                 match res.body {
                     PassthroughBody::Buffered(body) => {
-                        let upstream_cacheable = is_cacheable && is_response_cacheable(&res.headers);
+                        let upstream_cacheable = is_response_cacheable(&res.headers);
                         Ok::<_, aggregate::BackendCallError>(ExecOutput::Buffered {
                             status: res.status,
                             headers: res.headers,
@@ -781,7 +698,6 @@ async fn dispatch_request(
                     filtered_query.as_deref(),
                     &req_body,
                     max_body,
-                    is_cacheable,
                     endpoint_deadline,
                 )
                 .await?;

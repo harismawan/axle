@@ -57,7 +57,6 @@ pub async fn execute_aggregate(
     filtered_query: Option<&str>,
     req_body: &Bytes,
     max_body_bytes: usize,
-    check_cacheability: bool,
     endpoint_deadline: tokio::time::Instant,
 ) -> Result<AggregatedResponse, BackendCallError> {
     // Single-backend fast path: direct `.await` avoids `join_all` Vec/state-machine allocation
@@ -79,20 +78,19 @@ pub async fn execute_aggregate(
                 filtered_query,
                 req_body,
                 max_body_bytes,
-                check_cacheability,
                 endpoint_deadline,
             )
             .await;
 
             return match res {
-                Ok((status, body, upstream_cacheable)) => Ok(AggregatedResponse {
+                Ok((status, body, upstream_hdrs)) => Ok(AggregatedResponse {
                     status,
                     body: if body.is_empty() {
                         Bytes::from_static(b"{}")
                     } else {
                         body
                     },
-                    upstream_cacheable,
+                    upstream_cacheable: crate::proxy::is_response_cacheable(&upstream_hdrs),
                 }),
                 Err(err) => {
                     if let Some(fb) = &backend.fallback {
@@ -128,19 +126,18 @@ pub async fn execute_aggregate(
             filtered_query,
             req_body,
             max_body_bytes,
-            check_cacheability,
             endpoint_deadline,
         )
         .await;
 
         return match res {
-            Ok((status, val, raw_len, upstream_cacheable)) => {
+            Ok((status, val, raw_len, upstream_hdrs)) => {
                 let final_val = wrap_group(val, backend.group.as_deref());
                 let body = encode_json_presized(&final_val, raw_len)?;
                 Ok(AggregatedResponse {
                     status,
                     body,
-                    upstream_cacheable,
+                    upstream_cacheable: crate::proxy::is_response_cacheable(&upstream_hdrs),
                 })
             }
             Err(err) => {
@@ -180,7 +177,6 @@ pub async fn execute_aggregate(
             filtered_query,
             req_body,
             max_body_bytes,
-            check_cacheability,
             endpoint_deadline,
         )
     });
@@ -192,9 +188,9 @@ pub async fn execute_aggregate(
 
     for (backend, result) in endpoint.backends.iter().zip(results) {
         match result {
-            Ok((_status, val, raw_len, upstream_cacheable)) => {
+            Ok((_status, val, raw_len, upstream_hdrs)) => {
                 estimated_bytes = estimated_bytes.saturating_add(raw_len);
-                if !upstream_cacheable {
+                if !crate::proxy::is_response_cacheable(&upstream_hdrs) {
                     all_cacheable = false;
                 }
                 merge_value(&mut merged, val, backend.group.as_deref());
@@ -266,10 +262,9 @@ async fn call_and_transform_backend(
     filtered_query: Option<&str>,
     req_body: &Bytes,
     max_body_bytes: usize,
-    check_cacheability: bool,
     endpoint_deadline: tokio::time::Instant,
-) -> Result<(StatusCode, Value, usize, bool), BackendCallError> {
-    let (status, body_bytes, upstream_cacheable) = call_backend_raw(
+) -> Result<(StatusCode, Value, usize, HeaderMap), BackendCallError> {
+    let (status, body_bytes, upstream_hdrs) = call_backend_raw(
         client,
         metrics,
         endpoint,
@@ -282,7 +277,6 @@ async fn call_and_transform_backend(
         filtered_query,
         req_body,
         max_body_bytes,
-        check_cacheability,
         endpoint_deadline,
     )
     .await?;
@@ -298,7 +292,7 @@ async fn call_and_transform_backend(
     };
 
     let transformed = transform_value(json_val, backend);
-    Ok((status, transformed, raw_len, upstream_cacheable))
+    Ok((status, transformed, raw_len, upstream_hdrs))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -315,12 +309,11 @@ async fn call_backend_raw(
     filtered_query: Option<&str>,
     req_body: &Bytes,
     max_body_bytes: usize,
-    check_cacheability: bool,
     endpoint_deadline: tokio::time::Instant,
-) -> Result<(StatusCode, Bytes, bool), BackendCallError> {
+) -> Result<(StatusCode, Bytes, HeaderMap), BackendCallError> {
     // If pre-upstream work (auth/body read) already exhausted the endpoint budget,
     // fail without acquiring or blaming the backend's circuit breaker.
-    if backend.circuit_breaker.is_some() && tokio::time::Instant::now() >= endpoint_deadline {
+    if tokio::time::Instant::now() >= endpoint_deadline {
         return Err(BackendCallError {
             status: StatusCode::GATEWAY_TIMEOUT,
             message: "endpoint timeout exceeded".into(),
@@ -355,11 +348,6 @@ async fn call_backend_raw(
     } else {
         1
     };
-    // Skip redundant per-attempt timers when no circuit breaker is configured, retries are disabled,
-    // and backend.timeout >= endpoint.timeout (outer endpoint deadline already bounds the call).
-    let need_inner_timeout = backend.circuit_breaker.is_some()
-        || max_attempts > 1
-        || backend.timeout < endpoint.timeout;
     let scan_req_headers = !endpoint.input_headers.is_none();
     let claim_headers = endpoint.claim_header_names();
 
@@ -384,19 +372,15 @@ async fn call_backend_raw(
             }
         }
 
-        let attempt_deadline = if need_inner_timeout {
-            let attempt_start = tokio::time::Instant::now();
-            if attempt_start >= endpoint_deadline {
-                last_err = Some(BackendCallError {
-                    status: StatusCode::GATEWAY_TIMEOUT,
-                    message: "upstream request timed out".into(),
-                });
-                break;
-            }
-            Some((attempt_start + backend.timeout).min(endpoint_deadline))
-        } else {
-            None
-        };
+        let attempt_start = tokio::time::Instant::now();
+        if attempt_start >= endpoint_deadline {
+            last_err = Some(BackendCallError {
+                status: StatusCode::GATEWAY_TIMEOUT,
+                message: "upstream request timed out".into(),
+            });
+            break;
+        }
+        let attempt_deadline = (attempt_start + backend.timeout).min(endpoint_deadline);
 
         let target_uri = backend
             .resolve_uri(start_host_idx, attempt, params, filtered_query)
@@ -409,9 +393,6 @@ async fn call_backend_raw(
         *upstream_req.method_mut() = method.clone();
         *upstream_req.uri_mut() = target_uri;
         let out_hdrs = upstream_req.headers_mut();
-        out_hdrs.reserve(
-            forwarding_headers.len() + propagated_headers.len() + backend.extra_headers.len(),
-        );
 
         if scan_req_headers {
             for (name, value) in req_headers {
@@ -431,11 +412,9 @@ async fn call_backend_raw(
             }
         }
 
-        // Always strip every configured JWT claim target header when client headers were forwarded
-        if scan_req_headers {
-            for hdr_name in claim_headers {
-                out_hdrs.remove(hdr_name);
-            }
+        // Always strip every configured JWT claim target header even if absent from the token
+        for hdr_name in claim_headers {
+            out_hdrs.remove(hdr_name);
         }
 
         // Gateway-controlled proxy forwarding headers (never client-supplied)
@@ -455,8 +434,8 @@ async fn call_backend_raw(
 
         metrics.inc_backend_request();
 
-        let resp_res = if let Some(deadline) = attempt_deadline {
-            match tokio::time::timeout_at(deadline, client.request(upstream_req)).await {
+        let resp_res =
+            match tokio::time::timeout_at(attempt_deadline, client.request(upstream_req)).await {
                 Ok(r) => r.map_err(|e| {
                     (
                         StatusCode::BAD_GATEWAY,
@@ -467,15 +446,7 @@ async fn call_backend_raw(
                     StatusCode::GATEWAY_TIMEOUT,
                     "upstream request timed out".into(),
                 )),
-            }
-        } else {
-            client.request(upstream_req).await.map_err(|e| {
-                (
-                    StatusCode::BAD_GATEWAY,
-                    format!("upstream request failed: {e}"),
-                )
-            })
-        };
+            };
 
         let resp = match resp_res {
             Ok(r) => r,
@@ -508,43 +479,25 @@ async fn call_backend_raw(
         }
 
         let (resp_parts, resp_body) = resp.into_parts();
-        let upstream_cacheable = if check_cacheability {
-            crate::proxy::is_response_cacheable(&resp_parts.headers)
-        } else {
-            false
-        };
-        let body_res = if let Some(deadline) = attempt_deadline {
-            match tokio::time::timeout_at(
-                deadline,
-                read_limited_body(resp_body, max_body_bytes),
-            )
-            .await
-            {
-                Ok(Ok(b)) => Ok(b),
-                Ok(Err(BodyReadError::TooLarge)) => {
-                    // Local max_body_bytes limit is not an upstream outage: do not retry or trip breaker.
-                    if let Some(permit) = cb_permit.take() {
-                        permit.disarm_non_failure();
-                    }
-                    return Err(BodyReadError::TooLarge.into_call_error());
+        let body_res = match tokio::time::timeout_at(
+            attempt_deadline,
+            read_limited_body(resp_body, max_body_bytes),
+        )
+        .await
+        {
+            Ok(Ok(b)) => Ok(b),
+            Ok(Err(BodyReadError::TooLarge)) => {
+                // Local max_body_bytes limit is not an upstream outage: do not retry or trip breaker.
+                if let Some(permit) = cb_permit.take() {
+                    permit.disarm_non_failure();
                 }
-                Ok(Err(err @ BodyReadError::Io(_))) => Err(err.into_call_error()),
-                Err(_) => Err(BackendCallError {
-                    status: StatusCode::GATEWAY_TIMEOUT,
-                    message: "upstream body read timed out".into(),
-                }),
+                return Err(BodyReadError::TooLarge.into_call_error());
             }
-        } else {
-            match read_limited_body(resp_body, max_body_bytes).await {
-                Ok(b) => Ok(b),
-                Err(BodyReadError::TooLarge) => {
-                    if let Some(permit) = cb_permit.take() {
-                        permit.disarm_non_failure();
-                    }
-                    return Err(BodyReadError::TooLarge.into_call_error());
-                }
-                Err(err @ BodyReadError::Io(_)) => Err(err.into_call_error()),
-            }
+            Ok(Err(err @ BodyReadError::Io(_))) => Err(err.into_call_error()),
+            Err(_) => Err(BackendCallError {
+                status: StatusCode::GATEWAY_TIMEOUT,
+                message: "upstream body read timed out".into(),
+            }),
         };
 
         let body_bytes = match body_res {
@@ -559,7 +512,7 @@ async fn call_backend_raw(
         if let Some(permit) = cb_permit.take() {
             permit.record_success();
         }
-        return Ok((status, body_bytes, upstream_cacheable));
+        return Ok((status, body_bytes, resp_parts.headers));
     }
 
     if let Some(permit) = cb_permit.take() {
