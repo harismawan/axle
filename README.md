@@ -41,7 +41,7 @@ cargo run --release -- run -c axle.yaml
 
 ### 3. Zero-Downtime Config Reload (Unix)
 
-Edit `axle.yaml` and send `SIGHUP` — Axle validates the new YAML and swaps routes atomically without dropping active connections:
+Edit `axle.yaml` (or rotate TLS cert/key files on disk) and send `SIGHUP` — Axle validates the new YAML, reloads TLS certificates for new connections, and swaps routes atomically without dropping active connections. Changes to listener/socket fields (`server.listen`, `server.admin_listen`, `server.max_connections`, connection timeouts, etc.) log a warning and require a restart; in-memory rate-limiter, circuit-breaker, and response-cache state resets on reload:
 
 ```bash
 kill -HUP $(pidof axle)

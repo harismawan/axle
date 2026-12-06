@@ -1,10 +1,11 @@
 use crate::config::{ApiKeyAuthConfig, AuthConfig, ConfigError, JwtAuthConfig};
+use crate::proxy::aggregate::{read_limited_body, BodyReadError};
 use crate::proxy::client::UpstreamClient;
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 use http::{Method, Request};
-use http_body_util::{BodyExt, Full};
+use http_body_util::Full;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
 use serde_json::Value;
@@ -30,15 +31,22 @@ enum JwtKeySource {
     Jwks(JwksCache),
 }
 
+/// Maximum allowed JWKS response body size (1 MiB) to prevent memory exhaustion.
+const MAX_JWKS_BODY_BYTES: usize = 1024 * 1024;
+/// Default cooldown after a failed JWKS refresh (keeps serving stale keys without hammering).
+const DEFAULT_JWKS_FAILURE_COOLDOWN: Duration = Duration::from_secs(5);
+
 struct JwksSnapshot {
     keys_by_kid: HashMap<String, DecodingKey>,
     fallback_key: Option<DecodingKey>,
     fetched_at: Option<Instant>,
+    last_failure_at: Option<Instant>,
 }
 
 struct JwksCache {
     url: String,
     refresh_interval: Duration,
+    failure_cooldown: Duration,
     snapshot: ArcSwap<JwksSnapshot>,
     refresh_lock: Mutex<()>,
 }
@@ -65,13 +73,19 @@ struct JwkEntry {
 
 impl JwksCache {
     fn new(url: String, refresh_interval: Duration) -> Self {
+        Self::with_cooldown(url, refresh_interval, DEFAULT_JWKS_FAILURE_COOLDOWN)
+    }
+
+    fn with_cooldown(url: String, refresh_interval: Duration, failure_cooldown: Duration) -> Self {
         Self {
             url,
             refresh_interval,
+            failure_cooldown,
             snapshot: ArcSwap::from_pointee(JwksSnapshot {
                 keys_by_kid: HashMap::new(),
                 fallback_key: None,
                 fetched_at: None,
+                last_failure_at: None,
             }),
             refresh_lock: Mutex::new(()),
         }
@@ -83,36 +97,56 @@ impl JwksCache {
         let is_fresh = snap
             .fetched_at
             .is_some_and(|t| t.elapsed() < self.refresh_interval);
+        let in_failure_cooldown = snap
+            .last_failure_at
+            .is_some_and(|t| t.elapsed() < self.failure_cooldown);
 
-        if is_fresh {
+        if is_fresh || in_failure_cooldown {
             if let Some(key) = Self::lookup(&snap, kid) {
                 return Some(key);
+            }
+            // During failure cooldown, do not retry even for unknown kids
+            if in_failure_cooldown {
+                return None;
             }
         }
 
         // Slow path: serialize refresh to prevent thundering herd
         let _guard = self.refresh_lock.lock().await;
 
-        // Re-check after acquiring lock in case another task just refreshed
+        // Re-check after acquiring lock in case another task just refreshed or recorded a failure
         let snap2 = self.snapshot.load();
-        let recently_fetched = snap2
+        if snap2
+            .last_failure_at
+            .is_some_and(|t| t.elapsed() < self.failure_cooldown)
+        {
+            return Self::lookup(&snap2, kid);
+        }
+        let is_fresh2 = snap2
             .fetched_at
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(5));
-        if let Some(key) = Self::lookup(&snap2, kid) {
-            if snap2
-                .fetched_at
-                .is_some_and(|t| t.elapsed() < self.refresh_interval)
-            {
+            .is_some_and(|t| t.elapsed() < self.refresh_interval);
+        if is_fresh2 {
+            if let Some(key) = Self::lookup(&snap2, kid) {
                 return Some(key);
             }
-        }
-        // Cooldown prevents refresh storms on bogus/attacker-supplied `kid`
-        if recently_fetched {
-            return Self::lookup(&snap2, kid);
+            // Cooldown prevents refresh storms on bogus/attacker-supplied `kid` while snapshot is fresh
+            if snap2
+                .fetched_at
+                .is_some_and(|t| t.elapsed() < self.failure_cooldown)
+            {
+                return None;
+            }
         }
 
         if let Err(err) = self.fetch_and_store(client).await {
-            warn!(jwks_url = %self.url, error = %err, "failed to refresh JWKS");
+            warn!(jwks_url = %self.url, error = %err, "failed to refresh JWKS; serving stale keys during cooldown");
+            // Preserve stale keys while recording failure timestamp to rate-limit retries
+            self.snapshot.store(Arc::new(JwksSnapshot {
+                keys_by_kid: snap2.keys_by_kid.clone(),
+                fallback_key: snap2.fallback_key.clone(),
+                fetched_at: snap2.fetched_at,
+                last_failure_at: Some(Instant::now()),
+            }));
         }
 
         let updated = self.snapshot.load();
@@ -138,7 +172,8 @@ impl JwksCache {
             .body(Full::new(Bytes::new()))
             .map_err(|e| format!("invalid jwks request: {e}"))?;
 
-        let resp = tokio::time::timeout(Duration::from_secs(5), client.request(req))
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let resp = tokio::time::timeout_at(deadline, client.request(req))
             .await
             .map_err(|_| "jwks request timed out".to_string())?
             .map_err(|e| format!("jwks request failed: {e}"))?;
@@ -147,12 +182,18 @@ impl JwksCache {
             return Err(format!("jwks returned HTTP {}", resp.status().as_u16()));
         }
 
-        let body = resp
-            .into_body()
-            .collect()
-            .await
-            .map_err(|e| format!("failed reading jwks body: {e}"))?
-            .to_bytes();
+        let body = tokio::time::timeout_at(
+            deadline,
+            read_limited_body(resp.into_body(), MAX_JWKS_BODY_BYTES),
+        )
+        .await
+        .map_err(|_| "jwks body read timed out".to_string())?
+        .map_err(|e| match e {
+            BodyReadError::TooLarge => {
+                format!("jwks response exceeded {} bytes limit", MAX_JWKS_BODY_BYTES)
+            }
+            BodyReadError::Io(msg) => format!("failed reading jwks body: {msg}"),
+        })?;
 
         let doc: JwksDocument =
             serde_json::from_slice(&body).map_err(|e| format!("invalid jwks JSON: {e}"))?;
@@ -187,6 +228,7 @@ impl JwksCache {
             keys_by_kid: map,
             fallback_key: fallback,
             fetched_at: Some(Instant::now()),
+            last_failure_at: None,
         }));
         Ok(())
     }
@@ -480,5 +522,108 @@ mod tests {
             HeaderValue::from_str(&format!("Bearer {no_nbf_token}")).unwrap(),
         );
         assert!(auth.authenticate(&hdrs, &client).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn jwks_failure_cooldown_serves_stale_keys_and_caps_body_size() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine as _;
+        use http::{Response, StatusCode};
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        // Valid tiny RSA public exponent/modulus base64url strings just for JWK parsing
+        let n_b64 = URL_SAFE_NO_PAD.encode([0x81u8; 256]);
+        let e_b64 = URL_SAFE_NO_PAD.encode([0x01u8, 0x00, 0x01]);
+        let valid_jwks = Arc::new(format!(
+            r#"{{"keys":[{{"kty":"RSA","kid":"k1","n":"{n_b64}","e":"{e_b64}"}}]}}"#
+        ));
+
+        // mode: 0 = valid JWKS, 1 = HTTP 500 outage, 2 = oversized > 1 MiB body
+        let mode = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::new(AtomicUsize::new(0));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let mode_srv = Arc::clone(&mode);
+        let hits_srv = Arc::clone(&hits);
+        let jwks_srv = Arc::clone(&valid_jwks);
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mode_c = Arc::clone(&mode_srv);
+                let hits_c = Arc::clone(&hits_srv);
+                let jwks_c = Arc::clone(&jwks_srv);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |_req| {
+                        let m = mode_c.load(Ordering::Relaxed);
+                        hits_c.fetch_add(1, Ordering::Relaxed);
+                        let jwks_body = Arc::clone(&jwks_c);
+                        async move {
+                            let resp = match m {
+                                0 => Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from(jwks_body.as_bytes().to_vec())))
+                                    .unwrap(),
+                                1 => Response::builder()
+                                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                                    .body(Full::new(Bytes::from_static(b"outage")))
+                                    .unwrap(),
+                                _ => Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from(vec![
+                                        b' ';
+                                        MAX_JWKS_BODY_BYTES + 1024
+                                    ])))
+                                    .unwrap(),
+                            };
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+
+        let client = build_upstream_client(&ServerConfig::default());
+        let cache = JwksCache::with_cooldown(
+            format!("http://{addr}/jwks.json"),
+            Duration::from_millis(50),
+            Duration::from_millis(250),
+        );
+
+        // 1. Initial fetch loads k1
+        assert!(cache.resolve_key(Some("k1"), &client).await.is_some());
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        // 2. Wait for refresh_interval to expire, then simulate outage (HTTP 500)
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        mode.store(1, Ordering::Relaxed);
+
+        // Multiple calls during failure cooldown must still serve stale k1 and hit JWKS only ONCE
+        for _ in 0..5 {
+            assert!(
+                cache.resolve_key(Some("k1"), &client).await.is_some(),
+                "stale key must remain available during JWKS outage"
+            );
+        }
+        assert_eq!(
+            hits.load(Ordering::Relaxed),
+            2,
+            "failure cooldown must prevent hammering JWKS server on every request"
+        );
+
+        // 3. Oversized JWKS response body (> 1 MiB) must be rejected cleanly
+        mode.store(2, Ordering::Relaxed);
+        let err = cache.fetch_and_store(&client).await.unwrap_err();
+        assert!(err.contains("exceeded"), "unexpected error: {err}");
     }
 }

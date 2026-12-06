@@ -5,15 +5,17 @@ pub mod passthrough;
 use crate::config::compiled::{validate_route_param, CompiledEndpoint, CompiledGateway, HeaderFilter};
 use crate::config::{ConfigError, GatewayConfig, OutputEncoding};
 use crate::metrics::Metrics;
-use crate::middleware::compression::CompiledCompression;
+use crate::middleware::compression::{ensure_vary_accept_encoding, CompiledCompression};
 use crate::proxy::aggregate::execute_aggregate;
-use crate::proxy::client::{is_forwarding_header, is_hop_by_hop_header, UpstreamClient};
+use crate::proxy::client::{
+    is_forwarding_header, is_hop_by_hop_header, parse_connection_headers, UpstreamClient,
+};
 use crate::proxy::passthrough::{execute_passthrough, is_websocket_upgrade, PassthroughBody};
 use crate::router::Router;
 use bytes::Bytes;
 use http::header::{
-    HeaderMap, HeaderName, HeaderValue, ACCESS_CONTROL_REQUEST_METHOD, CACHE_CONTROL,
-    CONTENT_ENCODING, CONTENT_TYPE, HOST, SET_COOKIE, VARY,
+    HeaderMap, HeaderName, HeaderValue, ACCESS_CONTROL_REQUEST_METHOD, ALLOW, CACHE_CONTROL,
+    CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST, SET_COOKIE,
 };
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -173,6 +175,17 @@ fn generate_request_id_header() -> HeaderValue {
     })
 }
 
+/// RAII guard ensuring `in_flight` is always decremented even if a client disconnects mid-request
+/// and hyper drops the service future before `finish_request` runs.
+struct InFlightGuard<'a>(&'a Metrics);
+
+impl Drop for InFlightGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.dec_in_flight();
+    }
+}
+
 #[inline]
 fn try_serve_operational(
     state: &GatewayState,
@@ -183,12 +196,14 @@ fn try_serve_operational(
         return None;
     }
     if state.config.server.health_enabled && path == "/__health" {
-        let body = format!(
-            r#"{{"status":"ok","gateway":"{}","uptime_seconds":{},"in_flight":{}}}"#,
-            state.config.name,
-            state.metrics.uptime_secs(),
-            state.metrics.in_flight_count()
-        );
+        let payload = serde_json::json!({
+            "status": "ok",
+            "gateway": state.config.name,
+            "uptime_seconds": state.metrics.uptime_secs(),
+            "in_flight": state.metrics.in_flight_count(),
+        });
+        let body = serde_json::to_vec(&payload)
+            .unwrap_or_else(|_| br#"{"status":"ok"}"#.to_vec());
         return Some(json_response(StatusCode::OK, Bytes::from(body)));
     }
     if state.config.server.metrics_enabled && path == "/__metrics" {
@@ -238,6 +253,7 @@ pub async fn handle_request(
     }
 
     state.metrics.inc_request_start();
+    let _in_flight_guard = InFlightGuard(&state.metrics);
 
     // Resolve real client IP honoring trusted_proxies
     let peer_ip = peer_addr.ip();
@@ -351,7 +367,6 @@ fn finish_request(
     request_id: &HeaderValue,
 ) {
     let elapsed_us = start.elapsed().as_micros() as u64;
-    state.metrics.dec_in_flight();
     state
         .metrics
         .record_response(status, elapsed_us, endpoint.map(|e| e.metrics.as_ref()));
@@ -513,13 +528,14 @@ fn build_forwarding_headers(
 /// forwarded request headers (always excluding `request_id_header`).
 fn build_cache_key(
     endpoint: &CompiledEndpoint,
+    effective_method: &Method,
     parts: &http::request::Parts,
     filtered_query: Option<&str>,
     req_id_header: &HeaderName,
 ) -> String {
     let path = parts.uri.path();
     let mut key = String::with_capacity(path.len() + 64);
-    key.push_str(parts.method.as_str());
+    key.push_str(effective_method.as_str());
     key.push(':');
     key.push_str(path);
     if let Some(q) = filtered_query {
@@ -528,12 +544,18 @@ fn build_cache_key(
     }
 
     if let HeaderFilter::AllowList { sorted, .. } = &endpoint.input_headers {
+        let conn_nominated = parse_connection_headers(&parts.headers);
+        let is_json = endpoint.output_encoding == OutputEncoding::Json;
         for name in sorted {
             if name == req_id_header {
                 continue;
             }
             let lower = name.as_str();
-            if is_hop_by_hop_header(lower) || is_forwarding_header(lower) {
+            if is_hop_by_hop_header(lower)
+                || is_forwarding_header(lower)
+                || (is_json && lower == "accept-encoding")
+                || conn_nominated.iter().any(|h| h == name)
+            {
                 continue;
             }
             for val in parts.headers.get_all(name) {
@@ -575,8 +597,18 @@ async fn dispatch_request(
                     );
                 }
             }
-            let resp = if state.router.path_exists_for_other_method(path) {
-                error_json(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
+            let allowed = state.router.allowed_methods_for_path(path);
+            let resp = if !allowed.is_empty() {
+                let mut r = error_json(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+                let allow_str = allowed
+                    .iter()
+                    .map(Method::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if let Ok(hv) = HeaderValue::from_str(&allow_str) {
+                    r.headers_mut().insert(ALLOW, hv);
+                }
+                r
             } else {
                 error_json(StatusCode::NOT_FOUND, "endpoint not found")
             };
@@ -586,6 +618,12 @@ async fn dispatch_request(
 
     let endpoint = matched.endpoint;
     let matched_ep = Some(Arc::clone(endpoint));
+    let is_head = parts.method == Method::HEAD;
+    let upstream_method = if matched.head_fallback_to_get {
+        &Method::GET
+    } else {
+        &parts.method
+    };
     // Capture a single shared endpoint deadline before auth/body read so backend calls
     // clamp strictly to the remaining budget and always record breaker failures before any outer timeout.
     let endpoint_deadline = tokio::time::Instant::now() + endpoint.timeout;
@@ -637,6 +675,7 @@ async fn dispatch_request(
     let cache_key = if is_cacheable {
         Some(build_cache_key(
             endpoint,
+            upstream_method,
             parts,
             filtered_query.as_deref(),
             req_id_header,
@@ -656,11 +695,11 @@ async fn dispatch_request(
             );
 
             let out_bytes = if let Some(comp) = endpoint.compression.as_ref() {
-                if let Some(enc) = comp.negotiate(&parts.headers) {
-                    if comp.should_compress(cached.body.len(), &resp_headers) {
+                if comp.should_compress(cached.body.len(), &resp_headers) {
+                    ensure_vary_accept_encoding(&mut resp_headers);
+                    if let Some(enc) = comp.negotiate(&parts.headers) {
                         if let Some(compressed) = cached.get_or_compress(comp, enc) {
                             resp_headers.insert(CONTENT_ENCODING, enc.header_value());
-                            resp_headers.append(VARY, HeaderValue::from_static("Accept-Encoding"));
                             compressed
                         } else {
                             cached.body.clone()
@@ -675,7 +714,13 @@ async fn dispatch_request(
                 cached.body.clone()
             };
 
-            let mut resp = Response::new(full_body(out_bytes));
+            let resp_body = if is_head {
+                resp_headers.insert(CONTENT_LENGTH, HeaderValue::from(out_bytes.len()));
+                full_body(Bytes::new())
+            } else {
+                full_body(out_bytes)
+            };
+            let mut resp = Response::new(resp_body);
             *resp.status_mut() = cached.status;
             *resp.headers_mut() = resp_headers;
             return (resp, matched_ep);
@@ -740,7 +785,7 @@ async fn dispatch_request(
                     &state.client,
                     &state.metrics,
                     endpoint,
-                    &parts.method,
+                    upstream_method,
                     &parts.headers,
                     &forwarding_headers,
                     &propagated_headers,
@@ -775,7 +820,7 @@ async fn dispatch_request(
                     &state.client,
                     &state.metrics,
                     endpoint,
-                    &parts.method,
+                    upstream_method,
                     &parts.headers,
                     &forwarding_headers,
                     &propagated_headers,
@@ -819,7 +864,13 @@ async fn dispatch_request(
             for (k, v) in &endpoint.response_headers {
                 headers.append(k.clone(), v.clone());
             }
-            let mut resp = Response::new(body);
+            let resp_body = if is_head {
+                drop(body);
+                full_body(Bytes::new())
+            } else {
+                body
+            };
+            let mut resp = Response::new(resp_body);
             *resp.status_mut() = status;
             *resp.headers_mut() = headers;
             (resp, matched_ep)
@@ -855,7 +906,13 @@ async fn dispatch_request(
                 &mut headers,
                 body,
             );
-            let mut resp = Response::new(full_body(out_bytes));
+            let resp_body = if is_head {
+                headers.insert(CONTENT_LENGTH, HeaderValue::from(out_bytes.len()));
+                full_body(Bytes::new())
+            } else {
+                full_body(out_bytes)
+            };
+            let mut resp = Response::new(resp_body);
             *resp.status_mut() = status;
             *resp.headers_mut() = headers;
             (resp, matched_ep)

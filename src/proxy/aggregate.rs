@@ -1,7 +1,9 @@
 use crate::config::compiled::{CompiledBackend, CompiledEndpoint, CompiledMapping, FieldTree};
 use crate::config::ErrorStrategy;
 use crate::metrics::Metrics;
-use crate::proxy::client::{is_forwarding_header, is_hop_by_hop_header, UpstreamClient};
+use crate::proxy::client::{
+    is_forwarding_header, is_hop_by_hop_header, parse_connection_headers, UpstreamClient,
+};
 use bytes::Bytes;
 use futures_util::future::join_all;
 use http::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
@@ -349,6 +351,11 @@ async fn call_backend_raw(
         1
     };
     let scan_req_headers = !endpoint.input_headers.is_none();
+    let conn_nominated = if scan_req_headers {
+        parse_connection_headers(req_headers)
+    } else {
+        smallvec::SmallVec::new()
+    };
     let claim_headers = endpoint.claim_header_names();
 
     let mut last_err = None;
@@ -397,8 +404,12 @@ async fn call_backend_raw(
         if scan_req_headers {
             for (name, value) in req_headers {
                 let lower = name.as_str();
+                // In JSON aggregation mode, never forward client Accept-Encoding upstream
+                // so backends always return uncompressed JSON that Axle can parse/transform.
                 if !is_hop_by_hop_header(lower)
                     && !is_forwarding_header(lower)
+                    && lower != "accept-encoding"
+                    && !conn_nominated.iter().any(|h| h == name)
                     && endpoint.input_headers.allows(name)
                 {
                     out_hdrs.append(name.clone(), value.clone());

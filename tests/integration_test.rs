@@ -3279,3 +3279,434 @@ endpoints:
     let _ = pub_tx.send(());
     let _ = admin_tx.send(());
 }
+
+#[tokio::test]
+async fn test_group3_http_semantics_and_accept_encoding() {
+    let upstream_url = spawn_mock_server(|req| async move {
+        let ae = req
+            .headers()
+            .get("accept-encoding")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let custom_hop = req
+            .headers()
+            .get("x-hop-req")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let keep_hdr = req
+            .headers()
+            .get("x-keep")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let method = req.method().as_str().to_string();
+
+        let payload = serde_json::json!({
+            "method": method,
+            "accept_encoding": ae,
+            "x_hop_req": custom_hop,
+            "x_keep": keep_hdr,
+            "padding": "x".repeat(200),
+        });
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .header("Connection", "X-Hop-Resp, keep-alive")
+            .header("X-Hop-Resp", "secret-hop-value")
+            .header("X-Upstream-Keep", "kept")
+            .body(Full::new(Bytes::from(serde_json::to_vec(&payload).unwrap())))
+            .unwrap()
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+version: 1
+name: 'axle-"quoted"\test'
+server:
+  listen: "127.0.0.1:0"
+  compression:
+    enabled: true
+    min_bytes: 64
+    gzip: true
+    brotli: true
+endpoints:
+  - path: "/json-ep"
+    method: "GET"
+    output_encoding: "json"
+    input_headers: ["*"]
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/echo"
+  - path: "/json-cached"
+    method: "GET"
+    output_encoding: "json"
+    cache_ttl: "30s"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/echo"
+  - path: "/noop-ep"
+    method: "GET"
+    output_encoding: "no-op"
+    input_headers: ["*"]
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/echo"
+"#
+    );
+
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    // Disable reqwest automatic Accept-Encoding so we control the header precisely
+    let client = reqwest::Client::builder()
+        .no_gzip()
+        .no_brotli()
+        .build()
+        .unwrap();
+
+    // 3a: json mode strips Accept-Encoding upstream even with input_headers: ["*"]
+    let r_json = client
+        .get(format!("{gw_url}/json-ep"))
+        .header("Accept-Encoding", "gzip")
+        .header("Connection", "X-Hop-Req")
+        .header("X-Hop-Req", "must-be-stripped")
+        .header("X-Keep", "must-survive")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_json.status(), 200);
+    // Compression compressed the response because we sent Accept-Encoding: gzip; decode gzip
+    assert_eq!(
+        r_json.headers().get("content-encoding").and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+    let gz_bytes = r_json.bytes().await.unwrap();
+    let mut decoder = flate2::read::GzDecoder::new(gz_bytes.as_ref());
+    let mut plain = String::new();
+    std::io::Read::read_to_string(&mut decoder, &mut plain).unwrap();
+    let body_json: Value = serde_json::from_str(&plain).unwrap();
+    assert!(
+        body_json["accept_encoding"].is_null(),
+        "json mode must NOT forward Accept-Encoding upstream"
+    );
+    assert!(
+        body_json["x_hop_req"].is_null(),
+        "Connection-nominated request header must be stripped"
+    );
+    assert_eq!(body_json["x_keep"], "must-survive");
+
+    // 3a + 3f: no-op mode still forwards Accept-Encoding, AND strips Connection-nominated headers
+    // on both incoming request and upstream response
+    let r_noop = client
+        .get(format!("{gw_url}/noop-ep"))
+        .header("Accept-Encoding", "br")
+        .header("Connection", "X-Hop-Req")
+        .header("X-Hop-Req", "must-be-stripped")
+        .header("X-Keep", "survives")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_noop.status(), 200);
+    assert!(
+        r_noop.headers().get("x-hop-resp").is_none(),
+        "Connection-nominated response header must be stripped"
+    );
+    assert_eq!(
+        r_noop.headers().get("x-upstream-keep").and_then(|v| v.to_str().ok()),
+        Some("kept")
+    );
+    let body_noop: Value = r_noop.json().await.unwrap();
+    assert_eq!(body_noop["accept_encoding"], "br");
+    assert!(body_noop["x_hop_req"].is_null());
+    assert_eq!(body_noop["x_keep"], "survives");
+
+    // 3f: Vary: Accept-Encoding added on compression-eligible response even without Accept-Encoding (MISS + HIT)
+    let r_miss = client
+        .get(format!("{gw_url}/json-cached"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_miss.status(), 200);
+    assert!(r_miss.headers().get("content-encoding").is_none());
+    assert_eq!(
+        r_miss.headers().get("vary").and_then(|v| v.to_str().ok()),
+        Some("Accept-Encoding")
+    );
+    assert_eq!(
+        r_miss.headers().get("x-axle-cache").and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
+
+    let r_hit = client
+        .get(format!("{gw_url}/json-cached"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_hit.status(), 200);
+    assert!(r_hit.headers().get("content-encoding").is_none());
+    assert_eq!(
+        r_hit.headers().get("vary").and_then(|v| v.to_str().ok()),
+        Some("Accept-Encoding")
+    );
+    assert_eq!(
+        r_hit.headers().get("x-axle-cache").and_then(|v| v.to_str().ok()),
+        Some("HIT")
+    );
+
+    // 3f: 405 Method Not Allowed includes Allow header
+    let r_405 = client
+        .post(format!("{gw_url}/json-ep"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_405.status(), 405);
+    let allow = r_405
+        .headers()
+        .get("allow")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert_eq!(allow, "GET, HEAD");
+
+    // 3f: HEAD falls back to GET route, preserves headers, suppresses body bytes
+    let r_head_json = client
+        .head(format!("{gw_url}/json-ep"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_head_json.status(), 200);
+    assert_eq!(
+        r_head_json.headers().get("content-type").and_then(|v| v.to_str().ok()),
+        Some("application/json")
+    );
+    let cl: usize = r_head_json
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    assert!(cl > 200, "HEAD on GET json route should preserve Content-Length (got {cl})");
+    assert!(r_head_json.bytes().await.unwrap().is_empty());
+
+    let r_head_noop = client
+        .head(format!("{gw_url}/noop-ep"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_head_noop.status(), 200);
+    assert_eq!(
+        r_head_noop.headers().get("x-upstream-keep").and_then(|v| v.to_str().ok()),
+        Some("kept")
+    );
+    assert!(r_head_noop.bytes().await.unwrap().is_empty());
+
+    // 3f: /__health properly JSON-escapes gateway name containing quotes and backslashes
+    let r_health = client
+        .get(format!("{gw_url}/__health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_health.status(), 200);
+    let health_json: Value = r_health.json().await.unwrap();
+    assert_eq!(health_json["status"], "ok");
+    assert_eq!(health_json["gateway"], r#"axle-"quoted"\test"#);
+
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn test_group3_in_flight_metric_recovers_on_client_disconnect() {
+    let upstream_url = spawn_mock_server(|_req| async move {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"slow":true}"#)))
+            .unwrap()
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  health_enabled: true
+  metrics_enabled: true
+endpoints:
+  - path: "/slow"
+    method: "GET"
+    timeout: "5s"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/slow"
+"#
+    );
+
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let gw_addr = gw_url.strip_prefix("http://").unwrap();
+
+    // Send 3 requests and drop TCP connections mid-flight
+    for _ in 0..3 {
+        let mut s = TcpStream::connect(gw_addr).await.unwrap();
+        let req = format!("GET /slow HTTP/1.1\r\nHost: {gw_addr}\r\nConnection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        drop(s);
+    }
+
+    // Wait briefly for server tasks to detect disconnect and drop handle_request futures
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+    let client = reqwest::Client::new();
+    let health: Value = client
+        .get(format!("{gw_url}/__health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        health["in_flight"], 0,
+        "in_flight gauge must return to 0 after mid-request client disconnects"
+    );
+
+    let metrics_text = client
+        .get(format!("{gw_url}/__metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        metrics_text.contains("axle_http_in_flight_requests 0"),
+        "metrics leaked in_flight:\n{metrics_text}"
+    );
+
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn test_group3_sighup_reloads_tls_cert_and_reports_restart_only_fields() {
+    let upstream_url = spawn_mock_server(|_req| async move {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+            .unwrap()
+    })
+    .await;
+
+    let cert_a = rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])
+        .unwrap();
+    let cert_b = rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])
+        .unwrap();
+
+    let tmp_dir = std::env::temp_dir();
+    let cert_path = tmp_dir.join(format!("axle_rot_cert_{}.pem", std::process::id()));
+    let key_path = tmp_dir.join(format!("axle_rot_key_{}.pem", std::process::id()));
+    std::fs::write(&cert_path, cert_a.cert.pem()).unwrap();
+    std::fs::write(&key_path, cert_a.key_pair.serialize_pem()).unwrap();
+
+    let make_yaml = |max_conns: usize, idle: &str| {
+        format!(
+            r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  max_connections: {max_conns}
+  idle_timeout: "{idle}"
+  tls:
+    cert_path: "{}"
+    key_path: "{}"
+endpoints:
+  - path: "/ok"
+    method: "GET"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/ok"
+"#,
+            cert_path.display(),
+            key_path.display()
+        )
+    };
+
+    let cfg1 = GatewayConfig::from_yaml_str(&make_yaml(100, "60s")).unwrap();
+    let state_holder = Arc::new(ArcSwap::from_pointee(GatewayState::from_config(&cfg1).unwrap()));
+    let initial_tls = build_tls_acceptor(cfg1.server.tls.as_ref().unwrap()).unwrap();
+    let tls_holder = Arc::new(ArcSwap::from_pointee(Some(initial_tls)));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+
+    let sh_srv = Arc::clone(&state_holder);
+    let th_srv = Arc::clone(&tls_holder);
+    tokio::spawn(async move {
+        let _ = axle::server::serve_with_listener_and_tls_holder(
+            listener,
+            sh_srv,
+            th_srv,
+            async move {
+                let _ = rx.await;
+            },
+        )
+        .await;
+    });
+
+    // Client trusting ONLY cert_a succeeds before rotation
+    let client_a = reqwest::Client::builder()
+        .add_root_certificate(reqwest::Certificate::from_pem(cert_a.cert.pem().as_bytes()).unwrap())
+        .tls_built_in_root_certs(false)
+        .build()
+        .unwrap();
+    let r1 = client_a
+        .get(format!("https://127.0.0.1:{}/ok", addr.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+
+    // Rotate cert on disk to cert_b and reload with changed restart-only server fields
+    std::fs::write(&cert_path, cert_b.cert.pem()).unwrap();
+    std::fs::write(&key_path, cert_b.key_pair.serialize_pem()).unwrap();
+    let cfg2 = GatewayConfig::from_yaml_str(&make_yaml(200, "30s")).unwrap();
+    let restart_only = axle::server::reload_state_from_config_with_tls(
+        &state_holder,
+        Some(&tls_holder),
+        &cfg2,
+    )
+    .unwrap();
+    assert!(restart_only.contains(&"server.max_connections"));
+    assert!(restart_only.contains(&"server.idle_timeout"));
+
+    // New client trusting ONLY cert_b must succeed; new client trusting ONLY cert_a must fail
+    let client_b = reqwest::Client::builder()
+        .add_root_certificate(reqwest::Certificate::from_pem(cert_b.cert.pem().as_bytes()).unwrap())
+        .tls_built_in_root_certs(false)
+        .build()
+        .unwrap();
+    let r2 = client_b
+        .get(format!("https://127.0.0.1:{}/ok", addr.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+
+    let fresh_client_a = reqwest::Client::builder()
+        .add_root_certificate(reqwest::Certificate::from_pem(cert_a.cert.pem().as_bytes()).unwrap())
+        .tls_built_in_root_certs(false)
+        .build()
+        .unwrap();
+    assert!(
+        fresh_client_a
+            .get(format!("https://127.0.0.1:{}/ok", addr.port()))
+            .send()
+            .await
+            .is_err(),
+        "new connection after TLS reload must present cert_b, not cert_a"
+    );
+
+    let _ = tx.send(());
+    let _ = std::fs::remove_file(&cert_path);
+    let _ = std::fs::remove_file(&key_path);
+}

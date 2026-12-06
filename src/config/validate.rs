@@ -228,6 +228,8 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
             ));
         }
 
+        let route_params = extract_route_params(&ep.path);
+
         for (b_idx, backend) in ep.backends.iter().enumerate() {
             let b_prefix = format!("{prefix}.backends[{b_idx}]");
 
@@ -250,6 +252,15 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
                     "{b_prefix}: url_pattern '{}' must start with '/'",
                     backend.url_pattern
                 ));
+            }
+
+            for param in extract_url_pattern_params(&backend.url_pattern) {
+                if param.is_empty() || !route_params.contains(&param) {
+                    errors.push(format!(
+                        "{b_prefix}: url_pattern '{}' references undeclared route parameter '{{{param}}}' (not in route '{}')",
+                        backend.url_pattern, ep.path
+                    ));
+                }
             }
 
             if let Some(m) = &backend.method {
@@ -330,6 +341,52 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
 
 fn is_valid_field_path(path: &str) -> bool {
     !path.is_empty() && path.split('.').all(|seg| !seg.is_empty())
+}
+
+/// Extract declared parameter names from a route path (supports `{name}` and `{*wildcard}`).
+fn extract_route_params(path: &str) -> HashSet<String> {
+    let mut params = HashSet::new();
+    let bytes = path.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            // Skip escaped literal `{{` in matchit route syntax
+            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                i += 2;
+                continue;
+            }
+            if let Some(end_rel) = path[i + 1..].find('}') {
+                let raw = path[i + 1..i + 1 + end_rel].trim();
+                let name = raw.strip_prefix('*').unwrap_or(raw).trim();
+                if !name.is_empty() {
+                    params.insert(name.to_string());
+                }
+                i = i + 1 + end_rel + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    params
+}
+
+/// Extract `{param}` placeholders referenced by a backend `url_pattern` (matching `CompiledUrlTemplate`).
+fn extract_url_pattern_params(pattern: &str) -> Vec<String> {
+    let mut params = Vec::new();
+    let bytes = pattern.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            if let Some(end_rel) = pattern[i + 1..].find('}') {
+                let name = pattern[i + 1..i + 1 + end_rel].trim().to_string();
+                params.push(name);
+                i = i + 1 + end_rel + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    params
 }
 
 fn validate_cors(prefix: &str, cors: &CorsConfig, errors: &mut Vec<String>) {
@@ -577,5 +634,35 @@ endpoints:
             .unwrap_err()
             .to_string();
         assert!(err.contains("identical to server.listen"), "got: {err}");
+    }
+
+    #[test]
+    fn rejects_undeclared_url_pattern_params() {
+        let yaml_bad = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - path: "/users/{id}"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/users/{user_id}"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_bad)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("undeclared route parameter '{user_id}'"), "got: {err}");
+
+        let yaml_ok = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - path: "/users/{id}/files/{*rest}"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/v2/{rest}?owner={id}"
+"#;
+        assert!(GatewayConfig::from_yaml_str(yaml_ok).is_ok());
     }
 }

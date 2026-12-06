@@ -68,9 +68,11 @@ kill -HUP $(pidof axle)
 ```
 
 - Axle membaca ulang, memvalidasi, dan mengompilasi konfigurasi baru.
+- Jika `server.tls` aktif, Axle juga memuat ulang file sertifikat & private key TLS dari disk lalu menukar `TlsAcceptor` secara atomic untuk koneksi baru (rotasi sertifikat tanpa downtime).
 - Jika valid, state aktif langsung ditukar secara atomic (`ArcSwap`) **tanpa memutus koneksi berjalan** dan tetap mempertahankan counter metrik (`axle_config_reloads_total` bertambah).
-- Jika file YAML baru error/tidak valid, Axle mencatat error di log dan **tetap memakai konfigurasi lama**.
-- Catatan: perubahan `server.listen` atau `server.tls` tetap membutuhkan restart proses karena socket listener sudah terikat saat startup.
+- Jika file YAML atau sertifikat TLS baru error/tidak valid, Axle mencatat error di log dan **tetap memakai konfigurasi serta sertifikat lama**.
+- Perubahan field `server.*` yang terikat saat startup (`listen`, `admin_listen`, `max_connections`, `header_read_timeout`, `tls_handshake_timeout`, `http2_keep_alive_interval`, `http2_keep_alive_timeout`, `idle_timeout`, `tcp_nodelay`, `shutdown_timeout`, atau mengaktifkan/menonaktifkan `tls`) tetap membutuhkan restart proses — Axle akan mencatat `WARN` berisi daftar field yang berubah.
+- State in-memory (rate limiter, circuit breaker, dan response cache) di-reset saat reload karena setiap endpoint dikompilasi ulang.
 
 ### Graceful Shutdown (`SIGINT` / `SIGTERM`)
 
@@ -187,7 +189,8 @@ Catatan perilaku:
 - Hanya berlaku pada response buffered (`output_encoding: json`, cached response, dll.). Streaming `no-op` dilewatkan apa adanya.
 - Otomatis melewati response yang sudah punya `Content-Encoding` atau bertipe biner (`image/*`, `video/*`, `audio/*`, `application/zip`, `application/gzip`, `application/octet-stream`).
 - Jika hasil kompresi tidak lebih kecil dari ukuran asli, payload asli yang dikirim.
-- Menambahkan header `Content-Encoding` dan `Vary: Accept-Encoding`.
+- Menambahkan `Vary: Accept-Encoding` pada setiap response yang memenuhi syarat kompresi (meski client tidak mengirim `Accept-Encoding` atau hasil kompresi tidak lebih kecil), dan menambahkan `Content-Encoding` bila terkompresi.
+- Pada mode `output_encoding: json`, header `Accept-Encoding` client tidak pernah diteruskan ke upstream agar backend selalu mengembalikan JSON mentah yang dapat di-parse/transformasi.
 
 ---
 
@@ -325,7 +328,7 @@ auth:
 | Field | Tipe | Default | Keterangan |
 | --- | --- | --- | --- |
 | `secret` | `string` | `null` | HMAC secret (wajib minimal 32 byte untuk `HS256`/`HS384`/`HS512`) atau Public Key PEM (untuk `RS*`/`ES*`). Mutually exclusive dengan `jwks_url`. Validasi JWT juga memeriksa claim `exp` dan `nbf` (not-before). |
-| `jwks_url` | `string` | `null` | URL endpoint JWKS (`http://` atau `https://`). Mendukung key RSA (`kty: RSA`) dan EC (`kty: EC`), lookup by `kid`, cache lock-free (`ArcSwap`), dan cooldown 5 detik anti-storm. Mutually exclusive dengan `secret`. |
+| `jwks_url` | `string` | `null` | URL endpoint JWKS (`http://` atau `https://`). Mendukung key RSA (`kty: RSA`) dan EC (`kty: EC`), lookup by `kid`, cache lock-free (`ArcSwap`), batas ukuran body 1 MiB, dan cooldown 5 detik anti-storm (termasuk saat JWKS outage, key stale tetap dilayani sambil retry dibatasi per cooldown). Mutually exclusive dengan `secret`. |
 | `jwks_refresh_interval` | `duration` | `"5m"` | Interval refresh cache JWKS. Harus `> 0`. |
 | `algorithm` | `string` | `"HS256"` | Algoritma JWT yang diizinkan: `HS256`, `HS384`, `HS512`, `RS256`, `RS384`, `RS512`, `ES256`, `ES384`. |
 | `header` | `string` | `"Authorization"` | Header sumber token (otomatis menghapus prefix `Bearer ` / `bearer ` jika ada). |
@@ -340,7 +343,7 @@ auth:
 | Field | Tipe | Wajib | Default / Inheritance | Keterangan |
 | --- | --- | --- | --- | --- |
 | `path` | `string` | **Ya** | — | Pattern URL route (harus diawali `/`). |
-| `method` | `string` | Tidak | `"GET"` | HTTP method: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`, atau `ANY`. Kombinasi `(method, path)` harus unik. |
+| `method` | `string` | Tidak | `"GET"` | HTTP method: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`, atau `ANY`. Kombinasi `(method, path)` harus unik. Request `HEAD` otomatis jatuh ke route `GET` yang cocok (mengirim header tanpa body), dan response `405 Method Not Allowed` menyertakan header `Allow`. |
 | `timeout` | `duration` | Tidak | Inherit `server.timeout` | Batas waktu eksekusi total endpoint (mencakup semua backend fan-out). |
 | `max_body_bytes` | `usize` | Tidak | Inherit `server.max_body_bytes` | Batas maksimum body request & response buffered untuk endpoint ini. |
 | `access_log` | `bool` | Tidak | Inherit `server.access_log` | Aktif/nonaktif structured access log khusus endpoint ini. |

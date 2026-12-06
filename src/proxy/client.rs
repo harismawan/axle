@@ -1,10 +1,12 @@
 use crate::config::ServerConfig;
 use bytes::Bytes;
+use http::header::{HeaderMap, HeaderName, CONNECTION};
 use http_body_util::Full;
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
+use smallvec::SmallVec;
 use std::sync::Once;
 
 pub type UpstreamClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
@@ -51,6 +53,34 @@ pub fn is_hop_by_hop_header(name: &str) -> bool {
             | "host"
             | "content-length"
     )
+}
+
+/// Extract custom hop-by-hop header names nominated via the `Connection` header (RFC 9110 §7.6.1).
+/// Standard connection control tokens (`keep-alive`, `close`, `upgrade`) are ignored here since
+/// they are handled explicitly by fixed hop-by-hop checks.
+pub fn parse_connection_headers(headers: &HeaderMap) -> SmallVec<[HeaderName; 4]> {
+    let mut nominated = SmallVec::new();
+    for val in headers.get_all(CONNECTION) {
+        let Ok(s) = val.to_str() else {
+            continue;
+        };
+        for token in s.split(',') {
+            let t = token.trim();
+            if t.is_empty()
+                || t.eq_ignore_ascii_case("keep-alive")
+                || t.eq_ignore_ascii_case("close")
+                || t.eq_ignore_ascii_case("upgrade")
+            {
+                continue;
+            }
+            if let Ok(hn) = HeaderName::from_bytes(t.as_bytes()) {
+                if !nominated.contains(&hn) {
+                    nominated.push(hn);
+                }
+            }
+        }
+    }
+    nominated
 }
 
 /// Client-supplied proxy forwarding headers that must never be forwarded verbatim upstream.

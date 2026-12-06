@@ -37,6 +37,22 @@ fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
         && haystack.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
 }
 
+/// Append `Vary: Accept-Encoding` if `Vary` does not already list `*` or `Accept-Encoding`.
+#[inline]
+pub fn ensure_vary_accept_encoding(resp_headers: &mut HeaderMap) {
+    for val in resp_headers.get_all(VARY) {
+        if let Ok(s) = val.to_str() {
+            for token in s.split(',') {
+                let t = token.trim();
+                if t == "*" || t.eq_ignore_ascii_case("accept-encoding") {
+                    return;
+                }
+            }
+        }
+    }
+    resp_headers.append(VARY, HeaderValue::from_static("Accept-Encoding"));
+}
+
 impl CompiledCompression {
     pub fn compile(cfg: &CompressionConfig) -> Self {
         Self {
@@ -136,16 +152,19 @@ impl CompiledCompression {
         resp_headers: &mut HeaderMap,
         body: Bytes,
     ) -> Bytes {
-        let Some(enc) = self.negotiate(req_headers) else {
-            return body;
-        };
         if !self.should_compress(body.len(), resp_headers) {
             return body;
         }
+        // Always advertise Vary: Accept-Encoding when response is eligible for compression,
+        // even if the client did not send Accept-Encoding or compressed output was not smaller.
+        ensure_vary_accept_encoding(resp_headers);
+
+        let Some(enc) = self.negotiate(req_headers) else {
+            return body;
+        };
 
         if let Some(out) = self.compress_bytes(enc, &body) {
             resp_headers.insert(CONTENT_ENCODING, enc.header_value());
-            resp_headers.append(VARY, HeaderValue::from_static("Accept-Encoding"));
             out
         } else {
             body
@@ -185,4 +204,44 @@ fn compress_brotli(input: &[u8]) -> std::io::Result<Vec<u8>> {
     writer.write_all(input)?;
     drop(writer);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vary_accept_encoding_added_when_eligible_even_without_compression() {
+        let comp = CompiledCompression {
+            enabled: true,
+            min_bytes: 64,
+            gzip: true,
+            brotli: true,
+        };
+
+        // Eligible body, no Accept-Encoding from client -> uncompressed, but Vary: Accept-Encoding set
+        let req_hdrs = HeaderMap::new();
+        let mut resp_hdrs = HeaderMap::new();
+        resp_hdrs.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let body = Bytes::from(vec![b'a'; 128]);
+        let out = comp.compress_body(&req_hdrs, &mut resp_hdrs, body.clone());
+        assert_eq!(out, body);
+        assert!(resp_hdrs.get(CONTENT_ENCODING).is_none());
+        let vary_vals: Vec<&str> = resp_hdrs
+            .get_all(VARY)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(vary_vals, vec!["Accept-Encoding"]);
+
+        // Calling ensure_vary_accept_encoding again does not duplicate the header
+        ensure_vary_accept_encoding(&mut resp_hdrs);
+        assert_eq!(resp_hdrs.get_all(VARY).iter().count(), 1);
+
+        // Below min_bytes -> not eligible -> no Vary header added
+        let mut small_hdrs = HeaderMap::new();
+        small_hdrs.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let _ = comp.compress_body(&req_hdrs, &mut small_hdrs, Bytes::from_static(b"tiny"));
+        assert!(small_hdrs.get(VARY).is_none());
+    }
 }

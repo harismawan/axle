@@ -1,7 +1,9 @@
 use crate::config::compiled::CompiledEndpoint;
 use crate::metrics::Metrics;
 use crate::proxy::aggregate::{read_limited_body, BackendCallError};
-use crate::proxy::client::{is_forwarding_header, is_hop_by_hop_header, UpstreamClient};
+use crate::proxy::client::{
+    is_forwarding_header, is_hop_by_hop_header, parse_connection_headers, UpstreamClient,
+};
 use crate::proxy::{full_body, ProxyBody};
 use bytes::Bytes;
 use http::header::{HeaderMap, HeaderName, HeaderValue, CONNECTION, CONTENT_TYPE, UPGRADE};
@@ -43,6 +45,12 @@ pub fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
 
 #[inline]
 fn strip_hop_by_hop_in_place(headers: &mut HeaderMap, preserve_ws: bool) {
+    // Strip headers dynamically nominated in `Connection` before removing `Connection` itself
+    let nominated = parse_connection_headers(headers);
+    for hn in &nominated {
+        headers.remove(hn);
+    }
+
     // Fast fixed-list removal without scanning/cloning the entire HeaderMap
     const HOP_HEADERS: &[&str] = &[
         "keep-alive",
@@ -127,6 +135,11 @@ pub async fn execute_passthrough(
         1
     };
     let scan_req_headers = is_ws || !endpoint.input_headers.is_none();
+    let conn_nominated = if scan_req_headers {
+        parse_connection_headers(req_headers)
+    } else {
+        smallvec::SmallVec::new()
+    };
     let claim_headers = endpoint.claim_header_names();
 
     let mut last_err = None;
@@ -185,6 +198,7 @@ pub async fn execute_passthrough(
                 }
                 if !is_hop_by_hop_header(lower)
                     && !is_forwarding_header(lower)
+                    && !conn_nominated.iter().any(|h| h == name)
                     && endpoint.input_headers.allows(name)
                 {
                     out_hdrs.append(name.clone(), value.clone());
