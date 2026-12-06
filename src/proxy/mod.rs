@@ -25,7 +25,7 @@ use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tracing::info;
 use uuid::Uuid;
 
@@ -501,6 +501,9 @@ async fn dispatch_request(
 
     let endpoint = matched.endpoint;
     let matched_ep = Some(Arc::clone(endpoint));
+    // Capture a single shared endpoint deadline before auth/body read so backend calls
+    // clamp strictly to the remaining budget and always record breaker failures before any outer timeout.
+    let endpoint_deadline = tokio::time::Instant::now() + endpoint.timeout;
 
     // 2. Validate route parameters against path traversal and unsafe encodings
     for &(name, val) in &matched.params {
@@ -595,14 +598,14 @@ async fn dispatch_request(
         state.metrics.inc_cache_miss();
     }
 
-    // 7. Read incoming body with effective per-endpoint max_body_bytes and timeout limits
+    // 7. Read incoming body with effective per-endpoint max_body_bytes and remaining endpoint deadline
     // Fast path: skip async frame polling completely for bodyless GET/HEAD requests
     let max_body = endpoint.max_body_bytes;
     let req_body = if client_upgrade.is_some() || incoming_body.is_end_stream() {
         Bytes::new()
     } else {
-        match tokio::time::timeout(
-            endpoint.timeout,
+        match tokio::time::timeout_at(
+            endpoint_deadline,
             read_incoming_body(incoming_body, max_body),
         )
         .await
@@ -626,7 +629,10 @@ async fn dispatch_request(
     // 8. Build gateway-controlled forwarding headers
     let forwarding_headers = build_forwarding_headers(state, parts, peer_ip, client_ip, is_tls);
 
-    // 9. Execute backend proxy under endpoint timeout
+    // 9. Execute backend proxy bounded by endpoint_deadline.
+    // Inner backend attempts clamp strictly to `endpoint_deadline` so they fire first and
+    // record circuit breaker failures deterministically; the outer deadline carries a small
+    // safety-net margin so it never races with the inner timer on the same tick.
     enum ExecOutput {
         Buffered {
             status: StatusCode,
@@ -641,7 +647,8 @@ async fn dispatch_request(
         },
     }
 
-    let exec_result = tokio::time::timeout(endpoint.timeout, async {
+    let outer_safety_deadline = endpoint_deadline + Duration::from_millis(50);
+    let exec_result = tokio::time::timeout_at(outer_safety_deadline, async {
         match endpoint.output_encoding {
             OutputEncoding::NoOp => {
                 let res = execute_passthrough(
@@ -658,6 +665,7 @@ async fn dispatch_request(
                     client_upgrade,
                     is_cacheable,
                     max_body,
+                    endpoint_deadline,
                 )
                 .await?;
                 match res.body {
@@ -690,6 +698,7 @@ async fn dispatch_request(
                     filtered_query.as_deref(),
                     &req_body,
                     max_body,
+                    endpoint_deadline,
                 )
                 .await?;
                 let mut headers = HeaderMap::with_capacity(endpoint.response_headers.len() + 3);

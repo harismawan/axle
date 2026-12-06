@@ -1,6 +1,7 @@
 use crate::config::{GatewayConfig, TlsConfig};
 use crate::proxy::{handle_request, GatewayState};
 use arc_swap::ArcSwap;
+use hyper::body::{Body, Frame, SizeHint};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
@@ -9,8 +10,10 @@ use std::future::Future;
 use std::io::BufReader;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Once};
+use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
@@ -67,12 +70,63 @@ struct RequestActivityGuard {
     activity: Arc<ConnActivity>,
 }
 
-impl Drop for RequestActivityGuard {
-    fn drop(&mut self) {
+impl RequestActivityGuard {
+    #[inline]
+    fn touch(&self) {
         self.activity
             .last_activity_ms
             .store(self.activity.now_ms(), Ordering::Release);
+    }
+}
+
+impl Drop for RequestActivityGuard {
+    fn drop(&mut self) {
+        self.touch();
         self.activity.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Zero-Box response body wrapper that keeps `RequestActivityGuard` alive (and refreshes
+/// `last_activity_ms` on every yielded frame) until the response body finishes or is dropped.
+struct TrackedBody<B> {
+    inner: B,
+    guard: Option<RequestActivityGuard>,
+}
+
+impl<B: Body + Unpin> Body for TrackedBody<B> {
+    type Data = B::Data;
+    type Error = B::Error;
+
+    #[inline]
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        let poll = Pin::new(&mut this.inner).poll_frame(cx);
+        match &poll {
+            Poll::Ready(Some(Ok(_))) => {
+                if let Some(g) = &this.guard {
+                    g.touch();
+                }
+            }
+            Poll::Ready(None) | Poll::Ready(Some(Err(_))) => {
+                // End-of-stream or stream error: release in-flight counter immediately
+                this.guard.take();
+            }
+            Poll::Pending => {}
+        }
+        poll
+    }
+
+    #[inline]
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
     }
 }
 
@@ -101,8 +155,24 @@ async fn serve_connection_bounded<I>(
         let st = holder.load_full();
         let guard = svc_activity.begin_request();
         async move {
-            let _guard = guard;
-            handle_request(st, req, peer_addr, is_tls).await
+            let resp = match handle_request(st, req, peer_addr, is_tls).await {
+                Ok(r) => r,
+                Err(never) => match never {},
+            };
+            let (parts, body) = resp.into_parts();
+            let body_guard = if body.is_end_stream() {
+                drop(guard);
+                None
+            } else {
+                Some(guard)
+            };
+            Ok::<_, std::convert::Infallible>(http::Response::from_parts(
+                parts,
+                TrackedBody {
+                    inner: body,
+                    guard: body_guard,
+                },
+            ))
         }
     });
 

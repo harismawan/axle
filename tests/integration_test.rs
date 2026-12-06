@@ -2867,3 +2867,216 @@ endpoints:
 
     let _ = shutdown.send(());
 }
+
+/// Regression test for Blocker 1: long-lived streaming responses (SSE / large download / gRPC)
+/// lasting longer than `server.idle_timeout + IDLE_GRACEFUL_DRAIN_CAP` must NOT be cut off.
+#[tokio::test]
+async fn test_regression_sse_stream_exceeding_idle_timeout() {
+    // Raw HTTP/1.1 chunked SSE upstream emitting 10 events spaced 300ms apart (~3.0s total).
+    // With server.idle_timeout = 200ms, the old code fired graceful_shutdown at 200ms and
+    // forcibly aborted the connection at ~2.2s (losing the final events).
+    let sse_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sse_addr = sse_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = sse_listener.accept().await {
+            tokio::spawn(async move {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let head = "HTTP/1.1 200 OK\r\n\
+                            Content-Type: text/event-stream\r\n\
+                            Cache-Control: no-cache\r\n\
+                            Transfer-Encoding: chunked\r\n\r\n";
+                if sock.write_all(head.as_bytes()).await.is_err() {
+                    return;
+                }
+                for i in 1..=10 {
+                    let event = format!("data: event-{i}\n\n");
+                    let chunk = format!("{:x}\r\n{event}\r\n", event.len());
+                    if sock.write_all(chunk.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    if i < 10 {
+                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    }
+                }
+                let _ = sock.write_all(b"0\r\n\r\n").await;
+            });
+        }
+    });
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  idle_timeout: "200ms"
+  header_read_timeout: "2s"
+endpoints:
+  - path: "/sse"
+    method: "GET"
+    timeout: "10s"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["http://{sse_addr}"]
+        url_pattern: "/events"
+"#
+    );
+
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let client = reqwest::Client::new();
+    let resp = client.get(format!("{gw_url}/sse")).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let full_text = resp
+        .text()
+        .await
+        .expect("SSE stream must complete cleanly without premature EOF");
+    for i in 1..=10 {
+        let expected = format!("data: event-{i}\n\n");
+        assert!(
+            full_text.contains(&expected),
+            "missing event {i} in SSE stream; got:\n{full_text}"
+        );
+    }
+
+    let _ = shutdown.send(());
+}
+
+/// Send a POST request whose body is delayed by `body_delay` after headers, returning HTTP status.
+async fn raw_slow_post_status(
+    gw_addr: &str,
+    path: &str,
+    body: &[u8],
+    body_delay: std::time::Duration,
+) -> u16 {
+    let mut stream = TcpStream::connect(gw_addr).await.unwrap();
+    let head = format!(
+        "POST {path} HTTP/1.1\r\n\
+         Host: {gw_addr}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    tokio::time::sleep(body_delay).await;
+    stream.write_all(body).await.unwrap();
+
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).await.unwrap();
+    let text = String::from_utf8_lossy(&resp);
+    text.lines()
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0)
+}
+
+/// Regression test for Issue 2: slow POST body upload (~250ms delay) followed by a hanging
+/// backend must still deterministically trip the circuit breaker (no outer-vs-inner timer race)
+/// for both no-op passthrough and multi-backend JSON fan-out.
+#[tokio::test]
+async fn test_regression_slow_post_upload_still_trips_breaker_on_hanging_backend() {
+    let hang_hits_noop = Arc::new(AtomicUsize::new(0));
+    let hang_hits_agg = Arc::new(AtomicUsize::new(0));
+
+    let hn = Arc::clone(&hang_hits_noop);
+    let ha = Arc::clone(&hang_hits_agg);
+    let upstream_url = spawn_mock_server(move |req| {
+        let hn = Arc::clone(&hn);
+        let ha = Arc::clone(&ha);
+        async move {
+            match req.uri().path() {
+                "/fast" => Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from_static(b"{\"fast\":true}")))
+                    .unwrap(),
+                "/hang-noop" => {
+                    hn.fetch_add(1, Ordering::Relaxed);
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .body(Full::new(Bytes::new()))
+                        .unwrap()
+                }
+                _ => {
+                    ha.fetch_add(1, Ordering::Relaxed);
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Full::new(Bytes::from_static(b"{}")))
+                        .unwrap()
+                }
+            }
+        }
+    })
+    .await;
+
+    // backend.timeout defaults to endpoint.timeout (500ms); client delays POST body by 250ms,
+    // leaving 250ms for the hanging backend.
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+endpoints:
+  - path: "/slow-post-noop"
+    method: "POST"
+    timeout: "500ms"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/hang-noop"
+        circuit_breaker:
+          max_errors: 2
+          timeout: "5s"
+  - path: "/slow-post-fanout"
+    method: "POST"
+    timeout: "500ms"
+    output_encoding: "json"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/fast"
+        group: "fast"
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/hang-agg"
+        group: "slow"
+        circuit_breaker:
+          max_errors: 2
+          timeout: "5s"
+"#
+    );
+
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let gw_addr = gw_url.strip_prefix("http://").unwrap();
+    let body = br#"{"x":1234}"#;
+    let delay = std::time::Duration::from_millis(250);
+
+    // (a) no-op endpoint: 2 slow-POST timeouts must open breaker -> 3rd returns 503 immediately
+    assert_eq!(raw_slow_post_status(gw_addr, "/slow-post-noop", body, delay).await, 504);
+    assert_eq!(raw_slow_post_status(gw_addr, "/slow-post-noop", body, delay).await, 504);
+    assert_eq!(hang_hits_noop.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        raw_slow_post_status(gw_addr, "/slow-post-noop", body, std::time::Duration::ZERO).await,
+        503,
+        "no-op breaker must be OPEN after 2 slow-POST hanging backend timeouts"
+    );
+    assert_eq!(hang_hits_noop.load(Ordering::Relaxed), 2);
+
+    // (b) multi-backend JSON fan-out: 2 slow-POST timeouts must open hanging backend's breaker -> 3rd returns 503
+    assert_eq!(raw_slow_post_status(gw_addr, "/slow-post-fanout", body, delay).await, 504);
+    assert_eq!(raw_slow_post_status(gw_addr, "/slow-post-fanout", body, delay).await, 504);
+    assert_eq!(hang_hits_agg.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        raw_slow_post_status(gw_addr, "/slow-post-fanout", body, std::time::Duration::ZERO).await,
+        503,
+        "fan-out breaker must be OPEN after 2 slow-POST hanging backend timeouts"
+    );
+    assert_eq!(hang_hits_agg.load(Ordering::Relaxed), 2);
+
+    let _ = shutdown.send(());
+}

@@ -57,6 +57,7 @@ pub async fn execute_aggregate(
     filtered_query: Option<&str>,
     req_body: &Bytes,
     max_body_bytes: usize,
+    endpoint_deadline: tokio::time::Instant,
 ) -> Result<AggregatedResponse, BackendCallError> {
     // Single-backend fast path: direct `.await` avoids `join_all` Vec/state-machine allocation
     if endpoint.backends.len() == 1 {
@@ -77,7 +78,7 @@ pub async fn execute_aggregate(
                 filtered_query,
                 req_body,
                 max_body_bytes,
-                true,
+                endpoint_deadline,
             )
             .await;
 
@@ -125,7 +126,7 @@ pub async fn execute_aggregate(
             filtered_query,
             req_body,
             max_body_bytes,
-            true,
+            endpoint_deadline,
         )
         .await;
 
@@ -176,7 +177,7 @@ pub async fn execute_aggregate(
             filtered_query,
             req_body,
             max_body_bytes,
-            false,
+            endpoint_deadline,
         )
     });
 
@@ -261,7 +262,7 @@ async fn call_and_transform_backend(
     filtered_query: Option<&str>,
     req_body: &Bytes,
     max_body_bytes: usize,
-    is_single_backend: bool,
+    endpoint_deadline: tokio::time::Instant,
 ) -> Result<(StatusCode, Value, usize, HeaderMap), BackendCallError> {
     let (status, body_bytes, upstream_hdrs) = call_backend_raw(
         client,
@@ -276,7 +277,7 @@ async fn call_and_transform_backend(
         filtered_query,
         req_body,
         max_body_bytes,
-        is_single_backend,
+        endpoint_deadline,
     )
     .await?;
 
@@ -308,8 +309,17 @@ async fn call_backend_raw(
     filtered_query: Option<&str>,
     req_body: &Bytes,
     max_body_bytes: usize,
-    is_single_backend: bool,
+    endpoint_deadline: tokio::time::Instant,
 ) -> Result<(StatusCode, Bytes, HeaderMap), BackendCallError> {
+    // If pre-upstream work (auth/body read) already exhausted the endpoint budget,
+    // fail without acquiring or blaming the backend's circuit breaker.
+    if tokio::time::Instant::now() >= endpoint_deadline {
+        return Err(BackendCallError {
+            status: StatusCode::GATEWAY_TIMEOUT,
+            message: "endpoint timeout exceeded".into(),
+        });
+    }
+
     let mut cb_permit = if let Some(cb) = &backend.circuit_breaker {
         match cb.acquire() {
             Some(p) => Some(p),
@@ -338,12 +348,6 @@ async fn call_backend_raw(
     } else {
         1
     };
-    // Always enforce per-attempt timeout when a circuit breaker is configured so hanging
-    // upstreams reliably trip the breaker before an outer timeout cancels the task.
-    let need_inner_timeout = backend.circuit_breaker.is_some()
-        || !is_single_backend
-        || max_attempts > 1
-        || backend.timeout < endpoint.timeout;
     let scan_req_headers = !endpoint.input_headers.is_none();
     let claim_headers = endpoint.claim_header_names();
 
@@ -351,13 +355,32 @@ async fn call_backend_raw(
 
     for attempt in 0..max_attempts {
         if attempt > 0 {
-            metrics.backend_retries.fetch_add(1, Ordering::Relaxed);
+            let now = tokio::time::Instant::now();
+            if now >= endpoint_deadline {
+                break;
+            }
             if !backend.retry_backoff.is_zero() {
                 let shift = (attempt - 1).min(5);
                 let delay = backend.retry_backoff.saturating_mul(1u32 << shift);
+                if now + delay >= endpoint_deadline {
+                    break;
+                }
+                metrics.backend_retries.fetch_add(1, Ordering::Relaxed);
                 tokio::time::sleep(delay).await;
+            } else {
+                metrics.backend_retries.fetch_add(1, Ordering::Relaxed);
             }
         }
+
+        let attempt_start = tokio::time::Instant::now();
+        if attempt_start >= endpoint_deadline {
+            last_err = Some(BackendCallError {
+                status: StatusCode::GATEWAY_TIMEOUT,
+                message: "upstream request timed out".into(),
+            });
+            break;
+        }
+        let attempt_deadline = (attempt_start + backend.timeout).min(endpoint_deadline);
 
         let target_uri = backend
             .resolve_uri(start_host_idx, attempt, params, filtered_query)
@@ -411,8 +434,8 @@ async fn call_backend_raw(
 
         metrics.inc_backend_request();
 
-        let resp_res = if need_inner_timeout {
-            match tokio::time::timeout(backend.timeout, client.request(upstream_req)).await {
+        let resp_res =
+            match tokio::time::timeout_at(attempt_deadline, client.request(upstream_req)).await {
                 Ok(r) => r.map_err(|e| {
                     (
                         StatusCode::BAD_GATEWAY,
@@ -423,15 +446,7 @@ async fn call_backend_raw(
                     StatusCode::GATEWAY_TIMEOUT,
                     "upstream request timed out".into(),
                 )),
-            }
-        } else {
-            client.request(upstream_req).await.map_err(|e| {
-                (
-                    StatusCode::BAD_GATEWAY,
-                    format!("upstream request failed: {e}"),
-                )
-            })
-        };
+            };
 
         let resp = match resp_res {
             Ok(r) => r,
@@ -464,38 +479,25 @@ async fn call_backend_raw(
         }
 
         let (resp_parts, resp_body) = resp.into_parts();
-        let body_res = if need_inner_timeout {
-            match tokio::time::timeout(
-                backend.timeout,
-                read_limited_body(resp_body, max_body_bytes),
-            )
-            .await
-            {
-                Ok(Ok(b)) => Ok(b),
-                Ok(Err(BodyReadError::TooLarge)) => {
-                    // Local max_body_bytes limit is not an upstream outage: do not retry or trip breaker.
-                    if let Some(permit) = cb_permit.take() {
-                        permit.disarm_non_failure();
-                    }
-                    return Err(BodyReadError::TooLarge.into_call_error());
+        let body_res = match tokio::time::timeout_at(
+            attempt_deadline,
+            read_limited_body(resp_body, max_body_bytes),
+        )
+        .await
+        {
+            Ok(Ok(b)) => Ok(b),
+            Ok(Err(BodyReadError::TooLarge)) => {
+                // Local max_body_bytes limit is not an upstream outage: do not retry or trip breaker.
+                if let Some(permit) = cb_permit.take() {
+                    permit.disarm_non_failure();
                 }
-                Ok(Err(err @ BodyReadError::Io(_))) => Err(err.into_call_error()),
-                Err(_) => Err(BackendCallError {
-                    status: StatusCode::GATEWAY_TIMEOUT,
-                    message: "upstream body read timed out".into(),
-                }),
+                return Err(BodyReadError::TooLarge.into_call_error());
             }
-        } else {
-            match read_limited_body(resp_body, max_body_bytes).await {
-                Ok(b) => Ok(b),
-                Err(BodyReadError::TooLarge) => {
-                    if let Some(permit) = cb_permit.take() {
-                        permit.disarm_non_failure();
-                    }
-                    return Err(BodyReadError::TooLarge.into_call_error());
-                }
-                Err(err @ BodyReadError::Io(_)) => Err(err.into_call_error()),
-            }
+            Ok(Err(err @ BodyReadError::Io(_))) => Err(err.into_call_error()),
+            Err(_) => Err(BackendCallError {
+                status: StatusCode::GATEWAY_TIMEOUT,
+                message: "upstream body read timed out".into(),
+            }),
         };
 
         let body_bytes = match body_res {
