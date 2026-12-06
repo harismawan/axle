@@ -275,6 +275,18 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
                         "{b_prefix}.discovery.refresh_interval must be > 0"
                     ));
                 }
+                if scheme_lower == "https"
+                    && backend
+                        .tls
+                        .as_ref()
+                        .is_none_or(|t| !t.insecure_skip_verify && t.server_name.is_none())
+                    && rustls::pki_types::ServerName::try_from(dns.to_string()).is_err()
+                {
+                    errors.push(format!(
+                        "{b_prefix}.discovery.dns '{}' is not a valid TLS server_name for scheme 'https'",
+                        disc.dns
+                    ));
+                }
             }
 
             for host in &backend.hosts {
@@ -464,6 +476,13 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
                     errors.push(format!(
                         "{b_prefix}.outlier_detection.max_ejection_time must be >= base_ejection_time"
                     ));
+                }
+                if let Some(decay) = od.ejection_decay {
+                    if decay.is_zero() {
+                        errors.push(format!(
+                            "{b_prefix}.outlier_detection.ejection_decay must be > 0"
+                        ));
+                    }
                 }
             }
         }

@@ -100,7 +100,7 @@ See [USAGE.md](./USAGE.md) for the complete reference of every configuration opt
 | `endpoints[].cache_ttl` | Optional stateless in-memory TTL cache for `GET`/`HEAD` |
 | `endpoints[].auth` / `rate_limit` | Per-endpoint overrides (supports `disabled: true` to bypass global defaults) |
 | `backends[].hosts` | Upstream base URLs (`http://` or `https://`), round-robin load balanced (mutually exclusive with `discovery`) |
-| `backends[].discovery` | DNS-based A/AAAA host discovery (`dns`, `port`, `scheme`, `refresh_interval`); swaps hosts lock-free via `ArcSwap`, keeps last good set on failure, returns `503` if initial resolution fails, and works with `health_check`/`outlier_detection` |
+| `backends[].discovery` | DNS-based A/AAAA host discovery (`dns`, `port`, `scheme`, `refresh_interval`); swaps hosts lock-free via `ArcSwap`, keeps last good set on failure, returns `503` if initial resolution fails, defaults TLS `server_name` to `discovery.dns` when `scheme: https`, and works with `health_check`/`outlier_detection` |
 | `backends[].url_pattern` | Upstream path/query template with `{param}` substitution |
 | `backends[].retries` / `retry_backoff` | Retry & failover count across `hosts` with exponential backoff |
 | `backends[].group` | Nest backend JSON under a top-level key |
@@ -115,7 +115,7 @@ See [USAGE.md](./USAGE.md) for the complete reference of every configuration opt
 | `backends[].tls` | Optional per-backend upstream TLS / mTLS (`ca_file`, `client_cert_file`, `client_key_file`, `server_name`, `insecure_skip_verify`) |
 | `backends[].host_header` / `preserve_host` | Override upstream `Host` header with a fixed value or forward the client's `Host` (mutually exclusive; default derives `Host` from upstream URL) |
 | `backends[].health_check` | Active background HTTP health probing per host (`path`, `interval`, `timeout`, `healthy_threshold`, `unhealthy_threshold`, `expected_status`); exposed via `axle_backend_host_healthy` in `/__metrics` |
-| `backends[].outlier_detection` | Passive host ejection on consecutive connect/timeout/5xx errors (`consecutive_failures`, `base_ejection_time`, `max_ejection_time`) with exponential backoff; fails open if all hosts are unhealthy |
+| `backends[].outlier_detection` | Passive host ejection on consecutive connect/timeout/5xx errors (`consecutive_failures`, `base_ejection_time`, `max_ejection_time`, optional `ejection_decay`) with exponential backoff and gradual decay; fails open if all hosts are unhealthy |
 
 ## Tests & Local Benchmark
 

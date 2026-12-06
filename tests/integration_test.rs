@@ -5361,3 +5361,332 @@ endpoints:
 
     let _ = shutdown.send(());
 }
+
+#[tokio::test]
+async fn test_review_client_aborted_upload_does_not_trip_breaker_or_outlier() {
+    use http_body_util::BodyExt as _;
+
+    let upstream_url = spawn_mock_server(|req| async move {
+        let mut body = req.into_body();
+        let mut total = 0usize;
+        while let Some(frame_res) = body.frame().await {
+            match frame_res {
+                Ok(frame) => {
+                    if let Some(d) = frame.data_ref() {
+                        total += d.len();
+                    }
+                }
+                Err(_) => {
+                    return Response::builder()
+                        .status(StatusCode::BAD_REQUEST)
+                        .body(Full::new(Bytes::from_static(b"client-aborted")))
+                        .unwrap();
+                }
+            }
+        }
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(format!(r#"{{"bytes":{total}}}"#))))
+            .unwrap()
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  metrics_enabled: true
+endpoints:
+  - path: "/upload"
+    method: "POST"
+    timeout: "3s"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/upload"
+        circuit_breaker:
+          max_errors: 2
+          timeout: "10s"
+        outlier_detection:
+          consecutive_failures: 2
+          base_ejection_time: "10s"
+          max_ejection_time: "30s"
+"#
+    );
+
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let gw_addr = gw_url.strip_prefix("http://").unwrap();
+
+    // Send 3 aborted uploads: Content-Length: 100, only 10 bytes sent, then shutdown write side.
+    for i in 0..3 {
+        let mut sock = TcpStream::connect(gw_addr).await.unwrap();
+        let partial = format!(
+            "POST /upload HTTP/1.1\r\nHost: {gw_addr}\r\nContent-Length: 100\r\nConnection: close\r\n\r\n0123456789"
+        );
+        sock.write_all(partial.as_bytes()).await.unwrap();
+        sock.shutdown().await.unwrap();
+
+        let mut buf = Vec::new();
+        sock.read_to_end(&mut buf).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&buf);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 400 "),
+            "aborted upload #{i} must return 400 (not 502/503), got: {resp_str}"
+        );
+    }
+
+    // Normal upload right after must return 200 (breaker NOT open, host NOT ejected)
+    let client = reqwest::Client::new();
+    let ok_resp = client
+        .post(format!("{gw_url}/upload"))
+        .body("hello-world")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        ok_resp.status(),
+        200,
+        "client-aborted uploads must not open circuit breaker"
+    );
+    let ok_json: Value = ok_resp.json().await.unwrap();
+    assert_eq!(ok_json["bytes"], 11);
+
+    let metrics = client
+        .get(format!("{gw_url}/__metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        metrics.contains("axle_backend_errors_total 0"),
+        "client-aborted uploads must not increment backend_errors:\n{metrics}"
+    );
+    assert!(
+        metrics.contains("axle_circuit_open_total 0"),
+        "client-aborted uploads must not open circuit breaker:\n{metrics}"
+    );
+    assert!(
+        metrics.contains(&format!(
+            "axle_backend_host_healthy{{endpoint=\"POST /upload\",backend=\"0\",host=\"{upstream_url}\"}} 1"
+        )),
+        "client-aborted uploads must not eject host:\n{metrics}"
+    );
+
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn test_review_health_probes_run_concurrently_not_sequentially() {
+    let spawn_hanging = || async {
+        spawn_mock_server(|_req| async move {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(Full::new(Bytes::new()))
+                .unwrap()
+        })
+        .await
+    };
+    let h1 = spawn_hanging().await;
+    let h2 = spawn_hanging().await;
+    let h3 = spawn_hanging().await;
+
+    let fast_probes = Arc::new(AtomicUsize::new(0));
+    let fp = Arc::clone(&fast_probes);
+    let fast = spawn_mock_server(move |_req| {
+        let fp = Arc::clone(&fp);
+        async move {
+            fp.fetch_add(1, Ordering::Relaxed);
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+                .unwrap()
+        }
+    })
+    .await;
+
+    // 3 hanging hosts (timeout=180ms each) + 1 fast host; unhealthy_threshold=2, interval=100ms.
+    // Sequentially, 2 probe rounds would take >= 2 * (3 * 180ms) = 1080ms.
+    // Concurrently, 2 probe rounds complete in ~360ms (< 650ms).
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  metrics_enabled: true
+endpoints:
+  - path: "/pool"
+    method: "GET"
+    backends:
+      - hosts: ["{h1}", "{h2}", "{h3}", "{fast}"]
+        url_pattern: "/data"
+        health_check:
+          path: "/health"
+          interval: "100ms"
+          timeout: "180ms"
+          healthy_threshold: 1
+          unhealthy_threshold: 2
+          expected_status: 200
+"#
+    );
+
+    let t0 = std::time::Instant::now();
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let client = reqwest::Client::new();
+
+    // Poll until all 3 hanging hosts are marked unhealthy (0)
+    let mut all_marked = false;
+    while t0.elapsed() < std::time::Duration::from_millis(700) {
+        let m = client
+            .get(format!("{gw_url}/__metrics"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let h1_down = m.contains(&format!("host=\"{h1}\"}} 0"));
+        let h2_down = m.contains(&format!("host=\"{h2}\"}} 0"));
+        let h3_down = m.contains(&format!("host=\"{h3}\"}} 0"));
+        let fast_up = m.contains(&format!("host=\"{fast}\"}} 1"));
+        if h1_down && h2_down && h3_down && fast_up {
+            all_marked = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+
+    assert!(
+        all_marked,
+        "concurrent probes must mark all 3 hanging hosts unhealthy within 700ms (elapsed={:?})",
+        t0.elapsed()
+    );
+    assert!(
+        fast_probes.load(Ordering::Relaxed) >= 2,
+        "fast host must be probed promptly without waiting behind hanging hosts"
+    );
+
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn test_review_https_discovery_defaults_tls_server_name_to_dns() {
+    use hyper_util::rt::TokioIo;
+    use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair};
+    use tokio_rustls::TlsAcceptor;
+
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    // Generate CA + server cert whose SAN is ONLY "localhost" (NOT 127.0.0.1 or ::1!)
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let mut ca_dn = DistinguishedName::new();
+    ca_dn.push(DnType::CommonName, "Axle Disc CA");
+    ca_params.distinguished_name = ca_dn;
+    let ca_key = KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+    let srv_params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    let srv_key = KeyPair::generate().unwrap();
+    let srv_cert = srv_params.signed_by(&srv_key, &ca_cert, &ca_key).unwrap();
+
+    let tmp_dir = std::env::temp_dir();
+    let ca_path = tmp_dir.join(format!("axle_disc_https_ca_{}.pem", std::process::id()));
+    std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+
+    let mut srv_cfg = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![srv_cert.der().clone()],
+            rustls::pki_types::PrivateKeyDer::try_from(srv_key.serialize_der()).unwrap(),
+        )
+        .unwrap();
+    srv_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(srv_cfg));
+
+    // Bind on 127.0.0.1:<port> AND (if available) [::1]:<same_port> so `localhost` resolves cleanly on IPv4/IPv6
+    let v4_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = v4_listener.local_addr().unwrap().port();
+    let v6_listener = TcpListener::bind(format!("[::1]:{port}")).await.ok();
+
+    let spawn_accept = |listener: TcpListener, acc: TlsAcceptor| {
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let acc = acc.clone();
+                tokio::spawn(async move {
+                    let Ok(tls_stream) = acc.accept(stream).await else {
+                        return;
+                    };
+                    let io = TokioIo::new(tls_stream);
+                    let svc = hyper::service::service_fn(|_req| async {
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CONTENT_TYPE, "application/json")
+                                .body(Full::new(Bytes::from_static(br#"{"https_disc":"ok"}"#)))
+                                .unwrap(),
+                        )
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+    };
+    spawn_accept(v4_listener, acceptor.clone());
+    if let Some(l6) = v6_listener {
+        spawn_accept(l6, acceptor);
+    }
+
+    // Notice: discovery.scheme = "https", tls.ca_file set, NO explicit tls.server_name!
+    // Must automatically default TLS server_name to discovery.dns ("localhost") so cert verification passes.
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+endpoints:
+  - path: "/disc-https"
+    method: "GET"
+    backends:
+      - discovery:
+          dns: "localhost"
+          port: {port}
+          scheme: "https"
+          refresh_interval: "100ms"
+        url_pattern: "/ok"
+        tls:
+          ca_file: "{}"
+"#,
+        ca_path.display()
+    );
+
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(format!("{gw_url}/disc-https"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        200,
+        "HTTPS discovery must default TLS server_name to discovery.dns ('localhost')"
+    );
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["https_disc"], "ok");
+
+    let _ = shutdown.send(());
+    let _ = std::fs::remove_file(&ca_path);
+}

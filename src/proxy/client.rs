@@ -15,10 +15,14 @@ use std::fmt;
 use std::fs::File;
 use std::io::BufReader;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Once};
 use std::task::{Context, Poll};
 use tracing::warn;
+
+pub const BODY_ERR_NONE: u8 = 0;
+pub const BODY_ERR_TOO_LARGE: u8 = 1;
+pub const BODY_ERR_CLIENT_ABORT: u8 = 2;
 
 #[derive(Debug)]
 pub enum UpstreamBodyError {
@@ -38,11 +42,12 @@ impl fmt::Display for UpstreamBodyError {
 impl std::error::Error for UpstreamBodyError {}
 
 /// Zero-Box wrapper around `hyper::body::Incoming` that enforces `max_body_bytes`
-/// while streaming DATA frames (and passing TRAILERS straight through).
+/// while streaming DATA frames (and passing TRAILERS straight through), recording
+/// client-side limit/abort errors via `error_kind` so they never blame upstream backends.
 pub struct LimitedStreamBody {
     inner: Incoming,
     remaining: usize,
-    exceeded: Arc<AtomicBool>,
+    error_kind: Arc<AtomicU8>,
 }
 
 impl Body for LimitedStreamBody {
@@ -59,14 +64,18 @@ impl Body for LimitedStreamBody {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
                     if data.len() > this.remaining {
-                        this.exceeded.store(true, Ordering::Release);
+                        this.error_kind.store(BODY_ERR_TOO_LARGE, Ordering::Release);
                         return Poll::Ready(Some(Err(UpstreamBodyError::PayloadTooLarge)));
                     }
                     this.remaining -= data.len();
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
-            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(UpstreamBodyError::Hyper(e)))),
+            Poll::Ready(Some(Err(e))) => {
+                this.error_kind
+                    .store(BODY_ERR_CLIENT_ABORT, Ordering::Release);
+                Poll::Ready(Some(Err(UpstreamBodyError::Hyper(e))))
+            }
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => Poll::Pending,
         }
@@ -107,11 +116,11 @@ impl UpstreamBody {
     }
 
     #[inline]
-    pub fn stream(inner: Incoming, max_bytes: usize, exceeded: Arc<AtomicBool>) -> Self {
+    pub fn stream(inner: Incoming, max_bytes: usize, error_kind: Arc<AtomicU8>) -> Self {
         Self::Stream(LimitedStreamBody {
             inner,
             remaining: max_bytes,
-            exceeded,
+            error_kind,
         })
     }
 }

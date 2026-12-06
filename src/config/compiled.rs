@@ -500,7 +500,24 @@ impl CompiledBackend {
             None
         };
 
-        let client = if let Some(tls_cfg) = &cfg.tls {
+        let effective_tls = match (&cfg.tls, &cfg.discovery) {
+            (Some(tls), Some(disc)) if disc.scheme.eq_ignore_ascii_case("https") => {
+                let mut t = tls.clone();
+                if !t.insecure_skip_verify && t.server_name.is_none() {
+                    t.server_name = Some(disc.dns.clone());
+                }
+                Some(t)
+            }
+            (None, Some(disc)) if disc.scheme.eq_ignore_ascii_case("https") => {
+                Some(BackendTlsConfig {
+                    server_name: Some(disc.dns.clone()),
+                    ..Default::default()
+                })
+            }
+            (other, _) => other.clone(),
+        };
+
+        let client = if let Some(tls_cfg) = &effective_tls {
             let key = (tls_cfg.clone(), cfg.http2_only);
             if let Some(existing) = tls_clients.get(&key) {
                 Some(Arc::clone(existing))

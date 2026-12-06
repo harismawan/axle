@@ -2,6 +2,7 @@ use crate::config::compiled::{CompiledUrlTemplate, HostOverride};
 use crate::config::{DiscoveryConfig, HealthCheckConfig, OutlierDetectionConfig};
 use crate::proxy::client::{UpstreamBody, UpstreamClient};
 use arc_swap::ArcSwap;
+use futures_util::stream::{self, StreamExt};
 use http::header::HOST;
 use http::{Method, Request, Uri};
 use std::collections::{BTreeSet, HashMap};
@@ -12,6 +13,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
+
+/// Maximum number of concurrent active health probes per backend tick.
+const HEALTH_PROBE_CONCURRENCY: usize = 32;
 
 /// RAII container of background tasks (health probes, DNS discovery) tied to a `GatewayState`.
 /// Dropping the `GatewayState` (e.g. after SIGHUP reload or shutdown) aborts every task cleanly.
@@ -59,6 +63,8 @@ pub struct HostSlot {
     ejection_count: AtomicU32,
     /// Ejection deadline in milliseconds since `HostHealthPool::epoch` (0 = not ejected).
     ejected_until_ms: AtomicU64,
+    /// Timestamp (ms since epoch) after which a healthy response decays `ejection_count` by 1.
+    decay_after_ms: AtomicU64,
 }
 
 impl HostSlot {
@@ -72,6 +78,7 @@ impl HostSlot {
             outlier_failures: AtomicU32::new(0),
             ejection_count: AtomicU32::new(0),
             ejected_until_ms: AtomicU64::new(0),
+            decay_after_ms: AtomicU64::new(0),
         }
     }
 
@@ -102,17 +109,54 @@ impl HostSlot {
         }
     }
 
-    /// Record a successful proxied response (resets consecutive outlier failures and backoff).
+    /// Record a successful proxied response: resets consecutive outlier failures and gradually
+    /// decays `ejection_count` by 1 only after a sustained healthy period (`ejection_decay`,
+    /// defaulting to `base_ejection_time`) beyond ejection expiry so flapping hosts still grow backoff.
     #[inline]
-    pub fn record_passive_success(&self) {
+    pub fn record_passive_success(&self, now_ms: u64, cfg: &OutlierDetectionConfig) {
         if self.outlier_failures.load(Ordering::Relaxed) != 0 {
             self.outlier_failures.store(0, Ordering::Relaxed);
         }
-        if self.ejection_count.load(Ordering::Relaxed) != 0 {
-            self.ejection_count.store(0, Ordering::Relaxed);
-        }
         if self.ejected_until_ms.load(Ordering::Relaxed) != 0 {
             self.ejected_until_ms.store(0, Ordering::Relaxed);
+        }
+        if self.ejection_count.load(Ordering::Relaxed) > 0 {
+            let decay_at = self.decay_after_ms.load(Ordering::Acquire);
+            if decay_at == 0 || now_ms >= decay_at {
+                let decay_ms = cfg
+                    .ejection_decay
+                    .unwrap_or(cfg.base_ejection_time)
+                    .as_millis()
+                    .max(1) as u64;
+                if self
+                    .decay_after_ms
+                    .compare_exchange(
+                        decay_at,
+                        now_ms.saturating_add(decay_ms),
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    let mut c = self.ejection_count.load(Ordering::Relaxed);
+                    while c > 0 {
+                        match self.ejection_count.compare_exchange_weak(
+                            c,
+                            c - 1,
+                            Ordering::AcqRel,
+                            Ordering::Relaxed,
+                        ) {
+                            Ok(_) => {
+                                if c == 1 {
+                                    self.decay_after_ms.store(0, Ordering::Release);
+                                }
+                                break;
+                            }
+                            Err(actual) => c = actual,
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -129,7 +173,14 @@ impl HostSlot {
                 .saturating_mul(1u32 << shift)
                 .min(cfg.max_ejection_time);
             let until = now_ms.saturating_add(dur.as_millis().max(1) as u64);
+            let decay_ms = cfg
+                .ejection_decay
+                .unwrap_or(cfg.base_ejection_time)
+                .as_millis()
+                .max(1) as u64;
             self.ejected_until_ms.store(until, Ordering::Relaxed);
+            self.decay_after_ms
+                .store(until.saturating_add(decay_ms), Ordering::Release);
             warn!(
                 host = %self.host,
                 ejection_ms = dur.as_millis() as u64,
@@ -231,7 +282,7 @@ impl HostHealthPool {
             if failed {
                 slot.record_passive_failure(self.now_ms(), cfg);
             } else {
-                slot.record_passive_success();
+                slot.record_passive_success(self.now_ms(), cfg);
             }
         }
     }
@@ -261,11 +312,20 @@ pub fn spawn_health_check_task(
         loop {
             ticker.tick().await;
             let snapshot = pool.hosts.load_full();
-            for slot in snapshot.iter() {
-                let probe_url = format!("{}{}", slot.host, hc.path);
-                let ok = probe_single_host(&client, &probe_url, &hc, &host_override).await;
-                slot.record_active_result(ok, &hc);
-            }
+            stream::iter(snapshot.iter().cloned())
+                .map(|slot| {
+                    let client = client.clone();
+                    let hc = hc.clone();
+                    let host_override = host_override.clone();
+                    async move {
+                        let probe_url = format!("{}{}", slot.host, hc.path);
+                        let ok = probe_single_host(&client, &probe_url, &hc, &host_override).await;
+                        slot.record_active_result(ok, &hc);
+                    }
+                })
+                .buffer_unordered(HEALTH_PROBE_CONCURRENCY)
+                .for_each(|()| async {})
+                .await;
         }
     })
 }
@@ -416,11 +476,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn outlier_detection_ejects_with_exponential_backoff_and_recovers() {
+    fn outlier_detection_ejects_with_exponential_backoff_and_decays_gradually_on_flapping() {
         let od = OutlierDetectionConfig {
             consecutive_failures: 2,
             base_ejection_time: Duration::from_millis(40),
-            max_ejection_time: Duration::from_millis(100),
+            max_ejection_time: Duration::from_millis(200),
+            ejection_decay: Some(Duration::from_millis(50)),
         };
         let s1 = Arc::new(HostSlot::new("http://h1".into(), None));
         let s2 = Arc::new(HostSlot::new("http://h2".into(), None));
@@ -430,9 +491,10 @@ mod tests {
         pool.record_passive_outcome(&s1, true);
         assert!(s1.is_available(pool.now_ms()));
 
-        // 2nd consecutive failure ejects s1 for 40ms
+        // 2nd consecutive failure ejects s1 for 40ms (ejection_count=1)
         pool.record_passive_outcome(&s1, true);
         assert!(!s1.is_available(pool.now_ms()));
+        assert_eq!(s1.ejection_count.load(Ordering::Relaxed), 1);
 
         // Round-robin skips ejected s1 and selects s2
         for _ in 0..4 {
@@ -441,22 +503,36 @@ mod tests {
         }
 
         // Wait past first ejection (40ms): s1 becomes available again
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(45));
         assert!(s1.is_available(pool.now_ms()));
 
-        // Two more failures eject s1 again with doubled backoff (80ms)
+        // Flapping host: ONE immediate lucky success must NOT reset ejection_count!
+        pool.record_passive_outcome(&s1, false);
+        assert_eq!(
+            s1.ejection_count.load(Ordering::Relaxed),
+            1,
+            "single immediate success must not zero ejection_count for a flapping host"
+        );
+
+        // Two more failures eject s1 again with DOUBLED backoff (80ms, ejection_count=2)
         pool.record_passive_outcome(&s1, true);
         pool.record_passive_outcome(&s1, true);
+        assert_eq!(s1.ejection_count.load(Ordering::Relaxed), 2);
         assert!(!s1.is_available(pool.now_ms()));
         std::thread::sleep(Duration::from_millis(50));
         assert!(
             !s1.is_available(pool.now_ms()),
-            "second ejection must last ~80ms (exponential backoff)"
+            "flapping host's second ejection must grow to ~80ms (exponential backoff)"
         );
-        std::thread::sleep(Duration::from_millis(45));
+        std::thread::sleep(Duration::from_millis(40));
         assert!(s1.is_available(pool.now_ms()));
 
-        // Passive success resets ejection count
+        // Sustained health past ejection_decay (50ms) decays ejection_count gradually (2 -> 1 -> 0)
+        std::thread::sleep(Duration::from_millis(60));
+        pool.record_passive_outcome(&s1, false);
+        assert_eq!(s1.ejection_count.load(Ordering::Relaxed), 1);
+
+        std::thread::sleep(Duration::from_millis(60));
         pool.record_passive_outcome(&s1, false);
         assert_eq!(s1.ejection_count.load(Ordering::Relaxed), 0);
     }

@@ -3,7 +3,7 @@ use crate::metrics::Metrics;
 use crate::proxy::aggregate::{read_limited_body, BackendCallError};
 use crate::proxy::client::{
     is_forwarding_header, is_hop_by_hop_header, parse_connection_headers, UpstreamBody,
-    UpstreamClient,
+    UpstreamClient, BODY_ERR_CLIENT_ABORT, BODY_ERR_NONE, BODY_ERR_TOO_LARGE,
 };
 use crate::proxy::{full_body, ProxyBody};
 use bytes::Bytes;
@@ -12,7 +12,7 @@ use http::{Method, Request, StatusCode};
 use hyper::body::Incoming;
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use tracing::debug;
 
@@ -148,8 +148,8 @@ pub async fn execute_passthrough(
         PassthroughReqBody::Stream(incoming) => Some(incoming),
     };
     let is_streamed = streamed_body.is_some();
-    let body_exceeded = if is_streamed {
-        Some(Arc::new(AtomicBool::new(false)))
+    let body_err_kind = if is_streamed {
+        Some(Arc::new(AtomicU8::new(BODY_ERR_NONE)))
     } else {
         None
     };
@@ -217,7 +217,7 @@ pub async fn execute_passthrough(
             Some(incoming) => UpstreamBody::stream(
                 incoming,
                 max_body_bytes,
-                Arc::clone(body_exceeded.as_ref().unwrap()),
+                Arc::clone(body_err_kind.as_ref().unwrap()),
             ),
             None => UpstreamBody::empty(),
         };
@@ -255,8 +255,8 @@ pub async fn execute_passthrough(
 
         // RFC 9113 §8.2.2 / gRPC: forward `TE: trailers` ONLY when every TE value is exactly
         // "trailers" (strip all other TE values as hop-by-hop).
-        if req_headers.contains_key(TE)
-            && (backend.http2_only || endpoint.input_headers.allows(&TE))
+        if (backend.http2_only || endpoint.input_headers.allows(&TE))
+            && req_headers.contains_key(TE)
         {
             let only_trailers = req_headers
                 .get_all(TE)
@@ -323,18 +323,25 @@ pub async fn execute_passthrough(
         let mut resp = match resp_res {
             Ok(r) => r,
             Err((status, message)) => {
-                // If the streamed client request body exceeded max_body_bytes, return 413
-                // directly without blaming the upstream backend or circuit breaker.
-                if body_exceeded
+                // Client-side body limit or abort errors must never blame the upstream backend,
+                // circuit breaker, or passive outlier detector (drop permit with no outcome so a
+                // half-open probe reopens via Drop without incrementing consecutive_errors).
+                let client_err = body_err_kind
                     .as_ref()
-                    .is_some_and(|flag| flag.load(Ordering::Acquire))
-                {
-                    if let Some(permit) = cb_permit.take() {
-                        drop(permit);
-                    }
+                    .map(|flag| flag.load(Ordering::Acquire))
+                    .unwrap_or(BODY_ERR_NONE);
+                if client_err == BODY_ERR_TOO_LARGE {
+                    drop(cb_permit.take());
                     return Err(BackendCallError {
                         status: StatusCode::PAYLOAD_TOO_LARGE,
                         message: "request body exceeded max_body_bytes".into(),
+                    });
+                }
+                if client_err == BODY_ERR_CLIENT_ABORT {
+                    drop(cb_permit.take());
+                    return Err(BackendCallError {
+                        status: StatusCode::BAD_REQUEST,
+                        message: "client request body aborted or unreadable".into(),
                     });
                 }
                 metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
@@ -345,6 +352,27 @@ pub async fn execute_passthrough(
         };
 
         let status = resp.status();
+
+        if status.is_server_error() {
+            let client_err = body_err_kind
+                .as_ref()
+                .map(|flag| flag.load(Ordering::Acquire))
+                .unwrap_or(BODY_ERR_NONE);
+            if client_err == BODY_ERR_TOO_LARGE {
+                drop(cb_permit.take());
+                return Err(BackendCallError {
+                    status: StatusCode::PAYLOAD_TOO_LARGE,
+                    message: "request body exceeded max_body_bytes".into(),
+                });
+            }
+            if client_err == BODY_ERR_CLIENT_ABORT {
+                drop(cb_permit.take());
+                return Err(BackendCallError {
+                    status: StatusCode::BAD_REQUEST,
+                    message: "client request body aborted or unreadable".into(),
+                });
+            }
+        }
 
         if status.is_server_error() && attempt + 1 < max_attempts {
             metrics.backend_errors.fetch_add(1, Ordering::Relaxed);

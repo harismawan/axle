@@ -538,6 +538,9 @@ pub struct OutlierDetectionConfig {
     /// Maximum ejection duration under exponential backoff (default: 300s)
     #[serde(default = "default_od_max_ejection_time", with = "humantime_serde")]
     pub max_ejection_time: Duration,
+    /// Sustained healthy duration after ejection expires required to decay ejection backoff by one step (default: base_ejection_time)
+    #[serde(default, with = "humantime_serde")]
+    pub ejection_decay: Option<Duration>,
 }
 
 fn default_od_consecutive_failures() -> u32 {
