@@ -127,7 +127,15 @@ fn has_encoded_byte(input: &str, pred: impl Fn(u8) -> bool) -> bool {
 
 /// Detect `.` / `..` segments including percent-encoded forms (`%2e`, `%2E`, mixed)
 /// and servlet matrix-parameter bypasses (`..;`, `.;`, `..;x`, `%2e%2e;`, `..%3b`).
+/// Avoids heap allocation when the segment contains no `%`.
 fn is_dot_segment(seg: &str) -> bool {
+    if !seg.as_bytes().contains(&b'%') {
+        let base = match seg.as_bytes().iter().position(|&b| b == b';') {
+            Some(idx) => &seg.as_bytes()[..idx],
+            None => seg.as_bytes(),
+        };
+        return base == b"." || base == b"..";
+    }
     let decoded = percent_decode_bytes(seg);
     let base = match decoded.iter().position(|&b| b == b';') {
         Some(idx) => &decoded[..idx],
@@ -141,34 +149,59 @@ fn is_dot_segment(seg: &str) -> bool {
 ///   reject raw or percent-encoded `/` (`%2f`), `\` (`%5c`), and control/NUL bytes.
 /// - Catch-all params (`{*rest}`): allow raw `/` segment separators, but reject any dot-segment
 ///   (`.`,`..`, raw or percent-encoded), raw or percent-encoded `\`, percent-encoded `/`, and control/NUL bytes.
+#[inline]
 pub fn validate_route_param(val: &str, is_catch_all: bool) -> Result<(), &'static str> {
-    // Reject raw backslash and ASCII control bytes
-    if val
-        .bytes()
-        .any(|b| b == b'\\' || b < 0x20 || b == 0x7f)
-    {
-        return Err("invalid characters in route parameter");
+    // Fast single-pass scan: returns immediately with zero allocation when no '%', '.', or ';' is present.
+    let mut has_percent = false;
+    let mut has_dot_or_semi = false;
+    for &b in val.as_bytes() {
+        if b == b'\\' || b < 0x20 || b == 0x7f {
+            return Err("invalid characters in route parameter");
+        }
+        if b == b'/' && !is_catch_all {
+            return Err("slash not permitted in single-segment route parameter");
+        }
+        if b == b'%' {
+            has_percent = true;
+        } else if b == b'.' || b == b';' {
+            has_dot_or_semi = true;
+        }
     }
 
-    // Reject percent-encoded backslash, NUL, or control characters
-    if has_encoded_byte(val, |b| b == b'\\' || b < 0x20 || b == 0x7f) {
-        return Err("invalid percent-encoded characters in route parameter");
+    if !has_percent && !has_dot_or_semi {
+        return Ok(());
+    }
+
+    validate_route_param_slow(val, is_catch_all, has_percent)
+}
+
+#[cold]
+fn validate_route_param_slow(
+    val: &str,
+    is_catch_all: bool,
+    has_percent: bool,
+) -> Result<(), &'static str> {
+    if has_percent {
+        // Reject percent-encoded backslash, slash, NUL, or control characters
+        if has_encoded_byte(val, |b| b == b'\\' || b < 0x20 || b == 0x7f) {
+            return Err("invalid percent-encoded characters in route parameter");
+        }
+        if has_encoded_byte(val, |b| b == b'/') {
+            return Err(if is_catch_all {
+                "percent-encoded slash not permitted in route parameter"
+            } else {
+                "slash not permitted in single-segment route parameter"
+            });
+        }
     }
 
     if !is_catch_all {
-        if val.contains('/') || has_encoded_byte(val, |b| b == b'/') {
-            return Err("slash not permitted in single-segment route parameter");
-        }
         if is_dot_segment(val) {
             return Err("dot-segment traversal not permitted in route parameter");
         }
         return Ok(());
     }
 
-    // Catch-all: reject percent-encoded slashes and inspect every '/'-separated segment
-    if has_encoded_byte(val, |b| b == b'/') {
-        return Err("percent-encoded slash not permitted in route parameter");
-    }
     for seg in val.split('/') {
         if is_dot_segment(seg) {
             return Err("dot-segment traversal not permitted in route parameter");
@@ -572,6 +605,7 @@ pub struct CompiledEndpoint {
     pub rate_limit: Option<Arc<RateLimiter>>,
     pub auth: Option<Arc<CompiledAuth>>,
     pub backends: Vec<CompiledBackend>,
+    pub has_circuit_breaker: bool,
     pub metrics: Arc<EndpointMetrics>,
     catch_all_params: HashSet<String>,
 }
@@ -697,6 +731,7 @@ impl CompiledEndpoint {
         let method = cfg.method.to_uppercase();
         let metrics = registry.register_endpoint(&method, &cfg.path);
         let catch_all_params = extract_catch_all_params(&cfg.path);
+        let has_circuit_breaker = backends.iter().any(|b| b.circuit_breaker.is_some());
 
         Ok(Self {
             path: cfg.path.clone(),
@@ -714,6 +749,7 @@ impl CompiledEndpoint {
             rate_limit,
             auth,
             backends,
+            has_circuit_breaker,
             metrics,
             catch_all_params,
         })
