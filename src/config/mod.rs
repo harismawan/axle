@@ -138,10 +138,6 @@ pub struct ServerConfig {
     /// Maximum concurrent client TCP connections accepted by the server
     #[serde(default = "default_max_connections")]
     pub max_connections: usize,
-    /// Inject canonical X-Forwarded-For/Proto/Host and X-Real-IP headers on upstream requests.
-    /// Client-supplied forwarding headers are ALWAYS stripped regardless of this setting.
-    #[serde(default = "default_true")]
-    pub forwarded_headers: bool,
 }
 
 impl Default for ServerConfig {
@@ -167,7 +163,6 @@ impl Default for ServerConfig {
             http2_keep_alive_timeout: default_http2_keep_alive_timeout(),
             idle_timeout: default_idle_timeout(),
             max_connections: default_max_connections(),
-            forwarded_headers: true,
         }
     }
 }

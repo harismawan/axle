@@ -681,12 +681,8 @@ async fn dispatch_request(
         }
     };
 
-    // 8. Build gateway-controlled forwarding headers (when enabled; client-supplied ones are always stripped)
-    let forwarding_headers = if state.config.server.forwarded_headers {
-        build_forwarding_headers(state, parts, peer_ip, client_ip, is_tls)
-    } else {
-        SmallVec::new()
-    };
+    // 8. Build gateway-controlled forwarding headers (client-supplied ones are always stripped)
+    let forwarding_headers = build_forwarding_headers(state, parts, peer_ip, client_ip, is_tls);
 
     // 9. Execute backend proxy bounded by endpoint_deadline.
     // Inner backend attempts clamp strictly to `endpoint_deadline` so they fire first and

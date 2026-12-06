@@ -134,7 +134,6 @@ Semua field bertipe `Duration` memakai format human-readable (`humantime`):
 | `health_enabled` | `bool` | `true` | Tidak | Mengaktifkan endpoint `GET /__health`. |
 | `shutdown_timeout` | `duration` | `"10s"` | Tidak | Batas waktu tunggu connection draining saat graceful shutdown. |
 | `trusted_proxies` | `string[]` | `[]` | Tidak | Daftar IP atau CIDR proxy terpercaya (mis. `"127.0.0.1/32"`, `"10.0.0.0/8"`). Jika peer socket termasuk dalam daftar ini, Axle membaca IP client asli dari `X-Forwarded-For` (right-to-left, hop pertama yang bukan trusted proxy) atau `X-Real-IP`. |
-| `forwarded_headers` | `bool` | `true` | Tidak | Mengontrol apakah Axle menyuntikkan header kanonis `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`, dan `X-Real-IP` ke request upstream. Jika `false`, header tersebut tidak ditambahkan (mengurangi overhead serialisasi/parsing upstream); header forwarding kiriman client (`X-Forwarded-*`, `X-Real-IP`, `Forwarded`) **tetap selalu dihapus** apa pun nilai opsi ini. |
 | `tls` | `TlsConfig` | `null` | Tidak | Jika diset, server berjalan dalam mode HTTPS + HTTP/2 ALPN. |
 | `compression` | `CompressionConfig` | `null` | **Ya** (`endpoints[].compression`) | Kompresi response otomatis (`br` / `gzip`) untuk response buffered. |
 | `access_log` | `bool` | `false` | **Ya** (`endpoints[].access_log`) | Mencatat structured access log per request (`request_id`, `client_ip`, `method`, `path`, `status`, `latency_ms`). Default `false` agar throughput maksimal. |
@@ -392,7 +391,7 @@ Menggunakan radix-tree router `matchit`:
 - **Anti-Spoofing Header**:
   - Semua target header dari `auth.jwt.propagate_claims` selalu dihapus dari header client (termasuk jika claim tidak ada di token) sebelum diisi oleh gateway.
   - `backends[].extra_headers` selalu menimpa nilai header client dengan nama yang sama.
-  - Header proxy dari client (`X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Real-IP`, `Forwarded`) tidak pernah diteruskan mentah meski `input_headers: ["*"]` (tetap dihapus walaupun `server.forwarded_headers: false`). Saat `server.forwarded_headers: true` (default), gateway men-set nilai kanonis:
+  - Header proxy dari client (`X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Real-IP`, `Forwarded`) tidak pernah diteruskan mentah meski `input_headers: ["*"]`. Gateway selalu men-set nilai kanonis:
     - `X-Forwarded-For`: mempertahankan chain lama hanya jika peer adalah `trusted_proxies`, lalu append peer IP.
     - `X-Forwarded-Proto`: mempertahankan `http`/`https` dari peer jika peer adalah `trusted_proxies` dan nilainya valid (`http`/`https`); selain itu diturunkan dari status TLS gateway.
     - `X-Forwarded-Host`: mempertahankan dari peer jika peer adalah `trusted_proxies` dan non-kosong; selain itu memakai header `Host` / authority asli.

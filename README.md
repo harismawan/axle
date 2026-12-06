@@ -76,7 +76,6 @@ See [USAGE.md](./USAGE.md) for the complete reference of every configuration opt
 | `server.max_body_bytes` | Max request & buffered upstream response size in bytes |
 | `server.pool_max_idle_per_host` | Upstream HTTP keep-alive pool size per host |
 | `server.trusted_proxies` | Trusted proxy IPs/CIDRs allowed to supply `X-Forwarded-For` / `X-Real-IP` |
-| `server.forwarded_headers` | Inject canonical `X-Forwarded-For`/`Proto`/`Host` and `X-Real-IP` upstream (default `true`; client-supplied forwarding headers are always stripped) |
 | `server.compression` | Response compression (`enabled`, `min_bytes`, `gzip`, `brotli`) |
 | `server.tls` | Optional TLS termination (`cert_path`, `key_path`) with HTTP/2 ALPN |
 | `server.request_id_header` | Correlation ID header name (default `X-Request-Id`) |
