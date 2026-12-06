@@ -3851,3 +3851,274 @@ endpoints:
 
     let _ = shutdown.send(());
 }
+
+#[tokio::test]
+async fn test_review_admin_listen_reload_keeps_startup_listener_behavior() {
+    let upstream_url = spawn_mock_server(|_req| async move {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+            .unwrap()
+    })
+    .await;
+
+    let client = reqwest::Client::new();
+
+    // (a) Started WITHOUT admin_listen: adding admin_listen via SIGHUP reload must NOT take
+    // public /__health or /__metrics offline (admin listener only binds at startup).
+    let pub_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pub_addr = pub_listener.local_addr().unwrap();
+
+    let yaml_no_admin = format!(
+        r#"
+version: 1
+name: "reload-ops-a"
+server:
+  listen: "{pub_addr}"
+  health_enabled: true
+  metrics_enabled: true
+endpoints:
+  - path: "/ok"
+    method: "GET"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/ok"
+"#
+    );
+    let cfg1 = GatewayConfig::from_yaml_str(&yaml_no_admin).unwrap();
+    let holder = Arc::new(ArcSwap::from_pointee(GatewayState::from_config(&cfg1).unwrap()));
+    let (tx1, rx1) = oneshot::channel::<()>();
+    let h_srv = Arc::clone(&holder);
+    tokio::spawn(async move {
+        let _ = serve_with_listener(pub_listener, h_srv, None, async {
+            let _ = rx1.await;
+        })
+        .await;
+    });
+
+    assert_eq!(
+        client
+            .get(format!("http://{pub_addr}/__health"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // Reload with admin_listen added
+    let yaml_with_admin = format!(
+        r#"
+version: 1
+name: "reload-ops-a"
+server:
+  listen: "{pub_addr}"
+  admin_listen: "127.0.0.1:19991"
+  health_enabled: true
+  metrics_enabled: true
+endpoints:
+  - path: "/ok"
+    method: "GET"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/ok"
+"#
+    );
+    let cfg2 = GatewayConfig::from_yaml_str(&yaml_with_admin).unwrap();
+    let restart_only =
+        axle::server::reload_state_from_config_with_tls(&holder, None, &cfg2).unwrap();
+    assert!(restart_only.contains(&"server.admin_listen"));
+
+    assert_eq!(
+        client
+            .get(format!("http://{pub_addr}/__health"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200,
+        "public /__health must stay online after SIGHUP adds admin_listen"
+    );
+    let _ = tx1.send(());
+
+    // (b) Started WITH admin_listen: removing admin_listen via SIGHUP reload must NOT expose
+    // /__health or /__metrics on the public listener until restart.
+    let pub_listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pub_addr2 = pub_listener2.local_addr().unwrap();
+    let admin_listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr2 = admin_listener2.local_addr().unwrap();
+
+    let yaml_started_with_admin = format!(
+        r#"
+version: 1
+name: "reload-ops-b"
+server:
+  listen: "{pub_addr2}"
+  admin_listen: "{admin_addr2}"
+  health_enabled: true
+  metrics_enabled: true
+endpoints:
+  - path: "/ok"
+    method: "GET"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/ok"
+"#
+    );
+    let cfg3 = GatewayConfig::from_yaml_str(&yaml_started_with_admin).unwrap();
+    let holder2 = Arc::new(ArcSwap::from_pointee(GatewayState::from_config(&cfg3).unwrap()));
+    let (tx2_pub, rx2_pub) = oneshot::channel::<()>();
+    let (tx2_adm, rx2_adm) = oneshot::channel::<()>();
+    let h2_pub = Arc::clone(&holder2);
+    tokio::spawn(async move {
+        let _ = serve_with_listener(pub_listener2, h2_pub, None, async {
+            let _ = rx2_pub.await;
+        })
+        .await;
+    });
+    let h2_adm = Arc::clone(&holder2);
+    tokio::spawn(async move {
+        let _ = axle::server::serve_admin_with_listener(admin_listener2, h2_adm, async {
+            let _ = rx2_adm.await;
+        })
+        .await;
+    });
+
+    assert_eq!(
+        client
+            .get(format!("http://{pub_addr2}/__health"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+
+    let yaml_removed_admin = format!(
+        r#"
+version: 1
+name: "reload-ops-b"
+server:
+  listen: "{pub_addr2}"
+  health_enabled: true
+  metrics_enabled: true
+endpoints:
+  - path: "/ok"
+    method: "GET"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/ok"
+"#
+    );
+    let cfg4 = GatewayConfig::from_yaml_str(&yaml_removed_admin).unwrap();
+    let restart_only2 =
+        axle::server::reload_state_from_config_with_tls(&holder2, None, &cfg4).unwrap();
+    assert!(restart_only2.contains(&"server.admin_listen"));
+
+    assert_eq!(
+        client
+            .get(format!("http://{pub_addr2}/__health"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404,
+        "public /__health must remain isolated after SIGHUP removes admin_listen until restart"
+    );
+    assert_eq!(
+        client
+            .get(format!("http://{admin_addr2}/__health"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    let _ = tx2_pub.send(());
+    let _ = tx2_adm.send(());
+}
+
+#[tokio::test]
+async fn test_review_head_noop_preserves_upstream_content_length() {
+    const PAYLOAD_LEN: usize = 3456;
+    let upstream_url = spawn_mock_server(|req| async move {
+        if *req.method() == hyper::Method::HEAD {
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/octet-stream")
+                .header("content-length", PAYLOAD_LEN.to_string())
+                .body(Full::new(Bytes::new()))
+                .unwrap()
+        } else {
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/octet-stream")
+                .header("content-length", PAYLOAD_LEN.to_string())
+                .body(Full::new(Bytes::from(vec![b'A'; PAYLOAD_LEN])))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+endpoints:
+  - path: "/noop-get"
+    method: "GET"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/file"
+  - path: "/noop-any"
+    method: "ANY"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/file"
+"#
+    );
+
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let client = reqwest::Client::new();
+
+    // (a) HEAD falling back to GET on no-op passthrough must preserve upstream Content-Length
+    let r_fallback = client
+        .head(format!("{gw_url}/noop-get"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_fallback.status(), 200);
+    assert_eq!(
+        r_fallback
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok()),
+        Some("3456"),
+        "HEAD->GET fallback on no-op must preserve upstream Content-Length"
+    );
+    assert!(r_fallback.bytes().await.unwrap().is_empty());
+
+    // (b) Explicit HEAD via ANY route on no-op passthrough must preserve upstream Content-Length
+    let r_head = client
+        .head(format!("{gw_url}/noop-any"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_head.status(), 200);
+    assert_eq!(
+        r_head
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok()),
+        Some("3456"),
+        "real HEAD on no-op must preserve upstream Content-Length"
+    );
+    assert!(r_head.bytes().await.unwrap().is_empty());
+
+    let _ = shutdown.send(());
+}

@@ -4,7 +4,7 @@ use super::{
 };
 use crate::metrics::{EndpointMetrics, Metrics};
 use crate::middleware::auth::CompiledAuth;
-use crate::middleware::cache::ResponseCache;
+use crate::middleware::cache::{GlobalCacheBudget, ResponseCache};
 use crate::middleware::circuit_breaker::CircuitBreaker;
 use crate::middleware::compression::CompiledCompression;
 use crate::middleware::cors::CompiledCors;
@@ -568,7 +568,7 @@ pub struct CompiledEndpoint {
     pub input_headers: HeaderFilter,
     pub input_query_strings: QueryFilter,
     pub response_headers: Vec<(HeaderName, HeaderValue)>,
-    pub cache: Option<ResponseCache>,
+    pub cache: Option<Arc<ResponseCache>>,
     pub rate_limit: Option<Arc<RateLimiter>>,
     pub auth: Option<Arc<CompiledAuth>>,
     pub backends: Vec<CompiledBackend>,
@@ -615,6 +615,7 @@ struct GlobalDefaults<'a> {
     timeout: Duration,
     max_body_bytes: usize,
     cache_max_bytes: usize,
+    global_cache_budget: &'a Arc<GlobalCacheBudget>,
     access_log: bool,
     compression: Option<&'a CompiledCompression>,
     cors: Option<&'a Arc<CompiledCors>>,
@@ -712,7 +713,13 @@ impl CompiledEndpoint {
             input_headers,
             input_query_strings,
             response_headers,
-            cache: cfg.cache_ttl.map(|ttl| ResponseCache::new(ttl, cache_max_bytes)),
+            cache: cfg.cache_ttl.map(|ttl| {
+                ResponseCache::new_shared(
+                    ttl,
+                    cache_max_bytes,
+                    Arc::clone(defaults.global_cache_budget),
+                )
+            }),
             rate_limit,
             auth,
             backends,
@@ -757,10 +764,13 @@ impl CompiledGateway {
             _ => None,
         };
 
+        let global_cache_budget = GlobalCacheBudget::new(cfg.server.cache_total_max_bytes);
+
         let defaults = GlobalDefaults {
             timeout: cfg.server.timeout,
             max_body_bytes: cfg.server.max_body_bytes,
             cache_max_bytes: cfg.server.cache_max_bytes,
+            global_cache_budget: &global_cache_budget,
             access_log: cfg.server.access_log,
             compression: compression.as_ref(),
             cors: cors.as_ref(),

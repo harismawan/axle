@@ -149,7 +149,8 @@ Semua field bertipe `Duration` memakai format human-readable (`humantime`):
 | `http2_keep_alive_timeout` | `duration` | `"10s"` | Tidak | Batas waktu tunggu balasan HTTP/2 PING sebelum koneksi ditutup. Harus `> 0`. |
 | `idle_timeout` | `duration` | `"60s"` | Tidak | Batas waktu idle untuk koneksi keep-alive HTTP/1.1 dan HTTP/2 tanpa stream aktif sebelum ditutup bersih (graceful shutdown / GOAWAY). Harus `> 0`. |
 | `max_connections` | `usize` | `10000` | Tidak | Batas maksimum koneksi TCP client bersamaan (dikontrol via semaphore; error `accept()` memakai exponential backoff 50ms s.d. 1s). Harus `>= 1`. |
-| `cache_max_bytes` | `usize` | `67108864` (64 MiB) | **Ya** (`endpoints[].cache_max_bytes`) | Anggaran memori (byte) maksimum untuk response cache per endpoint. Body lebih besar dari `min(2 MiB, cache_max_bytes / 4)` dilewati; eviction FIFO O(1) amortized saat penuh. Harus `> 0`. |
+| `cache_max_bytes` | `usize` | `67108864` (64 MiB) | **Ya** (`endpoints[].cache_max_bytes`) | Anggaran memori (byte) maksimum untuk response cache per endpoint (termasuk varian gzip/brotli). Body lebih besar dari `min(2 MiB, effective_cap / 4)` dilewati; eviction FIFO O(1) amortized saat penuh. Harus `> 0`. |
+| `cache_total_max_bytes` | `usize` | `268435456` (256 MiB) | Tidak (shared global) | Anggaran memori total response cache lintas seluruh endpoint di gateway. Saat batas global penuh, eviction dilakukan bergiliran di antara endpoint cache. Harus `> 0`. |
 
 ### 4.1 `server.tls`
 
@@ -238,7 +239,7 @@ cors:
 
 ## 7. `rate_limit`
 
-Menggunakan algoritma **Token Bucket** stateless (in-memory, sharded `DashMap` untuk `strategy: ip` dengan hard cap 100.000 bucket; client IPv6 dikelompokkan berdasarkan prefix `/64`, sweep bucket stale maks 1x/detik, dan fail-closed untuk IP baru jika seluruh bucket masih aktif).
+Menggunakan algoritma **Token Bucket** stateless (in-memory, sharded `DashMap` untuk `strategy: ip` dengan hard cap 100.000 bucket; client IPv6 dikelompokkan berdasarkan prefix `/64`, sweep bucket stale maks 1x/detik, dan bila seluruh bucket aktif penuh, IP baru dialihkan ke satu *shared overflow bucket* memakai `per_second`/`burst` yang dikonfigurasi agar client baru tidak terkunci total sementara memori tetap terbatas ketat).
 
 ```yaml
 rate_limit:

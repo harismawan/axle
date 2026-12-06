@@ -80,6 +80,9 @@ enum RateLimiterInner {
         epoch: Instant,
         last_sweep_ms: AtomicU64,
         buckets: DashMap<IpBucketKey, BucketState>,
+        /// Shared overflow bucket used when `buckets` is saturated at `max_buckets`,
+        /// preventing new legitimate clients from being locked out while keeping memory strictly bounded.
+        overflow: Mutex<BucketState>,
     },
 }
 
@@ -121,6 +124,7 @@ impl RateLimiter {
                 epoch: now,
                 last_sweep_ms: AtomicU64::new(0),
                 buckets: DashMap::with_capacity(max_buckets.min(1024)),
+                overflow: Mutex::new(BucketState::new(capacity, now)),
             },
         };
         Self(inner)
@@ -128,8 +132,9 @@ impl RateLimiter {
 
     /// Check whether a request from `client_ip` is permitted.
     /// When the per-IP table reaches its hard `max_buckets` cap, stale buckets are swept
-    /// at most once per `sweep_interval_ms`; if still full, unknown IPs fail closed (rejected)
-    /// in O(1) without inserting unbounded entries or evicting active legitimate callers.
+    /// at most once per `sweep_interval_ms`; if still full, unknown IPs are routed through a
+    /// shared overflow token bucket (using the configured `per_second` and `burst`) in O(1)
+    /// without allocating unbounded entries or locking out new legitimate clients.
     #[inline]
     pub fn check(&self, client_ip: IpAddr) -> bool {
         let now = Instant::now();
@@ -148,6 +153,7 @@ impl RateLimiter {
                 epoch,
                 last_sweep_ms,
                 buckets,
+                overflow,
             } => {
                 let key = IpBucketKey::from_ip(client_ip);
 
@@ -156,7 +162,7 @@ impl RateLimiter {
                     return entry.try_acquire(*rate, *capacity, now);
                 }
 
-                // Hard memory cap: sweep at most once per sweep_interval_ms; fail closed if still full
+                // Hard memory cap: sweep at most once per sweep_interval_ms; route overflow IPs to shared bucket
                 if buckets.len() >= *max_buckets {
                     let now_ms = epoch.elapsed().as_millis() as u64;
                     let last = last_sweep_ms.load(Ordering::Acquire);
@@ -170,7 +176,7 @@ impl RateLimiter {
                     }
 
                     if buckets.len() >= *max_buckets {
-                        return false;
+                        return overflow.lock().try_acquire(*rate, *capacity, now);
                     }
                 }
 
@@ -231,7 +237,7 @@ mod tests {
     }
 
     #[test]
-    fn hard_cap_fails_closed_for_new_ips_and_sweeps_when_stale() {
+    fn hard_cap_routes_overflow_ips_to_shared_bucket_and_sweeps_when_stale() {
         let rl = RateLimiter::from_config_with_limits(
             &ip_cfg(10.0, 2),
             3,
@@ -243,19 +249,24 @@ mod tests {
         let b: IpAddr = "10.0.0.2".parse().unwrap();
         let c: IpAddr = "10.0.0.3".parse().unwrap();
         let d: IpAddr = "10.0.0.4".parse().unwrap();
+        let e: IpAddr = "10.0.0.5".parse().unwrap();
 
         assert!(rl.check(a));
         assert!(rl.check(b));
         assert!(rl.check(c));
         assert_eq!(rl.bucket_count(), 3);
 
-        // Table is full with active entries: new IP fails closed without growing map
-        assert!(!rl.check(d));
+        // Table is full with active entries: unknown IPs share the overflow bucket (burst=2)
+        // instead of failing closed, while map size stays strictly capped at 3.
+        assert!(rl.check(d), "first overflow IP must not be locked out");
+        assert!(rl.check(e), "second overflow IP consumes shared overflow burst");
+        assert!(!rl.check(d), "shared overflow bucket enforces configured burst limit");
         assert_eq!(rl.bucket_count(), 3);
-        // Existing active IP still works
+
+        // Existing tracked IP still has its own independent bucket unaffected by overflow
         assert!(rl.check(a));
 
-        // Wait past stale_after and sweep_interval_ms so b and c expire
+        // Wait past stale_after and sweep_interval_ms so b and c expire and d gets a tracked slot
         std::thread::sleep(Duration::from_millis(45));
         assert!(rl.check(d));
         assert!(rl.bucket_count() <= 3);

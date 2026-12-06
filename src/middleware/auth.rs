@@ -154,15 +154,16 @@ impl JwksCache {
     }
 
     fn lookup(snap: &JwksSnapshot, kid: Option<&str>) -> Option<DecodingKey> {
-        if let Some(id) = kid {
-            if let Some(k) = snap.keys_by_kid.get(id) {
-                return Some(k.clone());
+        match kid {
+            Some(id) => snap.keys_by_kid.get(id).cloned(),
+            None => {
+                if snap.keys_by_kid.len() == 1 {
+                    snap.keys_by_kid.values().next().cloned()
+                } else {
+                    snap.fallback_key.clone()
+                }
             }
         }
-        if snap.keys_by_kid.len() == 1 && kid.is_none() {
-            return snap.keys_by_kid.values().next().cloned();
-        }
-        snap.fallback_key.clone()
     }
 
     async fn fetch_and_store(&self, client: &UpstreamClient) -> Result<(), String> {
@@ -625,5 +626,104 @@ mod tests {
         mode.store(2, Ordering::Relaxed);
         let err = cache.fetch_and_store(&client).await.unwrap_err();
         assert!(err.contains("exceeded"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn jwks_unknown_kid_triggers_rotation_refresh_and_respects_cooldown() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine as _;
+        use http::{Response, StatusCode};
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let n1 = URL_SAFE_NO_PAD.encode([0x81u8; 256]);
+        let n2 = URL_SAFE_NO_PAD.encode([0x92u8; 256]);
+        let e_b64 = URL_SAFE_NO_PAD.encode([0x01u8, 0x00, 0x01]);
+        let jwks_v1 = Arc::new(format!(
+            r#"{{"keys":[{{"kty":"RSA","kid":"k1","n":"{n1}","e":"{e_b64}"}}]}}"#
+        ));
+        let jwks_v2 = Arc::new(format!(
+            r#"{{"keys":[{{"kty":"RSA","kid":"k2","n":"{n2}","e":"{e_b64}"}}]}}"#
+        ));
+
+        let version = Arc::new(AtomicUsize::new(1));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let ver_srv = Arc::clone(&version);
+        let hits_srv = Arc::clone(&hits);
+        let v1_srv = Arc::clone(&jwks_v1);
+        let v2_srv = Arc::clone(&jwks_v2);
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let ver_c = Arc::clone(&ver_srv);
+                let hits_c = Arc::clone(&hits_srv);
+                let v1_c = Arc::clone(&v1_srv);
+                let v2_c = Arc::clone(&v2_srv);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |_req| {
+                        let v = ver_c.load(Ordering::Relaxed);
+                        hits_c.fetch_add(1, Ordering::Relaxed);
+                        let body = if v == 1 {
+                            v1_c.as_bytes().to_vec()
+                        } else {
+                            v2_c.as_bytes().to_vec()
+                        };
+                        async move {
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+
+        let client = build_upstream_client(&ServerConfig::default());
+        // Long refresh_interval (60s), short cooldown (60ms)
+        let cache = JwksCache::with_cooldown(
+            format!("http://{addr}/jwks.json"),
+            Duration::from_secs(60),
+            Duration::from_millis(60),
+        );
+
+        // Initial fetch loads k1
+        assert!(cache.resolve_key(Some("k1"), &client).await.is_some());
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        // Immediately querying an unknown kid within cooldown returns None without refetching
+        assert!(cache.resolve_key(Some("bogus"), &client).await.is_none());
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        // Rotate JWKS to k2 and wait past cooldown (still well within 60s refresh_interval)
+        version.store(2, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // Unknown kid "k2" must miss snapshot, trigger refresh, and find rotated key k2
+        assert!(
+            cache.resolve_key(Some("k2"), &client).await.is_some(),
+            "rotated kid k2 must trigger JWKS refresh"
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+
+        // Bogus kid immediately after rotation must still be blocked by cooldown (no storm)
+        assert!(cache.resolve_key(Some("still-bogus"), &client).await.is_none());
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+
+        // Token without kid still falls back to the loaded key
+        assert!(cache.resolve_key(None, &client).await.is_some());
     }
 }

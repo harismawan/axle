@@ -85,6 +85,10 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         errors.push("server.cache_max_bytes must be greater than 0".into());
     }
 
+    if cfg.server.cache_total_max_bytes == 0 {
+        errors.push("server.cache_total_max_bytes must be greater than 0".into());
+    }
+
     if HeaderName::from_bytes(cfg.server.request_id_header.as_bytes()).is_err() {
         errors.push(format!(
             "server.request_id_header '{}' is not a valid header name",
@@ -664,5 +668,21 @@ endpoints:
         url_pattern: "/v2/{rest}?owner={id}"
 "#;
         assert!(GatewayConfig::from_yaml_str(yaml_ok).is_ok());
+
+        let yaml_zero_total = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+  cache_total_max_bytes: 0
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_zero_total)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("server.cache_total_max_bytes"), "got: {err}");
     }
 }

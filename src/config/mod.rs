@@ -144,6 +144,9 @@ pub struct ServerConfig {
     /// Default per-endpoint response cache byte budget (default: 64 MiB)
     #[serde(default = "default_cache_max_bytes")]
     pub cache_max_bytes: usize,
+    /// Gateway-wide total response cache byte budget shared across all endpoints (default: 256 MiB)
+    #[serde(default = "default_cache_total_max_bytes")]
+    pub cache_total_max_bytes: usize,
 }
 
 impl Default for ServerConfig {
@@ -171,6 +174,7 @@ impl Default for ServerConfig {
             idle_timeout: default_idle_timeout(),
             max_connections: default_max_connections(),
             cache_max_bytes: default_cache_max_bytes(),
+            cache_total_max_bytes: default_cache_total_max_bytes(),
         }
     }
 }
@@ -198,6 +202,9 @@ fn default_max_connections() -> usize {
 }
 fn default_cache_max_bytes() -> usize {
     64 * 1024 * 1024 // 64 MiB
+}
+fn default_cache_total_max_bytes() -> usize {
+    256 * 1024 * 1024 // 256 MiB
 }
 
 fn default_listen() -> String {

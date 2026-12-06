@@ -140,7 +140,7 @@ struct ConnTimeouts {
 
 #[derive(Clone, Copy)]
 enum ListenerMode {
-    Public,
+    Public { serve_ops: bool },
     Admin,
 }
 
@@ -163,10 +163,12 @@ async fn serve_connection_bounded<I>(
         let guard = svc_activity.begin_request();
         async move {
             let resp = match mode {
-                ListenerMode::Public => match handle_request(st, req, peer_addr, is_tls).await {
-                    Ok(r) => r,
-                    Err(never) => match never {},
-                },
+                ListenerMode::Public { serve_ops } => {
+                    match handle_request(st, req, peer_addr, is_tls, serve_ops).await {
+                        Ok(r) => r,
+                        Err(never) => match never {},
+                    }
+                }
                 ListenerMode::Admin => match handle_admin_request(st, req).await {
                     Ok(r) => r,
                     Err(never) => match never {},
@@ -509,10 +511,11 @@ pub async fn run_server_with_tls_holder(
             .await;
         });
 
-        let pub_task = serve_with_listener_and_tls_holder(
+        let pub_task = serve_listener_inner(
             listener,
             state_holder,
             tls_holder,
+            ListenerMode::Public { serve_ops: false },
             async move {
                 let _ = stop_rx_pub.changed().await;
             },
@@ -534,7 +537,14 @@ pub async fn run_server_with_tls_holder(
         let _ = admin_task.await;
         pub_res
     } else {
-        serve_with_listener_and_tls_holder(listener, state_holder, tls_holder, shutdown).await
+        serve_listener_inner(
+            listener,
+            state_holder,
+            tls_holder,
+            ListenerMode::Public { serve_ops: true },
+            shutdown,
+        )
+        .await
     }
 }
 
@@ -554,11 +564,12 @@ pub async fn serve_with_listener_and_tls_holder(
     tls_holder: TlsAcceptorHolder,
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
+    let serve_ops = state_holder.load().config.server.admin_listen.is_none();
     serve_listener_inner(
         listener,
         state_holder,
         tls_holder,
-        ListenerMode::Public,
+        ListenerMode::Public { serve_ops },
         shutdown,
     )
     .await

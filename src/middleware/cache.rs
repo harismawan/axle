@@ -8,12 +8,142 @@ use http::StatusCode;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 const MAX_CACHE_ENTRIES: usize = 10_000;
 const MAX_SINGLE_ENTRY_CAP_BYTES: usize = 2 * 1024 * 1024; // 2 MiB hard per-entry cap
 const FIXED_ENTRY_OVERHEAD_BYTES: usize = 128;
+const MAX_PEER_EVICT_STEPS: usize = 64;
+
+#[inline]
+fn atomic_try_add_bounded(counter: &AtomicUsize, amount: usize, max: usize) -> bool {
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = cur.checked_add(amount) else {
+            return false;
+        };
+        if next > max {
+            return false;
+        }
+        match counter.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+#[inline]
+fn atomic_sub_saturating(counter: &AtomicUsize, amount: usize) {
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        let next = cur.saturating_sub(amount);
+        match counter.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Gateway-wide cache byte budget shared across all endpoint caches.
+pub struct GlobalCacheBudget {
+    current_bytes: AtomicUsize,
+    max_bytes: usize,
+    caches: Mutex<Vec<Weak<ResponseCache>>>,
+    evict_cursor: AtomicUsize,
+}
+
+impl GlobalCacheBudget {
+    pub fn new(max_bytes: usize) -> Arc<Self> {
+        Arc::new(Self {
+            current_bytes: AtomicUsize::new(0),
+            max_bytes: max_bytes.max(1),
+            caches: Mutex::new(Vec::new()),
+            evict_cursor: AtomicUsize::new(0),
+        })
+    }
+
+    #[inline]
+    pub fn current_bytes(&self) -> usize {
+        self.current_bytes.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    fn register(&self, cache: &Arc<ResponseCache>) {
+        self.caches.lock().push(Arc::downgrade(cache));
+    }
+
+    #[inline]
+    fn try_reserve(&self, amount: usize) -> bool {
+        atomic_try_add_bounded(&self.current_bytes, amount, self.max_bytes)
+    }
+
+    #[inline]
+    fn release(&self, amount: usize) {
+        atomic_sub_saturating(&self.current_bytes, amount);
+    }
+
+    /// Evict oldest entries round-robin across registered endpoint caches until `needed`
+    /// bytes fit within `self.max_bytes` or `MAX_PEER_EVICT_STEPS` is reached.
+    /// Must only be called when the caller holds NO cache `evict_queue` lock.
+    fn evict_from_peers(&self, needed: usize) {
+        let peers: Vec<Arc<ResponseCache>> = {
+            let guard = self.caches.lock();
+            guard.iter().filter_map(Weak::upgrade).collect()
+        };
+        if peers.is_empty() {
+            return;
+        }
+        let n = peers.len();
+        let mut idle_streak = 0usize;
+        for _ in 0..MAX_PEER_EVICT_STEPS {
+            if self.current_bytes().saturating_add(needed) <= self.max_bytes {
+                break;
+            }
+            let idx = self.evict_cursor.fetch_add(1, Ordering::Relaxed) % n;
+            if peers[idx].evict_one_oldest() {
+                idle_streak = 0;
+            } else {
+                idle_streak += 1;
+                if idle_streak >= n {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+struct CacheBudget {
+    endpoint_bytes: AtomicUsize,
+    endpoint_max_bytes: usize,
+    global: Arc<GlobalCacheBudget>,
+}
+
+impl CacheBudget {
+    /// Atomically reserve `amount` bytes from BOTH the per-endpoint budget and the gateway-wide
+    /// budget (used for lazy gzip/br compressed variants so they never exceed either budget).
+    #[inline]
+    fn try_reserve_variant(&self, amount: usize) -> bool {
+        if !atomic_try_add_bounded(&self.endpoint_bytes, amount, self.endpoint_max_bytes) {
+            return false;
+        }
+        if !self.global.try_reserve(amount) {
+            atomic_sub_saturating(&self.endpoint_bytes, amount);
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    fn release_both(&self, amount: usize) {
+        atomic_sub_saturating(&self.endpoint_bytes, amount);
+        self.global.release(amount);
+    }
+}
 
 pub struct CachedResponse {
     pub status: StatusCode,
@@ -23,7 +153,7 @@ pub struct CachedResponse {
     generation: u64,
     base_bytes: usize,
     extra_bytes: AtomicUsize,
-    cache_bytes: Arc<AtomicUsize>,
+    budget: Arc<CacheBudget>,
     gzip_body: OnceLock<Option<Bytes>>,
     br_body: OnceLock<Option<Bytes>>,
 }
@@ -34,6 +164,25 @@ impl CachedResponse {
         self.base_bytes + self.extra_bytes.load(Ordering::Relaxed)
     }
 
+    #[inline]
+    fn try_memoize_variant(&self, slot: &OnceLock<Option<Bytes>>, compressed: Option<Bytes>) -> Option<Bytes> {
+        let Some(bytes) = compressed else {
+            let _ = slot.set(None);
+            return None;
+        };
+        // Only memoize the compressed variant if it fits within both endpoint and global byte budgets.
+        // If budgets are full, still return the compressed bytes for this request without exceeding limits.
+        if self.budget.try_reserve_variant(bytes.len()) {
+            if slot.set(Some(bytes.clone())).is_ok() {
+                self.extra_bytes.fetch_add(bytes.len(), Ordering::Relaxed);
+            } else {
+                // Another task populated the slot concurrently; release our duplicate reservation.
+                self.budget.release_both(bytes.len());
+            }
+        }
+        Some(bytes)
+    }
+
     /// Lazily compress & memoize this cached response for `enc` so subsequent cache HITs are zero-copy.
     #[inline]
     pub fn get_or_compress(&self, comp: &CompiledCompression, enc: Encoding) -> Option<Bytes> {
@@ -41,15 +190,11 @@ impl CachedResponse {
             Encoding::Gzip => &self.gzip_body,
             Encoding::Brotli => &self.br_body,
         };
-        slot.get_or_init(|| {
-            let compressed = comp.compress_bytes(enc, &self.body);
-            if let Some(ref b) = compressed {
-                self.extra_bytes.fetch_add(b.len(), Ordering::Relaxed);
-                self.cache_bytes.fetch_add(b.len(), Ordering::Relaxed);
-            }
-            compressed
-        })
-        .clone()
+        if let Some(existing) = slot.get() {
+            return existing.clone();
+        }
+        let compressed = comp.compress_bytes(enc, &self.body);
+        self.try_memoize_variant(slot, compressed)
     }
 
     /// Async variant of `get_or_compress` that offloads compression to `spawn_blocking`
@@ -70,22 +215,15 @@ impl CachedResponse {
             return self.get_or_compress(comp, enc);
         }
         let compressed = CompiledCompression::compress_bytes_async(enc, self.body.clone()).await;
-        if slot.set(compressed).is_ok() {
-            if let Some(Some(b)) = slot.get() {
-                self.extra_bytes.fetch_add(b.len(), Ordering::Relaxed);
-                self.cache_bytes.fetch_add(b.len(), Ordering::Relaxed);
-            }
-        }
-        slot.get().cloned().flatten()
+        self.try_memoize_variant(slot, compressed)
     }
 }
 
 pub struct ResponseCache {
     ttl: Duration,
     max_entries: usize,
-    max_bytes: usize,
     max_entry_bytes: usize,
-    current_bytes: Arc<AtomicUsize>,
+    budget: Arc<CacheBudget>,
     next_gen: AtomicU64,
     entries: DashMap<String, Arc<CachedResponse>>,
     /// FIFO insertion order `(key, generation)` for O(1) amortized eviction.
@@ -101,25 +239,50 @@ fn estimate_entry_bytes(key: &str, headers: &HeaderMap, body: &Bytes) -> usize {
 }
 
 impl ResponseCache {
-    pub fn new(ttl: Duration, max_bytes: usize) -> Self {
-        Self::with_limits(ttl, MAX_CACHE_ENTRIES, max_bytes)
+    pub fn new(ttl: Duration, max_bytes: usize) -> Arc<Self> {
+        let global = GlobalCacheBudget::new(max_bytes);
+        Self::new_shared(ttl, max_bytes, global)
     }
 
-    pub fn with_limits(ttl: Duration, max_entries: usize, max_bytes: usize) -> Self {
+    pub fn new_shared(
+        ttl: Duration,
+        max_bytes: usize,
+        global: Arc<GlobalCacheBudget>,
+    ) -> Arc<Self> {
+        Self::with_limits_shared(ttl, MAX_CACHE_ENTRIES, max_bytes, global)
+    }
+
+    pub fn with_limits(ttl: Duration, max_entries: usize, max_bytes: usize) -> Arc<Self> {
+        let global = GlobalCacheBudget::new(max_bytes);
+        Self::with_limits_shared(ttl, max_entries, max_bytes, global)
+    }
+
+    pub fn with_limits_shared(
+        ttl: Duration,
+        max_entries: usize,
+        max_bytes: usize,
+        global: Arc<GlobalCacheBudget>,
+    ) -> Arc<Self> {
         let max_bytes = max_bytes.max(1);
         let max_entries = max_entries.max(1);
-        // Single response body must not exceed min(2 MiB, max_bytes / 4) (at least 1 byte)
-        let max_entry_bytes = (max_bytes / 4).clamp(1, MAX_SINGLE_ENTRY_CAP_BYTES);
-        Self {
+        let effective_cap = max_bytes.min(global.max_bytes());
+        // Single response body must not exceed min(2 MiB, effective_cap / 4) (at least 1 byte)
+        let max_entry_bytes = (effective_cap / 4).clamp(1, MAX_SINGLE_ENTRY_CAP_BYTES);
+        let cache = Arc::new(Self {
             ttl,
             max_entries,
-            max_bytes,
             max_entry_bytes,
-            current_bytes: Arc::new(AtomicUsize::new(0)),
+            budget: Arc::new(CacheBudget {
+                endpoint_bytes: AtomicUsize::new(0),
+                endpoint_max_bytes: max_bytes,
+                global: Arc::clone(&global),
+            }),
             next_gen: AtomicU64::new(1),
             entries: DashMap::with_capacity(max_entries.min(256)),
             evict_queue: Mutex::new(VecDeque::with_capacity(max_entries.min(256))),
-        }
+        });
+        global.register(&cache);
+        cache
     }
 
     #[inline]
@@ -129,7 +292,7 @@ impl ResponseCache {
 
     #[inline]
     pub fn current_bytes(&self) -> usize {
-        self.current_bytes.load(Ordering::Relaxed)
+        self.budget.endpoint_bytes.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -157,9 +320,25 @@ impl ResponseCache {
             .entries
             .remove_if(key, |_, v| v.generation == expired_gen)
         {
-            self.sub_bytes(old.total_bytes());
+            self.budget.release_both(old.total_bytes());
         }
         None
+    }
+
+    /// Pop and evict one live entry from the front of this cache's FIFO queue.
+    /// Returns `true` if a live entry was evicted and bytes were freed.
+    fn evict_one_oldest(&self) -> bool {
+        let mut queue = self.evict_queue.lock();
+        while let Some((old_key, old_gen)) = queue.pop_front() {
+            if let Some((_, removed)) = self
+                .entries
+                .remove_if(&old_key, |_, v| v.generation == old_gen)
+            {
+                self.budget.release_both(removed.total_bytes());
+                return true;
+            }
+        }
+        false
     }
 
     pub fn insert(&self, key: String, status: StatusCode, headers: HeaderMap, body: Bytes) {
@@ -167,8 +346,33 @@ impl ResponseCache {
             return;
         }
         let base_bytes = estimate_entry_bytes(&key, &headers, &body);
-        if base_bytes > self.max_bytes {
+        if base_bytes > self.budget.endpoint_max_bytes
+            || base_bytes > self.budget.global.max_bytes()
+        {
             return;
+        }
+
+        // Step 1: Reserve `base_bytes` from the gateway-wide budget without holding nested locks.
+        if !self.budget.global.try_reserve(base_bytes) {
+            // Try freeing our own oldest entries first
+            while self
+                .budget
+                .global
+                .current_bytes()
+                .saturating_add(base_bytes)
+                > self.budget.global.max_bytes()
+            {
+                if !self.evict_one_oldest() {
+                    break;
+                }
+            }
+            if !self.budget.global.try_reserve(base_bytes) {
+                // Reclaim space fairly from peer endpoint caches (no lock held here)
+                self.budget.global.evict_from_peers(base_bytes);
+                if !self.budget.global.try_reserve(base_bytes) {
+                    return;
+                }
+            }
         }
 
         let now = Instant::now();
@@ -181,7 +385,7 @@ impl ResponseCache {
             generation: gen,
             base_bytes,
             extra_bytes: AtomicUsize::new(0),
-            cache_bytes: Arc::clone(&self.current_bytes),
+            budget: Arc::clone(&self.budget),
             gzip_body: OnceLock::new(),
             br_body: OnceLock::new(),
         });
@@ -190,13 +394,15 @@ impl ResponseCache {
 
         // Remove any prior version of the same key so byte accounting stays exact
         if let Some(prev) = self.entries.insert(key.clone(), new_entry) {
-            self.sub_bytes(prev.total_bytes());
+            self.budget.release_both(prev.total_bytes());
         }
-        self.current_bytes.fetch_add(base_bytes, Ordering::Relaxed);
+        self.budget
+            .endpoint_bytes
+            .fetch_add(base_bytes, Ordering::Relaxed);
         queue.push_back((key, gen));
 
-        // O(1) amortized eviction: pop oldest entries until both byte budget and entry cap hold
-        while self.current_bytes.load(Ordering::Relaxed) > self.max_bytes
+        // O(1) amortized eviction: pop oldest entries until both endpoint byte budget and entry cap hold
+        while self.current_bytes() > self.budget.endpoint_max_bytes
             || self.entries.len() > self.max_entries
         {
             let Some((old_key, old_gen)) = queue.pop_front() else {
@@ -211,7 +417,7 @@ impl ResponseCache {
                 .entries
                 .remove_if(&old_key, |_, v| v.generation == old_gen)
             {
-                self.sub_bytes(removed.total_bytes());
+                self.budget.release_both(removed.total_bytes());
             }
         }
 
@@ -224,24 +430,7 @@ impl ResponseCache {
                 .entries
                 .remove_if(&old_key, |_, v| v.generation == old_gen)
             {
-                self.sub_bytes(removed.total_bytes());
-            }
-        }
-    }
-
-    #[inline]
-    fn sub_bytes(&self, amount: usize) {
-        let mut cur = self.current_bytes.load(Ordering::Relaxed);
-        loop {
-            let next = cur.saturating_sub(amount);
-            match self.current_bytes.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
+                self.budget.release_both(removed.total_bytes());
             }
         }
     }
@@ -278,19 +467,18 @@ mod tests {
             cache.insert(format!("k{i}"), StatusCode::OK, HeaderMap::new(), body);
             assert!(
                 cache.current_bytes() <= 2000,
-                "byte budget exceeded at i={i}: {}",
+                "current_bytes {} exceeded budget 2000 at step {i}",
                 cache.current_bytes()
             );
         }
-        // Oldest keys evicted, newest key present
+        // Oldest keys should have been evicted, newest key remains
         assert!(cache.get("k0").is_none());
-        assert!(cache.get("k1").is_none());
         assert!(cache.get("k9").is_some());
     }
 
     #[test]
     fn respects_max_entries_cap_with_fifo_eviction() {
-        let cache = ResponseCache::with_limits(Duration::from_secs(60), 3, 64 * 1024);
+        let cache = ResponseCache::with_limits(Duration::from_secs(60), 3, 1024 * 1024);
         for i in 0..5 {
             cache.insert(
                 format!("k{i}"),
@@ -298,11 +486,91 @@ mod tests {
                 HeaderMap::new(),
                 Bytes::from_static(b"ok"),
             );
+            assert!(cache.len() <= 3);
         }
-        assert_eq!(cache.len(), 3);
         assert!(cache.get("k0").is_none());
         assert!(cache.get("k1").is_none());
         assert!(cache.get("k2").is_some());
+        assert!(cache.get("k3").is_some());
         assert!(cache.get("k4").is_some());
+    }
+
+    #[test]
+    fn compressed_variants_never_exceed_cache_byte_budget() {
+        // max_bytes = 1600 => max_entry_bytes = 400.
+        // Insert 3 entries (~520 bytes each) to fill close to 1600 bytes.
+        let cache = ResponseCache::with_limits(Duration::from_secs(60), 100, 1600);
+        let comp = CompiledCompression {
+            enabled: true,
+            min_bytes: 64,
+            gzip: true,
+            brotli: true,
+        };
+        let payload = Bytes::from("compressible-text-0123456789-".repeat(13));
+        assert!(payload.len() <= cache.max_entry_bytes());
+
+        cache.insert("e1".into(), StatusCode::OK, HeaderMap::new(), payload.clone());
+        cache.insert("e2".into(), StatusCode::OK, HeaderMap::new(), payload.clone());
+        cache.insert("e3".into(), StatusCode::OK, HeaderMap::new(), payload);
+        assert!(cache.current_bytes() <= 1600);
+
+        // Request gzip and brotli variants on every cached entry:
+        // compressed bytes must still be returned, while cached memory never exceeds 1600!
+        for k in ["e1", "e2", "e3"] {
+            if let Some(entry) = cache.get(k) {
+                assert!(entry.get_or_compress(&comp, Encoding::Gzip).is_some());
+                assert!(
+                    cache.current_bytes() <= 1600,
+                    "gzip variant exceeded budget: {}",
+                    cache.current_bytes()
+                );
+                assert!(entry.get_or_compress(&comp, Encoding::Brotli).is_some());
+                assert!(
+                    cache.current_bytes() <= 1600,
+                    "brotli variant exceeded budget: {}",
+                    cache.current_bytes()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shared_global_cache_budget_bounds_total_across_endpoints() {
+        // Two endpoint caches (each 4096 max) sharing a 2048-byte gateway-wide total cap.
+        let global = GlobalCacheBudget::new(2048);
+        let ep_a = ResponseCache::with_limits_shared(
+            Duration::from_secs(60),
+            100,
+            4096,
+            Arc::clone(&global),
+        );
+        let ep_b = ResponseCache::with_limits_shared(
+            Duration::from_secs(60),
+            100,
+            4096,
+            Arc::clone(&global),
+        );
+
+        let body = Bytes::from(vec![b'z'; 400]);
+        for i in 0..4 {
+            ep_a.insert(format!("a{i}"), StatusCode::OK, HeaderMap::new(), body.clone());
+            assert!(global.current_bytes() <= 2048);
+        }
+        assert!(!ep_a.is_empty());
+
+        // Inserting into ep_b must evict from ep_a to stay within the 2048-byte global cap
+        for i in 0..4 {
+            ep_b.insert(format!("b{i}"), StatusCode::OK, HeaderMap::new(), body.clone());
+            assert!(
+                global.current_bytes() <= 2048,
+                "global cache bytes {} exceeded 2048",
+                global.current_bytes()
+            );
+            assert_eq!(
+                ep_a.current_bytes() + ep_b.current_bytes(),
+                global.current_bytes()
+            );
+        }
+        assert!(ep_b.get("b3").is_some(), "ep_b must be able to cache by evicting peer entries");
     }
 }

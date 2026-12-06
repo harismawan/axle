@@ -241,12 +241,13 @@ pub async fn handle_request(
     mut req: Request<Incoming>,
     peer_addr: SocketAddr,
     is_tls: bool,
+    serve_ops: bool,
 ) -> Result<Response<ProxyBody>, std::convert::Infallible> {
     let start = Instant::now();
 
-    // Built-in operational endpoints are served on the public listener only when
-    // no dedicated server.admin_listen is configured.
-    if state.config.server.admin_listen.is_none() {
+    // Built-in operational endpoints are served on the public listener only when no dedicated
+    // admin listener was started (captured at listener startup so SIGHUP cannot orphan /__health).
+    if serve_ops {
         if let Some(resp) = try_serve_operational(&state, req.method(), req.uri().path()) {
             return Ok(resp);
         }
@@ -794,6 +795,7 @@ async fn dispatch_request(
                     req_body,
                     client_upgrade,
                     is_cacheable,
+                    is_head,
                     max_body,
                     endpoint_deadline,
                 )
@@ -908,7 +910,9 @@ async fn dispatch_request(
             )
             .await;
             let resp_body = if is_head {
-                headers.insert(CONTENT_LENGTH, HeaderValue::from(out_bytes.len()));
+                if !out_bytes.is_empty() || !headers.contains_key(CONTENT_LENGTH) {
+                    headers.insert(CONTENT_LENGTH, HeaderValue::from(out_bytes.len()));
+                }
                 full_body(Bytes::new())
             } else {
                 full_body(out_bytes)
