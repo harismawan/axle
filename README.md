@@ -69,24 +69,29 @@ See [USAGE.md](./USAGE.md) for the complete reference of every configuration opt
 
 | Section / Field | Description |
 | --- | --- |
-| `server.listen` | Bind address (`ip:port`), default `0.0.0.0:8080` |
-| `server.admin_listen` | Optional dedicated bind address (`ip:port`) serving `/__health` and `/__metrics` exclusively (isolated from public listener) |
-| `server.timeout` | Default request/connect/body timeout (e.g. `3s`) |
-| `server.header_read_timeout` | Timeout for reading HTTP/1.1 headers & pre-first-request idle sockets (default `10s`) |
+| `server.listen` | Public TCP bind address (`ip:port`), default `0.0.0.0:8080` |
+| `server.admin_listen` | Optional dedicated bind address (`ip:port`) serving `/__health` and `/__metrics` exclusively |
+| `server.timeout` | Default request, backend, and upstream connect timeout (default `3s`) |
+| `server.max_body_bytes` | Max incoming request and buffered upstream response size in bytes (default `4 MiB`) |
+| `server.pool_max_idle_per_host` | Max idle keep-alive connections per upstream host (default `128`) |
+| `server.pool_idle_timeout` | Idle timeout before closing pooled upstream connections (default `90s`) |
+| `server.tcp_nodelay` | Enable `TCP_NODELAY` on server and upstream sockets (default `true`) |
+| `server.metrics_enabled` | Enable Prometheus `GET /__metrics` endpoint (default `true`) |
+| `server.health_enabled` | Enable `GET /__health` endpoint (default `true`) |
+| `server.shutdown_timeout` | Max connection draining duration on `SIGINT`/`SIGTERM` (default `10s`) |
+| `server.trusted_proxies` | Trusted proxy IPs/CIDRs allowed to supply `X-Forwarded-For` / `X-Real-IP` |
+| `server.tls` | Optional TLS termination (`cert_path`, `key_path`) with HTTP/2 ALPN |
+| `server.compression` | Response compression (`enabled`, `min_bytes`, `gzip`, `brotli`) |
+| `server.access_log` | Enable structured per-request access logs (default `false`) |
+| `server.request_id_header` | Correlation ID header name (default `X-Request-Id`) |
+| `server.header_read_timeout` | Timeout for reading HTTP/1.1 headers and pre-first-request idle sockets (default `10s`) |
 | `server.tls_handshake_timeout` | Timeout for incoming TLS handshakes (default `10s`) |
 | `server.http2_keep_alive_interval` | Interval for HTTP/2 PING keep-alive frames (default `30s`) |
 | `server.http2_keep_alive_timeout` | Timeout waiting for HTTP/2 PING ACK (default `10s`) |
 | `server.idle_timeout` | Idle timeout closing keep-alive HTTP/1.1 & HTTP/2 connections with no active streams (default `60s`) |
 | `server.max_connections` | Max concurrent client TCP connections (default `10000`) |
-| `server.cache_max_bytes` | Default per-endpoint response cache byte budget (default `64 MiB`; per-entry cap is `min(2 MiB, effective_cap / 4)`) |
+| `server.cache_max_bytes` | Default per-endpoint response cache byte budget (default `64 MiB`) |
 | `server.cache_total_max_bytes` | Gateway-wide total response cache byte budget shared across all cached endpoints (default `256 MiB`) |
-| `server.max_body_bytes` | Max request & buffered upstream response size in bytes |
-| `server.pool_max_idle_per_host` | Upstream HTTP keep-alive pool size per host |
-| `server.trusted_proxies` | Trusted proxy IPs/CIDRs allowed to supply `X-Forwarded-For` / `X-Real-IP` |
-| `server.compression` | Response compression (`enabled`, `min_bytes`, `gzip`, `brotli`) |
-| `server.tls` | Optional TLS termination (`cert_path`, `key_path`) with HTTP/2 ALPN |
-| `server.request_id_header` | Correlation ID header name (default `X-Request-Id`) |
-| `server.access_log` | Enable structured per-request access logs (`true`/`false`) |
 | `cors` | Global default CORS policy (overridable or `disabled: true` per endpoint) |
 | `rate_limit` | Global default token bucket (`per_second`, `burst`, `strategy: global\|ip`; overridable or `disabled: true` per endpoint) |
 | `auth` | Global default `api_key`/`jwt` auth (overridable or `disabled: true` per endpoint) |
@@ -97,25 +102,32 @@ See [USAGE.md](./USAGE.md) for the complete reference of every configuration opt
 | `endpoints[].timeout` / `max_body_bytes` / `access_log` | Per-endpoint overrides for global `server.*` defaults |
 | `endpoints[].compression` / `cors` | Per-endpoint overrides (supports `enabled: false` / `disabled: true`) |
 | `endpoints[].output_encoding` | `json` (fan-out/aggregate) or `no-op` (streaming/WS/gRPC passthrough) |
-| `endpoints[].cache_ttl` | Optional stateless in-memory TTL cache for `GET`/`HEAD` |
+| `endpoints[].cache_ttl` / `cache_max_bytes` | Optional stateless in-memory TTL cache for `GET`/`HEAD` and per-endpoint byte budget override |
 | `endpoints[].auth` / `rate_limit` | Per-endpoint overrides (supports `disabled: true` to bypass global defaults) |
-| `backends[].hosts` | Upstream base URLs (`http://` or `https://`), round-robin load balanced (mutually exclusive with `discovery`) |
-| `backends[].discovery` | DNS-based A/AAAA host discovery (`dns`, `port`, `scheme`, `refresh_interval`); swaps hosts lock-free via `ArcSwap`, keeps last good set on failure, returns `503` if initial resolution fails, defaults TLS `server_name` to `discovery.dns` when `scheme: https`, and works with `health_check`/`outlier_detection` |
-| `backends[].url_pattern` | Upstream path/query template with `{param}` substitution |
-| `backends[].retries` / `retry_backoff` | Retry & failover count across `hosts` with exponential backoff |
+| `backends[].hosts` | Static upstream base URLs (`http://` or `https://`), round-robin load balanced (mutually exclusive with `discovery`) |
+| `backends[].discovery` | Background DNS A/AAAA host discovery (`dns`, `port`, `scheme`, `refresh_interval`; defaults TLS `server_name` to `dns` for `https`) |
+| `backends[].url_pattern` | Upstream path/query template with `{param}` substitution (all params validated against route `path`) |
+| `backends[].method` | Override HTTP method sent to this backend (defaults to incoming request method) |
+| `backends[].timeout` | Per-backend attempt timeout override (inherits `endpoints[].timeout`) |
 | `backends[].group` | Nest backend JSON under a top-level key |
 | `backends[].target` | Extract nested dot-separated field (e.g. `data.user`) |
 | `backends[].is_collection` | Wrap JSON array into `{"collection": [...]}` |
-| `backends[].allow` / `deny` | Filter JSON fields with dot-notation support including arrays of objects (e.g. `address.city`, `items.secret`; mutually exclusive) |
-| `backends[].mapping` | Rename/move JSON keys with dot-notation support (`email: contact.email`, `address.city: city`, `address.geo.lat: location.lat`) |
+| `backends[].allow` | Whitelist JSON fields with dot-notation support (mutually exclusive with `deny`) |
+| `backends[].deny` | Blacklist JSON fields with dot-notation support (mutually exclusive with `allow`) |
+| `backends[].mapping` | Rename/move JSON keys with dot-notation support (`email: contact.email`, `address.city: city`) |
+| `backends[].extra_headers` | Static headers always injected on requests to this backend (overrides client values) |
 | `backends[].on_error` | `fail` (default) or `ignore` (partial response degradation) |
-| `backends[].fallback` | Static JSON value returned when this backend fails |
+| `backends[].fallback` | Static JSON value returned when this backend fails (`json` mode) |
+| `backends[].retries` | Retry/failover count across hosts on connect/timeout/`5xx` (non-streamed bodies only in `no-op`) |
+| `backends[].retry_backoff` | Base exponential retry delay (default `50ms`; `0ms` for instant failover) |
+| `backends[].retry_non_idempotent` | Allow retrying `POST`/`PATCH` requests (default `false`) |
 | `backends[].circuit_breaker` | Per-backend lock-free circuit breaker (`max_errors`, `timeout`) |
-| `backends[].http2_only` | Enable prior-knowledge HTTP/2 (h2c on `http://` upstreams, HTTP/2-only on `https://`) for gRPC/HTTP/2 backends |
-| `backends[].tls` | Optional per-backend upstream TLS / mTLS (`ca_file`, `client_cert_file`, `client_key_file`, `server_name`, `insecure_skip_verify`) |
-| `backends[].host_header` / `preserve_host` | Override upstream `Host` header with a fixed value or forward the client's `Host` (mutually exclusive; default derives `Host` from upstream URL) |
-| `backends[].health_check` | Active background HTTP health probing per host (`path`, `interval`, `timeout`, `healthy_threshold`, `unhealthy_threshold`, `expected_status`); exposed via `axle_backend_host_healthy` in `/__metrics` |
-| `backends[].outlier_detection` | Passive host ejection on consecutive connect/timeout/5xx errors (`consecutive_failures`, `base_ejection_time`, `max_ejection_time`, optional `ejection_decay`) with exponential backoff and gradual decay; fails open if all hosts are unhealthy |
+| `backends[].http2_only` | Enable prior-knowledge HTTP/2 (h2c on `http://` upstreams, HTTP/2-only on `https://`) for gRPC/HTTP/2 |
+| `backends[].tls` | Per-backend upstream TLS/mTLS (`ca_file`, `client_cert_file`, `client_key_file`, `server_name`, `insecure_skip_verify`) |
+| `backends[].host_header` | Send a fixed `Host` header to upstream (mutually exclusive with `preserve_host`) |
+| `backends[].preserve_host` | Forward the incoming client `Host` header to upstream (mutually exclusive with `host_header`) |
+| `backends[].health_check` | Concurrent background HTTP health probes (`path`, `interval`, `timeout`, `healthy_threshold`, `unhealthy_threshold`, `expected_status`) |
+| `backends[].outlier_detection` | Passive host ejection with exponential backoff and gradual decay (`consecutive_failures`, `base_ejection_time`, `max_ejection_time`, `ejection_decay`) |
 
 ## Tests & Local Benchmark
 
