@@ -181,7 +181,7 @@ fn adaptive_lgwin(len: usize) -> u32 {
 fn compress_brotli(input: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut out = Vec::with_capacity(input.len() / 2);
     let lgwin = adaptive_lgwin(input.len());
-    let mut writer = brotli::CompressorWriter::new(&mut out, input.len().min(4096).max(256), 4, lgwin);
+    let mut writer = brotli::CompressorWriter::new(&mut out, input.len().clamp(256, 4096), 4, lgwin);
     writer.write_all(input)?;
     drop(writer);
     Ok(out)

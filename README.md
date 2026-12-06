@@ -66,7 +66,13 @@ See [USAGE.md](./USAGE.md) for the complete reference of every configuration opt
 | Section / Field | Description |
 | --- | --- |
 | `server.listen` | Bind address (`ip:port`), default `0.0.0.0:8080` |
-| `server.timeout` | Default request/connect timeout (e.g. `3s`) |
+| `server.timeout` | Default request/connect/body timeout (e.g. `3s`) |
+| `server.header_read_timeout` | Timeout for reading HTTP/1.1 headers & pre-first-request idle sockets (default `10s`) |
+| `server.tls_handshake_timeout` | Timeout for incoming TLS handshakes (default `10s`) |
+| `server.http2_keep_alive_interval` | Interval for HTTP/2 PING keep-alive frames (default `30s`) |
+| `server.http2_keep_alive_timeout` | Timeout waiting for HTTP/2 PING ACK (default `10s`) |
+| `server.idle_timeout` | Idle timeout closing keep-alive HTTP/1.1 & HTTP/2 connections with no active streams (default `60s`) |
+| `server.max_connections` | Max concurrent client TCP connections (default `10000`) |
 | `server.max_body_bytes` | Max request & buffered upstream response size in bytes |
 | `server.pool_max_idle_per_host` | Upstream HTTP keep-alive pool size per host |
 | `server.trusted_proxies` | Trusted proxy IPs/CIDRs allowed to supply `X-Forwarded-For` / `X-Real-IP` |

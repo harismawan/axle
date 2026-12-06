@@ -58,10 +58,19 @@ pub struct CompiledMapping {
     pub to: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamPosition {
+    Path,
+    Query,
+}
+
 #[derive(Debug, Clone)]
 pub enum TemplateSegment {
     Literal(String),
-    Param(String),
+    Param {
+        name: String,
+        position: ParamPosition,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -70,21 +79,157 @@ pub struct CompiledUrlTemplate {
     has_query: bool,
 }
 
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Percent-decode ASCII `%XX` sequences into raw bytes for security inspection.
+fn percent_decode_bytes(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+fn has_encoded_byte(input: &str, pred: impl Fn(u8) -> bool) -> bool {
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                if pred((hi << 4) | lo) {
+                    return true;
+                }
+                i += 3;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Detect `.` / `..` segments including percent-encoded forms (`%2e`, `%2E`, mixed)
+/// and servlet matrix-parameter bypasses (`..;`, `.;`, `..;x`, `%2e%2e;`, `..%3b`).
+fn is_dot_segment(seg: &str) -> bool {
+    let decoded = percent_decode_bytes(seg);
+    let base = match decoded.iter().position(|&b| b == b';') {
+        Some(idx) => &decoded[..idx],
+        None => decoded.as_slice(),
+    };
+    base == b"." || base == b".."
+}
+
+/// Validate a matched route parameter against path traversal and unsafe encodings.
+/// - Single-segment params (`!is_catch_all`): reject `.` / `..` (raw or percent-encoded),
+///   reject raw or percent-encoded `/` (`%2f`), `\` (`%5c`), and control/NUL bytes.
+/// - Catch-all params (`{*rest}`): allow raw `/` segment separators, but reject any dot-segment
+///   (`.`,`..`, raw or percent-encoded), raw or percent-encoded `\`, percent-encoded `/`, and control/NUL bytes.
+pub fn validate_route_param(val: &str, is_catch_all: bool) -> Result<(), &'static str> {
+    // Reject raw backslash and ASCII control bytes
+    if val
+        .bytes()
+        .any(|b| b == b'\\' || b < 0x20 || b == 0x7f)
+    {
+        return Err("invalid characters in route parameter");
+    }
+
+    // Reject percent-encoded backslash, NUL, or control characters
+    if has_encoded_byte(val, |b| b == b'\\' || b < 0x20 || b == 0x7f) {
+        return Err("invalid percent-encoded characters in route parameter");
+    }
+
+    if !is_catch_all {
+        if val.contains('/') || has_encoded_byte(val, |b| b == b'/') {
+            return Err("slash not permitted in single-segment route parameter");
+        }
+        if is_dot_segment(val) {
+            return Err("dot-segment traversal not permitted in route parameter");
+        }
+        return Ok(());
+    }
+
+    // Catch-all: reject percent-encoded slashes and inspect every '/'-separated segment
+    if has_encoded_byte(val, |b| b == b'/') {
+        return Err("percent-encoded slash not permitted in route parameter");
+    }
+    for seg in val.split('/') {
+        if is_dot_segment(seg) {
+            return Err("dot-segment traversal not permitted in route parameter");
+        }
+    }
+    Ok(())
+}
+
+fn push_percent_encoded(out: &mut String, b: u8) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    out.push('%');
+    out.push(HEX[(b >> 4) as usize] as char);
+    out.push(HEX[(b & 0x0f) as usize] as char);
+}
+
+fn append_encoded_query_param(out: &mut String, val: &str) {
+    for &b in val.as_bytes() {
+        match b {
+            b'&' | b'=' | b'#' | b'+' | b'?' | b' ' | b'"' | b'<' | b'>' | b'{' | b'}'
+            | b'|' | b'\\' | b'^' | b'`' | 0x00..=0x1f | 0x7f => push_percent_encoded(out, b),
+            _ => out.push(b as char),
+        }
+    }
+}
+
+fn append_encoded_path_param(out: &mut String, val: &str) {
+    for &b in val.as_bytes() {
+        match b {
+            b'?' | b'#' | b' ' | b'"' | b'<' | b'>' | b'{' | b'}' | b'|' | b'\\' | b'^'
+            | b'`' | 0x00..=0x1f | 0x7f => push_percent_encoded(out, b),
+            _ => out.push(b as char),
+        }
+    }
+}
+
 impl CompiledUrlTemplate {
     pub fn compile(pattern: &str) -> Self {
         let mut segments = Vec::new();
         let mut cursor = 0;
         let bytes = pattern.as_bytes();
         let mut i = 0;
+        let mut in_query = false;
 
         while i < bytes.len() {
+            if bytes[i] == b'?' {
+                in_query = true;
+            }
             if bytes[i] == b'{' {
                 if let Some(end_rel) = pattern[i + 1..].find('}') {
                     if i > cursor {
                         segments.push(TemplateSegment::Literal(pattern[cursor..i].to_string()));
                     }
                     let param_name = pattern[i + 1..i + 1 + end_rel].trim().to_string();
-                    segments.push(TemplateSegment::Param(param_name));
+                    segments.push(TemplateSegment::Param {
+                        name: param_name,
+                        position: if in_query {
+                            ParamPosition::Query
+                        } else {
+                            ParamPosition::Path
+                        },
+                    });
                     i = i + 1 + end_rel + 1;
                     cursor = i;
                     continue;
@@ -107,7 +252,7 @@ impl CompiledUrlTemplate {
     pub fn has_params(&self) -> bool {
         self.segments
             .iter()
-            .any(|s| matches!(s, TemplateSegment::Param(_)))
+            .any(|s| matches!(s, TemplateSegment::Param { .. }))
     }
 
     pub fn render(&self, base_host: &str, params: &[(&str, &str)], extra_query: Option<&str>) -> String {
@@ -117,9 +262,12 @@ impl CompiledUrlTemplate {
         for seg in &self.segments {
             match seg {
                 TemplateSegment::Literal(lit) => out.push_str(lit),
-                TemplateSegment::Param(name) => {
+                TemplateSegment::Param { name, position } => {
                     if let Some((_, val)) = params.iter().find(|(k, _)| *k == name.as_str()) {
-                        out.push_str(val);
+                        match position {
+                            ParamPosition::Path => append_encoded_path_param(&mut out, val),
+                            ParamPosition::Query => append_encoded_query_param(&mut out, val),
+                        }
                     }
                 }
             }
@@ -144,7 +292,10 @@ impl CompiledUrlTemplate {
 pub enum HeaderFilter {
     None,
     All,
-    AllowList(HashSet<HeaderName>),
+    AllowList {
+        set: HashSet<HeaderName>,
+        sorted: Vec<HeaderName>,
+    },
 }
 
 impl HeaderFilter {
@@ -162,7 +313,9 @@ impl HeaderFilter {
             })?;
             set.insert(hn);
         }
-        Ok(Self::AllowList(set))
+        let mut sorted: Vec<HeaderName> = set.iter().cloned().collect();
+        sorted.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        Ok(Self::AllowList { set, sorted })
     }
 
     #[inline]
@@ -170,7 +323,7 @@ impl HeaderFilter {
         match self {
             Self::None => false,
             Self::All => true,
-            Self::AllowList(set) => set.contains(name),
+            Self::AllowList { set, .. } => set.contains(name),
         }
     }
 
@@ -420,6 +573,42 @@ pub struct CompiledEndpoint {
     pub auth: Option<Arc<CompiledAuth>>,
     pub backends: Vec<CompiledBackend>,
     pub metrics: Arc<EndpointMetrics>,
+    catch_all_params: HashSet<String>,
+}
+
+fn extract_catch_all_params(route_path: &str) -> HashSet<String> {
+    let mut set = HashSet::new();
+    let bytes = route_path.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            if let Some(end_rel) = route_path[i + 2..].find('}') {
+                let name = route_path[i + 2..i + 2 + end_rel].trim();
+                if !name.is_empty() {
+                    set.insert(name.to_string());
+                }
+                i = i + 2 + end_rel + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    set
+}
+
+impl CompiledEndpoint {
+    #[inline]
+    pub fn is_catch_all_param(&self, name: &str) -> bool {
+        self.catch_all_params.contains(name)
+    }
+
+    #[inline]
+    pub fn claim_header_names(&self) -> &[HeaderName] {
+        match &self.auth {
+            Some(a) => a.propagated_header_names(),
+            None => &[],
+        }
+    }
 }
 
 struct GlobalDefaults<'a> {
@@ -507,6 +696,7 @@ impl CompiledEndpoint {
 
         let method = cfg.method.to_uppercase();
         let metrics = registry.register_endpoint(&method, &cfg.path);
+        let catch_all_params = extract_catch_all_params(&cfg.path);
 
         Ok(Self {
             path: cfg.path.clone(),
@@ -525,6 +715,7 @@ impl CompiledEndpoint {
             auth,
             backends,
             metrics,
+            catch_all_params,
         })
     }
 }

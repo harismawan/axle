@@ -1,7 +1,7 @@
 use crate::config::compiled::{CompiledBackend, CompiledEndpoint, CompiledMapping, FieldTree};
 use crate::config::ErrorStrategy;
 use crate::metrics::Metrics;
-use crate::proxy::client::{is_hop_by_hop_header, UpstreamClient};
+use crate::proxy::client::{is_forwarding_header, is_hop_by_hop_header, UpstreamClient};
 use bytes::Bytes;
 use futures_util::future::join_all;
 use http::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
@@ -13,12 +13,34 @@ use std::sync::atomic::Ordering;
 pub struct AggregatedResponse {
     pub status: StatusCode,
     pub body: Bytes,
+    pub upstream_cacheable: bool,
 }
 
 #[derive(Debug)]
 pub struct BackendCallError {
     pub status: StatusCode,
     pub message: String,
+}
+
+#[derive(Debug)]
+pub enum BodyReadError {
+    TooLarge,
+    Io(String),
+}
+
+impl BodyReadError {
+    pub fn into_call_error(self) -> BackendCallError {
+        match self {
+            Self::TooLarge => BackendCallError {
+                status: StatusCode::BAD_GATEWAY,
+                message: "upstream response exceeded max_body_bytes".into(),
+            },
+            Self::Io(msg) => BackendCallError {
+                status: StatusCode::BAD_GATEWAY,
+                message: msg,
+            },
+        }
+    }
 }
 
 /// Execute all configured backends concurrently (fan-out) and merge JSON payloads.
@@ -29,11 +51,13 @@ pub async fn execute_aggregate(
     endpoint: &CompiledEndpoint,
     req_method: &Method,
     req_headers: &HeaderMap,
+    forwarding_headers: &[(HeaderName, HeaderValue)],
     propagated_headers: &[(HeaderName, HeaderValue)],
     params: &[(&str, &str)],
     filtered_query: Option<&str>,
     req_body: &Bytes,
     max_body_bytes: usize,
+    endpoint_deadline: tokio::time::Instant,
 ) -> Result<AggregatedResponse, BackendCallError> {
     // Single-backend fast path: direct `.await` avoids `join_all` Vec/state-machine allocation
     if endpoint.backends.len() == 1 {
@@ -48,23 +72,25 @@ pub async fn execute_aggregate(
                 backend,
                 req_method,
                 req_headers,
+                forwarding_headers,
                 propagated_headers,
                 params,
                 filtered_query,
                 req_body,
                 max_body_bytes,
-                true,
+                endpoint_deadline,
             )
             .await;
 
             return match res {
-                Ok((status, body)) => Ok(AggregatedResponse {
+                Ok((status, body, upstream_hdrs)) => Ok(AggregatedResponse {
                     status,
                     body: if body.is_empty() {
                         Bytes::from_static(b"{}")
                     } else {
                         body
                     },
+                    upstream_cacheable: crate::proxy::is_response_cacheable(&upstream_hdrs),
                 }),
                 Err(err) => {
                     if let Some(fb) = &backend.fallback {
@@ -72,12 +98,14 @@ pub async fn execute_aggregate(
                         return Ok(AggregatedResponse {
                             status: StatusCode::OK,
                             body: bytes,
+                            upstream_cacheable: false,
                         });
                     }
                     if backend.on_error == ErrorStrategy::Ignore {
                         return Ok(AggregatedResponse {
                             status: StatusCode::OK,
                             body: Bytes::from_static(b"{}"),
+                            upstream_cacheable: false,
                         });
                     }
                     Err(err)
@@ -92,20 +120,25 @@ pub async fn execute_aggregate(
             backend,
             req_method,
             req_headers,
+            forwarding_headers,
             propagated_headers,
             params,
             filtered_query,
             req_body,
             max_body_bytes,
-            true,
+            endpoint_deadline,
         )
         .await;
 
         return match res {
-            Ok((status, val, raw_len)) => {
+            Ok((status, val, raw_len, upstream_hdrs)) => {
                 let final_val = wrap_group(val, backend.group.as_deref());
                 let body = encode_json_presized(&final_val, raw_len)?;
-                Ok(AggregatedResponse { status, body })
+                Ok(AggregatedResponse {
+                    status,
+                    body,
+                    upstream_cacheable: crate::proxy::is_response_cacheable(&upstream_hdrs),
+                })
             }
             Err(err) => {
                 if let Some(fb) = &backend.fallback {
@@ -114,12 +147,14 @@ pub async fn execute_aggregate(
                     return Ok(AggregatedResponse {
                         status: StatusCode::OK,
                         body,
+                        upstream_cacheable: false,
                     });
                 }
                 if backend.on_error == ErrorStrategy::Ignore {
                     return Ok(AggregatedResponse {
                         status: StatusCode::OK,
                         body: Bytes::from_static(b"{}"),
+                        upstream_cacheable: false,
                     });
                 }
                 Err(err)
@@ -136,26 +171,32 @@ pub async fn execute_aggregate(
             backend,
             req_method,
             req_headers,
+            forwarding_headers,
             propagated_headers,
             params,
             filtered_query,
             req_body,
             max_body_bytes,
-            false,
+            endpoint_deadline,
         )
     });
 
     let results = join_all(futures).await;
     let mut merged = Map::with_capacity(endpoint.backends.len() * 4);
     let mut estimated_bytes = 64usize;
+    let mut all_cacheable = true;
 
     for (backend, result) in endpoint.backends.iter().zip(results) {
         match result {
-            Ok((_status, val, raw_len)) => {
+            Ok((_status, val, raw_len, upstream_hdrs)) => {
                 estimated_bytes = estimated_bytes.saturating_add(raw_len);
+                if !crate::proxy::is_response_cacheable(&upstream_hdrs) {
+                    all_cacheable = false;
+                }
                 merge_value(&mut merged, val, backend.group.as_deref());
             }
             Err(err) => {
+                all_cacheable = false;
                 if let Some(fb) = &backend.fallback {
                     merge_value(&mut merged, fb.clone(), backend.group.as_deref());
                 } else if backend.on_error == ErrorStrategy::Fail {
@@ -169,6 +210,7 @@ pub async fn execute_aggregate(
     Ok(AggregatedResponse {
         status: StatusCode::OK,
         body,
+        upstream_cacheable: all_cacheable,
     })
 }
 
@@ -214,26 +256,28 @@ async fn call_and_transform_backend(
     backend: &CompiledBackend,
     req_method: &Method,
     req_headers: &HeaderMap,
+    forwarding_headers: &[(HeaderName, HeaderValue)],
     propagated_headers: &[(HeaderName, HeaderValue)],
     params: &[(&str, &str)],
     filtered_query: Option<&str>,
     req_body: &Bytes,
     max_body_bytes: usize,
-    is_single_backend: bool,
-) -> Result<(StatusCode, Value, usize), BackendCallError> {
-    let (status, body_bytes) = call_backend_raw(
+    endpoint_deadline: tokio::time::Instant,
+) -> Result<(StatusCode, Value, usize, HeaderMap), BackendCallError> {
+    let (status, body_bytes, upstream_hdrs) = call_backend_raw(
         client,
         metrics,
         endpoint,
         backend,
         req_method,
         req_headers,
+        forwarding_headers,
         propagated_headers,
         params,
         filtered_query,
         req_body,
         max_body_bytes,
-        is_single_backend,
+        endpoint_deadline,
     )
     .await?;
 
@@ -248,7 +292,7 @@ async fn call_and_transform_backend(
     };
 
     let transformed = transform_value(json_val, backend);
-    Ok((status, transformed, raw_len))
+    Ok((status, transformed, raw_len, upstream_hdrs))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -259,24 +303,39 @@ async fn call_backend_raw(
     backend: &CompiledBackend,
     req_method: &Method,
     req_headers: &HeaderMap,
+    forwarding_headers: &[(HeaderName, HeaderValue)],
     propagated_headers: &[(HeaderName, HeaderValue)],
     params: &[(&str, &str)],
     filtered_query: Option<&str>,
     req_body: &Bytes,
     max_body_bytes: usize,
-    is_single_backend: bool,
-) -> Result<(StatusCode, Bytes), BackendCallError> {
-    if let Some(cb) = &backend.circuit_breaker {
-        if !cb.allow_request() {
-            metrics
-                .circuit_open_rejections
-                .fetch_add(1, Ordering::Relaxed);
-            return Err(BackendCallError {
-                status: StatusCode::SERVICE_UNAVAILABLE,
-                message: "upstream circuit breaker is open".into(),
-            });
-        }
+    endpoint_deadline: tokio::time::Instant,
+) -> Result<(StatusCode, Bytes, HeaderMap), BackendCallError> {
+    // If pre-upstream work (auth/body read) already exhausted the endpoint budget,
+    // fail without acquiring or blaming the backend's circuit breaker.
+    if tokio::time::Instant::now() >= endpoint_deadline {
+        return Err(BackendCallError {
+            status: StatusCode::GATEWAY_TIMEOUT,
+            message: "endpoint timeout exceeded".into(),
+        });
     }
+
+    let mut cb_permit = if let Some(cb) = &backend.circuit_breaker {
+        match cb.acquire() {
+            Some(p) => Some(p),
+            None => {
+                metrics
+                    .circuit_open_rejections
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(BackendCallError {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    message: "upstream circuit breaker is open".into(),
+                });
+            }
+        }
+    } else {
+        None
+    };
 
     let method = backend
         .method_override
@@ -289,20 +348,39 @@ async fn call_backend_raw(
     } else {
         1
     };
-    let need_inner_timeout = !is_single_backend || max_attempts > 1 || backend.timeout < endpoint.timeout;
     let scan_req_headers = !endpoint.input_headers.is_none();
+    let claim_headers = endpoint.claim_header_names();
 
     let mut last_err = None;
 
     for attempt in 0..max_attempts {
         if attempt > 0 {
-            metrics.backend_retries.fetch_add(1, Ordering::Relaxed);
+            let now = tokio::time::Instant::now();
+            if now >= endpoint_deadline {
+                break;
+            }
             if !backend.retry_backoff.is_zero() {
                 let shift = (attempt - 1).min(5);
                 let delay = backend.retry_backoff.saturating_mul(1u32 << shift);
+                if now + delay >= endpoint_deadline {
+                    break;
+                }
+                metrics.backend_retries.fetch_add(1, Ordering::Relaxed);
                 tokio::time::sleep(delay).await;
+            } else {
+                metrics.backend_retries.fetch_add(1, Ordering::Relaxed);
             }
         }
+
+        let attempt_start = tokio::time::Instant::now();
+        if attempt_start >= endpoint_deadline {
+            last_err = Some(BackendCallError {
+                status: StatusCode::GATEWAY_TIMEOUT,
+                message: "upstream request timed out".into(),
+            });
+            break;
+        }
+        let attempt_deadline = (attempt_start + backend.timeout).min(endpoint_deadline);
 
         let target_uri = backend
             .resolve_uri(start_host_idx, attempt, params, filtered_query)
@@ -319,7 +397,10 @@ async fn call_backend_raw(
         if scan_req_headers {
             for (name, value) in req_headers {
                 let lower = name.as_str();
-                if !is_hop_by_hop_header(lower) && endpoint.input_headers.allows(name) {
+                if !is_hop_by_hop_header(lower)
+                    && !is_forwarding_header(lower)
+                    && endpoint.input_headers.allows(name)
+                {
                     out_hdrs.append(name.clone(), value.clone());
                 }
             }
@@ -331,27 +412,41 @@ async fn call_backend_raw(
             }
         }
 
-        for (name, value) in propagated_headers {
-            out_hdrs.append(name.clone(), value.clone());
+        // Always strip every configured JWT claim target header even if absent from the token
+        for hdr_name in claim_headers {
+            out_hdrs.remove(hdr_name);
         }
 
+        // Gateway-controlled proxy forwarding headers (never client-supplied)
+        for (name, value) in forwarding_headers {
+            out_hdrs.insert(name.clone(), value.clone());
+        }
+
+        // Gateway-controlled propagated JWT claims and correlation ID
+        for (name, value) in propagated_headers {
+            out_hdrs.insert(name.clone(), value.clone());
+        }
+
+        // Gateway-controlled backend static extra headers override any client values
         for (name, value) in &backend.extra_headers {
-            out_hdrs.append(name.clone(), value.clone());
+            out_hdrs.insert(name.clone(), value.clone());
         }
 
         metrics.inc_backend_request();
 
-        let resp_res = if need_inner_timeout {
-            match tokio::time::timeout(backend.timeout, client.request(upstream_req)).await {
-                Ok(r) => r.map_err(|e| (StatusCode::BAD_GATEWAY, format!("upstream request failed: {e}"))),
-                Err(_) => Err((StatusCode::GATEWAY_TIMEOUT, "upstream request timed out".into())),
-            }
-        } else {
-            client
-                .request(upstream_req)
-                .await
-                .map_err(|e| (StatusCode::BAD_GATEWAY, format!("upstream request failed: {e}")))
-        };
+        let resp_res =
+            match tokio::time::timeout_at(attempt_deadline, client.request(upstream_req)).await {
+                Ok(r) => r.map_err(|e| {
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        format!("upstream request failed: {e}"),
+                    )
+                }),
+                Err(_) => Err((
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "upstream request timed out".into(),
+                )),
+            };
 
         let resp = match resp_res {
             Ok(r) => r,
@@ -373,23 +468,55 @@ async fn call_backend_raw(
             continue;
         }
 
-        if let Some(cb) = &backend.circuit_breaker {
-            cb.record_success();
-        }
-
         if !status.is_success() {
+            if let Some(permit) = cb_permit.take() {
+                permit.record_success();
+            }
             return Err(BackendCallError {
                 status,
                 message: format!("upstream returned status {}", status.as_u16()),
             });
         }
 
-        let body_bytes = read_limited_body(resp.into_body(), max_body_bytes).await?;
-        return Ok((status, body_bytes));
+        let (resp_parts, resp_body) = resp.into_parts();
+        let body_res = match tokio::time::timeout_at(
+            attempt_deadline,
+            read_limited_body(resp_body, max_body_bytes),
+        )
+        .await
+        {
+            Ok(Ok(b)) => Ok(b),
+            Ok(Err(BodyReadError::TooLarge)) => {
+                // Local max_body_bytes limit is not an upstream outage: do not retry or trip breaker.
+                if let Some(permit) = cb_permit.take() {
+                    permit.disarm_non_failure();
+                }
+                return Err(BodyReadError::TooLarge.into_call_error());
+            }
+            Ok(Err(err @ BodyReadError::Io(_))) => Err(err.into_call_error()),
+            Err(_) => Err(BackendCallError {
+                status: StatusCode::GATEWAY_TIMEOUT,
+                message: "upstream body read timed out".into(),
+            }),
+        };
+
+        let body_bytes = match body_res {
+            Ok(b) => b,
+            Err(err) => {
+                metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+                last_err = Some(err);
+                continue;
+            }
+        };
+
+        if let Some(permit) = cb_permit.take() {
+            permit.record_success();
+        }
+        return Ok((status, body_bytes, resp_parts.headers));
     }
 
-    if let Some(cb) = &backend.circuit_breaker {
-        cb.record_failure();
+    if let Some(permit) = cb_permit.take() {
+        permit.record_failure();
     }
 
     Err(last_err.unwrap_or_else(|| BackendCallError {
@@ -399,7 +526,7 @@ async fn call_backend_raw(
 }
 
 /// Zero-copy fast path for single-frame bodies; falls back to bounded `Vec<u8>` for multi-frame bodies.
-pub async fn read_limited_body<B>(mut body: B, max_bytes: usize) -> Result<Bytes, BackendCallError>
+pub async fn read_limited_body<B>(mut body: B, max_bytes: usize) -> Result<Bytes, BodyReadError>
 where
     B: hyper::body::Body<Data = Bytes> + Unpin,
     B::Error: std::fmt::Display,
@@ -408,10 +535,7 @@ where
     let mut collected: Option<Vec<u8>> = None;
 
     while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|e| BackendCallError {
-            status: StatusCode::BAD_GATEWAY,
-            message: format!("error reading upstream body: {e}"),
-        })?;
+        let frame = frame.map_err(|e| BodyReadError::Io(format!("error reading upstream body: {e}")))?;
         let Ok(data) = frame.into_data() else {
             continue;
         };
@@ -421,18 +545,12 @@ where
 
         if let Some(buf) = &mut collected {
             if buf.len() + data.len() > max_bytes {
-                return Err(BackendCallError {
-                    status: StatusCode::BAD_GATEWAY,
-                    message: "upstream response exceeded max_body_bytes".into(),
-                });
+                return Err(BodyReadError::TooLarge);
             }
             buf.extend_from_slice(&data);
         } else if let Some(prev) = first.take() {
             if prev.len() + data.len() > max_bytes {
-                return Err(BackendCallError {
-                    status: StatusCode::BAD_GATEWAY,
-                    message: "upstream response exceeded max_body_bytes".into(),
-                });
+                return Err(BodyReadError::TooLarge);
             }
             let mut buf = Vec::with_capacity(prev.len() + data.len());
             buf.extend_from_slice(&prev);
@@ -440,10 +558,7 @@ where
             collected = Some(buf);
         } else {
             if data.len() > max_bytes {
-                return Err(BackendCallError {
-                    status: StatusCode::BAD_GATEWAY,
-                    message: "upstream response exceeded max_body_bytes".into(),
-                });
+                return Err(BodyReadError::TooLarge);
             }
             first = Some(data);
         }
