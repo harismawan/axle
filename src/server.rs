@@ -159,17 +159,17 @@ async fn serve_connection_bounded<I>(
     let svc_activity = Arc::clone(&activity);
 
     let service = service_fn(move |req| {
-        let st = holder.load_full();
+        let st = holder.load();
         let guard = svc_activity.begin_request();
         async move {
             let resp = match mode {
                 ListenerMode::Public { serve_ops } => {
-                    match handle_request(st, req, peer_addr, is_tls, serve_ops).await {
+                    match handle_request(&st, req, peer_addr, is_tls, serve_ops).await {
                         Ok(r) => r,
                         Err(never) => match never {},
                     }
                 }
-                ListenerMode::Admin => match handle_admin_request(st, req).await {
+                ListenerMode::Admin => match handle_admin_request(&st, req).await {
                     Ok(r) => r,
                     Err(never) => match never {},
                 },

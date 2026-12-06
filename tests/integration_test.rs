@@ -4122,3 +4122,94 @@ endpoints:
 
     let _ = shutdown.send(());
 }
+
+#[tokio::test]
+async fn test_item2_keepalive_sees_reload_and_does_not_pin_old_state() {
+    let up_v1 = spawn_mock_server(|_req| async move {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"v":1}"#)))
+            .unwrap()
+    })
+    .await;
+    let up_v2 = spawn_mock_server(|_req| async move {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"v":2}"#)))
+            .unwrap()
+    })
+    .await;
+
+    let make_yaml = |up: &str| {
+        format!(
+            r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  idle_timeout: "30s"
+endpoints:
+  - path: "/ver"
+    method: "GET"
+    backends:
+      - hosts: ["{up}"]
+        url_pattern: "/ver"
+"#
+        )
+    };
+
+    let cfg1 = GatewayConfig::from_yaml_str(&make_yaml(&up_v1)).unwrap();
+    let state1 = Arc::new(GatewayState::from_config(&cfg1).unwrap());
+    let weak_v1 = Arc::downgrade(&state1);
+    let holder = Arc::new(ArcSwap::new(state1));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    let h_srv = Arc::clone(&holder);
+    tokio::spawn(async move {
+        let _ = serve_with_listener(listener, h_srv, None, async {
+            let _ = rx.await;
+        })
+        .await;
+    });
+
+    // Reuse one persistent HTTP/1.1 keep-alive connection across the reload
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(1)
+        .build()
+        .unwrap();
+    let r1: Value = client
+        .get(format!("http://{addr}/ver"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r1["v"], 1);
+
+    // Reload to v2 while the keep-alive connection stays open and idle
+    let cfg2 = GatewayConfig::from_yaml_str(&make_yaml(&up_v2)).unwrap();
+    reload_state_from_config(&holder, &cfg2).unwrap();
+
+    // Idle keep-alive connection must NOT pin old GatewayState v1
+    assert!(
+        weak_v1.upgrade().is_none(),
+        "idle keep-alive connection must not pin old GatewayState after reload"
+    );
+
+    // Next request on the same keep-alive connection sees v2 immediately
+    let r2: Value = client
+        .get(format!("http://{addr}/ver"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r2["v"], 2);
+
+    let _ = tx.send(());
+}

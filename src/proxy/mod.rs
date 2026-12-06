@@ -224,10 +224,10 @@ fn try_serve_operational(
 /// Request handler for the dedicated admin listener (`server.admin_listen`).
 /// Only serves built-in operational endpoints (`/__health`, `/__metrics`).
 pub async fn handle_admin_request(
-    state: Arc<GatewayState>,
+    state: &GatewayState,
     req: Request<Incoming>,
 ) -> Result<Response<ProxyBody>, std::convert::Infallible> {
-    if let Some(resp) = try_serve_operational(&state, req.method(), req.uri().path()) {
+    if let Some(resp) = try_serve_operational(state, req.method(), req.uri().path()) {
         return Ok(resp);
     }
     Ok(json_response(
@@ -237,7 +237,7 @@ pub async fn handle_admin_request(
 }
 
 pub async fn handle_request(
-    state: Arc<GatewayState>,
+    state: &GatewayState,
     mut req: Request<Incoming>,
     peer_addr: SocketAddr,
     is_tls: bool,
@@ -248,7 +248,7 @@ pub async fn handle_request(
     // Built-in operational endpoints are served on the public listener only when no dedicated
     // admin listener was started (captured at listener startup so SIGHUP cannot orphan /__health).
     if serve_ops {
-        if let Some(resp) = try_serve_operational(&state, req.method(), req.uri().path()) {
+        if let Some(resp) = try_serve_operational(state, req.method(), req.uri().path()) {
             return Ok(resp);
         }
     }
@@ -300,7 +300,7 @@ pub async fn handle_request(
                 .unwrap();
             cors.apply_headers(&parts.headers, resp.headers_mut(), true);
             finish_request(
-                &state,
+                state,
                 resp.status().as_u16(),
                 start,
                 preflight_ep.map(Arc::as_ref),
@@ -314,7 +314,7 @@ pub async fn handle_request(
     }
 
     let (mut resp, matched_ep) = dispatch_request(
-        &state,
+        state,
         &parts,
         body,
         peer_ip,
@@ -343,7 +343,7 @@ pub async fn handle_request(
     }
 
     finish_request(
-        &state,
+        state,
         resp.status().as_u16(),
         start,
         matched_ep.as_deref(),
