@@ -3080,3 +3080,176 @@ endpoints:
 
     let _ = shutdown.send(());
 }
+
+/// Regression test: in a 2-backend fan-out endpoint with NO circuit breaker, a hanging
+/// backend with `fallback` or `on_error: ignore` must still degrade cleanly to 200 within
+/// the endpoint timeout (never returning 504 from an outer timeout race).
+#[tokio::test]
+async fn test_regression_fanout_hanging_backend_fallback_and_ignore() {
+    let upstream_url = spawn_mock_server(|req| async move {
+        if req.uri().path() == "/fast" {
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(b"{\"ok\":true}")))
+                .unwrap()
+        } else {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(b"{\"slow\":true}")))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+endpoints:
+  - path: "/fanout-fallback"
+    method: "GET"
+    timeout: "250ms"
+    output_encoding: "json"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/fast"
+        group: "primary"
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/hang"
+        group: "secondary"
+        fallback:
+          degraded: true
+          items: []
+  - path: "/fanout-ignore"
+    method: "GET"
+    timeout: "250ms"
+    output_encoding: "json"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/fast"
+        group: "primary"
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/hang"
+        group: "secondary"
+        on_error: "ignore"
+"#
+    );
+
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let client = reqwest::Client::new();
+
+    // (a) Hanging backend with fallback -> 200 with primary + fallback body
+    let start_fb = std::time::Instant::now();
+    let r_fb = client
+        .get(format!("{gw_url}/fanout-fallback"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_fb.status(), 200);
+    assert!(start_fb.elapsed() < std::time::Duration::from_secs(1));
+    let body_fb: Value = r_fb.json().await.unwrap();
+    assert_eq!(body_fb["primary"]["ok"], true);
+    assert_eq!(body_fb["secondary"]["degraded"], true);
+    assert_eq!(body_fb["secondary"]["items"], json!([]));
+
+    // (b) Hanging backend with on_error: ignore -> 200 with partial body (primary only)
+    let start_ig = std::time::Instant::now();
+    let r_ig = client
+        .get(format!("{gw_url}/fanout-ignore"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ig.status(), 200);
+    assert!(start_ig.elapsed() < std::time::Duration::from_secs(1));
+    let body_ig: Value = r_ig.json().await.unwrap();
+    assert_eq!(body_ig["primary"]["ok"], true);
+    assert!(body_ig.get("secondary").is_none());
+
+    let _ = shutdown.send(());
+}
+
+/// Regression test: with `server.forwarded_headers: false`, gateway does not inject
+/// X-Forwarded-*/X-Real-IP upstream, while STILL stripping all client-supplied forwarding headers.
+#[tokio::test]
+async fn test_regression_forwarded_headers_disabled_still_strips_spoofed() {
+    let echo_url = spawn_mock_server(|req| async move {
+        let get_all = |name: &str| -> Vec<String> {
+            req.headers()
+                .get_all(name)
+                .iter()
+                .filter_map(|v| v.to_str().ok().map(String::from))
+                .collect()
+        };
+        let body = json!({
+            "xff": get_all("x-forwarded-for"),
+            "x_real_ip": get_all("x-real-ip"),
+            "xf_proto": get_all("x-forwarded-proto"),
+            "xf_host": get_all("x-forwarded-host"),
+            "forwarded": get_all("forwarded"),
+            "custom": get_all("x-custom"),
+        });
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+            .unwrap()
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  forwarded_headers: false
+endpoints:
+  - path: "/echo-noop"
+    method: "GET"
+    output_encoding: "no-op"
+    input_headers: ["*"]
+    backends:
+      - hosts: ["{echo_url}"]
+        url_pattern: "/echo"
+  - path: "/echo-json"
+    method: "GET"
+    output_encoding: "json"
+    input_headers: ["*"]
+    backends:
+      - hosts: ["{echo_url}"]
+        url_pattern: "/echo"
+"#
+    );
+
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let client = reqwest::Client::new();
+
+    for path in ["/echo-noop", "/echo-json"] {
+        let body: Value = client
+            .get(format!("{gw_url}{path}"))
+            .header("X-Forwarded-For", "1.2.3.4")
+            .header("X-Real-IP", "1.2.3.4")
+            .header("X-Forwarded-Proto", "https")
+            .header("X-Forwarded-Host", "spoofed.example.com")
+            .header("Forwarded", "for=1.2.3.4;proto=https")
+            .header("X-Custom", "kept")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        assert_eq!(body["xff"], json!([]), "path={path}");
+        assert_eq!(body["x_real_ip"], json!([]), "path={path}");
+        assert_eq!(body["xf_proto"], json!([]), "path={path}");
+        assert_eq!(body["xf_host"], json!([]), "path={path}");
+        assert_eq!(body["forwarded"], json!([]), "path={path}");
+        assert_eq!(body["custom"], json!(["kept"]), "path={path}");
+    }
+
+    let _ = shutdown.send(());
+}

@@ -19,7 +19,9 @@ use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::upgrade::OnUpgrade;
+use smallvec::SmallVec;
 use std::cell::Cell;
+use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
@@ -341,6 +343,47 @@ fn finish_request(
     }
 }
 
+/// Stack-allocated fixed buffer implementing `fmt::Write` to avoid heap `String` formatting.
+struct StackBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackBuf<N> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            buf: [0u8; N],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl<const N: usize> std::fmt::Write for StackBuf<N> {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let bytes = s.as_bytes();
+        if self.len + bytes.len() > N {
+            return Err(std::fmt::Error);
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        Ok(())
+    }
+}
+
+#[inline]
+fn ip_to_header_value(ip: IpAddr) -> HeaderValue {
+    let mut buf = StackBuf::<48>::new();
+    let _ = write!(&mut buf, "{ip}");
+    HeaderValue::from_bytes(buf.as_bytes()).unwrap()
+}
+
 /// Build gateway-controlled forwarding headers (never forwarding spoofed client values).
 /// When `peer_ip` is in `trusted_proxies`, existing `X-Forwarded-For` chain is extended and
 /// valid `X-Forwarded-Proto` (`http`/`https`) and `X-Forwarded-Host` values are preserved.
@@ -350,25 +393,34 @@ fn build_forwarding_headers(
     peer_ip: IpAddr,
     client_ip: IpAddr,
     is_tls: bool,
-) -> Vec<(HeaderName, HeaderValue)> {
-    let mut hdrs = Vec::with_capacity(4);
+) -> SmallVec<[(HeaderName, HeaderValue); 4]> {
+    let mut hdrs = SmallVec::new();
     let is_trusted = state.config.trusted_proxies.is_trusted(peer_ip);
+    let peer_val = ip_to_header_value(peer_ip);
 
     // X-Forwarded-For: preserve existing chain only when peer_ip is a trusted proxy, then append peer_ip
-    let xff_str = if is_trusted {
+    let xff_val = if is_trusted {
         match parts
             .headers
             .get("x-forwarded-for")
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
         {
-            Some(existing) if !existing.is_empty() => format!("{existing}, {peer_ip}"),
-            _ => peer_ip.to_string(),
+            Some(existing) if !existing.is_empty() => {
+                let mut stack = StackBuf::<256>::new();
+                if write!(&mut stack, "{existing}, {peer_ip}").is_ok() {
+                    HeaderValue::from_bytes(stack.as_bytes()).ok()
+                } else {
+                    let s = format!("{existing}, {peer_ip}");
+                    HeaderValue::from_str(&s).ok()
+                }
+            }
+            _ => Some(peer_val.clone()),
         }
     } else {
-        peer_ip.to_string()
+        Some(peer_val.clone())
     };
-    if let Ok(hv) = HeaderValue::from_str(&xff_str) {
+    if let Some(hv) = xff_val {
         hdrs.push((HeaderName::from_static("x-forwarded-for"), hv));
     }
 
@@ -416,10 +468,13 @@ fn build_forwarding_headers(
         }
     }
 
-    // X-Real-IP: resolved client IP
-    if let Ok(hv) = HeaderValue::from_str(&client_ip.to_string()) {
-        hdrs.push((HeaderName::from_static("x-real-ip"), hv));
-    }
+    // X-Real-IP: resolved client IP (reuse formatted peer_val when client_ip == peer_ip)
+    let real_ip_val = if client_ip == peer_ip {
+        peer_val
+    } else {
+        ip_to_header_value(client_ip)
+    };
+    hdrs.push((HeaderName::from_static("x-real-ip"), real_ip_val));
 
     hdrs
 }
@@ -626,8 +681,12 @@ async fn dispatch_request(
         }
     };
 
-    // 8. Build gateway-controlled forwarding headers
-    let forwarding_headers = build_forwarding_headers(state, parts, peer_ip, client_ip, is_tls);
+    // 8. Build gateway-controlled forwarding headers (when enabled; client-supplied ones are always stripped)
+    let forwarding_headers = if state.config.server.forwarded_headers {
+        build_forwarding_headers(state, parts, peer_ip, client_ip, is_tls)
+    } else {
+        SmallVec::new()
+    };
 
     // 9. Execute backend proxy bounded by endpoint_deadline.
     // Inner backend attempts clamp strictly to `endpoint_deadline` so they fire first and
