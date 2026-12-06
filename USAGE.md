@@ -246,7 +246,7 @@ cors:
 
 ## 7. `rate_limit`
 
-Stateless in-memory **Token Bucket** rate limiter. For `strategy: ip`, buckets are stored in a sharded `DashMap` with a hard cap of `100,000` buckets: IPv6 clients are keyed by their `/64` prefix (IPv4-mapped IPv6 addresses normalize to IPv4), stale buckets (>60s idle) are swept at most once per second, and when all buckets are active and full, unknown IPs are routed through a single shared overflow token bucket (using the configured `per_second`/`burst`) so memory stays strictly bounded without locking out new callers.
+Stateless in-memory rate limiter. `strategy: global` uses a lock-free atomic GCRA (Generic Cell Rate Algorithm) bucket with the same sustained `per_second` and `burst` semantics as a token bucket. For `strategy: ip`, buckets are stored in a sharded `DashMap` with a hard cap of `100,000` buckets: IPv6 clients are keyed by their `/64` prefix (IPv4-mapped IPv6 addresses normalize to IPv4), stale buckets (>60s idle) are swept at most once per second, and when all buckets are active and full, unknown IPs are routed through a lock-free shared overflow bucket so memory stays strictly bounded without locking out new callers.
 
 ```yaml
 rate_limit:

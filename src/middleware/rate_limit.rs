@@ -1,6 +1,5 @@
 use crate::config::{RateLimitConfig, RateLimitStrategy};
 use dashmap::DashMap;
-use parking_lot::Mutex;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -63,14 +62,62 @@ impl BucketState {
     }
 }
 
+#[repr(align(64))]
+struct AlignedAtomicU64(AtomicU64);
+
+/// Lock-free Generic Cell Rate Algorithm (GCRA) bucket keyed on a single `AtomicU64`
+/// theoretical arrival time (nanoseconds since `epoch`), updated via CAS loop.
+/// Mathematically equivalent to a token bucket with sustained `per_second` and `burst` capacity.
+struct AtomicGcraBucket {
+    epoch: Instant,
+    interval_ns: u64,
+    burst_window_ns: u64,
+    tat_ns: AlignedAtomicU64,
+}
+
+impl AtomicGcraBucket {
+    fn new(rate: f64, burst: u64, epoch: Instant) -> Self {
+        let interval_ns = (1_000_000_000.0 / rate).round().clamp(1.0, u64::MAX as f64) as u64;
+        let burst_window_ns = interval_ns.saturating_mul(burst.max(1));
+        Self {
+            epoch,
+            interval_ns,
+            burst_window_ns,
+            tat_ns: AlignedAtomicU64(AtomicU64::new(0)),
+        }
+    }
+
+    #[inline]
+    fn try_acquire(&self, now: Instant) -> bool {
+        let now_ns = now
+            .saturating_duration_since(self.epoch)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64;
+        let limit = now_ns.saturating_add(self.burst_window_ns);
+        let mut tat = self.tat_ns.0.load(Ordering::Relaxed);
+        loop {
+            let base = tat.max(now_ns);
+            let new_tat = base.saturating_add(self.interval_ns);
+            if new_tat > limit {
+                return false;
+            }
+            match self.tat_ns.0.compare_exchange_weak(
+                tat,
+                new_tat,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => tat = actual,
+            }
+        }
+    }
+}
+
 pub struct RateLimiter(RateLimiterInner);
 
 enum RateLimiterInner {
-    Global {
-        rate: f64,
-        capacity: f64,
-        bucket: Mutex<BucketState>,
-    },
+    Global(AtomicGcraBucket),
     PerIp {
         rate: f64,
         capacity: f64,
@@ -80,9 +127,9 @@ enum RateLimiterInner {
         epoch: Instant,
         last_sweep_ms: AtomicU64,
         buckets: DashMap<IpBucketKey, BucketState>,
-        /// Shared overflow bucket used when `buckets` is saturated at `max_buckets`,
+        /// Lock-free shared overflow bucket used when `buckets` is saturated at `max_buckets`,
         /// preventing new legitimate clients from being locked out while keeping memory strictly bounded.
-        overflow: Mutex<BucketState>,
+        overflow: AtomicGcraBucket,
     },
 }
 
@@ -103,18 +150,18 @@ impl RateLimiter {
         stale_after: Duration,
     ) -> Self {
         let rate = cfg.per_second;
-        let capacity = cfg
+        let burst = cfg
             .burst
-            .map(|b| b as f64)
-            .unwrap_or_else(|| rate.ceil().max(1.0));
+            .map(|b| b as u64)
+            .unwrap_or_else(|| rate.ceil().max(1.0) as u64)
+            .max(1);
+        let capacity = burst as f64;
         let now = Instant::now();
 
         let inner = match cfg.strategy {
-            RateLimitStrategy::Global => RateLimiterInner::Global {
-                rate,
-                capacity,
-                bucket: Mutex::new(BucketState::new(capacity, now)),
-            },
+            RateLimitStrategy::Global => {
+                RateLimiterInner::Global(AtomicGcraBucket::new(rate, burst, now))
+            }
             RateLimitStrategy::Ip => RateLimiterInner::PerIp {
                 rate,
                 capacity,
@@ -124,26 +171,22 @@ impl RateLimiter {
                 epoch: now,
                 last_sweep_ms: AtomicU64::new(0),
                 buckets: DashMap::with_capacity(max_buckets.min(1024)),
-                overflow: Mutex::new(BucketState::new(capacity, now)),
+                overflow: AtomicGcraBucket::new(rate, burst, now),
             },
         };
         Self(inner)
     }
 
     /// Check whether a request from `client_ip` is permitted.
+    /// Global mode uses a lock-free GCRA atomic CAS bucket.
     /// When the per-IP table reaches its hard `max_buckets` cap, stale buckets are swept
     /// at most once per `sweep_interval_ms`; if still full, unknown IPs are routed through a
-    /// shared overflow token bucket (using the configured `per_second` and `burst`) in O(1)
-    /// without allocating unbounded entries or locking out new legitimate clients.
+    /// lock-free shared overflow bucket in O(1) without allocating unbounded entries.
     #[inline]
     pub fn check(&self, client_ip: IpAddr) -> bool {
         let now = Instant::now();
         match &self.0 {
-            RateLimiterInner::Global {
-                rate,
-                capacity,
-                bucket,
-            } => bucket.lock().try_acquire(*rate, *capacity, now),
+            RateLimiterInner::Global(bucket) => bucket.try_acquire(now),
             RateLimiterInner::PerIp {
                 rate,
                 capacity,
@@ -176,7 +219,7 @@ impl RateLimiter {
                     }
 
                     if buckets.len() >= *max_buckets {
-                        return overflow.lock().try_acquire(*rate, *capacity, now);
+                        return overflow.try_acquire(now);
                     }
                 }
 
@@ -191,7 +234,7 @@ impl RateLimiter {
     #[cfg(test)]
     fn bucket_count(&self) -> usize {
         match &self.0 {
-            RateLimiterInner::Global { .. } => 1,
+            RateLimiterInner::Global(_) => 1,
             RateLimiterInner::PerIp { buckets, .. } => buckets.len(),
         }
     }
@@ -270,5 +313,88 @@ mod tests {
         std::thread::sleep(Duration::from_millis(45));
         assert!(rl.check(d));
         assert!(rl.bucket_count() <= 3);
+    }
+
+    #[test]
+    fn global_gcra_matches_token_bucket_burst_and_sustained_rate() {
+        let cfg = RateLimitConfig {
+            disabled: false,
+            per_second: 50.0, // 20ms per token
+            burst: Some(4),
+            strategy: RateLimitStrategy::Global,
+        };
+        let rl = RateLimiter::from_config(&cfg);
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+
+        // Initial burst of 4 admitted, 5th rejected
+        for _ in 0..4 {
+            assert!(rl.check(ip));
+        }
+        assert!(!rl.check(ip));
+
+        // Sleep 45ms (~2.25 tokens refilled): admits 2, rejects 3rd
+        std::thread::sleep(Duration::from_millis(45));
+        assert!(rl.check(ip));
+        assert!(rl.check(ip));
+        assert!(!rl.check(ip));
+
+        // Long idle (> 4 * 20ms = 80ms) refills up to burst cap (4), never more
+        std::thread::sleep(Duration::from_millis(120));
+        for _ in 0..4 {
+            assert!(rl.check(ip));
+        }
+        assert!(!rl.check(ip));
+    }
+
+    #[test]
+    fn global_gcra_multithreaded_never_exceeds_burst_plus_rate_times_elapsed() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Arc, Barrier};
+
+        let rate = 500.0; // 2ms per token
+        let burst = 20u32;
+        let cfg = RateLimitConfig {
+            disabled: false,
+            per_second: rate,
+            burst: Some(burst),
+            strategy: RateLimitStrategy::Global,
+        };
+        let rl = Arc::new(RateLimiter::from_config(&cfg));
+        let admitted = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(8));
+        let start = Instant::now();
+        let run_for = Duration::from_millis(150);
+
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let rl = Arc::clone(&rl);
+                let admitted = Arc::clone(&admitted);
+                let barrier = Arc::clone(&barrier);
+                let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, (i + 1) as u8));
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    while start.elapsed() < run_for {
+                        if rl.check(ip) {
+                            admitted.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        let elapsed = start.elapsed().as_secs_f64();
+        let total = admitted.load(Ordering::Relaxed);
+        let max_allowed = (burst as f64 + rate * elapsed).ceil() as usize + 1;
+        assert!(
+            total >= burst as usize,
+            "expected at least burst={burst}, got {total}"
+        );
+        assert!(
+            total <= max_allowed,
+            "admitted {total} exceeded burst + rate * elapsed ({max_allowed}) over {elapsed:.3}s"
+        );
     }
 }
