@@ -138,4 +138,7 @@ cargo test
 
 # Run release-mode local throughput benchmark
 cargo test --release --test integration_test bench_local_throughput -- --ignored --nocapture
+
+# Run pinned CPU-time-per-request A/B harness (gateway cores 0-1, upstreams 2-3, oha 4-7)
+scripts/cpu_per_request.sh base=/path/to/axle-base cand=/path/to/axle-cand
 ```
