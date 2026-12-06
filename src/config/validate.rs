@@ -237,8 +237,44 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         for (b_idx, backend) in ep.backends.iter().enumerate() {
             let b_prefix = format!("{prefix}.backends[{b_idx}]");
 
-            if backend.hosts.is_empty() {
-                errors.push(format!("{b_prefix}: hosts must not be empty"));
+            if backend.hosts.is_empty() && backend.discovery.is_none() {
+                errors.push(format!(
+                    "{b_prefix}: must configure either 'hosts' or 'discovery'"
+                ));
+            }
+            if !backend.hosts.is_empty() && backend.discovery.is_some() {
+                errors.push(format!(
+                    "{b_prefix}: cannot set both 'hosts' and 'discovery' on the same backend"
+                ));
+            }
+
+            if let Some(disc) = &backend.discovery {
+                let dns = disc.dns.trim();
+                if dns.is_empty()
+                    || dns.contains("://")
+                    || dns.contains('/')
+                    || dns.chars().any(char::is_whitespace)
+                {
+                    errors.push(format!(
+                        "{b_prefix}.discovery.dns '{}' is not a valid hostname",
+                        disc.dns
+                    ));
+                }
+                if disc.port == 0 {
+                    errors.push(format!("{b_prefix}.discovery.port must be >= 1"));
+                }
+                let scheme_lower = disc.scheme.to_lowercase();
+                if scheme_lower != "http" && scheme_lower != "https" {
+                    errors.push(format!(
+                        "{b_prefix}.discovery.scheme '{}' must be 'http' or 'https'",
+                        disc.scheme
+                    ));
+                }
+                if disc.refresh_interval.is_zero() {
+                    errors.push(format!(
+                        "{b_prefix}.discovery.refresh_interval must be > 0"
+                    ));
+                }
             }
 
             for host in &backend.hosts {
@@ -890,5 +926,62 @@ endpoints:
         assert!(err.contains("health_check.expected_status"), "got: {err}");
         assert!(err.contains("outlier_detection.consecutive_failures"), "got: {err}");
         assert!(err.contains("outlier_detection.max_ejection_time"), "got: {err}");
+    }
+
+    #[test]
+    fn validates_backend_discovery_and_hosts_exclusivity() {
+        let yaml_neither = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - path: "/a"
+    backends:
+      - url_pattern: "/a"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_neither)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("either 'hosts' or 'discovery'"), "got: {err}");
+
+        let yaml_both = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        discovery:
+          dns: "svc.internal"
+          port: 8080
+        url_pattern: "/a"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_both)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cannot set both 'hosts' and 'discovery'"), "got: {err}");
+
+        let yaml_bad_disc = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - path: "/a"
+    backends:
+      - discovery:
+          dns: "http://bad/host"
+          port: 0
+          scheme: "ftp"
+          refresh_interval: "0s"
+        url_pattern: "/a"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_bad_disc)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("discovery.dns"), "got: {err}");
+        assert!(err.contains("discovery.port"), "got: {err}");
+        assert!(err.contains("discovery.scheme"), "got: {err}");
+        assert!(err.contains("discovery.refresh_interval"), "got: {err}");
     }
 }

@@ -551,9 +551,34 @@ fn default_od_max_ejection_time() -> Duration {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct DiscoveryConfig {
+    /// DNS hostname to resolve via A/AAAA records
+    pub dns: String,
+    /// Upstream TCP port (must be >= 1)
+    pub port: u16,
+    /// Upstream URL scheme ("http" or "https", default: "http")
+    #[serde(default = "default_discovery_scheme")]
+    pub scheme: String,
+    /// Interval between background DNS refreshes (default: 30s)
+    #[serde(default = "default_discovery_refresh_interval", with = "humantime_serde")]
+    pub refresh_interval: Duration,
+}
+
+fn default_discovery_scheme() -> String {
+    "http".to_string()
+}
+fn default_discovery_refresh_interval() -> Duration {
+    Duration::from_secs(30)
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct BackendConfig {
-    /// List of upstream base URLs, load-balanced via lock-free round-robin
+    /// List of upstream base URLs, load-balanced via lock-free round-robin (mutually exclusive with `discovery`)
+    #[serde(default)]
     pub hosts: Vec<String>,
+    /// DNS-based dynamic host discovery (mutually exclusive with `hosts`)
+    #[serde(default)]
+    pub discovery: Option<DiscoveryConfig>,
     /// Upstream URL path/query template supporting `{param}` substitution
     pub url_pattern: String,
     /// Optional HTTP method override (defaults to incoming request method)

@@ -8,7 +8,9 @@ use crate::config::compiled::{
 use crate::config::{ConfigError, GatewayConfig, OutputEncoding};
 use crate::metrics::Metrics;
 use crate::middleware::compression::{ensure_vary_accept_encoding, CompiledCompression};
-use crate::middleware::health::{spawn_health_check_task, BackgroundTaskGuard};
+use crate::middleware::health::{
+    spawn_dns_discovery_task, spawn_health_check_task, BackgroundTaskGuard,
+};
 use crate::proxy::aggregate::execute_aggregate;
 use crate::proxy::client::{
     is_forwarding_header, is_hop_by_hop_header, parse_connection_headers, UpstreamClient,
@@ -153,6 +155,13 @@ impl GatewayState {
             for ep in &compiled.endpoints {
                 for backend in &ep.backends {
                     if let Some(pool) = &backend.health_pool {
+                        if let Some(disc) = &backend.discovery {
+                            bg_tasks.push(spawn_dns_discovery_task(
+                                Arc::clone(pool),
+                                disc.clone(),
+                                backend.url_template.clone(),
+                            ));
+                        }
                         if let Some(hc) = &pool.health_check {
                             let probe_client = backend
                                 .client

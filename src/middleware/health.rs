@@ -1,13 +1,15 @@
-use crate::config::compiled::HostOverride;
-use crate::config::{HealthCheckConfig, OutlierDetectionConfig};
+use crate::config::compiled::{CompiledUrlTemplate, HostOverride};
+use crate::config::{DiscoveryConfig, HealthCheckConfig, OutlierDetectionConfig};
 use crate::proxy::client::{UpstreamBody, UpstreamClient};
 use arc_swap::ArcSwap;
 use http::header::HOST;
 use http::{Method, Request, Uri};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
@@ -307,10 +309,111 @@ async fn probe_single_host(
     }
 }
 
+/// Format a resolved IP address into a canonical `scheme://host:port` base URL (bracketing IPv6).
+pub fn format_discovered_host(scheme: &str, ip: IpAddr, port: u16) -> String {
+    let scheme_lower = scheme.to_ascii_lowercase();
+    match ip {
+        IpAddr::V4(v4) => format!("{scheme_lower}://{v4}:{port}"),
+        IpAddr::V6(v6) => format!("{scheme_lower}://[{v6}]:{port}"),
+    }
+}
+
+/// Apply a DNS resolution result to `pool`:
+/// - On non-empty `Ok(ips)`: atomically swaps the host list (preserving health/outlier state of existing hosts).
+/// - On `Err` or empty result: keeps the last good host list unchanged.
+pub fn apply_dns_resolution(
+    pool: &HostHealthPool,
+    cfg: &DiscoveryConfig,
+    url_template: &CompiledUrlTemplate,
+    resolved: Result<Vec<IpAddr>, String>,
+) -> bool {
+    match resolved {
+        Ok(ips) if !ips.is_empty() => {
+            let mut unique = BTreeSet::new();
+            for ip in ips {
+                unique.insert(format_discovered_host(&cfg.scheme, ip, cfg.port));
+            }
+            let has_params = url_template.has_params();
+            let entries: Vec<(String, Option<Uri>)> = unique
+                .into_iter()
+                .map(|host| {
+                    let static_uri = if !has_params {
+                        url_template.render(&host, &[], None).parse::<Uri>().ok()
+                    } else {
+                        None
+                    };
+                    (host, static_uri)
+                })
+                .collect();
+            pool.replace_hosts(entries);
+            true
+        }
+        Ok(_) => {
+            warn!(
+                dns = %cfg.dns,
+                port = cfg.port,
+                "DNS discovery returned 0 addresses; keeping last known host set"
+            );
+            false
+        }
+        Err(err) => {
+            warn!(
+                dns = %cfg.dns,
+                port = cfg.port,
+                error = %err,
+                "DNS discovery resolution failed; keeping last known host set"
+            );
+            false
+        }
+    }
+}
+
+/// Spawn a background DNS A/AAAA discovery loop for `pool`.
+/// Returns a `JoinHandle` that MUST be stored in `BackgroundTaskGuard` so it aborts on SIGHUP/drop.
+pub fn spawn_dns_discovery_task(
+    pool: Arc<HostHealthPool>,
+    cfg: DiscoveryConfig,
+    url_template: CompiledUrlTemplate,
+) -> JoinHandle<()> {
+    let lookup_timeout = cfg
+        .refresh_interval
+        .min(Duration::from_secs(5))
+        .max(Duration::from_millis(500));
+    spawn_dns_discovery_with_resolver(pool, cfg, url_template, move |dns, port| async move {
+        match tokio::time::timeout(lookup_timeout, tokio::net::lookup_host((dns.as_str(), port)))
+            .await
+        {
+            Ok(Ok(iter)) => Ok(iter.map(|sa| sa.ip()).collect()),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err("DNS lookup timed out".to_string()),
+        }
+    })
+}
+
+pub fn spawn_dns_discovery_with_resolver<F, Fut>(
+    pool: Arc<HostHealthPool>,
+    cfg: DiscoveryConfig,
+    url_template: CompiledUrlTemplate,
+    resolver: F,
+) -> JoinHandle<()>
+where
+    F: Fn(String, u16) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Vec<IpAddr>, String>> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(cfg.refresh_interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            let res = resolver(cfg.dns.clone(), cfg.port).await;
+            apply_dns_resolution(&pool, &cfg, &url_template, res);
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn outlier_detection_ejects_with_exponential_backoff_and_recovers() {
@@ -378,5 +481,83 @@ mod tests {
         let second = pool.select_host(1, 0).unwrap();
         assert_eq!(first.host, "http://h1");
         assert_eq!(second.host, "http://h2");
+    }
+
+    #[tokio::test]
+    async fn dns_discovery_keeps_last_good_set_preserves_health_and_aborts_on_drop() {
+        let hc = HealthCheckConfig {
+            path: "/health".into(),
+            interval: Duration::from_secs(1),
+            timeout: Duration::from_secs(1),
+            healthy_threshold: 1,
+            unhealthy_threshold: 1,
+            expected_status: 200,
+        };
+        let pool = Arc::new(HostHealthPool::new(Vec::new(), Some(hc.clone()), None));
+        let disc = DiscoveryConfig {
+            dns: "svc.internal".into(),
+            port: 8080,
+            scheme: "http".into(),
+            refresh_interval: Duration::from_millis(30),
+        };
+        let tpl = CompiledUrlTemplate::compile("/api");
+
+        // Before first resolution: empty -> select_host returns None (503)
+        assert!(pool.select_host(0, 0).is_none());
+
+        // Step 1: Resolve to 2 IPs (IPv4 + IPv6)
+        let ip1: IpAddr = "10.0.0.1".parse().unwrap();
+        let ip2: IpAddr = "2001:db8::2".parse().unwrap();
+        let ip3: IpAddr = "10.0.0.3".parse().unwrap();
+        assert!(apply_dns_resolution(&pool, &disc, &tpl, Ok(vec![ip1, ip2])));
+        assert_eq!(pool.hosts.load().len(), 2);
+
+        // Mark ip1 unhealthy
+        {
+            let list = pool.hosts.load();
+            let slot1 = list.iter().find(|s| s.host == "http://10.0.0.1:8080").unwrap();
+            slot1.record_active_result(false, &hc);
+        }
+
+        // Step 2: Resolution failure keeps last good set [ip1, ip2] AND ip1 stays unhealthy
+        assert!(!apply_dns_resolution(
+            &pool,
+            &disc,
+            &tpl,
+            Err("NXDOMAIN".into())
+        ));
+        assert_eq!(pool.hosts.load().len(), 2);
+        let picked = pool.select_host(0, 0).unwrap();
+        assert_eq!(picked.host, "http://[2001:db8::2]:8080");
+
+        // Step 3: DNS rotates to [ip1, ip3]: ip1 preserves unhealthy state, ip3 starts healthy
+        assert!(apply_dns_resolution(&pool, &disc, &tpl, Ok(vec![ip1, ip3])));
+        let picked2 = pool.select_host(0, 0).unwrap();
+        assert_eq!(picked2.host, "http://10.0.0.3:8080");
+
+        // Step 4: Background task aborts when BackgroundTaskGuard is dropped
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c_ref = Arc::clone(&calls);
+        let mut guard = BackgroundTaskGuard::new();
+        guard.push(spawn_dns_discovery_with_resolver(
+            Arc::clone(&pool),
+            disc,
+            tpl,
+            move |_dns, _port| {
+                c_ref.fetch_add(1, Ordering::Relaxed);
+                async { Ok(vec!["10.0.0.9".parse().unwrap()]) }
+            },
+        ));
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        assert!(calls.load(Ordering::Relaxed) >= 2);
+        drop(guard);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let snap = calls.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            snap,
+            "DNS discovery task must stop when BackgroundTaskGuard drops"
+        );
     }
 }

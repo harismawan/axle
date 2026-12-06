@@ -417,7 +417,8 @@ Menggunakan radix-tree router `matchit`:
 
 | Field | Tipe | Wajib | Default | Keterangan |
 | --- | --- | --- | --- | --- |
-| `hosts` | `string[]` | **Ya** | — | Daftar base URL upstream (`http://...` atau `https://...`, minimal 1). Otomatis di-load-balance dengan lock-free round-robin. |
+| `hosts` | `string[]` | Wajib jika `discovery` kosong | `[]` | Daftar base URL upstream (`http://...` atau `https://...`, minimal 1). Otomatis di-load-balance dengan lock-free round-robin. Mutually exclusive dengan `discovery`. |
+| `discovery` | `DiscoveryConfig` | Wajib jika `hosts` kosong | `null` | Penemuan host dinamis berbasis DNS A/AAAA di background (`dns`, `port`, `scheme` default `"http"`, `refresh_interval` default `"30s"`). Daftar host ditukar lock-free via `ArcSwap`; gagal resolusi mempertahankan daftar terakhir yang valid, gagal resolusi awal membalas `503 Service Unavailable`. Task berhenti otomatis saat `SIGHUP` reload; `health_check` dan `outlier_detection` otomatis berlaku pada host hasil discovery. Mutually exclusive dengan `hosts`. |
 | `url_pattern` | `string` | **Ya** | — | Path/query template upstream (harus diawali `/`). Mendukung substitusi parameter route `{param}`, mis. `/users/{id}?org={org}`. |
 | `method` | `string` | Tidak | Method request masuk | Override HTTP method saat memanggil backend (mis. client `POST`, backend dipanggil `GET`). |
 | `timeout` | `duration` | Tidak | Inherit `endpoints[].timeout` | Override timeout khusus pemanggilan backend ini. Harus `> 0`. |

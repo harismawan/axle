@@ -99,7 +99,8 @@ See [USAGE.md](./USAGE.md) for the complete reference of every configuration opt
 | `endpoints[].output_encoding` | `json` (fan-out/aggregate) or `no-op` (streaming/WS/gRPC passthrough) |
 | `endpoints[].cache_ttl` | Optional stateless in-memory TTL cache for `GET`/`HEAD` |
 | `endpoints[].auth` / `rate_limit` | Per-endpoint overrides (supports `disabled: true` to bypass global defaults) |
-| `backends[].hosts` | Upstream base URLs (`http://` or `https://`), round-robin load balanced |
+| `backends[].hosts` | Upstream base URLs (`http://` or `https://`), round-robin load balanced (mutually exclusive with `discovery`) |
+| `backends[].discovery` | DNS-based A/AAAA host discovery (`dns`, `port`, `scheme`, `refresh_interval`); swaps hosts lock-free via `ArcSwap`, keeps last good set on failure, returns `503` if initial resolution fails, and works with `health_check`/`outlier_detection` |
 | `backends[].url_pattern` | Upstream path/query template with `{param}` substitution |
 | `backends[].retries` / `retry_backoff` | Retry & failover count across `hosts` with exponential backoff |
 | `backends[].group` | Nest backend JSON under a top-level key |

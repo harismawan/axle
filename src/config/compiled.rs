@@ -1,6 +1,6 @@
 use super::{
-    BackendConfig, BackendTlsConfig, ConfigError, EndpointConfig, ErrorStrategy, GatewayConfig,
-    OutputEncoding, ServerConfig,
+    BackendConfig, BackendTlsConfig, ConfigError, DiscoveryConfig, EndpointConfig, ErrorStrategy,
+    GatewayConfig, OutputEncoding, ServerConfig,
 };
 use crate::metrics::{EndpointMetrics, Metrics};
 use crate::middleware::auth::CompiledAuth;
@@ -417,6 +417,8 @@ pub struct CompiledBackend {
     /// Optional dynamic/health-aware host pool (present when health_check, outlier_detection, or discovery is set).
     /// None on default static-host configs for zero hot-path overhead.
     pub health_pool: Option<Arc<HostHealthPool>>,
+    /// Optional DNS discovery config (when set, `health_pool` is populated by background DNS refreshes).
+    pub discovery: Option<DiscoveryConfig>,
 }
 
 #[derive(Debug)]
@@ -526,7 +528,10 @@ impl CompiledBackend {
             HostOverride::Default
         };
 
-        let health_pool = if cfg.health_check.is_some() || cfg.outlier_detection.is_some() {
+        let health_pool = if cfg.health_check.is_some()
+            || cfg.outlier_detection.is_some()
+            || cfg.discovery.is_some()
+        {
             let slots: Vec<Arc<HostSlot>> = hosts
                 .iter()
                 .enumerate()
@@ -568,6 +573,7 @@ impl CompiledBackend {
             client,
             host_override,
             health_pool,
+            discovery: cfg.discovery.clone(),
         })
     }
 

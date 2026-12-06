@@ -5219,3 +5219,145 @@ endpoints:
 
     let _ = tx.send(());
 }
+
+#[tokio::test]
+async fn test_item7_dns_discovery_end_to_end() {
+    use std::sync::atomic::AtomicBool;
+
+    // Spawn mock upstream on 127.0.0.1:<port> with /health endpoint
+    let health_ok = Arc::new(AtomicBool::new(true));
+    let h_flag = Arc::clone(&health_ok);
+    let up_url = spawn_mock_server(move |req| {
+        let h_flag = Arc::clone(&h_flag);
+        async move {
+            if req.uri().path() == "/health" {
+                let code = if h_flag.load(Ordering::Relaxed) {
+                    StatusCode::OK
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                };
+                Response::builder()
+                    .status(code)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap()
+            } else {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from_static(br#"{"discovered":true}"#)))
+                    .unwrap()
+            }
+        }
+    })
+    .await;
+    let up_port: u16 = up_url
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  metrics_enabled: true
+endpoints:
+  - path: "/dns-ok"
+    method: "GET"
+    output_encoding: "json"
+    backends:
+      - discovery:
+          dns: "127.0.0.1"
+          port: {up_port}
+          scheme: "http"
+          refresh_interval: "100ms"
+        url_pattern: "/data"
+        health_check:
+          path: "/health"
+          interval: "40ms"
+          timeout: "500ms"
+          healthy_threshold: 1
+          unhealthy_threshold: 1
+          expected_status: 200
+        outlier_detection:
+          consecutive_failures: 3
+          base_ejection_time: "1s"
+          max_ejection_time: "5s"
+  - path: "/dns-fail"
+    method: "GET"
+    output_encoding: "no-op"
+    backends:
+      - discovery:
+          dns: "does-not-exist.invalid"
+          port: 9999
+          scheme: "http"
+          refresh_interval: "5s"
+        url_pattern: "/data"
+"#
+    );
+
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let client = reqwest::Client::new();
+
+    // Wait briefly for initial background DNS discovery & health check tick
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+    // 1. Discovered host resolves and serves 200
+    let r_ok = client.get(format!("{gw_url}/dns-ok")).send().await.unwrap();
+    assert_eq!(r_ok.status(), 200);
+    let body_ok: Value = r_ok.json().await.unwrap();
+    assert_eq!(body_ok["discovered"], true);
+
+    // 2. Active health check applies to discovered host and exposes gauge in /__metrics
+    let m1 = client
+        .get(format!("{gw_url}/__metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        m1.contains(&format!(
+            "axle_backend_host_healthy{{endpoint=\"GET /dns-ok\",backend=\"0\",host=\"http://127.0.0.1:{up_port}\"}} 1"
+        )),
+        "discovered host should appear healthy in /__metrics:\n{m1}"
+    );
+
+    health_ok.store(false, Ordering::Relaxed);
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    let m2 = client
+        .get(format!("{gw_url}/__metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        m2.contains(&format!(
+            "axle_backend_host_healthy{{endpoint=\"GET /dns-ok\",backend=\"0\",host=\"http://127.0.0.1:{up_port}\"}} 0"
+        )),
+        "health check must mark unhealthy discovered host as 0 in /__metrics:\n{m2}"
+    );
+
+    // 3. Initial DNS resolution failure returns 503 with a clear error message
+    let r_503 = client
+        .get(format!("{gw_url}/dns-fail"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_503.status(), 503);
+    let body_503: Value = r_503.json().await.unwrap();
+    assert!(
+        body_503["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("no upstream hosts available"),
+        "expected clear 503 discovery error, got: {body_503}"
+    );
+
+    let _ = shutdown.send(());
+}
