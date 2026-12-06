@@ -26,6 +26,11 @@ use tracing::{debug, error, info, warn};
 
 static INIT_TLS_CRYPTO: Once = Once::new();
 
+/// Process-wide safety latch: if HTTP/2 `service_fn` <-> `Executor::execute` pairing ever
+/// breaks (e.g. due to an internal `hyper` scheduling change), per-stream HTTP/2 resets are
+/// permanently disabled so healthy streams can never be reset by mistake.
+static H2_PER_STREAM_RESET_DISABLED: AtomicBool = AtomicBool::new(false);
+
 const ACCEPT_ERR_BACKOFF_INITIAL: Duration = Duration::from_millis(50);
 const ACCEPT_ERR_BACKOFF_MAX: Duration = Duration::from_secs(1);
 const IDLE_GRACEFUL_DRAIN_CAP: Duration = Duration::from_secs(2);
@@ -71,11 +76,16 @@ struct ConnActivity {
     /// HTTP/2 active per-stream trackers; never touched on HTTP/1.1 connections or per frame.
     h2_streams: Mutex<Vec<Arc<H2StreamTracker>>>,
     has_h2_streams: AtomicBool,
+    h2_reset_disabled: &'static AtomicBool,
     first_notify: Notify,
 }
 
 impl ConnActivity {
     fn new() -> Self {
+        Self::new_with_disable_flag(&H2_PER_STREAM_RESET_DISABLED)
+    }
+
+    fn new_with_disable_flag(h2_reset_disabled: &'static AtomicBool) -> Self {
         Self {
             started: Instant::now(),
             seen_first: AtomicBool::new(false),
@@ -84,6 +94,7 @@ impl ConnActivity {
             h1_pending_write_since_ms: AtomicU64::new(0),
             h2_streams: Mutex::new(Vec::new()),
             has_h2_streams: AtomicBool::new(false),
+            h2_reset_disabled,
             first_notify: Notify::new(),
         }
     }
@@ -91,6 +102,19 @@ impl ConnActivity {
     #[inline]
     fn now_ms(&self) -> u64 {
         self.started.elapsed().as_millis() as u64
+    }
+
+    fn disable_h2_per_stream_reset(&self, reason: &'static str) {
+        if !self.h2_reset_disabled.swap(true, Ordering::AcqRel) {
+            warn!(
+                reason,
+                "HTTP/2 per-stream write_timeout pairing invariant broken; permanently disabling per-stream resets"
+            );
+        }
+        // Drop any registered trackers without aborting them so healthy streams are never reset
+        let mut streams = self.h2_streams.lock();
+        streams.clear();
+        self.has_h2_streams.store(false, Ordering::Release);
     }
 
     #[inline]
@@ -101,23 +125,69 @@ impl ConnActivity {
         if !self.seen_first.swap(true, Ordering::AcqRel) {
             self.first_notify.notify_waiters();
         }
-        let h2_stream = if is_h2 {
-            let tracker = Arc::new(H2StreamTracker::new());
-            let conn_id = Arc::as_ptr(self) as usize;
-            PENDING_H2_STREAM.with(|cell| {
-                cell.set(Some((conn_id, Arc::clone(&tracker))));
-            });
-            Some(tracker)
+        let tracker = if !is_h2 {
+            StreamWriteTracker::H1
+        } else if self.h2_reset_disabled.load(Ordering::Acquire) {
+            StreamWriteTracker::Disabled
         } else {
-            None
+            let h2_tracker = Arc::new(H2StreamTracker::new());
+            let conn_id = Arc::as_ptr(self) as usize;
+            let leftover = PENDING_H2_STREAM.with(|cell| {
+                cell.replace(Some((conn_id, Arc::clone(&h2_tracker))))
+            });
+            if leftover.is_some() {
+                PENDING_H2_STREAM.with(|cell| {
+                    cell.set(None);
+                });
+                self.disable_h2_per_stream_reset(
+                    "leftover unconsumed HTTP/2 stream tracker in thread-local slot",
+                );
+                StreamWriteTracker::Disabled
+            } else {
+                StreamWriteTracker::H2(h2_tracker)
+            }
         };
         RequestActivityGuard {
             activity: Arc::clone(self),
-            h2_stream,
+            tracker,
         }
     }
 
+    fn take_pending_h2_stream(&self, is_h2_stream: bool) -> Option<Arc<H2StreamTracker>> {
+        let conn_id = (self as *const Self) as usize;
+        if self.h2_reset_disabled.load(Ordering::Acquire) {
+            PENDING_H2_STREAM.with(|cell| match cell.take() {
+                Some((id, _)) if id == conn_id => {}
+                other => cell.set(other),
+            });
+            return None;
+        }
+        let matched = PENDING_H2_STREAM.with(|cell| match cell.take() {
+            Some((id, t)) if id == conn_id => {
+                if is_h2_stream {
+                    Some(t)
+                } else {
+                    cell.set(Some((id, t)));
+                    None
+                }
+            }
+            other => {
+                cell.set(other);
+                None
+            }
+        });
+        if matched.is_none() && is_h2_stream {
+            self.disable_h2_per_stream_reset(
+                "HTTP/2 stream executor invoked without a paired stream tracker",
+            );
+        }
+        matched
+    }
+
     fn register_h2_stream(&self, tracker: Arc<H2StreamTracker>) {
+        if self.h2_reset_disabled.load(Ordering::Acquire) {
+            return;
+        }
         let mut streams = self.h2_streams.lock();
         streams.retain(|s| !s.finished.load(Ordering::Acquire));
         if !tracker.finished.load(Ordering::Acquire) {
@@ -168,14 +238,8 @@ where
     F::Output: Send + 'static,
 {
     fn execute(&self, fut: F) {
-        let conn_id = Arc::as_ptr(&self.activity) as usize;
-        let tracker = PENDING_H2_STREAM.with(|cell| match cell.take() {
-            Some((id, t)) if id == conn_id => Some(t),
-            other => {
-                cell.set(other);
-                None
-            }
-        });
+        let is_h2_stream = std::any::type_name::<F>().contains("H2Stream");
+        let tracker = self.activity.take_pending_h2_stream(is_h2_stream);
         let handle = tokio::spawn(fut);
         if let Some(tracker) = tracker {
             let _ = tracker.abort_handle.set(handle.abort_handle());
@@ -184,9 +248,18 @@ where
     }
 }
 
+enum StreamWriteTracker {
+    /// HTTP/1.1 connection: single active response tracked via `ConnActivity::h1_pending_write_since_ms`.
+    H1,
+    /// HTTP/2 stream: per-stream tracker that can be reset via `RST_STREAM(CANCEL)`.
+    H2(Arc<H2StreamTracker>),
+    /// HTTP/2 stream after pairing safety net degraded: never marks stalls or resets streams.
+    Disabled,
+}
+
 struct RequestActivityGuard {
     activity: Arc<ConnActivity>,
-    h2_stream: Option<Arc<H2StreamTracker>>,
+    tracker: StreamWriteTracker,
 }
 
 impl RequestActivityGuard {
@@ -202,23 +275,31 @@ impl RequestActivityGuard {
         let now = self.activity.now_ms();
         self.activity.last_activity_ms.store(now, Ordering::Release);
         let ts = now.saturating_add(1);
-        if let Some(stream) = &self.h2_stream {
-            stream.pending_write_since_ms.store(ts, Ordering::Release);
-        } else {
-            self.activity
-                .h1_pending_write_since_ms
-                .store(ts, Ordering::Release);
+        match &self.tracker {
+            StreamWriteTracker::H1 => {
+                self.activity
+                    .h1_pending_write_since_ms
+                    .store(ts, Ordering::Release);
+            }
+            StreamWriteTracker::H2(stream) => {
+                stream.pending_write_since_ms.store(ts, Ordering::Release);
+            }
+            StreamWriteTracker::Disabled => {}
         }
     }
 
     #[inline]
     fn clear_pending_write(&self) {
-        if let Some(stream) = &self.h2_stream {
-            stream.pending_write_since_ms.store(0, Ordering::Release);
-        } else {
-            self.activity
-                .h1_pending_write_since_ms
-                .store(0, Ordering::Release);
+        match &self.tracker {
+            StreamWriteTracker::H1 => {
+                self.activity
+                    .h1_pending_write_since_ms
+                    .store(0, Ordering::Release);
+            }
+            StreamWriteTracker::H2(stream) => {
+                stream.pending_write_since_ms.store(0, Ordering::Release);
+            }
+            StreamWriteTracker::Disabled => {}
         }
     }
 }
@@ -226,11 +307,13 @@ impl RequestActivityGuard {
 impl Drop for RequestActivityGuard {
     fn drop(&mut self) {
         self.touch();
-        if let Some(stream) = &self.h2_stream {
+        if let StreamWriteTracker::H2(stream) = &self.tracker {
             stream.pending_write_since_ms.store(0, Ordering::Release);
             stream.finished.store(true, Ordering::Release);
         }
-        if self.activity.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 && self.h2_stream.is_none() {
+        if self.activity.in_flight.fetch_sub(1, Ordering::AcqRel) == 1
+            && matches!(self.tracker, StreamWriteTracker::H1)
+        {
             self.activity
                 .h1_pending_write_since_ms
                 .store(0, Ordering::Release);
@@ -432,37 +515,43 @@ async fn serve_connection_bounded<I>(
 
         // HTTP/2 per-stream slow-reader check: abort only stalled streams so h2 sends
         // RST_STREAM(CANCEL) for each stalled stream while keeping the connection and
-        // healthy sibling streams alive.
+        // healthy sibling streams alive. Skipped permanently if pairing safety net tripped.
         let mut h2_next_wake_ms: Option<u64> = None;
         if activity.has_h2_streams.load(Ordering::Acquire) {
-            let mut streams = activity.h2_streams.lock();
-            streams.retain(|s| {
-                if s.finished.load(Ordering::Acquire) {
-                    return false;
-                }
-                let pending = s.pending_write_since_ms.load(Ordering::Acquire);
-                if pending != 0 {
-                    let elapsed = now_ms.saturating_sub(pending - 1);
-                    if elapsed >= write_ms {
-                        debug!(
-                            peer = %peer_addr,
-                            tls = is_tls,
-                            "resetting stalled HTTP/2 stream due to write_timeout"
-                        );
-                        s.finished.store(true, Ordering::Release);
-                        s.pending_write_since_ms.store(0, Ordering::Release);
-                        if let Some(handle) = s.abort_handle.get() {
-                            handle.abort();
-                        }
+            if activity.h2_reset_disabled.load(Ordering::Acquire) {
+                let mut streams = activity.h2_streams.lock();
+                streams.clear();
+                activity.has_h2_streams.store(false, Ordering::Release);
+            } else {
+                let mut streams = activity.h2_streams.lock();
+                streams.retain(|s| {
+                    if s.finished.load(Ordering::Acquire) {
                         return false;
                     }
-                    let rem = write_ms.saturating_sub(elapsed).max(1);
-                    h2_next_wake_ms = Some(h2_next_wake_ms.map_or(rem, |cur| cur.min(rem)));
+                    let pending = s.pending_write_since_ms.load(Ordering::Acquire);
+                    if pending != 0 {
+                        let elapsed = now_ms.saturating_sub(pending - 1);
+                        if elapsed >= write_ms {
+                            debug!(
+                                peer = %peer_addr,
+                                tls = is_tls,
+                                "resetting stalled HTTP/2 stream due to write_timeout"
+                            );
+                            s.finished.store(true, Ordering::Release);
+                            s.pending_write_since_ms.store(0, Ordering::Release);
+                            if let Some(handle) = s.abort_handle.get() {
+                                handle.abort();
+                            }
+                            return false;
+                        }
+                        let rem = write_ms.saturating_sub(elapsed).max(1);
+                        h2_next_wake_ms = Some(h2_next_wake_ms.map_or(rem, |cur| cur.min(rem)));
+                    }
+                    true
+                });
+                if streams.is_empty() {
+                    activity.has_h2_streams.store(false, Ordering::Release);
                 }
-                true
-            });
-            if streams.is_empty() {
-                activity.has_h2_streams.store(false, Ordering::Release);
             }
         }
 
@@ -975,4 +1064,80 @@ async fn serve_listener_inner(
 
     info!("axle gateway stopped cleanly");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn h2_pairing_degrades_permanently_on_leftover_tracker() {
+        static TEST_DISABLED_A: AtomicBool = AtomicBool::new(false);
+        let activity = Arc::new(ConnActivity::new_with_disable_flag(&TEST_DISABLED_A));
+
+        // First H2 request parks a tracker in PENDING_H2_STREAM
+        let g1 = activity.begin_request(true);
+        assert!(matches!(g1.tracker, StreamWriteTracker::H2(_)));
+        assert!(!TEST_DISABLED_A.load(Ordering::Acquire));
+
+        // Second H2 request arrives without execute() having consumed g1's tracker -> broken pairing
+        let g2 = activity.begin_request(true);
+        assert!(
+            TEST_DISABLED_A.load(Ordering::Acquire),
+            "leftover unconsumed tracker must permanently disable H2 per-stream resets"
+        );
+        assert!(matches!(g2.tracker, StreamWriteTracker::Disabled));
+
+        // Once degraded, marking pending write must NOT touch H1 marker or register H2 streams
+        g2.mark_pending_write();
+        assert_eq!(activity.h1_pending_write_since_ms.load(Ordering::Acquire), 0);
+        assert!(!activity.has_h2_streams.load(Ordering::Acquire));
+
+        // Subsequent H2 requests remain degraded and never register trackers
+        let g3 = activity.begin_request(true);
+        assert!(matches!(g3.tracker, StreamWriteTracker::Disabled));
+        assert!(activity.take_pending_h2_stream(true).is_none());
+
+        drop(g3);
+        drop(g2);
+        drop(g1);
+    }
+
+    #[test]
+    fn h2_pairing_degrades_permanently_when_executor_misses_tracker() {
+        static TEST_DISABLED_B: AtomicBool = AtomicBool::new(false);
+        let activity = Arc::new(ConnActivity::new_with_disable_flag(&TEST_DISABLED_B));
+
+        // Non-H2Stream executor call (e.g. HTTP/2 CONNECT upgrade task) must NOT trip safety net
+        assert!(activity.take_pending_h2_stream(false).is_none());
+        assert!(!TEST_DISABLED_B.load(Ordering::Acquire));
+
+        // Register a healthy stream first to verify degradation clears without aborting
+        let g1 = activity.begin_request(true);
+        let t1 = activity
+            .take_pending_h2_stream(true)
+            .expect("normal paired H2 stream must match");
+        activity.register_h2_stream(t1);
+        assert!(activity.has_h2_streams.load(Ordering::Acquire));
+
+        // H2Stream executor runs with no paired tracker in thread-local slot -> broken pairing
+        assert!(activity.take_pending_h2_stream(true).is_none());
+        assert!(
+            TEST_DISABLED_B.load(Ordering::Acquire),
+            "missing H2Stream tracker in executor must permanently disable per-stream resets"
+        );
+        assert!(
+            !activity.has_h2_streams.load(Ordering::Acquire),
+            "degradation must clear registered H2 streams without resetting them"
+        );
+
+        // Subsequent H2 request stays disabled
+        let g2 = activity.begin_request(true);
+        assert!(matches!(g2.tracker, StreamWriteTracker::Disabled));
+        g2.mark_pending_write();
+        assert_eq!(activity.h1_pending_write_since_ms.load(Ordering::Acquire), 0);
+
+        drop(g2);
+        drop(g1);
+    }
 }
