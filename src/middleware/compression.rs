@@ -7,6 +7,10 @@ use http::header::{
 };
 use std::io::Write;
 
+/// Responses at or above this byte size are compressed on Tokio's blocking thread pool
+/// so large gzip/brotli workloads do not stall async reactor worker threads.
+pub const COMPRESS_OFFLOAD_THRESHOLD: usize = 64 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Encoding {
     Brotli,
@@ -35,6 +39,22 @@ pub struct CompiledCompression {
 fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
     haystack.len() >= prefix.len()
         && haystack.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+/// Append `Vary: Accept-Encoding` if `Vary` does not already list `*` or `Accept-Encoding`.
+#[inline]
+pub fn ensure_vary_accept_encoding(resp_headers: &mut HeaderMap) {
+    for val in resp_headers.get_all(VARY) {
+        if let Ok(s) = val.to_str() {
+            for token in s.split(',') {
+                let t = token.trim();
+                if t == "*" || t.eq_ignore_ascii_case("accept-encoding") {
+                    return;
+                }
+            }
+        }
+    }
+    resp_headers.append(VARY, HeaderValue::from_static("Accept-Encoding"));
 }
 
 impl CompiledCompression {
@@ -120,13 +140,19 @@ impl CompiledCompression {
     /// Compress raw bytes using `enc`, returning `Some(compressed)` only if strictly smaller.
     #[inline]
     pub fn compress_bytes(&self, enc: Encoding, input: &[u8]) -> Option<Bytes> {
-        let compressed = match enc {
-            Encoding::Gzip => compress_gzip(input),
-            Encoding::Brotli => compress_brotli(input),
-        };
-        match compressed {
-            Ok(out) if out.len() < input.len() => Some(Bytes::from(out)),
-            _ => None,
+        compress_bytes_raw(enc, input)
+    }
+
+    /// Compress `input`, offloading bodies >= `COMPRESS_OFFLOAD_THRESHOLD` (64 KiB)
+    /// to `tokio::task::spawn_blocking` while keeping small payloads fast and inline.
+    pub async fn compress_bytes_async(enc: Encoding, input: Bytes) -> Option<Bytes> {
+        if input.len() < COMPRESS_OFFLOAD_THRESHOLD {
+            compress_bytes_raw(enc, &input)
+        } else {
+            tokio::task::spawn_blocking(move || compress_bytes_raw(enc, &input))
+                .await
+                .ok()
+                .flatten()
         }
     }
 
@@ -136,20 +162,58 @@ impl CompiledCompression {
         resp_headers: &mut HeaderMap,
         body: Bytes,
     ) -> Bytes {
-        let Some(enc) = self.negotiate(req_headers) else {
-            return body;
-        };
         if !self.should_compress(body.len(), resp_headers) {
             return body;
         }
+        // Always advertise Vary: Accept-Encoding when response is eligible for compression,
+        // even if the client did not send Accept-Encoding or compressed output was not smaller.
+        ensure_vary_accept_encoding(resp_headers);
+
+        let Some(enc) = self.negotiate(req_headers) else {
+            return body;
+        };
 
         if let Some(out) = self.compress_bytes(enc, &body) {
             resp_headers.insert(CONTENT_ENCODING, enc.header_value());
-            resp_headers.append(VARY, HeaderValue::from_static("Accept-Encoding"));
             out
         } else {
             body
         }
+    }
+
+    pub async fn compress_body_async(
+        &self,
+        req_headers: &HeaderMap,
+        resp_headers: &mut HeaderMap,
+        body: Bytes,
+    ) -> Bytes {
+        if !self.should_compress(body.len(), resp_headers) {
+            return body;
+        }
+        ensure_vary_accept_encoding(resp_headers);
+
+        let Some(enc) = self.negotiate(req_headers) else {
+            return body;
+        };
+
+        if let Some(out) = Self::compress_bytes_async(enc, body.clone()).await {
+            resp_headers.insert(CONTENT_ENCODING, enc.header_value());
+            out
+        } else {
+            body
+        }
+    }
+}
+
+#[inline]
+fn compress_bytes_raw(enc: Encoding, input: &[u8]) -> Option<Bytes> {
+    let compressed = match enc {
+        Encoding::Gzip => compress_gzip(input),
+        Encoding::Brotli => compress_brotli(input),
+    };
+    match compressed {
+        Ok(out) if out.len() < input.len() => Some(Bytes::from(out)),
+        _ => None,
     }
 }
 
@@ -185,4 +249,88 @@ fn compress_brotli(input: &[u8]) -> std::io::Result<Vec<u8>> {
     writer.write_all(input)?;
     drop(writer);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vary_accept_encoding_added_when_eligible_even_without_compression() {
+        let comp = CompiledCompression {
+            enabled: true,
+            min_bytes: 64,
+            gzip: true,
+            brotli: true,
+        };
+
+        // Eligible body, no Accept-Encoding from client -> uncompressed, but Vary: Accept-Encoding set
+        let req_hdrs = HeaderMap::new();
+        let mut resp_hdrs = HeaderMap::new();
+        resp_hdrs.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let body = Bytes::from(vec![b'a'; 128]);
+        let out = comp.compress_body(&req_hdrs, &mut resp_hdrs, body.clone());
+        assert_eq!(out, body);
+        assert!(resp_hdrs.get(CONTENT_ENCODING).is_none());
+        let vary_vals: Vec<&str> = resp_hdrs
+            .get_all(VARY)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(vary_vals, vec!["Accept-Encoding"]);
+
+        // Calling ensure_vary_accept_encoding again does not duplicate the header
+        ensure_vary_accept_encoding(&mut resp_hdrs);
+        assert_eq!(resp_hdrs.get_all(VARY).iter().count(), 1);
+
+        // Below min_bytes -> not eligible -> no Vary header added
+        let mut small_hdrs = HeaderMap::new();
+        small_hdrs.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let _ = comp.compress_body(&req_hdrs, &mut small_hdrs, Bytes::from_static(b"tiny"));
+        assert!(small_hdrs.get(VARY).is_none());
+    }
+
+    #[tokio::test]
+    async fn compress_body_async_offloads_large_bodies_and_roundtrips() {
+        use std::io::Read;
+
+        let comp = CompiledCompression {
+            enabled: true,
+            min_bytes: 64,
+            gzip: true,
+            brotli: true,
+        };
+        let payload = Bytes::from("{\"k\":\"repeating-json-value-0123456789\"}".repeat(2500));
+        assert!(payload.len() > COMPRESS_OFFLOAD_THRESHOLD);
+
+        // gzip offload path
+        let mut req_gz = HeaderMap::new();
+        req_gz.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+        let mut resp_gz = HeaderMap::new();
+        resp_gz.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let gz_out = comp
+            .compress_body_async(&req_gz, &mut resp_gz, payload.clone())
+            .await;
+        assert_eq!(resp_gz.get(CONTENT_ENCODING).unwrap(), "gzip");
+        assert!(gz_out.len() < payload.len());
+        let mut dec = flate2::read::GzDecoder::new(gz_out.as_ref());
+        let mut roundtrip = Vec::new();
+        dec.read_to_end(&mut roundtrip).unwrap();
+        assert_eq!(roundtrip.as_slice(), payload.as_ref());
+
+        // brotli offload path
+        let mut req_br = HeaderMap::new();
+        req_br.insert(ACCEPT_ENCODING, HeaderValue::from_static("br"));
+        let mut resp_br = HeaderMap::new();
+        resp_br.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let br_out = comp
+            .compress_body_async(&req_br, &mut resp_br, payload.clone())
+            .await;
+        assert_eq!(resp_br.get(CONTENT_ENCODING).unwrap(), "br");
+        assert!(br_out.len() < payload.len());
+        let mut br_dec = brotli::Decompressor::new(br_out.as_ref(), 4096);
+        let mut br_roundtrip = Vec::new();
+        br_dec.read_to_end(&mut br_roundtrip).unwrap();
+        assert_eq!(br_roundtrip.as_slice(), payload.as_ref());
+    }
 }

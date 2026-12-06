@@ -1,5 +1,5 @@
 use super::{
-    AuthConfig, ConfigError, GatewayConfig, OutputEncoding, RateLimitConfig,
+    AuthConfig, ConfigError, CorsConfig, GatewayConfig, OutputEncoding, RateLimitConfig,
 };
 use http::header::{HeaderName, HeaderValue};
 use http::{Method, Uri};
@@ -21,11 +21,32 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         ));
     }
 
-    if cfg.server.listen.parse::<SocketAddr>().is_err() {
+    let parsed_listen = cfg.server.listen.parse::<SocketAddr>();
+    if parsed_listen.is_err() {
         errors.push(format!(
             "server.listen '{}' is not a valid socket address (expected ip:port)",
             cfg.server.listen
         ));
+    }
+
+    if let Some(admin_listen) = &cfg.server.admin_listen {
+        match admin_listen.parse::<SocketAddr>() {
+            Err(_) => {
+                errors.push(format!(
+                    "server.admin_listen '{}' is not a valid socket address (expected ip:port)",
+                    admin_listen
+                ));
+            }
+            Ok(admin_addr) => {
+                if let Ok(listen_addr) = parsed_listen {
+                    if admin_addr == listen_addr && admin_addr.port() != 0 {
+                        errors.push(
+                            "server.admin_listen must not be identical to server.listen".into(),
+                        );
+                    }
+                }
+            }
+        }
     }
 
     if cfg.server.timeout.is_zero() {
@@ -60,6 +81,14 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         errors.push("server.max_connections must be >= 1".into());
     }
 
+    if cfg.server.cache_max_bytes == 0 {
+        errors.push("server.cache_max_bytes must be greater than 0".into());
+    }
+
+    if cfg.server.cache_total_max_bytes == 0 {
+        errors.push("server.cache_total_max_bytes must be greater than 0".into());
+    }
+
     if HeaderName::from_bytes(cfg.server.request_id_header.as_bytes()).is_err() {
         errors.push(format!(
             "server.request_id_header '{}' is not a valid header name",
@@ -80,6 +109,10 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         if tls.cert_path.trim().is_empty() || tls.key_path.trim().is_empty() {
             errors.push("server.tls requires non-empty cert_path and key_path".into());
         }
+    }
+
+    if let Some(cors) = &cfg.cors {
+        validate_cors("cors", cors, &mut errors);
     }
 
     if let Some(rl) = &cfg.rate_limit {
@@ -161,6 +194,16 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
             }
         }
 
+        if let Some(cm) = ep.cache_max_bytes {
+            if cm == 0 {
+                errors.push(format!("{prefix}: cache_max_bytes must be greater than 0"));
+            }
+        }
+
+        if let Some(cors) = &ep.cors {
+            validate_cors(&format!("{prefix}.cors"), cors, &mut errors);
+        }
+
         if let Some(rl) = &ep.rate_limit {
             validate_rate_limit(&format!("{prefix}.rate_limit"), rl, &mut errors);
         }
@@ -189,6 +232,8 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
             ));
         }
 
+        let route_params = extract_route_params(&ep.path);
+
         for (b_idx, backend) in ep.backends.iter().enumerate() {
             let b_prefix = format!("{prefix}.backends[{b_idx}]");
 
@@ -211,6 +256,15 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
                     "{b_prefix}: url_pattern '{}' must start with '/'",
                     backend.url_pattern
                 ));
+            }
+
+            for param in extract_url_pattern_params(&backend.url_pattern) {
+                if param.is_empty() || !route_params.contains(&param) {
+                    errors.push(format!(
+                        "{b_prefix}: url_pattern '{}' references undeclared route parameter '{{{param}}}' (not in route '{}')",
+                        backend.url_pattern, ep.path
+                    ));
+                }
             }
 
             if let Some(m) = &backend.method {
@@ -293,6 +347,63 @@ fn is_valid_field_path(path: &str) -> bool {
     !path.is_empty() && path.split('.').all(|seg| !seg.is_empty())
 }
 
+/// Extract declared parameter names from a route path (supports `{name}` and `{*wildcard}`).
+fn extract_route_params(path: &str) -> HashSet<String> {
+    let mut params = HashSet::new();
+    let bytes = path.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            // Skip escaped literal `{{` in matchit route syntax
+            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                i += 2;
+                continue;
+            }
+            if let Some(end_rel) = path[i + 1..].find('}') {
+                let raw = path[i + 1..i + 1 + end_rel].trim();
+                let name = raw.strip_prefix('*').unwrap_or(raw).trim();
+                if !name.is_empty() {
+                    params.insert(name.to_string());
+                }
+                i = i + 1 + end_rel + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    params
+}
+
+/// Extract `{param}` placeholders referenced by a backend `url_pattern` (matching `CompiledUrlTemplate`).
+fn extract_url_pattern_params(pattern: &str) -> Vec<String> {
+    let mut params = Vec::new();
+    let bytes = pattern.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            if let Some(end_rel) = pattern[i + 1..].find('}') {
+                let name = pattern[i + 1..i + 1 + end_rel].trim().to_string();
+                params.push(name);
+                i = i + 1 + end_rel + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    params
+}
+
+fn validate_cors(prefix: &str, cors: &CorsConfig, errors: &mut Vec<String>) {
+    if cors.disabled {
+        return;
+    }
+    if cors.allow_credentials && cors.allow_origins.iter().any(|o| o.trim() == "*") {
+        errors.push(format!(
+            "{prefix}: cannot combine allow_origins '*' with allow_credentials: true"
+        ));
+    }
+}
+
 fn validate_rate_limit(prefix: &str, rl: &RateLimitConfig, errors: &mut Vec<String>) {
     if rl.disabled {
         return;
@@ -317,6 +428,13 @@ fn validate_auth(prefix: &str, auth: &AuthConfig, errors: &mut Vec<String>) {
     if let Some(ak) = &auth.api_key {
         if ak.keys.is_empty() {
             errors.push(format!("{prefix}.api_key.keys must not be empty"));
+        }
+        for (idx, k) in ak.keys.iter().enumerate() {
+            if k.trim().is_empty() {
+                errors.push(format!(
+                    "{prefix}.api_key.keys[{idx}] must not be empty"
+                ));
+            }
         }
         if HeaderName::from_bytes(ak.header.as_bytes()).is_err() {
             errors.push(format!(
@@ -361,6 +479,15 @@ fn validate_auth(prefix: &str, auth: &AuthConfig, errors: &mut Vec<String>) {
                 jwt.algorithm,
                 SUPPORTED_JWT_ALGS.join(", ")
             ));
+        } else if matches!(alg.as_str(), "HS256" | "HS384" | "HS512") {
+            if let Some(secret) = &jwt.secret {
+                if !secret.is_empty() && secret.len() < 32 {
+                    errors.push(format!(
+                        "{prefix}.jwt.secret must be at least 32 bytes for {alg} (got {} bytes)",
+                        secret.len()
+                    ));
+                }
+            }
         }
         if HeaderName::from_bytes(jwt.header.as_bytes()).is_err() {
             errors.push(format!(
@@ -375,5 +502,187 @@ fn validate_auth(prefix: &str, auth: &AuthConfig, errors: &mut Vec<String>) {
                 ));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::GatewayConfig;
+
+    #[test]
+    fn rejects_empty_api_keys_and_short_hmac_secrets() {
+        let yaml_empty_key = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+auth:
+  api_key:
+    keys: [""]
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_empty_key)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("api_key.keys[0]"), "got: {err}");
+
+        let yaml_short_jwt = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+auth:
+  jwt:
+    secret: "too-short-secret"
+    algorithm: "HS256"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_short_jwt)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("at least 32 bytes"), "got: {err}");
+
+        let yaml_ok_jwt = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+auth:
+  jwt:
+    secret: "0123456789abcdef0123456789abcdef"
+    algorithm: "HS256"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        assert!(GatewayConfig::from_yaml_str(yaml_ok_jwt).is_ok());
+    }
+
+    #[test]
+    fn rejects_cors_wildcard_with_credentials() {
+        let yaml_global = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+cors:
+  allow_origins: ["*"]
+  allow_credentials: true
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_global)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("allow_credentials"), "got: {err}");
+
+        let yaml_endpoint = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - path: "/a"
+    cors:
+      allow_origins: ["https://ok.example", "*"]
+      allow_credentials: true
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_endpoint)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("endpoints[0]"), "got: {err}");
+        assert!(err.contains("allow_credentials"), "got: {err}");
+    }
+
+    #[test]
+    fn validates_admin_listen_address() {
+        let yaml_bad = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+  admin_listen: "not-a-socket"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_bad)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("server.admin_listen"), "got: {err}");
+
+        let yaml_same = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+  admin_listen: "127.0.0.1:8080"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_same)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("identical to server.listen"), "got: {err}");
+    }
+
+    #[test]
+    fn rejects_undeclared_url_pattern_params() {
+        let yaml_bad = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - path: "/users/{id}"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/users/{user_id}"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_bad)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("undeclared route parameter '{user_id}'"), "got: {err}");
+
+        let yaml_ok = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - path: "/users/{id}/files/{*rest}"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/v2/{rest}?owner={id}"
+"#;
+        assert!(GatewayConfig::from_yaml_str(yaml_ok).is_ok());
+
+        let yaml_zero_total = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+  cache_total_max_bytes: 0
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_zero_total)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("server.cache_total_max_bytes"), "got: {err}");
     }
 }

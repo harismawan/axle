@@ -1,7 +1,10 @@
 use arc_swap::ArcSwap;
 use axle::config::{GatewayConfig, LogFormat};
 use axle::proxy::GatewayState;
-use axle::server::{reload_state_from_file, run_server};
+use axle::server::{
+    build_tls_acceptor, reload_state_from_file_with_tls, run_server_with_tls_holder,
+    TlsAcceptorHolder,
+};
 use clap::{Parser, Subcommand};
 use mimalloc::MiMalloc;
 use std::path::PathBuf;
@@ -82,7 +85,11 @@ async fn shutdown_signal() {
 }
 
 #[cfg(unix)]
-fn spawn_sighup_reloader(holder: Arc<ArcSwap<GatewayState>>, config_path: PathBuf) {
+fn spawn_sighup_reloader(
+    holder: Arc<ArcSwap<GatewayState>>,
+    tls_holder: TlsAcceptorHolder,
+    config_path: PathBuf,
+) {
     tokio::spawn(async move {
         let Ok(mut sighup) =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
@@ -92,8 +99,8 @@ fn spawn_sighup_reloader(holder: Arc<ArcSwap<GatewayState>>, config_path: PathBu
 
         while sighup.recv().await.is_some() {
             info!(config = %config_path.display(), "SIGHUP received, reloading configuration...");
-            match reload_state_from_file(&holder, &config_path) {
-                Ok(()) => {
+            match reload_state_from_file_with_tls(&holder, Some(&tls_holder), &config_path) {
+                Ok(_) => {
                     let loaded = holder.load();
                     info!(
                         endpoints = loaded.config.endpoints.len(),
@@ -156,12 +163,26 @@ async fn main() -> ExitCode {
                 }
             };
 
+            let tls_acceptor = match &cfg.server.tls {
+                Some(tls_cfg) => match build_tls_acceptor(tls_cfg) {
+                    Ok(a) => Some(a),
+                    Err(e) => {
+                        eprintln!("TLS ERROR: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
+
             let holder = Arc::new(ArcSwap::from_pointee(state));
+            let tls_holder = Arc::new(ArcSwap::from_pointee(tls_acceptor));
 
             #[cfg(unix)]
-            spawn_sighup_reloader(Arc::clone(&holder), config);
+            spawn_sighup_reloader(Arc::clone(&holder), Arc::clone(&tls_holder), config);
 
-            if let Err(e) = run_server(holder, shutdown_signal()).await {
+            if let Err(e) =
+                run_server_with_tls_holder(holder, tls_holder, shutdown_signal()).await
+            {
                 eprintln!("SERVER ERROR: {e}");
                 return ExitCode::FAILURE;
             }

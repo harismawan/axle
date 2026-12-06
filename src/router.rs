@@ -14,6 +14,8 @@ pub struct Router {
 pub struct RouteMatch<'a> {
     pub endpoint: &'a Arc<CompiledEndpoint>,
     pub params: SmallVec<[(&'a str, &'a str); 4]>,
+    /// True when an incoming `HEAD` request matched a `GET` route via fallback.
+    pub head_fallback_to_get: bool,
 }
 
 impl Router {
@@ -48,6 +50,7 @@ impl Router {
     }
 
     /// Match an incoming request's method and path.
+    /// `HEAD` requests automatically fall back to a matching `GET` route when no explicit `HEAD` route exists.
     /// Returns `Some(RouteMatch)` if found, or `None` if not matched.
     #[inline]
     pub fn find<'a>(&'a self, method: &Method, path: &'a str) -> Option<RouteMatch<'a>> {
@@ -57,7 +60,21 @@ impl Router {
                 return Some(RouteMatch {
                     endpoint: matched.value,
                     params,
+                    head_fallback_to_get: false,
                 });
+            }
+        }
+
+        if *method == Method::HEAD {
+            if let Some(router) = self.by_method.get(&Method::GET) {
+                if let Ok(matched) = router.at(path) {
+                    let params: SmallVec<[(&'a str, &'a str); 4]> = matched.params.iter().collect();
+                    return Some(RouteMatch {
+                        endpoint: matched.value,
+                        params,
+                        head_fallback_to_get: true,
+                    });
+                }
             }
         }
 
@@ -67,6 +84,7 @@ impl Router {
                 return Some(RouteMatch {
                     endpoint: matched.value,
                     params,
+                    head_fallback_to_get: false,
                 });
             }
         }
@@ -74,9 +92,31 @@ impl Router {
         None
     }
 
-    /// Check if any other HTTP method matches `path` (to return accurate 405 Method Not Allowed).
-    pub fn path_exists_for_other_method(&self, path: &str) -> bool {
-        self.by_method.values().any(|r| r.at(path).is_ok())
+    /// Return all HTTP methods valid for `path` (used to populate the `Allow` header on 405).
+    /// Includes `HEAD` automatically whenever `GET` is valid.
+    pub fn allowed_methods_for_path(&self, path: &str) -> Vec<Method> {
+        let mut methods: Vec<Method> = self
+            .by_method
+            .iter()
+            .filter_map(|(m, r)| r.at(path).ok().map(|_| m.clone()))
+            .collect();
+        if methods.contains(&Method::GET) && !methods.contains(&Method::HEAD) {
+            methods.push(Method::HEAD);
+        }
+        methods.sort_by_key(|m| {
+            let rank = match *m {
+                Method::GET => 0,
+                Method::HEAD => 1,
+                Method::POST => 2,
+                Method::PUT => 3,
+                Method::PATCH => 4,
+                Method::DELETE => 5,
+                Method::OPTIONS => 6,
+                _ => 7,
+            };
+            (rank, m.as_str().to_owned())
+        });
+        methods
     }
 
     /// Resolve the target endpoint for an `OPTIONS` CORS preflight request.
@@ -111,5 +151,47 @@ impl Router {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::GatewayConfig;
+    use crate::metrics::Metrics;
+
+    #[test]
+    fn head_falls_back_to_get_and_allowed_methods_includes_head() {
+        let yaml = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - path: "/items/{id}"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/items/{id}"
+  - path: "/items/{id}"
+    method: "POST"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/items/{id}"
+"#;
+        let cfg = GatewayConfig::from_yaml_str(yaml).unwrap();
+        let metrics = Arc::new(Metrics::new());
+        let compiled = crate::config::compiled::CompiledGateway::compile(&cfg, &metrics).unwrap();
+        let router = Router::build(&compiled.endpoints).unwrap();
+
+        let head_match = router.find(&Method::HEAD, "/items/42").unwrap();
+        assert!(head_match.head_fallback_to_get);
+        assert_eq!(head_match.endpoint.method, "GET");
+
+        let get_match = router.find(&Method::GET, "/items/42").unwrap();
+        assert!(!get_match.head_fallback_to_get);
+
+        assert!(router.find(&Method::DELETE, "/items/42").is_none());
+        let allowed = router.allowed_methods_for_path("/items/42");
+        assert_eq!(allowed, vec![Method::GET, Method::HEAD, Method::POST]);
     }
 }

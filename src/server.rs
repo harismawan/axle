@@ -1,5 +1,5 @@
-use crate::config::{GatewayConfig, TlsConfig};
-use crate::proxy::{handle_request, GatewayState};
+use crate::config::{GatewayConfig, ServerConfig, TlsConfig};
+use crate::proxy::{handle_admin_request, handle_request, GatewayState};
 use arc_swap::ArcSwap;
 use hyper::body::{Body, Frame, SizeHint};
 use hyper::service::service_fn;
@@ -138,11 +138,18 @@ struct ConnTimeouts {
     idle: Duration,
 }
 
+#[derive(Clone, Copy)]
+enum ListenerMode {
+    Public { serve_ops: bool },
+    Admin,
+}
+
 async fn serve_connection_bounded<I>(
     stream: I,
     holder: Arc<ArcSwap<GatewayState>>,
     peer_addr: SocketAddr,
     is_tls: bool,
+    mode: ListenerMode,
     timeouts: ConnTimeouts,
     mut conn_shutdown: watch::Receiver<bool>,
 ) where
@@ -155,9 +162,17 @@ async fn serve_connection_bounded<I>(
         let st = holder.load_full();
         let guard = svc_activity.begin_request();
         async move {
-            let resp = match handle_request(st, req, peer_addr, is_tls).await {
-                Ok(r) => r,
-                Err(never) => match never {},
+            let resp = match mode {
+                ListenerMode::Public { serve_ops } => {
+                    match handle_request(st, req, peer_addr, is_tls, serve_ops).await {
+                        Ok(r) => r,
+                        Err(never) => match never {},
+                    }
+                }
+                ListenerMode::Admin => match handle_admin_request(st, req).await {
+                    Ok(r) => r,
+                    Err(never) => match never {},
+                },
             };
             let (parts, body) = resp.into_parts();
             let body_guard = if body.is_end_stream() {
@@ -294,13 +309,69 @@ pub fn build_tls_acceptor(tls: &TlsConfig) -> std::io::Result<TlsAcceptor> {
     Ok(TlsAcceptor::from(Arc::new(server_cfg)))
 }
 
+/// Shared atomic holder for the active TLS acceptor, allowing zero-downtime certificate rotation on SIGHUP.
+pub type TlsAcceptorHolder = Arc<ArcSwap<Option<TlsAcceptor>>>;
+
+/// Compare two `ServerConfig` values and return names of listener/connection fields that
+/// are captured at startup and require a full process restart to take effect.
+pub fn diff_restart_required_server_fields(
+    old: &ServerConfig,
+    new: &ServerConfig,
+) -> Vec<&'static str> {
+    let mut changed = Vec::new();
+    if old.listen != new.listen {
+        changed.push("server.listen");
+    }
+    if old.admin_listen != new.admin_listen {
+        changed.push("server.admin_listen");
+    }
+    if old.max_connections != new.max_connections {
+        changed.push("server.max_connections");
+    }
+    if old.header_read_timeout != new.header_read_timeout {
+        changed.push("server.header_read_timeout");
+    }
+    if old.tls_handshake_timeout != new.tls_handshake_timeout {
+        changed.push("server.tls_handshake_timeout");
+    }
+    if old.http2_keep_alive_interval != new.http2_keep_alive_interval {
+        changed.push("server.http2_keep_alive_interval");
+    }
+    if old.http2_keep_alive_timeout != new.http2_keep_alive_timeout {
+        changed.push("server.http2_keep_alive_timeout");
+    }
+    if old.idle_timeout != new.idle_timeout {
+        changed.push("server.idle_timeout");
+    }
+    if old.tcp_nodelay != new.tcp_nodelay {
+        changed.push("server.tcp_nodelay");
+    }
+    if old.shutdown_timeout != new.shutdown_timeout {
+        changed.push("server.shutdown_timeout");
+    }
+    if old.tls.is_some() != new.tls.is_some() {
+        changed.push("server.tls (enabled/disabled)");
+    }
+    changed
+}
+
 /// Reload YAML configuration from disk into an existing `ArcSwap<GatewayState>` without downtime.
 pub fn reload_state_from_file(
     holder: &ArcSwap<GatewayState>,
     path: &Path,
 ) -> Result<(), crate::config::ConfigError> {
+    reload_state_from_file_with_tls(holder, None, path).map(|_| ())
+}
+
+/// Reload YAML configuration from disk, rotating TLS certificates when `tls_holder` is provided.
+/// Returns the list of changed `server.*` fields that require a restart to take effect.
+pub fn reload_state_from_file_with_tls(
+    holder: &ArcSwap<GatewayState>,
+    tls_holder: Option<&ArcSwap<Option<TlsAcceptor>>>,
+    path: &Path,
+) -> Result<Vec<&'static str>, crate::config::ConfigError> {
     let new_cfg = GatewayConfig::from_file(path)?;
-    reload_state_from_config(holder, &new_cfg)
+    reload_state_from_config_with_tls(holder, tls_holder, &new_cfg)
 }
 
 /// Reload a parsed `GatewayConfig` into an existing `ArcSwap<GatewayState>`, preserving metrics.
@@ -308,19 +379,78 @@ pub fn reload_state_from_config(
     holder: &ArcSwap<GatewayState>,
     cfg: &GatewayConfig,
 ) -> Result<(), crate::config::ConfigError> {
+    reload_state_from_config_with_tls(holder, None, cfg).map(|_| ())
+}
+
+/// Reload a parsed `GatewayConfig`, atomically swapping TLS certificates when `tls_holder` is provided
+/// and warning about any changed restart-only `server.*` fields.
+pub fn reload_state_from_config_with_tls(
+    holder: &ArcSwap<GatewayState>,
+    tls_holder: Option<&ArcSwap<Option<TlsAcceptor>>>,
+    cfg: &GatewayConfig,
+) -> Result<Vec<&'static str>, crate::config::ConfigError> {
     let current = holder.load();
+    let restart_only = diff_restart_required_server_fields(&current.config.server, &cfg.server);
+
+    // Reload TLS certificates before swapping gateway state so invalid certs abort the reload cleanly.
+    let new_tls = if let (Some(_), Some(tls_cfg)) = (tls_holder, &cfg.server.tls) {
+        if current.config.server.tls.is_some() {
+            Some(build_tls_acceptor(tls_cfg).map_err(|e| {
+                crate::config::ConfigError::Compile(format!("failed to reload TLS certificates: {e}"))
+            })?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let metrics = Arc::clone(&current.metrics);
     let new_state = GatewayState::from_config_with_metrics(cfg, metrics)?;
     new_state
         .metrics
         .config_reloads
         .fetch_add(1, Ordering::Relaxed);
+
+    if let (Some(th), Some(acceptor)) = (tls_holder, new_tls) {
+        th.store(Arc::new(Some(acceptor)));
+        if let Some(tls_cfg) = &cfg.server.tls {
+            info!(
+                cert_path = %tls_cfg.cert_path,
+                "TLS certificates reloaded for new connections"
+            );
+        }
+    }
+
+    if !restart_only.is_empty() {
+        warn!(
+            changed_fields = %restart_only.join(", "),
+            "configuration reload detected changes to server fields that require a restart to take effect"
+        );
+    }
+
     holder.store(Arc::new(new_state));
-    Ok(())
+    Ok(restart_only)
 }
 
 pub async fn run_server(
     state_holder: Arc<ArcSwap<GatewayState>>,
+    shutdown: impl Future<Output = ()>,
+) -> std::io::Result<()> {
+    let tls_holder = {
+        let snapshot = state_holder.load();
+        let acceptor = match &snapshot.config.server.tls {
+            Some(tls_cfg) => Some(build_tls_acceptor(tls_cfg)?),
+            None => None,
+        };
+        Arc::new(ArcSwap::from_pointee(acceptor))
+    };
+    run_server_with_tls_holder(state_holder, tls_holder, shutdown).await
+}
+
+pub async fn run_server_with_tls_holder(
+    state_holder: Arc<ArcSwap<GatewayState>>,
+    tls_holder: TlsAcceptorHolder,
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
     let snapshot = state_holder.load();
@@ -331,27 +461,135 @@ pub async fn run_server(
         .parse()
         .expect("listen address already validated");
 
-    let tls_acceptor = match &snapshot.config.server.tls {
-        Some(tls_cfg) => Some(build_tls_acceptor(tls_cfg)?),
-        None => None,
-    };
+    let tls_enabled = tls_holder.load().is_some();
 
     let listener = TcpListener::bind(listen_addr).await?;
+
+    let admin_listener = match &snapshot.config.server.admin_listen {
+        Some(admin_str) => {
+            let admin_addr: SocketAddr = admin_str
+                .parse()
+                .expect("admin_listen address already validated");
+            let l = TcpListener::bind(admin_addr).await?;
+            info!(
+                admin_listen = %admin_addr,
+                "axle admin listener bound for /__health and /__metrics"
+            );
+            Some(l)
+        }
+        None => {
+            if snapshot.config.server.metrics_enabled && !listen_addr.ip().is_loopback() {
+                warn!(
+                    listen = %listen_addr,
+                    "metrics endpoint /__metrics is exposed on a non-loopback address; set server.admin_listen to isolate operational endpoints"
+                );
+            }
+            None
+        }
+    };
+
     info!(
         gateway = %snapshot.config.name,
         listen = %listen_addr,
-        tls = tls_acceptor.is_some(),
+        tls = tls_enabled,
         max_connections = snapshot.config.server.max_connections,
         endpoints = snapshot.config.endpoints.len(),
         "axle gateway listening"
     );
-    serve_with_listener(listener, state_holder, tls_acceptor, shutdown).await
+    drop(snapshot);
+
+    if let Some(admin_listener) = admin_listener {
+        let (stop_tx, stop_rx_pub) = watch::channel(false);
+        let mut stop_rx_admin = stop_rx_pub.clone();
+        let mut stop_rx_pub = stop_rx_pub;
+
+        let admin_holder = Arc::clone(&state_holder);
+        let admin_task = tokio::spawn(async move {
+            let _ = serve_admin_with_listener(admin_listener, admin_holder, async move {
+                let _ = stop_rx_admin.changed().await;
+            })
+            .await;
+        });
+
+        let pub_task = serve_listener_inner(
+            listener,
+            state_holder,
+            tls_holder,
+            ListenerMode::Public { serve_ops: false },
+            async move {
+                let _ = stop_rx_pub.changed().await;
+            },
+        );
+
+        tokio::pin!(pub_task);
+        tokio::pin!(shutdown);
+
+        let pub_res = tokio::select! {
+            res = &mut pub_task => {
+                let _ = stop_tx.send(true);
+                res
+            }
+            _ = &mut shutdown => {
+                let _ = stop_tx.send(true);
+                pub_task.await
+            }
+        };
+        let _ = admin_task.await;
+        pub_res
+    } else {
+        serve_listener_inner(
+            listener,
+            state_holder,
+            tls_holder,
+            ListenerMode::Public { serve_ops: true },
+            shutdown,
+        )
+        .await
+    }
 }
 
 pub async fn serve_with_listener(
     listener: TcpListener,
     state_holder: Arc<ArcSwap<GatewayState>>,
     tls_acceptor: Option<TlsAcceptor>,
+    shutdown: impl Future<Output = ()>,
+) -> std::io::Result<()> {
+    let tls_holder = Arc::new(ArcSwap::from_pointee(tls_acceptor));
+    serve_with_listener_and_tls_holder(listener, state_holder, tls_holder, shutdown).await
+}
+
+pub async fn serve_with_listener_and_tls_holder(
+    listener: TcpListener,
+    state_holder: Arc<ArcSwap<GatewayState>>,
+    tls_holder: TlsAcceptorHolder,
+    shutdown: impl Future<Output = ()>,
+) -> std::io::Result<()> {
+    let serve_ops = state_holder.load().config.server.admin_listen.is_none();
+    serve_listener_inner(
+        listener,
+        state_holder,
+        tls_holder,
+        ListenerMode::Public { serve_ops },
+        shutdown,
+    )
+    .await
+}
+
+/// Serve only operational endpoints (`/__health`, `/__metrics`) on a dedicated admin listener.
+pub async fn serve_admin_with_listener(
+    listener: TcpListener,
+    state_holder: Arc<ArcSwap<GatewayState>>,
+    shutdown: impl Future<Output = ()>,
+) -> std::io::Result<()> {
+    let no_tls = Arc::new(ArcSwap::from_pointee(None));
+    serve_listener_inner(listener, state_holder, no_tls, ListenerMode::Admin, shutdown).await
+}
+
+async fn serve_listener_inner(
+    listener: TcpListener,
+    state_holder: Arc<ArcSwap<GatewayState>>,
+    tls_holder: TlsAcceptorHolder,
+    mode: ListenerMode,
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -433,11 +671,11 @@ pub async fn serve_with_listener(
 
                 let holder = Arc::clone(&state_holder);
                 let conn_shutdown = shutdown_rx.clone();
-                let acceptor = tls_acceptor.clone();
+                let acceptor = tls_holder.load_full();
 
                 active_tasks.spawn(async move {
                     let _permit = permit;
-                    if let Some(tls) = acceptor {
+                    if let Some(tls) = acceptor.as_ref() {
                         let tls_stream = match tokio::time::timeout(
                             tls_handshake_timeout,
                             tls.accept(stream),
@@ -459,6 +697,7 @@ pub async fn serve_with_listener(
                             holder,
                             peer_addr,
                             true,
+                            mode,
                             conn_timeouts,
                             conn_shutdown,
                         )
@@ -469,6 +708,7 @@ pub async fn serve_with_listener(
                             holder,
                             peer_addr,
                             false,
+                            mode,
                             conn_timeouts,
                             conn_shutdown,
                         )
