@@ -4821,3 +4821,129 @@ endpoints:
     let _ = std::fs::remove_file(&cli_cert_path);
     let _ = std::fs::remove_file(&cli_key_path);
 }
+
+#[tokio::test]
+async fn test_item6_backend_host_header_and_preserve_host() {
+    let upstream_url = spawn_mock_server(|req| async move {
+        let host = req
+            .headers()
+            .get("host")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let payload = serde_json::json!({ "host": host });
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(serde_json::to_vec(&payload).unwrap())))
+            .unwrap()
+    })
+    .await;
+    let upstream_authority = upstream_url.strip_prefix("http://").unwrap().to_string();
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+endpoints:
+  - path: "/default-host"
+    method: "GET"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/echo"
+  - path: "/fixed-host-noop"
+    method: "GET"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/echo"
+        host_header: "virtual.internal.example"
+  - path: "/preserve-host-noop"
+    method: "GET"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/echo"
+        preserve_host: true
+  - path: "/fixed-host-json"
+    method: "GET"
+    output_encoding: "json"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/echo"
+        host_header: "json-vhost.example:8443"
+  - path: "/preserve-host-json"
+    method: "GET"
+    output_encoding: "json"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/echo"
+        preserve_host: true
+"#
+    );
+
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let client = reqwest::Client::new();
+
+    // 1. Default derives Host from upstream URL
+    let r_def: Value = client
+        .get(format!("{gw_url}/default-host"))
+        .header("Host", "client.public.example")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_def["host"], upstream_authority);
+
+    // 2. Fixed host_header (no-op + json)
+    let r_fix_noop: Value = client
+        .get(format!("{gw_url}/fixed-host-noop"))
+        .header("Host", "client.public.example")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_fix_noop["host"], "virtual.internal.example");
+
+    let r_fix_json: Value = client
+        .get(format!("{gw_url}/fixed-host-json"))
+        .header("Host", "client.public.example")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_fix_json["host"], "json-vhost.example:8443");
+
+    // 3. preserve_host forwards incoming client's Host (no-op + json)
+    let r_pres_noop: Value = client
+        .get(format!("{gw_url}/preserve-host-noop"))
+        .header("Host", "tenant-a.public.example")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_pres_noop["host"], "tenant-a.public.example");
+
+    let r_pres_json: Value = client
+        .get(format!("{gw_url}/preserve-host-json"))
+        .header("Host", "tenant-b.public.example")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_pres_json["host"], "tenant-b.public.example");
+
+    let _ = shutdown.send(());
+}

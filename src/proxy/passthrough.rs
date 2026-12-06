@@ -1,4 +1,4 @@
-use crate::config::compiled::CompiledEndpoint;
+use crate::config::compiled::{CompiledEndpoint, HostOverride};
 use crate::metrics::Metrics;
 use crate::proxy::aggregate::{read_limited_body, BackendCallError};
 use crate::proxy::client::{
@@ -7,7 +7,7 @@ use crate::proxy::client::{
 };
 use crate::proxy::{full_body, ProxyBody};
 use bytes::Bytes;
-use http::header::{HeaderMap, HeaderName, HeaderValue, CONNECTION, CONTENT_TYPE, TE, UPGRADE};
+use http::header::{HeaderMap, HeaderName, HeaderValue, CONNECTION, CONTENT_TYPE, HOST, TE, UPGRADE};
 use http::{Method, Request, StatusCode};
 use hyper::body::Incoming;
 use hyper::upgrade::OnUpgrade;
@@ -97,6 +97,7 @@ pub async fn execute_passthrough(
     endpoint: &CompiledEndpoint,
     req_method: &Method,
     req_headers: &HeaderMap,
+    req_authority: Option<&http::uri::Authority>,
     forwarding_headers: &[(HeaderName, HeaderValue)],
     propagated_headers: &[(HeaderName, HeaderValue)],
     params: &[(&str, &str)],
@@ -278,6 +279,23 @@ pub async fn execute_passthrough(
         // Gateway-controlled backend static extra headers override any client values
         for (name, value) in &backend.extra_headers {
             out_hdrs.insert(name.clone(), value.clone());
+        }
+
+        // Per-backend Host override (default leaves Host unset so hyper derives it from upstream URI)
+        match &backend.host_override {
+            HostOverride::Default => {}
+            HostOverride::Fixed(hv) => {
+                out_hdrs.insert(HOST, hv.clone());
+            }
+            HostOverride::Preserve => {
+                if let Some(hv) = req_headers.get(HOST) {
+                    out_hdrs.insert(HOST, hv.clone());
+                } else if let Some(auth) = req_authority {
+                    if let Ok(hv) = HeaderValue::from_str(auth.as_str()) {
+                        out_hdrs.insert(HOST, hv);
+                    }
+                }
+            }
         }
 
         metrics.inc_backend_request();

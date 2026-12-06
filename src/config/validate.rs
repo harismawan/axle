@@ -365,6 +365,22 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
                     }
                 }
             }
+
+            if backend.host_header.is_some() && backend.preserve_host {
+                errors.push(format!(
+                    "{b_prefix}: cannot set both 'host_header' and 'preserve_host: true'"
+                ));
+            }
+            if let Some(hh) = &backend.host_header {
+                if hh.trim().is_empty()
+                    || hh.parse::<http::uri::Authority>().is_err()
+                    || HeaderValue::from_str(hh).is_err()
+                {
+                    errors.push(format!(
+                        "{b_prefix}.host_header '{hh}' is not a valid Host value"
+                    ));
+                }
+            }
         }
     }
 
@@ -753,5 +769,41 @@ endpoints:
             .unwrap_err()
             .to_string();
         assert!(err.contains("server_name"), "got: {err}");
+    }
+
+    #[test]
+    fn validates_backend_host_override() {
+        let yaml_both = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+        host_header: "api.internal"
+        preserve_host: true
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_both)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("host_header") && err.contains("preserve_host"), "got: {err}");
+
+        let yaml_bad = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+        host_header: "bad host/path"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_bad)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("host_header"), "got: {err}");
     }
 }

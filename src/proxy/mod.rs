@@ -2,7 +2,9 @@ pub mod aggregate;
 pub mod client;
 pub mod passthrough;
 
-use crate::config::compiled::{validate_route_param, CompiledEndpoint, CompiledGateway, HeaderFilter};
+use crate::config::compiled::{
+    validate_route_param, CompiledEndpoint, CompiledGateway, HeaderFilter, HostOverride,
+};
 use crate::config::{ConfigError, GatewayConfig, OutputEncoding};
 use crate::metrics::Metrics;
 use crate::middleware::compression::{ensure_vary_accept_encoding, CompiledCompression};
@@ -573,6 +575,20 @@ fn build_cache_key(
         }
     }
 
+    if endpoint
+        .backends
+        .iter()
+        .any(|b| matches!(b.host_override, HostOverride::Preserve))
+    {
+        if let Some(hv) = parts.headers.get(HOST) {
+            key.push_str("\nhost:");
+            key.push_str(&String::from_utf8_lossy(hv.as_bytes()));
+        } else if let Some(auth) = parts.uri.authority() {
+            key.push_str("\nhost:");
+            key.push_str(auth.as_str());
+        }
+    }
+
     key
 }
 
@@ -835,6 +851,7 @@ async fn dispatch_request(
                     endpoint,
                     upstream_method,
                     &parts.headers,
+                    parts.uri.authority(),
                     &forwarding_headers,
                     &propagated_headers,
                     &matched.params,
@@ -872,6 +889,7 @@ async fn dispatch_request(
                     endpoint,
                     upstream_method,
                     &parts.headers,
+                    parts.uri.authority(),
                     &forwarding_headers,
                     &propagated_headers,
                     &matched.params,

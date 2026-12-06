@@ -547,6 +547,12 @@ pub struct BackendConfig {
     /// Optional per-backend upstream TLS / mTLS configuration
     #[serde(default)]
     pub tls: Option<BackendTlsConfig>,
+    /// Fixed `Host` header value sent to upstream (mutually exclusive with `preserve_host`)
+    #[serde(default)]
+    pub host_header: Option<String>,
+    /// Forward incoming client's `Host` header to upstream (mutually exclusive with `host_header`)
+    #[serde(default)]
+    pub preserve_host: bool,
 }
 
 fn default_retry_backoff() -> Duration {

@@ -378,6 +378,16 @@ impl QueryFilter {
     }
 }
 
+#[derive(Debug, Clone)]
+pub enum HostOverride {
+    /// Default: hyper derives `Host` from the upstream backend URL.
+    Default,
+    /// Send a fixed `Host` header value.
+    Fixed(HeaderValue),
+    /// Forward the incoming client's `Host` / `:authority`.
+    Preserve,
+}
+
 pub struct CompiledBackend {
     pub hosts: Vec<String>,
     /// Pre-parsed URIs per host when `url_template` has no `{param}` segments (zero-alloc hot path).
@@ -402,6 +412,7 @@ pub struct CompiledBackend {
     pub http2_only: bool,
     /// Optional per-backend custom TLS client (deduplicated at compile time across identical TLS configs).
     pub client: Option<Arc<UpstreamClient>>,
+    pub host_override: HostOverride,
 }
 
 impl CompiledBackend {
@@ -494,6 +505,17 @@ impl CompiledBackend {
             None
         };
 
+        let host_override = if let Some(hh) = &cfg.host_header {
+            let hv = HeaderValue::from_str(hh).map_err(|e| {
+                ConfigError::Compile(format!("invalid backend host_header '{hh}': {e}"))
+            })?;
+            HostOverride::Fixed(hv)
+        } else if cfg.preserve_host {
+            HostOverride::Preserve
+        } else {
+            HostOverride::Default
+        };
+
         Ok(Self {
             hosts,
             static_uris,
@@ -516,6 +538,7 @@ impl CompiledBackend {
             circuit_breaker: cfg.circuit_breaker.as_ref().map(CircuitBreaker::from_config),
             http2_only: cfg.http2_only,
             client,
+            host_override,
         })
     }
 

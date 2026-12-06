@@ -112,6 +112,7 @@ See [USAGE.md](./USAGE.md) for the complete reference of every configuration opt
 | `backends[].circuit_breaker` | Per-backend lock-free circuit breaker (`max_errors`, `timeout`) |
 | `backends[].http2_only` | Enable prior-knowledge HTTP/2 (h2c on `http://` upstreams, HTTP/2-only on `https://`) for gRPC/HTTP/2 backends |
 | `backends[].tls` | Optional per-backend upstream TLS / mTLS (`ca_file`, `client_cert_file`, `client_key_file`, `server_name`, `insecure_skip_verify`) |
+| `backends[].host_header` / `preserve_host` | Override upstream `Host` header with a fixed value or forward the client's `Host` (mutually exclusive; default derives `Host` from upstream URL) |
 
 ## Tests & Local Benchmark
 
