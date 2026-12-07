@@ -463,7 +463,6 @@ impl CompiledBackend {
         cfg: &BackendConfig,
         default_timeout: Duration,
         server_cfg: &ServerConfig,
-        tls_clients: &mut HashMap<(BackendTlsConfig, bool), Arc<UpstreamClient>>,
         ep_method: &str,
         ep_path: &str,
         backend_idx: usize,
@@ -560,16 +559,28 @@ impl CompiledBackend {
         };
 
         let client = if let Some(tls_cfg) = &effective_tls {
-            let key = (tls_cfg.clone(), cfg.http2_only);
-            if let Some(existing) = tls_clients.get(&key) {
+            let key = CustomTlsClientKey::new(server_cfg, tls_cfg, cfg.http2_only);
+            if let Some(existing) = next_state.custom_tls_clients.get(&key) {
                 Some(Arc::clone(existing))
+            } else if let Some(reused) = prev_state.and_then(|p| p.custom_tls_clients.get(&key)) {
+                next_state
+                    .custom_tls_clients
+                    .insert(key, Arc::clone(reused));
+                Some(Arc::clone(reused))
             } else {
+                if prev_state.is_some() {
+                    resets.push(format!(
+                        "endpoint {ep_method} {ep_path} backend[{backend_idx}] upstream_tls_client"
+                    ));
+                }
                 let built = Arc::new(build_custom_upstream_client(
                     server_cfg,
                     tls_cfg,
                     cfg.http2_only,
                 )?);
-                tls_clients.insert(key, Arc::clone(&built));
+                next_state
+                    .custom_tls_clients
+                    .insert(key, Arc::clone(&built));
                 Some(built)
             }
         } else {
@@ -1158,6 +1169,60 @@ fn canonical_auth_fingerprint(auth: Option<&AuthConfig>) -> String {
     parts.join("|")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PoolConfigFingerprint {
+    pub pool_max_idle_per_host: usize,
+    pub pool_idle_timeout: Duration,
+    pub tcp_nodelay: bool,
+    pub connect_timeout: Duration,
+}
+
+impl PoolConfigFingerprint {
+    pub fn from_server(cfg: &ServerConfig) -> Self {
+        Self {
+            pool_max_idle_per_host: cfg.pool_max_idle_per_host,
+            pool_idle_timeout: cfg.pool_idle_timeout,
+            tcp_nodelay: cfg.tcp_nodelay,
+            connect_timeout: cfg.timeout,
+        }
+    }
+}
+
+fn file_stamp(path: Option<&str>) -> Option<(u64, u64)> {
+    let p = path?;
+    let meta = std::fs::metadata(p).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    Some((mtime_ns, meta.len()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CustomTlsClientKey {
+    pool: PoolConfigFingerprint,
+    tls: BackendTlsConfig,
+    http2_only: bool,
+    file_stamps: [Option<(u64, u64)>; 3],
+}
+
+impl CustomTlsClientKey {
+    fn new(server_cfg: &ServerConfig, tls: &BackendTlsConfig, http2_only: bool) -> Self {
+        Self {
+            pool: PoolConfigFingerprint::from_server(server_cfg),
+            tls: tls.clone(),
+            http2_only,
+            file_stamps: [
+                file_stamp(tls.ca_file.as_deref()),
+                file_stamp(tls.client_cert_file.as_deref()),
+                file_stamp(tls.client_key_file.as_deref()),
+            ],
+        }
+    }
+}
+
 /// Registry of stateful components owned by a `CompiledGateway`, used to carry unchanged
 /// runtime state over across `SIGHUP` configuration reloads. Never read on the hot path.
 #[derive(Default)]
@@ -1170,6 +1235,7 @@ pub struct ReloadStateRegistry {
     health_pools: HashMap<(String, String, usize), (HealthPoolFingerprint, Arc<HostHealthPool>)>,
     global_cache_budget: Option<(usize, Arc<GlobalCacheBudget>)>,
     response_caches: HashMap<(String, String), (EndpointCacheFingerprint, Arc<ResponseCache>)>,
+    custom_tls_clients: HashMap<CustomTlsClientKey, Arc<UpstreamClient>>,
 }
 
 impl CompiledEndpoint {
@@ -1178,7 +1244,6 @@ impl CompiledEndpoint {
         cfg: &EndpointConfig,
         defaults: &GlobalDefaults<'_>,
         registry: &Metrics,
-        tls_clients: &mut HashMap<(BackendTlsConfig, bool), Arc<UpstreamClient>>,
         prev_state: Option<&ReloadStateRegistry>,
         next_state: &mut ReloadStateRegistry,
         resets: &mut Vec<String>,
@@ -1275,7 +1340,6 @@ impl CompiledEndpoint {
                 b,
                 ep_timeout,
                 defaults.server,
-                tls_clients,
                 &method,
                 &cfg.path,
                 b_idx,
@@ -1491,15 +1555,12 @@ impl CompiledGateway {
             response_headers: &cfg.response_headers,
         };
 
-        let mut tls_clients: HashMap<(BackendTlsConfig, bool), Arc<UpstreamClient>> =
-            HashMap::new();
         let mut endpoints = Vec::with_capacity(cfg.endpoints.len());
         for ep in &cfg.endpoints {
             endpoints.push(Arc::new(CompiledEndpoint::compile(
                 ep,
                 &defaults,
                 metrics,
-                &mut tls_clients,
                 prev_state,
                 &mut next_state,
                 &mut resets,
