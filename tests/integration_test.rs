@@ -6453,3 +6453,644 @@ async fn test_h2_busy_sibling_stream_does_not_mask_stalled_stream() {
     let _ = h2_task.await;
     let _ = shutdown.send(());
 }
+
+#[tokio::test]
+async fn test_reload_preserves_state_and_upstream_connection_pool() {
+    // Counting upstream that keeps HTTP/1.1 keep-alive connections open and counts TCP accepts
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let pool_hits = Arc::new(AtomicUsize::new(0));
+    let cache_hits_upstream = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let keepalive_addr = listener.local_addr().unwrap();
+    let acc = Arc::clone(&accepts);
+    let ph = Arc::clone(&pool_hits);
+    let ch = Arc::clone(&cache_hits_upstream);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            acc.fetch_add(1, Ordering::Relaxed);
+            let ph = Arc::clone(&ph);
+            let ch = Arc::clone(&ch);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let ph = Arc::clone(&ph);
+                    let ch = Arc::clone(&ch);
+                    async move {
+                        let body = if req.uri().path() == "/cached" {
+                            let n = ch.fetch_add(1, Ordering::Relaxed) + 1;
+                            format!(r#"{{"cached_seq":{n}}}"#)
+                        } else {
+                            let n = ph.fetch_add(1, Ordering::Relaxed) + 1;
+                            format!(r#"{{"pool_seq":{n}}}"#)
+                        };
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CONTENT_TYPE, "application/json")
+                                .body(Full::new(Bytes::from(body)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .keep_alive(true)
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    // Failing upstream (for circuit breaker + outlier ejection) and good upstream (for failover)
+    let fail_hits = Arc::new(AtomicUsize::new(0));
+    let fh = Arc::clone(&fail_hits);
+    let failing_url = spawn_mock_server(move |_req| {
+        let fh = Arc::clone(&fh);
+        async move {
+            fh.fetch_add(1, Ordering::Relaxed);
+            Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .body(Full::new(Bytes::from_static(b"err")))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let good_url = spawn_mock_server(|_req| async {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"host":"good"}"#)))
+            .unwrap()
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  pool_max_idle_per_host: 16
+  pool_idle_timeout: "60s"
+rate_limit:
+  per_second: 0.05
+  burst: 1
+  strategy: "global"
+endpoints:
+  - path: "/global-rl"
+    method: "GET"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["{good_url}"]
+        url_pattern: "/ok"
+  - path: "/ep-rl"
+    method: "GET"
+    output_encoding: "no-op"
+    rate_limit:
+      per_second: 0.05
+      burst: 1
+      strategy: "ip"
+    backends:
+      - hosts: ["{good_url}"]
+        url_pattern: "/ok"
+  - path: "/cached"
+    method: "GET"
+    output_encoding: "json"
+    rate_limit:
+      disabled: true
+    cache_ttl: "30s"
+    backends:
+      - hosts: ["http://{keepalive_addr}"]
+        url_pattern: "/cached"
+  - path: "/breaker"
+    method: "GET"
+    output_encoding: "no-op"
+    rate_limit:
+      disabled: true
+    backends:
+      - hosts: ["{failing_url}"]
+        url_pattern: "/fail"
+        circuit_breaker:
+          max_errors: 2
+          timeout: "30s"
+  - path: "/outlier"
+    method: "GET"
+    output_encoding: "json"
+    rate_limit:
+      disabled: true
+    backends:
+      - hosts: ["{failing_url}", "{good_url}"]
+        url_pattern: "/data"
+        retries: 1
+        retry_backoff: "0ms"
+        outlier_detection:
+          consecutive_failures: 1
+          base_ejection_time: "30s"
+          max_ejection_time: "60s"
+  - path: "/pool"
+    method: "GET"
+    output_encoding: "no-op"
+    rate_limit:
+      disabled: true
+    backends:
+      - hosts: ["http://{keepalive_addr}"]
+        url_pattern: "/pool"
+"#
+    );
+
+    let (gw_url, holder, shutdown) = start_gateway_with_holder(&yaml).await;
+    let client = reqwest::Client::new();
+
+    // 1. Exhaust global and per-endpoint rate limits
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/global-rl"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/global-rl"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        429
+    );
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/ep-rl"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/ep-rl"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        429
+    );
+
+    // 2. Warm response cache and keep-alive upstream pool (reuses 1 TCP socket)
+    let c1 = client.get(format!("{gw_url}/cached")).send().await.unwrap();
+    assert_eq!(c1.status(), 200);
+    assert_eq!(c1.headers().get("x-axle-cache").unwrap(), "MISS");
+    assert_eq!(c1.json::<Value>().await.unwrap()["cached_seq"], 1);
+    let c2 = client.get(format!("{gw_url}/cached")).send().await.unwrap();
+    assert_eq!(c2.headers().get("x-axle-cache").unwrap(), "HIT");
+
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/pool"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let accepts_before = accepts.load(Ordering::Relaxed);
+    assert_eq!(
+        accepts_before, 1,
+        "keep-alive pool should open only 1 upstream TCP connection"
+    );
+
+    // 3. Trip circuit breaker OPEN
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/breaker"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        500
+    );
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/breaker"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        500
+    );
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/breaker"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        503
+    );
+
+    // 4. Eject failing_url via outlier detection (retries=1 fails over to good_url)
+    for _ in 0..2 {
+        let r = client
+            .get(format!("{gw_url}/outlier"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.json::<Value>().await.unwrap()["host"], "good");
+    }
+    let fail_hits_after_ejection = fail_hits.load(Ordering::Relaxed);
+
+    // Perform no-op reload with identical config
+    let cfg_same = GatewayConfig::from_yaml_str(&yaml).unwrap();
+    reload_state_from_config(&holder, &cfg_same).unwrap();
+
+    // Verify ALL state and the upstream TCP pool were preserved across reload
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/global-rl"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        429,
+        "global rate limiter must stay exhausted after no-op reload"
+    );
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/ep-rl"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        429,
+        "per-endpoint rate limiter must stay exhausted after no-op reload"
+    );
+    let c3 = client.get(format!("{gw_url}/cached")).send().await.unwrap();
+    assert_eq!(c3.status(), 200);
+    assert_eq!(
+        c3.headers().get("x-axle-cache").unwrap(),
+        "HIT",
+        "response cache must remain warm after no-op reload"
+    );
+    assert_eq!(cache_hits_upstream.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/breaker"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        503,
+        "OPEN circuit breaker must stay OPEN after no-op reload"
+    );
+    for _ in 0..3 {
+        let r = client
+            .get(format!("{gw_url}/outlier"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.json::<Value>().await.unwrap()["host"], "good");
+    }
+    assert_eq!(
+        fail_hits.load(Ordering::Relaxed),
+        fail_hits_after_ejection,
+        "ejected outlier host must remain ejected after no-op reload"
+    );
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/pool"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        accepts.load(Ordering::Relaxed),
+        accepts_before,
+        "upstream TCP connection pool must be reused across no-op reload"
+    );
+
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn test_reload_changing_one_endpoint_resets_only_that_endpoint() {
+    let ok_url = spawn_mock_server(|_req| async {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(
+                br#"{"id":1,"name":"alice","extra":"visible"}"#,
+            )))
+            .unwrap()
+    })
+    .await;
+
+    let fail_url = spawn_mock_server(|_req| async {
+        Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .body(Full::new(Bytes::from_static(b"fail")))
+            .unwrap()
+    })
+    .await;
+
+    let yaml_v1 = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+endpoints:
+  - path: "/a-rl"
+    method: "GET"
+    output_encoding: "no-op"
+    rate_limit:
+      per_second: 0.05
+      burst: 1
+      strategy: "global"
+    backends:
+      - hosts: ["{ok_url}"]
+        url_pattern: "/ok"
+  - path: "/b-rl"
+    method: "GET"
+    output_encoding: "no-op"
+    rate_limit:
+      per_second: 0.05
+      burst: 1
+      strategy: "global"
+    backends:
+      - hosts: ["{ok_url}"]
+        url_pattern: "/ok"
+  - path: "/a-cache"
+    method: "GET"
+    output_encoding: "json"
+    cache_ttl: "30s"
+    backends:
+      - hosts: ["{ok_url}"]
+        url_pattern: "/ok"
+        allow: ["id", "name"]
+  - path: "/b-cache"
+    method: "GET"
+    output_encoding: "json"
+    cache_ttl: "30s"
+    backends:
+      - hosts: ["{ok_url}"]
+        url_pattern: "/ok"
+        allow: ["id", "name"]
+  - path: "/a-cb"
+    method: "GET"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["{fail_url}"]
+        url_pattern: "/fail"
+        circuit_breaker:
+          max_errors: 1
+          timeout: "30s"
+  - path: "/b-cb"
+    method: "GET"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["{fail_url}"]
+        url_pattern: "/fail"
+        circuit_breaker:
+          max_errors: 1
+          timeout: "30s"
+"#
+    );
+
+    let (gw_url, holder, shutdown) = start_gateway_with_holder(&yaml_v1).await;
+    let client = reqwest::Client::new();
+
+    // Exhaust both rate limiters
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/a-rl"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/a-rl"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        429
+    );
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/b-rl"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/b-rl"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        429
+    );
+
+    // Warm both caches
+    let a1 = client
+        .get(format!("{gw_url}/a-cache"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(a1.headers().get("x-axle-cache").unwrap(), "MISS");
+    assert!(a1.json::<Value>().await.unwrap().get("extra").is_none());
+    let b1 = client
+        .get(format!("{gw_url}/b-cache"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(b1.headers().get("x-axle-cache").unwrap(), "MISS");
+    assert!(b1.json::<Value>().await.unwrap().get("extra").is_none());
+
+    // Open both circuit breakers
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/a-cb"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        500
+    );
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/a-cb"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        503
+    );
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/b-cb"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        500
+    );
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/b-cb"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        503
+    );
+
+    // Reload: keep /a-* identical, modify ONLY /b-* (burst=2, allow includes "extra", max_errors=2)
+    let yaml_v2 = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+endpoints:
+  - path: "/a-rl"
+    method: "GET"
+    output_encoding: "no-op"
+    rate_limit:
+      per_second: 0.05
+      burst: 1
+      strategy: "global"
+    backends:
+      - hosts: ["{ok_url}"]
+        url_pattern: "/ok"
+  - path: "/b-rl"
+    method: "GET"
+    output_encoding: "no-op"
+    rate_limit:
+      per_second: 0.05
+      burst: 2
+      strategy: "global"
+    backends:
+      - hosts: ["{ok_url}"]
+        url_pattern: "/ok"
+  - path: "/a-cache"
+    method: "GET"
+    output_encoding: "json"
+    cache_ttl: "30s"
+    backends:
+      - hosts: ["{ok_url}"]
+        url_pattern: "/ok"
+        allow: ["id", "name"]
+  - path: "/b-cache"
+    method: "GET"
+    output_encoding: "json"
+    cache_ttl: "30s"
+    backends:
+      - hosts: ["{ok_url}"]
+        url_pattern: "/ok"
+        allow: ["id", "name", "extra"]
+  - path: "/a-cb"
+    method: "GET"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["{fail_url}"]
+        url_pattern: "/fail"
+        circuit_breaker:
+          max_errors: 1
+          timeout: "30s"
+  - path: "/b-cb"
+    method: "GET"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["{fail_url}"]
+        url_pattern: "/fail"
+        circuit_breaker:
+          max_errors: 2
+          timeout: "30s"
+"#
+    );
+
+    let cfg_v2 = GatewayConfig::from_yaml_str(&yaml_v2).unwrap();
+    reload_state_from_config(&holder, &cfg_v2).unwrap();
+
+    // /a-* preserved
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/a-rl"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        429,
+        "unchanged /a-rl must keep exhausted rate limit"
+    );
+    let a2 = client
+        .get(format!("{gw_url}/a-cache"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        a2.headers().get("x-axle-cache").unwrap(),
+        "HIT",
+        "unchanged /a-cache must remain cached"
+    );
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/a-cb"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        503,
+        "unchanged /a-cb must remain OPEN"
+    );
+
+    // /b-* reset because its config changed
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/b-rl"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200,
+        "changed /b-rl must reset rate limiter"
+    );
+    let b2 = client
+        .get(format!("{gw_url}/b-cache"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        b2.headers().get("x-axle-cache").unwrap(),
+        "MISS",
+        "changed /b-cache transform must invalidate old cache"
+    );
+    assert_eq!(b2.json::<Value>().await.unwrap()["extra"], "visible");
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/b-cb"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        500,
+        "changed /b-cb must reset circuit breaker to CLOSED"
+    );
+
+    let _ = shutdown.send(());
+}
