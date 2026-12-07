@@ -177,6 +177,33 @@ The `Release` workflow verifies the tag matches `Cargo.toml` and `CHANGELOG.md`,
 
 > Note: When pushing the very first release to GHCR, GitHub may create the `ghcr.io/harismawan/axle` package with **private** visibility by default. Switch it to **public** once under Package Settings on GitHub so unauthenticated pulls work.
 
+## Deploying to Kubernetes
+
+Production-ready manifests live in [deploy/k8s/](./deploy/k8s/) (`deployment.yaml`, `configmap.yaml`, `service.yaml`, `hpa.yaml`, `pdb.yaml`, `networkpolicy.yaml`, `kustomization.yaml`, plus `secret.example.yaml`).
+
+Prerequisites:
+- **Kubernetes >= 1.30** (required for the shell-less native `lifecycle.preStop.sleep` hook used with the distroless image).
+- A CNI plugin that enforces `NetworkPolicy` (e.g., Cilium or Calico) and `metrics-server` for the `HorizontalPodAutoscaler`.
+
+Quick deploy:
+
+```bash
+# 1. Create the required Secret out-of-band (never commit real secrets)
+kubectl create secret generic axle-secrets \
+  --from-literal=jwt_secret="replace-with-at-least-32-byte-random-secret" \
+  --from-literal=internal_api_key="replace-with-internal-api-key"
+
+# 2. Customize image tag, namespace, trusted_proxies CIDR, and endpoints in deploy/k8s/, then apply
+kubectl apply -k deploy/k8s
+```
+
+Key design notes:
+- **Admin isolation**: `server.admin_listen: 0.0.0.0:9090` serves `/__health` (startup/readiness/liveness probes) and `/__metrics` (Prometheus scrape annotations). The public `Service` exposes only port `80 -> 8080`, and `NetworkPolicy` restricts port `9090` to the `monitoring` namespace.
+- **Hardened runtime**: non-root UID `65532`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, `RuntimeDefault` seccomp, topology spread across hosts and zones, HPA (2-10 replicas at 70% CPU), and PDB (`minAvailable: 1`).
+- **Config updates**: Editing `axle-config` does not automatically reload running pods. Prefer a Kustomize overlay using `configMapGenerator` (hashed ConfigMap name triggers automatic zero-downtime rolling updates), or run `kubectl rollout restart deployment/axle`.
+
+See [USAGE.md Section 13](./USAGE.md#13-deploying-to-kubernetes) for detailed resource rationale, probe tuning, and Kustomize overlay guidance.
+
 ## License
 
 Axle is licensed under the [MIT License](./LICENSE).

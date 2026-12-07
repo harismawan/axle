@@ -1,0 +1,111 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: axle-config
+  labels:
+    app.kubernetes.io/name: axle
+data:
+  axle.yaml: |
+    version: 1
+    name: axle-gateway
+
+    server:
+      listen: "0.0.0.0:8080"
+      # Dedicated operational listener for /__health probes and Prometheus /__metrics scrapes
+      admin_listen: "0.0.0.0:9090"
+      timeout: "5s"
+      max_body_bytes: 4194304
+      pool_max_idle_per_host: 128
+      pool_idle_timeout: "90s"
+      tcp_nodelay: true
+      metrics_enabled: true
+      health_enabled: true
+      # Must stay below terminationGracePeriodSeconds (30s) minus preStop sleep (5s)
+      shutdown_timeout: "15s"
+      header_read_timeout: "10s"
+      tls_handshake_timeout: "10s"
+      http2_keep_alive_interval: "30s"
+      http2_keep_alive_timeout: "10s"
+      idle_timeout: "60s"
+      write_timeout: "60s"
+      max_connections: 10000
+      cache_max_bytes: 33554432       # 32 MiB per endpoint
+      cache_total_max_bytes: 134217728 # 128 MiB gateway-wide
+      access_log: false
+      request_id_header: "X-Request-Id"
+      # Replace with your cluster ingress/load-balancer CIDR(s)
+      trusted_proxies:
+        - "10.0.0.0/8"
+      compression:
+        enabled: true
+        min_bytes: 1024
+        gzip: true
+        brotli: true
+
+    logging:
+      level: "info"
+      format: "json"
+
+    rate_limit:
+      per_second: 5000
+      burst: 10000
+      strategy: "ip"
+      overflow_multiplier: 10
+
+    endpoints:
+      # Example BFF fan-out endpoint (replace hosts with your cluster Services)
+      - path: "/v1/users/{id}/summary"
+        method: "GET"
+        timeout: "3s"
+        output_encoding: "json"
+        cache_ttl: "10s"
+        input_headers: ["Accept", "X-Request-Id"]
+        backends:
+          - hosts: ["http://users-svc.default.svc.cluster.local:8080"]
+            url_pattern: "/users/{id}"
+            group: "user"
+            retries: 1
+            retry_backoff: "50ms"
+            circuit_breaker:
+              max_errors: 5
+              timeout: "30s"
+          - hosts: ["http://posts-svc.default.svc.cluster.local:8080"]
+            url_pattern: "/posts?userId={id}"
+            group: "posts"
+            is_collection: true
+            fallback:
+              collection: []
+              degraded: true
+
+      # Example JWT-protected endpoint (JWT_SECRET injected from Secret axle-secrets)
+      - path: "/v1/private/profile/{id}"
+        method: "GET"
+        output_encoding: "json"
+        auth:
+          jwt:
+            secret: "${JWT_SECRET}"
+            algorithm: "HS256"
+            header: "Authorization"
+            propagate_claims:
+              sub: "X-Auth-Subject"
+              role: "X-Auth-Role"
+        rate_limit:
+          per_second: 100
+          burst: 200
+          strategy: "ip"
+        backends:
+          - hosts: ["http://users-svc.default.svc.cluster.local:8080"]
+            url_pattern: "/users/{id}"
+
+      # Example API-key-protected endpoint (INTERNAL_API_KEY injected from Secret axle-secrets)
+      - path: "/v1/internal/status"
+        method: "GET"
+        output_encoding: "no-op"
+        auth:
+          api_key:
+            header: "X-API-Key"
+            keys:
+              - "${INTERNAL_API_KEY}"
+        backends:
+          - hosts: ["http://internal-svc.default.svc.cluster.local:8080"]
+            url_pattern: "/status"

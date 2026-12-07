@@ -1,0 +1,28 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: axle
+  labels:
+    app.kubernetes.io/name: axle
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: axle
+  policyTypes:
+    - Ingress
+  ingress:
+    # Allow public API gateway traffic from any pod in-cluster (e.g., Ingress controller / services)
+    - from:
+        - namespaceSelector: {}
+      ports:
+        - protocol: TCP
+          port: 8080
+    # Allow /__metrics and /__health access on the admin port only from the monitoring namespace.
+    # Adjust the namespaceSelector label to match your cluster's monitoring namespace.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 9090

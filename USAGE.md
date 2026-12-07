@@ -36,6 +36,7 @@ Complete guide for running **Axle API Gateway**, covering every YAML configurati
 12. [Complete Configuration Examples](#12-complete-configuration-examples)
     - [Production BFF, Public, Upload, & Streaming Gateway](#121-production-bff-public-upload--streaming-gateway)
     - [DNS Discovery, Upstream mTLS, Health Checks, Outlier Detection, & gRPC over h2c](#122-dns-discovery-upstream-mtls-health-checks-outlier-detection--grpc-over-h2c)
+13. [Deploying to Kubernetes](#13-deploying-to-kubernetes)
 
 ---
 
@@ -811,3 +812,68 @@ endpoints:
         http2_only: true
         preserve_host: true
 ```
+
+---
+
+## 13. Deploying to Kubernetes
+
+The [deploy/k8s/](./deploy/k8s/) directory provides plain Kubernetes manifests together with a `kustomization.yaml`:
+
+| File | Purpose |
+| --- | --- |
+| `deployment.yaml` | 2-replica `Deployment`, `RollingUpdate` (`maxUnavailable: 0`, `maxSurge: 1`), host & zone topology spread, hardened non-root UID `65532` read-only container, `admin:9090` probes, Prometheus scrape annotations, and `preStop.sleep`. |
+| `configmap.yaml` | Production-oriented `axle.yaml` (`listen: 0.0.0.0:8080`, `admin_listen: 0.0.0.0:9090`, JSON logs, bounded cache budgets, timeouts, and placeholder `trusted_proxies` CIDR). |
+| `secret.example.yaml` | Placeholder template for `JWT_SECRET` and `INTERNAL_API_KEY` (excluded from `kustomization.yaml`; never commit real secrets). |
+| `service.yaml` | `ClusterIP` Service exposing only public HTTP (`80 -> 8080`); keeps admin port `9090` off the public Service. |
+| `hpa.yaml` | `HorizontalPodAutoscaler` (`autoscaling/v2`), `minReplicas: 2`, `maxReplicas: 10`, target CPU `70%`. |
+| `pdb.yaml` | `PodDisruptionBudget` (`policy/v1`), `minAvailable: 1`. |
+| `networkpolicy.yaml` | Allows ingress on `8080` from in-cluster pods and on `9090` only from namespaces labeled `kubernetes.io/metadata.name: monitoring`. |
+| `kustomization.yaml` | Bundles all manifests except `secret.example.yaml` and pins the `ghcr.io/harismawan/axle` image tag. |
+
+### Cluster Prerequisites
+
+- **Kubernetes >= 1.30**: Required because `deployment.yaml` uses the native `lifecycle.preStop.sleep` action (`seconds: 5`) for graceful endpoint deregistration without a shell in the distroless image. On older clusters, remove `preStop.sleep` or switch to a sidecar/mesh drain delay.
+- **Ingress / CNI**: Update `server.trusted_proxies` in `configmap.yaml` to match your ingress controller CIDR, and ensure your CNI enforces `NetworkPolicy` (adjust the monitoring namespace label in `networkpolicy.yaml` if needed).
+- **Metrics Server**: Required for `hpa.yaml` CPU utilization scaling.
+
+### Secrets & Initial Deploy
+
+Create `axle-secrets` out-of-band (or via External Secrets / Sealed Secrets), customize `deploy/k8s/configmap.yaml` and `deploy/k8s/kustomization.yaml`, then apply:
+
+```bash
+kubectl create secret generic axle-secrets \
+  --from-literal=jwt_secret="replace-with-at-least-32-byte-random-secret" \
+  --from-literal=internal_api_key="replace-with-internal-api-key"
+
+kubectl apply -k deploy/k8s
+```
+
+### Graceful Shutdown & Resource Rationale
+
+- **Graceful shutdown**: On pod termination, Kubernetes runs `preStop.sleep` (`5s`) while removing the pod IP from `EndpointSlice`s, then sends `SIGTERM`. Axle drains active connections for up to `server.shutdown_timeout` (`15s`), fitting comfortably inside `terminationGracePeriodSeconds: 30`.
+- **Resources (`requests: 250m / 128Mi`, `limits: 2000m / 512Mi`)**: Axle's baseline RSS is ~55 MiB and `configmap.yaml` bounds total response cache memory to `128 MiB`, leaving headroom for in-flight buffers and `mimalloc` arenas inside `512Mi`. A `250m` CPU request keeps bin-packing efficient while `2000m` allows burst throughput before HPA scales out at `70%` CPU.
+
+### Reloading Configuration in Kubernetes
+
+Updating a Kubernetes `ConfigMap` does **not** automatically reload Axle (no `SIGHUP` is sent by kubelet). Two recommended approaches:
+
+1. **Preferred — Kustomize `configMapGenerator` overlay**: Generating `axle-config` from a file produces a content-hashed ConfigMap name, automatically triggering a zero-downtime `RollingUpdate` (`maxUnavailable: 0`) whenever `axle.yaml` changes:
+   ```yaml
+   apiVersion: kustomize.config.k8s.io/v1beta1
+   kind: Kustomization
+   namespace: axle
+   resources:
+     - ../../deploy/k8s
+   images:
+     - name: ghcr.io/harismawan/axle
+       newTag: "0.1.0"
+   configMapGenerator:
+     - name: axle-config
+       behavior: replace
+       files:
+         - axle.yaml
+   ```
+2. **Manual rollout restart**: After editing `axle-config` in place, trigger a rolling restart:
+   ```bash
+   kubectl rollout restart deployment/axle
+   ```
