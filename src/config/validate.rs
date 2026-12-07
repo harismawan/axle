@@ -237,8 +237,56 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         for (b_idx, backend) in ep.backends.iter().enumerate() {
             let b_prefix = format!("{prefix}.backends[{b_idx}]");
 
-            if backend.hosts.is_empty() {
-                errors.push(format!("{b_prefix}: hosts must not be empty"));
+            if backend.hosts.is_empty() && backend.discovery.is_none() {
+                errors.push(format!(
+                    "{b_prefix}: must configure either 'hosts' or 'discovery'"
+                ));
+            }
+            if !backend.hosts.is_empty() && backend.discovery.is_some() {
+                errors.push(format!(
+                    "{b_prefix}: cannot set both 'hosts' and 'discovery' on the same backend"
+                ));
+            }
+
+            if let Some(disc) = &backend.discovery {
+                let dns = disc.dns.trim();
+                if dns.is_empty()
+                    || dns.contains("://")
+                    || dns.contains('/')
+                    || dns.chars().any(char::is_whitespace)
+                {
+                    errors.push(format!(
+                        "{b_prefix}.discovery.dns '{}' is not a valid hostname",
+                        disc.dns
+                    ));
+                }
+                if disc.port == 0 {
+                    errors.push(format!("{b_prefix}.discovery.port must be >= 1"));
+                }
+                let scheme_lower = disc.scheme.to_lowercase();
+                if scheme_lower != "http" && scheme_lower != "https" {
+                    errors.push(format!(
+                        "{b_prefix}.discovery.scheme '{}' must be 'http' or 'https'",
+                        disc.scheme
+                    ));
+                }
+                if disc.refresh_interval.is_zero() {
+                    errors.push(format!(
+                        "{b_prefix}.discovery.refresh_interval must be > 0"
+                    ));
+                }
+                if scheme_lower == "https"
+                    && backend
+                        .tls
+                        .as_ref()
+                        .is_none_or(|t| !t.insecure_skip_verify && t.server_name.is_none())
+                    && rustls::pki_types::ServerName::try_from(dns.to_string()).is_err()
+                {
+                    errors.push(format!(
+                        "{b_prefix}.discovery.dns '{}' is not a valid TLS server_name for scheme 'https'",
+                        disc.dns
+                    ));
+                }
             }
 
             for host in &backend.hosts {
@@ -331,6 +379,110 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
                 }
                 if cb.timeout.is_zero() {
                     errors.push(format!("{b_prefix}.circuit_breaker.timeout must be > 0"));
+                }
+            }
+
+            if let Some(tls) = &backend.tls {
+                if tls.client_cert_file.is_some() != tls.client_key_file.is_some() {
+                    errors.push(format!(
+                        "{b_prefix}.tls: client_cert_file and client_key_file must both be set together for mTLS"
+                    ));
+                }
+                if let Some(p) = &tls.ca_file {
+                    if p.trim().is_empty() {
+                        errors.push(format!("{b_prefix}.tls.ca_file must not be empty"));
+                    }
+                }
+                if let Some(p) = &tls.client_cert_file {
+                    if p.trim().is_empty() {
+                        errors.push(format!("{b_prefix}.tls.client_cert_file must not be empty"));
+                    }
+                }
+                if let Some(p) = &tls.client_key_file {
+                    if p.trim().is_empty() {
+                        errors.push(format!("{b_prefix}.tls.client_key_file must not be empty"));
+                    }
+                }
+                if let Some(sn) = &tls.server_name {
+                    if sn.trim().is_empty() {
+                        errors.push(format!("{b_prefix}.tls.server_name must not be empty"));
+                    } else if rustls::pki_types::ServerName::try_from(sn.clone()).is_err() {
+                        errors.push(format!(
+                            "{b_prefix}.tls.server_name '{sn}' is not a valid DNS name or IP"
+                        ));
+                    }
+                }
+            }
+
+            if backend.host_header.is_some() && backend.preserve_host {
+                errors.push(format!(
+                    "{b_prefix}: cannot set both 'host_header' and 'preserve_host: true'"
+                ));
+            }
+            if let Some(hh) = &backend.host_header {
+                if hh.trim().is_empty()
+                    || hh.parse::<http::uri::Authority>().is_err()
+                    || HeaderValue::from_str(hh).is_err()
+                {
+                    errors.push(format!(
+                        "{b_prefix}.host_header '{hh}' is not a valid Host value"
+                    ));
+                }
+            }
+
+            if let Some(hc) = &backend.health_check {
+                if !hc.path.starts_with('/') {
+                    errors.push(format!(
+                        "{b_prefix}.health_check.path '{}' must start with '/'",
+                        hc.path
+                    ));
+                }
+                if hc.interval.is_zero() {
+                    errors.push(format!("{b_prefix}.health_check.interval must be > 0"));
+                }
+                if hc.timeout.is_zero() {
+                    errors.push(format!("{b_prefix}.health_check.timeout must be > 0"));
+                }
+                if hc.healthy_threshold == 0 {
+                    errors.push(format!(
+                        "{b_prefix}.health_check.healthy_threshold must be >= 1"
+                    ));
+                }
+                if hc.unhealthy_threshold == 0 {
+                    errors.push(format!(
+                        "{b_prefix}.health_check.unhealthy_threshold must be >= 1"
+                    ));
+                }
+                if !(100..=599).contains(&hc.expected_status) {
+                    errors.push(format!(
+                        "{b_prefix}.health_check.expected_status {} must be between 100 and 599",
+                        hc.expected_status
+                    ));
+                }
+            }
+
+            if let Some(od) = &backend.outlier_detection {
+                if od.consecutive_failures == 0 {
+                    errors.push(format!(
+                        "{b_prefix}.outlier_detection.consecutive_failures must be >= 1"
+                    ));
+                }
+                if od.base_ejection_time.is_zero() {
+                    errors.push(format!(
+                        "{b_prefix}.outlier_detection.base_ejection_time must be > 0"
+                    ));
+                }
+                if od.max_ejection_time < od.base_ejection_time {
+                    errors.push(format!(
+                        "{b_prefix}.outlier_detection.max_ejection_time must be >= base_ejection_time"
+                    ));
+                }
+                if let Some(decay) = od.ejection_decay {
+                    if decay.is_zero() {
+                        errors.push(format!(
+                            "{b_prefix}.outlier_detection.ejection_decay must be > 0"
+                        ));
+                    }
                 }
             }
         }
@@ -684,5 +836,171 @@ endpoints:
             .unwrap_err()
             .to_string();
         assert!(err.contains("server.cache_total_max_bytes"), "got: {err}");
+    }
+
+    #[test]
+    fn validates_backend_tls_config() {
+        let yaml_half_mtls = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["https://127.0.0.1:9443"]
+        url_pattern: "/a"
+        tls:
+          client_cert_file: "/tmp/client.pem"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_half_mtls)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("client_cert_file and client_key_file"), "got: {err}");
+
+        let yaml_bad_sni = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["https://127.0.0.1:9443"]
+        url_pattern: "/a"
+        tls:
+          server_name: "bad host name!"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_bad_sni)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("server_name"), "got: {err}");
+    }
+
+    #[test]
+    fn validates_backend_host_override() {
+        let yaml_both = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+        host_header: "api.internal"
+        preserve_host: true
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_both)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("host_header") && err.contains("preserve_host"), "got: {err}");
+
+        let yaml_bad = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+        host_header: "bad host/path"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_bad)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("host_header"), "got: {err}");
+    }
+
+    #[test]
+    fn validates_health_check_and_outlier_detection() {
+        let yaml_bad = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+        health_check:
+          path: "no-slash"
+          interval: "0s"
+          timeout: "0s"
+          healthy_threshold: 0
+          unhealthy_threshold: 0
+          expected_status: 99
+        outlier_detection:
+          consecutive_failures: 0
+          base_ejection_time: "10s"
+          max_ejection_time: "5s"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_bad)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("health_check.path"), "got: {err}");
+        assert!(err.contains("health_check.interval"), "got: {err}");
+        assert!(err.contains("health_check.timeout"), "got: {err}");
+        assert!(err.contains("health_check.healthy_threshold"), "got: {err}");
+        assert!(err.contains("health_check.unhealthy_threshold"), "got: {err}");
+        assert!(err.contains("health_check.expected_status"), "got: {err}");
+        assert!(err.contains("outlier_detection.consecutive_failures"), "got: {err}");
+        assert!(err.contains("outlier_detection.max_ejection_time"), "got: {err}");
+    }
+
+    #[test]
+    fn validates_backend_discovery_and_hosts_exclusivity() {
+        let yaml_neither = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - path: "/a"
+    backends:
+      - url_pattern: "/a"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_neither)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("either 'hosts' or 'discovery'"), "got: {err}");
+
+        let yaml_both = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        discovery:
+          dns: "svc.internal"
+          port: 8080
+        url_pattern: "/a"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_both)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cannot set both 'hosts' and 'discovery'"), "got: {err}");
+
+        let yaml_bad_disc = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - path: "/a"
+    backends:
+      - discovery:
+          dns: "http://bad/host"
+          port: 0
+          scheme: "ftp"
+          refresh_interval: "0s"
+        url_pattern: "/a"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_bad_disc)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("discovery.dns"), "got: {err}");
+        assert!(err.contains("discovery.port"), "got: {err}");
+        assert!(err.contains("discovery.scheme"), "got: {err}");
+        assert!(err.contains("discovery.refresh_interval"), "got: {err}");
     }
 }

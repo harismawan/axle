@@ -1,14 +1,17 @@
-use crate::config::compiled::{CompiledBackend, CompiledEndpoint, CompiledMapping, FieldTree};
+use crate::config::compiled::{
+    CompiledBackend, CompiledEndpoint, CompiledMapping, FieldTree, HostOverride, ResolveUriError,
+};
 use crate::config::ErrorStrategy;
 use crate::metrics::Metrics;
 use crate::proxy::client::{
-    is_forwarding_header, is_hop_by_hop_header, parse_connection_headers, UpstreamClient,
+    is_forwarding_header, is_hop_by_hop_header, parse_connection_headers, UpstreamBody,
+    UpstreamClient,
 };
 use bytes::Bytes;
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use http::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
+use http::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE, HOST};
 use http::{Method, Request, StatusCode};
-use http_body_util::{BodyExt, Full};
+use http_body_util::BodyExt;
 use serde_json::{Map, Value};
 use std::sync::atomic::Ordering;
 
@@ -51,10 +54,12 @@ type TransformedBackendResult = Result<(StatusCode, Value, usize, HeaderMap), Ba
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_aggregate(
     client: &UpstreamClient,
+    h2_client: &UpstreamClient,
     metrics: &Metrics,
     endpoint: &CompiledEndpoint,
     req_method: &Method,
     req_headers: &HeaderMap,
+    req_authority: Option<&http::uri::Authority>,
     forwarding_headers: &[(HeaderName, HeaderValue)],
     propagated_headers: &[(HeaderName, HeaderValue)],
     params: &[(&str, &str)],
@@ -63,19 +68,25 @@ pub async fn execute_aggregate(
     max_body_bytes: usize,
     endpoint_deadline: tokio::time::Instant,
 ) -> Result<AggregatedResponse, BackendCallError> {
-    // Single-backend fast path: direct `.await` avoids `join_all` Vec/state-machine allocation
+    // Single-backend fast path: direct `.await` avoids `FuturesUnordered` allocation
     if endpoint.backends.len() == 1 {
         let backend = &endpoint.backends[0];
+        let b_client = backend.client.as_deref().unwrap_or(if backend.http2_only {
+            h2_client
+        } else {
+            client
+        });
         let needs_transform = backend.needs_json_transform();
 
         if !needs_transform {
             let res = call_backend_raw(
-                client,
+                b_client,
                 metrics,
                 endpoint,
                 backend,
                 req_method,
                 req_headers,
+                req_authority,
                 forwarding_headers,
                 propagated_headers,
                 params,
@@ -118,12 +129,13 @@ pub async fn execute_aggregate(
         }
 
         let res = call_and_transform_backend(
-            client,
+            b_client,
             metrics,
             endpoint,
             backend,
             req_method,
             req_headers,
+            req_authority,
             forwarding_headers,
             propagated_headers,
             params,
@@ -173,13 +185,19 @@ pub async fn execute_aggregate(
         .iter()
         .enumerate()
         .map(|(idx, backend)| async move {
+            let b_client = backend.client.as_deref().unwrap_or(if backend.http2_only {
+                h2_client
+            } else {
+                client
+            });
             let res = call_and_transform_backend(
-                client,
+                b_client,
                 metrics,
                 endpoint,
                 backend,
                 req_method,
                 req_headers,
+                req_authority,
                 forwarding_headers,
                 propagated_headers,
                 params,
@@ -282,6 +300,7 @@ async fn call_and_transform_backend(
     backend: &CompiledBackend,
     req_method: &Method,
     req_headers: &HeaderMap,
+    req_authority: Option<&http::uri::Authority>,
     forwarding_headers: &[(HeaderName, HeaderValue)],
     propagated_headers: &[(HeaderName, HeaderValue)],
     params: &[(&str, &str)],
@@ -297,6 +316,7 @@ async fn call_and_transform_backend(
         backend,
         req_method,
         req_headers,
+        req_authority,
         forwarding_headers,
         propagated_headers,
         params,
@@ -329,6 +349,7 @@ async fn call_backend_raw(
     backend: &CompiledBackend,
     req_method: &Method,
     req_headers: &HeaderMap,
+    req_authority: Option<&http::uri::Authority>,
     forwarding_headers: &[(HeaderName, HeaderValue)],
     propagated_headers: &[(HeaderName, HeaderValue)],
     params: &[(&str, &str)],
@@ -413,14 +434,20 @@ async fn call_backend_raw(
         }
         let attempt_deadline = (attempt_start + backend.timeout).min(endpoint_deadline);
 
-        let target_uri = backend
-            .resolve_uri(start_host_idx, attempt, params, filtered_query)
-            .map_err(|e| BackendCallError {
-                status: StatusCode::BAD_GATEWAY,
-                message: format!("invalid upstream URI: {e}"),
+        let (target_uri, host_slot) = backend
+            .resolve_uri_with_slot(start_host_idx, attempt, params, filtered_query)
+            .map_err(|e| match e {
+                ResolveUriError::NoAvailableHosts => BackendCallError {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    message: "no upstream hosts available from discovery".into(),
+                },
+                ResolveUriError::InvalidUri(err) => BackendCallError {
+                    status: StatusCode::BAD_GATEWAY,
+                    message: format!("invalid upstream URI: {err}"),
+                },
             })?;
 
-        let mut upstream_req = Request::new(Full::new(req_body.clone()));
+        let mut upstream_req = Request::new(UpstreamBody::full(req_body.clone()));
         *upstream_req.method_mut() = method.clone();
         *upstream_req.uri_mut() = target_uri;
         let out_hdrs = upstream_req.headers_mut();
@@ -467,6 +494,23 @@ async fn call_backend_raw(
             out_hdrs.insert(name.clone(), value.clone());
         }
 
+        // Per-backend Host override (default leaves Host unset so hyper derives it from upstream URI)
+        match &backend.host_override {
+            HostOverride::Default => {}
+            HostOverride::Fixed(hv) => {
+                out_hdrs.insert(HOST, hv.clone());
+            }
+            HostOverride::Preserve => {
+                if let Some(hv) = req_headers.get(HOST) {
+                    out_hdrs.insert(HOST, hv.clone());
+                } else if let Some(auth) = req_authority {
+                    if let Ok(hv) = HeaderValue::from_str(auth.as_str()) {
+                        out_hdrs.insert(HOST, hv);
+                    }
+                }
+            }
+        }
+
         metrics.inc_backend_request();
 
         let resp_res =
@@ -487,6 +531,7 @@ async fn call_backend_raw(
             Ok(r) => r,
             Err((status, message)) => {
                 metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+                backend.record_passive_outcome(host_slot.as_deref(), true);
                 last_err = Some(BackendCallError { status, message });
                 continue;
             }
@@ -496,12 +541,15 @@ async fn call_backend_raw(
 
         if status.is_server_error() {
             metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+            backend.record_passive_outcome(host_slot.as_deref(), true);
             last_err = Some(BackendCallError {
                 status: StatusCode::BAD_GATEWAY,
                 message: format!("upstream returned status {}", status.as_u16()),
             });
             continue;
         }
+
+        backend.record_passive_outcome(host_slot.as_deref(), false);
 
         if !status.is_success() {
             if let Some(permit) = cb_permit.take() {

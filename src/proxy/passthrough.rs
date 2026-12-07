@@ -1,18 +1,25 @@
-use crate::config::compiled::CompiledEndpoint;
+use crate::config::compiled::{CompiledEndpoint, HostOverride, ResolveUriError};
 use crate::metrics::Metrics;
 use crate::proxy::aggregate::{read_limited_body, BackendCallError};
 use crate::proxy::client::{
-    is_forwarding_header, is_hop_by_hop_header, parse_connection_headers, UpstreamClient,
+    is_forwarding_header, is_hop_by_hop_header, parse_connection_headers, UpstreamBody,
+    UpstreamClient, BODY_ERR_CLIENT_ABORT, BODY_ERR_NONE, BODY_ERR_TOO_LARGE,
 };
 use crate::proxy::{full_body, ProxyBody};
 use bytes::Bytes;
-use http::header::{HeaderMap, HeaderName, HeaderValue, CONNECTION, CONTENT_TYPE, UPGRADE};
+use http::header::{HeaderMap, HeaderName, HeaderValue, CONNECTION, CONTENT_TYPE, HOST, TE, UPGRADE};
 use http::{Method, Request, StatusCode};
-use http_body_util::Full;
+use hyper::body::Incoming;
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
 use tracing::debug;
+
+pub enum PassthroughReqBody {
+    Empty,
+    Stream(Incoming),
+}
 
 pub enum PassthroughBody {
     /// Zero-copy streaming body directly from upstream (preserves HTTP/2 trailers for gRPC & SSE)
@@ -90,11 +97,12 @@ pub async fn execute_passthrough(
     endpoint: &CompiledEndpoint,
     req_method: &Method,
     req_headers: &HeaderMap,
+    req_authority: Option<&http::uri::Authority>,
     forwarding_headers: &[(HeaderName, HeaderValue)],
     propagated_headers: &[(HeaderName, HeaderValue)],
     params: &[(&str, &str)],
     filtered_query: Option<&str>,
-    req_body: Bytes,
+    req_body: PassthroughReqBody,
     client_upgrade: Option<OnUpgrade>,
     buffer_for_cache: bool,
     preserve_content_length: bool,
@@ -135,8 +143,20 @@ pub async fn execute_passthrough(
         .as_ref()
         .unwrap_or(req_method);
 
+    let mut streamed_body = match req_body {
+        PassthroughReqBody::Empty => None,
+        PassthroughReqBody::Stream(incoming) => Some(incoming),
+    };
+    let is_streamed = streamed_body.is_some();
+    let body_err_kind = if is_streamed {
+        Some(Arc::new(AtomicU8::new(BODY_ERR_NONE)))
+    } else {
+        None
+    };
+
     let start_host_idx = backend.next_host_index();
-    let max_attempts = if !is_ws && backend.can_retry_method(method) {
+    // Retries are only possible when the request body is not streamed (e.g., empty body or GET/HEAD)
+    let max_attempts = if !is_ws && !is_streamed && backend.can_retry_method(method) {
         backend.retries + 1
     } else {
         1
@@ -180,14 +200,28 @@ pub async fn execute_passthrough(
         }
         let attempt_deadline = (attempt_start + backend.timeout).min(endpoint_deadline);
 
-        let target_uri = backend
-            .resolve_uri(start_host_idx, attempt, params, filtered_query)
-            .map_err(|e| BackendCallError {
-                status: StatusCode::BAD_GATEWAY,
-                message: format!("invalid upstream URI: {e}"),
+        let (target_uri, host_slot) = backend
+            .resolve_uri_with_slot(start_host_idx, attempt, params, filtered_query)
+            .map_err(|e| match e {
+                ResolveUriError::NoAvailableHosts => BackendCallError {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    message: "no upstream hosts available from discovery".into(),
+                },
+                ResolveUriError::InvalidUri(err) => BackendCallError {
+                    status: StatusCode::BAD_GATEWAY,
+                    message: format!("invalid upstream URI: {err}"),
+                },
             })?;
 
-        let mut upstream_req = Request::new(Full::new(req_body.clone()));
+        let out_body = match streamed_body.take() {
+            Some(incoming) => UpstreamBody::stream(
+                incoming,
+                max_body_bytes,
+                Arc::clone(body_err_kind.as_ref().unwrap()),
+            ),
+            None => UpstreamBody::empty(),
+        };
+        let mut upstream_req = Request::new(out_body);
         *upstream_req.method_mut() = method.clone();
         *upstream_req.uri_mut() = target_uri;
         let out_hdrs = upstream_req.headers_mut();
@@ -213,9 +247,23 @@ pub async fn execute_passthrough(
             }
         }
 
-        if !req_body.is_empty() {
+        if is_streamed {
             if let Some(ct) = req_headers.get(CONTENT_TYPE) {
                 out_hdrs.insert(CONTENT_TYPE, ct.clone());
+            }
+        }
+
+        // RFC 9113 §8.2.2 / gRPC: forward `TE: trailers` ONLY when every TE value is exactly
+        // "trailers" (strip all other TE values as hop-by-hop).
+        if (backend.http2_only || endpoint.input_headers.allows(&TE))
+            && req_headers.contains_key(TE)
+        {
+            let only_trailers = req_headers
+                .get_all(TE)
+                .iter()
+                .all(|v| v.to_str().is_ok_and(|s| s.trim().eq_ignore_ascii_case("trailers")));
+            if only_trailers {
+                out_hdrs.insert(TE, HeaderValue::from_static("trailers"));
             }
         }
 
@@ -239,6 +287,23 @@ pub async fn execute_passthrough(
             out_hdrs.insert(name.clone(), value.clone());
         }
 
+        // Per-backend Host override (default leaves Host unset so hyper derives it from upstream URI)
+        match &backend.host_override {
+            HostOverride::Default => {}
+            HostOverride::Fixed(hv) => {
+                out_hdrs.insert(HOST, hv.clone());
+            }
+            HostOverride::Preserve => {
+                if let Some(hv) = req_headers.get(HOST) {
+                    out_hdrs.insert(HOST, hv.clone());
+                } else if let Some(auth) = req_authority {
+                    if let Ok(hv) = HeaderValue::from_str(auth.as_str()) {
+                        out_hdrs.insert(HOST, hv);
+                    }
+                }
+            }
+        }
+
         metrics.inc_backend_request();
 
         let resp_res =
@@ -258,7 +323,29 @@ pub async fn execute_passthrough(
         let mut resp = match resp_res {
             Ok(r) => r,
             Err((status, message)) => {
+                // Client-side body limit or abort errors must never blame the upstream backend,
+                // circuit breaker, or passive outlier detector (drop permit with no outcome so a
+                // half-open probe reopens via Drop without incrementing consecutive_errors).
+                let client_err = body_err_kind
+                    .as_ref()
+                    .map(|flag| flag.load(Ordering::Acquire))
+                    .unwrap_or(BODY_ERR_NONE);
+                if client_err == BODY_ERR_TOO_LARGE {
+                    drop(cb_permit.take());
+                    return Err(BackendCallError {
+                        status: StatusCode::PAYLOAD_TOO_LARGE,
+                        message: "request body exceeded max_body_bytes".into(),
+                    });
+                }
+                if client_err == BODY_ERR_CLIENT_ABORT {
+                    drop(cb_permit.take());
+                    return Err(BackendCallError {
+                        status: StatusCode::BAD_REQUEST,
+                        message: "client request body aborted or unreadable".into(),
+                    });
+                }
                 metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+                backend.record_passive_outcome(host_slot.as_deref(), true);
                 last_err = Some(BackendCallError { status, message });
                 continue;
             }
@@ -266,8 +353,30 @@ pub async fn execute_passthrough(
 
         let status = resp.status();
 
+        if status.is_server_error() {
+            let client_err = body_err_kind
+                .as_ref()
+                .map(|flag| flag.load(Ordering::Acquire))
+                .unwrap_or(BODY_ERR_NONE);
+            if client_err == BODY_ERR_TOO_LARGE {
+                drop(cb_permit.take());
+                return Err(BackendCallError {
+                    status: StatusCode::PAYLOAD_TOO_LARGE,
+                    message: "request body exceeded max_body_bytes".into(),
+                });
+            }
+            if client_err == BODY_ERR_CLIENT_ABORT {
+                drop(cb_permit.take());
+                return Err(BackendCallError {
+                    status: StatusCode::BAD_REQUEST,
+                    message: "client request body aborted or unreadable".into(),
+                });
+            }
+        }
+
         if status.is_server_error() && attempt + 1 < max_attempts {
             metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+            backend.record_passive_outcome(host_slot.as_deref(), true);
             last_err = Some(BackendCallError {
                 status,
                 message: format!("upstream returned status {}", status.as_u16()),
@@ -277,11 +386,15 @@ pub async fn execute_passthrough(
 
         if status.is_server_error() {
             metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+            backend.record_passive_outcome(host_slot.as_deref(), true);
             if let Some(permit) = cb_permit.take() {
                 permit.record_failure();
             }
-        } else if let Some(permit) = cb_permit.take() {
-            permit.record_success();
+        } else {
+            backend.record_passive_outcome(host_slot.as_deref(), false);
+            if let Some(permit) = cb_permit.take() {
+                permit.record_success();
+            }
         }
 
         // Full-duplex WebSocket tunnel on 101 Switching Protocols

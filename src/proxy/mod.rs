@@ -2,15 +2,22 @@ pub mod aggregate;
 pub mod client;
 pub mod passthrough;
 
-use crate::config::compiled::{validate_route_param, CompiledEndpoint, CompiledGateway, HeaderFilter};
+use crate::config::compiled::{
+    validate_route_param, CompiledEndpoint, CompiledGateway, HeaderFilter, HostOverride,
+};
 use crate::config::{ConfigError, GatewayConfig, OutputEncoding};
 use crate::metrics::Metrics;
 use crate::middleware::compression::{ensure_vary_accept_encoding, CompiledCompression};
+use crate::middleware::health::{
+    spawn_dns_discovery_task, spawn_health_check_task, BackgroundTaskGuard,
+};
 use crate::proxy::aggregate::execute_aggregate;
 use crate::proxy::client::{
     is_forwarding_header, is_hop_by_hop_header, parse_connection_headers, UpstreamClient,
 };
-use crate::proxy::passthrough::{execute_passthrough, is_websocket_upgrade, PassthroughBody};
+use crate::proxy::passthrough::{
+    execute_passthrough, is_websocket_upgrade, PassthroughBody, PassthroughReqBody,
+};
 use crate::router::Router;
 use bytes::Bytes;
 use http::header::{
@@ -107,7 +114,9 @@ pub struct GatewayState {
     pub config: CompiledGateway,
     pub router: Router,
     pub client: UpstreamClient,
+    pub h2_client: UpstreamClient,
     pub metrics: Arc<Metrics>,
+    pub _bg_tasks: BackgroundTaskGuard,
 }
 
 impl GatewayState {
@@ -116,19 +125,72 @@ impl GatewayState {
         Self::from_config_with_metrics(cfg, metrics)
     }
 
+    /// Compile and validate `GatewayState` without spawning background probe/discovery tasks
+    /// (used by `axle check` dry-run validation).
+    pub fn from_config_for_check(cfg: &GatewayConfig) -> Result<Self, ConfigError> {
+        let metrics = Arc::new(Metrics::new());
+        Self::build_state(cfg, metrics, false)
+    }
+
     /// Build a fresh `GatewayState` preserving an existing `Metrics` registry (used for SIGHUP reload).
     pub fn from_config_with_metrics(
         cfg: &GatewayConfig,
         metrics: Arc<Metrics>,
     ) -> Result<Self, ConfigError> {
+        Self::build_state(cfg, metrics, true)
+    }
+
+    fn build_state(
+        cfg: &GatewayConfig,
+        metrics: Arc<Metrics>,
+        spawn_bg: bool,
+    ) -> Result<Self, ConfigError> {
         let compiled = CompiledGateway::compile(cfg, &metrics)?;
         let router = Router::build(&compiled.endpoints)?;
         let client = client::build_upstream_client(&compiled.server);
+        let h2_client = client::build_upstream_client_h2c(&compiled.server);
+        let mut bg_tasks = BackgroundTaskGuard::new();
+
+        if spawn_bg && tokio::runtime::Handle::try_current().is_ok() {
+            for ep in &compiled.endpoints {
+                for backend in &ep.backends {
+                    if let Some(pool) = &backend.health_pool {
+                        if let Some(disc) = &backend.discovery {
+                            bg_tasks.push(spawn_dns_discovery_task(
+                                Arc::clone(pool),
+                                disc.clone(),
+                                backend.url_template.clone(),
+                            ));
+                        }
+                        if let Some(hc) = &pool.health_check {
+                            let probe_client = backend
+                                .client
+                                .as_deref()
+                                .unwrap_or(if backend.http2_only {
+                                    &h2_client
+                                } else {
+                                    &client
+                                })
+                                .clone();
+                            bg_tasks.push(spawn_health_check_task(
+                                Arc::clone(pool),
+                                hc.clone(),
+                                probe_client,
+                                backend.host_override.clone(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(Self {
             config: compiled,
             router,
             client,
+            h2_client,
             metrics,
+            _bg_tasks: bg_tasks,
         })
     }
 }
@@ -207,7 +269,8 @@ fn try_serve_operational(
         return Some(json_response(StatusCode::OK, Bytes::from(body)));
     }
     if state.config.server.metrics_enabled && path == "/__metrics" {
-        let text = state.metrics.render_prometheus();
+        let mut text = state.metrics.render_prometheus();
+        append_host_health_metrics(state, &mut text);
         let resp = Response::builder()
             .status(StatusCode::OK)
             .header(
@@ -221,13 +284,48 @@ fn try_serve_operational(
     None
 }
 
+fn escape_prom_label(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
+fn append_host_health_metrics(state: &GatewayState, out: &mut String) {
+    let mut header_written = false;
+    for ep in &state.config.endpoints {
+        let ep_label = escape_prom_label(&format!("{} {}", ep.method, ep.path));
+        for (b_idx, backend) in ep.backends.iter().enumerate() {
+            let Some(pool) = &backend.health_pool else {
+                continue;
+            };
+            let snap = pool.metrics_snapshot();
+            if snap.is_empty() {
+                continue;
+            }
+            if !header_written {
+                out.push_str("# HELP axle_backend_host_healthy Whether a backend upstream host is currently healthy and not ejected (1=healthy, 0=unhealthy/ejected).\n");
+                out.push_str("# TYPE axle_backend_host_healthy gauge\n");
+                header_written = true;
+            }
+            for (host, healthy) in snap {
+                let h_label = escape_prom_label(&host);
+                let val = if healthy { 1 } else { 0 };
+                let _ = writeln!(
+                    out,
+                    "axle_backend_host_healthy{{endpoint=\"{ep_label}\",backend=\"{b_idx}\",host=\"{h_label}\"}} {val}"
+                );
+            }
+        }
+    }
+}
+
 /// Request handler for the dedicated admin listener (`server.admin_listen`).
 /// Only serves built-in operational endpoints (`/__health`, `/__metrics`).
 pub async fn handle_admin_request(
-    state: Arc<GatewayState>,
+    state: &GatewayState,
     req: Request<Incoming>,
 ) -> Result<Response<ProxyBody>, std::convert::Infallible> {
-    if let Some(resp) = try_serve_operational(&state, req.method(), req.uri().path()) {
+    if let Some(resp) = try_serve_operational(state, req.method(), req.uri().path()) {
         return Ok(resp);
     }
     Ok(json_response(
@@ -237,7 +335,7 @@ pub async fn handle_admin_request(
 }
 
 pub async fn handle_request(
-    state: Arc<GatewayState>,
+    state: &GatewayState,
     mut req: Request<Incoming>,
     peer_addr: SocketAddr,
     is_tls: bool,
@@ -248,7 +346,7 @@ pub async fn handle_request(
     // Built-in operational endpoints are served on the public listener only when no dedicated
     // admin listener was started (captured at listener startup so SIGHUP cannot orphan /__health).
     if serve_ops {
-        if let Some(resp) = try_serve_operational(&state, req.method(), req.uri().path()) {
+        if let Some(resp) = try_serve_operational(state, req.method(), req.uri().path()) {
             return Ok(resp);
         }
     }
@@ -300,7 +398,7 @@ pub async fn handle_request(
                 .unwrap();
             cors.apply_headers(&parts.headers, resp.headers_mut(), true);
             finish_request(
-                &state,
+                state,
                 resp.status().as_u16(),
                 start,
                 preflight_ep.map(Arc::as_ref),
@@ -314,7 +412,7 @@ pub async fn handle_request(
     }
 
     let (mut resp, matched_ep) = dispatch_request(
-        &state,
+        state,
         &parts,
         body,
         peer_ip,
@@ -343,7 +441,7 @@ pub async fn handle_request(
     }
 
     finish_request(
-        &state,
+        state,
         resp.status().as_u16(),
         start,
         matched_ep.as_deref(),
@@ -568,6 +666,20 @@ fn build_cache_key(
         }
     }
 
+    if endpoint
+        .backends
+        .iter()
+        .any(|b| matches!(b.host_override, HostOverride::Preserve))
+    {
+        if let Some(hv) = parts.headers.get(HOST) {
+            key.push_str("\nhost:");
+            key.push_str(&String::from_utf8_lossy(hv.as_bytes()));
+        } else if let Some(auth) = parts.uri.authority() {
+            key.push_str("\nhost:");
+            key.push_str(auth.as_str());
+        }
+    }
+
     key
 }
 
@@ -729,31 +841,67 @@ async fn dispatch_request(
         state.metrics.inc_cache_miss();
     }
 
-    // 7. Read incoming body with effective per-endpoint max_body_bytes and remaining endpoint deadline
-    // Fast path: skip async frame polling completely for bodyless GET/HEAD requests
+    // 7. Prepare incoming request body:
+    // - `no-op` mode streams request bodies directly to upstream without buffering (checking
+    //   Content-Length up front for fast 413 and enforcing max_body_bytes incrementally while streaming).
+    // - `json` mode buffers the incoming body because fan-out may send it to multiple backends.
     let max_body = endpoint.max_body_bytes;
-    let req_body = if client_upgrade.is_some() || incoming_body.is_end_stream() {
-        Bytes::new()
-    } else {
-        match tokio::time::timeout_at(
-            endpoint_deadline,
-            read_incoming_body(incoming_body, max_body),
-        )
-        .await
-        {
-            Ok(Ok(b)) => b,
-            Ok(Err(status)) => {
-                return (
-                    error_json(status, "request body too large or unreadable"),
-                    matched_ep,
-                );
+    enum PreparedReqBody {
+        Buffered(Bytes),
+        Passthrough(PassthroughReqBody),
+    }
+
+    let prepared_body = match endpoint.output_encoding {
+        OutputEncoding::NoOp => {
+            if client_upgrade.is_some() || incoming_body.is_end_stream() {
+                PreparedReqBody::Passthrough(PassthroughReqBody::Empty)
+            } else {
+                // Fast pre-flight 413 if Content-Length header already exceeds max_body_bytes
+                if let Some(cl) = parts
+                    .headers
+                    .get(CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                {
+                    if cl > max_body {
+                        return (
+                            error_json(
+                                StatusCode::PAYLOAD_TOO_LARGE,
+                                "request body too large or unreadable",
+                            ),
+                            matched_ep,
+                        );
+                    }
+                }
+                PreparedReqBody::Passthrough(PassthroughReqBody::Stream(incoming_body))
             }
-            Err(_) => {
-                return (
-                    error_json(StatusCode::REQUEST_TIMEOUT, "request body read timed out"),
-                    matched_ep,
-                );
-            }
+        }
+        OutputEncoding::Json => {
+            let req_body = if client_upgrade.is_some() || incoming_body.is_end_stream() {
+                Bytes::new()
+            } else {
+                match tokio::time::timeout_at(
+                    endpoint_deadline,
+                    read_incoming_body(incoming_body, max_body),
+                )
+                .await
+                {
+                    Ok(Ok(b)) => b,
+                    Ok(Err(status)) => {
+                        return (
+                            error_json(status, "request body too large or unreadable"),
+                            matched_ep,
+                        );
+                    }
+                    Err(_) => {
+                        return (
+                            error_json(StatusCode::REQUEST_TIMEOUT, "request body read timed out"),
+                            matched_ep,
+                        );
+                    }
+                }
+            };
+            PreparedReqBody::Buffered(req_body)
         }
     };
 
@@ -780,14 +928,21 @@ async fn dispatch_request(
 
     let outer_safety_deadline = endpoint_deadline + Duration::from_millis(50);
     let exec_result = tokio::time::timeout_at(outer_safety_deadline, async {
-        match endpoint.output_encoding {
-            OutputEncoding::NoOp => {
+        match prepared_body {
+            PreparedReqBody::Passthrough(req_body) => {
+                let backend0 = &endpoint.backends[0];
+                let upstream_client = backend0.client.as_deref().unwrap_or(if backend0.http2_only {
+                    &state.h2_client
+                } else {
+                    &state.client
+                });
                 let res = execute_passthrough(
-                    &state.client,
+                    upstream_client,
                     &state.metrics,
                     endpoint,
                     upstream_method,
                     &parts.headers,
+                    parts.uri.authority(),
                     &forwarding_headers,
                     &propagated_headers,
                     &matched.params,
@@ -817,13 +972,15 @@ async fn dispatch_request(
                     }),
                 }
             }
-            OutputEncoding::Json => {
+            PreparedReqBody::Buffered(req_body) => {
                 let res = execute_aggregate(
                     &state.client,
+                    &state.h2_client,
                     &state.metrics,
                     endpoint,
                     upstream_method,
                     &parts.headers,
+                    parts.uri.authority(),
                     &forwarding_headers,
                     &propagated_headers,
                     &matched.params,

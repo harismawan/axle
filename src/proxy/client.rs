@@ -1,19 +1,182 @@
-use crate::config::ServerConfig;
+use crate::config::{BackendTlsConfig, ConfigError, ServerConfig};
 use bytes::Bytes;
 use http::header::{HeaderMap, HeaderName, CONNECTION};
 use http_body_util::Full;
-use hyper_rustls::HttpsConnector;
+use hyper::body::{Body, Frame, Incoming, SizeHint};
+use hyper_rustls::{ConfigBuilderExt, FixedServerNameResolver, HttpsConnector};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, SignatureScheme};
 use smallvec::SmallVec;
-use std::sync::Once;
+use std::fmt;
+use std::fs::File;
+use std::io::BufReader;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Once};
+use std::task::{Context, Poll};
+use tracing::warn;
 
-pub type UpstreamClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
+pub const BODY_ERR_NONE: u8 = 0;
+pub const BODY_ERR_TOO_LARGE: u8 = 1;
+pub const BODY_ERR_CLIENT_ABORT: u8 = 2;
+
+#[derive(Debug)]
+pub enum UpstreamBodyError {
+    PayloadTooLarge,
+    Hyper(hyper::Error),
+}
+
+impl fmt::Display for UpstreamBodyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PayloadTooLarge => write!(f, "request body exceeded max_body_bytes"),
+            Self::Hyper(e) => write!(f, "request body stream error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for UpstreamBodyError {}
+
+/// Zero-Box wrapper around `hyper::body::Incoming` that enforces `max_body_bytes`
+/// while streaming DATA frames (and passing TRAILERS straight through), recording
+/// client-side limit/abort errors via `error_kind` so they never blame upstream backends.
+pub struct LimitedStreamBody {
+    inner: Incoming,
+    remaining: usize,
+    error_kind: Arc<AtomicU8>,
+}
+
+impl Body for LimitedStreamBody {
+    type Data = Bytes;
+    type Error = UpstreamBodyError;
+
+    #[inline]
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    if data.len() > this.remaining {
+                        this.error_kind.store(BODY_ERR_TOO_LARGE, Ordering::Release);
+                        return Poll::Ready(Some(Err(UpstreamBodyError::PayloadTooLarge)));
+                    }
+                    this.remaining -= data.len();
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(e))) => {
+                this.error_kind
+                    .store(BODY_ERR_CLIENT_ABORT, Ordering::Release);
+                Poll::Ready(Some(Err(UpstreamBodyError::Hyper(e))))
+            }
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    #[inline]
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> SizeHint {
+        let mut hint = self.inner.size_hint();
+        if let Some(upper) = hint.upper() {
+            if upper > self.remaining as u64 {
+                hint.set_upper(self.remaining as u64);
+            }
+        }
+        hint
+    }
+}
+
+/// Zero-Box upstream request body supporting both buffered `Full<Bytes>` and streamed `Incoming`.
+pub enum UpstreamBody {
+    Full(Full<Bytes>),
+    Stream(LimitedStreamBody),
+}
+
+impl UpstreamBody {
+    #[inline]
+    pub fn empty() -> Self {
+        Self::Full(Full::new(Bytes::new()))
+    }
+
+    #[inline]
+    pub fn full(bytes: Bytes) -> Self {
+        Self::Full(Full::new(bytes))
+    }
+
+    #[inline]
+    pub fn stream(inner: Incoming, max_bytes: usize, error_kind: Arc<AtomicU8>) -> Self {
+        Self::Stream(LimitedStreamBody {
+            inner,
+            remaining: max_bytes,
+            error_kind,
+        })
+    }
+}
+
+impl Body for UpstreamBody {
+    type Data = Bytes;
+    type Error = UpstreamBodyError;
+
+    #[inline]
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.get_mut() {
+            Self::Full(full) => match Pin::new(full).poll_frame(cx) {
+                Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
+                Poll::Ready(Some(Err(never))) => match never {},
+                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            },
+            Self::Stream(stream) => Pin::new(stream).poll_frame(cx),
+        }
+    }
+
+    #[inline]
+    fn is_end_stream(&self) -> bool {
+        match self {
+            Self::Full(full) => full.is_end_stream(),
+            Self::Stream(stream) => stream.is_end_stream(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            Self::Full(full) => full.size_hint(),
+            Self::Stream(stream) => stream.size_hint(),
+        }
+    }
+}
+
+pub type UpstreamClient = Client<HttpsConnector<HttpConnector>, UpstreamBody>;
 
 static INIT_CRYPTO: Once = Once::new();
 
 pub fn build_upstream_client(cfg: &ServerConfig) -> UpstreamClient {
+    build_upstream_client_inner(cfg, false)
+}
+
+/// Build an upstream client configured for prior-knowledge HTTP/2 (supports h2c on `http://`
+/// upstreams as well as HTTP/2-only over `https://`).
+pub fn build_upstream_client_h2c(cfg: &ServerConfig) -> UpstreamClient {
+    build_upstream_client_inner(cfg, true)
+}
+
+fn build_upstream_client_inner(cfg: &ServerConfig, http2_only: bool) -> UpstreamClient {
     #[allow(deprecated)]
     INIT_CRYPTO.call_once(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -31,10 +194,182 @@ pub fn build_upstream_client(cfg: &ServerConfig) -> UpstreamClient {
         .enable_http2()
         .wrap_connector(http);
 
-    Client::builder(TokioExecutor::new())
+    let mut builder = Client::builder(TokioExecutor::new());
+    builder
         .pool_max_idle_per_host(cfg.pool_max_idle_per_host)
-        .pool_idle_timeout(cfg.pool_idle_timeout)
-        .build(https)
+        .pool_idle_timeout(cfg.pool_idle_timeout);
+    if http2_only {
+        builder.http2_only(true);
+    }
+    builder.build(https)
+}
+
+#[derive(Debug)]
+struct NoCertificateVerification;
+
+impl ServerCertVerifier for NoCertificateVerification {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        #[allow(deprecated)]
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Build an `UpstreamClient` with per-backend TLS options (custom CA, mTLS client cert,
+/// SNI/server_name override, and/or insecure_skip_verify). Compiled once per distinct TLS config.
+pub fn build_custom_upstream_client(
+    cfg: &ServerConfig,
+    tls: &BackendTlsConfig,
+    http2_only: bool,
+) -> Result<UpstreamClient, ConfigError> {
+    #[allow(deprecated)]
+    INIT_CRYPTO.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+
+    let wants_auth = if tls.insecure_skip_verify {
+        warn!(
+            server_name = ?tls.server_name,
+            "upstream backend TLS has insecure_skip_verify enabled; server certificate verification is disabled"
+        );
+        rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
+    } else if let Some(ca_path) = &tls.ca_file {
+        let f = File::open(ca_path).map_err(|e| {
+            ConfigError::Compile(format!("failed to open backend tls.ca_file '{ca_path}': {e}"))
+        })?;
+        let mut reader = BufReader::new(f);
+        let certs: Vec<_> = rustls_pemfile::certs(&mut reader)
+            .collect::<Result<_, _>>()
+            .map_err(|e| {
+                ConfigError::Compile(format!(
+                    "failed to parse PEM certs in backend tls.ca_file '{ca_path}': {e}"
+                ))
+            })?;
+        if certs.is_empty() {
+            return Err(ConfigError::Compile(format!(
+                "no CA certificates found in backend tls.ca_file '{ca_path}'"
+            )));
+        }
+        let mut roots = rustls::RootCertStore::empty();
+        let (added, _ignored) = roots.add_parsable_certificates(certs);
+        if added == 0 {
+            return Err(ConfigError::Compile(format!(
+                "no valid CA certificates found in backend tls.ca_file '{ca_path}'"
+            )));
+        }
+        rustls::ClientConfig::builder().with_root_certificates(roots)
+    } else {
+        rustls::ClientConfig::builder().with_webpki_roots()
+    };
+
+    let client_tls_cfg = match (&tls.client_cert_file, &tls.client_key_file) {
+        (Some(cert_path), Some(key_path)) => {
+            let cf = File::open(cert_path).map_err(|e| {
+                ConfigError::Compile(format!(
+                    "failed to open backend tls.client_cert_file '{cert_path}': {e}"
+                ))
+            })?;
+            let mut cert_reader = BufReader::new(cf);
+            let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+                .collect::<Result<_, _>>()
+                .map_err(|e| {
+                    ConfigError::Compile(format!(
+                        "failed to parse PEM in backend tls.client_cert_file '{cert_path}': {e}"
+                    ))
+                })?;
+            if certs.is_empty() {
+                return Err(ConfigError::Compile(format!(
+                    "no client certificates found in backend tls.client_cert_file '{cert_path}'"
+                )));
+            }
+
+            let kf = File::open(key_path).map_err(|e| {
+                ConfigError::Compile(format!(
+                    "failed to open backend tls.client_key_file '{key_path}': {e}"
+                ))
+            })?;
+            let mut key_reader = BufReader::new(kf);
+            let key = rustls_pemfile::private_key(&mut key_reader)
+                .map_err(|e| {
+                    ConfigError::Compile(format!(
+                        "failed to parse private key in backend tls.client_key_file '{key_path}': {e}"
+                    ))
+                })?
+                .ok_or_else(|| {
+                    ConfigError::Compile(format!(
+                        "no private key found in backend tls.client_key_file '{key_path}'"
+                    ))
+                })?;
+
+            wants_auth
+                .with_client_auth_cert(certs, key)
+                .map_err(|e| ConfigError::Compile(format!("invalid backend mTLS client cert/key: {e}")))?
+        }
+        _ => wants_auth.with_no_client_auth(),
+    };
+
+    let mut http = HttpConnector::new();
+    http.set_nodelay(cfg.tcp_nodelay);
+    http.enforce_http(false);
+    http.set_connect_timeout(Some(cfg.timeout));
+
+    let connector_builder = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_tls_config(client_tls_cfg)
+        .https_or_http();
+    let connector_builder = if let Some(sn) = &tls.server_name {
+        let server_name = ServerName::try_from(sn.clone()).map_err(|e| {
+            ConfigError::Compile(format!("invalid backend tls.server_name '{sn}': {e}"))
+        })?;
+        connector_builder.with_server_name_resolver(FixedServerNameResolver::new(server_name))
+    } else {
+        connector_builder
+    };
+
+    let https = connector_builder
+        .enable_http1()
+        .enable_http2()
+        .wrap_connector(http);
+
+    let mut builder = Client::builder(TokioExecutor::new());
+    builder
+        .pool_max_idle_per_host(cfg.pool_max_idle_per_host)
+        .pool_idle_timeout(cfg.pool_idle_timeout);
+    if http2_only {
+        builder.http2_only(true);
+    }
+    Ok(builder.build(https))
 }
 
 /// Hop-by-hop headers defined by RFC 7230 that must not be forwarded by a proxy.

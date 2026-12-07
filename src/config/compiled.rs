@@ -1,6 +1,6 @@
 use super::{
-    BackendConfig, ConfigError, EndpointConfig, ErrorStrategy, GatewayConfig, OutputEncoding,
-    ServerConfig,
+    BackendConfig, BackendTlsConfig, ConfigError, DiscoveryConfig, EndpointConfig, ErrorStrategy,
+    GatewayConfig, OutputEncoding, ServerConfig,
 };
 use crate::metrics::{EndpointMetrics, Metrics};
 use crate::middleware::auth::CompiledAuth;
@@ -8,8 +8,10 @@ use crate::middleware::cache::{GlobalCacheBudget, ResponseCache};
 use crate::middleware::circuit_breaker::CircuitBreaker;
 use crate::middleware::compression::CompiledCompression;
 use crate::middleware::cors::CompiledCors;
+use crate::middleware::health::{HostHealthPool, HostSlot};
 use crate::middleware::rate_limit::RateLimiter;
 use crate::middleware::trusted_proxy::TrustedProxies;
+use crate::proxy::client::{build_custom_upstream_client, UpstreamClient};
 use http::header::{HeaderName, HeaderValue};
 use http::{Method, Uri};
 use std::collections::{HashMap, HashSet};
@@ -377,6 +379,16 @@ impl QueryFilter {
     }
 }
 
+#[derive(Debug, Clone)]
+pub enum HostOverride {
+    /// Default: hyper derives `Host` from the upstream backend URL.
+    Default,
+    /// Send a fixed `Host` header value.
+    Fixed(HeaderValue),
+    /// Forward the incoming client's `Host` / `:authority`.
+    Preserve,
+}
+
 pub struct CompiledBackend {
     pub hosts: Vec<String>,
     /// Pre-parsed URIs per host when `url_template` has no `{param}` segments (zero-alloc hot path).
@@ -398,10 +410,30 @@ pub struct CompiledBackend {
     pub retry_backoff: Duration,
     pub retry_non_idempotent: bool,
     pub circuit_breaker: Option<CircuitBreaker>,
+    pub http2_only: bool,
+    /// Optional per-backend custom TLS client (deduplicated at compile time across identical TLS configs).
+    pub client: Option<Arc<UpstreamClient>>,
+    pub host_override: HostOverride,
+    /// Optional dynamic/health-aware host pool (present when health_check, outlier_detection, or discovery is set).
+    /// None on default static-host configs for zero hot-path overhead.
+    pub health_pool: Option<Arc<HostHealthPool>>,
+    /// Optional DNS discovery config (when set, `health_pool` is populated by background DNS refreshes).
+    pub discovery: Option<DiscoveryConfig>,
+}
+
+#[derive(Debug)]
+pub enum ResolveUriError {
+    NoAvailableHosts,
+    InvalidUri(http::uri::InvalidUri),
 }
 
 impl CompiledBackend {
-    pub fn compile(cfg: &BackendConfig, default_timeout: Duration) -> Result<Self, ConfigError> {
+    pub fn compile(
+        cfg: &BackendConfig,
+        default_timeout: Duration,
+        server_cfg: &ServerConfig,
+        tls_clients: &mut HashMap<(BackendTlsConfig, bool), Arc<UpstreamClient>>,
+    ) -> Result<Self, ConfigError> {
         let hosts: Vec<String> = cfg
             .hosts
             .iter()
@@ -468,6 +500,72 @@ impl CompiledBackend {
             None
         };
 
+        let effective_tls = match (&cfg.tls, &cfg.discovery) {
+            (Some(tls), Some(disc)) if disc.scheme.eq_ignore_ascii_case("https") => {
+                let mut t = tls.clone();
+                if !t.insecure_skip_verify && t.server_name.is_none() {
+                    t.server_name = Some(disc.dns.clone());
+                }
+                Some(t)
+            }
+            (None, Some(disc)) if disc.scheme.eq_ignore_ascii_case("https") => {
+                Some(BackendTlsConfig {
+                    server_name: Some(disc.dns.clone()),
+                    ..Default::default()
+                })
+            }
+            (other, _) => other.clone(),
+        };
+
+        let client = if let Some(tls_cfg) = &effective_tls {
+            let key = (tls_cfg.clone(), cfg.http2_only);
+            if let Some(existing) = tls_clients.get(&key) {
+                Some(Arc::clone(existing))
+            } else {
+                let built = Arc::new(build_custom_upstream_client(
+                    server_cfg,
+                    tls_cfg,
+                    cfg.http2_only,
+                )?);
+                tls_clients.insert(key, Arc::clone(&built));
+                Some(built)
+            }
+        } else {
+            None
+        };
+
+        let host_override = if let Some(hh) = &cfg.host_header {
+            let hv = HeaderValue::from_str(hh).map_err(|e| {
+                ConfigError::Compile(format!("invalid backend host_header '{hh}': {e}"))
+            })?;
+            HostOverride::Fixed(hv)
+        } else if cfg.preserve_host {
+            HostOverride::Preserve
+        } else {
+            HostOverride::Default
+        };
+
+        let health_pool = if cfg.health_check.is_some()
+            || cfg.outlier_detection.is_some()
+            || cfg.discovery.is_some()
+        {
+            let slots: Vec<Arc<HostSlot>> = hosts
+                .iter()
+                .enumerate()
+                .map(|(i, h)| {
+                    let uri = static_uris.as_ref().and_then(|u| u.get(i).cloned());
+                    Arc::new(HostSlot::new(h.clone(), uri))
+                })
+                .collect();
+            Some(Arc::new(HostHealthPool::new(
+                slots,
+                cfg.health_check.clone(),
+                cfg.outlier_detection.clone(),
+            )))
+        } else {
+            None
+        };
+
         Ok(Self {
             hosts,
             static_uris,
@@ -488,12 +586,20 @@ impl CompiledBackend {
             retry_backoff: cfg.retry_backoff,
             retry_non_idempotent: cfg.retry_non_idempotent,
             circuit_breaker: cfg.circuit_breaker.as_ref().map(CircuitBreaker::from_config),
+            http2_only: cfg.http2_only,
+            client,
+            host_override,
+            health_pool,
+            discovery: cfg.discovery.clone(),
         })
     }
 
     /// Lock-free round-robin starting host index.
     #[inline]
     pub fn next_host_index(&self) -> usize {
+        if let Some(pool) = &self.health_pool {
+            return pool.next_cursor();
+        }
         if self.hosts.len() == 1 {
             return 0;
         }
@@ -509,24 +615,47 @@ impl CompiledBackend {
         (start_idx + attempt as usize) % self.hosts.len()
     }
 
-    /// Resolve the upstream `http::Uri`. Uses pre-parsed `Uri` clone (zero String alloc / parse)
-    /// when `url_pattern` has no path params and no extra query string is attached.
+    /// Resolve the upstream `http::Uri` and optional `HostSlot` (when health/outlier/discovery is active).
+    /// Uses pre-parsed `Uri` clone (zero String alloc / parse) when `url_pattern` has no path params
+    /// and no extra query string is attached.
     #[inline]
-    pub fn resolve_uri(
+    pub fn resolve_uri_with_slot(
         &self,
         start_idx: usize,
         attempt: u32,
         params: &[(&str, &str)],
         extra_query: Option<&str>,
-    ) -> Result<Uri, http::uri::InvalidUri> {
+    ) -> Result<(Uri, Option<Arc<HostSlot>>), ResolveUriError> {
+        if let Some(pool) = &self.health_pool {
+            let Some(slot) = pool.select_host(start_idx, attempt) else {
+                return Err(ResolveUriError::NoAvailableHosts);
+            };
+            if extra_query.is_none() {
+                if let Some(uri) = &slot.static_uri {
+                    return Ok((uri.clone(), Some(slot)));
+                }
+            }
+            let rendered = self.url_template.render(&slot.host, params, extra_query);
+            let uri = rendered.parse::<Uri>().map_err(ResolveUriError::InvalidUri)?;
+            return Ok((uri, Some(slot)));
+        }
+
         let idx = self.host_index_for_attempt(start_idx, attempt);
         if extra_query.is_none() {
             if let Some(uris) = &self.static_uris {
-                return Ok(uris[idx].clone());
+                return Ok((uris[idx].clone(), None));
             }
         }
         let rendered = self.url_template.render(&self.hosts[idx], params, extra_query);
-        rendered.parse::<Uri>()
+        let uri = rendered.parse::<Uri>().map_err(ResolveUriError::InvalidUri)?;
+        Ok((uri, None))
+    }
+
+    #[inline]
+    pub fn record_passive_outcome(&self, slot: Option<&HostSlot>, failed: bool) {
+        if let (Some(pool), Some(s)) = (&self.health_pool, slot) {
+            pool.record_passive_outcome(s, failed);
+        }
     }
 
     /// Whether this backend requires JSON parsing & transformation (vs raw JSON bytes pass-through).
@@ -612,6 +741,7 @@ impl CompiledEndpoint {
 }
 
 struct GlobalDefaults<'a> {
+    server: &'a ServerConfig,
     timeout: Duration,
     max_body_bytes: usize,
     cache_max_bytes: usize,
@@ -631,6 +761,7 @@ impl CompiledEndpoint {
         cfg: &EndpointConfig,
         defaults: &GlobalDefaults<'_>,
         registry: &Metrics,
+        tls_clients: &mut HashMap<(BackendTlsConfig, bool), Arc<UpstreamClient>>,
     ) -> Result<Self, ConfigError> {
         let ep_timeout = cfg.timeout.unwrap_or(defaults.timeout);
         let max_body_bytes = cfg.max_body_bytes.unwrap_or(defaults.max_body_bytes);
@@ -694,7 +825,12 @@ impl CompiledEndpoint {
 
         let mut backends = Vec::with_capacity(cfg.backends.len());
         for b in &cfg.backends {
-            backends.push(CompiledBackend::compile(b, ep_timeout)?);
+            backends.push(CompiledBackend::compile(
+                b,
+                ep_timeout,
+                defaults.server,
+                tls_clients,
+            )?);
         }
 
         let method = cfg.method.to_uppercase();
@@ -767,6 +903,7 @@ impl CompiledGateway {
         let global_cache_budget = GlobalCacheBudget::new(cfg.server.cache_total_max_bytes);
 
         let defaults = GlobalDefaults {
+            server: &cfg.server,
             timeout: cfg.server.timeout,
             max_body_bytes: cfg.server.max_body_bytes,
             cache_max_bytes: cfg.server.cache_max_bytes,
@@ -781,9 +918,15 @@ impl CompiledGateway {
             response_headers: &cfg.response_headers,
         };
 
+        let mut tls_clients: HashMap<(BackendTlsConfig, bool), Arc<UpstreamClient>> = HashMap::new();
         let mut endpoints = Vec::with_capacity(cfg.endpoints.len());
         for ep in &cfg.endpoints {
-            endpoints.push(Arc::new(CompiledEndpoint::compile(ep, &defaults, metrics)?));
+            endpoints.push(Arc::new(CompiledEndpoint::compile(
+                ep,
+                &defaults,
+                metrics,
+                &mut tls_clients,
+            )?));
         }
 
         Ok(Self {
