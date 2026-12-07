@@ -338,6 +338,7 @@ pub async fn handle_request(
     state: &GatewayState,
     mut req: Request<Incoming>,
     peer_addr: SocketAddr,
+    peer_ip_header: &HeaderValue,
     is_tls: bool,
     serve_ops: bool,
 ) -> Result<Response<ProxyBody>, std::convert::Infallible> {
@@ -416,6 +417,7 @@ pub async fn handle_request(
         &parts,
         body,
         peer_ip,
+        peer_ip_header,
         client_ip,
         is_tls,
         client_upgrade,
@@ -522,7 +524,7 @@ impl<const N: usize> std::fmt::Write for StackBuf<N> {
 }
 
 #[inline]
-fn ip_to_header_value(ip: IpAddr) -> HeaderValue {
+pub fn ip_to_header_value(ip: IpAddr) -> HeaderValue {
     let mut buf = StackBuf::<48>::new();
     let _ = write!(&mut buf, "{ip}");
     HeaderValue::from_bytes(buf.as_bytes()).unwrap()
@@ -535,12 +537,12 @@ fn build_forwarding_headers(
     state: &GatewayState,
     parts: &http::request::Parts,
     peer_ip: IpAddr,
+    peer_ip_header: &HeaderValue,
     client_ip: IpAddr,
     is_tls: bool,
 ) -> SmallVec<[(HeaderName, HeaderValue); 4]> {
     let mut hdrs = SmallVec::new();
     let is_trusted = state.config.trusted_proxies.is_trusted(peer_ip);
-    let peer_val = ip_to_header_value(peer_ip);
 
     // X-Forwarded-For: preserve existing chain only when peer_ip is a trusted proxy, then append peer_ip
     let xff_val = if is_trusted {
@@ -559,10 +561,10 @@ fn build_forwarding_headers(
                     HeaderValue::from_str(&s).ok()
                 }
             }
-            _ => Some(peer_val.clone()),
+            _ => Some(peer_ip_header.clone()),
         }
     } else {
-        Some(peer_val.clone())
+        Some(peer_ip_header.clone())
     };
     if let Some(hv) = xff_val {
         hdrs.push((HeaderName::from_static("x-forwarded-for"), hv));
@@ -612,9 +614,9 @@ fn build_forwarding_headers(
         }
     }
 
-    // X-Real-IP: resolved client IP (reuse formatted peer_val when client_ip == peer_ip)
+    // X-Real-IP: resolved client IP (reuse pre-formatted peer_ip_header when client_ip == peer_ip)
     let real_ip_val = if client_ip == peer_ip {
-        peer_val
+        peer_ip_header.clone()
     } else {
         ip_to_header_value(client_ip)
     };
@@ -689,6 +691,7 @@ async fn dispatch_request(
     parts: &http::request::Parts,
     incoming_body: Incoming,
     peer_ip: IpAddr,
+    peer_ip_header: &HeaderValue,
     client_ip: IpAddr,
     is_tls: bool,
     client_upgrade: Option<OnUpgrade>,
@@ -760,17 +763,18 @@ async fn dispatch_request(
     }
 
     // 4. Effective authentication (endpoint override, inherited global, or None if disabled)
-    let mut propagated_headers = if let Some(auth) = &endpoint.auth {
-        match auth.authenticate(&parts.headers, &state.client).await {
-            Ok(hdrs) => hdrs,
-            Err(reason) => {
-                state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
-                return (error_json(StatusCode::UNAUTHORIZED, reason), matched_ep);
+    let mut propagated_headers: SmallVec<[(HeaderName, HeaderValue); 4]> =
+        if let Some(auth) = &endpoint.auth {
+            match auth.authenticate(&parts.headers, &state.client).await {
+                Ok(hdrs) => hdrs,
+                Err(reason) => {
+                    state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+                    return (error_json(StatusCode::UNAUTHORIZED, reason), matched_ep);
+                }
             }
-        }
-    } else {
-        Vec::new()
-    };
+        } else {
+            SmallVec::new()
+        };
 
     // Always propagate correlation Request ID to backends
     propagated_headers.push((req_id_header.clone(), request_id_val.clone()));
@@ -906,7 +910,8 @@ async fn dispatch_request(
     };
 
     // 8. Build gateway-controlled forwarding headers (client-supplied ones are always stripped)
-    let forwarding_headers = build_forwarding_headers(state, parts, peer_ip, client_ip, is_tls);
+    let forwarding_headers =
+        build_forwarding_headers(state, parts, peer_ip, peer_ip_header, client_ip, is_tls);
 
     // 9. Execute backend proxy bounded by endpoint_deadline.
     // Inner backend attempts clamp strictly to `endpoint_deadline` so they fire first and

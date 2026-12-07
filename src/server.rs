@@ -1,5 +1,5 @@
 use crate::config::{GatewayConfig, ServerConfig, TlsConfig};
-use crate::proxy::{handle_admin_request, handle_request, GatewayState};
+use crate::proxy::{handle_admin_request, handle_request, ip_to_header_value, GatewayState};
 use arc_swap::ArcSwap;
 use hyper::body::{Body, Frame, SizeHint};
 use hyper::service::service_fn;
@@ -120,8 +120,6 @@ impl ConnActivity {
     #[inline]
     fn begin_request(self: &Arc<Self>, is_h2: bool) -> RequestActivityGuard {
         self.in_flight.fetch_add(1, Ordering::AcqRel);
-        self.last_activity_ms
-            .store(self.now_ms(), Ordering::Release);
         if !self.seen_first.swap(true, Ordering::AcqRel) {
             self.first_notify.notify_waiters();
         }
@@ -272,16 +270,15 @@ impl RequestActivityGuard {
 
     #[inline]
     fn mark_pending_write(&self) {
-        let now = self.activity.now_ms();
-        self.activity.last_activity_ms.store(now, Ordering::Release);
-        let ts = now.saturating_add(1);
         match &self.tracker {
             StreamWriteTracker::H1 => {
+                let ts = self.activity.now_ms().saturating_add(1);
                 self.activity
                     .h1_pending_write_since_ms
                     .store(ts, Ordering::Release);
             }
             StreamWriteTracker::H2(stream) => {
+                let ts = self.activity.now_ms().saturating_add(1);
                 stream.pending_write_since_ms.store(ts, Ordering::Release);
             }
             StreamWriteTracker::Disabled => {}
@@ -416,14 +413,18 @@ async fn serve_connection_bounded<I>(
     let activity = Arc::new(ConnActivity::new());
     let _h2_cleanup = ConnH2Cleanup(Arc::clone(&activity));
     let svc_activity = Arc::clone(&activity);
+    // Format peer IP header once per TCP connection instead of per request
+    let peer_ip_header = ip_to_header_value(peer_addr.ip());
 
     let service = service_fn(move |req| {
         let st = holder.load();
         let guard = svc_activity.begin_request(req.version() == http::Version::HTTP_2);
+        let peer_ip_hdr = peer_ip_header.clone();
         async move {
             let resp = match mode {
                 ListenerMode::Public { serve_ops } => {
-                    match handle_request(&st, req, peer_addr, is_tls, serve_ops).await {
+                    match handle_request(&st, req, peer_addr, &peer_ip_hdr, is_tls, serve_ops).await
+                    {
                         Ok(r) => r,
                         Err(never) => match never {},
                     }

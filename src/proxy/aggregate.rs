@@ -178,7 +178,115 @@ pub async fn execute_aggregate(
         };
     }
 
-    // Multi-backend parallel fan-out with short-circuit on fatal backend errors
+    // Fast 2-backend stack-allocated fan-out preserving fatal-error short-circuiting
+    // without FuturesUnordered heap nodes or Vec slot allocation.
+    if endpoint.backends.len() == 2 {
+        let b0 = &endpoint.backends[0];
+        let b1 = &endpoint.backends[1];
+        let c0 = b0.client.as_deref().unwrap_or(if b0.http2_only {
+            h2_client
+        } else {
+            client
+        });
+        let c1 = b1.client.as_deref().unwrap_or(if b1.http2_only {
+            h2_client
+        } else {
+            client
+        });
+
+        let f0 = call_and_transform_backend(
+            c0,
+            metrics,
+            endpoint,
+            b0,
+            req_method,
+            req_headers,
+            req_authority,
+            forwarding_headers,
+            propagated_headers,
+            params,
+            filtered_query,
+            req_body,
+            max_body_bytes,
+            endpoint_deadline,
+        );
+        let f1 = call_and_transform_backend(
+            c1,
+            metrics,
+            endpoint,
+            b1,
+            req_method,
+            req_headers,
+            req_authority,
+            forwarding_headers,
+            propagated_headers,
+            params,
+            filtered_query,
+            req_body,
+            max_body_bytes,
+            endpoint_deadline,
+        );
+        tokio::pin!(f0);
+        tokio::pin!(f1);
+
+        let (r0, r1) = tokio::select! {
+            r0 = &mut f0 => {
+                if let Err(err) = r0 {
+                    if b0.fallback.is_none() && b0.on_error == ErrorStrategy::Fail {
+                        // Short-circuit immediately; dropping `f1` cancels sibling backend call.
+                        return Err(err);
+                    }
+                    (Err(err), f1.await)
+                } else {
+                    (r0, f1.await)
+                }
+            }
+            r1 = &mut f1 => {
+                if let Err(err) = r1 {
+                    if b1.fallback.is_none() && b1.on_error == ErrorStrategy::Fail {
+                        // Short-circuit immediately; dropping `f0` cancels sibling backend call.
+                        return Err(err);
+                    }
+                    (f0.await, Err(err))
+                } else {
+                    (f0.await, r1)
+                }
+            }
+        };
+
+        let mut merged = Map::with_capacity(8);
+        let mut estimated_bytes = 64usize;
+        let mut all_cacheable = true;
+
+        for (backend, res) in [(b0, r0), (b1, r1)] {
+            match res {
+                Ok((_status, val, raw_len, upstream_hdrs)) => {
+                    estimated_bytes = estimated_bytes.saturating_add(raw_len);
+                    if !crate::proxy::is_response_cacheable(&upstream_hdrs) {
+                        all_cacheable = false;
+                    }
+                    merge_value(&mut merged, val, backend.group.as_deref());
+                }
+                Err(err) => {
+                    all_cacheable = false;
+                    if let Some(fb) = &backend.fallback {
+                        merge_value(&mut merged, fb.clone(), backend.group.as_deref());
+                    } else if backend.on_error == ErrorStrategy::Fail {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        let body = encode_json_presized(&Value::Object(merged), estimated_bytes)?;
+        return Ok(AggregatedResponse {
+            status: StatusCode::OK,
+            body,
+            upstream_cacheable: all_cacheable,
+        });
+    }
+
+    // Multi-backend parallel fan-out (3+ backends) with short-circuit on fatal backend errors
     let backend_count = endpoint.backends.len();
     let mut in_flight: FuturesUnordered<_> = endpoint
         .backends
@@ -359,8 +467,10 @@ async fn call_backend_raw(
     endpoint_deadline: tokio::time::Instant,
 ) -> Result<(StatusCode, Bytes, HeaderMap), BackendCallError> {
     // If pre-upstream work (auth/body read) already exhausted the endpoint budget,
-    // fail without acquiring or blaming the backend's circuit breaker.
-    if tokio::time::Instant::now() >= endpoint_deadline {
+    // fail without acquiring or blaming the backend's circuit breaker / outlier detector.
+    if (backend.circuit_breaker.is_some() || backend.health_pool.is_some())
+        && tokio::time::Instant::now() >= endpoint_deadline
+    {
         return Err(BackendCallError {
             status: StatusCode::GATEWAY_TIMEOUT,
             message: "endpoint timeout exceeded".into(),
@@ -395,6 +505,14 @@ async fn call_backend_raw(
     } else {
         1
     };
+    // Skip redundant inner timers only when outer endpoint_deadline enforces the exact same bound
+    // and no breaker, outlier pool, retry, fallback, or on_error=ignore needs inner timeout capture.
+    let need_inner_timeout = backend.circuit_breaker.is_some()
+        || backend.health_pool.is_some()
+        || max_attempts > 1
+        || backend.timeout < endpoint.timeout
+        || backend.fallback.is_some()
+        || backend.on_error == ErrorStrategy::Ignore;
     let scan_req_headers = !endpoint.input_headers.is_none();
     let conn_nominated = if scan_req_headers {
         parse_connection_headers(req_headers)
@@ -424,15 +542,19 @@ async fn call_backend_raw(
             }
         }
 
-        let attempt_start = tokio::time::Instant::now();
-        if attempt_start >= endpoint_deadline {
-            last_err = Some(BackendCallError {
-                status: StatusCode::GATEWAY_TIMEOUT,
-                message: "upstream request timed out".into(),
-            });
-            break;
-        }
-        let attempt_deadline = (attempt_start + backend.timeout).min(endpoint_deadline);
+        let attempt_deadline = if need_inner_timeout {
+            let attempt_start = tokio::time::Instant::now();
+            if attempt_start >= endpoint_deadline {
+                last_err = Some(BackendCallError {
+                    status: StatusCode::GATEWAY_TIMEOUT,
+                    message: "upstream request timed out".into(),
+                });
+                break;
+            }
+            (attempt_start + backend.timeout).min(endpoint_deadline)
+        } else {
+            endpoint_deadline
+        };
 
         let (target_uri, host_slot) = backend
             .resolve_uri_with_slot(start_host_idx, attempt, params, filtered_query)
@@ -451,6 +573,9 @@ async fn call_backend_raw(
         *upstream_req.method_mut() = method.clone();
         *upstream_req.uri_mut() = target_uri;
         let out_hdrs = upstream_req.headers_mut();
+        out_hdrs.reserve(
+            forwarding_headers.len() + propagated_headers.len() + backend.extra_headers.len() + 2,
+        );
 
         if scan_req_headers {
             for (name, value) in req_headers {
@@ -475,8 +600,10 @@ async fn call_backend_raw(
         }
 
         // Always strip every configured JWT claim target header even if absent from the token
-        for hdr_name in claim_headers {
-            out_hdrs.remove(hdr_name);
+        if !out_hdrs.is_empty() {
+            for hdr_name in claim_headers {
+                out_hdrs.remove(hdr_name);
+            }
         }
 
         // Gateway-controlled proxy forwarding headers (never client-supplied)
@@ -513,7 +640,7 @@ async fn call_backend_raw(
 
         metrics.inc_backend_request();
 
-        let resp_res =
+        let resp_res = if need_inner_timeout {
             match tokio::time::timeout_at(attempt_deadline, client.request(upstream_req)).await {
                 Ok(r) => r.map_err(|e| {
                     (
@@ -525,7 +652,15 @@ async fn call_backend_raw(
                     StatusCode::GATEWAY_TIMEOUT,
                     "upstream request timed out".into(),
                 )),
-            };
+            }
+        } else {
+            client.request(upstream_req).await.map_err(|e| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    format!("upstream request failed: {e}"),
+                )
+            })
+        };
 
         let resp = match resp_res {
             Ok(r) => r,
@@ -562,12 +697,20 @@ async fn call_backend_raw(
         }
 
         let (resp_parts, resp_body) = resp.into_parts();
-        let body_res = match tokio::time::timeout_at(
-            attempt_deadline,
-            read_limited_body(resp_body, max_body_bytes),
-        )
-        .await
-        {
+        let raw_body_res = if need_inner_timeout {
+            match tokio::time::timeout_at(
+                attempt_deadline,
+                read_limited_body(resp_body, max_body_bytes),
+            )
+            .await
+            {
+                Ok(r) => Ok(r),
+                Err(_) => Err(()),
+            }
+        } else {
+            Ok(read_limited_body(resp_body, max_body_bytes).await)
+        };
+        let body_res = match raw_body_res {
             Ok(Ok(b)) => Ok(b),
             Ok(Err(BodyReadError::TooLarge)) => {
                 // Local max_body_bytes limit is not an upstream outage: do not retry or trip breaker.
@@ -577,7 +720,7 @@ async fn call_backend_raw(
                 return Err(BodyReadError::TooLarge.into_call_error());
             }
             Ok(Err(err @ BodyReadError::Io(_))) => Err(err.into_call_error()),
-            Err(_) => Err(BackendCallError {
+            Err(()) => Err(BackendCallError {
                 status: StatusCode::GATEWAY_TIMEOUT,
                 message: "upstream body read timed out".into(),
             }),
