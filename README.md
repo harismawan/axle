@@ -142,3 +142,37 @@ cargo test --release --test integration_test bench_local_throughput -- --ignored
 # Run pinned CPU-time-per-request A/B harness (gateway cores 0-1, upstreams 2-3, oha 4-7)
 scripts/cpu_per_request.sh base=/path/to/axle-base cand=/path/to/axle-cand
 ```
+
+## Container Image & Releasing
+
+### Running with Docker
+
+Pre-built multi-arch (`linux/amd64`, `linux/arm64`) distroless images are published to `ghcr.io/harismawan/axle` and run as non-root UID `65532`:
+
+```bash
+docker run --rm \
+  -p 8080:8080 -p 9090:9090 \
+  -e JWT_SECRET="change-me-to-a-32-byte-or-longer-secret-key" \
+  -e INTERNAL_API_KEY="change-me-to-an-api-key" \
+  -v "$(pwd)/axle.yaml:/etc/axle/axle.yaml:ro" \
+  ghcr.io/harismawan/axle:0.1.0
+```
+
+The image uses `gcr.io/distroless/cc-debian13:nonroot` (no shell or `curl`) and intentionally omits a Docker `HEALTHCHECK` because Kubernetes probes `/__health` natively via `httpGet` on `admin:9090` and hardcoding a single port would conflict between default `server.listen` (`8080`) and `server.admin_listen` (`9090`).
+
+### Cutting a Release
+
+Releases are triggered automatically by pushing a semver tag (`vX.Y.Z` or `vX.Y.Z-rc.1`) to `main`:
+
+1. Bump `version` in `Cargo.toml` and refresh `Cargo.lock` (`cargo check`).
+2. Move entries in `CHANGELOG.md` from `## [Unreleased]` into a new `## [X.Y.Z] - YYYY-MM-DD` section.
+3. Commit and merge to `main`.
+4. Tag and push the release commit:
+   ```bash
+   git tag -a vX.Y.Z -m "Release vX.Y.Z"
+   git push origin vX.Y.Z
+   ```
+
+The `Release` workflow verifies the tag matches `Cargo.toml` and `CHANGELOG.md`, runs the full CI suite, builds native `linux/amd64` and `linux/arm64` images with provenance and SBOM attestations, publishes the merged manifest list (`X.Y.Z`, `X.Y`, `X`, `sha-<short>`, plus `latest` for non-prereleases) to `ghcr.io/harismawan/axle`, signs the index digest keyless with Cosign, and creates a GitHub Release using the matching `CHANGELOG.md` section.
+
+> Note: When pushing the very first release to GHCR, GitHub may create the `ghcr.io/harismawan/axle` package with **private** visibility by default. Switch it to **public** once under Package Settings on GitHub so unauthenticated pulls work.

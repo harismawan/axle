@@ -1,0 +1,32 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+- Dedicated operational listener (`server.admin_listen`) isolating `/__health` and `/__metrics` from the public port, with startup listener capture so SIGHUP reloads never orphan operational probes (PR #2).
+- Hard memory bounds for per-IP rate limiting (`100,000` bucket cap, IPv6 `/64` prefix grouping, lock-free shared overflow bucket with configurable `rate_limit.overflow_multiplier` and 10s rate-limited saturation warning) and response caching (`server.cache_max_bytes`, `server.cache_total_max_bytes`) (PR #2, PR #4).
+- True request-body streaming in `output_encoding: no-op` with incremental `max_body_bytes` enforcement and gRPC bidi/client streaming over `h2c` (`backends[].http2_only`, `TE: trailers` forwarding) (PR #3).
+- Per-backend upstream TLS/mTLS (`backends[].tls`), `Host` header overrides (`host_header` / `preserve_host`), active background HTTP health checks (`backends[].health_check`), passive outlier detection (`backends[].outlier_detection`), and background DNS A/AAAA host discovery (`backends[].discovery`) (PR #3).
+- Slow-reader protection via `server.write_timeout`: hard-closes stalled HTTP/1.1 readers and resets individual stalled HTTP/2 streams (`RST_STREAM(CANCEL)`) while leaving quiet `Poll::Pending` streams (e.g., SSE) and healthy sibling streams untouched (PR #4).
+- Zero-downtime TLS certificate rotation on `SIGHUP` with warnings for restart-only `server.*` fields, plus JWKS failure cooldown, stale-key fallback, and unknown-`kid` refresh (PR #2).
+- Pinned CPU-time-per-request A/B benchmark harness (`scripts/cpu_per_request.sh`) (PR #5).
+- GitHub Actions CI, `cargo-deny` / RustSec checks, digest-pinned distroless container image, multi-arch Cosign-signed GHCR release workflow, and production Kubernetes manifests (`deploy/k8s/`).
+
+### Changed
+- Translated `USAGE.md` completely to English, added dedicated sub-tables for nested backend config blocks, and synced `README.md` with current behavior (PR #3).
+- Updated `serde_json` to `1.0.157` (resolving RUSTSEC-2026-0649 and RUSTSEC-2026-0650) and constrained `hyper` to `~1.13` to guard HTTP/2 stream executor pairing (PR #4).
+
+### Fixed
+- Hardened proxy security: stripped client-spoofable forwarding and JWT claim headers, added cache isolation and `Set-Cookie`/`Cache-Control` response rules, rejected path traversal and semicolon/query injection in route params, and enforced connection/header/idle/TLS timeouts and `server.max_connections` (PR #1).
+- Fixed circuit breaker bugs: client disconnects and aborted uploads no longer trip breakers or outlier detection; packed state, generation, and timestamp/error count into one `AtomicU64` so half-open transitions admit strictly one probe and stale outcomes cannot close an open breaker or restart its timer (PR #1, PR #3, PR #4).
+- Fixed HTTP semantics (`HEAD` fallback to `GET` preserving upstream `Content-Length`, `Vary: Accept-Encoding`, `Connection`-nominated hop-by-hop stripping, and `in_flight` metric recovery on disconnect) (PR #2, PR #3).
+
+### Performance
+- Replaced global rate limiter `Mutex` with a cache-aligned lock-free atomic GCRA bucket (PR #4).
+- Offloaded large response compression (`>= 64 KiB`) to `spawn_blocking`, switched request-path state loads to `ArcSwap::load` guards, and short-circuited fatal fan-out errors (PR #2, PR #3).
+- Reduced request-path CPU overhead by using stack-allocated `tokio::select!` for 2-backend fan-out, eliding redundant inner timers when bounded by `endpoint_deadline`, pre-formatting connection peer IP headers, avoiding static JWT `DecodingKey` clones, pre-reserving upstream `HeaderMap` capacity, and dropping dead clock reads (PR #5).

@@ -1,0 +1,12 @@
+.git
+.github
+.cargo
+.env
+target
+deploy
+scripts
+tests
+examples
+*.md
+axle.yaml
+deny.toml
