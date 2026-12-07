@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: axle
+  labels:
+    app.kubernetes.io/name: axle
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: axle
+  ports:
+    # Public traffic only; admin port (9090 /__health, /__metrics) is intentionally excluded.
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP

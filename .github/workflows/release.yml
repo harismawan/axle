@@ -1,0 +1,216 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions: {}
+
+env:
+  IMAGE_NAME: ghcr.io/harismawan/axle
+
+jobs:
+  verify-tag:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      created: ${{ steps.meta.outputs.created }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Verify tag matches Cargo.toml version and CHANGELOG.md
+        id: meta
+        run: |
+          python3 - <<'PY'
+          import datetime, os, re, sys, tomllib
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          if not tag.startswith("v"):
+              sys.exit(f"ERROR: tag '{tag}' must start with 'v'")
+          tag_version = tag[1:]
+
+          with open("Cargo.toml", "rb") as f:
+              cargo_version = tomllib.load(f)["package"]["version"]
+          if tag_version != cargo_version:
+              sys.exit(
+                  f"ERROR: tag version '{tag_version}' does not match Cargo.toml version '{cargo_version}'"
+              )
+
+          changelog = open("CHANGELOG.md", encoding="utf-8").read()
+          if not re.search(rf"^## \[{re.escape(tag_version)}\]", changelog, re.M):
+              sys.exit(
+                  f"ERROR: CHANGELOG.md is missing a '## [{tag_version}]' section"
+              )
+
+          is_prerelease = "true" if "-" in tag_version else "false"
+          created = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={tag_version}\n")
+              out.write(f"is_prerelease={is_prerelease}\n")
+              out.write(f"created={created}\n")
+          print(f"Verified tag {tag} == Cargo.toml {cargo_version} (prerelease={is_prerelease})")
+          PY
+
+  ci:
+    needs: verify-tag
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+      checks: write
+
+  build:
+    needs: [verify-tag, ci]
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux/amd64
+            platform_id: amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            platform_id: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push ${{ matrix.platform }} image by digest
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+          provenance: mode=max
+          sbom: true
+          build-args: |
+            VERSION=${{ needs.verify-tag.outputs.version }}
+            REVISION=${{ github.sha }}
+            CREATED=${{ needs.verify-tag.outputs.created }}
+          cache-from: type=gha,scope=release-${{ matrix.platform_id }}
+          cache-to: type=gha,mode=max,scope=release-${{ matrix.platform_id }}
+      - name: Export digest
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: digests-${{ matrix.platform_id }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge-and-sign:
+    needs: [verify-tag, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    outputs:
+      image_digest: ${{ steps.merge.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Generate OCI tags
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable=${{ needs.verify-tag.outputs.is_prerelease == 'false' }}
+      - name: Create and push multi-arch manifest list
+        id: merge
+        env:
+          TAGS_JSON: ${{ steps.meta.outputs.json }}
+        run: |
+          set -euo pipefail
+          tag_args=()
+          while IFS= read -r tag; do
+            tag_args+=(-t "$tag")
+          done < <(jq -r '.tags[]' <<< "$TAGS_JSON")
+
+          digest_refs=()
+          for f in /tmp/digests/*; do
+            digest_refs+=("${IMAGE_NAME}@sha256:$(basename "$f")")
+          done
+
+          docker buildx imagetools create "${tag_args[@]}" "${digest_refs[@]}"
+          index_digest="$(docker buildx imagetools inspect "${IMAGE_NAME}:${{ needs.verify-tag.outputs.version }}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          echo "digest=${index_digest}" >> "$GITHUB_OUTPUT"
+          echo "Published multi-arch index: ${IMAGE_NAME}@${index_digest}"
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+      - name: Sign multi-arch image digest with Cosign (keyless)
+        run: |
+          cosign sign --yes "${IMAGE_NAME}@${{ steps.merge.outputs.digest }}"
+
+  github-release:
+    needs: [verify-tag, merge-and-sign]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Extract changelog notes
+        env:
+          VERSION: ${{ needs.verify-tag.outputs.version }}
+          IMAGE_DIGEST: ${{ needs.merge-and-sign.outputs.image_digest }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+
+          version = os.environ["VERSION"]
+          image = os.environ["IMAGE_NAME"]
+          digest = os.environ["IMAGE_DIGEST"]
+          text = open("CHANGELOG.md", encoding="utf-8").read()
+
+          m = re.search(
+              rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              text,
+              re.M | re.S,
+          )
+          if not m:
+              sys.exit(f"ERROR: could not extract section '## [{version}]' from CHANGELOG.md")
+
+          notes = m.group(1).strip()
+          body = (
+              f"{notes}\n\n"
+              f"### Container Image\n\n"
+              f"- `{image}:{version}`\n"
+              f"- `{image}@{digest}` (multi-arch `linux/amd64`, `linux/arm64`; Cosign keyless signed, provenance & SBOM attested)\n"
+          )
+          with open("/tmp/release-notes.md", "w", encoding="utf-8") as f:
+              f.write(body)
+          PY
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          name: ${{ github.ref_name }}
+          body_path: /tmp/release-notes.md
+          prerelease: ${{ needs.verify-tag.outputs.is_prerelease == 'true' }}

@@ -49,7 +49,9 @@ impl BucketState {
 
     #[inline]
     fn try_acquire(&mut self, rate: f64, capacity: f64, now: Instant) -> bool {
-        let elapsed = now.saturating_duration_since(self.last_refill).as_secs_f64();
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
         if elapsed > 0.0 {
             self.tokens = (self.tokens + elapsed * rate).min(capacity);
             self.last_refill = now;
@@ -239,7 +241,9 @@ impl RateLimiter {
                             .is_ok()
                     {
                         let stale_limit = *stale_after;
-                        buckets.retain(|_, v| now.saturating_duration_since(v.last_refill) < stale_limit);
+                        buckets.retain(|_, v| {
+                            now.saturating_duration_since(v.last_refill) < stale_limit
+                        });
                     }
 
                     if buckets.len() >= *max_buckets {
@@ -360,8 +364,14 @@ mod tests {
         // Table is full with active entries: unknown IPs share the overflow bucket (burst=2)
         // instead of failing closed, while map size stays strictly capped at 3.
         assert!(rl.check(d), "first overflow IP must not be locked out");
-        assert!(rl.check(e), "second overflow IP consumes shared overflow burst");
-        assert!(!rl.check(d), "shared overflow bucket enforces configured burst limit");
+        assert!(
+            rl.check(e),
+            "second overflow IP consumes shared overflow burst"
+        );
+        assert!(
+            !rl.check(d),
+            "shared overflow bucket enforces configured burst limit"
+        );
         assert_eq!(rl.bucket_count(), 3);
 
         // Existing tracked IP still has its own independent bucket unaffected by overflow
@@ -382,13 +392,7 @@ mod tests {
             strategy: RateLimitStrategy::Ip,
             overflow_multiplier: 5,
         };
-        let rl = RateLimiter::from_config_with_limits(
-            &cfg,
-            2,
-            10_000,
-            Duration::from_secs(60),
-            50,
-        );
+        let rl = RateLimiter::from_config_with_limits(&cfg, 2, 10_000, Duration::from_secs(60), 50);
 
         // Fill tracked table to max_buckets = 2
         assert!(rl.check("10.0.0.1".parse().unwrap()));

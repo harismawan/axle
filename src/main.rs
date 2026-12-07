@@ -91,8 +91,7 @@ fn spawn_sighup_reloader(
     config_path: PathBuf,
 ) {
     tokio::spawn(async move {
-        let Ok(mut sighup) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        let Ok(mut sighup) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
         else {
             return;
         };
@@ -180,8 +179,7 @@ async fn main() -> ExitCode {
             #[cfg(unix)]
             spawn_sighup_reloader(Arc::clone(&holder), Arc::clone(&tls_holder), config);
 
-            if let Err(e) =
-                run_server_with_tls_holder(holder, tls_holder, shutdown_signal()).await
+            if let Err(e) = run_server_with_tls_holder(holder, tls_holder, shutdown_signal()).await
             {
                 eprintln!("SERVER ERROR: {e}");
                 return ExitCode::FAILURE;

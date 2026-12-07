@@ -35,9 +35,8 @@ async fn main() {
             })
         })
         .collect();
-    let large_bytes = Bytes::from(
-        serde_json::to_vec(&serde_json::json!({ "items": large_items })).unwrap(),
-    );
+    let large_bytes =
+        Bytes::from(serde_json::to_vec(&serde_json::json!({ "items": large_items })).unwrap());
 
     loop {
         let Ok((stream, _)) = listener.accept().await else {

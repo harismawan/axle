@@ -1,0 +1,6 @@
+[advisories]
+# rsa 0.9 is a dev-dependency used only in tests/integration_test.rs for ephemeral
+# RS256 JWKS keygen and is not linked into the axle binary; no stable 0.10 fix yet.
+ignore = [
+    "RUSTSEC-2023-0071",
+]

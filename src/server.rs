@@ -130,9 +130,8 @@ impl ConnActivity {
         } else {
             let h2_tracker = Arc::new(H2StreamTracker::new());
             let conn_id = Arc::as_ptr(self) as usize;
-            let leftover = PENDING_H2_STREAM.with(|cell| {
-                cell.replace(Some((conn_id, Arc::clone(&h2_tracker))))
-            });
+            let leftover = PENDING_H2_STREAM
+                .with(|cell| cell.replace(Some((conn_id, Arc::clone(&h2_tracker)))));
             if leftover.is_some() {
                 PENDING_H2_STREAM.with(|cell| {
                     cell.set(None);
@@ -565,7 +564,9 @@ async fn serve_connection_bounded<I>(
             (write_ms / 2).max(1).min(idle_ms)
         } else {
             let last_ms = activity.last_activity_ms.load(Ordering::Acquire);
-            idle_ms.saturating_sub(now_ms.saturating_sub(last_ms)).max(1)
+            idle_ms
+                .saturating_sub(now_ms.saturating_sub(last_ms))
+                .max(1)
         };
         if let Some(h2_rem) = h2_next_wake_ms {
             wait_ms = wait_ms.min(h2_rem);
@@ -726,7 +727,9 @@ pub fn reload_state_from_config_with_tls(
     let new_tls = if let (Some(_), Some(tls_cfg)) = (tls_holder, &cfg.server.tls) {
         if current.config.server.tls.is_some() {
             Some(build_tls_acceptor(tls_cfg).map_err(|e| {
-                crate::config::ConfigError::Compile(format!("failed to reload TLS certificates: {e}"))
+                crate::config::ConfigError::Compile(format!(
+                    "failed to reload TLS certificates: {e}"
+                ))
             })?)
         } else {
             None
@@ -912,7 +915,14 @@ pub async fn serve_admin_with_listener(
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
     let no_tls = Arc::new(ArcSwap::from_pointee(None));
-    serve_listener_inner(listener, state_holder, no_tls, ListenerMode::Admin, shutdown).await
+    serve_listener_inner(
+        listener,
+        state_holder,
+        no_tls,
+        ListenerMode::Admin,
+        shutdown,
+    )
+    .await
 }
 
 async fn serve_listener_inner(
@@ -1051,9 +1061,7 @@ async fn serve_listener_inner(
     }
 
     // Drain active connections within shutdown_timeout
-    let drain = async {
-        while active_tasks.join_next().await.is_some() {}
-    };
+    let drain = async { while active_tasks.join_next().await.is_some() {} };
 
     if tokio::time::timeout(shutdown_timeout, drain).await.is_err() {
         warn!(
@@ -1091,7 +1099,10 @@ mod tests {
 
         // Once degraded, marking pending write must NOT touch H1 marker or register H2 streams
         g2.mark_pending_write();
-        assert_eq!(activity.h1_pending_write_since_ms.load(Ordering::Acquire), 0);
+        assert_eq!(
+            activity.h1_pending_write_since_ms.load(Ordering::Acquire),
+            0
+        );
         assert!(!activity.has_h2_streams.load(Ordering::Acquire));
 
         // Subsequent H2 requests remain degraded and never register trackers
@@ -1136,7 +1147,10 @@ mod tests {
         let g2 = activity.begin_request(true);
         assert!(matches!(g2.tracker, StreamWriteTracker::Disabled));
         g2.mark_pending_write();
-        assert_eq!(activity.h1_pending_write_since_ms.load(Ordering::Acquire), 0);
+        assert_eq!(
+            activity.h1_pending_write_since_ms.load(Ordering::Acquire),
+            0
+        );
 
         drop(g2);
         drop(g1);

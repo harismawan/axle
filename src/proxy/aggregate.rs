@@ -183,16 +183,14 @@ pub async fn execute_aggregate(
     if endpoint.backends.len() == 2 {
         let b0 = &endpoint.backends[0];
         let b1 = &endpoint.backends[1];
-        let c0 = b0.client.as_deref().unwrap_or(if b0.http2_only {
-            h2_client
-        } else {
-            client
-        });
-        let c1 = b1.client.as_deref().unwrap_or(if b1.http2_only {
-            h2_client
-        } else {
-            client
-        });
+        let c0 = b0
+            .client
+            .as_deref()
+            .unwrap_or(if b0.http2_only { h2_client } else { client });
+        let c1 = b1
+            .client
+            .as_deref()
+            .unwrap_or(if b1.http2_only { h2_client } else { client });
 
         let f0 = call_and_transform_backend(
             c0,
@@ -319,7 +317,8 @@ pub async fn execute_aggregate(
         })
         .collect();
 
-    let mut slots: Vec<Option<TransformedBackendResult>> = (0..backend_count).map(|_| None).collect();
+    let mut slots: Vec<Option<TransformedBackendResult>> =
+        (0..backend_count).map(|_| None).collect();
 
     while let Some((idx, result)) = in_flight.next().await {
         if let Err(err) = result {
@@ -494,10 +493,7 @@ async fn call_backend_raw(
         None
     };
 
-    let method = backend
-        .method_override
-        .as_ref()
-        .unwrap_or(req_method);
+    let method = backend.method_override.as_ref().unwrap_or(req_method);
 
     let start_host_idx = backend.next_host_index();
     let max_attempts = if backend.can_retry_method(method) {
@@ -761,7 +757,8 @@ where
     let mut collected: Option<Vec<u8>> = None;
 
     while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|e| BodyReadError::Io(format!("error reading upstream body: {e}")))?;
+        let frame =
+            frame.map_err(|e| BodyReadError::Io(format!("error reading upstream body: {e}")))?;
         let Ok(data) = frame.into_data() else {
             continue;
         };

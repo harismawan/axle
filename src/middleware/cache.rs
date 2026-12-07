@@ -1,6 +1,4 @@
-use crate::middleware::compression::{
-    CompiledCompression, Encoding, COMPRESS_OFFLOAD_THRESHOLD,
-};
+use crate::middleware::compression::{CompiledCompression, Encoding, COMPRESS_OFFLOAD_THRESHOLD};
 use bytes::Bytes;
 use dashmap::DashMap;
 use http::header::HeaderMap;
@@ -165,7 +163,11 @@ impl CachedResponse {
     }
 
     #[inline]
-    fn try_memoize_variant(&self, slot: &OnceLock<Option<Bytes>>, compressed: Option<Bytes>) -> Option<Bytes> {
+    fn try_memoize_variant(
+        &self,
+        slot: &OnceLock<Option<Bytes>>,
+        compressed: Option<Bytes>,
+    ) -> Option<Bytes> {
         let Some(bytes) = compressed else {
             let _ = slot.set(None);
             return None;
@@ -509,8 +511,18 @@ mod tests {
         let payload = Bytes::from("compressible-text-0123456789-".repeat(13));
         assert!(payload.len() <= cache.max_entry_bytes());
 
-        cache.insert("e1".into(), StatusCode::OK, HeaderMap::new(), payload.clone());
-        cache.insert("e2".into(), StatusCode::OK, HeaderMap::new(), payload.clone());
+        cache.insert(
+            "e1".into(),
+            StatusCode::OK,
+            HeaderMap::new(),
+            payload.clone(),
+        );
+        cache.insert(
+            "e2".into(),
+            StatusCode::OK,
+            HeaderMap::new(),
+            payload.clone(),
+        );
         cache.insert("e3".into(), StatusCode::OK, HeaderMap::new(), payload);
         assert!(cache.current_bytes() <= 1600);
 
@@ -553,14 +565,24 @@ mod tests {
 
         let body = Bytes::from(vec![b'z'; 400]);
         for i in 0..4 {
-            ep_a.insert(format!("a{i}"), StatusCode::OK, HeaderMap::new(), body.clone());
+            ep_a.insert(
+                format!("a{i}"),
+                StatusCode::OK,
+                HeaderMap::new(),
+                body.clone(),
+            );
             assert!(global.current_bytes() <= 2048);
         }
         assert!(!ep_a.is_empty());
 
         // Inserting into ep_b must evict from ep_a to stay within the 2048-byte global cap
         for i in 0..4 {
-            ep_b.insert(format!("b{i}"), StatusCode::OK, HeaderMap::new(), body.clone());
+            ep_b.insert(
+                format!("b{i}"),
+                StatusCode::OK,
+                HeaderMap::new(),
+                body.clone(),
+            );
             assert!(
                 global.current_bytes() <= 2048,
                 "global cache bytes {} exceeded 2048",
@@ -571,6 +593,9 @@ mod tests {
                 global.current_bytes()
             );
         }
-        assert!(ep_b.get("b3").is_some(), "ep_b must be able to cache by evicting peer entries");
+        assert!(
+            ep_b.get("b3").is_some(),
+            "ep_b must be able to cache by evicting peer entries"
+        );
     }
 }

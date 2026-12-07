@@ -332,7 +332,11 @@ endpoints:
     let client = reqwest::Client::new();
 
     // Missing JWT -> 401
-    let res = client.get(format!("{gw_url}/jwt-protected")).send().await.unwrap();
+    let res = client
+        .get(format!("{gw_url}/jwt-protected"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(res.status(), 401);
 
     // Valid JWT -> 200 + claims propagated
@@ -453,9 +457,33 @@ endpoints:
     let client = reqwest::Client::new();
 
     // 1. Rate limiter (burst = 2)
-    assert_eq!(client.get(format!("{gw_url}/limited")).send().await.unwrap().status(), 200);
-    assert_eq!(client.get(format!("{gw_url}/limited")).send().await.unwrap().status(), 200);
-    assert_eq!(client.get(format!("{gw_url}/limited")).send().await.unwrap().status(), 429);
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/limited"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/limited"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/limited"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        429
+    );
 
     // 2. Response Cache
     let hits_before = backend_hits.load(Ordering::Relaxed);
@@ -470,16 +498,48 @@ endpoints:
 
     // 3. Circuit Breaker (2 errors -> open -> short-circuit -> recover after timeout)
     let hits_before_cb = backend_hits.load(Ordering::Relaxed);
-    assert_eq!(client.get(format!("{gw_url}/cb")).send().await.unwrap().status(), 502);
-    assert_eq!(client.get(format!("{gw_url}/cb")).send().await.unwrap().status(), 502);
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/cb"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        502
+    );
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/cb"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        502
+    );
     // Now circuit is OPEN: returns 503 without touching upstream
-    assert_eq!(client.get(format!("{gw_url}/cb")).send().await.unwrap().status(), 503);
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/cb"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        503
+    );
     assert_eq!(backend_hits.load(Ordering::Relaxed), hits_before_cb + 2);
 
     // Recover upstream and wait for breaker timeout
     fail_mode.store(0, Ordering::Relaxed);
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    assert_eq!(client.get(format!("{gw_url}/cb")).send().await.unwrap().status(), 200);
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/cb"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
 
     // 4. CORS preflight
     let preflight = client
@@ -490,7 +550,10 @@ endpoints:
         .unwrap();
     assert_eq!(preflight.status(), 204);
     assert_eq!(
-        preflight.headers().get("access-control-allow-origin").unwrap(),
+        preflight
+            .headers()
+            .get("access-control-allow-origin")
+            .unwrap(),
         "*"
     );
 
@@ -525,8 +588,12 @@ endpoints:
 #[test]
 fn test_config_validation_and_env_interpolation() {
     std::env::set_var("AXLE_TEST_HOST", "http://127.0.0.1:9999");
-    let rendered = interpolate_env("host: ${AXLE_TEST_HOST} fallback: ${AXLE_MISSING:-default_val}");
-    assert_eq!(rendered, "host: http://127.0.0.1:9999 fallback: default_val");
+    let rendered =
+        interpolate_env("host: ${AXLE_TEST_HOST} fallback: ${AXLE_MISSING:-default_val}");
+    assert_eq!(
+        rendered,
+        "host: http://127.0.0.1:9999 fallback: default_val"
+    );
 
     // no-op with 2 backends must fail validation
     let bad_yaml = r#"
@@ -912,8 +979,10 @@ endpoints:
         .text()
         .await
         .unwrap();
-    assert!(metrics.contains("axle_endpoint_requests_total{endpoint=\"GET /resilient\",class=\"2xx\"} 3"));
-    assert!(metrics.contains("axle_endpoint_requests_total{endpoint=\"GET /resilient\",class=\"4xx\"} 1"));
+    assert!(metrics
+        .contains("axle_endpoint_requests_total{endpoint=\"GET /resilient\",class=\"2xx\"} 3"));
+    assert!(metrics
+        .contains("axle_endpoint_requests_total{endpoint=\"GET /resilient\",class=\"4xx\"} 1"));
     assert!(metrics.contains("axle_backend_retries_total"));
 
     let _ = shutdown.send(());
@@ -1112,8 +1181,8 @@ async fn test_tls_termination_and_hot_reload() {
     .await;
 
     // Generate self-signed cert for localhost/127.0.0.1
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])
-        .unwrap();
+    let cert =
+        rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
     let tmp_dir = std::env::temp_dir();
     let cert_path = tmp_dir.join(format!("axle_test_cert_{}.pem", std::process::id()));
     let key_path = tmp_dir.join(format!("axle_test_key_{}.pem", std::process::id()));
@@ -1338,7 +1407,11 @@ endpoints:
             .send()
             .await
             .unwrap();
-        assert_eq!(resp.status(), 200, "iteration {i} should bypass global burst=1");
+        assert_eq!(
+            resp.status(),
+            200,
+            "iteration {i} should bypass global burst=1"
+        );
         // Compression disabled on endpoint
         assert!(resp.headers().get(CONTENT_ENCODING).is_none());
         // Overridden CORS
@@ -1386,7 +1459,10 @@ endpoints:
 
     // OPTIONS preflight on /public-override uses its overridden CORS origin
     let opt2 = raw_client
-        .request(reqwest::Method::OPTIONS, format!("{gw_url}/public-override"))
+        .request(
+            reqwest::Method::OPTIONS,
+            format!("{gw_url}/public-override"),
+        )
         .header("Origin", "https://allowed.example.com")
         .header("Access-Control-Request-Method", "POST")
         .send()
@@ -1408,7 +1484,13 @@ endpoints:
         .await
         .unwrap();
     assert_eq!(too_big.status(), 413);
-    assert_eq!(too_big.headers().get("access-control-allow-origin").unwrap(), "*");
+    assert_eq!(
+        too_big
+            .headers()
+            .get("access-control-allow-origin")
+            .unwrap(),
+        "*"
+    );
 
     let _ = shutdown.send(());
 }
@@ -1512,8 +1594,16 @@ endpoints:
         assert_eq!(resp.status(), 200);
         let body: Value = resp.json().await.unwrap();
         assert_eq!(body["subject"], json!(["alice"]), "path={path}");
-        assert_eq!(body["role"], json!([]), "absent claim header must be stripped on {path}");
-        assert_eq!(body["secret"], json!(["real-secret"]), "extra header must overwrite spoofed value on {path}");
+        assert_eq!(
+            body["role"],
+            json!([]),
+            "absent claim header must be stripped on {path}"
+        );
+        assert_eq!(
+            body["secret"],
+            json!(["real-secret"]),
+            "extra header must overwrite spoofed value on {path}"
+        );
     }
 
     let _ = shutdown.send(());
@@ -1975,8 +2065,8 @@ endpoints:
     let _ = shutdown_a.send(());
 
     // (b) Trusted proxy peer over TLS: preserves XFF chain + appends peer, sets proto=https
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])
-        .unwrap();
+    let cert =
+        rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
     let tmp_dir = std::env::temp_dir();
     let cert_path = tmp_dir.join(format!("axle_fwd_cert_{}.pem", std::process::id()));
     let key_path = tmp_dir.join(format!("axle_fwd_key_{}.pem", std::process::id()));
@@ -2005,7 +2095,9 @@ endpoints:
         key_path: key_path.display().to_string(),
     })
     .unwrap();
-    let holder = Arc::new(ArcSwap::from_pointee(GatewayState::from_config(&cfg).unwrap()));
+    let holder = Arc::new(ArcSwap::from_pointee(
+        GatewayState::from_config(&cfg).unwrap(),
+    ));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx_b, rx_b) = oneshot::channel::<()>();
@@ -2095,31 +2187,55 @@ endpoints:
     let client = reqwest::Client::new();
 
     // Two timeouts must trip the breaker OPEN
-    let r1 = client.get(format!("{gw_url}/hang-noop")).send().await.unwrap();
+    let r1 = client
+        .get(format!("{gw_url}/hang-noop"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r1.status(), 504);
-    let r2 = client.get(format!("{gw_url}/hang-noop")).send().await.unwrap();
+    let r2 = client
+        .get(format!("{gw_url}/hang-noop"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r2.status(), 504);
     assert_eq!(hits.load(Ordering::Relaxed), 2);
 
     // Third request must short-circuit with 503 without hitting upstream
-    let r3 = client.get(format!("{gw_url}/hang-noop")).send().await.unwrap();
+    let r3 = client
+        .get(format!("{gw_url}/hang-noop"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r3.status(), 503);
     assert_eq!(hits.load(Ordering::Relaxed), 2);
 
     // Wait for breaker timeout -> HALF_OPEN probe hangs and times out -> re-opens (not stuck!)
     tokio::time::sleep(std::time::Duration::from_millis(180)).await;
-    let r4 = client.get(format!("{gw_url}/hang-noop")).send().await.unwrap();
+    let r4 = client
+        .get(format!("{gw_url}/hang-noop"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r4.status(), 504);
     assert_eq!(hits.load(Ordering::Relaxed), 3);
 
     // Immediately after failed probe, breaker is OPEN (503)
-    let r5 = client.get(format!("{gw_url}/hang-noop")).send().await.unwrap();
+    let r5 = client
+        .get(format!("{gw_url}/hang-noop"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r5.status(), 503);
 
     // Upstream recovers; after timeout, HALF_OPEN probe succeeds and closes breaker
     hang_mode.store(0, Ordering::Relaxed);
     tokio::time::sleep(std::time::Duration::from_millis(180)).await;
-    let r6 = client.get(format!("{gw_url}/hang-noop")).send().await.unwrap();
+    let r6 = client
+        .get(format!("{gw_url}/hang-noop"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r6.status(), 200);
 
     // Direct test of CircuitBreaker RAII Drop guard and HALF_OPEN timeout safety net
@@ -2139,7 +2255,9 @@ endpoints:
     );
 
     // Explicit failure trips breaker OPEN
-    cb.acquire().expect("closed allows acquire").record_failure();
+    cb.acquire()
+        .expect("closed allows acquire")
+        .record_failure();
     assert!(cb.is_open(), "explicit failure must trip breaker open");
 
     // Wait for HALF_OPEN, acquire probe, then drop without outcome -> must return to OPEN
@@ -2147,13 +2265,19 @@ endpoints:
     {
         let _probe = cb.acquire().expect("half-open probe allowed after timeout");
     }
-    assert!(cb.is_open(), "dropped half-open probe must return breaker to OPEN");
+    assert!(
+        cb.is_open(),
+        "dropped half-open probe must return breaker to OPEN"
+    );
 
     // Safety net: even if a HALF_OPEN probe were leaked without Drop, timeout re-allows a probe
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     let leaked_probe = cb.acquire().expect("half-open probe allowed");
     std::mem::forget(leaked_probe);
-    assert!(cb.acquire().is_none(), "concurrent probe blocked while active");
+    assert!(
+        cb.acquire().is_none(),
+        "concurrent probe blocked while active"
+    );
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     let recovery_probe = cb
         .acquire()
@@ -2182,7 +2306,9 @@ endpoints:
       - hosts: ["http://127.0.0.1:9001"]
         url_pattern: "/ok"
 "#;
-    let err = GatewayConfig::from_yaml_str(bad_cfg).unwrap_err().to_string();
+    let err = GatewayConfig::from_yaml_str(bad_cfg)
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("header_read_timeout"));
     assert!(err.contains("tls_handshake_timeout"));
     assert!(err.contains("max_connections"));
@@ -2219,7 +2345,10 @@ endpoints:
 
     // (b) Slowloris incomplete headers must be closed by header_read_timeout
     let mut slow_hdr = TcpStream::connect(gw_addr).await.unwrap();
-    slow_hdr.write_all(b"GET /ok HTTP/1.1\r\nHost: loc").await.unwrap();
+    slow_hdr
+        .write_all(b"GET /ok HTTP/1.1\r\nHost: loc")
+        .await
+        .unwrap();
     let mut buf = [0u8; 256];
     let hdr_res = tokio::time::timeout(
         std::time::Duration::from_millis(800),
@@ -2265,7 +2394,8 @@ endpoints:
 
     // 3rd request should stall while both permits are held
     let gw_addr_owned = gw_addr.to_string();
-    let third_handle = tokio::spawn(async move { raw_http_get_status(&gw_addr_owned, "/ok").await });
+    let third_handle =
+        tokio::spawn(async move { raw_http_get_status(&gw_addr_owned, "/ok").await });
     tokio::time::sleep(std::time::Duration::from_millis(80)).await;
     assert!(
         !third_handle.is_finished(),
@@ -2282,8 +2412,8 @@ endpoints:
     drop(held_2);
 
     // (e) TLS handshake timeout: stalled plain TCP socket to TLS server is dropped promptly
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])
-        .unwrap();
+    let cert =
+        rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
     let tmp_dir = std::env::temp_dir();
     let cert_path = tmp_dir.join(format!("axle_slowtls_cert_{}.pem", std::process::id()));
     let key_path = tmp_dir.join(format!("axle_slowtls_key_{}.pem", std::process::id()));
@@ -2372,7 +2502,8 @@ endpoints:
     // Send 3 requests and abruptly drop client sockets after 60ms while backend is sleeping
     for _ in 0..3 {
         let mut s = TcpStream::connect(gw_addr).await.unwrap();
-        let req = format!("GET /slow-healthy HTTP/1.1\r\nHost: {gw_addr}\r\nConnection: close\r\n\r\n");
+        let req =
+            format!("GET /slow-healthy HTTP/1.1\r\nHost: {gw_addr}\r\nConnection: close\r\n\r\n");
         s.write_all(req.as_bytes()).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(60)).await;
         drop(s);
@@ -2389,7 +2520,11 @@ endpoints:
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 200, "client disconnects must not open the circuit breaker");
+    assert_eq!(
+        resp.status(),
+        200,
+        "client disconnects must not open the circuit breaker"
+    );
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["healthy"], true);
 
@@ -2414,7 +2549,9 @@ endpoints:
       - hosts: ["http://127.0.0.1:9001"]
         url_pattern: "/ok"
 "#;
-    let err = GatewayConfig::from_yaml_str(bad_yaml).unwrap_err().to_string();
+    let err = GatewayConfig::from_yaml_str(bad_yaml)
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("http2_keep_alive_interval"));
     assert!(err.contains("http2_keep_alive_timeout"));
     assert!(err.contains("idle_timeout"));
@@ -2461,7 +2598,9 @@ endpoints:
         let mut buf = [0u8; 32];
         let n = tokio::time::timeout(std::time::Duration::from_millis(800), sock.read(&mut buf))
             .await
-            .unwrap_or_else(|_| panic!("idle socket {idx} was not closed within header_read_timeout"))
+            .unwrap_or_else(|_| {
+                panic!("idle socket {idx} was not closed within header_read_timeout")
+            })
             .unwrap();
         assert_eq!(n, 0, "idle socket {idx} should close with EOF");
     }
@@ -2500,10 +2639,12 @@ endpoints:
     let gw_h2_addr = gw_h2_url.strip_prefix("http://").unwrap();
 
     let tcp = TcpStream::connect(gw_h2_addr).await.unwrap();
-    let (mut sender, h2_conn) =
-        hyper::client::conn::http2::handshake(hyper_util::rt::TokioExecutor::new(), TokioIo::new(tcp))
-            .await
-            .unwrap();
+    let (mut sender, h2_conn) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        TokioIo::new(tcp),
+    )
+    .await
+    .unwrap();
     let h2_task = tokio::spawn(async move {
         let _ = h2_conn.await;
     });
@@ -2836,7 +2977,11 @@ endpoints:
     let client = reqwest::Client::new();
 
     // Oversized body must fail once (502), NOT retry, and NOT trip circuit breaker
-    let r1 = client.get(format!("{gw_url}/bounded")).send().await.unwrap();
+    let r1 = client
+        .get(format!("{gw_url}/bounded"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r1.status(), 502);
     assert_eq!(
         hits.load(Ordering::Relaxed),
@@ -2846,7 +2991,11 @@ endpoints:
 
     // Next normal-sized response must succeed (breaker must still be CLOSED)
     send_large.store(0, Ordering::Relaxed);
-    let r2 = client.get(format!("{gw_url}/bounded")).send().await.unwrap();
+    let r2 = client
+        .get(format!("{gw_url}/bounded"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(
         r2.status(),
         200,
@@ -3057,8 +3206,14 @@ endpoints:
     let delay = std::time::Duration::from_millis(250);
 
     // (a) no-op endpoint: 2 slow-POST timeouts must open breaker -> 3rd returns 503 immediately
-    assert_eq!(raw_slow_post_status(gw_addr, "/slow-post-noop", body, delay).await, 504);
-    assert_eq!(raw_slow_post_status(gw_addr, "/slow-post-noop", body, delay).await, 504);
+    assert_eq!(
+        raw_slow_post_status(gw_addr, "/slow-post-noop", body, delay).await,
+        504
+    );
+    assert_eq!(
+        raw_slow_post_status(gw_addr, "/slow-post-noop", body, delay).await,
+        504
+    );
     assert_eq!(hang_hits_noop.load(Ordering::Relaxed), 2);
     assert_eq!(
         raw_slow_post_status(gw_addr, "/slow-post-noop", body, std::time::Duration::ZERO).await,
@@ -3068,11 +3223,23 @@ endpoints:
     assert_eq!(hang_hits_noop.load(Ordering::Relaxed), 2);
 
     // (b) multi-backend JSON fan-out: 2 slow-POST timeouts must open hanging backend's breaker -> 3rd returns 503
-    assert_eq!(raw_slow_post_status(gw_addr, "/slow-post-fanout", body, delay).await, 504);
-    assert_eq!(raw_slow_post_status(gw_addr, "/slow-post-fanout", body, delay).await, 504);
+    assert_eq!(
+        raw_slow_post_status(gw_addr, "/slow-post-fanout", body, delay).await,
+        504
+    );
+    assert_eq!(
+        raw_slow_post_status(gw_addr, "/slow-post-fanout", body, delay).await,
+        504
+    );
     assert_eq!(hang_hits_agg.load(Ordering::Relaxed), 2);
     assert_eq!(
-        raw_slow_post_status(gw_addr, "/slow-post-fanout", body, std::time::Duration::ZERO).await,
+        raw_slow_post_status(
+            gw_addr,
+            "/slow-post-fanout",
+            body,
+            std::time::Duration::ZERO
+        )
+        .await,
         503,
         "fan-out breaker must be OPEN after 2 slow-POST hanging backend timeouts"
     );
@@ -3207,7 +3374,9 @@ endpoints:
     );
 
     let cfg = GatewayConfig::from_yaml_str(&yaml).unwrap();
-    let state = Arc::new(ArcSwap::from_pointee(GatewayState::from_config(&cfg).unwrap()));
+    let state = Arc::new(ArcSwap::from_pointee(
+        GatewayState::from_config(&cfg).unwrap(),
+    ));
     let (pub_tx, pub_rx) = tokio::sync::oneshot::channel::<()>();
     let (admin_tx, admin_rx) = tokio::sync::oneshot::channel::<()>();
 
@@ -3313,7 +3482,9 @@ async fn test_group3_http_semantics_and_accept_encoding() {
             .header("Connection", "X-Hop-Resp, keep-alive")
             .header("X-Hop-Resp", "secret-hop-value")
             .header("X-Upstream-Keep", "kept")
-            .body(Full::new(Bytes::from(serde_json::to_vec(&payload).unwrap())))
+            .body(Full::new(Bytes::from(
+                serde_json::to_vec(&payload).unwrap(),
+            )))
             .unwrap()
     })
     .await;
@@ -3375,7 +3546,10 @@ endpoints:
     assert_eq!(r_json.status(), 200);
     // Compression compressed the response because we sent Accept-Encoding: gzip; decode gzip
     assert_eq!(
-        r_json.headers().get("content-encoding").and_then(|v| v.to_str().ok()),
+        r_json
+            .headers()
+            .get("content-encoding")
+            .and_then(|v| v.to_str().ok()),
         Some("gzip")
     );
     let gz_bytes = r_json.bytes().await.unwrap();
@@ -3410,7 +3584,10 @@ endpoints:
         "Connection-nominated response header must be stripped"
     );
     assert_eq!(
-        r_noop.headers().get("x-upstream-keep").and_then(|v| v.to_str().ok()),
+        r_noop
+            .headers()
+            .get("x-upstream-keep")
+            .and_then(|v| v.to_str().ok()),
         Some("kept")
     );
     let body_noop: Value = r_noop.json().await.unwrap();
@@ -3431,7 +3608,10 @@ endpoints:
         Some("Accept-Encoding")
     );
     assert_eq!(
-        r_miss.headers().get("x-axle-cache").and_then(|v| v.to_str().ok()),
+        r_miss
+            .headers()
+            .get("x-axle-cache")
+            .and_then(|v| v.to_str().ok()),
         Some("MISS")
     );
 
@@ -3447,7 +3627,10 @@ endpoints:
         Some("Accept-Encoding")
     );
     assert_eq!(
-        r_hit.headers().get("x-axle-cache").and_then(|v| v.to_str().ok()),
+        r_hit
+            .headers()
+            .get("x-axle-cache")
+            .and_then(|v| v.to_str().ok()),
         Some("HIT")
     );
 
@@ -3473,7 +3656,10 @@ endpoints:
         .unwrap();
     assert_eq!(r_head_json.status(), 200);
     assert_eq!(
-        r_head_json.headers().get("content-type").and_then(|v| v.to_str().ok()),
+        r_head_json
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
         Some("application/json")
     );
     let cl: usize = r_head_json
@@ -3482,7 +3668,10 @@ endpoints:
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    assert!(cl > 200, "HEAD on GET json route should preserve Content-Length (got {cl})");
+    assert!(
+        cl > 200,
+        "HEAD on GET json route should preserve Content-Length (got {cl})"
+    );
     assert!(r_head_json.bytes().await.unwrap().is_empty());
 
     let r_head_noop = client
@@ -3492,7 +3681,10 @@ endpoints:
         .unwrap();
     assert_eq!(r_head_noop.status(), 200);
     assert_eq!(
-        r_head_noop.headers().get("x-upstream-keep").and_then(|v| v.to_str().ok()),
+        r_head_noop
+            .headers()
+            .get("x-upstream-keep")
+            .and_then(|v| v.to_str().ok()),
         Some("kept")
     );
     assert!(r_head_noop.bytes().await.unwrap().is_empty());
@@ -3596,10 +3788,10 @@ async fn test_group3_sighup_reloads_tls_cert_and_reports_restart_only_fields() {
     })
     .await;
 
-    let cert_a = rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])
-        .unwrap();
-    let cert_b = rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])
-        .unwrap();
+    let cert_a =
+        rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
+    let cert_b =
+        rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
 
     let tmp_dir = std::env::temp_dir();
     let cert_path = tmp_dir.join(format!("axle_rot_cert_{}.pem", std::process::id()));
@@ -3631,7 +3823,9 @@ endpoints:
     };
 
     let cfg1 = GatewayConfig::from_yaml_str(&make_yaml(100, "60s")).unwrap();
-    let state_holder = Arc::new(ArcSwap::from_pointee(GatewayState::from_config(&cfg1).unwrap()));
+    let state_holder = Arc::new(ArcSwap::from_pointee(
+        GatewayState::from_config(&cfg1).unwrap(),
+    ));
     let initial_tls = build_tls_acceptor(cfg1.server.tls.as_ref().unwrap()).unwrap();
     let tls_holder = Arc::new(ArcSwap::from_pointee(Some(initial_tls)));
 
@@ -3670,12 +3864,9 @@ endpoints:
     std::fs::write(&cert_path, cert_b.cert.pem()).unwrap();
     std::fs::write(&key_path, cert_b.key_pair.serialize_pem()).unwrap();
     let cfg2 = GatewayConfig::from_yaml_str(&make_yaml(200, "30s")).unwrap();
-    let restart_only = axle::server::reload_state_from_config_with_tls(
-        &state_holder,
-        Some(&tls_holder),
-        &cfg2,
-    )
-    .unwrap();
+    let restart_only =
+        axle::server::reload_state_from_config_with_tls(&state_holder, Some(&tls_holder), &cfg2)
+            .unwrap();
     assert!(restart_only.contains(&"server.max_connections"));
     assert!(restart_only.contains(&"server.idle_timeout"));
 
@@ -3839,7 +4030,10 @@ endpoints:
         .unwrap();
     assert_eq!(r_big.status(), 200);
     assert_eq!(
-        r_big.headers().get("content-encoding").and_then(|v| v.to_str().ok()),
+        r_big
+            .headers()
+            .get("content-encoding")
+            .and_then(|v| v.to_str().ok()),
         Some("gzip")
     );
     let gz_bytes = r_big.bytes().await.unwrap();
@@ -3887,7 +4081,9 @@ endpoints:
 "#
     );
     let cfg1 = GatewayConfig::from_yaml_str(&yaml_no_admin).unwrap();
-    let holder = Arc::new(ArcSwap::from_pointee(GatewayState::from_config(&cfg1).unwrap()));
+    let holder = Arc::new(ArcSwap::from_pointee(
+        GatewayState::from_config(&cfg1).unwrap(),
+    ));
     let (tx1, rx1) = oneshot::channel::<()>();
     let h_srv = Arc::clone(&holder);
     tokio::spawn(async move {
@@ -3967,7 +4163,9 @@ endpoints:
 "#
     );
     let cfg3 = GatewayConfig::from_yaml_str(&yaml_started_with_admin).unwrap();
-    let holder2 = Arc::new(ArcSwap::from_pointee(GatewayState::from_config(&cfg3).unwrap()));
+    let holder2 = Arc::new(ArcSwap::from_pointee(
+        GatewayState::from_config(&cfg3).unwrap(),
+    ));
     let (tx2_pub, rx2_pub) = oneshot::channel::<()>();
     let (tx2_adm, rx2_adm) = oneshot::channel::<()>();
     let h2_pub = Arc::clone(&holder2);
@@ -4367,96 +4565,104 @@ async fn test_item1_grpc_bidi_and_client_streaming_over_h2c() {
             };
             tokio::spawn(async move {
                 let io = TokioIo::new(stream);
-                let svc = hyper::service::service_fn(|req: hyper::Request<hyper::body::Incoming>| async move {
-                    let path = req.uri().path().to_string();
-                    let te_header = req
-                        .headers()
-                        .get("te")
-                        .and_then(|v| v.to_str().ok())
-                        .map(|s| s.to_string());
+                let svc = hyper::service::service_fn(
+                    |req: hyper::Request<hyper::body::Incoming>| async move {
+                        let path = req.uri().path().to_string();
+                        let te_header = req
+                            .headers()
+                            .get("te")
+                            .and_then(|v| v.to_str().ok())
+                            .map(|s| s.to_string());
 
-                    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Frame<Bytes>>();
+                        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Frame<Bytes>>();
 
-                    match path.as_str() {
-                        "/grpc.Echo/Bidi" => {
-                            let mut in_body = req.into_body();
-                            tokio::spawn(async move {
-                                let mut seen_req_trailer = String::new();
+                        match path.as_str() {
+                            "/grpc.Echo/Bidi" => {
+                                let mut in_body = req.into_body();
+                                tokio::spawn(async move {
+                                    let mut seen_req_trailer = String::new();
+                                    while let Some(Ok(frame)) = in_body.frame().await {
+                                        if let Some(data) = frame.data_ref() {
+                                            let mut echoed = Vec::with_capacity(5 + data.len());
+                                            echoed.extend_from_slice(b"echo:");
+                                            echoed.extend_from_slice(data);
+                                            let _ = tx.send(Frame::data(Bytes::from(echoed)));
+                                        } else if let Some(tr) = frame.trailers_ref() {
+                                            if let Some(v) = tr
+                                                .get("x-req-trailer")
+                                                .and_then(|v| v.to_str().ok())
+                                            {
+                                                seen_req_trailer = v.to_string();
+                                            }
+                                        }
+                                    }
+                                    let mut resp_tr = http::HeaderMap::new();
+                                    resp_tr
+                                        .insert("grpc-status", http::HeaderValue::from_static("0"));
+                                    if let Ok(hv) = http::HeaderValue::from_str(&seen_req_trailer) {
+                                        resp_tr.insert("x-echoed-trailer", hv);
+                                    }
+                                    if let Some(te) = te_header {
+                                        if let Ok(hv) = http::HeaderValue::from_str(&te) {
+                                            resp_tr.insert("x-saw-te", hv);
+                                        }
+                                    }
+                                    let _ = tx.send(Frame::trailers(resp_tr));
+                                });
+                                Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(CONTENT_TYPE, "application/grpc")
+                                        .body(MpscFrameBody { rx })
+                                        .unwrap(),
+                                )
+                            }
+                            "/grpc.Echo/ClientStream" => {
+                                let mut in_body = req.into_body();
+                                let mut parts = Vec::new();
+                                let mut cs_trailer = String::new();
                                 while let Some(Ok(frame)) = in_body.frame().await {
                                     if let Some(data) = frame.data_ref() {
-                                        let mut echoed = Vec::with_capacity(5 + data.len());
-                                        echoed.extend_from_slice(b"echo:");
-                                        echoed.extend_from_slice(data);
-                                        let _ = tx.send(Frame::data(Bytes::from(echoed)));
+                                        parts.push(String::from_utf8_lossy(data).to_string());
                                     } else if let Some(tr) = frame.trailers_ref() {
-                                        if let Some(v) = tr.get("x-req-trailer").and_then(|v| v.to_str().ok()) {
-                                            seen_req_trailer = v.to_string();
+                                        if let Some(v) =
+                                            tr.get("x-cs-trailer").and_then(|v| v.to_str().ok())
+                                        {
+                                            cs_trailer = v.to_string();
                                         }
                                     }
                                 }
+                                let summary = format!(
+                                    "{}|tr={}|te={}",
+                                    parts.join(","),
+                                    cs_trailer,
+                                    te_header.as_deref().unwrap_or("none")
+                                );
+                                let _ = tx.send(Frame::data(Bytes::from(summary)));
                                 let mut resp_tr = http::HeaderMap::new();
                                 resp_tr.insert("grpc-status", http::HeaderValue::from_static("0"));
-                                if let Ok(hv) = http::HeaderValue::from_str(&seen_req_trailer) {
-                                    resp_tr.insert("x-echoed-trailer", hv);
-                                }
-                                if let Some(te) = te_header {
-                                    if let Ok(hv) = http::HeaderValue::from_str(&te) {
-                                        resp_tr.insert("x-saw-te", hv);
-                                    }
-                                }
                                 let _ = tx.send(Frame::trailers(resp_tr));
-                            });
-                            Ok::<_, std::convert::Infallible>(
-                                Response::builder()
-                                    .status(StatusCode::OK)
-                                    .header(CONTENT_TYPE, "application/grpc")
-                                    .body(MpscFrameBody { rx })
-                                    .unwrap(),
-                            )
-                        }
-                        "/grpc.Echo/ClientStream" => {
-                            let mut in_body = req.into_body();
-                            let mut parts = Vec::new();
-                            let mut cs_trailer = String::new();
-                            while let Some(Ok(frame)) = in_body.frame().await {
-                                if let Some(data) = frame.data_ref() {
-                                    parts.push(String::from_utf8_lossy(data).to_string());
-                                } else if let Some(tr) = frame.trailers_ref() {
-                                    if let Some(v) = tr.get("x-cs-trailer").and_then(|v| v.to_str().ok()) {
-                                        cs_trailer = v.to_string();
-                                    }
-                                }
+                                Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(CONTENT_TYPE, "application/grpc")
+                                        .body(MpscFrameBody { rx })
+                                        .unwrap(),
+                                )
                             }
-                            let summary = format!(
-                                "{}|tr={}|te={}",
-                                parts.join(","),
-                                cs_trailer,
-                                te_header.as_deref().unwrap_or("none")
-                            );
-                            let _ = tx.send(Frame::data(Bytes::from(summary)));
-                            let mut resp_tr = http::HeaderMap::new();
-                            resp_tr.insert("grpc-status", http::HeaderValue::from_static("0"));
-                            let _ = tx.send(Frame::trailers(resp_tr));
-                            Ok::<_, std::convert::Infallible>(
-                                Response::builder()
-                                    .status(StatusCode::OK)
-                                    .header(CONTENT_TYPE, "application/grpc")
-                                    .body(MpscFrameBody { rx })
-                                    .unwrap(),
-                            )
+                            _ => {
+                                let body_str = te_header.unwrap_or_else(|| "none".to_string());
+                                let _ = tx.send(Frame::data(Bytes::from(body_str)));
+                                Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body(MpscFrameBody { rx })
+                                        .unwrap(),
+                                )
+                            }
                         }
-                        _ => {
-                            let body_str = te_header.unwrap_or_else(|| "none".to_string());
-                            let _ = tx.send(Frame::data(Bytes::from(body_str)));
-                            Ok::<_, std::convert::Infallible>(
-                                Response::builder()
-                                    .status(StatusCode::OK)
-                                    .body(MpscFrameBody { rx })
-                                    .unwrap(),
-                            )
-                        }
-                    }
-                });
+                    },
+                );
                 let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
                     .serve_connection(io, svc)
                     .await;
@@ -4487,12 +4693,10 @@ endpoints:
 
     // Connect an HTTP/2 (h2c) client directly to Axle
     let tcp = TcpStream::connect(gw_addr).await.unwrap();
-    let (mut sender, h2_conn) = hyper::client::conn::http2::handshake(
-        TokioExecutor::new(),
-        TokioIo::new(tcp),
-    )
-    .await
-    .unwrap();
+    let (mut sender, h2_conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tcp))
+            .await
+            .unwrap();
     tokio::spawn(async move {
         let _ = h2_conn.await;
     });
@@ -4511,7 +4715,9 @@ endpoints:
     assert_eq!(bidi_resp.status(), StatusCode::OK);
 
     // Send frame 1 and verify echo arrives BEFORE sending frame 2
-    req_tx.send(Frame::data(Bytes::from_static(b"msg-1"))).unwrap();
+    req_tx
+        .send(Frame::data(Bytes::from_static(b"msg-1")))
+        .unwrap();
     let f1 = tokio::time::timeout(std::time::Duration::from_secs(2), bidi_resp.frame())
         .await
         .expect("bidi frame 1 must arrive incrementally before client finishes")
@@ -4520,7 +4726,9 @@ endpoints:
     assert_eq!(f1.into_data().unwrap(), Bytes::from_static(b"echo:msg-1"));
 
     // Send frame 2 and verify echo arrives BEFORE closing request stream
-    req_tx.send(Frame::data(Bytes::from_static(b"msg-2"))).unwrap();
+    req_tx
+        .send(Frame::data(Bytes::from_static(b"msg-2")))
+        .unwrap();
     let f2 = tokio::time::timeout(std::time::Duration::from_secs(2), bidi_resp.frame())
         .await
         .expect("bidi frame 2 must arrive incrementally")
@@ -4540,7 +4748,9 @@ endpoints:
         .expect("bidi response trailers must arrive")
         .unwrap()
         .unwrap();
-    let tr = f_tr.into_trailers().expect("expected response trailers frame");
+    let tr = f_tr
+        .into_trailers()
+        .expect("expected response trailers frame");
     assert_eq!(tr.get("grpc-status").unwrap(), "0");
     assert_eq!(tr.get("x-echoed-trailer").unwrap(), "bidi-ok");
     assert_eq!(tr.get("x-saw-te").unwrap(), "trailers");
@@ -4570,10 +4780,16 @@ endpoints:
         if let Some(d) = frame.data_ref() {
             cs_data.extend_from_slice(d);
         } else if let Some(t) = frame.trailers_ref() {
-            cs_grpc_status = t.get("grpc-status").and_then(|v| v.to_str().ok()).map(String::from);
+            cs_grpc_status = t
+                .get("grpc-status")
+                .and_then(|v| v.to_str().ok())
+                .map(String::from);
         }
     }
-    assert_eq!(String::from_utf8(cs_data).unwrap(), "a,b|tr=fin|te=trailers");
+    assert_eq!(
+        String::from_utf8(cs_data).unwrap(),
+        "a,b|tr=fin|te=trailers"
+    );
     assert_eq!(cs_grpc_status.as_deref(), Some("0"));
 
     // (c) Non-"trailers" TE values must be stripped (even over HTTP/1.1 with input_headers: ["*"])
@@ -4773,8 +4989,14 @@ endpoints:
     // Verify two backends with identical TLS config share the exact same compiled Arc<UpstreamClient>
     let cfg = GatewayConfig::from_yaml_str(&yaml).unwrap();
     let state = GatewayState::from_config(&cfg).unwrap();
-    let c1 = state.config.endpoints[1].backends[0].client.as_ref().unwrap();
-    let c2 = state.config.endpoints[2].backends[0].client.as_ref().unwrap();
+    let c1 = state.config.endpoints[1].backends[0]
+        .client
+        .as_ref()
+        .unwrap();
+    let c2 = state.config.endpoints[2].backends[0]
+        .client
+        .as_ref()
+        .unwrap();
     assert!(
         Arc::ptr_eq(c1, c2),
         "identical backend TLS configs must reuse one compiled UpstreamClient"
@@ -4786,12 +5008,21 @@ endpoints:
 
     // 1. Default client rejects private CA cert -> 502
     assert_eq!(
-        client.get(format!("{gw_url}/untrusted")).send().await.unwrap().status(),
+        client
+            .get(format!("{gw_url}/untrusted"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
         502
     );
 
     // 2. Custom CA + server_name override succeeds -> 200
-    let r_ca = client.get(format!("{gw_url}/custom-ca")).send().await.unwrap();
+    let r_ca = client
+        .get(format!("{gw_url}/custom-ca"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r_ca.status(), 200);
     assert_eq!(r_ca.json::<Value>().await.unwrap()["tls"], "ok");
 
@@ -4807,12 +5038,20 @@ endpoints:
     );
 
     // 4. mTLS with valid client cert + key + custom CA succeeds -> 200
-    let r_mtls = client.get(format!("{gw_url}/mtls-ok")).send().await.unwrap();
+    let r_mtls = client
+        .get(format!("{gw_url}/mtls-ok"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r_mtls.status(), 200);
     assert_eq!(r_mtls.json::<Value>().await.unwrap()["tls"], "ok");
 
     // 5. insecure_skip_verify succeeds against untrusted self-signed cert -> 200
-    let r_skip = client.get(format!("{gw_url}/skip-verify")).send().await.unwrap();
+    let r_skip = client
+        .get(format!("{gw_url}/skip-verify"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r_skip.status(), 200);
     assert_eq!(r_skip.json::<Value>().await.unwrap()["tls"], "ok");
 
@@ -4835,7 +5074,9 @@ async fn test_item6_backend_host_header_and_preserve_host() {
         Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from(serde_json::to_vec(&payload).unwrap())))
+            .body(Full::new(Bytes::from(
+                serde_json::to_vec(&payload).unwrap(),
+            )))
             .unwrap()
     })
     .await;
@@ -5069,7 +5310,9 @@ endpoints:
     );
 
     let cfg1 = GatewayConfig::from_yaml_str(&yaml_v1).unwrap();
-    let holder = Arc::new(ArcSwap::from_pointee(GatewayState::from_config(&cfg1).unwrap()));
+    let holder = Arc::new(ArcSwap::from_pointee(
+        GatewayState::from_config(&cfg1).unwrap(),
+    ));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = oneshot::channel::<()>();
@@ -5154,7 +5397,11 @@ endpoints:
     // 4. Passive outlier detection: 2 consecutive 5xx on od_bad ejects it
     // Trigger enough requests for od_bad to receive 2 5xx responses
     for _ in 0..4 {
-        let _ = client.get(format!("{gw_url}/outlier")).send().await.unwrap();
+        let _ = client
+            .get(format!("{gw_url}/outlier"))
+            .send()
+            .await
+            .unwrap();
     }
     assert_eq!(
         od_bad_hits.load(Ordering::Relaxed),
@@ -5163,7 +5410,11 @@ endpoints:
     );
     // Next 5 requests must ALL hit od_good (od_bad stays ejected)
     for _ in 0..5 {
-        let r = client.get(format!("{gw_url}/outlier")).send().await.unwrap();
+        let r = client
+            .get(format!("{gw_url}/outlier"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(r.status(), 200);
         let v: Value = r.json().await.unwrap();
         assert_eq!(v["host"], "good");
@@ -5250,12 +5501,7 @@ async fn test_item7_dns_discovery_end_to_end() {
         }
     })
     .await;
-    let up_port: u16 = up_url
-        .rsplit(':')
-        .next()
-        .unwrap()
-        .parse()
-        .unwrap();
+    let up_port: u16 = up_url.rsplit(':').next().unwrap().parse().unwrap();
 
     let yaml = format!(
         r#"
