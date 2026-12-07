@@ -7,7 +7,14 @@ description = "High-performance stateless YAML-configured API Gateway"
 [dependencies]
 # Async runtime & HTTP stack (direct hyper 1.x for minimal overhead)
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "io-util"] }
-hyper = { version = "1", features = ["server", "client", "http1", "http2"] }
+# Constrained to 1.13.x: per-stream HTTP/2 write_timeout reset (ConnExecutor + PENDING_H2_STREAM
+# in src/server.rs) relies on hyper 1.13 calling service.call() immediately followed by
+# exec.execute_h2stream() synchronously with no .await in between (proto/h2/server.rs:312-319).
+# Guarded by integration tests:
+#   - test_h2_stalled_stream_reset_without_killing_quiet_sse_stream
+#   - test_h2_busy_sibling_stream_does_not_mask_stalled_stream
+#   - test_h2_sole_stalled_stream_reset_within_write_timeout_and_releases_slot
+hyper = { version = "~1.13", features = ["server", "client", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "client-legacy", "http1", "http2"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "ring", "webpki-roots", "tls12"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12"] }

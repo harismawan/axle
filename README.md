@@ -89,11 +89,12 @@ See [USAGE.md](./USAGE.md) for the complete reference of every configuration opt
 | `server.http2_keep_alive_interval` | Interval for HTTP/2 PING keep-alive frames (default `30s`) |
 | `server.http2_keep_alive_timeout` | Timeout waiting for HTTP/2 PING ACK (default `10s`) |
 | `server.idle_timeout` | Idle timeout closing keep-alive HTTP/1.1 & HTTP/2 connections with no active streams (default `60s`) |
+| `server.write_timeout` | Timeout before closing a stalled HTTP/1.1 reader or resetting (`RST_STREAM`) a stalled HTTP/2 stream (default `60s`) |
 | `server.max_connections` | Max concurrent client TCP connections (default `10000`) |
 | `server.cache_max_bytes` | Default per-endpoint response cache byte budget (default `64 MiB`) |
 | `server.cache_total_max_bytes` | Gateway-wide total response cache byte budget shared across all cached endpoints (default `256 MiB`) |
 | `cors` | Global default CORS policy (overridable or `disabled: true` per endpoint) |
-| `rate_limit` | Global default token bucket (`per_second`, `burst`, `strategy: global\|ip`; overridable or `disabled: true` per endpoint) |
+| `rate_limit` | Global default rate limiter (`per_second`, `burst`, `strategy: global\|ip`, `overflow_multiplier`; overridable or `disabled: true` per endpoint) |
 | `auth` | Global default `api_key`/`jwt` auth (overridable or `disabled: true` per endpoint) |
 | `input_headers` / `input_query_strings` | Global default forwarded headers/query strings (overridable per endpoint) |
 | `response_headers` | Global default static response headers (merged with endpoint `response_headers`) |

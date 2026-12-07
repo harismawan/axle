@@ -78,7 +78,7 @@ kill -HUP $(pidof axle)
 - When `server.tls` is enabled, Axle reloads the TLS certificate and private key files from disk and swaps the `TlsAcceptor` atomically for new connections (zero-downtime certificate rotation).
 - If valid, the active state is swapped atomically via `ArcSwap` **without dropping in-flight connections**, preserving metric counters (`axle_config_reloads_total` increments). Background health-check and DNS-discovery tasks from the previous state are aborted when the old state is dropped.
 - If the new YAML or TLS certificate files are invalid, Axle logs the error and **keeps the previous active configuration and certificates**.
-- Changes to listener/socket `server.*` fields captured at startup (`listen`, `admin_listen`, `max_connections`, `header_read_timeout`, `tls_handshake_timeout`, `http2_keep_alive_interval`, `http2_keep_alive_timeout`, `idle_timeout`, `tcp_nodelay`, `shutdown_timeout`, or enabling/disabling `tls`) require a full process restart. Axle logs a `WARN` listing the changed fields; in particular, adding or removing `server.admin_listen` keeps the startup listener behavior until restart so `/__health` is never orphaned.
+- Changes to listener/socket `server.*` fields captured at startup (`listen`, `admin_listen`, `max_connections`, `header_read_timeout`, `tls_handshake_timeout`, `http2_keep_alive_interval`, `http2_keep_alive_timeout`, `idle_timeout`, `write_timeout`, `tcp_nodelay`, `shutdown_timeout`, or enabling/disabling `tls`) require a full process restart. Axle logs a `WARN` listing the changed fields; in particular, adding or removing `server.admin_listen` keeps the startup listener behavior until restart so `/__health` is never orphaned.
 - In-memory state (rate limiters, circuit breakers, response caches, and per-host health/outlier state) is reset on reload because endpoints are recompiled.
 
 ### Graceful Shutdown (`SIGINT` / `SIGTERM`)
@@ -155,6 +155,7 @@ All `duration` fields use human-readable `humantime` syntax:
 | `http2_keep_alive_interval` | `duration` | `"30s"` | No | Interval for sending HTTP/2 PING keep-alive frames to clients. Must be `> 0`. |
 | `http2_keep_alive_timeout` | `duration` | `"10s"` | No | Timeout waiting for an HTTP/2 PING acknowledgement before closing the connection. Must be `> 0`. |
 | `idle_timeout` | `duration` | `"60s"` | No | Idle timeout for keep-alive HTTP/1.1 and HTTP/2 connections with no active streams before graceful close/GOAWAY. Must be `> 0`. |
+| `write_timeout` | `duration` | `"60s"` | No | Maximum time a yielded response frame may wait for the client to drain before Axle acts on the stall. On HTTP/1.1 (one active response per connection), Axle hard-closes the connection and releases its `max_connections` slot. On HTTP/2, stalls are tracked per stream and Axle resets only the stalled stream (`RST_STREAM(CANCEL)`) by aborting that stream's `hyper` task via a custom `Executor`, leaving the HTTP/2 connection and healthy sibling streams alive. Quiet streams where the upstream has no data to send (`Poll::Pending`, e.g. idle SSE) are never affected. Must be `> 0`. |
 | `max_connections` | `usize` | `10000` | No | Maximum concurrent client TCP connections (enforced via semaphore; `accept()` errors use exponential backoff from 50ms to 1s). Must be `>= 1`. |
 | `cache_max_bytes` | `usize` | `67108864` (64 MiB) | **Yes** (`endpoints[].cache_max_bytes`) | Maximum memory budget (bytes) per endpoint response cache (including memoized gzip/brotli variants). Single bodies larger than `min(2 MiB, effective_cap / 4)` are skipped; O(1) amortized FIFO eviction when full. Must be `> 0`. |
 | `cache_total_max_bytes` | `usize` | `268435456` (256 MiB) | No (shared global) | Gateway-wide total response cache memory budget shared across all cached endpoints. Evicts round-robin across peer caches when full. Must be `> 0`. |
@@ -246,13 +247,14 @@ cors:
 
 ## 7. `rate_limit`
 
-Stateless in-memory **Token Bucket** rate limiter. For `strategy: ip`, buckets are stored in a sharded `DashMap` with a hard cap of `100,000` buckets: IPv6 clients are keyed by their `/64` prefix (IPv4-mapped IPv6 addresses normalize to IPv4), stale buckets (>60s idle) are swept at most once per second, and when all buckets are active and full, unknown IPs are routed through a single shared overflow token bucket (using the configured `per_second`/`burst`) so memory stays strictly bounded without locking out new callers.
+Stateless in-memory rate limiter. `strategy: global` uses a lock-free atomic GCRA (Generic Cell Rate Algorithm) bucket with the same sustained `per_second` and `burst` semantics as a token bucket. For `strategy: ip`, buckets are stored in a sharded `DashMap` with a hard cap of `100,000` buckets: IPv6 clients are keyed by their `/64` prefix (IPv4-mapped IPv6 addresses normalize to IPv4), stale buckets (>60s idle) are swept at most once per second, and when all buckets are active and full, unknown IPs are routed through a lock-free shared overflow bucket scaled by `overflow_multiplier` (`per_second * overflow_multiplier`, `burst * overflow_multiplier`) while emitting a rate-limited `WARN` log (at most once every 10 seconds). Trade-off: a higher `overflow_multiplier` preserves headroom for legitimate new callers during an IP/prefix spray without growing memory, while granting a proportionally larger shared cap to overflow traffic.
 
 ```yaml
 rate_limit:
   per_second: 100
   burst: 200
   strategy: "ip"
+  overflow_multiplier: 10
 ```
 
 | Field | Type | Default | Description |
@@ -260,7 +262,8 @@ rate_limit:
 | `disabled` | `bool` | `false` | Set `true` at the endpoint level to disable global rate limiting for that endpoint. |
 | `per_second` | `f64` | Required (unless `disabled: true`) | Token refill rate per second (must be finite and `> 0`). |
 | `burst` | `u32` | `max(1, ceil(per_second))` | Maximum burst capacity. Must be `>= 1` if set. |
-| `strategy` | `"global" \| "ip"` | `"global"` | `"global"` = one shared bucket across all callers; `"ip"` = one bucket per client IP (honoring `server.trusted_proxies`). |
+| `strategy` | `"global" \| "ip"` | `"global"` | `"global"` = one shared lock-free GCRA bucket across all callers; `"ip"` = one bucket per client IP (honoring `server.trusted_proxies`). |
+| `overflow_multiplier` | `u32` | `10` | Scales `per_second` and `burst` for the shared per-IP overflow bucket when the `100,000`-entry IP table is saturated. Must be `>= 1`. |
 
 Rate-limited requests receive `429 Too Many Requests` and increment `axle_rate_limited_total`.
 

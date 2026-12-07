@@ -3,8 +3,10 @@ use crate::proxy::{handle_admin_request, handle_request, GatewayState};
 use arc_swap::ArcSwap;
 use hyper::body::{Body, Frame, SizeHint};
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
+use parking_lot::Mutex;
+use std::cell::Cell;
 use std::fs::File;
 use std::future::Future;
 use std::io::BufReader;
@@ -12,7 +14,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Once, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -24,25 +26,75 @@ use tracing::{debug, error, info, warn};
 
 static INIT_TLS_CRYPTO: Once = Once::new();
 
+/// Process-wide safety latch: if HTTP/2 `service_fn` <-> `Executor::execute` pairing ever
+/// breaks (e.g. due to an internal `hyper` scheduling change), per-stream HTTP/2 resets are
+/// permanently disabled so healthy streams can never be reset by mistake.
+static H2_PER_STREAM_RESET_DISABLED: AtomicBool = AtomicBool::new(false);
+
 const ACCEPT_ERR_BACKOFF_INITIAL: Duration = Duration::from_millis(50);
 const ACCEPT_ERR_BACKOFF_MAX: Duration = Duration::from_secs(1);
 const IDLE_GRACEFUL_DRAIN_CAP: Duration = Duration::from_secs(2);
+
+thread_local! {
+    /// Pairs each HTTP/2 `service_fn` invocation with the synchronous `Executor::execute` call
+    /// that `hyper::proto::h2::server` performs immediately afterward on the same thread.
+    static PENDING_H2_STREAM: Cell<Option<(usize, Arc<H2StreamTracker>)>> = const { Cell::new(None) };
+}
+
+/// Per-stream stall tracker for HTTP/2 responses.
+///
+/// `TrackedBody::poll_frame` updates `pending_write_since_ms` with a single atomic store (no
+/// locks or allocations per frame). When a stream stalls past `server.write_timeout`, the
+/// connection loop aborts only that stream's `H2Stream` task via `abort_handle`, causing `h2`
+/// to send `RST_STREAM(CANCEL)` for that stream while leaving the connection and sibling
+/// streams alive.
+struct H2StreamTracker {
+    pending_write_since_ms: AtomicU64,
+    finished: AtomicBool,
+    abort_handle: OnceLock<tokio::task::AbortHandle>,
+}
+
+impl H2StreamTracker {
+    fn new() -> Self {
+        Self {
+            pending_write_since_ms: AtomicU64::new(0),
+            finished: AtomicBool::new(false),
+            abort_handle: OnceLock::new(),
+        }
+    }
+}
 
 struct ConnActivity {
     started: Instant,
     seen_first: AtomicBool,
     in_flight: AtomicUsize,
     last_activity_ms: AtomicU64,
+    /// HTTP/1.1 single-response stall marker (`now_ms + 1`, or `0` when not waiting for drain).
+    /// Cleared on next `poll_frame`, EOS, error, or drop so quiet `Poll::Pending` streams are
+    /// never disconnected.
+    h1_pending_write_since_ms: AtomicU64,
+    /// HTTP/2 active per-stream trackers; never touched on HTTP/1.1 connections or per frame.
+    h2_streams: Mutex<Vec<Arc<H2StreamTracker>>>,
+    has_h2_streams: AtomicBool,
+    h2_reset_disabled: &'static AtomicBool,
     first_notify: Notify,
 }
 
 impl ConnActivity {
     fn new() -> Self {
+        Self::new_with_disable_flag(&H2_PER_STREAM_RESET_DISABLED)
+    }
+
+    fn new_with_disable_flag(h2_reset_disabled: &'static AtomicBool) -> Self {
         Self {
             started: Instant::now(),
             seen_first: AtomicBool::new(false),
             in_flight: AtomicUsize::new(0),
             last_activity_ms: AtomicU64::new(0),
+            h1_pending_write_since_ms: AtomicU64::new(0),
+            h2_streams: Mutex::new(Vec::new()),
+            has_h2_streams: AtomicBool::new(false),
+            h2_reset_disabled,
             first_notify: Notify::new(),
         }
     }
@@ -52,22 +104,162 @@ impl ConnActivity {
         self.started.elapsed().as_millis() as u64
     }
 
+    fn disable_h2_per_stream_reset(&self, reason: &'static str) {
+        if !self.h2_reset_disabled.swap(true, Ordering::AcqRel) {
+            warn!(
+                reason,
+                "HTTP/2 per-stream write_timeout pairing invariant broken; permanently disabling per-stream resets"
+            );
+        }
+        // Drop any registered trackers without aborting them so healthy streams are never reset
+        let mut streams = self.h2_streams.lock();
+        streams.clear();
+        self.has_h2_streams.store(false, Ordering::Release);
+    }
+
     #[inline]
-    fn begin_request(self: &Arc<Self>) -> RequestActivityGuard {
+    fn begin_request(self: &Arc<Self>, is_h2: bool) -> RequestActivityGuard {
         self.in_flight.fetch_add(1, Ordering::AcqRel);
         self.last_activity_ms
             .store(self.now_ms(), Ordering::Release);
         if !self.seen_first.swap(true, Ordering::AcqRel) {
             self.first_notify.notify_waiters();
         }
+        let tracker = if !is_h2 {
+            StreamWriteTracker::H1
+        } else if self.h2_reset_disabled.load(Ordering::Acquire) {
+            StreamWriteTracker::Disabled
+        } else {
+            let h2_tracker = Arc::new(H2StreamTracker::new());
+            let conn_id = Arc::as_ptr(self) as usize;
+            let leftover = PENDING_H2_STREAM.with(|cell| {
+                cell.replace(Some((conn_id, Arc::clone(&h2_tracker))))
+            });
+            if leftover.is_some() {
+                PENDING_H2_STREAM.with(|cell| {
+                    cell.set(None);
+                });
+                self.disable_h2_per_stream_reset(
+                    "leftover unconsumed HTTP/2 stream tracker in thread-local slot",
+                );
+                StreamWriteTracker::Disabled
+            } else {
+                StreamWriteTracker::H2(h2_tracker)
+            }
+        };
         RequestActivityGuard {
             activity: Arc::clone(self),
+            tracker,
+        }
+    }
+
+    fn take_pending_h2_stream(&self, is_h2_stream: bool) -> Option<Arc<H2StreamTracker>> {
+        let conn_id = (self as *const Self) as usize;
+        if self.h2_reset_disabled.load(Ordering::Acquire) {
+            PENDING_H2_STREAM.with(|cell| match cell.take() {
+                Some((id, _)) if id == conn_id => {}
+                other => cell.set(other),
+            });
+            return None;
+        }
+        let matched = PENDING_H2_STREAM.with(|cell| match cell.take() {
+            Some((id, t)) if id == conn_id => {
+                if is_h2_stream {
+                    Some(t)
+                } else {
+                    cell.set(Some((id, t)));
+                    None
+                }
+            }
+            other => {
+                cell.set(other);
+                None
+            }
+        });
+        if matched.is_none() && is_h2_stream {
+            self.disable_h2_per_stream_reset(
+                "HTTP/2 stream executor invoked without a paired stream tracker",
+            );
+        }
+        matched
+    }
+
+    fn register_h2_stream(&self, tracker: Arc<H2StreamTracker>) {
+        if self.h2_reset_disabled.load(Ordering::Acquire) {
+            return;
+        }
+        let mut streams = self.h2_streams.lock();
+        streams.retain(|s| !s.finished.load(Ordering::Acquire));
+        if !tracker.finished.load(Ordering::Acquire) {
+            streams.push(tracker);
+            self.has_h2_streams.store(true, Ordering::Release);
+        } else if streams.is_empty() {
+            self.has_h2_streams.store(false, Ordering::Release);
+        }
+    }
+
+    fn abort_all_h2_streams(&self) {
+        if !self.has_h2_streams.load(Ordering::Acquire) {
+            return;
+        }
+        let mut streams = self.h2_streams.lock();
+        for s in streams.drain(..) {
+            if !s.finished.swap(true, Ordering::AcqRel) {
+                s.pending_write_since_ms.store(0, Ordering::Release);
+                if let Some(handle) = s.abort_handle.get() {
+                    handle.abort();
+                }
+            }
+        }
+        self.has_h2_streams.store(false, Ordering::Release);
+    }
+}
+
+/// Aborts any remaining spawned HTTP/2 stream tasks if `serve_connection_bounded` exits early.
+struct ConnH2Cleanup(Arc<ConnActivity>);
+
+impl Drop for ConnH2Cleanup {
+    fn drop(&mut self) {
+        self.0.abort_all_h2_streams();
+    }
+}
+
+/// Custom `hyper::rt::Executor` that records each HTTP/2 stream task's `AbortHandle` in its
+/// `H2StreamTracker` so `serve_connection_bounded` can reset individual stalled streams with
+/// `RST_STREAM(CANCEL)` without closing the connection or affecting healthy sibling streams.
+#[derive(Clone)]
+struct ConnExecutor {
+    activity: Arc<ConnActivity>,
+}
+
+impl<F> hyper::rt::Executor<F> for ConnExecutor
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    fn execute(&self, fut: F) {
+        let is_h2_stream = std::any::type_name::<F>().contains("H2Stream");
+        let tracker = self.activity.take_pending_h2_stream(is_h2_stream);
+        let handle = tokio::spawn(fut);
+        if let Some(tracker) = tracker {
+            let _ = tracker.abort_handle.set(handle.abort_handle());
+            self.activity.register_h2_stream(tracker);
         }
     }
 }
 
+enum StreamWriteTracker {
+    /// HTTP/1.1 connection: single active response tracked via `ConnActivity::h1_pending_write_since_ms`.
+    H1,
+    /// HTTP/2 stream: per-stream tracker that can be reset via `RST_STREAM(CANCEL)`.
+    H2(Arc<H2StreamTracker>),
+    /// HTTP/2 stream after pairing safety net degraded: never marks stalls or resets streams.
+    Disabled,
+}
+
 struct RequestActivityGuard {
     activity: Arc<ConnActivity>,
+    tracker: StreamWriteTracker,
 }
 
 impl RequestActivityGuard {
@@ -77,20 +269,75 @@ impl RequestActivityGuard {
             .last_activity_ms
             .store(self.activity.now_ms(), Ordering::Release);
     }
+
+    #[inline]
+    fn mark_pending_write(&self) {
+        let now = self.activity.now_ms();
+        self.activity.last_activity_ms.store(now, Ordering::Release);
+        let ts = now.saturating_add(1);
+        match &self.tracker {
+            StreamWriteTracker::H1 => {
+                self.activity
+                    .h1_pending_write_since_ms
+                    .store(ts, Ordering::Release);
+            }
+            StreamWriteTracker::H2(stream) => {
+                stream.pending_write_since_ms.store(ts, Ordering::Release);
+            }
+            StreamWriteTracker::Disabled => {}
+        }
+    }
+
+    #[inline]
+    fn clear_pending_write(&self) {
+        match &self.tracker {
+            StreamWriteTracker::H1 => {
+                self.activity
+                    .h1_pending_write_since_ms
+                    .store(0, Ordering::Release);
+            }
+            StreamWriteTracker::H2(stream) => {
+                stream.pending_write_since_ms.store(0, Ordering::Release);
+            }
+            StreamWriteTracker::Disabled => {}
+        }
+    }
 }
 
 impl Drop for RequestActivityGuard {
     fn drop(&mut self) {
         self.touch();
-        self.activity.in_flight.fetch_sub(1, Ordering::AcqRel);
+        if let StreamWriteTracker::H2(stream) = &self.tracker {
+            stream.pending_write_since_ms.store(0, Ordering::Release);
+            stream.finished.store(true, Ordering::Release);
+        }
+        if self.activity.in_flight.fetch_sub(1, Ordering::AcqRel) == 1
+            && matches!(self.tracker, StreamWriteTracker::H1)
+        {
+            self.activity
+                .h1_pending_write_since_ms
+                .store(0, Ordering::Release);
+        }
     }
 }
 
 /// Zero-Box response body wrapper that keeps `RequestActivityGuard` alive (and refreshes
-/// `last_activity_ms` on every yielded frame) until the response body finishes or is dropped.
+/// `last_activity_ms` and `pending_write_since_ms` on every yielded frame) until the
+/// response body finishes or is dropped.
 struct TrackedBody<B> {
     inner: B,
     guard: Option<RequestActivityGuard>,
+    waiting_drain: bool,
+}
+
+impl<B> Drop for TrackedBody<B> {
+    fn drop(&mut self) {
+        if self.waiting_drain {
+            if let Some(g) = &self.guard {
+                g.clear_pending_write();
+            }
+        }
+    }
 }
 
 impl<B: Body + Unpin> Body for TrackedBody<B> {
@@ -103,16 +350,26 @@ impl<B: Body + Unpin> Body for TrackedBody<B> {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
+        if this.waiting_drain {
+            this.waiting_drain = false;
+            if let Some(g) = &this.guard {
+                g.clear_pending_write();
+            }
+        }
         let poll = Pin::new(&mut this.inner).poll_frame(cx);
         match &poll {
             Poll::Ready(Some(Ok(_))) => {
+                this.waiting_drain = true;
                 if let Some(g) = &this.guard {
-                    g.touch();
+                    g.mark_pending_write();
                 }
             }
             Poll::Ready(None) | Poll::Ready(Some(Err(_))) => {
-                // End-of-stream or stream error: release in-flight counter immediately
-                this.guard.take();
+                // End-of-stream or stream error: clear pending write and release in-flight counter
+                this.waiting_drain = false;
+                if let Some(g) = this.guard.take() {
+                    g.clear_pending_write();
+                }
             }
             Poll::Pending => {}
         }
@@ -136,6 +393,7 @@ struct ConnTimeouts {
     http2_keep_alive_interval: Duration,
     http2_keep_alive_timeout: Duration,
     idle: Duration,
+    write: Duration,
 }
 
 #[derive(Clone, Copy)]
@@ -156,11 +414,12 @@ async fn serve_connection_bounded<I>(
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let activity = Arc::new(ConnActivity::new());
+    let _h2_cleanup = ConnH2Cleanup(Arc::clone(&activity));
     let svc_activity = Arc::clone(&activity);
 
     let service = service_fn(move |req| {
         let st = holder.load();
-        let guard = svc_activity.begin_request();
+        let guard = svc_activity.begin_request(req.version() == http::Version::HTTP_2);
         async move {
             let resp = match mode {
                 ListenerMode::Public { serve_ops } => {
@@ -186,12 +445,15 @@ async fn serve_connection_bounded<I>(
                 TrackedBody {
                     inner: body,
                     guard: body_guard,
+                    waiting_drain: false,
                 },
             ))
         }
     });
 
-    let mut builder = auto::Builder::new(TokioExecutor::new());
+    let mut builder = auto::Builder::new(ConnExecutor {
+        activity: Arc::clone(&activity),
+    });
     builder
         .http1()
         .timer(TokioTimer::new())
@@ -234,17 +496,80 @@ async fn serve_connection_bounded<I>(
         }
     }
 
-    // Phase 2: serve keep-alive HTTP/1.1 and HTTP/2 streams with an idle connection cap.
+    // Phase 2: serve keep-alive HTTP/1.1 and HTTP/2 streams with idle and slow-reader write caps.
     let idle_ms = timeouts.idle.as_millis().max(1) as u64;
+    let write_ms = timeouts.write.as_millis().max(1) as u64;
     loop {
-        let last_ms = activity.last_activity_ms.load(Ordering::Acquire);
         let now_ms = activity.now_ms();
-        let wait_ms = if activity.in_flight.load(Ordering::Acquire) > 0 {
-            idle_ms
+
+        // HTTP/1.1 slow-reader check: one active response at a time -> hard-close connection.
+        let h1_pending = activity.h1_pending_write_since_ms.load(Ordering::Acquire);
+        if h1_pending != 0 && now_ms.saturating_sub(h1_pending - 1) >= write_ms {
+            debug!(
+                peer = %peer_addr,
+                tls = is_tls,
+                "closing HTTP/1 connection due to write_timeout (slow reader)"
+            );
+            return;
+        }
+
+        // HTTP/2 per-stream slow-reader check: abort only stalled streams so h2 sends
+        // RST_STREAM(CANCEL) for each stalled stream while keeping the connection and
+        // healthy sibling streams alive. Skipped permanently if pairing safety net tripped.
+        let mut h2_next_wake_ms: Option<u64> = None;
+        if activity.has_h2_streams.load(Ordering::Acquire) {
+            if activity.h2_reset_disabled.load(Ordering::Acquire) {
+                let mut streams = activity.h2_streams.lock();
+                streams.clear();
+                activity.has_h2_streams.store(false, Ordering::Release);
+            } else {
+                let mut streams = activity.h2_streams.lock();
+                streams.retain(|s| {
+                    if s.finished.load(Ordering::Acquire) {
+                        return false;
+                    }
+                    let pending = s.pending_write_since_ms.load(Ordering::Acquire);
+                    if pending != 0 {
+                        let elapsed = now_ms.saturating_sub(pending - 1);
+                        if elapsed >= write_ms {
+                            debug!(
+                                peer = %peer_addr,
+                                tls = is_tls,
+                                "resetting stalled HTTP/2 stream due to write_timeout"
+                            );
+                            s.finished.store(true, Ordering::Release);
+                            s.pending_write_since_ms.store(0, Ordering::Release);
+                            if let Some(handle) = s.abort_handle.get() {
+                                handle.abort();
+                            }
+                            return false;
+                        }
+                        let rem = write_ms.saturating_sub(elapsed).max(1);
+                        h2_next_wake_ms = Some(h2_next_wake_ms.map_or(rem, |cur| cur.min(rem)));
+                    }
+                    true
+                });
+                if streams.is_empty() {
+                    activity.has_h2_streams.store(false, Ordering::Release);
+                }
+            }
+        }
+
+        let mut wait_ms = if h1_pending != 0 {
+            let elapsed = now_ms.saturating_sub(h1_pending - 1);
+            write_ms.saturating_sub(elapsed).max(1)
+        } else if activity.in_flight.load(Ordering::Acquire) > 0 {
+            // Active response stream(s): wake within half a write_timeout so a newly stalled
+            // frame is caught promptly without per-frame Notify overhead on the hot path.
+            (write_ms / 2).max(1).min(idle_ms)
         } else {
-            idle_ms.saturating_sub(now_ms.saturating_sub(last_ms))
+            let last_ms = activity.last_activity_ms.load(Ordering::Acquire);
+            idle_ms.saturating_sub(now_ms.saturating_sub(last_ms)).max(1)
         };
-        let idle_sleep = tokio::time::sleep(Duration::from_millis(wait_ms.max(1)));
+        if let Some(h2_rem) = h2_next_wake_ms {
+            wait_ms = wait_ms.min(h2_rem);
+        }
+        let idle_sleep = tokio::time::sleep(Duration::from_millis(wait_ms));
 
         tokio::select! {
             res = conn.as_mut() => {
@@ -262,8 +587,9 @@ async fn serve_connection_bounded<I>(
             }
             _ = idle_sleep => {
                 if activity.in_flight.load(Ordering::Acquire) == 0 {
+                    let now_ms = activity.now_ms();
                     let latest = activity.last_activity_ms.load(Ordering::Acquire);
-                    if activity.now_ms().saturating_sub(latest) >= idle_ms {
+                    if now_ms.saturating_sub(latest) >= idle_ms {
                         debug!(peer = %peer_addr, tls = is_tls, "closing idle keep-alive connection");
                         conn.as_mut().graceful_shutdown();
                         let _ = tokio::time::timeout(IDLE_GRACEFUL_DRAIN_CAP, conn.as_mut()).await;
@@ -342,6 +668,9 @@ pub fn diff_restart_required_server_fields(
     }
     if old.idle_timeout != new.idle_timeout {
         changed.push("server.idle_timeout");
+    }
+    if old.write_timeout != new.write_timeout {
+        changed.push("server.write_timeout");
     }
     if old.tcp_nodelay != new.tcp_nodelay {
         changed.push("server.tcp_nodelay");
@@ -603,6 +932,7 @@ async fn serve_listener_inner(
         http2_keep_alive_interval: initial.config.server.http2_keep_alive_interval,
         http2_keep_alive_timeout: initial.config.server.http2_keep_alive_timeout,
         idle: initial.config.server.idle_timeout,
+        write: initial.config.server.write_timeout,
     };
     drop(initial);
 
@@ -734,4 +1064,80 @@ async fn serve_listener_inner(
 
     info!("axle gateway stopped cleanly");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn h2_pairing_degrades_permanently_on_leftover_tracker() {
+        static TEST_DISABLED_A: AtomicBool = AtomicBool::new(false);
+        let activity = Arc::new(ConnActivity::new_with_disable_flag(&TEST_DISABLED_A));
+
+        // First H2 request parks a tracker in PENDING_H2_STREAM
+        let g1 = activity.begin_request(true);
+        assert!(matches!(g1.tracker, StreamWriteTracker::H2(_)));
+        assert!(!TEST_DISABLED_A.load(Ordering::Acquire));
+
+        // Second H2 request arrives without execute() having consumed g1's tracker -> broken pairing
+        let g2 = activity.begin_request(true);
+        assert!(
+            TEST_DISABLED_A.load(Ordering::Acquire),
+            "leftover unconsumed tracker must permanently disable H2 per-stream resets"
+        );
+        assert!(matches!(g2.tracker, StreamWriteTracker::Disabled));
+
+        // Once degraded, marking pending write must NOT touch H1 marker or register H2 streams
+        g2.mark_pending_write();
+        assert_eq!(activity.h1_pending_write_since_ms.load(Ordering::Acquire), 0);
+        assert!(!activity.has_h2_streams.load(Ordering::Acquire));
+
+        // Subsequent H2 requests remain degraded and never register trackers
+        let g3 = activity.begin_request(true);
+        assert!(matches!(g3.tracker, StreamWriteTracker::Disabled));
+        assert!(activity.take_pending_h2_stream(true).is_none());
+
+        drop(g3);
+        drop(g2);
+        drop(g1);
+    }
+
+    #[test]
+    fn h2_pairing_degrades_permanently_when_executor_misses_tracker() {
+        static TEST_DISABLED_B: AtomicBool = AtomicBool::new(false);
+        let activity = Arc::new(ConnActivity::new_with_disable_flag(&TEST_DISABLED_B));
+
+        // Non-H2Stream executor call (e.g. HTTP/2 CONNECT upgrade task) must NOT trip safety net
+        assert!(activity.take_pending_h2_stream(false).is_none());
+        assert!(!TEST_DISABLED_B.load(Ordering::Acquire));
+
+        // Register a healthy stream first to verify degradation clears without aborting
+        let g1 = activity.begin_request(true);
+        let t1 = activity
+            .take_pending_h2_stream(true)
+            .expect("normal paired H2 stream must match");
+        activity.register_h2_stream(t1);
+        assert!(activity.has_h2_streams.load(Ordering::Acquire));
+
+        // H2Stream executor runs with no paired tracker in thread-local slot -> broken pairing
+        assert!(activity.take_pending_h2_stream(true).is_none());
+        assert!(
+            TEST_DISABLED_B.load(Ordering::Acquire),
+            "missing H2Stream tracker in executor must permanently disable per-stream resets"
+        );
+        assert!(
+            !activity.has_h2_streams.load(Ordering::Acquire),
+            "degradation must clear registered H2 streams without resetting them"
+        );
+
+        // Subsequent H2 request stays disabled
+        let g2 = activity.begin_request(true);
+        assert!(matches!(g2.tracker, StreamWriteTracker::Disabled));
+        g2.mark_pending_write();
+        assert_eq!(activity.h1_pending_write_since_ms.load(Ordering::Acquire), 0);
+
+        drop(g2);
+        drop(g1);
+    }
 }

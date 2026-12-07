@@ -138,6 +138,9 @@ pub struct ServerConfig {
     /// Idle timeout before closing keep-alive HTTP/1.1 or HTTP/2 connections with no active streams
     #[serde(default = "default_idle_timeout", with = "humantime_serde")]
     pub idle_timeout: Duration,
+    /// Timeout before hard-closing a connection whose client stops reading response frames
+    #[serde(default = "default_write_timeout", with = "humantime_serde")]
+    pub write_timeout: Duration,
     /// Maximum concurrent client TCP connections accepted by the server
     #[serde(default = "default_max_connections")]
     pub max_connections: usize,
@@ -172,6 +175,7 @@ impl Default for ServerConfig {
             http2_keep_alive_interval: default_http2_keep_alive_interval(),
             http2_keep_alive_timeout: default_http2_keep_alive_timeout(),
             idle_timeout: default_idle_timeout(),
+            write_timeout: default_write_timeout(),
             max_connections: default_max_connections(),
             cache_max_bytes: default_cache_max_bytes(),
             cache_total_max_bytes: default_cache_total_max_bytes(),
@@ -195,6 +199,9 @@ fn default_http2_keep_alive_timeout() -> Duration {
     Duration::from_secs(10)
 }
 fn default_idle_timeout() -> Duration {
+    Duration::from_secs(60)
+}
+fn default_write_timeout() -> Duration {
     Duration::from_secs(60)
 }
 fn default_max_connections() -> usize {
@@ -317,6 +324,14 @@ pub struct RateLimitConfig {
     /// "global" (shared across all callers) or "ip" (per client IP)
     #[serde(default)]
     pub strategy: RateLimitStrategy,
+    /// Multiplier applied to per_second and burst for the shared per-IP overflow bucket
+    /// when the per-IP table is saturated (default: 10, must be >= 1)
+    #[serde(default = "default_overflow_multiplier")]
+    pub overflow_multiplier: u32,
+}
+
+fn default_overflow_multiplier() -> u32 {
+    10
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
