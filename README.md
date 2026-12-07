@@ -176,3 +176,7 @@ Releases are triggered automatically by pushing a semver tag (`vX.Y.Z` or `vX.Y.
 The `Release` workflow verifies the tag matches `Cargo.toml` and `CHANGELOG.md`, runs the full CI suite, builds native `linux/amd64` and `linux/arm64` images with provenance and SBOM attestations, publishes the merged manifest list (`X.Y.Z`, `X.Y`, `X`, `sha-<short>`, plus `latest` for non-prereleases) to `ghcr.io/harismawan/axle`, signs the index digest keyless with Cosign, and creates a GitHub Release using the matching `CHANGELOG.md` section.
 
 > Note: When pushing the very first release to GHCR, GitHub may create the `ghcr.io/harismawan/axle` package with **private** visibility by default. Switch it to **public** once under Package Settings on GitHub so unauthenticated pulls work.
+
+## License
+
+Axle is licensed under the [MIT License](./LICENSE).
