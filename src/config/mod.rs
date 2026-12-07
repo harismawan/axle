@@ -459,9 +459,94 @@ pub struct AuthConfig {
     pub api_key: Option<ApiKeyAuthConfig>,
     #[serde(default)]
     pub jwt: Option<JwtAuthConfig>,
+    /// OAuth2 RFC 7662 token introspection (mutually exclusive with `jwt` on the same `auth` block)
+    #[serde(default)]
+    pub introspection: Option<IntrospectionAuthConfig>,
     /// Optional client certificate (mTLS) policy for this route/global auth block
     #[serde(default)]
     pub mtls: Option<MtlsAuthConfig>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IntrospectionClientAuth {
+    /// RFC 6749 §2.3.1 HTTP Basic authentication header
+    #[default]
+    Basic,
+    /// Client credentials sent as `client_id` / `client_secret` form parameters
+    Post,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct IntrospectionAuthConfig {
+    /// RFC 7662 token introspection endpoint URL (`http://` or `https://`)
+    pub url: String,
+    /// OAuth2 client identifier
+    pub client_id: String,
+    /// OAuth2 client secret (supports `${ENV}` interpolation; redacted from Debug output)
+    pub client_secret: String,
+    /// How client credentials are presented to the introspection endpoint: "basic" or "post"
+    #[serde(default)]
+    pub client_auth: IntrospectionClientAuth,
+    /// Optional RFC 7662 `token_type_hint` (e.g. "access_token", "refresh_token")
+    #[serde(default)]
+    pub token_type_hint: Option<String>,
+    /// Per-call HTTP timeout to the introspection endpoint (default: 3s)
+    #[serde(default = "default_introspection_timeout", with = "humantime_serde")]
+    pub timeout: Duration,
+    /// Maximum TTL for caching active token responses (never exceeds the token's `exp`; default: 60s)
+    #[serde(default = "default_introspection_cache_ttl", with = "humantime_serde")]
+    pub cache_ttl: Duration,
+    /// Maximum number of entries in the bounded SHA-256 keyed introspection cache (default: 10000)
+    #[serde(default = "default_introspection_cache_max_entries")]
+    pub cache_max_entries: usize,
+    /// TTL for caching inactive (`active: false`) token responses (default: 5s; 0s disables)
+    #[serde(
+        default = "default_introspection_negative_cache_ttl",
+        with = "humantime_serde"
+    )]
+    pub negative_cache_ttl: Duration,
+    /// Incoming request header carrying the token (default: "Authorization")
+    #[serde(default = "default_jwt_header")]
+    pub header: String,
+    /// Map of introspected claim name -> upstream HTTP header name
+    #[serde(default)]
+    pub propagate_claims: HashMap<String, String>,
+    /// Optional circuit breaker guarding the introspection IdP (defaults to max_errors: 5, timeout: 30s)
+    #[serde(default)]
+    pub circuit_breaker: Option<CircuitBreakerConfig>,
+}
+
+impl std::fmt::Debug for IntrospectionAuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IntrospectionAuthConfig")
+            .field("url", &self.url)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"<redacted>")
+            .field("client_auth", &self.client_auth)
+            .field("token_type_hint", &self.token_type_hint)
+            .field("timeout", &self.timeout)
+            .field("cache_ttl", &self.cache_ttl)
+            .field("cache_max_entries", &self.cache_max_entries)
+            .field("negative_cache_ttl", &self.negative_cache_ttl)
+            .field("header", &self.header)
+            .field("propagate_claims", &self.propagate_claims)
+            .field("circuit_breaker", &self.circuit_breaker)
+            .finish()
+    }
+}
+
+fn default_introspection_timeout() -> Duration {
+    Duration::from_secs(3)
+}
+fn default_introspection_cache_ttl() -> Duration {
+    Duration::from_secs(60)
+}
+fn default_introspection_cache_max_entries() -> usize {
+    10_000
+}
+fn default_introspection_negative_cache_ttl() -> Duration {
+    Duration::from_secs(5)
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

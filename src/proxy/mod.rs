@@ -950,6 +950,13 @@ async fn dispatch_request(
                     }
                     return (resp, matched_ep);
                 }
+                Err(AuthError::ServiceUnavailable(reason)) => {
+                    state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+                    return (
+                        error_json(StatusCode::SERVICE_UNAVAILABLE, reason),
+                        matched_ep,
+                    );
+                }
             }
         } else {
             SmallVec::new()

@@ -1,18 +1,26 @@
 use crate::config::{
-    ApiKeyAuthConfig, AuthConfig, AuthorizationConfig, ConfigError, JwtAuthConfig, MtlsAuthConfig,
+    ApiKeyAuthConfig, AuthConfig, AuthorizationConfig, CircuitBreakerConfig, ConfigError,
+    IntrospectionAuthConfig, IntrospectionClientAuth, JwtAuthConfig, MtlsAuthConfig,
 };
+use crate::middleware::circuit_breaker::CircuitBreaker;
 use crate::proxy::aggregate::{read_limited_body, BodyReadError};
 use crate::proxy::client::{UpstreamBody, UpstreamClient};
 use arc_swap::ArcSwap;
-use http::header::{HeaderMap, HeaderName, HeaderValue};
-use http::{Method, Request};
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
+use bytes::Bytes;
+use dashmap::DashMap;
+use http::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use http::{Method, Request, StatusCode};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
+use parking_lot::Mutex as SyncMutex;
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::{watch, Mutex};
 use tracing::warn;
 
 #[derive(Debug, Clone)]
@@ -22,6 +30,7 @@ pub enum AuthError {
         message: &'static str,
         www_authenticate: Option<HeaderValue>,
     },
+    ServiceUnavailable(&'static str),
 }
 
 /// Pre-compiled per-route scope and role authorization policy evaluated against token claims.
@@ -279,9 +288,443 @@ impl CompiledMtls {
     }
 }
 
+const MAX_INTROSPECTION_BODY_BYTES: usize = 1024 * 1024;
+const DEFAULT_INTROSPECTION_CB_MAX_ERRORS: u32 = 5;
+const DEFAULT_INTROSPECTION_CB_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn form_urlencode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out
+}
+
+#[derive(Clone)]
+enum IntrospectionOutcome {
+    Active(Arc<serde_json::Map<String, Value>>),
+    Inactive,
+    Unavailable(&'static str),
+}
+
+struct IntrospectionCacheEntry {
+    active: bool,
+    claims: Arc<serde_json::Map<String, Value>>,
+    expires_at: Instant,
+}
+
+struct InFlightCleanup<'a> {
+    map: &'a DashMap<[u8; 32], watch::Receiver<Option<IntrospectionOutcome>>>,
+    key: [u8; 32],
+    disarmed: bool,
+}
+
+impl<'a> InFlightCleanup<'a> {
+    fn remove_now(&mut self) {
+        if !self.disarmed {
+            self.disarmed = true;
+            self.map.remove(&self.key);
+        }
+    }
+}
+
+impl Drop for InFlightCleanup<'_> {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.map.remove(&self.key);
+        }
+    }
+}
+
+/// Bounded SHA-256 keyed cache, singleflight coalescer, and circuit breaker for
+/// RFC 7662 OAuth2 token introspection. Raw tokens are never stored or logged.
+pub struct IntrospectionCache {
+    max_entries: usize,
+    entries: DashMap<[u8; 32], IntrospectionCacheEntry>,
+    eviction_order: SyncMutex<VecDeque<[u8; 32]>>,
+    in_flight: DashMap<[u8; 32], watch::Receiver<Option<IntrospectionOutcome>>>,
+    circuit_breaker: CircuitBreaker,
+}
+
+impl IntrospectionCache {
+    pub fn new(max_entries: usize, cb_cfg: Option<&CircuitBreakerConfig>) -> Self {
+        let cb = match cb_cfg {
+            Some(c) => CircuitBreaker::from_config(c),
+            None => CircuitBreaker::from_config(&CircuitBreakerConfig {
+                max_errors: DEFAULT_INTROSPECTION_CB_MAX_ERRORS,
+                timeout: DEFAULT_INTROSPECTION_CB_TIMEOUT,
+            }),
+        };
+        Self {
+            max_entries: max_entries.max(1),
+            entries: DashMap::with_capacity(max_entries.min(1024)),
+            eviction_order: SyncMutex::new(VecDeque::with_capacity(max_entries.min(1024))),
+            in_flight: DashMap::with_capacity(64),
+            circuit_breaker: cb,
+        }
+    }
+
+    fn insert(&self, key: [u8; 32], entry: IntrospectionCacheEntry) {
+        let already_present = self.entries.contains_key(&key);
+        if !already_present {
+            let mut order = self.eviction_order.lock();
+            while self.entries.len() >= self.max_entries {
+                if let Some(oldest) = order.pop_front() {
+                    self.entries.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            order.push_back(key);
+        }
+        self.entries.insert(key, entry);
+    }
+}
+
+struct CompiledIntrospection {
+    url: http::Uri,
+    url_str: String,
+    header: HeaderName,
+    basic_auth_header: Option<HeaderValue>,
+    post_credentials_suffix: Option<String>,
+    token_type_hint_suffix: Option<String>,
+    timeout: Duration,
+    cache_ttl: Duration,
+    negative_cache_ttl: Duration,
+    propagate_claims: Vec<(String, HeaderName)>,
+    cache: Arc<IntrospectionCache>,
+}
+
+impl CompiledIntrospection {
+    fn compile(
+        cfg: &IntrospectionAuthConfig,
+        cache: Arc<IntrospectionCache>,
+    ) -> Result<Self, ConfigError> {
+        let url = cfg.url.parse::<http::Uri>().map_err(|e| {
+            ConfigError::Compile(format!("invalid introspection url '{}': {e}", cfg.url))
+        })?;
+        let header = HeaderName::from_bytes(cfg.header.as_bytes())
+            .map_err(|e| ConfigError::Compile(format!("invalid introspection header: {e}")))?;
+
+        let (basic_auth_header, post_credentials_suffix) = match cfg.client_auth {
+            IntrospectionClientAuth::Basic => {
+                let raw = format!(
+                    "{}:{}",
+                    form_urlencode(&cfg.client_id),
+                    form_urlencode(&cfg.client_secret)
+                );
+                let encoded = BASE64_STANDARD.encode(raw.as_bytes());
+                let hv = HeaderValue::from_str(&format!("Basic {encoded}")).map_err(|e| {
+                    ConfigError::Compile(format!("invalid introspection Basic auth header: {e}"))
+                })?;
+                (Some(hv), None)
+            }
+            IntrospectionClientAuth::Post => {
+                let suffix = format!(
+                    "&client_id={}&client_secret={}",
+                    form_urlencode(&cfg.client_id),
+                    form_urlencode(&cfg.client_secret)
+                );
+                (None, Some(suffix))
+            }
+        };
+
+        let token_type_hint_suffix = cfg
+            .token_type_hint
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|h| format!("&token_type_hint={}", form_urlencode(h)));
+
+        let mut propagate_claims = Vec::with_capacity(cfg.propagate_claims.len());
+        for (claim, hdr) in &cfg.propagate_claims {
+            let hn = HeaderName::from_bytes(hdr.as_bytes()).map_err(|e| {
+                ConfigError::Compile(format!("invalid propagate_claims header '{hdr}': {e}"))
+            })?;
+            propagate_claims.push((claim.clone(), hn));
+        }
+
+        Ok(Self {
+            url,
+            url_str: cfg.url.clone(),
+            header,
+            basic_auth_header,
+            post_credentials_suffix,
+            token_type_hint_suffix,
+            timeout: cfg.timeout,
+            cache_ttl: cfg.cache_ttl,
+            negative_cache_ttl: cfg.negative_cache_ttl,
+            propagate_claims,
+            cache,
+        })
+    }
+
+    async fn introspect(
+        &self,
+        token: &str,
+        client: &UpstreamClient,
+    ) -> Result<Arc<serde_json::Map<String, Value>>, AuthError> {
+        let key: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+
+        loop {
+            // 1. Fast lock-free cache lookup
+            let now = Instant::now();
+            if let Some(entry) = self.cache.entries.get(&key) {
+                if now < entry.expires_at {
+                    return if entry.active {
+                        Ok(Arc::clone(&entry.claims))
+                    } else {
+                        Err(AuthError::Unauthorized("inactive token"))
+                    };
+                }
+            }
+            self.cache
+                .entries
+                .remove_if(&key, |_, e| now >= e.expires_at);
+
+            // 2. Singleflight coalescing: only one task performs the IdP call per token hash
+            let leader_tx = {
+                use dashmap::mapref::entry::Entry;
+                match self.cache.in_flight.entry(key) {
+                    Entry::Occupied(occ) => {
+                        let mut rx = occ.get().clone();
+                        drop(occ);
+                        if rx.wait_for(|v| v.is_some()).await.is_ok() {
+                            if let Some(outcome) = rx.borrow().clone() {
+                                return match outcome {
+                                    IntrospectionOutcome::Active(claims) => Ok(claims),
+                                    IntrospectionOutcome::Inactive => {
+                                        Err(AuthError::Unauthorized("inactive token"))
+                                    }
+                                    IntrospectionOutcome::Unavailable(msg) => {
+                                        Err(AuthError::ServiceUnavailable(msg))
+                                    }
+                                };
+                            }
+                        }
+                        // Leader was cancelled before publishing; loop and retry cleanly
+                        continue;
+                    }
+                    Entry::Vacant(vac) => {
+                        let (tx, rx) = watch::channel(None);
+                        vac.insert(rx);
+                        tx
+                    }
+                }
+            };
+
+            let mut cleanup = InFlightCleanup {
+                map: &self.cache.in_flight,
+                key,
+                disarmed: false,
+            };
+
+            let outcome = self.call_idp(token, client).await;
+
+            // Cache active / inactive outcomes (never cache 503 outage errors)
+            match &outcome {
+                IntrospectionOutcome::Active(claims) => {
+                    let mut ttl = self.cache_ttl;
+                    if let Some(exp_secs) = claims.get("exp").and_then(|v| v.as_f64()) {
+                        let now_unix = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs_f64();
+                        if exp_secs <= now_unix {
+                            cleanup.remove_now();
+                            let _ = leader_tx.send(Some(IntrospectionOutcome::Inactive));
+                            return Err(AuthError::Unauthorized("expired token"));
+                        }
+                        let remaining = Duration::from_secs_f64((exp_secs - now_unix).max(0.0));
+                        ttl = ttl.min(remaining);
+                    }
+                    if !ttl.is_zero() {
+                        self.cache.insert(
+                            key,
+                            IntrospectionCacheEntry {
+                                active: true,
+                                claims: Arc::clone(claims),
+                                expires_at: Instant::now() + ttl,
+                            },
+                        );
+                    }
+                }
+                IntrospectionOutcome::Inactive => {
+                    if !self.negative_cache_ttl.is_zero() {
+                        self.cache.insert(
+                            key,
+                            IntrospectionCacheEntry {
+                                active: false,
+                                claims: Arc::new(serde_json::Map::new()),
+                                expires_at: Instant::now() + self.negative_cache_ttl,
+                            },
+                        );
+                    }
+                }
+                IntrospectionOutcome::Unavailable(_) => {}
+            }
+
+            cleanup.remove_now();
+            let _ = leader_tx.send(Some(outcome.clone()));
+
+            return match outcome {
+                IntrospectionOutcome::Active(claims) => Ok(claims),
+                IntrospectionOutcome::Inactive => Err(AuthError::Unauthorized("inactive token")),
+                IntrospectionOutcome::Unavailable(msg) => Err(AuthError::ServiceUnavailable(msg)),
+            };
+        }
+    }
+
+    async fn call_idp(&self, token: &str, client: &UpstreamClient) -> IntrospectionOutcome {
+        let Some(permit) = self.cache.circuit_breaker.acquire() else {
+            warn!(
+                url = %self.url_str,
+                "token introspection circuit breaker is open; failing closed with 503"
+            );
+            return IntrospectionOutcome::Unavailable("token introspection service unavailable");
+        };
+
+        let mut form = String::with_capacity(token.len() + 64);
+        form.push_str("token=");
+        form.push_str(&form_urlencode(token));
+        if let Some(hint) = &self.token_type_hint_suffix {
+            form.push_str(hint);
+        }
+        if let Some(creds) = &self.post_credentials_suffix {
+            form.push_str(creds);
+        }
+
+        let mut req_builder = Request::builder()
+            .method(Method::POST)
+            .uri(self.url.clone())
+            .header(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/x-www-form-urlencoded"),
+            )
+            .header(ACCEPT, HeaderValue::from_static("application/json"));
+        if let Some(basic) = &self.basic_auth_header {
+            req_builder = req_builder.header(AUTHORIZATION, basic.clone());
+        }
+        let Ok(req) = req_builder.body(UpstreamBody::full(Bytes::from(form))) else {
+            permit.record_failure();
+            return IntrospectionOutcome::Unavailable("token introspection request build failed");
+        };
+
+        let resp = match tokio::time::timeout(self.timeout, client.request(req)).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => {
+                permit.record_failure();
+                warn!(
+                    url = %self.url_str,
+                    "token introspection request failed; failing closed with 503"
+                );
+                return IntrospectionOutcome::Unavailable(
+                    "token introspection service unavailable",
+                );
+            }
+            Err(_) => {
+                permit.record_failure();
+                warn!(
+                    url = %self.url_str,
+                    "token introspection request timed out; failing closed with 503"
+                );
+                return IntrospectionOutcome::Unavailable("token introspection service timed out");
+            }
+        };
+
+        if resp.status() != StatusCode::OK {
+            permit.record_failure();
+            warn!(
+                url = %self.url_str,
+                status = resp.status().as_u16(),
+                "token introspection returned non-200 status; failing closed with 503"
+            );
+            return IntrospectionOutcome::Unavailable("token introspection service unavailable");
+        }
+
+        let body = match tokio::time::timeout(
+            self.timeout,
+            read_limited_body(resp.into_body(), MAX_INTROSPECTION_BODY_BYTES),
+        )
+        .await
+        {
+            Ok(Ok(b)) => b,
+            Ok(Err(BodyReadError::TooLarge)) => {
+                permit.record_failure();
+                warn!(
+                    url = %self.url_str,
+                    "token introspection response exceeded 1 MiB limit; failing closed with 503"
+                );
+                return IntrospectionOutcome::Unavailable(
+                    "token introspection service unavailable",
+                );
+            }
+            Ok(Err(BodyReadError::Io(_))) | Err(_) => {
+                permit.record_failure();
+                warn!(
+                    url = %self.url_str,
+                    "token introspection response read failed; failing closed with 503"
+                );
+                return IntrospectionOutcome::Unavailable(
+                    "token introspection service unavailable",
+                );
+            }
+        };
+
+        let parsed: serde_json::Map<String, Value> = match serde_json::from_slice(&body) {
+            Ok(m) => m,
+            Err(_) => {
+                permit.record_failure();
+                warn!(
+                    url = %self.url_str,
+                    "token introspection returned invalid JSON; failing closed with 503"
+                );
+                return IntrospectionOutcome::Unavailable(
+                    "token introspection service unavailable",
+                );
+            }
+        };
+
+        let Some(active) = parsed.get("active").and_then(Value::as_bool) else {
+            permit.record_failure();
+            warn!(
+                url = %self.url_str,
+                "token introspection response missing boolean 'active' field; failing closed with 503"
+            );
+            return IntrospectionOutcome::Unavailable("token introspection service unavailable");
+        };
+
+        permit.record_success();
+
+        if !active {
+            return IntrospectionOutcome::Inactive;
+        }
+
+        if let Some(exp_secs) = parsed.get("exp").and_then(Value::as_f64) {
+            let now_unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs_f64();
+            if exp_secs <= now_unix {
+                return IntrospectionOutcome::Inactive;
+            }
+        }
+
+        IntrospectionOutcome::Active(Arc::new(parsed))
+    }
+}
+
 pub struct CompiledAuth {
     api_key: Option<CompiledApiKey>,
     jwt: Option<CompiledJwt>,
+    introspection: Option<CompiledIntrospection>,
     mtls: Option<CompiledMtls>,
     propagated_header_names: Vec<HeaderName>,
 }
@@ -512,14 +955,58 @@ struct EmptyClaims {}
 
 impl CompiledAuth {
     pub fn compile(cfg: &AuthConfig) -> Result<Self, ConfigError> {
-        Self::compile_with_jwks(cfg, &mut |url, interval| {
-            Arc::new(JwksCache::new(url.to_string(), interval))
-        })
+        Self::compile_with_providers(
+            cfg,
+            &mut |url, interval| Arc::new(JwksCache::new(url.to_string(), interval)),
+            &mut |intro| {
+                Arc::new(IntrospectionCache::new(
+                    intro.cache_max_entries,
+                    intro.circuit_breaker.as_ref(),
+                ))
+            },
+        )
     }
 
     pub fn compile_with_jwks(
         cfg: &AuthConfig,
         jwks_provider: &mut dyn FnMut(&str, Duration) -> Arc<JwksCache>,
+    ) -> Result<Self, ConfigError> {
+        Self::compile_with_providers(cfg, jwks_provider, &mut |intro| {
+            Arc::new(IntrospectionCache::new(
+                intro.cache_max_entries,
+                intro.circuit_breaker.as_ref(),
+            ))
+        })
+    }
+
+    pub fn compile_with_caches(
+        cfg: &AuthConfig,
+        jwks_cache: Option<Arc<JwksCache>>,
+        introspection_cache: Option<Arc<IntrospectionCache>>,
+    ) -> Result<Self, ConfigError> {
+        let mut jwks = jwks_cache;
+        let mut intro_c = introspection_cache;
+        Self::compile_with_providers(
+            cfg,
+            &mut |url, interval| {
+                jwks.take()
+                    .unwrap_or_else(|| Arc::new(JwksCache::new(url.to_string(), interval)))
+            },
+            &mut |intro| {
+                intro_c.take().unwrap_or_else(|| {
+                    Arc::new(IntrospectionCache::new(
+                        intro.cache_max_entries,
+                        intro.circuit_breaker.as_ref(),
+                    ))
+                })
+            },
+        )
+    }
+
+    pub fn compile_with_providers(
+        cfg: &AuthConfig,
+        jwks_provider: &mut dyn FnMut(&str, Duration) -> Arc<JwksCache>,
+        introspection_provider: &mut dyn FnMut(&IntrospectionAuthConfig) -> Arc<IntrospectionCache>,
     ) -> Result<Self, ConfigError> {
         let api_key = match &cfg.api_key {
             Some(ak) => Some(CompiledApiKey::compile(ak)?),
@@ -529,14 +1016,29 @@ impl CompiledAuth {
             Some(j) => Some(CompiledJwt::compile_with_jwks(j, jwks_provider)?),
             None => None,
         };
+        let introspection = match &cfg.introspection {
+            Some(intro) => {
+                let cache = introspection_provider(intro);
+                Some(CompiledIntrospection::compile(intro, cache)?)
+            }
+            None => None,
+        };
         let mtls = cfg.mtls.as_ref().map(CompiledMtls::compile);
-        let propagated_header_names = jwt
+        let mut propagated_header_names: Vec<HeaderName> = jwt
             .as_ref()
             .map(|j| j.propagate_claims.iter().map(|(_, h)| h.clone()).collect())
             .unwrap_or_default();
+        if let Some(intro) = &introspection {
+            for (_, h) in &intro.propagate_claims {
+                if !propagated_header_names.contains(h) {
+                    propagated_header_names.push(h.clone());
+                }
+            }
+        }
         Ok(Self {
             api_key,
             jwt,
+            introspection,
             mtls,
             propagated_header_names,
         })
@@ -569,6 +1071,7 @@ impl CompiledAuth {
             .map_err(|e| match e {
                 AuthError::Unauthorized(msg) => msg,
                 AuthError::Forbidden { message, .. } => message,
+                AuthError::ServiceUnavailable(msg) => msg,
             })
     }
 
@@ -648,6 +1151,41 @@ impl CompiledAuth {
                         if let Ok(hv) = hv_res {
                             propagated.push((target_header.clone(), hv));
                         }
+                    }
+                }
+            }
+        }
+
+        if let Some(intro) = &self.introspection {
+            let raw = headers
+                .get(&intro.header)
+                .and_then(|v| v.to_str().ok())
+                .ok_or(AuthError::Unauthorized("missing authorization token"))?;
+
+            let token = raw
+                .strip_prefix("Bearer ")
+                .or_else(|| raw.strip_prefix("bearer "))
+                .unwrap_or(raw)
+                .trim();
+
+            if token.is_empty() {
+                return Err(AuthError::Unauthorized("empty bearer token"));
+            }
+
+            let claims = intro.introspect(token, client).await?;
+
+            if let Some(policy) = authz {
+                policy.evaluate(&claims)?;
+            }
+
+            for (claim_key, target_header) in &intro.propagate_claims {
+                if let Some(claim_val) = claims.get(claim_key) {
+                    let hv_res = match claim_val {
+                        Value::String(s) => HeaderValue::from_str(s),
+                        other => HeaderValue::from_str(&other.to_string()),
+                    };
+                    if let Ok(hv) = hv_res {
+                        propagated.push((target_header.clone(), hv));
                     }
                 }
             }
@@ -763,6 +1301,7 @@ mod tests {
         let cfg = AuthConfig {
             disabled: false,
             api_key: None,
+            introspection: None,
             mtls: None,
             jwt: Some(JwtAuthConfig {
                 secret: Some(secret.to_string()),

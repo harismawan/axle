@@ -304,10 +304,11 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
                 Some(a) => Some(a),
                 None => cfg.auth.as_ref().filter(|a| !a.disabled),
             };
-            let has_claims_auth = effective_auth.is_some_and(|a| a.jwt.is_some());
+            let has_claims_auth =
+                effective_auth.is_some_and(|a| a.jwt.is_some() || a.introspection.is_some());
             if !has_claims_auth {
                 errors.push(format!(
-                    "{prefix}.authorization requires effective 'jwt' authentication (endpoint or global)"
+                    "{prefix}.authorization requires effective 'jwt' or 'introspection' authentication (endpoint or global)"
                 ));
             }
             if authz.scopes_all.is_empty()
@@ -727,9 +728,18 @@ fn validate_auth(
     if auth.disabled {
         return;
     }
-    if auth.api_key.is_none() && auth.jwt.is_none() && auth.mtls.is_none() {
+    if auth.api_key.is_none()
+        && auth.jwt.is_none()
+        && auth.introspection.is_none()
+        && auth.mtls.is_none()
+    {
         errors.push(format!(
-            "{prefix}: must configure at least one of 'api_key', 'jwt', or 'mtls'"
+            "{prefix}: must configure at least one of 'api_key', 'jwt', 'introspection', or 'mtls'"
+        ));
+    }
+    if auth.jwt.is_some() && auth.introspection.is_some() {
+        errors.push(format!(
+            "{prefix}: 'jwt' and 'introspection' are mutually exclusive on the same auth block"
         ));
     }
     if let Some(mtls) = &auth.mtls {
@@ -825,6 +835,65 @@ fn validate_auth(
             if HeaderName::from_bytes(hdr.as_bytes()).is_err() {
                 errors.push(format!(
                     "{prefix}.jwt.propagate_claims contains invalid header name '{hdr}'"
+                ));
+            }
+        }
+    }
+    if let Some(intro) = &auth.introspection {
+        if !intro.url.starts_with("http://") && !intro.url.starts_with("https://") {
+            errors.push(format!(
+                "{prefix}.introspection.url '{}' must start with http:// or https://",
+                intro.url
+            ));
+        } else if intro.url.parse::<Uri>().is_err() {
+            errors.push(format!(
+                "{prefix}.introspection.url '{}' is not a valid URI",
+                intro.url
+            ));
+        }
+        if intro.client_id.trim().is_empty() {
+            errors.push(format!(
+                "{prefix}.introspection.client_id must not be empty"
+            ));
+        }
+        if intro.client_secret.trim().is_empty() {
+            errors.push(format!(
+                "{prefix}.introspection.client_secret must not be empty"
+            ));
+        }
+        if intro.timeout.is_zero() {
+            errors.push(format!("{prefix}.introspection.timeout must be > 0"));
+        }
+        if intro.cache_ttl.is_zero() {
+            errors.push(format!("{prefix}.introspection.cache_ttl must be > 0"));
+        }
+        if intro.cache_max_entries == 0 {
+            errors.push(format!(
+                "{prefix}.introspection.cache_max_entries must be >= 1"
+            ));
+        }
+        if HeaderName::from_bytes(intro.header.as_bytes()).is_err() {
+            errors.push(format!(
+                "{prefix}.introspection.header '{}' is not a valid header name",
+                intro.header
+            ));
+        }
+        for hdr in intro.propagate_claims.values() {
+            if HeaderName::from_bytes(hdr.as_bytes()).is_err() {
+                errors.push(format!(
+                    "{prefix}.introspection.propagate_claims contains invalid header name '{hdr}'"
+                ));
+            }
+        }
+        if let Some(cb) = &intro.circuit_breaker {
+            if cb.max_errors == 0 {
+                errors.push(format!(
+                    "{prefix}.introspection.circuit_breaker.max_errors must be >= 1"
+                ));
+            }
+            if cb.timeout.is_zero() {
+                errors.push(format!(
+                    "{prefix}.introspection.circuit_breaker.timeout must be > 0"
                 ));
             }
         }
@@ -1526,5 +1595,59 @@ endpoints:
         let authz = cfg.endpoints[0].authorization.as_ref().unwrap();
         assert_eq!(authz.roles_claim, "realm_access.roles");
         assert_eq!(authz.scope_claim, "scope");
+    }
+
+    #[test]
+    fn validates_introspection_config_and_mutual_exclusion() {
+        let yaml_both = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+auth:
+  jwt:
+    secret: "0123456789abcdef0123456789abcdef"
+  introspection:
+    url: "https://idp.example.com/introspect"
+    client_id: "gw"
+    client_secret: "secret"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_both)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("mutually exclusive"), "got: {err}");
+
+        let yaml_ok = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+auth:
+  introspection:
+    url: "http://127.0.0.1:9999/introspect"
+    client_id: "axle-gw"
+    client_secret: "top-secret"
+    client_auth: "post"
+    token_type_hint: "access_token"
+    timeout: "2s"
+    cache_ttl: "30s"
+    cache_max_entries: 500
+    negative_cache_ttl: "3s"
+endpoints:
+  - path: "/a"
+    authorization:
+      scopes_all: ["api:read"]
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let cfg = GatewayConfig::from_yaml_str(yaml_ok).unwrap();
+        let intro = cfg.auth.unwrap().introspection.unwrap();
+        assert_eq!(intro.cache_max_entries, 500);
+        // Debug representation must never leak client_secret
+        assert!(!format!("{intro:?}").contains("top-secret"));
     }
 }

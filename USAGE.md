@@ -83,7 +83,7 @@ kill -HUP $(pidof axle)
 - **Selective state preservation**: Unchanged runtime state is carried over across reload by fingerprinting each owning component's effective config, and only changed components are reset (logged at `INFO`):
   - **Global & per-endpoint rate limiters**: reused when `(per_second, burst, strategy, overflow_multiplier)` is unchanged (for per-endpoint limiters, also keyed by `(method, path)`). Endpoints inheriting the global rate limiter continue sharing the reused global `Arc<RateLimiter>`.
   - **Circuit breakers**: reused per `(method, path, backend_index)` when `(hosts, discovery, url_pattern, max_errors, timeout)` is unchanged.
-  - **JWKS caches**: reused per `(jwks_url, jwks_refresh_interval)` across global and per-endpoint auth blocks.
+  - **JWKS & introspection caches**: JWKS caches are reused per `(jwks_url, jwks_refresh_interval)`; OAuth2 introspection caches (and their IdP circuit breakers) are reused when `(url, client_id, client_secret, client_auth, token_type_hint, cache_ttl, cache_max_entries, negative_cache_ttl, circuit_breaker)` is unchanged.
   - **Host health / outlier / discovery pools**: reused per `(method, path, backend_index)` when `(hosts, url_pattern, discovery, health_check, outlier_detection)` is unchanged. Background probe and DNS-discovery tasks attached to a reused pool are carried over when their probe client and `Host` override are also unchanged so at most one set of tasks runs per live pool; tasks for removed or replaced pools abort when the old state drops.
   - **Response caches & global cache budget**: the shared `GlobalCacheBudget` is reused when `server.cache_total_max_bytes` is unchanged (dropped endpoint caches release their bytes on `Drop`). An endpoint's `ResponseCache` is reused only when its entire effective config (backends, transforms, filters, headers, compression, auth, `cache_ttl`, `cache_max_bytes`) is identical, so stale responses can never be served under modified transforms.
   - **Upstream HTTP/HTTPS/h2c clients & connection pools**: default pools are reused when `(pool_max_idle_per_host, pool_idle_timeout, tcp_nodelay, timeout)` is unchanged; per-backend custom TLS clients are reused when pool settings, `backends[].tls`, `http2_only`, and on-disk CA/client cert file timestamps and sizes are unchanged.
@@ -325,13 +325,14 @@ Rate-limited requests receive `429 Too Many Requests` and increment `axle_rate_l
 
 ## 8. `auth`
 
-Can be set globally at the YAML root or overridden/disabled per endpoint. When multiple methods (`api_key`, `jwt`, `mtls`) are configured in the same `auth` block, **all** configured methods must succeed.
+Can be set globally at the YAML root or overridden/disabled per endpoint. When multiple methods (`api_key`, `jwt` or `introspection`, `mtls`) are configured in the same `auth` block, **all** configured methods must succeed. `jwt` and `introspection` are mutually exclusive on the same `auth` block.
 
 ```yaml
 auth:
   disabled: false
   api_key: ...
-  jwt: ...
+  jwt: ...           # mutually exclusive with introspection
+  introspection: ... # mutually exclusive with jwt
   mtls: ...
 ```
 
@@ -339,10 +340,11 @@ auth:
 | --- | --- | --- | --- |
 | `disabled` | `bool` | `false` | Set `true` at the endpoint level to disable global authentication (e.g. `/login` or `/public/*`). |
 | `api_key` | `ApiKeyAuthConfig` | `null` | Static API key header validation. |
-| `jwt` | `JwtAuthConfig` | `null` | Stateless JWT validation (static secret/PEM or dynamic JWKS) and claim propagation. |
+| `jwt` | `JwtAuthConfig` | `null` | Stateless JWT validation (static secret/PEM or dynamic JWKS) and claim propagation. Mutually exclusive with `introspection`. |
+| `introspection` | `IntrospectionAuthConfig` | `null` | OAuth2 RFC 7662 token introspection with SHA-256 keyed bounded caching, singleflight miss coalescing, and IdP circuit breaker. Mutually exclusive with `jwt`. |
 | `mtls` | `MtlsAuthConfig` | `null` | Client certificate requirement and Subject/SAN allowlist (requires `server.tls.client_auth` in `optional` or `required` mode). |
 
-Failed `api_key` / `jwt` authentication returns `401 Unauthorized`; failed `mtls` checks (missing certificate or disallowed Subject/SAN) return `403 Forbidden`. Both increment `axle_auth_rejected_total`.
+Failed `api_key`, `jwt`, or `introspection` (`active: false`) authentication returns `401 Unauthorized`; failed `mtls` checks return `403 Forbidden`; an unreachable, timed-out, or failing introspection IdP fails closed with `503 Service Unavailable`. All rejections increment `axle_auth_rejected_total`.
 
 ### 8.3 `auth.mtls`
 
@@ -422,6 +424,51 @@ auth:
 | `audience` | `string[]` | `null` | When set, validates that the `aud` claim matches one of the listed values. |
 | `propagate_claims` | `map<string, string>` | `{}` | Map of `jwt_claim: Upstream-Header-Name` forwarding verified claim values to backends (e.g. `sub: X-User-Id`). |
 
+### 8.4 `auth.introspection` (OAuth2 RFC 7662)
+
+Validates opaque or JWT bearer tokens against an OAuth2 RFC 7662 introspection endpoint. Returned JSON claims feed both `propagate_claims` and per-route `endpoints[].authorization`. Mutually exclusive with `auth.jwt` on the same `auth` block.
+
+```yaml
+auth:
+  introspection:
+    url: "https://idp.example.com/oauth2/introspect"
+    client_id: "${INTROSPECT_CLIENT_ID}"
+    client_secret: "${INTROSPECT_CLIENT_SECRET}"
+    client_auth: "basic" # "basic" | "post"
+    token_type_hint: "access_token"
+    timeout: "3s"
+    cache_ttl: "60s"
+    cache_max_entries: 10000
+    negative_cache_ttl: "5s"
+    header: "Authorization"
+    propagate_claims:
+      sub: "X-User-Id"
+      scope: "X-Token-Scope"
+    circuit_breaker:
+      max_errors: 5
+      timeout: "30s"
+```
+
+| Field | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `url` | `string` | **Yes** | — | RFC 7662 introspection endpoint URL (`http://` or `https://`). |
+| `client_id` | `string` | **Yes** | — | OAuth2 client identifier. Must be non-empty. |
+| `client_secret` | `string` | **Yes** | — | OAuth2 client secret (supports `${ENV}` interpolation; redacted from debug output and never logged). Must be non-empty. |
+| `client_auth` | `"basic" \| "post"` | No | `"basic"` | Presents credentials via RFC 6749 HTTP Basic `Authorization` header (`basic`) or `client_id`/`client_secret` form fields (`post`). |
+| `token_type_hint` | `string` | No | `null` | Optional RFC 7662 `token_type_hint` form parameter (e.g. `"access_token"`). |
+| `timeout` | `duration` | No | `"3s"` | Per-request timeout for calling the introspection IdP. Must be `> 0`. |
+| `cache_ttl` | `duration` | No | `"60s"` | Maximum cache duration for `active: true` responses. Effective TTL is strictly bounded by `min(cache_ttl, exp - now)` so cached entries never outlive the token's `exp`. Must be `> 0`. |
+| `cache_max_entries` | `usize` | No | `10000` | Maximum number of SHA-256 keyed cache entries (FIFO eviction when full). Must be `>= 1`. |
+| `negative_cache_ttl` | `duration` | No | `"5s"` | Cache duration for `active: false` responses (`0s` disables negative caching). |
+| `header` | `string` | No | `"Authorization"` | Incoming request header carrying the token (strips `Bearer ` / `bearer ` prefix). |
+| `propagate_claims` | `map<string, string>` | No | `{}` | Map of introspected JSON claim name -> upstream HTTP header name (client-supplied copies are always stripped). |
+| `circuit_breaker` | `CircuitBreakerConfig` | No | `max_errors: 5`, `timeout: 30s` | Circuit breaker guarding the IdP. |
+
+Security & resilience notes:
+- **Fail-closed on IdP outages**: If the IdP is unreachable, times out, returns non-`200`, exceeds the 1 MiB response cap, returns invalid JSON, or the circuit breaker is open, Axle always fails closed with `503 Service Unavailable` (never fails open).
+- **Singleflight coalescing**: Concurrent cache misses for the same token hash coalesce into a single IdP call.
+- **No secret/token storage or logging**: Cache keys are SHA-256 digests of the raw token; tokens and `client_secret` are never written to logs.
+
 ---
 
 ## 9. `endpoints[]`
@@ -473,7 +520,7 @@ endpoints:
 | `scope_claim` | `string` | No | `"scope"` | Dot-separated claim path containing scopes (space-delimited string or JSON array). When set to the default `"scope"` and `"scope"` is absent, Axle also checks `"scp"`. |
 
 Behavior notes:
-- Validation requires that at least one of `scopes_all`, `scopes_any`, `roles_all`, or `roles_any` is non-empty and that effective auth on the endpoint (endpoint override or inherited global) has `jwt` configured (not `disabled: true`).
+- Validation requires that at least one of `scopes_all`, `scopes_any`, `roles_all`, or `roles_any` is non-empty and that effective auth on the endpoint (endpoint override or inherited global) has `jwt` or `introspection` configured (not `disabled: true`).
 - Missing or invalid tokens return `401 Unauthorized`. Valid tokens failing scope checks return `403 Forbidden` with `WWW-Authenticate: Bearer error="insufficient_scope", scope="..."`; valid tokens failing role checks return `403 Forbidden`.
 
 ### 9.2 Global-to-Endpoint Inheritance & Override Rules

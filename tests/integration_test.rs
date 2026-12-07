@@ -7683,3 +7683,321 @@ endpoints:
 
     let _ = shutdown.send(());
 }
+
+#[tokio::test]
+async fn test_oauth2_token_introspection_caching_exp_coalescing_fail_closed_and_authz() {
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine as _;
+    use http_body_util::BodyExt as _;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let upstream_url = spawn_mock_server(|req| async move {
+        let user = req
+            .headers()
+            .get("x-user-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let body = serde_json::to_vec(&json!({ "user": user })).unwrap();
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(body)))
+            .unwrap()
+    })
+    .await;
+
+    let idp_hits = Arc::new(AtomicUsize::new(0));
+    let idp_down = Arc::new(AtomicBool::new(false));
+    let last_basic_hdr: Arc<parking_lot::Mutex<Option<String>>> =
+        Arc::new(parking_lot::Mutex::new(None));
+    let last_form_body: Arc<parking_lot::Mutex<String>> =
+        Arc::new(parking_lot::Mutex::new(String::new()));
+
+    let hits_c = Arc::clone(&idp_hits);
+    let down_c = Arc::clone(&idp_down);
+    let basic_c = Arc::clone(&last_basic_hdr);
+    let form_c = Arc::clone(&last_form_body);
+
+    let idp_url = spawn_mock_server(move |req| {
+        let hits_c = Arc::clone(&hits_c);
+        let down_c = Arc::clone(&down_c);
+        let basic_c = Arc::clone(&basic_c);
+        let form_c = Arc::clone(&form_c);
+        async move {
+            hits_c.fetch_add(1, Ordering::SeqCst);
+            let auth_hdr = req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            *basic_c.lock() = auth_hdr;
+
+            let body_bytes = req.into_body().collect().await.unwrap().to_bytes();
+            let form = String::from_utf8_lossy(&body_bytes).to_string();
+            *form_c.lock() = form.clone();
+
+            if down_c.load(Ordering::SeqCst) {
+                return Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .body(Full::new(Bytes::from_static(b"idp outage")))
+                    .unwrap();
+            }
+
+            let token = form
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("token="))
+                .unwrap_or("");
+
+            if token == "coalesce-tok" {
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            }
+
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+
+            let payload = match token {
+                "active-ok" | "coalesce-tok" => json!({
+                    "active": true,
+                    "sub": "alice",
+                    "scope": "orders:read orders:write",
+                    "exp": now + 300
+                }),
+                "active-readonly" => json!({
+                    "active": true,
+                    "sub": "bob",
+                    "scope": "orders:read",
+                    "exp": now + 300
+                }),
+                "short-exp" => json!({
+                    "active": true,
+                    "sub": "carol",
+                    "scope": "orders:read orders:write",
+                    "exp": now + 1
+                }),
+                "inactive-tok" => json!({ "active": false }),
+                _ => json!({ "active": false }),
+            };
+
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(
+                    serde_json::to_vec(&payload).unwrap(),
+                )))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  timeout: "5s"
+auth:
+  introspection:
+    url: "{idp_url}/introspect"
+    client_id: "axle-gw"
+    client_secret: "s3cr3t"
+    client_auth: "basic"
+    token_type_hint: "access_token"
+    timeout: "2s"
+    cache_ttl: "60s"
+    cache_max_entries: 100
+    negative_cache_ttl: "5s"
+    propagate_claims:
+      sub: "X-User-Id"
+    circuit_breaker:
+      max_errors: 2
+      timeout: "30s"
+endpoints:
+  - path: "/v1/orders"
+    method: "GET"
+    output_encoding: "no-op"
+    input_headers: ["*"]
+    authorization:
+      scopes_all: ["orders:write"]
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/orders"
+  - path: "/v1/post-auth"
+    method: "GET"
+    output_encoding: "no-op"
+    auth:
+      introspection:
+        url: "{idp_url}/introspect"
+        client_id: "post-client"
+        client_secret: "post-secret"
+        client_auth: "post"
+        cache_ttl: "60s"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/orders"
+"#
+    );
+
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let client = reqwest::Client::new();
+
+    // 1. Active token: 200, Basic auth + token_type_hint sent to IdP, sub propagated & spoofed stripped
+    let r1 = client
+        .get(format!("{gw_url}/v1/orders"))
+        .header("Authorization", "Bearer active-ok")
+        .header("X-User-Id", "spoofed-user")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+    assert_eq!(r1.json::<Value>().await.unwrap()["user"], "alice");
+    assert_eq!(idp_hits.load(Ordering::SeqCst), 1);
+    let expected_basic = format!("Basic {}", B64.encode("axle-gw:s3cr3t"));
+    assert_eq!(
+        last_basic_hdr.lock().as_deref(),
+        Some(expected_basic.as_str())
+    );
+    assert!(last_form_body
+        .lock()
+        .contains("token_type_hint=access_token"));
+
+    // 2. Cache hit: second request with same active token makes NO second IdP call
+    let r2 = client
+        .get(format!("{gw_url}/v1/orders"))
+        .header("Authorization", "Bearer active-ok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+    assert_eq!(
+        idp_hits.load(Ordering::SeqCst),
+        1,
+        "cached active token must not trigger a second IdP call"
+    );
+
+    // 3. Inactive token -> 401 and negative cache avoids second IdP call
+    let r_inact1 = client
+        .get(format!("{gw_url}/v1/orders"))
+        .header("Authorization", "Bearer inactive-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_inact1.status(), 401);
+    assert_eq!(idp_hits.load(Ordering::SeqCst), 2);
+    let r_inact2 = client
+        .get(format!("{gw_url}/v1/orders"))
+        .header("Authorization", "Bearer inactive-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_inact2.status(), 401);
+    assert_eq!(
+        idp_hits.load(Ordering::SeqCst),
+        2,
+        "negative cache must prevent duplicate IdP calls for inactive token"
+    );
+
+    // 4. Scope authorization via introspected claims -> 403 + WWW-Authenticate insufficient_scope
+    let r_scope = client
+        .get(format!("{gw_url}/v1/orders"))
+        .header("Authorization", "Bearer active-readonly")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_scope.status(), 403);
+    assert!(r_scope
+        .headers()
+        .get("www-authenticate")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("error=\"insufficient_scope\""));
+
+    // 5. Token `exp` bound: cached <= exp (1s), then re-introspected after expiry even though cache_ttl=60s
+    let hits_before_exp = idp_hits.load(Ordering::SeqCst);
+    let r_short1 = client
+        .get(format!("{gw_url}/v1/orders"))
+        .header("Authorization", "Bearer short-exp")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_short1.status(), 200);
+    assert_eq!(idp_hits.load(Ordering::SeqCst), hits_before_exp + 1);
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let r_short2 = client
+        .get(format!("{gw_url}/v1/orders"))
+        .header("Authorization", "Bearer short-exp")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_short2.status(), 200);
+    assert_eq!(
+        idp_hits.load(Ordering::SeqCst),
+        hits_before_exp + 2,
+        "cache entry must not outlive token exp"
+    );
+
+    // 6. Concurrent miss coalescing (singleflight): 10 parallel requests -> strictly 1 IdP call
+    let hits_before_sf = idp_hits.load(Ordering::SeqCst);
+    let mut handles = Vec::new();
+    for _ in 0..10 {
+        let c = client.clone();
+        let url = format!("{gw_url}/v1/orders");
+        handles.push(tokio::spawn(async move {
+            c.get(url)
+                .header("Authorization", "Bearer coalesce-tok")
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }));
+    }
+    for h in handles {
+        assert_eq!(h.await.unwrap(), 200);
+    }
+    assert_eq!(
+        idp_hits.load(Ordering::SeqCst),
+        hits_before_sf + 1,
+        "10 concurrent misses for the same token must coalesce into 1 IdP call"
+    );
+
+    // 7. client_auth: post sends client_id & client_secret in form body (no Authorization header)
+    let r_post = client
+        .get(format!("{gw_url}/v1/post-auth"))
+        .header("Authorization", "Bearer active-ok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_post.status(), 200);
+    assert!(last_basic_hdr.lock().is_none());
+    let post_form = last_form_body.lock().clone();
+    assert!(post_form.contains("client_id=post-client"));
+    assert!(post_form.contains("client_secret=post-secret"));
+
+    // 8. IdP outage -> fail closed with 503 (never fail open) and circuit breaker opens
+    idp_down.store(true, Ordering::SeqCst);
+    let hits_before_down = idp_hits.load(Ordering::SeqCst);
+    for i in 0..3 {
+        let r_down = client
+            .get(format!("{gw_url}/v1/orders"))
+            .header("Authorization", format!("Bearer uncached-down-{i}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r_down.status(),
+            503,
+            "unreachable/failing IdP must fail closed with 503"
+        );
+    }
+    // max_errors=2 opened the breaker on attempt 2, so attempt 3 was short-circuited without calling IdP
+    assert_eq!(
+        idp_hits.load(Ordering::SeqCst),
+        hits_before_down + 2,
+        "open circuit breaker must short-circuit 3rd call without hitting IdP"
+    );
+
+    let _ = shutdown.send(());
+}
