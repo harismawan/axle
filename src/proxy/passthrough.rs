@@ -112,8 +112,10 @@ pub async fn execute_passthrough(
     let backend = &endpoint.backends[0];
 
     // If pre-upstream work (auth/body read) already exhausted the endpoint budget,
-    // fail without acquiring or blaming the backend's circuit breaker.
-    if tokio::time::Instant::now() >= endpoint_deadline {
+    // fail without acquiring or blaming the backend's circuit breaker / outlier detector.
+    if (backend.circuit_breaker.is_some() || backend.health_pool.is_some())
+        && tokio::time::Instant::now() >= endpoint_deadline
+    {
         return Err(BackendCallError {
             status: StatusCode::GATEWAY_TIMEOUT,
             message: "endpoint timeout exceeded".into(),
@@ -161,6 +163,10 @@ pub async fn execute_passthrough(
     } else {
         1
     };
+    let need_inner_timeout = backend.circuit_breaker.is_some()
+        || backend.health_pool.is_some()
+        || max_attempts > 1
+        || backend.timeout < endpoint.timeout;
     let scan_req_headers = is_ws || !endpoint.input_headers.is_none();
     let conn_nominated = if scan_req_headers {
         parse_connection_headers(req_headers)
@@ -190,15 +196,19 @@ pub async fn execute_passthrough(
             }
         }
 
-        let attempt_start = tokio::time::Instant::now();
-        if attempt_start >= endpoint_deadline {
-            last_err = Some(BackendCallError {
-                status: StatusCode::GATEWAY_TIMEOUT,
-                message: "upstream request timed out".into(),
-            });
-            break;
-        }
-        let attempt_deadline = (attempt_start + backend.timeout).min(endpoint_deadline);
+        let attempt_deadline = if need_inner_timeout {
+            let attempt_start = tokio::time::Instant::now();
+            if attempt_start >= endpoint_deadline {
+                last_err = Some(BackendCallError {
+                    status: StatusCode::GATEWAY_TIMEOUT,
+                    message: "upstream request timed out".into(),
+                });
+                break;
+            }
+            (attempt_start + backend.timeout).min(endpoint_deadline)
+        } else {
+            endpoint_deadline
+        };
 
         let (target_uri, host_slot) = backend
             .resolve_uri_with_slot(start_host_idx, attempt, params, filtered_query)
@@ -306,7 +316,7 @@ pub async fn execute_passthrough(
 
         metrics.inc_backend_request();
 
-        let resp_res =
+        let resp_res = if need_inner_timeout {
             match tokio::time::timeout_at(attempt_deadline, client.request(upstream_req)).await {
                 Ok(r) => r.map_err(|e| {
                     (
@@ -318,7 +328,15 @@ pub async fn execute_passthrough(
                     StatusCode::GATEWAY_TIMEOUT,
                     "upstream request timed out".into(),
                 )),
-            };
+            }
+        } else {
+            client.request(upstream_req).await.map_err(|e| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    format!("upstream request failed: {e}"),
+                )
+            })
+        };
 
         let mut resp = match resp_res {
             Ok(r) => r,
@@ -434,20 +452,26 @@ pub async fn execute_passthrough(
         strip_hop_by_hop_in_place(&mut resp_parts.headers, false, preserve_content_length);
 
         if buffer_for_cache {
-            let body = match tokio::time::timeout_at(
-                attempt_deadline,
-                read_limited_body(resp_body, max_body_bytes),
-            )
-            .await
-            {
-                Ok(Ok(b)) => b,
-                Ok(Err(e)) => return Err(e.into_call_error()),
-                Err(_) => {
-                    return Err(BackendCallError {
-                        status: StatusCode::GATEWAY_TIMEOUT,
-                        message: "upstream body read timed out".into(),
-                    })
+            let body = if need_inner_timeout {
+                match tokio::time::timeout_at(
+                    attempt_deadline,
+                    read_limited_body(resp_body, max_body_bytes),
+                )
+                .await
+                {
+                    Ok(Ok(b)) => b,
+                    Ok(Err(e)) => return Err(e.into_call_error()),
+                    Err(_) => {
+                        return Err(BackendCallError {
+                            status: StatusCode::GATEWAY_TIMEOUT,
+                            message: "upstream body read timed out".into(),
+                        })
+                    }
                 }
+            } else {
+                read_limited_body(resp_body, max_body_bytes)
+                    .await
+                    .map_err(|e| e.into_call_error())?
             };
             return Ok(PassthroughResponse {
                 status,
