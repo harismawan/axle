@@ -2,6 +2,7 @@ use super::{
     AuthConfig, BackendConfig, BackendTlsConfig, CircuitBreakerConfig, CompressionConfig,
     ConfigError, DiscoveryConfig, EndpointConfig, ErrorStrategy, GatewayConfig, HealthCheckConfig,
     OutlierDetectionConfig, OutputEncoding, RateLimitConfig, RateLimitStrategy, ServerConfig,
+    TracingConfig,
 };
 use crate::metrics::{BackendMetrics, EndpointMetrics, Metrics};
 use crate::middleware::auth::{CompiledAuth, JwksCache};
@@ -1444,6 +1445,9 @@ pub struct CompiledGateway {
     pub name: String,
     pub server: ServerConfig,
     pub metrics_latency_buckets: Vec<f64>,
+    pub tracing: TracingConfig,
+    pub tracing_enabled: bool,
+    pub trust_incoming_trace: bool,
     pub trusted_proxies: TrustedProxies,
     pub compression: Option<CompiledCompression>,
     pub request_id_header: HeaderName,
@@ -1578,6 +1582,9 @@ impl CompiledGateway {
                 name: cfg.name.clone(),
                 server: cfg.server.clone(),
                 metrics_latency_buckets: cfg.metrics.latency_buckets.clone(),
+                tracing_enabled: cfg.tracing.enabled,
+                trust_incoming_trace: cfg.tracing.trust_incoming_trace,
+                tracing: cfg.tracing.clone(),
                 trusted_proxies,
                 compression,
                 request_id_header,

@@ -38,7 +38,8 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tracing::info;
+use tracing::{info, Instrument};
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 use uuid::Uuid;
 
 /// Zero-allocation response body (avoids `BoxBody` heap allocation & vtable dispatch).
@@ -507,19 +508,74 @@ pub async fn handle_request(
         }
     }
 
-    let (mut resp, matched_ep) = dispatch_request(
-        state,
-        &parts,
-        body,
-        peer_ip,
-        peer_ip_header,
-        client_ip,
-        is_tls,
-        client_upgrade,
-        req_id_header,
-        &request_id_val,
-    )
-    .await;
+    let (mut resp, matched_ep) = if state.config.tracing_enabled {
+        let parent_cx = crate::telemetry::extract_parent_context(
+            &parts.headers,
+            state.config.trust_incoming_trace,
+        );
+        let rid = request_id_val.to_str().unwrap_or("-");
+        let client_ip_str = client_ip.to_string();
+        let route_template = state
+            .router
+            .find(&parts.method, path)
+            .map(|m| m.endpoint.path.as_str());
+        let span_name = match route_template {
+            Some(route) => format!("{} {route}", parts.method),
+            None => parts.method.to_string(),
+        };
+        let server_span = match route_template {
+            Some(route) => tracing::info_span!(
+                "http_request",
+                otel.name = span_name.as_str(),
+                otel.kind = "server",
+                http.request.method = %parts.method,
+                http.route = route,
+                http.response.status_code = tracing::field::Empty,
+                client.address = %client_ip_str,
+                request.id = rid,
+            ),
+            None => tracing::info_span!(
+                "http_request",
+                otel.name = span_name.as_str(),
+                otel.kind = "server",
+                http.request.method = %parts.method,
+                http.response.status_code = tracing::field::Empty,
+                client.address = %client_ip_str,
+                request.id = rid,
+            ),
+        };
+        let _ = server_span.set_parent(parent_cx);
+        let (resp, matched_ep) = dispatch_request(
+            state,
+            &parts,
+            body,
+            peer_ip,
+            peer_ip_header,
+            client_ip,
+            is_tls,
+            client_upgrade,
+            req_id_header,
+            &request_id_val,
+        )
+        .instrument(server_span.clone())
+        .await;
+        server_span.record("http.response.status_code", resp.status().as_u16() as i64);
+        (resp, matched_ep)
+    } else {
+        dispatch_request(
+            state,
+            &parts,
+            body,
+            peer_ip,
+            peer_ip_header,
+            client_ip,
+            is_tls,
+            client_upgrade,
+            req_id_header,
+            &request_id_val,
+        )
+        .await
+    };
 
     // Attach correlation ID & effective CORS headers (per-endpoint or global fallback)
     if !resp.headers().contains_key(req_id_header) {
@@ -1057,6 +1113,7 @@ async fn dispatch_request(
                     is_head,
                     max_body,
                     endpoint_deadline,
+                    state.config.tracing_enabled,
                 )
                 .await?;
                 match res.body {
@@ -1092,6 +1149,7 @@ async fn dispatch_request(
                     &req_body,
                     max_body,
                     endpoint_deadline,
+                    state.config.tracing_enabled,
                 )
                 .await?;
                 let mut headers = HeaderMap::with_capacity(endpoint.response_headers.len() + 3);

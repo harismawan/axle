@@ -725,6 +725,15 @@ pub fn reload_state_from_config_with_tls(
     if current.config.metrics_latency_buckets != cfg.metrics.latency_buckets {
         restart_only.push("metrics.latency_buckets");
     }
+    if current.config.tracing.enabled != cfg.tracing.enabled
+        || current.config.tracing.otlp_endpoint != cfg.tracing.otlp_endpoint
+        || current.config.tracing.protocol != cfg.tracing.protocol
+        || current.config.tracing.service_name != cfg.tracing.service_name
+        || current.config.tracing.sample_ratio.to_bits() != cfg.tracing.sample_ratio.to_bits()
+        || current.config.tracing.headers != cfg.tracing.headers
+    {
+        restart_only.push("tracing");
+    }
 
     // Reload TLS certificates before swapping gateway state so invalid certs abort the reload cleanly.
     let new_tls = if let (Some(_), Some(tls_cfg)) = (tls_holder, &cfg.server.tls) {

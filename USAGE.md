@@ -79,7 +79,7 @@ kill -HUP $(pidof axle)
 - When `server.tls` is enabled, Axle reloads the TLS certificate and private key files from disk and swaps the `TlsAcceptor` atomically for new connections (zero-downtime certificate rotation).
 - If valid, the active state is swapped atomically via `ArcSwap` **without dropping in-flight connections**, preserving metric counters (`axle_config_reloads_total` increments).
 - If the new YAML or TLS certificate files are invalid, Axle logs the error and **keeps the previous active configuration and certificates**.
-- Changes to listener/socket `server.*` fields captured at startup (`listen`, `admin_listen`, `max_connections`, `header_read_timeout`, `tls_handshake_timeout`, `http2_keep_alive_interval`, `http2_keep_alive_timeout`, `idle_timeout`, `write_timeout`, `tcp_nodelay`, `shutdown_timeout`, enabling/disabling `tls`, or changing `metrics.latency_buckets`) require a full process restart. Axle logs a `WARN` listing the changed fields; in particular, adding or removing `server.admin_listen` keeps the startup listener behavior until restart so `/__health` is never orphaned.
+- Changes to listener/socket `server.*` fields captured at startup (`listen`, `admin_listen`, `max_connections`, `header_read_timeout`, `tls_handshake_timeout`, `http2_keep_alive_interval`, `http2_keep_alive_timeout`, `idle_timeout`, `write_timeout`, `tcp_nodelay`, `shutdown_timeout`, enabling/disabling `tls`, `metrics.latency_buckets`, or `tracing` exporter/sampler settings) require a full process restart. Axle logs a `WARN` listing the changed fields; in particular, adding or removing `server.admin_listen` keeps the startup listener behavior until restart so `/__health` is never orphaned. (`tracing.trust_incoming_trace` takes effect immediately on reload.)
 - **Selective state preservation**: Unchanged runtime state is carried over across reload by fingerprinting each owning component's effective config, and only changed components are reset (logged at `INFO`):
   - **Global & per-endpoint rate limiters**: reused when `(per_second, burst, strategy, overflow_multiplier)` is unchanged (for per-endpoint limiters, also keyed by `(method, path)`). Endpoints inheriting the global rate limiter continue sharing the reused global `Arc<RateLimiter>`.
   - **Circuit breakers**: reused per `(method, path, backend_index)` when `(hosts, discovery, url_pattern, max_errors, timeout)` is unchanged.
@@ -129,6 +129,7 @@ All `duration` fields use human-readable `humantime` syntax:
 | `server` | `ServerConfig` | No | see [Section 4](#4-server) | HTTP/HTTPS listener, timeouts, connection pool, trusted proxies, cache budgets, and compression settings. |
 | `logging` | `LoggingConfig` | No | see [Section 5](#5-logging) | Application log level and format. |
 | `metrics` | `MetricsConfig` | No | default buckets | Prometheus latency histogram bucket configuration (see [Section 11](#11-operational-endpoints-__health--__metrics)). |
+| `tracing` | `TracingConfig` | No | disabled (`enabled: false`) | OpenTelemetry OTLP distributed tracing configuration (see [Section 5.1](#51-tracing-opentelemetry)). |
 | `cors` | `CorsConfig` | No | `null` (disabled) | Global default CORS policy (overridable or disableable per endpoint). |
 | `rate_limit` | `RateLimitConfig` | No | `null` (disabled) | Global default rate limiter (overridable or disableable per endpoint; also protects unmatched 404/405 routes). |
 | `auth` | `AuthConfig` | No | `null` (disabled) | Global default authentication (overridable or disableable per endpoint; shares compiled validator/JWKS cache). |
@@ -224,6 +225,38 @@ logging:
 | --- | --- | --- | --- |
 | `level` | `string` | `"info"` | `tracing` filter level (`trace`, `debug`, `info`, `warn`, `error`). Overridable via the `RUST_LOG` environment variable. |
 | `format` | `"pretty" \| "json"` | `"pretty"` | Log output format: `pretty` (compact terminal output) or `json` (structured JSON for log aggregators). |
+
+### 5.1 `tracing` (OpenTelemetry)
+
+Distributed tracing via `tracing-opentelemetry` and OTLP (`grpc` or `http/protobuf`). Disabled by default with zero exporter initialization and zero hot-path span creation when `enabled: false`.
+
+```yaml
+tracing:
+  enabled: true
+  otlp_endpoint: "http://127.0.0.1:4317"
+  protocol: "grpc"
+  service_name: "axle-gateway"
+  sample_ratio: 0.1
+  trust_incoming_trace: false
+  headers:
+    authorization: "Bearer ${OTLP_TOKEN}"
+```
+
+| Field | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `enabled` | `bool` | No | `false` | Enables OpenTelemetry span creation, W3C TraceContext propagation, and OTLP batch export. When `false`, no exporter or tracing layer is installed and the request hot path skips span creation completely. |
+| `otlp_endpoint` | `string` | No | SDK / env default | OTLP collector URL (`http://` or `https://`). When omitted, falls back to `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT` (or `http://localhost:4317` for gRPC, `http://localhost:4318/v1/traces` for HTTP). |
+| `protocol` | `"grpc" \| "http"` | No | env or `"grpc"` | OTLP transport protocol: `grpc` (Tonic with pure-Rust `ring` TLS) or `http` (`http/protobuf` over `hyper-rustls`). Falls back to `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` / `OTEL_EXPORTER_OTLP_PROTOCOL`, then `"grpc"`. |
+| `service_name` | `string` | No | env or top-level `name` | Value of the OpenTelemetry `service.name` resource attribute. Falls back to `OTEL_SERVICE_NAME`, then the gateway `name` (`"axle"`). |
+| `sample_ratio` | `f64` | No | `1.0` | Head-based trace sampling ratio in `[0.0, 1.0]` used inside `ParentBased(TraceIdRatioBased(sample_ratio))`. |
+| `headers` | `map<string, string>` | No | `{}` | Extra HTTP headers (or gRPC metadata) sent with OTLP export batches. Supports `${ENV}` interpolation. |
+| `trust_incoming_trace` | `bool` | No | `false` | When `true`, extracts incoming W3C `traceparent`/`tracestate` headers as the server span's parent context. When `false` (default), incoming trace headers are ignored and every request starts a fresh root trace so untrusted external clients cannot force sampling. |
+
+Span structure and propagation:
+- **Server span** (`SpanKind::Server`, name `"{METHOD} {route}"` using the matched route template, never the raw path): records `http.request.method`, `http.route`, `http.response.status_code`, `client.address` (post-`trusted_proxies`), and `request.id`.
+- **Backend attempt child span** (`SpanKind::Client`, name `"upstream {METHOD}"`): one child span per upstream attempt recording `server.address`, `retry.attempt`, `outcome` (`ok`, `client_error`, `server_error`, `timeout`, `error`, `client_body_error`), and `http.response.status_code` when received.
+- **Upstream propagation**: injects the child span's W3C `traceparent` (and `tracestate`) into every outgoing upstream request, overwriting any client-supplied copy.
+- **Shutdown**: flushes and shuts down the batch span processor on graceful shutdown (`SIGINT`/`SIGTERM`).
 
 ---
 

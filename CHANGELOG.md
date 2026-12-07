@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- OpenTelemetry distributed tracing (`tracing` config block) via `tracing-opentelemetry` + `opentelemetry-otlp` (`grpc` and `http/protobuf` with pure-Rust `ring` TLS), emitting server spans (method, route template, status, post-`trusted_proxies` client IP, request ID) and per-backend attempt child spans (host, retry attempt, outcome), W3C `traceparent`/`tracestate` propagation gated by `tracing.trust_incoming_trace` (default `false`), parent-based ratio sampling, batch export with flush on graceful shutdown, and zero hot-path overhead when disabled.
 - Per-endpoint (`axle_endpoint_request_duration_seconds`) and per-endpoint+backend (`axle_backend_request_duration_seconds`) lock-free sharded Prometheus latency histograms with configurable `metrics.latency_buckets`, preserving all existing metric names for dashboard compatibility.
 - Selective state preservation on `SIGHUP` reload: unchanged rate limiters, circuit breakers, JWKS caches, host health/outlier pools (and their background tasks), response caches (with exact global cache budget release on drop), and upstream HTTP/TLS connection pools are carried over across reload while only changed components are reset and logged.
 - Dedicated operational listener (`server.admin_listen`) isolating `/__health` and `/__metrics` from the public port, with startup listener capture so SIGHUP reloads never orphan operational probes (PR #2).
