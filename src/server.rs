@@ -721,7 +721,10 @@ pub fn reload_state_from_config_with_tls(
     cfg: &GatewayConfig,
 ) -> Result<Vec<&'static str>, crate::config::ConfigError> {
     let current = holder.load();
-    let restart_only = diff_restart_required_server_fields(&current.config.server, &cfg.server);
+    let mut restart_only = diff_restart_required_server_fields(&current.config.server, &cfg.server);
+    if current.config.metrics_latency_buckets != cfg.metrics.latency_buckets {
+        restart_only.push("metrics.latency_buckets");
+    }
 
     // Reload TLS certificates before swapping gateway state so invalid certs abort the reload cleanly.
     let new_tls = if let (Some(_), Some(tls_cfg)) = (tls_holder, &cfg.server.tls) {

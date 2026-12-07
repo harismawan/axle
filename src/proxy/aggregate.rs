@@ -635,6 +635,7 @@ async fn call_backend_raw(
         }
 
         metrics.inc_backend_request();
+        let call_start = std::time::Instant::now();
 
         let resp_res = if need_inner_timeout {
             match tokio::time::timeout_at(attempt_deadline, client.request(upstream_req)).await {
@@ -661,6 +662,9 @@ async fn call_backend_raw(
         let resp = match resp_res {
             Ok(r) => r,
             Err((status, message)) => {
+                backend
+                    .metrics
+                    .record(call_start.elapsed().as_micros() as u64);
                 metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
                 backend.record_passive_outcome(host_slot.as_deref(), true);
                 last_err = Some(BackendCallError { status, message });
@@ -671,6 +675,9 @@ async fn call_backend_raw(
         let status = resp.status();
 
         if status.is_server_error() {
+            backend
+                .metrics
+                .record(call_start.elapsed().as_micros() as u64);
             metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
             backend.record_passive_outcome(host_slot.as_deref(), true);
             last_err = Some(BackendCallError {
@@ -683,6 +690,9 @@ async fn call_backend_raw(
         backend.record_passive_outcome(host_slot.as_deref(), false);
 
         if !status.is_success() {
+            backend
+                .metrics
+                .record(call_start.elapsed().as_micros() as u64);
             if let Some(permit) = cb_permit.take() {
                 permit.record_success();
             }
@@ -723,8 +733,16 @@ async fn call_backend_raw(
         };
 
         let body_bytes = match body_res {
-            Ok(b) => b,
+            Ok(b) => {
+                backend
+                    .metrics
+                    .record(call_start.elapsed().as_micros() as u64);
+                b
+            }
             Err(err) => {
+                backend
+                    .metrics
+                    .record(call_start.elapsed().as_micros() as u64);
                 metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
                 last_err = Some(err);
                 continue;

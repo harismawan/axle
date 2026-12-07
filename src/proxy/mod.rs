@@ -133,14 +133,14 @@ pub struct GatewayState {
 
 impl GatewayState {
     pub fn from_config(cfg: &GatewayConfig) -> Result<Self, ConfigError> {
-        let metrics = Arc::new(Metrics::new());
+        let metrics = Arc::new(Metrics::with_latency_buckets(&cfg.metrics.latency_buckets));
         Self::from_config_with_metrics(cfg, metrics)
     }
 
     /// Compile and validate `GatewayState` without spawning background probe/discovery tasks
     /// (used by `axle check` dry-run validation).
     pub fn from_config_for_check(cfg: &GatewayConfig) -> Result<Self, ConfigError> {
-        let metrics = Arc::new(Metrics::new());
+        let metrics = Arc::new(Metrics::with_latency_buckets(&cfg.metrics.latency_buckets));
         Self::build_state(cfg, metrics, None, false)
     }
 

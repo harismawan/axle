@@ -23,7 +23,7 @@ High-performance, stateless, YAML-configured API Gateway built in Rust.
   - **TLS Termination** (HTTPS + HTTP/2 ALPN via pure-Rust `rustls`)
   - Auto **`X-Request-Id`** correlation header & optional structured `access_log`
   - Optional in-memory **TTL Response Cache** (zero-copy `Bytes` clone)
-  - Built-in `/__health` and lock-free Prometheus `/__metrics` (global + per-endpoint labels)
+  - Built-in `/__health` and lock-free sharded Prometheus `/__metrics` (global, per-endpoint, and per-backend latency histograms with configurable `metrics.latency_buckets`)
   - Graceful shutdown with active connection draining (`SIGINT`/`SIGTERM`)
 
 ## Quick Start

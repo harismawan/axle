@@ -1,11 +1,12 @@
 use dashmap::DashMap;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-/// Latency histogram upper bounds in milliseconds.
-const LATENCY_BUCKETS_MS: [f64; 10] =
-    [1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0];
+/// Default latency histogram upper bounds in seconds (1ms .. 1s).
+pub const DEFAULT_LATENCY_BUCKETS_SECS: [f64; 10] =
+    [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0];
 
 /// Number of cache-line-aligned shards to eliminate cross-core false sharing on hot counters.
 const NUM_SHARDS: usize = 16;
@@ -21,6 +22,118 @@ fn current_shard() -> usize {
     THREAD_SHARD.with(|&id| id)
 }
 
+#[inline]
+fn bucket_index_us(bounds_us: &[u64], elapsed_us: u64) -> usize {
+    for (i, &bound) in bounds_us.iter().enumerate() {
+        if elapsed_us <= bound {
+            return i;
+        }
+    }
+    bounds_us.len()
+}
+
+fn resolve_bucket_bounds(custom_secs: &[f64]) -> (Arc<[f64]>, Arc<[u64]>) {
+    let secs: Vec<f64> = if custom_secs.is_empty() {
+        DEFAULT_LATENCY_BUCKETS_SECS.to_vec()
+    } else {
+        custom_secs.to_vec()
+    };
+    let us: Vec<u64> = secs
+        .iter()
+        .map(|&s| (s * 1_000_000.0).round().clamp(1.0, u64::MAX as f64) as u64)
+        .collect();
+    (Arc::from(secs), Arc::from(us))
+}
+
+#[repr(align(64))]
+struct BucketLine([AtomicU64; 8]);
+
+impl BucketLine {
+    fn zeroed() -> Self {
+        Self(std::array::from_fn(|_| AtomicU64::new(0)))
+    }
+}
+
+/// Cache-line-aligned dynamic bucket storage eliminating false sharing across shards.
+struct AlignedBuckets {
+    lines: Box<[BucketLine]>,
+}
+
+impl AlignedBuckets {
+    fn new(num_buckets: usize) -> Self {
+        let num_lines = num_buckets.div_ceil(8).max(1);
+        let mut v = Vec::with_capacity(num_lines);
+        for _ in 0..num_lines {
+            v.push(BucketLine::zeroed());
+        }
+        Self {
+            lines: v.into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    fn inc(&self, idx: usize) {
+        self.lines[idx >> 3].0[idx & 7].fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn load(&self, idx: usize) -> u64 {
+        self.lines[idx >> 3].0[idx & 7].load(Ordering::Relaxed)
+    }
+}
+
+#[repr(align(64))]
+struct HistogramShard {
+    sum_us: AtomicU64,
+    buckets: AlignedBuckets,
+}
+
+impl HistogramShard {
+    fn new(num_buckets: usize) -> Self {
+        Self {
+            sum_us: AtomicU64::new(0),
+            buckets: AlignedBuckets::new(num_buckets),
+        }
+    }
+}
+
+/// Lock-free, cache-line sharded latency histogram for upstream backend calls.
+pub struct BackendMetrics {
+    bounds_us: Arc<[u64]>,
+    shards: [HistogramShard; NUM_SHARDS],
+}
+
+impl BackendMetrics {
+    fn new(bounds_us: Arc<[u64]>) -> Self {
+        let num_buckets = bounds_us.len() + 1;
+        Self {
+            bounds_us,
+            shards: std::array::from_fn(|_| HistogramShard::new(num_buckets)),
+        }
+    }
+
+    #[inline]
+    pub fn record(&self, elapsed_us: u64) {
+        let s = &self.shards[current_shard()];
+        s.sum_us.fetch_add(elapsed_us, Ordering::Relaxed);
+        let idx = bucket_index_us(&self.bounds_us, elapsed_us);
+        s.buckets.inc(idx);
+    }
+
+    fn snapshot(&self) -> (u64, Vec<u64>) {
+        let num_buckets = self.bounds_us.len() + 1;
+        let mut sum_us = 0u64;
+        let mut counts = vec![0u64; num_buckets];
+        for s in &self.shards {
+            sum_us += s.sum_us.load(Ordering::Relaxed);
+            for (i, c) in counts.iter_mut().enumerate() {
+                *c += s.buckets.load(i);
+            }
+        }
+        (sum_us, counts)
+    }
+}
+
 #[repr(align(64))]
 struct EndpointShard {
     requests: AtomicU64,
@@ -29,10 +142,11 @@ struct EndpointShard {
     status_4xx: AtomicU64,
     status_5xx: AtomicU64,
     latency_sum_us: AtomicU64,
+    latency_buckets: AlignedBuckets,
 }
 
 impl EndpointShard {
-    fn new() -> Self {
+    fn new(num_buckets: usize) -> Self {
         Self {
             requests: AtomicU64::new(0),
             status_2xx: AtomicU64::new(0),
@@ -40,24 +154,38 @@ impl EndpointShard {
             status_4xx: AtomicU64::new(0),
             status_5xx: AtomicU64::new(0),
             latency_sum_us: AtomicU64::new(0),
+            latency_buckets: AlignedBuckets::new(num_buckets),
         }
     }
 }
 
 pub struct EndpointMetrics {
+    num_buckets: usize,
     shards: [EndpointShard; NUM_SHARDS],
 }
 
 impl EndpointMetrics {
-    pub fn new() -> Self {
+    pub fn new_with_buckets(num_bounds: usize) -> Self {
+        let num_buckets = num_bounds + 1;
         Self {
-            shards: std::array::from_fn(|_| EndpointShard::new()),
+            num_buckets,
+            shards: std::array::from_fn(|_| EndpointShard::new(num_buckets)),
         }
     }
 
+    pub fn new() -> Self {
+        Self::new_with_buckets(DEFAULT_LATENCY_BUCKETS_SECS.len())
+    }
+
     #[inline]
-    pub fn record(&self, status: u16, elapsed_us: u64) {
-        let s = &self.shards[current_shard()];
+    pub fn record_with_bucket(
+        &self,
+        shard_idx: usize,
+        status: u16,
+        elapsed_us: u64,
+        bucket: usize,
+    ) {
+        let s = &self.shards[shard_idx];
         s.requests.fetch_add(1, Ordering::Relaxed);
         match status {
             200..=299 => {
@@ -74,18 +202,23 @@ impl EndpointMetrics {
             }
         }
         s.latency_sum_us.fetch_add(elapsed_us, Ordering::Relaxed);
+        s.latency_buckets.inc(bucket);
     }
 
-    fn totals(&self) -> (u64, u64, u64, u64, u64) {
+    fn totals(&self) -> (u64, u64, u64, u64, u64, Vec<u64>) {
         let (mut s2, mut s3, mut s4, mut s5, mut lat) = (0, 0, 0, 0, 0);
+        let mut buckets = vec![0u64; self.num_buckets];
         for s in &self.shards {
             s2 += s.status_2xx.load(Ordering::Relaxed);
             s3 += s.status_3xx.load(Ordering::Relaxed);
             s4 += s.status_4xx.load(Ordering::Relaxed);
             s5 += s.status_5xx.load(Ordering::Relaxed);
             lat += s.latency_sum_us.load(Ordering::Relaxed);
+            for (i, b) in buckets.iter_mut().enumerate() {
+                *b += s.latency_buckets.load(i);
+            }
         }
-        (s2, s3, s4, s5, lat)
+        (s2, s3, s4, s5, lat, buckets)
     }
 }
 
@@ -107,11 +240,11 @@ struct HotMetricsShard {
     cache_misses: AtomicU64,
     backend_requests: AtomicU64,
     latency_sum_us: AtomicU64,
-    latency_buckets: [AtomicU64; 11],
+    latency_buckets: AlignedBuckets,
 }
 
 impl HotMetricsShard {
-    fn new() -> Self {
+    fn new(num_buckets: usize) -> Self {
         Self {
             requests_total: AtomicU64::new(0),
             in_flight: AtomicI64::new(0),
@@ -123,14 +256,16 @@ impl HotMetricsShard {
             cache_misses: AtomicU64::new(0),
             backend_requests: AtomicU64::new(0),
             latency_sum_us: AtomicU64::new(0),
-            latency_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            latency_buckets: AlignedBuckets::new(num_buckets),
         }
     }
 }
 
-/// Lock-free, cache-line sharded Prometheus metrics collector (global + per-endpoint).
+/// Lock-free, cache-line sharded Prometheus metrics collector (global, per-endpoint, and per-backend).
 pub struct Metrics {
     started_at: Instant,
+    bounds_secs: Arc<[f64]>,
+    bounds_us: Arc<[u64]>,
     shards: [HotMetricsShard; NUM_SHARDS],
     pub rate_limited: AtomicU64,
     pub auth_rejected: AtomicU64,
@@ -139,13 +274,22 @@ pub struct Metrics {
     pub backend_errors: AtomicU64,
     pub config_reloads: AtomicU64,
     per_endpoint: DashMap<String, Arc<EndpointMetrics>>,
+    per_backend: DashMap<(String, usize), Arc<BackendMetrics>>,
 }
 
 impl Metrics {
     pub fn new() -> Self {
+        Self::with_latency_buckets(&[])
+    }
+
+    pub fn with_latency_buckets(custom_buckets_secs: &[f64]) -> Self {
+        let (bounds_secs, bounds_us) = resolve_bucket_bounds(custom_buckets_secs);
+        let num_buckets = bounds_us.len() + 1;
         Self {
             started_at: Instant::now(),
-            shards: std::array::from_fn(|_| HotMetricsShard::new()),
+            bounds_secs,
+            bounds_us,
+            shards: std::array::from_fn(|_| HotMetricsShard::new(num_buckets)),
             rate_limited: AtomicU64::new(0),
             auth_rejected: AtomicU64::new(0),
             circuit_open_rejections: AtomicU64::new(0),
@@ -153,6 +297,7 @@ impl Metrics {
             backend_errors: AtomicU64::new(0),
             config_reloads: AtomicU64::new(0),
             per_endpoint: DashMap::with_capacity(64),
+            per_backend: DashMap::with_capacity(64),
         }
     }
 
@@ -200,9 +345,24 @@ impl Metrics {
 
     pub fn register_endpoint(&self, method: &str, path: &str) -> Arc<EndpointMetrics> {
         let key = format!("{method} {path}");
+        let num_bounds = self.bounds_us.len();
         self.per_endpoint
             .entry(key)
-            .or_insert_with(|| Arc::new(EndpointMetrics::new()))
+            .or_insert_with(|| Arc::new(EndpointMetrics::new_with_buckets(num_bounds)))
+            .clone()
+    }
+
+    pub fn register_backend(
+        &self,
+        method: &str,
+        path: &str,
+        backend_idx: usize,
+    ) -> Arc<BackendMetrics> {
+        let key = (format!("{method} {path}"), backend_idx);
+        let bounds_us = Arc::clone(&self.bounds_us);
+        self.per_backend
+            .entry(key)
+            .or_insert_with(|| Arc::new(BackendMetrics::new(bounds_us)))
             .clone()
     }
 
@@ -213,7 +373,8 @@ impl Metrics {
         elapsed_us: u64,
         endpoint_metrics: Option<&EndpointMetrics>,
     ) {
-        let s = &self.shards[current_shard()];
+        let shard_idx = current_shard();
+        let s = &self.shards[shard_idx];
         match status {
             200..=299 => {
                 s.status_2xx.fetch_add(1, Ordering::Relaxed);
@@ -230,15 +391,11 @@ impl Metrics {
         }
 
         s.latency_sum_us.fetch_add(elapsed_us, Ordering::Relaxed);
-        let ms = elapsed_us as f64 / 1000.0;
-        let idx = LATENCY_BUCKETS_MS
-            .iter()
-            .position(|&bound| ms <= bound)
-            .unwrap_or(LATENCY_BUCKETS_MS.len());
-        s.latency_buckets[idx].fetch_add(1, Ordering::Relaxed);
+        let idx = bucket_index_us(&self.bounds_us, elapsed_us);
+        s.latency_buckets.inc(idx);
 
         if let Some(em) = endpoint_metrics {
-            em.record(status, elapsed_us);
+            em.record_with_bucket(shard_idx, status, elapsed_us, idx);
         }
     }
 
@@ -248,7 +405,8 @@ impl Metrics {
 
     /// Render metrics in Prometheus text exposition format (0.0.4).
     pub fn render_prometheus(&self) -> String {
-        let mut out = String::with_capacity(4096);
+        let mut out = String::with_capacity(8192);
+        let num_bounds = self.bounds_secs.len();
 
         let mut total = 0u64;
         let mut in_flight = 0i64;
@@ -260,7 +418,7 @@ impl Metrics {
         let mut cm = 0u64;
         let mut breq = 0u64;
         let mut lat_sum_us = 0u64;
-        let mut buckets = [0u64; 11];
+        let mut buckets = vec![0u64; num_bounds + 1];
 
         for s in &self.shards {
             total += s.requests_total.load(Ordering::Relaxed);
@@ -274,7 +432,7 @@ impl Metrics {
             breq += s.backend_requests.load(Ordering::Relaxed);
             lat_sum_us += s.latency_sum_us.load(Ordering::Relaxed);
             for (i, b) in buckets.iter_mut().enumerate() {
-                *b += s.latency_buckets[i].load(Ordering::Relaxed);
+                *b += s.latency_buckets.load(i);
             }
         }
 
@@ -288,90 +446,77 @@ impl Metrics {
 
         out.push_str("# HELP axle_uptime_seconds Gateway process uptime in seconds.\n");
         out.push_str("# TYPE axle_uptime_seconds gauge\n");
-        out.push_str(&format!("axle_uptime_seconds {}\n", self.uptime_secs()));
+        let _ = writeln!(out, "axle_uptime_seconds {}", self.uptime_secs());
 
         out.push_str("# HELP axle_config_reloads_total Total successful hot config reloads.\n");
         out.push_str("# TYPE axle_config_reloads_total counter\n");
-        out.push_str(&format!("axle_config_reloads_total {reloads}\n"));
+        let _ = writeln!(out, "axle_config_reloads_total {reloads}");
 
         out.push_str("# HELP axle_http_requests_total Total HTTP requests processed.\n");
         out.push_str("# TYPE axle_http_requests_total counter\n");
-        out.push_str(&format!("axle_http_requests_total {total}\n"));
+        let _ = writeln!(out, "axle_http_requests_total {total}");
 
         out.push_str("# HELP axle_http_in_flight_requests Current in-flight HTTP requests.\n");
         out.push_str("# TYPE axle_http_in_flight_requests gauge\n");
-        out.push_str(&format!("axle_http_in_flight_requests {in_flight}\n"));
+        let _ = writeln!(out, "axle_http_in_flight_requests {in_flight}");
 
         out.push_str("# HELP axle_http_responses_total HTTP responses grouped by status class.\n");
         out.push_str("# TYPE axle_http_responses_total counter\n");
-        out.push_str(&format!(
-            "axle_http_responses_total{{class=\"2xx\"}} {s2}\n"
-        ));
-        out.push_str(&format!(
-            "axle_http_responses_total{{class=\"3xx\"}} {s3}\n"
-        ));
-        out.push_str(&format!(
-            "axle_http_responses_total{{class=\"4xx\"}} {s4}\n"
-        ));
-        out.push_str(&format!(
-            "axle_http_responses_total{{class=\"5xx\"}} {s5}\n"
-        ));
+        let _ = writeln!(out, "axle_http_responses_total{{class=\"2xx\"}} {s2}");
+        let _ = writeln!(out, "axle_http_responses_total{{class=\"3xx\"}} {s3}");
+        let _ = writeln!(out, "axle_http_responses_total{{class=\"4xx\"}} {s4}");
+        let _ = writeln!(out, "axle_http_responses_total{{class=\"5xx\"}} {s5}");
 
         out.push_str("# HELP axle_rate_limited_total Requests rejected by rate limiter.\n");
         out.push_str("# TYPE axle_rate_limited_total counter\n");
-        out.push_str(&format!("axle_rate_limited_total {rl}\n"));
+        let _ = writeln!(out, "axle_rate_limited_total {rl}");
 
         out.push_str("# HELP axle_auth_rejected_total Requests rejected by auth middleware.\n");
         out.push_str("# TYPE axle_auth_rejected_total counter\n");
-        out.push_str(&format!("axle_auth_rejected_total {auth}\n"));
+        let _ = writeln!(out, "axle_auth_rejected_total {auth}");
 
         out.push_str("# HELP axle_circuit_open_total Backend calls short-circuited by open circuit breaker.\n");
         out.push_str("# TYPE axle_circuit_open_total counter\n");
-        out.push_str(&format!("axle_circuit_open_total {cb}\n"));
+        let _ = writeln!(out, "axle_circuit_open_total {cb}");
 
         out.push_str("# HELP axle_cache_requests_total In-memory response cache lookups.\n");
         out.push_str("# TYPE axle_cache_requests_total counter\n");
-        out.push_str(&format!(
-            "axle_cache_requests_total{{result=\"hit\"}} {ch}\n"
-        ));
-        out.push_str(&format!(
-            "axle_cache_requests_total{{result=\"miss\"}} {cm}\n"
-        ));
+        let _ = writeln!(out, "axle_cache_requests_total{{result=\"hit\"}} {ch}");
+        let _ = writeln!(out, "axle_cache_requests_total{{result=\"miss\"}} {cm}");
 
         out.push_str("# HELP axle_backend_requests_total Total upstream backend calls.\n");
         out.push_str("# TYPE axle_backend_requests_total counter\n");
-        out.push_str(&format!("axle_backend_requests_total {breq}\n"));
+        let _ = writeln!(out, "axle_backend_requests_total {breq}");
 
         out.push_str("# HELP axle_backend_retries_total Total upstream retry attempts.\n");
         out.push_str("# TYPE axle_backend_retries_total counter\n");
-        out.push_str(&format!("axle_backend_retries_total {bretry}\n"));
+        let _ = writeln!(out, "axle_backend_retries_total {bretry}");
 
         out.push_str("# HELP axle_backend_errors_total Total upstream backend errors.\n");
         out.push_str("# TYPE axle_backend_errors_total counter\n");
-        out.push_str(&format!("axle_backend_errors_total {berr}\n"));
+        let _ = writeln!(out, "axle_backend_errors_total {berr}");
 
         out.push_str(
             "# HELP axle_request_duration_seconds End-to-end request latency histogram.\n",
         );
         out.push_str("# TYPE axle_request_duration_seconds histogram\n");
         let mut cumulative = 0u64;
-        for (i, &ms) in LATENCY_BUCKETS_MS.iter().enumerate() {
+        for (i, &sec) in self.bounds_secs.iter().enumerate() {
             cumulative += buckets[i];
-            out.push_str(&format!(
-                "axle_request_duration_seconds_bucket{{le=\"{}\"}} {cumulative}\n",
-                ms / 1000.0
-            ));
+            let _ = writeln!(
+                out,
+                "axle_request_duration_seconds_bucket{{le=\"{sec}\"}} {cumulative}"
+            );
         }
-        cumulative += buckets[LATENCY_BUCKETS_MS.len()];
-        out.push_str(&format!(
-            "axle_request_duration_seconds_bucket{{le=\"+Inf\"}} {cumulative}\n"
-        ));
-        out.push_str(&format!("axle_request_duration_seconds_sum {sum_sec:.6}\n"));
-        out.push_str(&format!(
-            "axle_request_duration_seconds_count {cumulative}\n"
-        ));
+        cumulative += buckets[num_bounds];
+        let _ = writeln!(
+            out,
+            "axle_request_duration_seconds_bucket{{le=\"+Inf\"}} {cumulative}"
+        );
+        let _ = writeln!(out, "axle_request_duration_seconds_sum {sum_sec:.6}");
+        let _ = writeln!(out, "axle_request_duration_seconds_count {cumulative}");
 
-        // Per-endpoint metrics
+        // Per-endpoint counters, legacy cumulative sum, and proper per-endpoint histograms
         if !self.per_endpoint.is_empty() {
             out.push_str(
                 "# HELP axle_endpoint_requests_total Per-endpoint HTTP requests by status class.\n",
@@ -384,40 +529,114 @@ impl Metrics {
                 .collect();
             entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-            let mut latency_lines = Vec::with_capacity(entries.len());
+            let mut ep_snapshots = Vec::with_capacity(entries.len());
 
             for (ep_key, em) in &entries {
                 let escaped = ep_key.replace('\\', "\\\\").replace('"', "\\\"");
-                let (e2, e3, e4, e5, lat_us) = em.totals();
+                let (e2, e3, e4, e5, lat_us, ep_buckets) = em.totals();
                 if e2 > 0 {
-                    out.push_str(&format!(
-                        "axle_endpoint_requests_total{{endpoint=\"{escaped}\",class=\"2xx\"}} {e2}\n"
-                    ));
+                    let _ = writeln!(
+                        out,
+                        "axle_endpoint_requests_total{{endpoint=\"{escaped}\",class=\"2xx\"}} {e2}"
+                    );
                 }
                 if e3 > 0 {
-                    out.push_str(&format!(
-                        "axle_endpoint_requests_total{{endpoint=\"{escaped}\",class=\"3xx\"}} {e3}\n"
-                    ));
+                    let _ = writeln!(
+                        out,
+                        "axle_endpoint_requests_total{{endpoint=\"{escaped}\",class=\"3xx\"}} {e3}"
+                    );
                 }
                 if e4 > 0 {
-                    out.push_str(&format!(
-                        "axle_endpoint_requests_total{{endpoint=\"{escaped}\",class=\"4xx\"}} {e4}\n"
-                    ));
+                    let _ = writeln!(
+                        out,
+                        "axle_endpoint_requests_total{{endpoint=\"{escaped}\",class=\"4xx\"}} {e4}"
+                    );
                 }
                 if e5 > 0 {
-                    out.push_str(&format!(
-                        "axle_endpoint_requests_total{{endpoint=\"{escaped}\",class=\"5xx\"}} {e5}\n"
-                    ));
+                    let _ = writeln!(
+                        out,
+                        "axle_endpoint_requests_total{{endpoint=\"{escaped}\",class=\"5xx\"}} {e5}"
+                    );
                 }
-                latency_lines.push((escaped, lat_us as f64 / 1_000_000.0));
+                ep_snapshots.push((escaped, lat_us as f64 / 1_000_000.0, ep_buckets));
             }
 
             out.push_str("# HELP axle_endpoint_duration_seconds_sum Per-endpoint cumulative latency in seconds.\n");
             out.push_str("# TYPE axle_endpoint_duration_seconds_sum counter\n");
-            for (escaped, sec) in latency_lines {
-                out.push_str(&format!(
-                    "axle_endpoint_duration_seconds_sum{{endpoint=\"{escaped}\"}} {sec:.6}\n"
-                ));
+            for (escaped, sec, _) in &ep_snapshots {
+                let _ = writeln!(
+                    out,
+                    "axle_endpoint_duration_seconds_sum{{endpoint=\"{escaped}\"}} {sec:.6}"
+                );
+            }
+
+            out.push_str(
+                "# HELP axle_endpoint_request_duration_seconds Per-endpoint gateway request latency histogram.\n",
+            );
+            out.push_str("# TYPE axle_endpoint_request_duration_seconds histogram\n");
+            for (escaped, sec, ep_buckets) in &ep_snapshots {
+                let mut cum = 0u64;
+                for (i, &bound) in self.bounds_secs.iter().enumerate() {
+                    cum += ep_buckets[i];
+                    let _ = writeln!(
+                        out,
+                        "axle_endpoint_request_duration_seconds_bucket{{endpoint=\"{escaped}\",le=\"{bound}\"}} {cum}"
+                    );
+                }
+                cum += ep_buckets[num_bounds];
+                let _ = writeln!(
+                    out,
+                    "axle_endpoint_request_duration_seconds_bucket{{endpoint=\"{escaped}\",le=\"+Inf\"}} {cum}"
+                );
+                let _ = writeln!(
+                    out,
+                    "axle_endpoint_request_duration_seconds_sum{{endpoint=\"{escaped}\"}} {sec:.6}"
+                );
+                let _ = writeln!(
+                    out,
+                    "axle_endpoint_request_duration_seconds_count{{endpoint=\"{escaped}\"}} {cum}"
+                );
+            }
+        }
+
+        // Per-endpoint+backend upstream call duration histograms
+        if !self.per_backend.is_empty() {
+            out.push_str(
+                "# HELP axle_backend_request_duration_seconds Per-endpoint and per-backend upstream call latency histogram.\n",
+            );
+            out.push_str("# TYPE axle_backend_request_duration_seconds histogram\n");
+            let mut entries: Vec<((String, usize), Arc<BackendMetrics>)> = self
+                .per_backend
+                .iter()
+                .map(|e| (e.key().clone(), Arc::clone(e.value())))
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+            for ((ep_key, b_idx), bm) in &entries {
+                let escaped = ep_key.replace('\\', "\\\\").replace('"', "\\\"");
+                let (sum_us, b_buckets) = bm.snapshot();
+                let sec = sum_us as f64 / 1_000_000.0;
+                let mut cum = 0u64;
+                for (i, &bound) in self.bounds_secs.iter().enumerate() {
+                    cum += b_buckets[i];
+                    let _ = writeln!(
+                        out,
+                        "axle_backend_request_duration_seconds_bucket{{endpoint=\"{escaped}\",backend=\"{b_idx}\",le=\"{bound}\"}} {cum}"
+                    );
+                }
+                cum += b_buckets[num_bounds];
+                let _ = writeln!(
+                    out,
+                    "axle_backend_request_duration_seconds_bucket{{endpoint=\"{escaped}\",backend=\"{b_idx}\",le=\"+Inf\"}} {cum}"
+                );
+                let _ = writeln!(
+                    out,
+                    "axle_backend_request_duration_seconds_sum{{endpoint=\"{escaped}\",backend=\"{b_idx}\"}} {sec:.6}"
+                );
+                let _ = writeln!(
+                    out,
+                    "axle_backend_request_duration_seconds_count{{endpoint=\"{escaped}\",backend=\"{b_idx}\"}} {cum}"
+                );
             }
         }
 
@@ -428,5 +647,48 @@ impl Metrics {
 impl Default for Metrics {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_custom_bucket_endpoint_and_backend_histograms() {
+        let m = Metrics::with_latency_buckets(&[0.01, 0.1]);
+        let ep = m.register_endpoint("GET", "/v1/items");
+        let b0 = m.register_backend("GET", "/v1/items", 0);
+
+        // 5ms (<= 0.01) and 50ms (<= 0.1)
+        m.record_response(200, 5_000, Some(&ep));
+        m.record_response(200, 50_000, Some(&ep));
+        // 150ms (> 0.1 -> +Inf only)
+        b0.record(150_000);
+
+        let prom = m.render_prometheus();
+        assert!(prom.contains("axle_request_duration_seconds_bucket{le=\"0.01\"} 1\n"));
+        assert!(prom.contains("axle_request_duration_seconds_bucket{le=\"0.1\"} 2\n"));
+        assert!(prom.contains("axle_request_duration_seconds_bucket{le=\"+Inf\"} 2\n"));
+        assert!(prom.contains(
+            "axle_endpoint_request_duration_seconds_bucket{endpoint=\"GET /v1/items\",le=\"0.01\"} 1\n"
+        ));
+        assert!(prom.contains(
+            "axle_endpoint_request_duration_seconds_bucket{endpoint=\"GET /v1/items\",le=\"0.1\"} 2\n"
+        ));
+        assert!(prom.contains(
+            "axle_endpoint_request_duration_seconds_count{endpoint=\"GET /v1/items\"} 2\n"
+        ));
+        assert!(prom
+            .contains("axle_endpoint_duration_seconds_sum{endpoint=\"GET /v1/items\"} 0.055000\n"));
+        assert!(prom.contains(
+            "axle_backend_request_duration_seconds_bucket{endpoint=\"GET /v1/items\",backend=\"0\",le=\"0.1\"} 0\n"
+        ));
+        assert!(prom.contains(
+            "axle_backend_request_duration_seconds_bucket{endpoint=\"GET /v1/items\",backend=\"0\",le=\"+Inf\"} 1\n"
+        ));
+        assert!(prom.contains(
+            "axle_backend_request_duration_seconds_count{endpoint=\"GET /v1/items\",backend=\"0\"} 1\n"
+        ));
     }
 }

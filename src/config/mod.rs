@@ -33,6 +33,9 @@ pub struct GatewayConfig {
     pub server: ServerConfig,
     #[serde(default)]
     pub logging: LoggingConfig,
+    /// Prometheus metrics configuration (e.g. custom latency histogram buckets)
+    #[serde(default)]
+    pub metrics: MetricsConfig,
     /// Global default CORS policy (overridable or disableable per endpoint)
     #[serde(default)]
     pub cors: Option<CorsConfig>,
@@ -237,6 +240,14 @@ fn default_shutdown_timeout() -> Duration {
 }
 fn default_true() -> bool {
     true
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct MetricsConfig {
+    /// Custom latency histogram upper bounds in seconds (strictly increasing, finite, > 0).
+    /// Empty uses the default buckets [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0].
+    #[serde(default)]
+    pub latency_buckets: Vec<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

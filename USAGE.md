@@ -79,7 +79,7 @@ kill -HUP $(pidof axle)
 - When `server.tls` is enabled, Axle reloads the TLS certificate and private key files from disk and swaps the `TlsAcceptor` atomically for new connections (zero-downtime certificate rotation).
 - If valid, the active state is swapped atomically via `ArcSwap` **without dropping in-flight connections**, preserving metric counters (`axle_config_reloads_total` increments).
 - If the new YAML or TLS certificate files are invalid, Axle logs the error and **keeps the previous active configuration and certificates**.
-- Changes to listener/socket `server.*` fields captured at startup (`listen`, `admin_listen`, `max_connections`, `header_read_timeout`, `tls_handshake_timeout`, `http2_keep_alive_interval`, `http2_keep_alive_timeout`, `idle_timeout`, `write_timeout`, `tcp_nodelay`, `shutdown_timeout`, or enabling/disabling `tls`) require a full process restart. Axle logs a `WARN` listing the changed fields; in particular, adding or removing `server.admin_listen` keeps the startup listener behavior until restart so `/__health` is never orphaned.
+- Changes to listener/socket `server.*` fields captured at startup (`listen`, `admin_listen`, `max_connections`, `header_read_timeout`, `tls_handshake_timeout`, `http2_keep_alive_interval`, `http2_keep_alive_timeout`, `idle_timeout`, `write_timeout`, `tcp_nodelay`, `shutdown_timeout`, enabling/disabling `tls`, or changing `metrics.latency_buckets`) require a full process restart. Axle logs a `WARN` listing the changed fields; in particular, adding or removing `server.admin_listen` keeps the startup listener behavior until restart so `/__health` is never orphaned.
 - **Selective state preservation**: Unchanged runtime state is carried over across reload by fingerprinting each owning component's effective config, and only changed components are reset (logged at `INFO`):
   - **Global & per-endpoint rate limiters**: reused when `(per_second, burst, strategy, overflow_multiplier)` is unchanged (for per-endpoint limiters, also keyed by `(method, path)`). Endpoints inheriting the global rate limiter continue sharing the reused global `Arc<RateLimiter>`.
   - **Circuit breakers**: reused per `(method, path, backend_index)` when `(hosts, discovery, url_pattern, max_errors, timeout)` is unchanged.
@@ -128,6 +128,7 @@ All `duration` fields use human-readable `humantime` syntax:
 | `name` | `string` | No | `"axle"` | Gateway instance name (returned in `/__health` and startup logs). |
 | `server` | `ServerConfig` | No | see [Section 4](#4-server) | HTTP/HTTPS listener, timeouts, connection pool, trusted proxies, cache budgets, and compression settings. |
 | `logging` | `LoggingConfig` | No | see [Section 5](#5-logging) | Application log level and format. |
+| `metrics` | `MetricsConfig` | No | default buckets | Prometheus latency histogram bucket configuration (see [Section 11](#11-operational-endpoints-__health--__metrics)). |
 | `cors` | `CorsConfig` | No | `null` (disabled) | Global default CORS policy (overridable or disableable per endpoint). |
 | `rate_limit` | `RateLimitConfig` | No | `null` (disabled) | Global default rate limiter (overridable or disableable per endpoint; also protects unmatched 404/405 routes). |
 | `auth` | `AuthConfig` | No | `null` (disabled) | Global default authentication (overridable or disableable per endpoint; shares compiled validator/JWKS cache). |
@@ -599,10 +600,23 @@ Enabled when `server.metrics_enabled: true`, returning **Prometheus 0.0.4** text
 | `axle_backend_requests_total` | counter | Total outbound upstream backend requests. |
 | `axle_backend_retries_total` | counter | Total upstream retry attempts. |
 | `axle_backend_errors_total` | counter | Total upstream connect errors, timeouts, and `5xx` responses. |
-| `axle_request_duration_seconds` | histogram | End-to-end request latency histogram (buckets 1ms through 1000ms + `+Inf`). |
+| `axle_request_duration_seconds` | histogram | End-to-end gateway request latency histogram (configurable via `metrics.latency_buckets`; defaults to 1ms through 1000ms + `+Inf`). |
 | `axle_endpoint_requests_total{endpoint="...",class="..."}` | counter | Per-endpoint request breakdown by status class. |
-| `axle_endpoint_duration_seconds_sum{endpoint="..."}` | counter | Per-endpoint cumulative latency in seconds. |
+| `axle_endpoint_duration_seconds_sum{endpoint="..."}` | counter | Per-endpoint cumulative latency in seconds (kept for dashboard compatibility). |
+| `axle_endpoint_request_duration_seconds{endpoint="..."}` | histogram | Per-endpoint gateway request latency histogram (`_bucket` with `le`, `_sum`, `_count`) using `metrics.latency_buckets`. |
+| `axle_backend_request_duration_seconds{endpoint="...",backend="..."}` | histogram | Per-endpoint and per-backend index upstream call latency histogram (`_bucket` with `le`, `_sum`, `_count`) using `metrics.latency_buckets`. |
 | `axle_backend_host_healthy{endpoint="...",backend="...",host="..."}` | gauge | Per-host upstream health (`1` = healthy and active, `0` = unhealthy or ejected). |
+
+#### `metrics` Configuration
+
+```yaml
+metrics:
+  latency_buckets: [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5]
+```
+
+| Field | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `latency_buckets` | `f64[]` | No | `[0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0]` | Custom upper bounds (in seconds) applied to global, per-endpoint, and per-backend latency histograms. Values must be finite, `> 0`, strictly increasing, and at most 64 entries. Changing this field requires a restart (warned on `SIGHUP`). |
 
 ---
 

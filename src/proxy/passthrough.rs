@@ -319,6 +319,7 @@ pub async fn execute_passthrough(
         }
 
         metrics.inc_backend_request();
+        let call_start = std::time::Instant::now();
 
         let resp_res = if need_inner_timeout {
             match tokio::time::timeout_at(attempt_deadline, client.request(upstream_req)).await {
@@ -367,6 +368,9 @@ pub async fn execute_passthrough(
                     });
                 }
                 metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+                backend
+                    .metrics
+                    .record(call_start.elapsed().as_micros() as u64);
                 backend.record_passive_outcome(host_slot.as_deref(), true);
                 last_err = Some(BackendCallError { status, message });
                 continue;
@@ -395,6 +399,10 @@ pub async fn execute_passthrough(
                 });
             }
         }
+
+        backend
+            .metrics
+            .record(call_start.elapsed().as_micros() as u64);
 
         if status.is_server_error() && attempt + 1 < max_attempts {
             metrics.backend_errors.fetch_add(1, Ordering::Relaxed);

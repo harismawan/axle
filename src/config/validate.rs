@@ -113,6 +113,26 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         }
     }
 
+    if !cfg.metrics.latency_buckets.is_empty() {
+        if cfg.metrics.latency_buckets.len() > 64 {
+            errors.push("metrics.latency_buckets must contain at most 64 buckets".into());
+        }
+        let mut prev = 0.0f64;
+        for (idx, &bound) in cfg.metrics.latency_buckets.iter().enumerate() {
+            if !bound.is_finite() || bound <= 0.0 {
+                errors.push(format!(
+                    "metrics.latency_buckets[{idx}] must be a positive finite number"
+                ));
+            } else if bound <= prev {
+                errors.push(format!(
+                    "metrics.latency_buckets[{idx}] ({bound}) must be strictly greater than previous bound ({prev})"
+                ));
+            } else {
+                prev = bound;
+            }
+        }
+    }
+
     if let Some(cors) = &cfg.cors {
         validate_cors("cors", cors, &mut errors);
     }
@@ -1109,5 +1129,41 @@ endpoints:
 "#;
         let cfg = GatewayConfig::from_yaml_str(yaml_default).unwrap();
         assert_eq!(cfg.server.write_timeout, std::time::Duration::from_secs(60));
+    }
+
+    #[test]
+    fn validates_metrics_latency_buckets() {
+        let yaml_bad = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+metrics:
+  latency_buckets: [0.1, 0.05, -1.0]
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_bad)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("strictly greater"), "got: {err}");
+        assert!(err.contains("positive finite"), "got: {err}");
+
+        let yaml_ok = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+metrics:
+  latency_buckets: [0.005, 0.05, 0.5]
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let cfg = GatewayConfig::from_yaml_str(yaml_ok).unwrap();
+        assert_eq!(cfg.metrics.latency_buckets, vec![0.005, 0.05, 0.5]);
     }
 }

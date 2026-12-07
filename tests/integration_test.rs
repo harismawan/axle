@@ -7094,3 +7094,132 @@ endpoints:
 
     let _ = shutdown.send(());
 }
+
+#[tokio::test]
+async fn test_metrics_per_endpoint_and_per_backend_histograms_with_custom_buckets() {
+    let upstream_url = spawn_mock_server(|req| async move {
+        let path = req.uri().path().to_string();
+        if path == "/slow" {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+            .unwrap()
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  timeout: "5s"
+metrics:
+  latency_buckets: [0.005, 0.02, 0.2]
+endpoints:
+  - path: "/v1/pass"
+    method: "GET"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/fast"
+  - path: "/v1/agg"
+    method: "GET"
+    output_encoding: "json"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/fast"
+        group: "a"
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/slow"
+        group: "b"
+"#
+    );
+
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let client = reqwest::Client::new();
+
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/v1/pass"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/v1/agg"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    let prom = client
+        .get(format!("{gw_url}/__metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    // Existing metric names preserved with custom bucket bounds
+    assert!(
+        prom.contains("axle_request_duration_seconds_bucket{le=\"0.005\"}"),
+        "missing global custom bucket: {prom}"
+    );
+    assert!(
+        prom.contains("axle_request_duration_seconds_bucket{le=\"0.02\"}"),
+        "missing global 0.02 bucket"
+    );
+    assert!(
+        prom.contains("axle_request_duration_seconds_bucket{le=\"0.2\"}"),
+        "missing global 0.2 bucket"
+    );
+    assert!(prom.contains("axle_endpoint_duration_seconds_sum{endpoint=\"GET /v1/pass\"}"));
+    assert!(prom.contains("axle_endpoint_requests_total{endpoint=\"GET /v1/agg\",class=\"2xx\"} 1"));
+
+    // Per-endpoint gateway request duration histograms
+    assert!(prom.contains("# TYPE axle_endpoint_request_duration_seconds histogram"));
+    assert!(prom.contains(
+        "axle_endpoint_request_duration_seconds_bucket{endpoint=\"GET /v1/pass\",le=\"0.2\"} 1"
+    ));
+    assert!(
+        prom.contains("axle_endpoint_request_duration_seconds_count{endpoint=\"GET /v1/pass\"} 1")
+    );
+    assert!(prom.contains(
+        "axle_endpoint_request_duration_seconds_bucket{endpoint=\"GET /v1/agg\",le=\"0.02\"} 0"
+    ));
+    assert!(prom.contains(
+        "axle_endpoint_request_duration_seconds_bucket{endpoint=\"GET /v1/agg\",le=\"0.2\"} 1"
+    ));
+    assert!(
+        prom.contains("axle_endpoint_request_duration_seconds_count{endpoint=\"GET /v1/agg\"} 1")
+    );
+
+    // Per-endpoint+backend upstream call duration histograms
+    assert!(prom.contains("# TYPE axle_backend_request_duration_seconds histogram"));
+    assert!(prom.contains(
+        "axle_backend_request_duration_seconds_count{endpoint=\"GET /v1/pass\",backend=\"0\"} 1"
+    ));
+    assert!(prom.contains(
+        "axle_backend_request_duration_seconds_count{endpoint=\"GET /v1/agg\",backend=\"0\"} 1"
+    ));
+    assert!(prom.contains(
+        "axle_backend_request_duration_seconds_bucket{endpoint=\"GET /v1/agg\",backend=\"1\",le=\"0.02\"} 0"
+    ));
+    assert!(prom.contains(
+        "axle_backend_request_duration_seconds_bucket{endpoint=\"GET /v1/agg\",backend=\"1\",le=\"0.2\"} 1"
+    ));
+    assert!(prom.contains(
+        "axle_backend_request_duration_seconds_count{endpoint=\"GET /v1/agg\",backend=\"1\"} 1"
+    ));
+
+    let _ = shutdown.send(());
+}
