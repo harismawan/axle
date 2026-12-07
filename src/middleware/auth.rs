@@ -276,7 +276,7 @@ impl CompiledAuth {
         &self,
         headers: &HeaderMap,
         client: &UpstreamClient,
-    ) -> Result<Vec<(HeaderName, HeaderValue)>, &'static str> {
+    ) -> Result<smallvec::SmallVec<[(HeaderName, HeaderValue); 4]>, &'static str> {
         if let Some(ak) = &self.api_key {
             let val = headers
                 .get(&ak.header)
@@ -287,7 +287,7 @@ impl CompiledAuth {
             }
         }
 
-        let mut propagated = Vec::new();
+        let mut propagated = smallvec::SmallVec::new();
         if let Some(jwt) = &self.jwt {
             let raw = headers
                 .get(&jwt.header)
@@ -304,37 +304,39 @@ impl CompiledAuth {
                 return Err("empty bearer token");
             }
 
-            let decoding_key = match &jwt.key_source {
-                JwtKeySource::Static(k) => k.clone(),
+            let jwks_key;
+            let decoding_key: &DecodingKey = match &jwt.key_source {
+                JwtKeySource::Static(k) => k,
                 JwtKeySource::Jwks(cache) => {
                     let header = jsonwebtoken::decode_header(token)
                         .map_err(|_| "malformed JWT header")?;
-                    cache
+                    jwks_key = cache
                         .resolve_key(header.kid.as_deref(), client)
                         .await
-                        .ok_or("no matching JWKS key found")?
+                        .ok_or("no matching JWKS key found")?;
+                    &jwks_key
                 }
             };
 
             if jwt.propagate_claims.is_empty() {
                 // Zero-allocation fast path: skip deserializing claims into HashMap<String, Value>
-                jsonwebtoken::decode::<EmptyClaims>(token, &decoding_key, &jwt.validation)
+                jsonwebtoken::decode::<EmptyClaims>(token, decoding_key, &jwt.validation)
                     .map_err(|_| "invalid or expired JWT")?;
             } else {
                 let token_data = jsonwebtoken::decode::<HashMap<String, Value>>(
                     token,
-                    &decoding_key,
+                    decoding_key,
                     &jwt.validation,
                 )
                 .map_err(|_| "invalid or expired JWT")?;
 
                 for (claim_key, target_header) in &jwt.propagate_claims {
                     if let Some(claim_val) = token_data.claims.get(claim_key) {
-                        let s = match claim_val {
-                            Value::String(s) => s.clone(),
-                            other => other.to_string(),
+                        let hv_res = match claim_val {
+                            Value::String(s) => HeaderValue::from_str(s),
+                            other => HeaderValue::from_str(&other.to_string()),
                         };
-                        if let Ok(hv) = HeaderValue::from_str(&s) {
+                        if let Ok(hv) = hv_res {
                             propagated.push((target_header.clone(), hv));
                         }
                     }

@@ -573,6 +573,9 @@ async fn call_backend_raw(
         *upstream_req.method_mut() = method.clone();
         *upstream_req.uri_mut() = target_uri;
         let out_hdrs = upstream_req.headers_mut();
+        out_hdrs.reserve(
+            forwarding_headers.len() + propagated_headers.len() + backend.extra_headers.len() + 2,
+        );
 
         if scan_req_headers {
             for (name, value) in req_headers {
@@ -597,8 +600,10 @@ async fn call_backend_raw(
         }
 
         // Always strip every configured JWT claim target header even if absent from the token
-        for hdr_name in claim_headers {
-            out_hdrs.remove(hdr_name);
+        if !out_hdrs.is_empty() {
+            for hdr_name in claim_headers {
+                out_hdrs.remove(hdr_name);
+            }
         }
 
         // Gateway-controlled proxy forwarding headers (never client-supplied)
