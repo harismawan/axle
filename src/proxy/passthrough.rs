@@ -1,7 +1,7 @@
 use crate::config::compiled::CompiledEndpoint;
 use crate::metrics::Metrics;
 use crate::proxy::aggregate::{read_limited_body, BackendCallError};
-use crate::proxy::client::{is_hop_by_hop_header, UpstreamClient};
+use crate::proxy::client::{is_forwarding_header, is_hop_by_hop_header, UpstreamClient};
 use crate::proxy::{full_body, ProxyBody};
 use bytes::Bytes;
 use http::header::{HeaderMap, HeaderName, HeaderValue, CONNECTION, CONTENT_TYPE, UPGRADE};
@@ -76,6 +76,7 @@ pub async fn execute_passthrough(
     endpoint: &CompiledEndpoint,
     req_method: &Method,
     req_headers: &HeaderMap,
+    forwarding_headers: &[(HeaderName, HeaderValue)],
     propagated_headers: &[(HeaderName, HeaderValue)],
     params: &[(&str, &str)],
     filtered_query: Option<&str>,
@@ -83,20 +84,35 @@ pub async fn execute_passthrough(
     client_upgrade: Option<OnUpgrade>,
     buffer_for_cache: bool,
     max_body_bytes: usize,
+    endpoint_deadline: tokio::time::Instant,
 ) -> Result<PassthroughResponse, BackendCallError> {
     let backend = &endpoint.backends[0];
 
-    if let Some(cb) = &backend.circuit_breaker {
-        if !cb.allow_request() {
-            metrics
-                .circuit_open_rejections
-                .fetch_add(1, Ordering::Relaxed);
-            return Err(BackendCallError {
-                status: StatusCode::SERVICE_UNAVAILABLE,
-                message: "upstream circuit breaker is open".into(),
-            });
-        }
+    // If pre-upstream work (auth/body read) already exhausted the endpoint budget,
+    // fail without acquiring or blaming the backend's circuit breaker.
+    if tokio::time::Instant::now() >= endpoint_deadline {
+        return Err(BackendCallError {
+            status: StatusCode::GATEWAY_TIMEOUT,
+            message: "endpoint timeout exceeded".into(),
+        });
     }
+
+    let mut cb_permit = if let Some(cb) = &backend.circuit_breaker {
+        match cb.acquire() {
+            Some(p) => Some(p),
+            None => {
+                metrics
+                    .circuit_open_rejections
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(BackendCallError {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    message: "upstream circuit breaker is open".into(),
+                });
+            }
+        }
+    } else {
+        None
+    };
 
     let is_ws = client_upgrade.is_some() && is_websocket_upgrade(req_headers);
     let method = backend
@@ -110,21 +126,39 @@ pub async fn execute_passthrough(
     } else {
         1
     };
-    // Skip redundant inner timer when outer endpoint.timeout already enforces the exact bound
-    let need_inner_timeout = max_attempts > 1 || backend.timeout < endpoint.timeout;
     let scan_req_headers = is_ws || !endpoint.input_headers.is_none();
+    let claim_headers = endpoint.claim_header_names();
 
     let mut last_err = None;
 
     for attempt in 0..max_attempts {
         if attempt > 0 {
-            metrics.backend_retries.fetch_add(1, Ordering::Relaxed);
+            let now = tokio::time::Instant::now();
+            if now >= endpoint_deadline {
+                break;
+            }
             if !backend.retry_backoff.is_zero() {
                 let shift = (attempt - 1).min(5);
                 let delay = backend.retry_backoff.saturating_mul(1u32 << shift);
+                if now + delay >= endpoint_deadline {
+                    break;
+                }
+                metrics.backend_retries.fetch_add(1, Ordering::Relaxed);
                 tokio::time::sleep(delay).await;
+            } else {
+                metrics.backend_retries.fetch_add(1, Ordering::Relaxed);
             }
         }
+
+        let attempt_start = tokio::time::Instant::now();
+        if attempt_start >= endpoint_deadline {
+            last_err = Some(BackendCallError {
+                status: StatusCode::GATEWAY_TIMEOUT,
+                message: "upstream request timed out".into(),
+            });
+            break;
+        }
+        let attempt_deadline = (attempt_start + backend.timeout).min(endpoint_deadline);
 
         let target_uri = backend
             .resolve_uri(start_host_idx, attempt, params, filtered_query)
@@ -149,7 +183,10 @@ pub async fn execute_passthrough(
                     out_hdrs.append(name.clone(), value.clone());
                     continue;
                 }
-                if !is_hop_by_hop_header(lower) && endpoint.input_headers.allows(name) {
+                if !is_hop_by_hop_header(lower)
+                    && !is_forwarding_header(lower)
+                    && endpoint.input_headers.allows(name)
+                {
                     out_hdrs.append(name.clone(), value.clone());
                 }
             }
@@ -161,27 +198,41 @@ pub async fn execute_passthrough(
             }
         }
 
-        for (name, value) in propagated_headers {
-            out_hdrs.append(name.clone(), value.clone());
+        // Always strip every configured JWT claim target header even if absent from the token
+        for hdr_name in claim_headers {
+            out_hdrs.remove(hdr_name);
         }
 
+        // Gateway-controlled proxy forwarding headers (never client-supplied)
+        for (name, value) in forwarding_headers {
+            out_hdrs.insert(name.clone(), value.clone());
+        }
+
+        // Gateway-controlled propagated JWT claims and correlation ID
+        for (name, value) in propagated_headers {
+            out_hdrs.insert(name.clone(), value.clone());
+        }
+
+        // Gateway-controlled backend static extra headers override any client values
         for (name, value) in &backend.extra_headers {
-            out_hdrs.append(name.clone(), value.clone());
+            out_hdrs.insert(name.clone(), value.clone());
         }
 
         metrics.inc_backend_request();
 
-        let resp_res = if need_inner_timeout {
-            match tokio::time::timeout(backend.timeout, client.request(upstream_req)).await {
-                Ok(r) => r.map_err(|e| (StatusCode::BAD_GATEWAY, format!("upstream request failed: {e}"))),
-                Err(_) => Err((StatusCode::GATEWAY_TIMEOUT, "upstream request timed out".into())),
-            }
-        } else {
-            client
-                .request(upstream_req)
-                .await
-                .map_err(|e| (StatusCode::BAD_GATEWAY, format!("upstream request failed: {e}")))
-        };
+        let resp_res =
+            match tokio::time::timeout_at(attempt_deadline, client.request(upstream_req)).await {
+                Ok(r) => r.map_err(|e| {
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        format!("upstream request failed: {e}"),
+                    )
+                }),
+                Err(_) => Err((
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "upstream request timed out".into(),
+                )),
+            };
 
         let mut resp = match resp_res {
             Ok(r) => r,
@@ -205,11 +256,11 @@ pub async fn execute_passthrough(
 
         if status.is_server_error() {
             metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
-            if let Some(cb) = &backend.circuit_breaker {
-                cb.record_failure();
+            if let Some(permit) = cb_permit.take() {
+                permit.record_failure();
             }
-        } else if let Some(cb) = &backend.circuit_breaker {
-            cb.record_success();
+        } else if let Some(permit) = cb_permit.take() {
+            permit.record_success();
         }
 
         // Full-duplex WebSocket tunnel on 101 Switching Protocols
@@ -249,7 +300,21 @@ pub async fn execute_passthrough(
         strip_hop_by_hop_in_place(&mut resp_parts.headers, false);
 
         if buffer_for_cache {
-            let body = read_limited_body(resp_body, max_body_bytes).await?;
+            let body = match tokio::time::timeout_at(
+                attempt_deadline,
+                read_limited_body(resp_body, max_body_bytes),
+            )
+            .await
+            {
+                Ok(Ok(b)) => b,
+                Ok(Err(e)) => return Err(e.into_call_error()),
+                Err(_) => {
+                    return Err(BackendCallError {
+                        status: StatusCode::GATEWAY_TIMEOUT,
+                        message: "upstream body read timed out".into(),
+                    })
+                }
+            };
             return Ok(PassthroughResponse {
                 status,
                 headers: resp_parts.headers,
@@ -265,8 +330,8 @@ pub async fn execute_passthrough(
         });
     }
 
-    if let Some(cb) = &backend.circuit_breaker {
-        cb.record_failure();
+    if let Some(permit) = cb_permit.take() {
+        permit.record_failure();
     }
 
     Err(last_err.unwrap_or_else(|| BackendCallError {

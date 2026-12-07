@@ -120,6 +120,24 @@ pub struct ServerConfig {
     /// Header used to propagate or auto-generate request correlation IDs
     #[serde(default = "default_request_id_header")]
     pub request_id_header: String,
+    /// Timeout for reading incoming HTTP/1.1 request headers (Slowloris protection)
+    #[serde(default = "default_header_read_timeout", with = "humantime_serde")]
+    pub header_read_timeout: Duration,
+    /// Timeout for completing incoming TLS handshakes
+    #[serde(default = "default_tls_handshake_timeout", with = "humantime_serde")]
+    pub tls_handshake_timeout: Duration,
+    /// Interval for HTTP/2 PING keep-alive frames
+    #[serde(default = "default_http2_keep_alive_interval", with = "humantime_serde")]
+    pub http2_keep_alive_interval: Duration,
+    /// Timeout waiting for an HTTP/2 PING keep-alive acknowledgement
+    #[serde(default = "default_http2_keep_alive_timeout", with = "humantime_serde")]
+    pub http2_keep_alive_timeout: Duration,
+    /// Idle timeout before closing keep-alive HTTP/1.1 or HTTP/2 connections with no active streams
+    #[serde(default = "default_idle_timeout", with = "humantime_serde")]
+    pub idle_timeout: Duration,
+    /// Maximum concurrent client TCP connections accepted by the server
+    #[serde(default = "default_max_connections")]
+    pub max_connections: usize,
 }
 
 impl Default for ServerConfig {
@@ -139,12 +157,36 @@ impl Default for ServerConfig {
             compression: None,
             access_log: false,
             request_id_header: default_request_id_header(),
+            header_read_timeout: default_header_read_timeout(),
+            tls_handshake_timeout: default_tls_handshake_timeout(),
+            http2_keep_alive_interval: default_http2_keep_alive_interval(),
+            http2_keep_alive_timeout: default_http2_keep_alive_timeout(),
+            idle_timeout: default_idle_timeout(),
+            max_connections: default_max_connections(),
         }
     }
 }
 
 fn default_request_id_header() -> String {
     "X-Request-Id".to_string()
+}
+fn default_header_read_timeout() -> Duration {
+    Duration::from_secs(10)
+}
+fn default_tls_handshake_timeout() -> Duration {
+    Duration::from_secs(10)
+}
+fn default_http2_keep_alive_interval() -> Duration {
+    Duration::from_secs(30)
+}
+fn default_http2_keep_alive_timeout() -> Duration {
+    Duration::from_secs(10)
+}
+fn default_idle_timeout() -> Duration {
+    Duration::from_secs(60)
+}
+fn default_max_connections() -> usize {
+    10_000
 }
 
 fn default_listen() -> String {
