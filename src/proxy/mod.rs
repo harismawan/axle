@@ -129,23 +129,48 @@ impl GatewayState {
     /// (used by `axle check` dry-run validation).
     pub fn from_config_for_check(cfg: &GatewayConfig) -> Result<Self, ConfigError> {
         let metrics = Arc::new(Metrics::new());
-        Self::build_state(cfg, metrics, false)
+        Self::build_state(cfg, metrics, None, false)
     }
 
-    /// Build a fresh `GatewayState` preserving an existing `Metrics` registry (used for SIGHUP reload).
+    /// Build a fresh `GatewayState` preserving an existing `Metrics` registry.
     pub fn from_config_with_metrics(
         cfg: &GatewayConfig,
         metrics: Arc<Metrics>,
     ) -> Result<Self, ConfigError> {
-        Self::build_state(cfg, metrics, true)
+        Self::build_state(cfg, metrics, None, true)
+    }
+
+    /// Build a reloaded `GatewayState` carrying over unchanged stateful components
+    /// (rate limiters, circuit breakers, JWKS caches, health/outlier pools, response caches)
+    /// from `prev` and logging any reset components.
+    pub fn from_config_reloading(
+        cfg: &GatewayConfig,
+        prev: &GatewayState,
+    ) -> Result<Self, ConfigError> {
+        Self::build_state(cfg, Arc::clone(&prev.metrics), Some(prev), true)
     }
 
     fn build_state(
         cfg: &GatewayConfig,
         metrics: Arc<Metrics>,
+        prev: Option<&GatewayState>,
         spawn_bg: bool,
     ) -> Result<Self, ConfigError> {
-        let compiled = CompiledGateway::compile(cfg, &metrics)?;
+        let (compiled, resets) = CompiledGateway::compile_with_carryover(
+            cfg,
+            &metrics,
+            prev.map(|p| &p.config.reload_state),
+        )?;
+        if prev.is_some() {
+            if resets.is_empty() {
+                info!("configuration reload preserved all stateful components");
+            } else {
+                info!(
+                    reset_components = %resets.join(", "),
+                    "configuration reload reset changed stateful components"
+                );
+            }
+        }
         let router = Router::build(&compiled.endpoints)?;
         let client = client::build_upstream_client(&compiled.server);
         let h2_client = client::build_upstream_client_h2c(&compiled.server);
