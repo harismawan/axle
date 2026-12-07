@@ -145,10 +145,7 @@ fn is_dot_segment(seg: &str) -> bool {
 ///   (`.`,`..`, raw or percent-encoded), raw or percent-encoded `\`, percent-encoded `/`, and control/NUL bytes.
 pub fn validate_route_param(val: &str, is_catch_all: bool) -> Result<(), &'static str> {
     // Reject raw backslash and ASCII control bytes
-    if val
-        .bytes()
-        .any(|b| b == b'\\' || b < 0x20 || b == 0x7f)
-    {
+    if val.bytes().any(|b| b == b'\\' || b < 0x20 || b == 0x7f) {
         return Err("invalid characters in route parameter");
     }
 
@@ -189,8 +186,23 @@ fn push_percent_encoded(out: &mut String, b: u8) {
 fn append_encoded_query_param(out: &mut String, val: &str) {
     for &b in val.as_bytes() {
         match b {
-            b'&' | b'=' | b'#' | b'+' | b'?' | b' ' | b'"' | b'<' | b'>' | b'{' | b'}'
-            | b'|' | b'\\' | b'^' | b'`' | 0x00..=0x1f | 0x7f => push_percent_encoded(out, b),
+            b'&'
+            | b'='
+            | b'#'
+            | b'+'
+            | b'?'
+            | b' '
+            | b'"'
+            | b'<'
+            | b'>'
+            | b'{'
+            | b'}'
+            | b'|'
+            | b'\\'
+            | b'^'
+            | b'`'
+            | 0x00..=0x1f
+            | 0x7f => push_percent_encoded(out, b),
             _ => out.push(b as char),
         }
     }
@@ -199,8 +211,20 @@ fn append_encoded_query_param(out: &mut String, val: &str) {
 fn append_encoded_path_param(out: &mut String, val: &str) {
     for &b in val.as_bytes() {
         match b {
-            b'?' | b'#' | b' ' | b'"' | b'<' | b'>' | b'{' | b'}' | b'|' | b'\\' | b'^'
-            | b'`' | 0x00..=0x1f | 0x7f => push_percent_encoded(out, b),
+            b'?'
+            | b'#'
+            | b' '
+            | b'"'
+            | b'<'
+            | b'>'
+            | b'{'
+            | b'}'
+            | b'|'
+            | b'\\'
+            | b'^'
+            | b'`'
+            | 0x00..=0x1f
+            | 0x7f => push_percent_encoded(out, b),
             _ => out.push(b as char),
         }
     }
@@ -257,7 +281,12 @@ impl CompiledUrlTemplate {
             .any(|s| matches!(s, TemplateSegment::Param { .. }))
     }
 
-    pub fn render(&self, base_host: &str, params: &[(&str, &str)], extra_query: Option<&str>) -> String {
+    pub fn render(
+        &self,
+        base_host: &str,
+        params: &[(&str, &str)],
+        extra_query: Option<&str>,
+    ) -> String {
         let mut out = String::with_capacity(base_host.len() + 64);
         out.push_str(base_host);
 
@@ -477,7 +506,12 @@ impl CompiledBackend {
             })
             .collect();
         // Deterministic ordering: deepest source paths first, then lexicographical
-        mapping.sort_by(|a, b| b.from.len().cmp(&a.from.len()).then_with(|| a.from.cmp(&b.from)));
+        mapping.sort_by(|a, b| {
+            b.from
+                .len()
+                .cmp(&a.from.len())
+                .then_with(|| a.from.cmp(&b.from))
+        });
 
         let url_template = CompiledUrlTemplate::compile(&cfg.url_pattern);
         let static_uris = if !url_template.has_params() {
@@ -585,7 +619,10 @@ impl CompiledBackend {
             retries: cfg.retries,
             retry_backoff: cfg.retry_backoff,
             retry_non_idempotent: cfg.retry_non_idempotent,
-            circuit_breaker: cfg.circuit_breaker.as_ref().map(CircuitBreaker::from_config),
+            circuit_breaker: cfg
+                .circuit_breaker
+                .as_ref()
+                .map(CircuitBreaker::from_config),
             http2_only: cfg.http2_only,
             client,
             host_override,
@@ -636,7 +673,9 @@ impl CompiledBackend {
                 }
             }
             let rendered = self.url_template.render(&slot.host, params, extra_query);
-            let uri = rendered.parse::<Uri>().map_err(ResolveUriError::InvalidUri)?;
+            let uri = rendered
+                .parse::<Uri>()
+                .map_err(ResolveUriError::InvalidUri)?;
             return Ok((uri, Some(slot)));
         }
 
@@ -646,8 +685,12 @@ impl CompiledBackend {
                 return Ok((uris[idx].clone(), None));
             }
         }
-        let rendered = self.url_template.render(&self.hosts[idx], params, extra_query);
-        let uri = rendered.parse::<Uri>().map_err(ResolveUriError::InvalidUri)?;
+        let rendered = self
+            .url_template
+            .render(&self.hosts[idx], params, extra_query);
+        let uri = rendered
+            .parse::<Uri>()
+            .map_err(ResolveUriError::InvalidUri)?;
         Ok((uri, None))
     }
 
@@ -918,7 +961,8 @@ impl CompiledGateway {
             response_headers: &cfg.response_headers,
         };
 
-        let mut tls_clients: HashMap<(BackendTlsConfig, bool), Arc<UpstreamClient>> = HashMap::new();
+        let mut tls_clients: HashMap<(BackendTlsConfig, bool), Arc<UpstreamClient>> =
+            HashMap::new();
         let mut endpoints = Vec::with_capacity(cfg.endpoints.len());
         for ep in &cfg.endpoints {
             endpoints.push(Arc::new(CompiledEndpoint::compile(

@@ -130,7 +130,10 @@ pub struct ServerConfig {
     #[serde(default = "default_tls_handshake_timeout", with = "humantime_serde")]
     pub tls_handshake_timeout: Duration,
     /// Interval for HTTP/2 PING keep-alive frames
-    #[serde(default = "default_http2_keep_alive_interval", with = "humantime_serde")]
+    #[serde(
+        default = "default_http2_keep_alive_interval",
+        with = "humantime_serde"
+    )]
     pub http2_keep_alive_interval: Duration,
     /// Timeout waiting for an HTTP/2 PING keep-alive acknowledgement
     #[serde(default = "default_http2_keep_alive_timeout", with = "humantime_serde")]
@@ -578,7 +581,10 @@ pub struct DiscoveryConfig {
     #[serde(default = "default_discovery_scheme")]
     pub scheme: String,
     /// Interval between background DNS refreshes (default: 30s)
-    #[serde(default = "default_discovery_refresh_interval", with = "humantime_serde")]
+    #[serde(
+        default = "default_discovery_refresh_interval",
+        with = "humantime_serde"
+    )]
     pub refresh_interval: Duration,
 }
 

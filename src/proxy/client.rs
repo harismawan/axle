@@ -267,7 +267,9 @@ pub fn build_custom_upstream_client(
             .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
     } else if let Some(ca_path) = &tls.ca_file {
         let f = File::open(ca_path).map_err(|e| {
-            ConfigError::Compile(format!("failed to open backend tls.ca_file '{ca_path}': {e}"))
+            ConfigError::Compile(format!(
+                "failed to open backend tls.ca_file '{ca_path}': {e}"
+            ))
         })?;
         let mut reader = BufReader::new(f);
         let certs: Vec<_> = rustls_pemfile::certs(&mut reader)
@@ -333,9 +335,9 @@ pub fn build_custom_upstream_client(
                     ))
                 })?;
 
-            wants_auth
-                .with_client_auth_cert(certs, key)
-                .map_err(|e| ConfigError::Compile(format!("invalid backend mTLS client cert/key: {e}")))?
+            wants_auth.with_client_auth_cert(certs, key).map_err(|e| {
+                ConfigError::Compile(format!("invalid backend mTLS client cert/key: {e}"))
+            })?
         }
         _ => wants_auth.with_no_client_auth(),
     };
@@ -423,10 +425,6 @@ pub fn parse_connection_headers(headers: &HeaderMap) -> SmallVec<[HeaderName; 4]
 pub fn is_forwarding_header(name: &str) -> bool {
     matches!(
         name,
-        "x-forwarded-for"
-            | "x-forwarded-proto"
-            | "x-forwarded-host"
-            | "x-real-ip"
-            | "forwarded"
+        "x-forwarded-for" | "x-forwarded-proto" | "x-forwarded-host" | "x-real-ip" | "forwarded"
     )
 }

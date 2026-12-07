@@ -440,8 +440,11 @@ pub fn spawn_dns_discovery_task(
         .min(Duration::from_secs(5))
         .max(Duration::from_millis(500));
     spawn_dns_discovery_with_resolver(pool, cfg, url_template, move |dns, port| async move {
-        match tokio::time::timeout(lookup_timeout, tokio::net::lookup_host((dns.as_str(), port)))
-            .await
+        match tokio::time::timeout(
+            lookup_timeout,
+            tokio::net::lookup_host((dns.as_str(), port)),
+        )
+        .await
         {
             Ok(Ok(iter)) => Ok(iter.map(|sa| sa.ip()).collect()),
             Ok(Err(e)) => Err(e.to_string()),
@@ -591,7 +594,10 @@ mod tests {
         // Mark ip1 unhealthy
         {
             let list = pool.hosts.load();
-            let slot1 = list.iter().find(|s| s.host == "http://10.0.0.1:8080").unwrap();
+            let slot1 = list
+                .iter()
+                .find(|s| s.host == "http://10.0.0.1:8080")
+                .unwrap();
             slot1.record_active_result(false, &hc);
         }
 

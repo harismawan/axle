@@ -7,7 +7,9 @@ use crate::proxy::client::{
 };
 use crate::proxy::{full_body, ProxyBody};
 use bytes::Bytes;
-use http::header::{HeaderMap, HeaderName, HeaderValue, CONNECTION, CONTENT_TYPE, HOST, TE, UPGRADE};
+use http::header::{
+    HeaderMap, HeaderName, HeaderValue, CONNECTION, CONTENT_TYPE, HOST, TE, UPGRADE,
+};
 use http::{Method, Request, StatusCode};
 use hyper::body::Incoming;
 use hyper::upgrade::OnUpgrade;
@@ -140,10 +142,7 @@ pub async fn execute_passthrough(
     };
 
     let is_ws = client_upgrade.is_some() && is_websocket_upgrade(req_headers);
-    let method = backend
-        .method_override
-        .as_ref()
-        .unwrap_or(req_method);
+    let method = backend.method_override.as_ref().unwrap_or(req_method);
 
     let mut streamed_body = match req_body {
         PassthroughReqBody::Empty => None,
@@ -271,10 +270,10 @@ pub async fn execute_passthrough(
         if (backend.http2_only || endpoint.input_headers.allows(&TE))
             && req_headers.contains_key(TE)
         {
-            let only_trailers = req_headers
-                .get_all(TE)
-                .iter()
-                .all(|v| v.to_str().is_ok_and(|s| s.trim().eq_ignore_ascii_case("trailers")));
+            let only_trailers = req_headers.get_all(TE).iter().all(|v| {
+                v.to_str()
+                    .is_ok_and(|s| s.trim().eq_ignore_ascii_case("trailers"))
+            });
             if only_trailers {
                 out_hdrs.insert(TE, HeaderValue::from_static("trailers"));
             }

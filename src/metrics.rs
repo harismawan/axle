@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 /// Latency histogram upper bounds in milliseconds.
-const LATENCY_BUCKETS_MS: [f64; 10] = [1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0];
+const LATENCY_BUCKETS_MS: [f64; 10] =
+    [1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0];
 
 /// Number of cache-line-aligned shards to eliminate cross-core false sharing on hot counters.
 const NUM_SHARDS: usize = 16;
@@ -303,10 +304,18 @@ impl Metrics {
 
         out.push_str("# HELP axle_http_responses_total HTTP responses grouped by status class.\n");
         out.push_str("# TYPE axle_http_responses_total counter\n");
-        out.push_str(&format!("axle_http_responses_total{{class=\"2xx\"}} {s2}\n"));
-        out.push_str(&format!("axle_http_responses_total{{class=\"3xx\"}} {s3}\n"));
-        out.push_str(&format!("axle_http_responses_total{{class=\"4xx\"}} {s4}\n"));
-        out.push_str(&format!("axle_http_responses_total{{class=\"5xx\"}} {s5}\n"));
+        out.push_str(&format!(
+            "axle_http_responses_total{{class=\"2xx\"}} {s2}\n"
+        ));
+        out.push_str(&format!(
+            "axle_http_responses_total{{class=\"3xx\"}} {s3}\n"
+        ));
+        out.push_str(&format!(
+            "axle_http_responses_total{{class=\"4xx\"}} {s4}\n"
+        ));
+        out.push_str(&format!(
+            "axle_http_responses_total{{class=\"5xx\"}} {s5}\n"
+        ));
 
         out.push_str("# HELP axle_rate_limited_total Requests rejected by rate limiter.\n");
         out.push_str("# TYPE axle_rate_limited_total counter\n");
@@ -322,8 +331,12 @@ impl Metrics {
 
         out.push_str("# HELP axle_cache_requests_total In-memory response cache lookups.\n");
         out.push_str("# TYPE axle_cache_requests_total counter\n");
-        out.push_str(&format!("axle_cache_requests_total{{result=\"hit\"}} {ch}\n"));
-        out.push_str(&format!("axle_cache_requests_total{{result=\"miss\"}} {cm}\n"));
+        out.push_str(&format!(
+            "axle_cache_requests_total{{result=\"hit\"}} {ch}\n"
+        ));
+        out.push_str(&format!(
+            "axle_cache_requests_total{{result=\"miss\"}} {cm}\n"
+        ));
 
         out.push_str("# HELP axle_backend_requests_total Total upstream backend calls.\n");
         out.push_str("# TYPE axle_backend_requests_total counter\n");
@@ -337,7 +350,9 @@ impl Metrics {
         out.push_str("# TYPE axle_backend_errors_total counter\n");
         out.push_str(&format!("axle_backend_errors_total {berr}\n"));
 
-        out.push_str("# HELP axle_request_duration_seconds End-to-end request latency histogram.\n");
+        out.push_str(
+            "# HELP axle_request_duration_seconds End-to-end request latency histogram.\n",
+        );
         out.push_str("# TYPE axle_request_duration_seconds histogram\n");
         let mut cumulative = 0u64;
         for (i, &ms) in LATENCY_BUCKETS_MS.iter().enumerate() {
@@ -358,7 +373,9 @@ impl Metrics {
 
         // Per-endpoint metrics
         if !self.per_endpoint.is_empty() {
-            out.push_str("# HELP axle_endpoint_requests_total Per-endpoint HTTP requests by status class.\n");
+            out.push_str(
+                "# HELP axle_endpoint_requests_total Per-endpoint HTTP requests by status class.\n",
+            );
             out.push_str("# TYPE axle_endpoint_requests_total counter\n");
             let mut entries: Vec<(String, Arc<EndpointMetrics>)> = self
                 .per_endpoint

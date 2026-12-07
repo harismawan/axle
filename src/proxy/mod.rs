@@ -264,8 +264,7 @@ fn try_serve_operational(
             "uptime_seconds": state.metrics.uptime_secs(),
             "in_flight": state.metrics.in_flight_count(),
         });
-        let body = serde_json::to_vec(&payload)
-            .unwrap_or_else(|_| br#"{"status":"ok"}"#.to_vec());
+        let body = serde_json::to_vec(&payload).unwrap_or_else(|_| br#"{"status":"ok"}"#.to_vec());
         return Some(json_response(StatusCode::OK, Bytes::from(body)));
     }
     if state.config.server.metrics_enabled && path == "/__metrics" {
@@ -936,11 +935,15 @@ async fn dispatch_request(
         match prepared_body {
             PreparedReqBody::Passthrough(req_body) => {
                 let backend0 = &endpoint.backends[0];
-                let upstream_client = backend0.client.as_deref().unwrap_or(if backend0.http2_only {
-                    &state.h2_client
-                } else {
-                    &state.client
-                });
+                let upstream_client =
+                    backend0
+                        .client
+                        .as_deref()
+                        .unwrap_or(if backend0.http2_only {
+                            &state.h2_client
+                        } else {
+                            &state.client
+                        });
                 let res = execute_passthrough(
                     upstream_client,
                     &state.metrics,
@@ -1095,15 +1098,15 @@ async fn maybe_compress_async(
     body: Bytes,
 ) -> Bytes {
     match compression {
-        Some(comp) => comp.compress_body_async(req_headers, resp_headers, body).await,
+        Some(comp) => {
+            comp.compress_body_async(req_headers, resp_headers, body)
+                .await
+        }
         None => body,
     }
 }
 
-async fn read_incoming_body(
-    mut body: Incoming,
-    max_bytes: usize,
-) -> Result<Bytes, StatusCode> {
+async fn read_incoming_body(mut body: Incoming, max_bytes: usize) -> Result<Bytes, StatusCode> {
     let mut first: Option<Bytes> = None;
     let mut collected: Option<Vec<u8>> = None;
 
@@ -1160,7 +1163,7 @@ fn error_json(status: StatusCode, msg: &str) -> Response<ProxyBody> {
         "error": msg,
         "status": status.as_u16()
     });
-    let bytes = serde_json::to_vec(&payload)
-        .unwrap_or_else(|_| b"{\"error\":\"internal error\"}".to_vec());
+    let bytes =
+        serde_json::to_vec(&payload).unwrap_or_else(|_| b"{\"error\":\"internal error\"}".to_vec());
     json_response(status, Bytes::from(bytes))
 }

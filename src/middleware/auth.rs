@@ -308,8 +308,8 @@ impl CompiledAuth {
             let decoding_key: &DecodingKey = match &jwt.key_source {
                 JwtKeySource::Static(k) => k,
                 JwtKeySource::Jwks(cache) => {
-                    let header = jsonwebtoken::decode_header(token)
-                        .map_err(|_| "malformed JWT header")?;
+                    let header =
+                        jsonwebtoken::decode_header(token).map_err(|_| "malformed JWT header")?;
                     jwks_key = cache
                         .resolve_key(header.kid.as_deref(), client)
                         .await
@@ -394,11 +394,8 @@ impl CompiledJwt {
                         ConfigError::Compile(format!("invalid RSA public key PEM: {e}"))
                     })?
                 }
-                Algorithm::ES256 | Algorithm::ES384 => {
-                    DecodingKey::from_ec_pem(secret.as_bytes()).map_err(|e| {
-                        ConfigError::Compile(format!("invalid EC public key PEM: {e}"))
-                    })?
-                }
+                Algorithm::ES256 | Algorithm::ES384 => DecodingKey::from_ec_pem(secret.as_bytes())
+                    .map_err(|e| ConfigError::Compile(format!("invalid EC public key PEM: {e}")))?,
                 _ => unreachable!(),
             };
             JwtKeySource::Static(decoding_key)
@@ -724,7 +721,10 @@ mod tests {
         assert_eq!(hits.load(Ordering::Relaxed), 2);
 
         // Bogus kid immediately after rotation must still be blocked by cooldown (no storm)
-        assert!(cache.resolve_key(Some("still-bogus"), &client).await.is_none());
+        assert!(cache
+            .resolve_key(Some("still-bogus"), &client)
+            .await
+            .is_none());
         assert_eq!(hits.load(Ordering::Relaxed), 2);
 
         // Token without kid still falls back to the loaded key

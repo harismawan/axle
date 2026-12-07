@@ -442,10 +442,19 @@ mod tests {
         // Wait for half-open window, acquire probe, then drop without outcome -> reopens
         std::thread::sleep(Duration::from_millis(30));
         let probe = cb.acquire().expect("half-open probe must be granted");
-        assert!(cb.acquire().is_none(), "second concurrent probe must be denied");
+        assert!(
+            cb.acquire().is_none(),
+            "second concurrent probe must be denied"
+        );
         drop(probe);
-        assert!(cb.is_open(), "aborted half-open probe must return breaker to OPEN");
-        assert!(cb.acquire().is_none(), "reopened breaker must reject during fresh timeout");
+        assert!(
+            cb.is_open(),
+            "aborted half-open probe must return breaker to OPEN"
+        );
+        assert!(
+            cb.acquire().is_none(),
+            "reopened breaker must reject during fresh timeout"
+        );
 
         // Safety net: a stuck probe held past timeout_ms allows one replacement probe,
         // and dropping the old stuck probe afterwards does not clobber the replacement.
@@ -581,7 +590,10 @@ mod tests {
             cb.is_open(),
             "concurrent stale successes must not close OPEN breaker"
         );
-        assert!(cb.acquire().is_none(), "must still reject before 60ms timeout");
+        assert!(
+            cb.acquire().is_none(),
+            "must still reject before 60ms timeout"
+        );
 
         // Sleep 38ms more (total ~68ms > 60ms, well before 30+60=90ms): probe must be admitted!
         std::thread::sleep(Duration::from_millis(38));

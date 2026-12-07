@@ -48,7 +48,12 @@ impl CompiledCors {
         })
     }
 
-    pub fn apply_headers(&self, req_headers: &HeaderMap, resp_headers: &mut HeaderMap, is_preflight: bool) {
+    pub fn apply_headers(
+        &self,
+        req_headers: &HeaderMap,
+        resp_headers: &mut HeaderMap,
+        is_preflight: bool,
+    ) {
         let origin = req_headers.get(ORIGIN).and_then(|v| v.to_str().ok());
 
         let allowed_origin_val = if self.allow_any_origin && !self.allow_credentials {

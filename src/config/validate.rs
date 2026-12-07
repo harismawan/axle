@@ -1,6 +1,4 @@
-use super::{
-    AuthConfig, ConfigError, CorsConfig, GatewayConfig, OutputEncoding, RateLimitConfig,
-};
+use super::{AuthConfig, ConfigError, CorsConfig, GatewayConfig, OutputEncoding, RateLimitConfig};
 use http::header::{HeaderName, HeaderValue};
 use http::{Method, Uri};
 use ipnet::IpNet;
@@ -157,10 +155,7 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
 
         let method_upper = ep.method.to_uppercase();
         if method_upper != "ANY" && Method::from_bytes(method_upper.as_bytes()).is_err() {
-            errors.push(format!(
-                "{prefix}: invalid HTTP method '{}'",
-                ep.method
-            ));
+            errors.push(format!("{prefix}: invalid HTTP method '{}'", ep.method));
         }
 
         if !seen_routes.insert((method_upper.clone(), ep.path.clone())) {
@@ -218,10 +213,14 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
 
         for (k, v) in &ep.response_headers {
             if HeaderName::from_bytes(k.as_bytes()).is_err() {
-                errors.push(format!("{prefix}.response_headers: invalid header name '{k}'"));
+                errors.push(format!(
+                    "{prefix}.response_headers: invalid header name '{k}'"
+                ));
             }
             if HeaderValue::from_str(v).is_err() {
-                errors.push(format!("{prefix}.response_headers: invalid header value for '{k}'"));
+                errors.push(format!(
+                    "{prefix}.response_headers: invalid header value for '{k}'"
+                ));
             }
         }
 
@@ -275,9 +274,7 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
                     ));
                 }
                 if disc.refresh_interval.is_zero() {
-                    errors.push(format!(
-                        "{b_prefix}.discovery.refresh_interval must be > 0"
-                    ));
+                    errors.push(format!("{b_prefix}.discovery.refresh_interval must be > 0"));
                 }
                 if scheme_lower == "https"
                     && backend
@@ -370,16 +367,22 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
 
             for (k, v) in &backend.extra_headers {
                 if HeaderName::from_bytes(k.as_bytes()).is_err() {
-                    errors.push(format!("{b_prefix}.extra_headers: invalid header name '{k}'"));
+                    errors.push(format!(
+                        "{b_prefix}.extra_headers: invalid header name '{k}'"
+                    ));
                 }
                 if HeaderValue::from_str(v).is_err() {
-                    errors.push(format!("{b_prefix}.extra_headers: invalid header value for '{k}'"));
+                    errors.push(format!(
+                        "{b_prefix}.extra_headers: invalid header value for '{k}'"
+                    ));
                 }
             }
 
             if let Some(cb) = &backend.circuit_breaker {
                 if cb.max_errors == 0 {
-                    errors.push(format!("{b_prefix}.circuit_breaker.max_errors must be >= 1"));
+                    errors.push(format!(
+                        "{b_prefix}.circuit_breaker.max_errors must be >= 1"
+                    ));
                 }
                 if cb.timeout.is_zero() {
                     errors.push(format!("{b_prefix}.circuit_breaker.timeout must be > 0"));
@@ -565,7 +568,9 @@ fn validate_rate_limit(prefix: &str, rl: &RateLimitConfig, errors: &mut Vec<Stri
         return;
     }
     if !rl.per_second.is_finite() || rl.per_second <= 0.0 {
-        errors.push(format!("{prefix}.per_second must be a positive finite number"));
+        errors.push(format!(
+            "{prefix}.per_second must be a positive finite number"
+        ));
     }
     if let Some(burst) = rl.burst {
         if burst == 0 {
@@ -582,7 +587,9 @@ fn validate_auth(prefix: &str, auth: &AuthConfig, errors: &mut Vec<String>) {
         return;
     }
     if auth.api_key.is_none() && auth.jwt.is_none() {
-        errors.push(format!("{prefix}: must configure either 'api_key' or 'jwt'"));
+        errors.push(format!(
+            "{prefix}: must configure either 'api_key' or 'jwt'"
+        ));
     }
     if let Some(ak) = &auth.api_key {
         if ak.keys.is_empty() {
@@ -590,9 +597,7 @@ fn validate_auth(prefix: &str, auth: &AuthConfig, errors: &mut Vec<String>) {
         }
         for (idx, k) in ak.keys.iter().enumerate() {
             if k.trim().is_empty() {
-                errors.push(format!(
-                    "{prefix}.api_key.keys[{idx}] must not be empty"
-                ));
+                errors.push(format!("{prefix}.api_key.keys[{idx}] must not be empty"));
             }
         }
         if HeaderName::from_bytes(ak.header.as_bytes()).is_err() {
@@ -621,9 +626,7 @@ fn validate_auth(prefix: &str, auth: &AuthConfig, errors: &mut Vec<String>) {
                     "{prefix}.jwt.jwks_url '{url}' must start with http:// or https://"
                 ));
             } else if url.parse::<Uri>().is_err() {
-                errors.push(format!(
-                    "{prefix}.jwt.jwks_url '{url}' is not a valid URI"
-                ));
+                errors.push(format!("{prefix}.jwt.jwks_url '{url}' is not a valid URI"));
             }
             if jwt.jwks_refresh_interval.is_zero() {
                 errors.push(format!(
@@ -814,7 +817,10 @@ endpoints:
         let err = GatewayConfig::from_yaml_str(yaml_bad)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("undeclared route parameter '{user_id}'"), "got: {err}");
+        assert!(
+            err.contains("undeclared route parameter '{user_id}'"),
+            "got: {err}"
+        );
 
         let yaml_ok = r#"
 version: 1
@@ -862,7 +868,10 @@ endpoints:
         let err = GatewayConfig::from_yaml_str(yaml_half_mtls)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("client_cert_file and client_key_file"), "got: {err}");
+        assert!(
+            err.contains("client_cert_file and client_key_file"),
+            "got: {err}"
+        );
 
         let yaml_bad_sni = r#"
 version: 1
@@ -899,7 +908,10 @@ endpoints:
         let err = GatewayConfig::from_yaml_str(yaml_both)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("host_header") && err.contains("preserve_host"), "got: {err}");
+        assert!(
+            err.contains("host_header") && err.contains("preserve_host"),
+            "got: {err}"
+        );
 
         let yaml_bad = r#"
 version: 1
@@ -948,10 +960,19 @@ endpoints:
         assert!(err.contains("health_check.interval"), "got: {err}");
         assert!(err.contains("health_check.timeout"), "got: {err}");
         assert!(err.contains("health_check.healthy_threshold"), "got: {err}");
-        assert!(err.contains("health_check.unhealthy_threshold"), "got: {err}");
+        assert!(
+            err.contains("health_check.unhealthy_threshold"),
+            "got: {err}"
+        );
         assert!(err.contains("health_check.expected_status"), "got: {err}");
-        assert!(err.contains("outlier_detection.consecutive_failures"), "got: {err}");
-        assert!(err.contains("outlier_detection.max_ejection_time"), "got: {err}");
+        assert!(
+            err.contains("outlier_detection.consecutive_failures"),
+            "got: {err}"
+        );
+        assert!(
+            err.contains("outlier_detection.max_ejection_time"),
+            "got: {err}"
+        );
     }
 
     #[test]
@@ -986,7 +1007,10 @@ endpoints:
         let err = GatewayConfig::from_yaml_str(yaml_both)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("cannot set both 'hosts' and 'discovery'"), "got: {err}");
+        assert!(
+            err.contains("cannot set both 'hosts' and 'discovery'"),
+            "got: {err}"
+        );
 
         let yaml_bad_disc = r#"
 version: 1

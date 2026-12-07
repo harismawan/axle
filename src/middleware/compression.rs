@@ -2,9 +2,7 @@ use crate::config::CompressionConfig;
 use bytes::Bytes;
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use http::header::{
-    HeaderMap, HeaderValue, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, VARY,
-};
+use http::header::{HeaderMap, HeaderValue, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, VARY};
 use std::io::Write;
 
 /// Responses at or above this byte size are compressed on Tokio's blocking thread pool
@@ -245,7 +243,8 @@ fn adaptive_lgwin(len: usize) -> u32 {
 fn compress_brotli(input: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut out = Vec::with_capacity(input.len() / 2);
     let lgwin = adaptive_lgwin(input.len());
-    let mut writer = brotli::CompressorWriter::new(&mut out, input.len().clamp(256, 4096), 4, lgwin);
+    let mut writer =
+        brotli::CompressorWriter::new(&mut out, input.len().clamp(256, 4096), 4, lgwin);
     writer.write_all(input)?;
     drop(writer);
     Ok(out)
