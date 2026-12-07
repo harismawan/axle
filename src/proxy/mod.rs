@@ -8,7 +8,7 @@ use crate::config::compiled::{
 };
 use crate::config::{ConfigError, GatewayConfig, OutputEncoding};
 use crate::metrics::Metrics;
-use crate::middleware::auth::ClientCertIdentity;
+use crate::middleware::auth::{AuthError, ClientCertIdentity};
 use crate::middleware::compression::{ensure_vary_accept_encoding, CompiledCompression};
 use crate::middleware::health::{
     spawn_dns_discovery_task, spawn_health_check_task, BackgroundTaskGuard,
@@ -24,7 +24,7 @@ use crate::router::Router;
 use bytes::Bytes;
 use http::header::{
     HeaderMap, HeaderName, HeaderValue, ACCESS_CONTROL_REQUEST_METHOD, ALLOW, CACHE_CONTROL,
-    CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST, SET_COOKIE,
+    CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST, SET_COOKIE, WWW_AUTHENTICATE,
 };
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -919,18 +919,36 @@ async fn dispatch_request(
         }
     }
 
-    // 4. Effective authentication (endpoint override, inherited global, or None if disabled)
+    // 4. Effective authentication & per-route authorization (endpoint override, inherited global, or None if disabled)
     let mut propagated_headers: SmallVec<[(HeaderName, HeaderValue); 4]> =
         if let Some(auth) = &endpoint.auth {
             if let Err(reason) = auth.check_mtls(client_cert) {
                 state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
                 return (error_json(StatusCode::FORBIDDEN, reason), matched_ep);
             }
-            match auth.authenticate(&parts.headers, &state.client).await {
+            match auth
+                .authenticate_with_authz(
+                    &parts.headers,
+                    &state.client,
+                    endpoint.authorization.as_ref(),
+                )
+                .await
+            {
                 Ok(hdrs) => hdrs,
-                Err(reason) => {
+                Err(AuthError::Unauthorized(reason)) => {
                     state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
                     return (error_json(StatusCode::UNAUTHORIZED, reason), matched_ep);
+                }
+                Err(AuthError::Forbidden {
+                    message,
+                    www_authenticate,
+                }) => {
+                    state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+                    let mut resp = error_json(StatusCode::FORBIDDEN, message);
+                    if let Some(hdr) = www_authenticate {
+                        resp.headers_mut().insert(WWW_AUTHENTICATE, hdr);
+                    }
+                    return (resp, matched_ep);
                 }
             }
         } else {

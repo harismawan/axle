@@ -7528,3 +7528,158 @@ endpoints:
     let _ = tx2.send(());
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_per_route_jwt_authorization_scopes_roles_nested_paths_and_www_authenticate() {
+    use jsonwebtoken::{Algorithm, EncodingKey, Header};
+
+    let secret = "0123456789abcdef0123456789abcdef";
+    let upstream_url = spawn_mock_server(|_req| async move {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+            .unwrap()
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  timeout: "5s"
+auth:
+  jwt:
+    secret: "{secret}"
+    algorithm: "HS256"
+endpoints:
+  - path: "/v1/orders"
+    method: "POST"
+    output_encoding: "no-op"
+    authorization:
+      scopes_all: ["orders:read", "orders:write"]
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/orders"
+  - path: "/v1/reports"
+    method: "GET"
+    output_encoding: "no-op"
+    authorization:
+      scopes_any: ["reports:read", "admin"]
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/reports"
+  - path: "/v1/admin"
+    method: "GET"
+    output_encoding: "no-op"
+    authorization:
+      roles_all: ["ops"]
+      roles_any: ["superadmin", "admin"]
+      roles_claim: "realm_access.roles"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/admin"
+"#
+    );
+
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let client = reqwest::Client::new();
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    let sign = |claims: Value| {
+        jsonwebtoken::encode(
+            &Header::new(Algorithm::HS256),
+            &claims,
+            &EncodingKey::from_secret(secret.as_bytes()),
+        )
+        .unwrap()
+    };
+
+    // 1. Missing / invalid token stays 401
+    let r_missing = client
+        .post(format!("{gw_url}/v1/orders"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_missing.status(), 401);
+    let r_bad = client
+        .post(format!("{gw_url}/v1/orders"))
+        .header("Authorization", "Bearer not-a-jwt")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bad.status(), 401);
+
+    // 2. Valid token missing one scope in scopes_all -> 403 + WWW-Authenticate: Bearer error="insufficient_scope"
+    let tok_partial = sign(json!({ "sub": "u1", "exp": exp, "scope": "orders:read" }));
+    let r_scope_fail = client
+        .post(format!("{gw_url}/v1/orders"))
+        .header("Authorization", format!("Bearer {tok_partial}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_scope_fail.status(), 403);
+    let www_auth = r_scope_fail
+        .headers()
+        .get("www-authenticate")
+        .expect("missing WWW-Authenticate header on scope failure")
+        .to_str()
+        .unwrap();
+    assert!(
+        www_auth.contains("Bearer") && www_auth.contains("error=\"insufficient_scope\""),
+        "unexpected WWW-Authenticate: {www_auth}"
+    );
+
+    // 3. Valid token with both scopes via space-delimited `scope` -> 200
+    let tok_full = sign(json!({ "sub": "u1", "exp": exp, "scope": "orders:read orders:write" }));
+    let r_scope_ok = client
+        .post(format!("{gw_url}/v1/orders"))
+        .header("Authorization", format!("Bearer {tok_full}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_scope_ok.status(), 200);
+
+    // 4. `scp` JSON array claim accepted automatically when default `scope_claim` ("scope") is absent
+    let tok_scp = sign(json!({ "sub": "u2", "exp": exp, "scp": ["profile", "reports:read"] }));
+    let r_scp_ok = client
+        .get(format!("{gw_url}/v1/reports"))
+        .header("Authorization", format!("Bearer {tok_scp}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_scp_ok.status(), 200);
+
+    // 5. Nested dot-path `realm_access.roles`: missing role -> 403; matching roles_all + roles_any -> 200
+    let tok_no_role = sign(json!({
+        "sub": "u3",
+        "exp": exp,
+        "realm_access": { "roles": ["ops", "viewer"] }
+    }));
+    let r_role_fail = client
+        .get(format!("{gw_url}/v1/admin"))
+        .header("Authorization", format!("Bearer {tok_no_role}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_role_fail.status(), 403);
+
+    let tok_admin = sign(json!({
+        "sub": "u3",
+        "exp": exp,
+        "realm_access": { "roles": ["ops", "admin"] }
+    }));
+    let r_role_ok = client
+        .get(format!("{gw_url}/v1/admin"))
+        .header("Authorization", format!("Bearer {tok_admin}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_role_ok.status(), 200);
+
+    let _ = shutdown.send(());
+}

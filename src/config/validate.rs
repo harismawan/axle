@@ -298,6 +298,55 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
             );
         }
 
+        if let Some(authz) = &ep.authorization {
+            let effective_auth = match &ep.auth {
+                Some(a) if a.disabled => None,
+                Some(a) => Some(a),
+                None => cfg.auth.as_ref().filter(|a| !a.disabled),
+            };
+            let has_claims_auth = effective_auth.is_some_and(|a| a.jwt.is_some());
+            if !has_claims_auth {
+                errors.push(format!(
+                    "{prefix}.authorization requires effective 'jwt' authentication (endpoint or global)"
+                ));
+            }
+            if authz.scopes_all.is_empty()
+                && authz.scopes_any.is_empty()
+                && authz.roles_all.is_empty()
+                && authz.roles_any.is_empty()
+            {
+                errors.push(format!(
+                    "{prefix}.authorization must specify at least one of scopes_all, scopes_any, roles_all, or roles_any"
+                ));
+            }
+            for (field, vals) in [
+                ("scopes_all", &authz.scopes_all),
+                ("scopes_any", &authz.scopes_any),
+                ("roles_all", &authz.roles_all),
+                ("roles_any", &authz.roles_any),
+            ] {
+                for (i, v) in vals.iter().enumerate() {
+                    if v.trim().is_empty() {
+                        errors.push(format!(
+                            "{prefix}.authorization.{field}[{i}] must not be empty"
+                        ));
+                    }
+                }
+            }
+            if !is_valid_field_path(&authz.roles_claim) {
+                errors.push(format!(
+                    "{prefix}.authorization.roles_claim '{}' is not a valid dot-separated claim path",
+                    authz.roles_claim
+                ));
+            }
+            if !is_valid_field_path(&authz.scope_claim) {
+                errors.push(format!(
+                    "{prefix}.authorization.scope_claim '{}' is not a valid dot-separated claim path",
+                    authz.scope_claim
+                ));
+            }
+        }
+
         for (k, v) in &ep.response_headers {
             if HeaderName::from_bytes(k.as_bytes()).is_err() {
                 errors.push(format!(
@@ -1386,5 +1435,96 @@ endpoints:
             cfg.server.tls.unwrap().client_auth.unwrap().mode,
             crate::config::ClientAuthMode::Optional
         );
+    }
+
+    #[test]
+    fn validates_endpoint_authorization() {
+        let yaml_no_auth = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - path: "/admin"
+    authorization:
+      roles_any: ["admin"]
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/admin"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_no_auth)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("authorization requires effective"),
+            "got: {err}"
+        );
+
+        let yaml_disabled_auth = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+auth:
+  jwt:
+    secret: "0123456789abcdef0123456789abcdef"
+endpoints:
+  - path: "/admin"
+    auth:
+      disabled: true
+    authorization:
+      scopes_all: ["read"]
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/admin"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_disabled_auth)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("authorization requires effective"),
+            "got: {err}"
+        );
+
+        let yaml_empty_rules = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+auth:
+  jwt:
+    secret: "0123456789abcdef0123456789abcdef"
+endpoints:
+  - path: "/admin"
+    authorization:
+      roles_claim: "realm_access..roles"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/admin"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_empty_rules)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("must specify at least one"), "got: {err}");
+        assert!(err.contains("roles_claim"), "got: {err}");
+
+        let yaml_ok = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+auth:
+  jwt:
+    secret: "0123456789abcdef0123456789abcdef"
+endpoints:
+  - path: "/admin"
+    authorization:
+      scopes_all: ["orders:write"]
+      roles_any: ["admin", "ops"]
+      roles_claim: "realm_access.roles"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/admin"
+"#;
+        let cfg = GatewayConfig::from_yaml_str(yaml_ok).unwrap();
+        let authz = cfg.endpoints[0].authorization.as_ref().unwrap();
+        assert_eq!(authz.roles_claim, "realm_access.roles");
+        assert_eq!(authz.scope_claim, "scope");
     }
 }

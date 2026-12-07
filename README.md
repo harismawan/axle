@@ -18,7 +18,7 @@ High-performance, stateless, YAML-configured API Gateway built in Rust.
   - Lock-free atomic **Circuit Breaker** per backend (`Closed -> Open -> HalfOpen`)
   - Lock-free round-robin **Load Balancing** with **retry & automatic multi-host failover** (`retries`, `retry_backoff`)
   - Sharded **Token Bucket Rate Limiter** (`global` or per-`ip`) with **Trusted Proxies** (`X-Forwarded-For` CIDR validation)
-  - Stateless **JWT** (`HS*`/`RS*`/`ES*`), **JWKS auto-refresh** (`jwks_url`), claim-to-header propagation, and **API Key** auth
+  - Stateless **JWT** (`HS*`/`RS*`/`ES*`), **JWKS auto-refresh** (`jwks_url`), per-route claim-based **authorization** (`endpoints[].authorization` for scopes/roles with nested claim paths and RFC 6750 `insufficient_scope`), claim-to-header propagation, and **API Key** auth
   - **Response Compression** (`br` / `gzip`) with `Accept-Encoding` negotiation
   - **TLS & Listener mTLS** (HTTPS + HTTP/2 ALPN via pure-Rust `rustls`, optional/required client certificate verification with CA/CRL rotation on `SIGHUP`, per-route `auth.mtls` Subject/SAN allowlists, and verified `X-Client-Cert-Subject`/`X-Client-Cert-SAN` propagation)
   - Auto **`X-Request-Id`** correlation header & optional structured `access_log`

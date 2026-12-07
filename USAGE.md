@@ -443,9 +443,40 @@ auth:
 | `cache_max_bytes` | `usize` | No | Inherits `server.cache_max_bytes` | Per-endpoint response cache byte budget override. Must be `> 0` if set. |
 | `rate_limit` | `RateLimitConfig` | No | Inherits global `rate_limit` | Per-endpoint rate limit override (`disabled: true` disables global rate limiting). |
 | `auth` | `AuthConfig` | No | Inherits global `auth` | Per-endpoint auth override (`disabled: true` disables global auth). |
+| `authorization` | `AuthorizationConfig` | No | `null` | Per-endpoint scope/role claim checks applied on top of effective `jwt` (or `introspection`) auth, even when inheriting global `auth` (see [Section 9.1](#91-endpointsauthorization)). |
 | `backends` | `BackendConfig[]` | **Yes** | — | Upstream backend definitions (at least 1; `output_encoding: no-op` requires exactly 1 backend). |
 
-### 9.1 Global-to-Endpoint Inheritance & Override Rules
+### 9.1 `endpoints[].authorization`
+
+Enforces scope and role requirements against validated token claims while allowing endpoints to inherit a shared global `auth` block. Claims are decoded lazily only when `authorization` or `propagate_claims` is configured, keeping the zero-allocation validation fast path otherwise.
+
+```yaml
+endpoints:
+  - path: "/v1/admin/orders"
+    method: "POST"
+    authorization:
+      scopes_all: ["orders:write"]
+      scopes_any: ["billing", "admin"]
+      roles_all: ["ops"]
+      roles_any: ["superadmin", "admin"]
+      roles_claim: "realm_access.roles"
+      scope_claim: "scope"
+```
+
+| Field | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `scopes_all` | `string[]` | No | `[]` | Every listed scope must be present in the token's scope claim. |
+| `scopes_any` | `string[]` | No | `[]` | At least one listed scope must be present in the token's scope claim. |
+| `roles_all` | `string[]` | No | `[]` | Every listed role must be present in the token's roles claim. |
+| `roles_any` | `string[]` | No | `[]` | At least one listed role must be present in the token's roles claim. |
+| `roles_claim` | `string` | No | `"roles"` | Dot-separated claim path containing roles (array of strings or whitespace-delimited string, e.g. `"realm_access.roles"`). |
+| `scope_claim` | `string` | No | `"scope"` | Dot-separated claim path containing scopes (space-delimited string or JSON array). When set to the default `"scope"` and `"scope"` is absent, Axle also checks `"scp"`. |
+
+Behavior notes:
+- Validation requires that at least one of `scopes_all`, `scopes_any`, `roles_all`, or `roles_any` is non-empty and that effective auth on the endpoint (endpoint override or inherited global) has `jwt` configured (not `disabled: true`).
+- Missing or invalid tokens return `401 Unauthorized`. Valid tokens failing scope checks return `403 Forbidden` with `WWW-Authenticate: Bearer error="insufficient_scope", scope="..."`; valid tokens failing role checks return `403 Forbidden`.
+
+### 9.2 Global-to-Endpoint Inheritance & Override Rules
 
 - **Omitted on endpoint** -> inherits the global configuration (sharing `Arc` instances for `auth`, `rate_limit`, and `cors`).
 - **Set on endpoint** -> replaces the global configuration for that block.

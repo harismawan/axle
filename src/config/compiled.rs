@@ -5,7 +5,7 @@ use super::{
     TracingConfig,
 };
 use crate::metrics::{BackendMetrics, EndpointMetrics, Metrics};
-use crate::middleware::auth::{CompiledAuth, JwksCache};
+use crate::middleware::auth::{CompiledAuth, CompiledAuthorization, JwksCache};
 use crate::middleware::cache::{GlobalCacheBudget, ResponseCache};
 use crate::middleware::circuit_breaker::CircuitBreaker;
 use crate::middleware::compression::CompiledCompression;
@@ -808,6 +808,7 @@ pub struct CompiledEndpoint {
     pub cache: Option<Arc<ResponseCache>>,
     pub rate_limit: Option<Arc<RateLimiter>>,
     pub auth: Option<Arc<CompiledAuth>>,
+    pub authorization: Option<CompiledAuthorization>,
     pub backends: Vec<CompiledBackend>,
     pub metrics: Arc<EndpointMetrics>,
     catch_all_params: HashSet<String>,
@@ -1308,6 +1309,11 @@ impl CompiledEndpoint {
             None => defaults.auth.cloned(),
         };
 
+        let authorization = cfg
+            .authorization
+            .as_ref()
+            .map(CompiledAuthorization::compile);
+
         let input_headers = match &cfg.input_headers {
             Some(list) => HeaderFilter::compile(list)?,
             None => HeaderFilter::compile(defaults.input_headers)?,
@@ -1408,6 +1414,7 @@ impl CompiledEndpoint {
             cache,
             rate_limit,
             auth,
+            authorization,
             backends,
             metrics,
             catch_all_params,

@@ -543,6 +543,36 @@ fn default_cb_timeout() -> Duration {
     Duration::from_secs(30)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct AuthorizationConfig {
+    /// All listed scopes must be present in the token's scope claim
+    #[serde(default)]
+    pub scopes_all: Vec<String>,
+    /// At least one listed scope must be present in the token's scope claim
+    #[serde(default)]
+    pub scopes_any: Vec<String>,
+    /// All listed roles must be present in the token's roles claim
+    #[serde(default)]
+    pub roles_all: Vec<String>,
+    /// At least one listed role must be present in the token's roles claim
+    #[serde(default)]
+    pub roles_any: Vec<String>,
+    /// Dot-separated claim path containing roles (e.g. "realm_access.roles"; default: "roles")
+    #[serde(default = "default_roles_claim")]
+    pub roles_claim: String,
+    /// Dot-separated claim path containing scopes (default: "scope"; also checks "scp" when using default)
+    #[serde(default = "default_scope_claim")]
+    pub scope_claim: String,
+}
+
+fn default_roles_claim() -> String {
+    "roles".to_string()
+}
+
+fn default_scope_claim() -> String {
+    "scope".to_string()
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct EndpointConfig {
     /// Route path, e.g. "/v1/users/{id}" or "/v1/files/{*rest}"
@@ -589,6 +619,9 @@ pub struct EndpointConfig {
     /// Per-endpoint auth override (set `disabled: true` to disable global auth)
     #[serde(default)]
     pub auth: Option<AuthConfig>,
+    /// Per-endpoint claim-based authorization requirements (scopes/roles; works with inherited global auth)
+    #[serde(default)]
+    pub authorization: Option<AuthorizationConfig>,
     /// Upstream backend definitions (executed concurrently on fan-out)
     pub backends: Vec<BackendConfig>,
 }

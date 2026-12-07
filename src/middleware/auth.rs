@@ -1,4 +1,6 @@
-use crate::config::{ApiKeyAuthConfig, AuthConfig, ConfigError, JwtAuthConfig, MtlsAuthConfig};
+use crate::config::{
+    ApiKeyAuthConfig, AuthConfig, AuthorizationConfig, ConfigError, JwtAuthConfig, MtlsAuthConfig,
+};
 use crate::proxy::aggregate::{read_limited_body, BodyReadError};
 use crate::proxy::client::{UpstreamBody, UpstreamClient};
 use arc_swap::ArcSwap;
@@ -12,6 +14,184 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tracing::warn;
+
+#[derive(Debug, Clone)]
+pub enum AuthError {
+    Unauthorized(&'static str),
+    Forbidden {
+        message: &'static str,
+        www_authenticate: Option<HeaderValue>,
+    },
+}
+
+/// Pre-compiled per-route scope and role authorization policy evaluated against token claims.
+pub struct CompiledAuthorization {
+    scopes_all: Vec<String>,
+    scopes_any: Vec<String>,
+    roles_all: Vec<String>,
+    roles_any: Vec<String>,
+    roles_claim_path: Vec<String>,
+    scope_claim_path: Vec<String>,
+    accept_scp_fallback: bool,
+    insufficient_scope_header: HeaderValue,
+}
+
+impl CompiledAuthorization {
+    pub fn compile(cfg: &AuthorizationConfig) -> Self {
+        let roles_claim_path: Vec<String> = cfg
+            .roles_claim
+            .split('.')
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        let scope_claim_path: Vec<String> = cfg
+            .scope_claim
+            .split('.')
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        let accept_scp_fallback = scope_claim_path.len() == 1 && scope_claim_path[0] == "scope";
+
+        // RFC 6750 §3.1: WWW-Authenticate: Bearer error="insufficient_scope"[, scope="..."]
+        let mut scope_hint: Vec<&str> = Vec::new();
+        for s in cfg.scopes_all.iter().chain(cfg.scopes_any.iter()) {
+            if !scope_hint.contains(&s.as_str()) {
+                scope_hint.push(s.as_str());
+            }
+        }
+        let www_auth_str = if !scope_hint.is_empty()
+            && scope_hint.iter().all(|s| {
+                s.bytes()
+                    .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\')
+            }) {
+            format!(
+                "Bearer error=\"insufficient_scope\", scope=\"{}\"",
+                scope_hint.join(" ")
+            )
+        } else {
+            "Bearer error=\"insufficient_scope\"".to_string()
+        };
+        let insufficient_scope_header = HeaderValue::from_str(&www_auth_str)
+            .unwrap_or_else(|_| HeaderValue::from_static("Bearer error=\"insufficient_scope\""));
+
+        Self {
+            scopes_all: cfg.scopes_all.clone(),
+            scopes_any: cfg.scopes_any.clone(),
+            roles_all: cfg.roles_all.clone(),
+            roles_any: cfg.roles_any.clone(),
+            roles_claim_path,
+            scope_claim_path,
+            accept_scp_fallback,
+            insufficient_scope_header,
+        }
+    }
+
+    pub fn evaluate(&self, claims: &serde_json::Map<String, Value>) -> Result<(), AuthError> {
+        if !self.scopes_all.is_empty() || !self.scopes_any.is_empty() {
+            let scope_val = lookup_claim_path(claims, &self.scope_claim_path).or_else(|| {
+                self.accept_scp_fallback
+                    .then(|| claims.get("scp"))
+                    .flatten()
+            });
+            let mut scopes = HashSet::new();
+            if let Some(val) = scope_val {
+                collect_claim_tokens(val, true, &mut scopes);
+            }
+            if !self
+                .scopes_all
+                .iter()
+                .all(|req| scopes.contains(req.as_str()))
+            {
+                return Err(AuthError::Forbidden {
+                    message: "insufficient scope",
+                    www_authenticate: Some(self.insufficient_scope_header.clone()),
+                });
+            }
+            if !self.scopes_any.is_empty()
+                && !self
+                    .scopes_any
+                    .iter()
+                    .any(|req| scopes.contains(req.as_str()))
+            {
+                return Err(AuthError::Forbidden {
+                    message: "insufficient scope",
+                    www_authenticate: Some(self.insufficient_scope_header.clone()),
+                });
+            }
+        }
+
+        if !self.roles_all.is_empty() || !self.roles_any.is_empty() {
+            let roles_val = lookup_claim_path(claims, &self.roles_claim_path);
+            let mut roles = HashSet::new();
+            if let Some(val) = roles_val {
+                collect_claim_tokens(val, true, &mut roles);
+            }
+            if !self
+                .roles_all
+                .iter()
+                .all(|req| roles.contains(req.as_str()))
+            {
+                return Err(AuthError::Forbidden {
+                    message: "insufficient role",
+                    www_authenticate: None,
+                });
+            }
+            if !self.roles_any.is_empty()
+                && !self
+                    .roles_any
+                    .iter()
+                    .any(|req| roles.contains(req.as_str()))
+            {
+                return Err(AuthError::Forbidden {
+                    message: "insufficient role",
+                    www_authenticate: None,
+                });
+            }
+        }
+
+        Ok(())
+    }
+}
+
+fn lookup_claim_path<'a>(
+    claims: &'a serde_json::Map<String, Value>,
+    path: &[String],
+) -> Option<&'a Value> {
+    let first = path.first()?;
+    let mut curr = claims.get(first)?;
+    for seg in &path[1..] {
+        curr = curr.as_object()?.get(seg)?;
+    }
+    Some(curr)
+}
+
+fn collect_claim_tokens<'a>(val: &'a Value, split_ws: bool, out: &mut HashSet<&'a str>) {
+    match val {
+        Value::String(s) => {
+            if split_ws {
+                for tok in s.split_whitespace() {
+                    out.insert(tok);
+                }
+            } else if !s.is_empty() {
+                out.insert(s.as_str());
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if let Value::String(s) = item {
+                    if split_ws {
+                        for tok in s.split_whitespace() {
+                            out.insert(tok);
+                        }
+                    } else if !s.is_empty() {
+                        out.insert(s.as_str());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
 
 /// Verified client certificate identity extracted once per TLS connection.
 #[derive(Debug, Clone)]
@@ -384,13 +564,30 @@ impl CompiledAuth {
         headers: &HeaderMap,
         client: &UpstreamClient,
     ) -> Result<smallvec::SmallVec<[(HeaderName, HeaderValue); 4]>, &'static str> {
+        self.authenticate_with_authz(headers, client, None)
+            .await
+            .map_err(|e| match e {
+                AuthError::Unauthorized(msg) => msg,
+                AuthError::Forbidden { message, .. } => message,
+            })
+    }
+
+    /// Validates incoming request headers and enforces optional per-route claim authorization.
+    /// Decodes JWT claims ONLY when `propagate_claims` or `authz` requires them, preserving
+    /// the zero-allocation `EmptyClaims` fast path otherwise.
+    pub async fn authenticate_with_authz(
+        &self,
+        headers: &HeaderMap,
+        client: &UpstreamClient,
+        authz: Option<&CompiledAuthorization>,
+    ) -> Result<smallvec::SmallVec<[(HeaderName, HeaderValue); 4]>, AuthError> {
         if let Some(ak) = &self.api_key {
             let val = headers
                 .get(&ak.header)
                 .and_then(|v| v.to_str().ok())
-                .ok_or("missing API key")?;
+                .ok_or(AuthError::Unauthorized("missing API key"))?;
             if !ak.keys.contains(val) {
-                return Err("invalid API key");
+                return Err(AuthError::Unauthorized("invalid API key"));
             }
         }
 
@@ -399,7 +596,7 @@ impl CompiledAuth {
             let raw = headers
                 .get(&jwt.header)
                 .and_then(|v| v.to_str().ok())
-                .ok_or("missing authorization token")?;
+                .ok_or(AuthError::Unauthorized("missing authorization token"))?;
 
             let token = raw
                 .strip_prefix("Bearer ")
@@ -408,34 +605,39 @@ impl CompiledAuth {
                 .trim();
 
             if token.is_empty() {
-                return Err("empty bearer token");
+                return Err(AuthError::Unauthorized("empty bearer token"));
             }
 
             let jwks_key;
             let decoding_key: &DecodingKey = match &jwt.key_source {
                 JwtKeySource::Static(k) => k,
                 JwtKeySource::Jwks(cache) => {
-                    let header =
-                        jsonwebtoken::decode_header(token).map_err(|_| "malformed JWT header")?;
+                    let header = jsonwebtoken::decode_header(token)
+                        .map_err(|_| AuthError::Unauthorized("malformed JWT header"))?;
                     jwks_key = cache
                         .resolve_key(header.kid.as_deref(), client)
                         .await
-                        .ok_or("no matching JWKS key found")?;
+                        .ok_or(AuthError::Unauthorized("no matching JWKS key found"))?;
                     &jwks_key
                 }
             };
 
-            if jwt.propagate_claims.is_empty() {
-                // Zero-allocation fast path: skip deserializing claims into HashMap<String, Value>
+            let need_claims = !jwt.propagate_claims.is_empty() || authz.is_some();
+            if !need_claims {
+                // Zero-allocation fast path: skip deserializing claims into Map<String, Value>
                 jsonwebtoken::decode::<EmptyClaims>(token, decoding_key, &jwt.validation)
-                    .map_err(|_| "invalid or expired JWT")?;
+                    .map_err(|_| AuthError::Unauthorized("invalid or expired JWT"))?;
             } else {
-                let token_data = jsonwebtoken::decode::<HashMap<String, Value>>(
+                let token_data = jsonwebtoken::decode::<serde_json::Map<String, Value>>(
                     token,
                     decoding_key,
                     &jwt.validation,
                 )
-                .map_err(|_| "invalid or expired JWT")?;
+                .map_err(|_| AuthError::Unauthorized("invalid or expired JWT"))?;
+
+                if let Some(policy) = authz {
+                    policy.evaluate(&token_data.claims)?;
+                }
 
                 for (claim_key, target_header) in &jwt.propagate_claims {
                     if let Some(claim_val) = token_data.claims.get(claim_key) {
