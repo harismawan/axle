@@ -25,7 +25,11 @@ High-performance, stateless, YAML-configured API Gateway built in Rust.
 
 ### 1. Validate Configuration (`axle check`)
 
+The sample `axle.yaml` requires `JWT_SECRET` (at least 32 bytes for HS256) and `INTERNAL_API_KEY` (non-empty) to be set in the environment:
+
 ```bash
+export JWT_SECRET="change-me-to-a-32-byte-or-longer-secret-key"
+export INTERNAL_API_KEY="change-me-to-an-api-key"
 cargo run --release -- check -c axle.yaml
 ```
 
@@ -37,7 +41,7 @@ cargo run --release -- run -c axle.yaml
 
 ### 3. Zero-Downtime Config Reload (Unix)
 
-Edit `axle.yaml` and send `SIGHUP` — Axle validates the new YAML and swaps routes atomically without dropping active connections:
+Edit `axle.yaml` (or rotate TLS cert/key files on disk) and send `SIGHUP` — Axle validates the new YAML, reloads TLS certificates for new connections, and swaps routes atomically without dropping active connections. Changes to listener/socket fields (`server.listen`, `server.admin_listen`, `server.max_connections`, connection timeouts, etc.) log a warning and require a restart; in-memory rate-limiter, circuit-breaker, and response-cache state resets on reload:
 
 ```bash
 kill -HUP $(pidof axle)
@@ -66,6 +70,7 @@ See [USAGE.md](./USAGE.md) for the complete reference of every configuration opt
 | Section / Field | Description |
 | --- | --- |
 | `server.listen` | Bind address (`ip:port`), default `0.0.0.0:8080` |
+| `server.admin_listen` | Optional dedicated bind address (`ip:port`) serving `/__health` and `/__metrics` exclusively (isolated from public listener) |
 | `server.timeout` | Default request/connect/body timeout (e.g. `3s`) |
 | `server.header_read_timeout` | Timeout for reading HTTP/1.1 headers & pre-first-request idle sockets (default `10s`) |
 | `server.tls_handshake_timeout` | Timeout for incoming TLS handshakes (default `10s`) |
@@ -73,6 +78,8 @@ See [USAGE.md](./USAGE.md) for the complete reference of every configuration opt
 | `server.http2_keep_alive_timeout` | Timeout waiting for HTTP/2 PING ACK (default `10s`) |
 | `server.idle_timeout` | Idle timeout closing keep-alive HTTP/1.1 & HTTP/2 connections with no active streams (default `60s`) |
 | `server.max_connections` | Max concurrent client TCP connections (default `10000`) |
+| `server.cache_max_bytes` | Default per-endpoint response cache byte budget (default `64 MiB`; per-entry cap is `min(2 MiB, effective_cap / 4)`) |
+| `server.cache_total_max_bytes` | Gateway-wide total response cache byte budget shared across all cached endpoints (default `256 MiB`) |
 | `server.max_body_bytes` | Max request & buffered upstream response size in bytes |
 | `server.pool_max_idle_per_host` | Upstream HTTP keep-alive pool size per host |
 | `server.trusted_proxies` | Trusted proxy IPs/CIDRs allowed to supply `X-Forwarded-For` / `X-Real-IP` |

@@ -43,9 +43,11 @@ cargo build --release
 
 ### Validasi Konfigurasi (`check`)
 
-Memeriksa sintaks YAML, validasi seluruh field, duplikasi route, format URI host, format dot-path, serta kompilasi router & middleware tanpa menyalakan server:
+Memeriksa sintaks YAML, validasi seluruh field, duplikasi route, format URI host, format dot-path, serta kompilasi router & middleware tanpa menyalakan server. Untuk contoh `axle.yaml` bawaan, set environment variable wajib `JWT_SECRET` (minimal 32 byte untuk HS256/HS384/HS512) dan `INTERNAL_API_KEY` (tidak boleh kosong):
 
 ```bash
+export JWT_SECRET="change-me-to-a-32-byte-or-longer-secret-key"
+export INTERNAL_API_KEY="change-me-to-an-api-key"
 axle check -c axle.yaml
 ```
 
@@ -66,9 +68,11 @@ kill -HUP $(pidof axle)
 ```
 
 - Axle membaca ulang, memvalidasi, dan mengompilasi konfigurasi baru.
+- Jika `server.tls` aktif, Axle juga memuat ulang file sertifikat & private key TLS dari disk lalu menukar `TlsAcceptor` secara atomic untuk koneksi baru (rotasi sertifikat tanpa downtime).
 - Jika valid, state aktif langsung ditukar secara atomic (`ArcSwap`) **tanpa memutus koneksi berjalan** dan tetap mempertahankan counter metrik (`axle_config_reloads_total` bertambah).
-- Jika file YAML baru error/tidak valid, Axle mencatat error di log dan **tetap memakai konfigurasi lama**.
-- Catatan: perubahan `server.listen` atau `server.tls` tetap membutuhkan restart proses karena socket listener sudah terikat saat startup.
+- Jika file YAML atau sertifikat TLS baru error/tidak valid, Axle mencatat error di log dan **tetap memakai konfigurasi serta sertifikat lama**.
+- Perubahan field `server.*` yang terikat saat startup (`listen`, `admin_listen`, `max_connections`, `header_read_timeout`, `tls_handshake_timeout`, `http2_keep_alive_interval`, `http2_keep_alive_timeout`, `idle_timeout`, `tcp_nodelay`, `shutdown_timeout`, atau mengaktifkan/menonaktifkan `tls`) tetap membutuhkan restart proses — Axle akan mencatat `WARN` berisi daftar field yang berubah.
+- State in-memory (rate limiter, circuit breaker, dan response cache) di-reset saat reload karena setiap endpoint dikompilasi ulang.
 
 ### Graceful Shutdown (`SIGINT` / `SIGTERM`)
 
@@ -86,7 +90,7 @@ Semua file YAML diproses dengan interpolasi environment variable sebelum di-pars
 ```yaml
 auth:
   jwt:
-    secret: "${JWT_SECRET:-dev-only-secret}"
+    secret: "${JWT_SECRET}" # Wajib >= 32 byte untuk HS256/HS384/HS512
 
 endpoints:
   - path: "/v1/users/{id}"
@@ -124,7 +128,8 @@ Semua field bertipe `Duration` memakai format human-readable (`humantime`):
 
 | Field | Tipe | Default | Override per Endpoint? | Keterangan |
 | --- | --- | --- | --- | --- |
-| `listen` | `string` (`ip:port`) | `"0.0.0.0:8080"` | Tidak | Alamat bind TCP server (harus `SocketAddr` valid). |
+| `listen` | `string` (`ip:port`) | `"0.0.0.0:8080"` | Tidak | Alamat bind TCP server publik (harus `SocketAddr` valid). |
+| `admin_listen` | `string` (`ip:port`) | `null` | Tidak | Alamat bind TCP terpisah khusus untuk `/__health` dan `/__metrics`. Jika diset, kedua endpoint operasional **tidak** lagi dilayani pada `server.listen`. Jika tidak diset dan `metrics_enabled: true` pada alamat non-loopback, Axle mencatat peringatan saat startup. |
 | `timeout` | `duration` | `"3s"` | **Ya** (`endpoints[].timeout` & `backends[].timeout`) | Timeout default untuk request endpoint, backend, dan connect timeout upstream. Harus `> 0`. |
 | `max_body_bytes` | `usize` | `4194304` (4 MiB) | **Ya** (`endpoints[].max_body_bytes`) | Batas ukuran maksimum body request incoming (balas `413` jika lewat) dan body response upstream yang di-buffer (`502` jika lewat). Harus `> 0`. |
 | `pool_max_idle_per_host` | `usize` | `128` | Tidak (shared pool) | Jumlah maksimum koneksi keep-alive idle per host upstream. |
@@ -144,6 +149,8 @@ Semua field bertipe `Duration` memakai format human-readable (`humantime`):
 | `http2_keep_alive_timeout` | `duration` | `"10s"` | Tidak | Batas waktu tunggu balasan HTTP/2 PING sebelum koneksi ditutup. Harus `> 0`. |
 | `idle_timeout` | `duration` | `"60s"` | Tidak | Batas waktu idle untuk koneksi keep-alive HTTP/1.1 dan HTTP/2 tanpa stream aktif sebelum ditutup bersih (graceful shutdown / GOAWAY). Harus `> 0`. |
 | `max_connections` | `usize` | `10000` | Tidak | Batas maksimum koneksi TCP client bersamaan (dikontrol via semaphore; error `accept()` memakai exponential backoff 50ms s.d. 1s). Harus `>= 1`. |
+| `cache_max_bytes` | `usize` | `67108864` (64 MiB) | **Ya** (`endpoints[].cache_max_bytes`) | Anggaran memori (byte) maksimum untuk response cache per endpoint (termasuk varian gzip/brotli). Body lebih besar dari `min(2 MiB, effective_cap / 4)` dilewati; eviction FIFO O(1) amortized saat penuh. Harus `> 0`. |
+| `cache_total_max_bytes` | `usize` | `268435456` (256 MiB) | Tidak (shared global) | Anggaran memori total response cache lintas seluruh endpoint di gateway. Saat batas global penuh, eviction dilakukan bergiliran di antara endpoint cache. Harus `> 0`. |
 
 ### 4.1 `server.tls`
 
@@ -183,7 +190,9 @@ Catatan perilaku:
 - Hanya berlaku pada response buffered (`output_encoding: json`, cached response, dll.). Streaming `no-op` dilewatkan apa adanya.
 - Otomatis melewati response yang sudah punya `Content-Encoding` atau bertipe biner (`image/*`, `video/*`, `audio/*`, `application/zip`, `application/gzip`, `application/octet-stream`).
 - Jika hasil kompresi tidak lebih kecil dari ukuran asli, payload asli yang dikirim.
-- Menambahkan header `Content-Encoding` dan `Vary: Accept-Encoding`.
+- Body berukuran >= 64 KiB di-offload ke `tokio::task::spawn_blocking` agar kompresi payload besar tidak memblokir thread async reactor.
+- Menambahkan `Vary: Accept-Encoding` pada setiap response yang memenuhi syarat kompresi (meski client tidak mengirim `Accept-Encoding` atau hasil kompresi tidak lebih kecil), dan menambahkan `Content-Encoding` bila terkompresi.
+- Pada mode `output_encoding: json`, header `Accept-Encoding` client tidak pernah diteruskan ke upstream agar backend selalu mengembalikan JSON mentah yang dapat di-parse/transformasi.
 
 ---
 
@@ -219,18 +228,18 @@ cors:
 | Field | Tipe | Default | Keterangan |
 | --- | --- | --- | --- |
 | `disabled` | `bool` | `false` | Set `true` di level endpoint untuk mematikan CORS global pada endpoint tersebut (termasuk preflight `OPTIONS`). |
-| `allow_origins` | `string[]` | `["*"]` | Daftar origin yang diizinkan (`["*"]` mengizinkan semua origin; jika `allow_credentials: true`, origin dari request akan di-echo dengan header `Vary: Origin`). |
+| `allow_origins` | `string[]` | `["*"]` | Daftar origin yang diizinkan (`["*"]` mengizinkan semua origin; tidak boleh digabungkan dengan `allow_credentials: true`). |
 | `allow_methods` | `string[]` | `["GET","POST","PUT","PATCH","DELETE","OPTIONS"]` | Nilai `Access-Control-Allow-Methods` pada response preflight `OPTIONS`. |
 | `allow_headers` | `string[]` | `["Authorization","Content-Type","X-API-Key"]` | Nilai `Access-Control-Allow-Headers` pada preflight. |
 | `expose_headers` | `string[]` | `[]` | Nilai `Access-Control-Expose-Headers` pada response normal. |
-| `allow_credentials` | `bool` | `false` | Menambahkan `Access-Control-Allow-Credentials: true`. |
+| `allow_credentials` | `bool` | `false` | Menambahkan `Access-Control-Allow-Credentials: true`. Validasi menolak kombinasi `allow_origins` berisi `"*"` dengan `allow_credentials: true`. |
 | `max_age` | `duration` | `"12h"` | Durasi cache preflight (`Access-Control-Max-Age` dalam detik). |
 
 ---
 
 ## 7. `rate_limit`
 
-Menggunakan algoritma **Token Bucket** stateless (in-memory, lock-free/sharded `DashMap` untuk `strategy: ip` dengan batas 100.000 bucket agar aman dari spoofed-IP flood).
+Menggunakan algoritma **Token Bucket** stateless (in-memory, sharded `DashMap` untuk `strategy: ip` dengan hard cap 100.000 bucket; client IPv6 dikelompokkan berdasarkan prefix `/64`, sweep bucket stale maks 1x/detik, dan bila seluruh bucket aktif penuh, IP baru dialihkan ke satu *shared overflow bucket* memakai `per_second`/`burst` yang dikonfigurasi agar client baru tidak terkunci total sementara memori tetap terbatas ketat).
 
 ```yaml
 rate_limit:
@@ -283,7 +292,7 @@ auth:
 | Field | Tipe | Wajib | Default | Keterangan |
 | --- | --- | --- | --- | --- |
 | `header` | `string` | Tidak | `"X-API-Key"` | Nama header tempat API key dibaca. |
-| `keys` | `string[]` | **Ya** | — | Daftar API key yang valid (tidak boleh kosong). |
+| `keys` | `string[]` | **Ya** | — | Daftar API key yang valid (tidak boleh kosong, dan setiap elemen tidak boleh string kosong/whitespace). |
 
 ### 8.2 `auth.jwt`
 
@@ -320,8 +329,8 @@ auth:
 
 | Field | Tipe | Default | Keterangan |
 | --- | --- | --- | --- |
-| `secret` | `string` | `null` | HMAC secret (untuk `HS*`) atau Public Key PEM (untuk `RS*`/`ES*`). Mutually exclusive dengan `jwks_url`. |
-| `jwks_url` | `string` | `null` | URL endpoint JWKS (`http://` atau `https://`). Mendukung key RSA (`kty: RSA`) dan EC (`kty: EC`), lookup by `kid`, cache lock-free (`ArcSwap`), dan cooldown 5 detik anti-storm. Mutually exclusive dengan `secret`. |
+| `secret` | `string` | `null` | HMAC secret (wajib minimal 32 byte untuk `HS256`/`HS384`/`HS512`) atau Public Key PEM (untuk `RS*`/`ES*`). Mutually exclusive dengan `jwks_url`. Validasi JWT juga memeriksa claim `exp` dan `nbf` (not-before). |
+| `jwks_url` | `string` | `null` | URL endpoint JWKS (`http://` atau `https://`). Mendukung key RSA (`kty: RSA`) dan EC (`kty: EC`), lookup by `kid`, cache lock-free (`ArcSwap`), batas ukuran body 1 MiB, dan cooldown 5 detik anti-storm (termasuk saat JWKS outage, key stale tetap dilayani sambil retry dibatasi per cooldown). Mutually exclusive dengan `secret`. |
 | `jwks_refresh_interval` | `duration` | `"5m"` | Interval refresh cache JWKS. Harus `> 0`. |
 | `algorithm` | `string` | `"HS256"` | Algoritma JWT yang diizinkan: `HS256`, `HS384`, `HS512`, `RS256`, `RS384`, `RS512`, `ES256`, `ES384`. |
 | `header` | `string` | `"Authorization"` | Header sumber token (otomatis menghapus prefix `Bearer ` / `bearer ` jika ada). |
@@ -336,7 +345,7 @@ auth:
 | Field | Tipe | Wajib | Default / Inheritance | Keterangan |
 | --- | --- | --- | --- | --- |
 | `path` | `string` | **Ya** | — | Pattern URL route (harus diawali `/`). |
-| `method` | `string` | Tidak | `"GET"` | HTTP method: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`, atau `ANY`. Kombinasi `(method, path)` harus unik. |
+| `method` | `string` | Tidak | `"GET"` | HTTP method: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`, atau `ANY`. Kombinasi `(method, path)` harus unik. Request `HEAD` otomatis jatuh ke route `GET` yang cocok (mengirim header tanpa body), dan response `405 Method Not Allowed` menyertakan header `Allow`. |
 | `timeout` | `duration` | Tidak | Inherit `server.timeout` | Batas waktu eksekusi total endpoint (mencakup semua backend fan-out). |
 | `max_body_bytes` | `usize` | Tidak | Inherit `server.max_body_bytes` | Batas maksimum body request & response buffered untuk endpoint ini. |
 | `access_log` | `bool` | Tidak | Inherit `server.access_log` | Aktif/nonaktif structured access log khusus endpoint ini. |
@@ -346,7 +355,8 @@ auth:
 | `input_headers` | `string[]` | Tidak | Inherit global `input_headers` | Whitelist header request yang diteruskan ke backend. Isi `["*"]` untuk meneruskan semua non-hop-by-hop, atau `[]` untuk mengosongkan. |
 | `input_query_strings` | `string[]` | Tidak | Inherit global `input_query_strings` | Whitelist query string yang diteruskan ke backend. Isi `["*"]` untuk semua, atau `[]` untuk mengosongkan. |
 | `response_headers` | `map<string, string>` | Tidak | Merge dgn global `response_headers` | Header statis pada response. Jika key sama dengan global (case-insensitive), nilai endpoint menang. |
-| `cache_ttl` | `duration` | Tidak | `null` (mati) | Stateless in-memory TTL response cache (hanya untuk `GET` & `HEAD` tanpa `auth`, response `2xx`, maks 10.000 entri per endpoint). Menambahkan header `X-Axle-Cache: HIT \| MISS`. |
+| `cache_ttl` | `duration` | Tidak | `null` (mati) | Stateless in-memory TTL response cache (hanya untuk `GET` & `HEAD` tanpa `auth` dan tanpa `input_headers: ["*"]`, response `2xx`, maks 10.000 entri & batas `cache_max_bytes`). Menambahkan header `X-Axle-Cache: HIT \| MISS`. |
+| `cache_max_bytes` | `usize` | Tidak | Inherit `server.cache_max_bytes` | Override anggaran memori (byte) maksimum untuk cache endpoint ini. Harus `> 0`. |
 | `rate_limit` | `RateLimitConfig` | Tidak | Inherit global `rate_limit` | Override rate limiter (`disabled: true` untuk mematikan). |
 | `auth` | `AuthConfig` | Tidak | Inherit global `auth` | Override auth (`disabled: true` untuk mematikan). |
 | `backends` | `BackendConfig[]` | **Ya** | — | Daftar upstream backend (minimal 1; khusus `output_encoding: no-op` wajib tepat 1 backend). |
@@ -526,6 +536,7 @@ name: axle-prod
 
 server:
   listen: "0.0.0.0:8443"
+  admin_listen: "127.0.0.1:9090"
   timeout: "3s"
   max_body_bytes: 2097152 # 2 MiB
   pool_max_idle_per_host: 128

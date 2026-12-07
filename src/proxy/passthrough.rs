@@ -1,7 +1,9 @@
 use crate::config::compiled::CompiledEndpoint;
 use crate::metrics::Metrics;
 use crate::proxy::aggregate::{read_limited_body, BackendCallError};
-use crate::proxy::client::{is_forwarding_header, is_hop_by_hop_header, UpstreamClient};
+use crate::proxy::client::{
+    is_forwarding_header, is_hop_by_hop_header, parse_connection_headers, UpstreamClient,
+};
 use crate::proxy::{full_body, ProxyBody};
 use bytes::Bytes;
 use http::header::{HeaderMap, HeaderName, HeaderValue, CONNECTION, CONTENT_TYPE, UPGRADE};
@@ -42,7 +44,17 @@ pub fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
 }
 
 #[inline]
-fn strip_hop_by_hop_in_place(headers: &mut HeaderMap, preserve_ws: bool) {
+fn strip_hop_by_hop_in_place(
+    headers: &mut HeaderMap,
+    preserve_ws: bool,
+    preserve_content_length: bool,
+) {
+    // Strip headers dynamically nominated in `Connection` before removing `Connection` itself
+    let nominated = parse_connection_headers(headers);
+    for hn in &nominated {
+        headers.remove(hn);
+    }
+
     // Fast fixed-list removal without scanning/cloning the entire HeaderMap
     const HOP_HEADERS: &[&str] = &[
         "keep-alive",
@@ -52,10 +64,12 @@ fn strip_hop_by_hop_in_place(headers: &mut HeaderMap, preserve_ws: bool) {
         "trailers",
         "transfer-encoding",
         "host",
-        "content-length",
     ];
     for name in HOP_HEADERS {
         headers.remove(*name);
+    }
+    if !preserve_content_length {
+        headers.remove("content-length");
     }
     if !preserve_ws {
         headers.remove(CONNECTION);
@@ -83,6 +97,7 @@ pub async fn execute_passthrough(
     req_body: Bytes,
     client_upgrade: Option<OnUpgrade>,
     buffer_for_cache: bool,
+    preserve_content_length: bool,
     max_body_bytes: usize,
     endpoint_deadline: tokio::time::Instant,
 ) -> Result<PassthroughResponse, BackendCallError> {
@@ -127,6 +142,11 @@ pub async fn execute_passthrough(
         1
     };
     let scan_req_headers = is_ws || !endpoint.input_headers.is_none();
+    let conn_nominated = if scan_req_headers {
+        parse_connection_headers(req_headers)
+    } else {
+        smallvec::SmallVec::new()
+    };
     let claim_headers = endpoint.claim_header_names();
 
     let mut last_err = None;
@@ -185,6 +205,7 @@ pub async fn execute_passthrough(
                 }
                 if !is_hop_by_hop_header(lower)
                     && !is_forwarding_header(lower)
+                    && !conn_nominated.iter().any(|h| h == name)
                     && endpoint.input_headers.allows(name)
                 {
                     out_hdrs.append(name.clone(), value.clone());
@@ -267,7 +288,7 @@ pub async fn execute_passthrough(
         if is_ws && status == StatusCode::SWITCHING_PROTOCOLS {
             let upstream_upgrade = hyper::upgrade::on(&mut resp);
             let (mut resp_parts, _) = resp.into_parts();
-            strip_hop_by_hop_in_place(&mut resp_parts.headers, true);
+            strip_hop_by_hop_in_place(&mut resp_parts.headers, true, false);
 
             if let Some(client_upg) = client_upgrade {
                 tokio::spawn(async move {
@@ -297,7 +318,7 @@ pub async fn execute_passthrough(
         }
 
         let (mut resp_parts, resp_body) = resp.into_parts();
-        strip_hop_by_hop_in_place(&mut resp_parts.headers, false);
+        strip_hop_by_hop_in_place(&mut resp_parts.headers, false, preserve_content_length);
 
         if buffer_for_cache {
             let body = match tokio::time::timeout_at(

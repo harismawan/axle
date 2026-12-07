@@ -1,9 +1,11 @@
 use crate::config::compiled::{CompiledBackend, CompiledEndpoint, CompiledMapping, FieldTree};
 use crate::config::ErrorStrategy;
 use crate::metrics::Metrics;
-use crate::proxy::client::{is_forwarding_header, is_hop_by_hop_header, UpstreamClient};
+use crate::proxy::client::{
+    is_forwarding_header, is_hop_by_hop_header, parse_connection_headers, UpstreamClient,
+};
 use bytes::Bytes;
-use futures_util::future::join_all;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use http::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -42,6 +44,8 @@ impl BodyReadError {
         }
     }
 }
+
+type TransformedBackendResult = Result<(StatusCode, Value, usize, HeaderMap), BackendCallError>;
 
 /// Execute all configured backends concurrently (fan-out) and merge JSON payloads.
 #[allow(clippy::too_many_arguments)]
@@ -162,32 +166,54 @@ pub async fn execute_aggregate(
         };
     }
 
-    // Multi-backend parallel fan-out
-    let futures = endpoint.backends.iter().map(|backend| {
-        call_and_transform_backend(
-            client,
-            metrics,
-            endpoint,
-            backend,
-            req_method,
-            req_headers,
-            forwarding_headers,
-            propagated_headers,
-            params,
-            filtered_query,
-            req_body,
-            max_body_bytes,
-            endpoint_deadline,
-        )
-    });
+    // Multi-backend parallel fan-out with short-circuit on fatal backend errors
+    let backend_count = endpoint.backends.len();
+    let mut in_flight: FuturesUnordered<_> = endpoint
+        .backends
+        .iter()
+        .enumerate()
+        .map(|(idx, backend)| async move {
+            let res = call_and_transform_backend(
+                client,
+                metrics,
+                endpoint,
+                backend,
+                req_method,
+                req_headers,
+                forwarding_headers,
+                propagated_headers,
+                params,
+                filtered_query,
+                req_body,
+                max_body_bytes,
+                endpoint_deadline,
+            )
+            .await;
+            (idx, res)
+        })
+        .collect();
 
-    let results = join_all(futures).await;
-    let mut merged = Map::with_capacity(endpoint.backends.len() * 4);
+    let mut slots: Vec<Option<TransformedBackendResult>> = (0..backend_count).map(|_| None).collect();
+
+    while let Some((idx, result)) = in_flight.next().await {
+        if let Err(err) = result {
+            let backend = &endpoint.backends[idx];
+            if backend.fallback.is_none() && backend.on_error == ErrorStrategy::Fail {
+                // Short-circuit immediately; dropping `in_flight` cancels sibling backend calls.
+                return Err(err);
+            }
+            slots[idx] = Some(Err(err));
+        } else {
+            slots[idx] = Some(result);
+        }
+    }
+
+    let mut merged = Map::with_capacity(backend_count * 4);
     let mut estimated_bytes = 64usize;
     let mut all_cacheable = true;
 
-    for (backend, result) in endpoint.backends.iter().zip(results) {
-        match result {
+    for (backend, slot) in endpoint.backends.iter().zip(slots) {
+        match slot.expect("all backends completed") {
             Ok((_status, val, raw_len, upstream_hdrs)) => {
                 estimated_bytes = estimated_bytes.saturating_add(raw_len);
                 if !crate::proxy::is_response_cacheable(&upstream_hdrs) {
@@ -349,6 +375,11 @@ async fn call_backend_raw(
         1
     };
     let scan_req_headers = !endpoint.input_headers.is_none();
+    let conn_nominated = if scan_req_headers {
+        parse_connection_headers(req_headers)
+    } else {
+        smallvec::SmallVec::new()
+    };
     let claim_headers = endpoint.claim_header_names();
 
     let mut last_err = None;
@@ -397,8 +428,12 @@ async fn call_backend_raw(
         if scan_req_headers {
             for (name, value) in req_headers {
                 let lower = name.as_str();
+                // In JSON aggregation mode, never forward client Accept-Encoding upstream
+                // so backends always return uncompressed JSON that Axle can parse/transform.
                 if !is_hop_by_hop_header(lower)
                     && !is_forwarding_header(lower)
+                    && lower != "accept-encoding"
+                    && !conn_nominated.iter().any(|h| h == name)
                     && endpoint.input_headers.allows(name)
                 {
                     out_hdrs.append(name.clone(), value.clone());

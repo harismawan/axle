@@ -89,6 +89,9 @@ fn default_compression_min_bytes() -> usize {
 pub struct ServerConfig {
     #[serde(default = "default_listen")]
     pub listen: String,
+    /// Optional separate listener address exclusively for operational endpoints (/__health, /__metrics)
+    #[serde(default)]
+    pub admin_listen: Option<String>,
     #[serde(default = "default_timeout", with = "humantime_serde")]
     pub timeout: Duration,
     #[serde(default = "default_max_body_bytes")]
@@ -138,12 +141,19 @@ pub struct ServerConfig {
     /// Maximum concurrent client TCP connections accepted by the server
     #[serde(default = "default_max_connections")]
     pub max_connections: usize,
+    /// Default per-endpoint response cache byte budget (default: 64 MiB)
+    #[serde(default = "default_cache_max_bytes")]
+    pub cache_max_bytes: usize,
+    /// Gateway-wide total response cache byte budget shared across all endpoints (default: 256 MiB)
+    #[serde(default = "default_cache_total_max_bytes")]
+    pub cache_total_max_bytes: usize,
 }
 
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             listen: default_listen(),
+            admin_listen: None,
             timeout: default_timeout(),
             max_body_bytes: default_max_body_bytes(),
             pool_max_idle_per_host: default_pool_max_idle_per_host(),
@@ -163,6 +173,8 @@ impl Default for ServerConfig {
             http2_keep_alive_timeout: default_http2_keep_alive_timeout(),
             idle_timeout: default_idle_timeout(),
             max_connections: default_max_connections(),
+            cache_max_bytes: default_cache_max_bytes(),
+            cache_total_max_bytes: default_cache_total_max_bytes(),
         }
     }
 }
@@ -187,6 +199,12 @@ fn default_idle_timeout() -> Duration {
 }
 fn default_max_connections() -> usize {
     10_000
+}
+fn default_cache_max_bytes() -> usize {
+    64 * 1024 * 1024 // 64 MiB
+}
+fn default_cache_total_max_bytes() -> usize {
+    256 * 1024 * 1024 // 256 MiB
 }
 
 fn default_listen() -> String {
@@ -436,6 +454,9 @@ pub struct EndpointConfig {
     /// Optional stateless in-memory TTL cache (GET/HEAD only)
     #[serde(default, with = "humantime_serde")]
     pub cache_ttl: Option<Duration>,
+    /// Optional per-endpoint response cache byte budget override (defaults to server.cache_max_bytes)
+    #[serde(default)]
+    pub cache_max_bytes: Option<usize>,
     /// Per-endpoint rate limit override (set `disabled: true` to disable global rate limit)
     #[serde(default)]
     pub rate_limit: Option<RateLimitConfig>,
