@@ -69,10 +69,35 @@ fn default_name() -> String {
     "axle".to_string()
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClientAuthMode {
+    #[default]
+    None,
+    Optional,
+    Required,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
+pub struct ClientAuthConfig {
+    /// Client certificate verification mode: "none", "optional", or "required"
+    #[serde(default)]
+    pub mode: ClientAuthMode,
+    /// Path to PEM file containing trusted client CA certificate(s)
+    #[serde(default)]
+    pub ca_file: String,
+    /// Optional path to PEM file containing Certificate Revocation List(s) (CRLs)
+    #[serde(default)]
+    pub crl_file: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct TlsConfig {
     pub cert_path: String,
     pub key_path: String,
+    /// Optional client certificate verification (mTLS) on the public TLS listener
+    #[serde(default)]
+    pub client_auth: Option<ClientAuthConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -412,6 +437,19 @@ pub enum RateLimitStrategy {
     Ip,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct MtlsAuthConfig {
+    /// Require a verified client certificate on this route (useful with listener client_auth.mode: optional)
+    #[serde(default)]
+    pub required: bool,
+    /// Optional allowlist of exact RFC 2253 / X.500 client certificate Subject DNs (e.g. "CN=service-a")
+    #[serde(default)]
+    pub allowed_subjects: Vec<String>,
+    /// Optional allowlist of client certificate Subject Alternative Names (DNS, URI, email, or IP)
+    #[serde(default)]
+    pub allowed_sans: Vec<String>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct AuthConfig {
     /// Set true on an endpoint to explicitly disable global authentication
@@ -421,6 +459,9 @@ pub struct AuthConfig {
     pub api_key: Option<ApiKeyAuthConfig>,
     #[serde(default)]
     pub jwt: Option<JwtAuthConfig>,
+    /// Optional client certificate (mTLS) policy for this route/global auth block
+    #[serde(default)]
+    pub mtls: Option<MtlsAuthConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

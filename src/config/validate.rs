@@ -1,4 +1,7 @@
-use super::{AuthConfig, ConfigError, CorsConfig, GatewayConfig, OutputEncoding, RateLimitConfig};
+use super::{
+    AuthConfig, ClientAuthMode, ConfigError, CorsConfig, GatewayConfig, OutputEncoding,
+    RateLimitConfig,
+};
 use http::header::{HeaderName, HeaderValue};
 use http::{Method, Uri};
 use ipnet::IpNet;
@@ -107,9 +110,29 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         }
     }
 
+    let listener_mtls_enabled = cfg
+        .server
+        .tls
+        .as_ref()
+        .and_then(|t| t.client_auth.as_ref())
+        .is_some_and(|ca| ca.mode != ClientAuthMode::None);
+
     if let Some(tls) = &cfg.server.tls {
         if tls.cert_path.trim().is_empty() || tls.key_path.trim().is_empty() {
             errors.push("server.tls requires non-empty cert_path and key_path".into());
+        }
+        if let Some(ca) = &tls.client_auth {
+            if ca.mode != ClientAuthMode::None && ca.ca_file.trim().is_empty() {
+                errors.push(
+                    "server.tls.client_auth.ca_file must be non-empty when mode is 'optional' or 'required'"
+                        .into(),
+                );
+            }
+            if let Some(crl) = &ca.crl_file {
+                if crl.trim().is_empty() {
+                    errors.push("server.tls.client_auth.crl_file must not be empty".into());
+                }
+            }
         }
     }
 
@@ -181,7 +204,7 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
     }
 
     if let Some(auth) = &cfg.auth {
-        validate_auth("auth", auth, &mut errors);
+        validate_auth("auth", auth, listener_mtls_enabled, &mut errors);
     }
 
     for hdr in &cfg.input_headers {
@@ -267,7 +290,12 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         }
 
         if let Some(auth) = &ep.auth {
-            validate_auth(&format!("{prefix}.auth"), auth, &mut errors);
+            validate_auth(
+                &format!("{prefix}.auth"),
+                auth,
+                listener_mtls_enabled,
+                &mut errors,
+            );
         }
 
         for (k, v) in &ep.response_headers {
@@ -641,14 +669,42 @@ fn validate_rate_limit(prefix: &str, rl: &RateLimitConfig, errors: &mut Vec<Stri
     }
 }
 
-fn validate_auth(prefix: &str, auth: &AuthConfig, errors: &mut Vec<String>) {
+fn validate_auth(
+    prefix: &str,
+    auth: &AuthConfig,
+    listener_mtls_enabled: bool,
+    errors: &mut Vec<String>,
+) {
     if auth.disabled {
         return;
     }
-    if auth.api_key.is_none() && auth.jwt.is_none() {
+    if auth.api_key.is_none() && auth.jwt.is_none() && auth.mtls.is_none() {
         errors.push(format!(
-            "{prefix}: must configure either 'api_key' or 'jwt'"
+            "{prefix}: must configure at least one of 'api_key', 'jwt', or 'mtls'"
         ));
+    }
+    if let Some(mtls) = &auth.mtls {
+        for (idx, s) in mtls.allowed_subjects.iter().enumerate() {
+            if s.trim().is_empty() {
+                errors.push(format!(
+                    "{prefix}.mtls.allowed_subjects[{idx}] must not be empty"
+                ));
+            }
+        }
+        for (idx, s) in mtls.allowed_sans.iter().enumerate() {
+            if s.trim().is_empty() {
+                errors.push(format!(
+                    "{prefix}.mtls.allowed_sans[{idx}] must not be empty"
+                ));
+            }
+        }
+        if (mtls.required || !mtls.allowed_subjects.is_empty() || !mtls.allowed_sans.is_empty())
+            && !listener_mtls_enabled
+        {
+            errors.push(format!(
+                "{prefix}.mtls requires server.tls.client_auth with mode 'optional' or 'required'"
+            ));
+        }
     }
     if let Some(ak) = &auth.api_key {
         if ak.keys.is_empty() {
@@ -1260,5 +1316,75 @@ endpoints:
         );
         assert!(cfg.tracing.trust_incoming_trace);
         assert_eq!(cfg.tracing.sample_ratio, 0.25);
+    }
+
+    #[test]
+    fn validates_listener_mtls_and_endpoint_auth_mtls() {
+        let yaml_missing_ca = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8443"
+  tls:
+    cert_path: "/tmp/s.crt"
+    key_path: "/tmp/s.key"
+    client_auth:
+      mode: "required"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_missing_ca)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("client_auth.ca_file"), "got: {err}");
+
+        let yaml_mtls_without_listener = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - path: "/a"
+    auth:
+      mtls:
+        required: true
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_mtls_without_listener)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("requires server.tls.client_auth"),
+            "got: {err}"
+        );
+
+        let yaml_ok = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8443"
+  tls:
+    cert_path: "/tmp/s.crt"
+    key_path: "/tmp/s.key"
+    client_auth:
+      mode: "optional"
+      ca_file: "/tmp/ca.pem"
+endpoints:
+  - path: "/a"
+    auth:
+      mtls:
+        required: true
+        allowed_sans: ["svc-a.internal"]
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let cfg = GatewayConfig::from_yaml_str(yaml_ok).unwrap();
+        assert_eq!(
+            cfg.server.tls.unwrap().client_auth.unwrap().mode,
+            crate::config::ClientAuthMode::Optional
+        );
     }
 }

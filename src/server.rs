@@ -1,4 +1,5 @@
-use crate::config::{GatewayConfig, ServerConfig, TlsConfig};
+use crate::config::{ClientAuthMode, GatewayConfig, ServerConfig, TlsConfig};
+use crate::middleware::auth::ClientCertIdentity;
 use crate::proxy::{handle_admin_request, handle_request, ip_to_header_value, GatewayState};
 use arc_swap::ArcSwap;
 use hyper::body::{Body, Frame, SizeHint};
@@ -398,11 +399,13 @@ enum ListenerMode {
     Admin,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_connection_bounded<I>(
     stream: I,
     holder: Arc<ArcSwap<GatewayState>>,
     peer_addr: SocketAddr,
     is_tls: bool,
+    client_cert: Option<Arc<ClientCertIdentity>>,
     mode: ListenerMode,
     timeouts: ConnTimeouts,
     mut conn_shutdown: watch::Receiver<bool>,
@@ -419,10 +422,20 @@ async fn serve_connection_bounded<I>(
         let st = holder.load();
         let guard = svc_activity.begin_request(req.version() == http::Version::HTTP_2);
         let peer_ip_hdr = peer_ip_header.clone();
+        let client_cert = client_cert.clone();
         async move {
             let resp = match mode {
                 ListenerMode::Public { serve_ops } => {
-                    match handle_request(&st, req, peer_addr, &peer_ip_hdr, is_tls, serve_ops).await
+                    match handle_request(
+                        &st,
+                        req,
+                        peer_addr,
+                        &peer_ip_hdr,
+                        is_tls,
+                        client_cert.as_deref(),
+                        serve_ops,
+                    )
+                    .await
                     {
                         Ok(r) => r,
                         Err(never) => match never {},
@@ -628,10 +641,77 @@ pub fn build_tls_acceptor(tls: &TlsConfig) -> std::io::Result<TlsAcceptor> {
         )
     })?;
 
-    let mut server_cfg = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+    let mut server_cfg = match &tls.client_auth {
+        Some(ca) if ca.mode != ClientAuthMode::None => {
+            let ca_file = File::open(&ca.ca_file).map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!("failed to open client_auth.ca_file '{}': {e}", ca.ca_file),
+                )
+            })?;
+            let mut ca_reader = BufReader::new(ca_file);
+            let mut root_store = rustls::RootCertStore::empty();
+            let mut added = 0usize;
+            for cert_res in rustls_pemfile::certs(&mut ca_reader) {
+                let cert = cert_res?;
+                root_store.add(cert).map_err(|e| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("invalid CA cert in '{}': {e}", ca.ca_file),
+                    )
+                })?;
+                added += 1;
+            }
+            if added == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("no CA certificates found in '{}'", ca.ca_file),
+                ));
+            }
+
+            let mut verifier_builder =
+                rustls::server::WebPkiClientVerifier::builder(Arc::new(root_store));
+
+            if let Some(crl_path) = &ca.crl_file {
+                let crl_file = File::open(crl_path).map_err(|e| {
+                    std::io::Error::new(
+                        e.kind(),
+                        format!("failed to open client_auth.crl_file '{crl_path}': {e}"),
+                    )
+                })?;
+                let mut crl_reader = BufReader::new(crl_file);
+                let crls: Vec<_> =
+                    rustls_pemfile::crls(&mut crl_reader).collect::<Result<_, _>>()?;
+                if crls.is_empty() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("no CRLs found in '{crl_path}'"),
+                    ));
+                }
+                verifier_builder = verifier_builder.with_crls(crls);
+            }
+
+            if ca.mode == ClientAuthMode::Optional {
+                verifier_builder = verifier_builder.allow_unauthenticated();
+            }
+
+            let verifier = verifier_builder.build().map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("failed to build client certificate verifier: {e}"),
+                )
+            })?;
+
+            rustls::ServerConfig::builder()
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(certs, key)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?
+        }
+        _ => rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?,
+    };
 
     server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(TlsAcceptor::from(Arc::new(server_cfg)))
@@ -1044,11 +1124,19 @@ async fn serve_listener_inner(
                                 return;
                             }
                         };
+                        let client_cert = tls_stream
+                            .get_ref()
+                            .1
+                            .peer_certificates()
+                            .and_then(|certs| certs.first())
+                            .and_then(|leaf| ClientCertIdentity::from_der(leaf.as_ref()))
+                            .map(Arc::new);
                         serve_connection_bounded(
                             tls_stream,
                             holder,
                             peer_addr,
                             true,
+                            client_cert,
                             mode,
                             conn_timeouts,
                             conn_shutdown,
@@ -1060,6 +1148,7 @@ async fn serve_listener_inner(
                             holder,
                             peer_addr,
                             false,
+                            None,
                             mode,
                             conn_timeouts,
                             conn_shutdown,

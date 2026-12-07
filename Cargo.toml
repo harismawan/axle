@@ -49,8 +49,9 @@ uuid = { version = "1", features = ["v4", "fast-rng"] }
 smallvec = "1"
 mimalloc = { version = "0.1", default-features = false }
 
-# Auth (JWT & JWKS stateless validation)
+# Auth (JWT, JWKS & mTLS client cert identity)
 jsonwebtoken = "9"
+x509-parser = { version = "0.18", default-features = false }
 
 # CLI, Logging & Distributed Tracing (OpenTelemetry)
 clap = { version = "4", features = ["derive"] }

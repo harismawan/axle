@@ -76,7 +76,7 @@ kill -HUP $(pidof axle)
 ```
 
 - Axle re-reads, validates, and compiles the new configuration.
-- When `server.tls` is enabled, Axle reloads the TLS certificate and private key files from disk and swaps the `TlsAcceptor` atomically for new connections (zero-downtime certificate rotation).
+- When `server.tls` is enabled, Axle reloads the server TLS certificate, private key, and any configured `server.tls.client_auth` CA/CRL files from disk and swaps the `TlsAcceptor` atomically for new connections (zero-downtime certificate and client-CA rotation).
 - If valid, the active state is swapped atomically via `ArcSwap` **without dropping in-flight connections**, preserving metric counters (`axle_config_reloads_total` increments).
 - If the new YAML or TLS certificate files are invalid, Axle logs the error and **keeps the previous active configuration and certificates**.
 - Changes to listener/socket `server.*` fields captured at startup (`listen`, `admin_listen`, `max_connections`, `header_read_timeout`, `tls_handshake_timeout`, `http2_keep_alive_interval`, `http2_keep_alive_timeout`, `idle_timeout`, `write_timeout`, `tcp_nodelay`, `shutdown_timeout`, enabling/disabling `tls`, `metrics.latency_buckets`, or `tracing` exporter/sampler settings) require a full process restart. Axle logs a `WARN` listing the changed fields; in particular, adding or removing `server.admin_listen` keeps the startup listener behavior until restart so `/__health` is never orphaned. (`tracing.trust_incoming_trace` takes effect immediately on reload.)
@@ -176,14 +176,27 @@ server:
   tls:
     cert_path: "/etc/axle/fullchain.pem"
     key_path: "/etc/axle/privkey.pem"
+    client_auth:
+      mode: "optional" # "none" | "optional" | "required"
+      ca_file: "/etc/axle/client-ca.pem"
+      crl_file: "/etc/axle/client-crl.pem" # optional
 ```
 
-| Field | Type | Required | Description |
-| --- | --- | --- | --- |
-| `cert_path` | `string` | **Yes** | Path to PEM certificate file (may include intermediate chain). Must be non-empty. |
-| `key_path` | `string` | **Yes** | Path to PEM private key file (PKCS#8 / PKCS#1 / SEC1). Must be non-empty. |
+| Field | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `cert_path` | `string` | **Yes** | — | Path to PEM certificate file (may include intermediate chain). Must be non-empty. |
+| `key_path` | `string` | **Yes** | — | Path to PEM private key file (PKCS#8 / PKCS#1 / SEC1). Must be non-empty. |
+| `client_auth` | `ClientAuthConfig` | No | `null` (`mode: none`) | Optional listener-side client certificate verification (mTLS). |
 
-The server automatically advertises ALPN `["h2", "http/1.1"]` via pure-Rust `rustls`.
+#### `server.tls.client_auth`
+
+| Field | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `mode` | `"none" \| "optional" \| "required"` | No | `"none"` | `none` disables client auth; `required` rejects TLS handshakes without a valid client certificate; `optional` verifies presented client certs while allowing unauthenticated connections (pair with per-route `endpoints[].auth.mtls`). |
+| `ca_file` | `string` | **Yes** (when `mode != none`) | `""` | Path to PEM file containing one or more trusted client CA certificates. Rotated automatically on `SIGHUP`. |
+| `crl_file` | `string` | No | `null` | Optional path to PEM file containing Certificate Revocation List(s) (CRLs). Rotated automatically on `SIGHUP`. |
+
+The server automatically advertises ALPN `["h2", "http/1.1"]` via pure-Rust `rustls`. When a client certificate is verified during the TLS handshake, Axle extracts its Subject DN and Subject Alternative Names (DNS, URI, email, IP) once per connection and propagates them upstream via gateway-controlled `X-Client-Cert-Subject` and `X-Client-Cert-SAN` headers. Any client-supplied copies of `X-Client-Cert-Subject` or `X-Client-Cert-SAN` are always stripped on every route.
 
 ### 4.2 `server.compression`
 
@@ -312,13 +325,14 @@ Rate-limited requests receive `429 Too Many Requests` and increment `axle_rate_l
 
 ## 8. `auth`
 
-Can be set globally at the YAML root or overridden/disabled per endpoint. When both `api_key` and `jwt` are configured in the same `auth` block, **both** must succeed.
+Can be set globally at the YAML root or overridden/disabled per endpoint. When multiple methods (`api_key`, `jwt`, `mtls`) are configured in the same `auth` block, **all** configured methods must succeed.
 
 ```yaml
 auth:
   disabled: false
   api_key: ...
   jwt: ...
+  mtls: ...
 ```
 
 | Field | Type | Default | Description |
@@ -326,8 +340,27 @@ auth:
 | `disabled` | `bool` | `false` | Set `true` at the endpoint level to disable global authentication (e.g. `/login` or `/public/*`). |
 | `api_key` | `ApiKeyAuthConfig` | `null` | Static API key header validation. |
 | `jwt` | `JwtAuthConfig` | `null` | Stateless JWT validation (static secret/PEM or dynamic JWKS) and claim propagation. |
+| `mtls` | `MtlsAuthConfig` | `null` | Client certificate requirement and Subject/SAN allowlist (requires `server.tls.client_auth` in `optional` or `required` mode). |
 
-Failed authentication returns `401 Unauthorized` and increments `axle_auth_rejected_total`.
+Failed `api_key` / `jwt` authentication returns `401 Unauthorized`; failed `mtls` checks (missing certificate or disallowed Subject/SAN) return `403 Forbidden`. Both increment `axle_auth_rejected_total`.
+
+### 8.3 `auth.mtls`
+
+```yaml
+endpoints:
+  - path: "/v1/internal/admin"
+    auth:
+      mtls:
+        required: true
+        allowed_subjects: ["CN=billing-svc"]
+        allowed_sans: ["billing.internal", "spiffe://cluster.local/ns/prod/sa/billing"]
+```
+
+| Field | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `required` | `bool` | No | `false` | Require a verified client certificate on this route (automatically implied when `allowed_subjects` or `allowed_sans` is non-empty). Returns `403 Forbidden` if absent. |
+| `allowed_subjects` | `string[]` | No | `[]` | Optional allowlist of exact RFC 2253 / X.500 Subject DNs (e.g. `"CN=service-a"`). When non-empty, the verified client cert Subject must match one entry. |
+| `allowed_sans` | `string[]` | No | `[]` | Optional allowlist of Subject Alternative Names (DNS, URI, email, or IP). When non-empty, at least one SAN on the verified client cert must match. |
 
 ### 8.1 `auth.api_key`
 

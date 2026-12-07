@@ -1212,6 +1212,7 @@ endpoints:
     let tls_acceptor = build_tls_acceptor(&TlsConfig {
         cert_path: cert_path.display().to_string(),
         key_path: key_path.display().to_string(),
+        client_auth: None,
     })
     .unwrap();
     let state = GatewayState::from_config(&cfg_v1).unwrap();
@@ -2093,6 +2094,7 @@ endpoints:
     let tls_acceptor = build_tls_acceptor(&TlsConfig {
         cert_path: cert_path.display().to_string(),
         key_path: key_path.display().to_string(),
+        client_auth: None,
     })
     .unwrap();
     let holder = Arc::new(ArcSwap::from_pointee(
@@ -2424,6 +2426,7 @@ endpoints:
     let tls_acceptor = build_tls_acceptor(&TlsConfig {
         cert_path: cert_path.display().to_string(),
         key_path: key_path.display().to_string(),
+        client_auth: None,
     })
     .unwrap();
     let tls_holder = Arc::new(ArcSwap::from_pointee(
@@ -7222,4 +7225,306 @@ endpoints:
     ));
 
     let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn test_listener_mtls_required_optional_san_header_stripping_and_sighup_ca_rotation() {
+    use axle::server::{
+        build_tls_acceptor, reload_state_from_config_with_tls, run_server_with_tls_holder,
+    };
+    use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair};
+
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let echo_upstream = spawn_mock_server(|req| async move {
+        let subj = req
+            .headers()
+            .get("x-client-cert-subject")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let san = req
+            .headers()
+            .get("x-client-cert-san")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let body = serde_json::to_vec(&json!({ "subject": subj, "san": san })).unwrap();
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(body)))
+            .unwrap()
+    })
+    .await;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "axle_mtls_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Generate server cert
+    let srv =
+        rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
+    let srv_cert_path = tmp.join("server.crt");
+    let srv_key_path = tmp.join("server.key");
+    std::fs::write(&srv_cert_path, srv.cert.pem()).unwrap();
+    std::fs::write(&srv_key_path, srv.key_pair.serialize_pem()).unwrap();
+
+    // Helper to build a CA + signed client cert
+    let make_ca = |cn: &str| {
+        let mut p = CertificateParams::default();
+        p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, cn);
+        p.distinguished_name = dn;
+        let key = KeyPair::generate().unwrap();
+        let cert = p.self_signed(&key).unwrap();
+        (cert, key)
+    };
+    let sign_client = |cn: &str, sans: Vec<String>, ca: &rcgen::Certificate, ca_key: &KeyPair| {
+        let mut p = CertificateParams::new(sans).unwrap();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, cn);
+        p.distinguished_name = dn;
+        let key = KeyPair::generate().unwrap();
+        let cert = p.signed_by(&key, ca, ca_key).unwrap();
+        format!("{}\n{}", cert.pem(), key.serialize_pem())
+    };
+
+    let (ca1, ca1_key) = make_ca("Axle Client CA 1");
+    let (ca2, ca2_key) = make_ca("Axle Client CA 2");
+    let ca1_path = tmp.join("ca1.pem");
+    let ca2_path = tmp.join("ca2.pem");
+    std::fs::write(&ca1_path, ca1.pem()).unwrap();
+    std::fs::write(&ca2_path, ca2.pem()).unwrap();
+
+    let cli_a_pem = sign_client("svc-a", vec!["svc-a.internal".into()], &ca1, &ca1_key);
+    let cli_b_pem = sign_client("svc-b", vec!["svc-b.internal".into()], &ca1, &ca1_key);
+    let cli_ca2_pem = sign_client("svc-a", vec!["svc-a.internal".into()], &ca2, &ca2_key);
+
+    let make_client = |identity_pem: Option<&str>| {
+        let mut b = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .pool_max_idle_per_host(0);
+        if let Some(pem) = identity_pem {
+            b = b.identity(reqwest::Identity::from_pem(pem.as_bytes()).unwrap());
+        }
+        b.build().unwrap()
+    };
+
+    // 1. Required mode: rejects handshake without cert, accepts valid cert, strips spoofed headers
+    let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr1 = listener1.local_addr().unwrap();
+    drop(listener1);
+
+    let yaml_req = format!(
+        r#"
+version: 1
+server:
+  listen: "{addr1}"
+  timeout: "5s"
+  tls:
+    cert_path: "{}"
+    key_path: "{}"
+    client_auth:
+      mode: "required"
+      ca_file: "{}"
+endpoints:
+  - path: "/echo"
+    method: "GET"
+    output_encoding: "no-op"
+    input_headers: ["*"]
+    backends:
+      - hosts: ["{echo_upstream}"]
+        url_pattern: "/echo"
+"#,
+        srv_cert_path.display(),
+        srv_key_path.display(),
+        ca1_path.display(),
+    );
+    let cfg_req = GatewayConfig::from_yaml_str(&yaml_req).unwrap();
+    let state_req = GatewayState::from_config(&cfg_req).unwrap();
+    let tls_req = build_tls_acceptor(cfg_req.server.tls.as_ref().unwrap()).unwrap();
+    let holder1 = Arc::new(ArcSwap::from_pointee(state_req));
+    let tls_holder1 = Arc::new(ArcSwap::from_pointee(Some(tls_req)));
+    let (tx1, rx1) = oneshot::channel::<()>();
+    let h1_clone = Arc::clone(&holder1);
+    let th1_clone = Arc::clone(&tls_holder1);
+    tokio::spawn(async move {
+        let _ = run_server_with_tls_holder(h1_clone, th1_clone, async {
+            let _ = rx1.await;
+        })
+        .await;
+    });
+    for _ in 0..50 {
+        if tokio::net::TcpStream::connect(addr1).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // Without client cert -> TLS handshake failure
+    let no_cert_client = make_client(None);
+    assert!(
+        no_cert_client
+            .get(format!("https://{addr1}/echo"))
+            .send()
+            .await
+            .is_err(),
+        "required mode must reject TLS handshake without a client cert"
+    );
+
+    // With valid CA1 client cert + spoofed identity headers -> 200 with verified identity only
+    let cli_a = make_client(Some(&cli_a_pem));
+    let r = cli_a
+        .get(format!("https://{addr1}/echo"))
+        .header("X-Client-Cert-Subject", "CN=spoofed")
+        .header("X-Client-Cert-SAN", "evil.attacker")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["subject"], "CN=svc-a");
+    assert_eq!(body["san"], "svc-a.internal");
+
+    // 2. SIGHUP CA rotation: switch ca_file to CA2 -> CA1 cert rejected, CA2 cert succeeds
+    let yaml_rot = yaml_req.replace(
+        &ca1_path.display().to_string(),
+        &ca2_path.display().to_string(),
+    );
+    let cfg_rot = GatewayConfig::from_yaml_str(&yaml_rot).unwrap();
+    reload_state_from_config_with_tls(&holder1, Some(&tls_holder1), &cfg_rot).unwrap();
+
+    assert!(
+        cli_a
+            .get(format!("https://{addr1}/echo"))
+            .send()
+            .await
+            .is_err(),
+        "CA1 cert must be rejected after SIGHUP rotation to CA2"
+    );
+    let cli_ca2 = make_client(Some(&cli_ca2_pem));
+    let r_rot = cli_ca2
+        .get(format!("https://{addr1}/echo"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_rot.status(), 200);
+    let body_rot: Value = r_rot.json().await.unwrap();
+    assert_eq!(body_rot["subject"], "CN=svc-a");
+    assert_eq!(body_rot["san"], "svc-a.internal");
+
+    let _ = tx1.send(());
+
+    // 3. Optional mode + per-route auth.mtls (allowed_sans) + spoofed header stripping on unauthenticated requests
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    drop(listener2);
+
+    let yaml_opt = format!(
+        r#"
+version: 1
+server:
+  listen: "{addr2}"
+  timeout: "5s"
+  tls:
+    cert_path: "{}"
+    key_path: "{}"
+    client_auth:
+      mode: "optional"
+      ca_file: "{}"
+endpoints:
+  - path: "/public"
+    method: "GET"
+    output_encoding: "no-op"
+    input_headers: ["*"]
+    backends:
+      - hosts: ["{echo_upstream}"]
+        url_pattern: "/echo"
+  - path: "/admin"
+    method: "GET"
+    output_encoding: "no-op"
+    input_headers: ["*"]
+    auth:
+      mtls:
+        required: true
+        allowed_sans: ["svc-a.internal"]
+    backends:
+      - hosts: ["{echo_upstream}"]
+        url_pattern: "/echo"
+"#,
+        srv_cert_path.display(),
+        srv_key_path.display(),
+        ca1_path.display(),
+    );
+    let cfg_opt = GatewayConfig::from_yaml_str(&yaml_opt).unwrap();
+    let state_opt = GatewayState::from_config(&cfg_opt).unwrap();
+    let tls_opt = build_tls_acceptor(cfg_opt.server.tls.as_ref().unwrap()).unwrap();
+    let holder2 = Arc::new(ArcSwap::from_pointee(state_opt));
+    let tls_holder2 = Arc::new(ArcSwap::from_pointee(Some(tls_opt)));
+    let (tx2, rx2) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = run_server_with_tls_holder(holder2, tls_holder2, async {
+            let _ = rx2.await;
+        })
+        .await;
+    });
+    for _ in 0..50 {
+        if tokio::net::TcpStream::connect(addr2).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // Public route without cert succeeds AND strips spoofed client cert headers
+    let r_pub = no_cert_client
+        .get(format!("https://{addr2}/public"))
+        .header("X-Client-Cert-Subject", "CN=spoofed")
+        .header("X-Client-Cert-SAN", "svc-a.internal")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_pub.status(), 200);
+    let pub_body: Value = r_pub.json().await.unwrap();
+    assert_eq!(pub_body["subject"], "");
+    assert_eq!(pub_body["san"], "");
+
+    // Protected route without cert -> 403
+    let r_no_cert = no_cert_client
+        .get(format!("https://{addr2}/admin"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_no_cert.status(), 403);
+
+    // Protected route with valid CA1 cert but disallowed SAN (svc-b.internal) -> 403
+    let cli_b = make_client(Some(&cli_b_pem));
+    let r_wrong_san = cli_b
+        .get(format!("https://{addr2}/admin"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_wrong_san.status(), 403);
+
+    // Protected route with allowed SAN (svc-a.internal) -> 200
+    let r_ok = cli_a
+        .get(format!("https://{addr2}/admin"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ok.status(), 200);
+    let admin_body: Value = r_ok.json().await.unwrap();
+    assert_eq!(admin_body["subject"], "CN=svc-a");
+    assert_eq!(admin_body["san"], "svc-a.internal");
+
+    let _ = tx2.send(());
+    let _ = std::fs::remove_dir_all(&tmp);
 }

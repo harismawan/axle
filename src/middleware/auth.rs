@@ -1,4 +1,4 @@
-use crate::config::{ApiKeyAuthConfig, AuthConfig, ConfigError, JwtAuthConfig};
+use crate::config::{ApiKeyAuthConfig, AuthConfig, ConfigError, JwtAuthConfig, MtlsAuthConfig};
 use crate::proxy::aggregate::{read_limited_body, BodyReadError};
 use crate::proxy::client::{UpstreamBody, UpstreamClient};
 use arc_swap::ArcSwap;
@@ -13,9 +13,96 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tracing::warn;
 
+/// Verified client certificate identity extracted once per TLS connection.
+#[derive(Debug, Clone)]
+pub struct ClientCertIdentity {
+    pub subject: String,
+    pub sans: Vec<String>,
+    pub subject_header: HeaderValue,
+    pub san_header: Option<HeaderValue>,
+}
+
+impl ClientCertIdentity {
+    /// Parse a verified DER-encoded leaf X.509 certificate into a `ClientCertIdentity`.
+    pub fn from_der(der: &[u8]) -> Option<Self> {
+        use x509_parser::extensions::GeneralName;
+
+        let (_, cert) = x509_parser::parse_x509_certificate(der).ok()?;
+        let subject = cert.subject().to_string();
+        let mut sans = Vec::new();
+        if let Ok(Some(san_ext)) = cert.subject_alternative_name() {
+            for gn in &san_ext.value.general_names {
+                match gn {
+                    GeneralName::DNSName(s) | GeneralName::URI(s) | GeneralName::RFC822Name(s) => {
+                        sans.push((*s).to_string())
+                    }
+                    GeneralName::IPAddress(bytes) => {
+                        if bytes.len() == 4 {
+                            let ip =
+                                std::net::Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]);
+                            sans.push(ip.to_string());
+                        } else if bytes.len() == 16 {
+                            let octets: [u8; 16] = (*bytes).try_into().ok()?;
+                            let ip = std::net::Ipv6Addr::from(octets);
+                            sans.push(ip.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let subject_header = HeaderValue::from_str(&subject).ok()?;
+        let san_header = if sans.is_empty() {
+            None
+        } else {
+            HeaderValue::from_str(&sans.join(",")).ok()
+        };
+        Some(Self {
+            subject,
+            sans,
+            subject_header,
+            san_header,
+        })
+    }
+}
+
+struct CompiledMtls {
+    required: bool,
+    allowed_subjects: HashSet<String>,
+    allowed_sans: HashSet<String>,
+}
+
+impl CompiledMtls {
+    fn compile(cfg: &MtlsAuthConfig) -> Self {
+        Self {
+            required: cfg.required
+                || !cfg.allowed_subjects.is_empty()
+                || !cfg.allowed_sans.is_empty(),
+            allowed_subjects: cfg.allowed_subjects.iter().cloned().collect(),
+            allowed_sans: cfg.allowed_sans.iter().cloned().collect(),
+        }
+    }
+
+    fn check(&self, client_cert: Option<&ClientCertIdentity>) -> Result<(), &'static str> {
+        if !self.required {
+            return Ok(());
+        }
+        let cert = client_cert.ok_or("client certificate required")?;
+        if !self.allowed_subjects.is_empty() && !self.allowed_subjects.contains(&cert.subject) {
+            return Err("client certificate subject not allowed");
+        }
+        if !self.allowed_sans.is_empty() && !cert.sans.iter().any(|s| self.allowed_sans.contains(s))
+        {
+            return Err("client certificate SAN not allowed");
+        }
+        Ok(())
+    }
+}
+
 pub struct CompiledAuth {
     api_key: Option<CompiledApiKey>,
     jwt: Option<CompiledJwt>,
+    mtls: Option<CompiledMtls>,
     propagated_header_names: Vec<HeaderName>,
 }
 
@@ -262,6 +349,7 @@ impl CompiledAuth {
             Some(j) => Some(CompiledJwt::compile_with_jwks(j, jwks_provider)?),
             None => None,
         };
+        let mtls = cfg.mtls.as_ref().map(CompiledMtls::compile);
         let propagated_header_names = jwt
             .as_ref()
             .map(|j| j.propagate_claims.iter().map(|(_, h)| h.clone()).collect())
@@ -269,8 +357,18 @@ impl CompiledAuth {
         Ok(Self {
             api_key,
             jwt,
+            mtls,
             propagated_header_names,
         })
+    }
+
+    /// Enforce per-route/global mTLS policy (missing cert or disallowed Subject/SAN -> 403).
+    #[inline]
+    pub fn check_mtls(&self, client_cert: Option<&ClientCertIdentity>) -> Result<(), &'static str> {
+        match &self.mtls {
+            Some(m) => m.check(client_cert),
+            None => Ok(()),
+        }
     }
 
     /// Returns all header names configured as targets of JWT claim propagation.
@@ -463,6 +561,7 @@ mod tests {
         let cfg = AuthConfig {
             disabled: false,
             api_key: None,
+            mtls: None,
             jwt: Some(JwtAuthConfig {
                 secret: Some(secret.to_string()),
                 jwks_url: None,
