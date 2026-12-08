@@ -85,7 +85,7 @@ kill -HUP $(pidof axle)
   - **Circuit breakers**: reused per `(method, path, backend_index)` when `(hosts, discovery, url_pattern, max_errors, timeout)` is unchanged.
   - **JWKS & introspection caches**: JWKS caches are reused per `(jwks_url, jwks_refresh_interval)`; OAuth2 introspection caches (and their IdP circuit breakers) are reused when `(url, client_id, client_secret, client_auth, token_type_hint, cache_ttl, cache_max_entries, negative_cache_ttl, circuit_breaker)` is unchanged.
   - **Host health / outlier / discovery pools**: reused per `(method, path, backend_index)` when `(hosts, url_pattern, discovery, health_check, outlier_detection)` is unchanged. Background probe and DNS-discovery tasks attached to a reused pool are carried over when their probe client and `Host` override are also unchanged so at most one set of tasks runs per live pool; tasks for removed or replaced pools abort when the old state drops.
-  - **Response caches & global cache budget**: the shared `GlobalCacheBudget` is reused when `server.cache_total_max_bytes` is unchanged (dropped endpoint caches release their bytes on `Drop`). An endpoint's `ResponseCache` is reused only when its entire effective config (backends, transforms, filters, headers, compression, auth, `cache_ttl`, `cache_max_bytes`) is identical, so stale responses can never be served under modified transforms.
+  - **Response caches & global cache budget**: the shared `GlobalCacheBudget` is reused when `server.cache_total_max_bytes` is unchanged (dropped endpoint caches release their bytes on `Drop`). An endpoint's `ResponseCache` is reused only when its entire effective config (backends, transforms, filters, headers, compression, auth, `cache_ttl`, `cache_stale_while_revalidate`, `cache_max_bytes`) is identical, so stale responses can never be served under modified transforms. Any in-flight stale-while-revalidate background refresh tasks bound to the old `GatewayState` are cancelled when it drops.
   - **Upstream HTTP/HTTPS/h2c clients & connection pools**: default pools are reused when `(pool_max_idle_per_host, pool_idle_timeout, tcp_nodelay, timeout)` is unchanged; per-backend custom TLS clients are reused when pool settings, `backends[].tls`, `http2_only`, and on-disk CA/client cert file timestamps and sizes are unchanged.
 
 ### Graceful Shutdown (`SIGINT` / `SIGTERM`)
@@ -168,6 +168,7 @@ All `duration` fields use human-readable `humantime` syntax:
 | `max_connections` | `usize` | `10000` | No | Maximum concurrent client TCP connections (enforced via semaphore; `accept()` errors use exponential backoff from 50ms to 1s). Must be `>= 1`. |
 | `cache_max_bytes` | `usize` | `67108864` (64 MiB) | **Yes** (`endpoints[].cache_max_bytes`) | Maximum memory budget (bytes) per endpoint response cache (including memoized gzip/brotli variants). Single bodies larger than `min(2 MiB, effective_cap / 4)` are skipped; O(1) amortized FIFO eviction when full. Must be `> 0`. |
 | `cache_total_max_bytes` | `usize` | `268435456` (256 MiB) | No (shared global) | Gateway-wide total response cache memory budget shared across all cached endpoints. Evicts round-robin across peer caches when full. Must be `> 0`. |
+| `cache_stale_while_revalidate` | `duration` | `null` (disabled) | **Yes** (`endpoints[].cache_stale_while_revalidate`) | Default stale-while-revalidate window inherited by cached endpoints (`cache_ttl` set). Within this window after TTL expiry, Axle serves the stale entry immediately (`X-Axle-Cache: STALE`) and triggers at most one background refresh. |
 
 ### 4.1 `server.tls`
 
@@ -486,8 +487,9 @@ Security & resilience notes:
 | `input_headers` | `string[]` | No | Inherits global `input_headers` | Incoming request header allowlist forwarded to backends (`["*"]` = all non-hop-by-hop headers, `[]` = none). |
 | `input_query_strings` | `string[]` | No | Inherits global `input_query_strings` | Incoming query parameter allowlist forwarded to backends (`["*"]` = all, `[]` = none). |
 | `response_headers` | `map<string, string>` | No | Merged with global `response_headers` | Static headers added to responses. On case-insensitive key conflict, the endpoint value wins. |
-| `cache_ttl` | `duration` | No | `null` (disabled) | Stateless in-memory TTL response cache (`GET`/`HEAD` only, bypassed when `auth` is active or `input_headers` is `["*"]`, `2xx` responses, up to 10,000 entries and `cache_max_bytes` / `cache_total_max_bytes`). Adds `X-Axle-Cache: HIT \| MISS`. Must be `> 0` if set. |
+| `cache_ttl` | `duration` | No | `null` (disabled) | Stateless in-memory TTL response cache (`GET`/`HEAD` only, bypassed when `auth` or a client cert is active or `input_headers` is `["*"]`, `2xx` responses without `Set-Cookie`/`no-store`/`private`, up to 10,000 entries and `cache_max_bytes` / `cache_total_max_bytes`). Concurrent misses per key are coalesced via per-cache singleflight (bounded to 10,000 distinct in-flight keys; non-cacheable leader responses fall back uncoalesced). Sets `X-Axle-Cache: HIT \| MISS \| COALESCED \| STALE`. Must be `> 0` if set. |
 | `cache_max_bytes` | `usize` | No | Inherits `server.cache_max_bytes` | Per-endpoint response cache byte budget override. Must be `> 0` if set. |
+| `cache_stale_while_revalidate` | `duration` | No | Inherits `server.cache_stale_while_revalidate` (`null` / disabled) | Window after `cache_ttl` expiry during which Axle serves the expired entry immediately (`X-Axle-Cache: STALE`) while running at most one background refresh bounded by `endpoint.timeout` (cancelled if `GatewayState` drops on reload). Set `"0s"` to disable a server-level default on an endpoint. Requires `cache_ttl` to be set when `> 0`. |
 | `rate_limit` | `RateLimitConfig` | No | Inherits global `rate_limit` | Per-endpoint rate limit override (`disabled: true` disables global rate limiting). |
 | `auth` | `AuthConfig` | No | Inherits global `auth` | Per-endpoint auth override (`disabled: true` disables global auth). |
 | `authorization` | `AuthorizationConfig` | No | `null` | Per-endpoint scope/role claim checks applied on top of effective `jwt` (or `introspection`) auth, even when inheriting global `auth` (see [Section 9.1](#91-endpointsauthorization)). |
@@ -740,7 +742,8 @@ Enabled when `server.metrics_enabled: true`, returning **Prometheus 0.0.4** text
 | `axle_rate_limited_total` | counter | Total requests rejected by rate limiting (`429`). |
 | `axle_auth_rejected_total` | counter | Total requests rejected by authentication (`401`). |
 | `axle_circuit_open_total` | counter | Total backend calls short-circuited by an open circuit breaker (`503`). |
-| `axle_cache_requests_total{result="hit\|miss"}` | counter | In-memory response cache hit/miss counts. |
+| `axle_cache_requests_total{result="hit\|miss\|stale"}` | counter | In-memory response cache fresh hit, miss, and stale-while-revalidate serve counts. |
+| `axle_cache_coalesced_total` | counter | Cache miss requests coalesced via singleflight and served from an in-flight leader (`X-Axle-Cache: COALESCED`). |
 | `axle_backend_requests_total` | counter | Total outbound upstream backend requests. |
 | `axle_backend_retries_total` | counter | Total upstream retry attempts. |
 | `axle_backend_errors_total` | counter | Total upstream connect errors, timeouts, and `5xx` responses. |

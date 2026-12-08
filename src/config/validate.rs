@@ -281,6 +281,14 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
             }
         }
 
+        if let Some(swr) = ep.cache_stale_while_revalidate {
+            if !swr.is_zero() && ep.cache_ttl.is_none() {
+                errors.push(format!(
+                    "{prefix}: cache_stale_while_revalidate requires cache_ttl to be set"
+                ));
+            }
+        }
+
         if let Some(cors) = &ep.cors {
             validate_cors(&format!("{prefix}.cors"), cors, &mut errors);
         }
@@ -1649,5 +1657,55 @@ endpoints:
         assert_eq!(intro.cache_max_entries, 500);
         // Debug representation must never leak client_secret
         assert!(!format!("{intro:?}").contains("top-secret"));
+    }
+
+    #[test]
+    fn validates_cache_stale_while_revalidate() {
+        let yaml_missing_ttl = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - path: "/a"
+    cache_stale_while_revalidate: "5s"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_missing_ttl)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("cache_stale_while_revalidate requires cache_ttl"),
+            "got: {err}"
+        );
+
+        let yaml_ok = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+  cache_stale_while_revalidate: "10s"
+endpoints:
+  - path: "/a"
+    cache_ttl: "30s"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+  - path: "/b"
+    cache_ttl: "30s"
+    cache_stale_while_revalidate: "0s"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/b"
+"#;
+        let cfg = GatewayConfig::from_yaml_str(yaml_ok).unwrap();
+        assert_eq!(
+            cfg.server.cache_stale_while_revalidate,
+            Some(std::time::Duration::from_secs(10))
+        );
+        assert_eq!(
+            cfg.endpoints[1].cache_stale_while_revalidate,
+            Some(std::time::Duration::ZERO)
+        );
     }
 }

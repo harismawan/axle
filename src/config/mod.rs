@@ -184,6 +184,9 @@ pub struct ServerConfig {
     /// Gateway-wide total response cache byte budget shared across all endpoints (default: 256 MiB)
     #[serde(default = "default_cache_total_max_bytes")]
     pub cache_total_max_bytes: usize,
+    /// Optional default stale-while-revalidate window inherited by cached endpoints (off by default)
+    #[serde(default, with = "humantime_serde")]
+    pub cache_stale_while_revalidate: Option<Duration>,
 }
 
 impl Default for ServerConfig {
@@ -213,6 +216,7 @@ impl Default for ServerConfig {
             max_connections: default_max_connections(),
             cache_max_bytes: default_cache_max_bytes(),
             cache_total_max_bytes: default_cache_total_max_bytes(),
+            cache_stale_while_revalidate: None,
         }
     }
 }
@@ -698,6 +702,9 @@ pub struct EndpointConfig {
     /// Optional per-endpoint response cache byte budget override (defaults to server.cache_max_bytes)
     #[serde(default)]
     pub cache_max_bytes: Option<usize>,
+    /// Optional stale-while-revalidate window after `cache_ttl` expiry (inherits `server.cache_stale_while_revalidate`; `"0s"` disables)
+    #[serde(default, with = "humantime_serde")]
+    pub cache_stale_while_revalidate: Option<Duration>,
     /// Per-endpoint rate limit override (set `disabled: true` to disable global rate limit)
     #[serde(default)]
     pub rate_limit: Option<RateLimitConfig>,

@@ -9,6 +9,9 @@ use crate::config::compiled::{
 use crate::config::{ConfigError, GatewayConfig, OutputEncoding};
 use crate::metrics::Metrics;
 use crate::middleware::auth::{AuthError, ClientCertIdentity};
+use crate::middleware::cache::{
+    CacheLookup, CachedResponse, CoalesceOutcome, CoalesceRole, InFlightLeader, ResponseCache,
+};
 use crate::middleware::compression::{ensure_vary_accept_encoding, CompiledCompression};
 use crate::middleware::health::{
     spawn_dns_discovery_task, spawn_health_check_task, BackgroundTaskGuard,
@@ -122,6 +125,30 @@ struct PoolBgTaskKey {
     preserve_host: bool,
 }
 
+/// Cancellation lifecycle tied to a `GatewayState`: dropping the state on SIGHUP reload
+/// or shutdown notifies all spawned stale-while-revalidate refresh tasks to abort immediately.
+struct SwrLifecycle {
+    cancel_tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl SwrLifecycle {
+    fn new() -> Self {
+        let (cancel_tx, _) = tokio::sync::watch::channel(false);
+        Self { cancel_tx }
+    }
+
+    #[inline]
+    fn subscribe(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.cancel_tx.subscribe()
+    }
+}
+
+impl Drop for SwrLifecycle {
+    fn drop(&mut self) {
+        let _ = self.cancel_tx.send(true);
+    }
+}
+
 pub struct GatewayState {
     pub config: CompiledGateway,
     pub router: Router,
@@ -130,6 +157,7 @@ pub struct GatewayState {
     pub metrics: Arc<Metrics>,
     pool_fingerprint: PoolConfigFingerprint,
     pool_bg_tasks: std::collections::HashMap<PoolBgTaskKey, Arc<BackgroundTaskGuard>>,
+    swr_lifecycle: SwrLifecycle,
     pub _bg_tasks: BackgroundTaskGuard,
 }
 
@@ -288,6 +316,7 @@ impl GatewayState {
             metrics,
             pool_fingerprint,
             pool_bg_tasks,
+            swr_lifecycle: SwrLifecycle::new(),
             _bg_tasks: bg_tasks,
         })
     }
@@ -1002,48 +1031,48 @@ async fn dispatch_request(
         None
     };
 
-    // 6. Check stateless in-memory response cache (Arc<CachedResponse> + memoized compressed body)
+    // 6. Check stateless in-memory response cache (Arc<CachedResponse> + memoized compressed body).
+    //    Warm HIT runs inline with zero extra allocations; cold STALE / MISS singleflight paths
+    //    are boxed out-of-line so uncached routes (`noop`/`transform`/`fanout`/`secure`) keep a
+    //    compact `dispatch_request` Future frame.
+    let mut coalesce_leader: Option<Box<InFlightLeader>> = None;
     if let (Some(cache), Some(key)) = (&endpoint.cache, &cache_key) {
-        if let Some(cached) = cache.get(key) {
-            state.metrics.inc_cache_hit();
-            let mut resp_headers = cached.headers.clone();
-            resp_headers.insert(
-                HeaderName::from_static("x-axle-cache"),
-                HeaderValue::from_static("HIT"),
-            );
-
-            let out_bytes = if let Some(comp) = endpoint.compression.as_ref() {
-                if comp.should_compress(cached.body.len(), &resp_headers) {
-                    ensure_vary_accept_encoding(&mut resp_headers);
-                    if let Some(enc) = comp.negotiate(&parts.headers) {
-                        if let Some(compressed) = cached.get_or_compress_async(comp, enc).await {
-                            resp_headers.insert(CONTENT_ENCODING, enc.header_value());
-                            compressed
-                        } else {
-                            cached.body.clone()
-                        }
-                    } else {
-                        cached.body.clone()
+        match cache.lookup(key) {
+            CacheLookup::Fresh(cached) => {
+                state.metrics.inc_cache_hit();
+                let resp =
+                    build_cached_response(endpoint, &parts.headers, is_head, &cached, "HIT").await;
+                return (resp, matched_ep);
+            }
+            initial_miss_or_stale => {
+                match Box::pin(resolve_cache_miss_or_stale(
+                    state,
+                    endpoint,
+                    cache,
+                    key,
+                    initial_miss_or_stale,
+                    parts,
+                    peer_ip,
+                    peer_ip_header,
+                    client_ip,
+                    is_tls,
+                    upstream_method,
+                    &propagated_headers,
+                    &matched.params,
+                    filtered_query.as_deref(),
+                    is_head,
+                    endpoint_deadline,
+                ))
+                .await
+                {
+                    CacheMissResolution::Serve(resp) => return (resp, matched_ep),
+                    CacheMissResolution::FetchAsLeader(leader) => {
+                        coalesce_leader = Some(Box::new(leader));
                     }
-                } else {
-                    cached.body.clone()
+                    CacheMissResolution::FetchUncoalesced => {}
                 }
-            } else {
-                cached.body.clone()
-            };
-
-            let resp_body = if is_head {
-                resp_headers.insert(CONTENT_LENGTH, HeaderValue::from(out_bytes.len()));
-                full_body(Bytes::new())
-            } else {
-                full_body(out_bytes)
-            };
-            let mut resp = Response::new(resp_body);
-            *resp.status_mut() = cached.status;
-            *resp.headers_mut() = resp_headers;
-            return (resp, matched_ep);
+            }
         }
-        state.metrics.inc_cache_miss();
     }
 
     // 7. Prepare incoming request body:
@@ -1217,12 +1246,25 @@ async fn dispatch_request(
 
     let output = match exec_result {
         Ok(Ok(out)) => out,
-        Ok(Err(err)) => return (error_json(err.status, &err.message), matched_ep),
+        Ok(Err(err)) => {
+            if let Some(leader) = coalesce_leader.take() {
+                if err.status == StatusCode::GATEWAY_TIMEOUT {
+                    // Timeout: drop leader so any waiter with remaining deadline can take over.
+                    drop(leader);
+                } else {
+                    // Upstream error response (e.g. 5xx/4xx/502): do not share; waiters proceed uncoalesced.
+                    leader.complete_uncacheable();
+                }
+            }
+            return (error_json(err.status, &err.message), matched_ep);
+        }
         Err(_) => {
+            // Outer endpoint timeout: drop leader so waiters can take over or time out on their own deadline.
+            drop(coalesce_leader.take());
             return (
                 error_json(StatusCode::GATEWAY_TIMEOUT, "endpoint timeout exceeded"),
                 matched_ep,
-            )
+            );
         }
     };
 
@@ -1232,6 +1274,9 @@ async fn dispatch_request(
             mut headers,
             body,
         } => {
+            if let Some(leader) = coalesce_leader.take() {
+                leader.complete_uncacheable();
+            }
             for (k, v) in &endpoint.response_headers {
                 headers.append(k.clone(), v.clone());
             }
@@ -1258,9 +1303,17 @@ async fn dispatch_request(
 
             // Store uncompressed response in cache only when status is 2xx and neither upstream
             // nor endpoint response headers forbid caching (Set-Cookie, Cache-Control: no-store/private).
+            let mut stored_entry = None;
             if let (Some(cache), Some(key)) = (&endpoint.cache, cache_key) {
                 if status.is_success() && upstream_cacheable && is_response_cacheable(&headers) {
-                    cache.insert(key, status, headers.clone(), body.clone());
+                    stored_entry = cache.insert(key, status, headers.clone(), body.clone());
+                }
+            }
+            if let Some(leader) = coalesce_leader.take() {
+                if let Some(entry) = stored_entry {
+                    leader.complete_cached(entry);
+                } else {
+                    leader.complete_uncacheable();
                 }
             }
 
@@ -1292,6 +1345,326 @@ async fn dispatch_request(
             (resp, matched_ep)
         }
     }
+}
+
+enum CacheMissResolution {
+    Serve(Response<ProxyBody>),
+    FetchAsLeader(InFlightLeader),
+    FetchUncoalesced,
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+async fn resolve_cache_miss_or_stale(
+    state: &GatewayState,
+    endpoint: &Arc<CompiledEndpoint>,
+    cache: &Arc<ResponseCache>,
+    key: &str,
+    initial: CacheLookup,
+    parts: &http::request::Parts,
+    peer_ip: IpAddr,
+    peer_ip_header: &HeaderValue,
+    client_ip: IpAddr,
+    is_tls: bool,
+    upstream_method: &Method,
+    propagated_headers: &SmallVec<[(HeaderName, HeaderValue); 4]>,
+    params: &[(&str, &str)],
+    filtered_query: Option<&str>,
+    is_head: bool,
+    endpoint_deadline: tokio::time::Instant,
+) -> CacheMissResolution {
+    let mut lookup = initial;
+    let mut counted_miss = false;
+
+    loop {
+        match lookup {
+            CacheLookup::Fresh(cached) => {
+                state.metrics.inc_cache_hit();
+                let resp =
+                    build_cached_response(endpoint, &parts.headers, is_head, &cached, "HIT").await;
+                return CacheMissResolution::Serve(resp);
+            }
+            CacheLookup::Stale(stale) => {
+                state.metrics.inc_cache_stale();
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    if let Some(leader) = cache.try_begin_background_refresh(key) {
+                        let forwarding_headers = build_forwarding_headers(
+                            state,
+                            parts,
+                            peer_ip,
+                            peer_ip_header,
+                            client_ip,
+                            is_tls,
+                        );
+                        spawn_swr_background_refresh(
+                            state,
+                            Arc::clone(endpoint),
+                            Arc::clone(cache),
+                            key.to_string(),
+                            leader,
+                            upstream_method.clone(),
+                            parts.headers.clone(),
+                            parts.uri.authority().cloned(),
+                            forwarding_headers,
+                            propagated_headers.clone(),
+                            params
+                                .iter()
+                                .map(|&(k, v)| (k.to_string(), v.to_string()))
+                                .collect(),
+                            filtered_query.map(str::to_string),
+                            is_head,
+                        );
+                    }
+                }
+                let resp =
+                    build_cached_response(endpoint, &parts.headers, is_head, &stale, "STALE").await;
+                return CacheMissResolution::Serve(resp);
+            }
+            CacheLookup::Miss => {}
+        }
+
+        if !counted_miss {
+            state.metrics.inc_cache_miss();
+            counted_miss = true;
+        }
+
+        match cache.begin_coalesce(key) {
+            CoalesceRole::Leader(leader) => {
+                if let CacheLookup::Fresh(cached) = cache.lookup(key) {
+                    leader.complete_cached(Arc::clone(&cached));
+                    state.metrics.inc_cache_hit();
+                    let resp =
+                        build_cached_response(endpoint, &parts.headers, is_head, &cached, "HIT")
+                            .await;
+                    return CacheMissResolution::Serve(resp);
+                }
+                return CacheMissResolution::FetchAsLeader(leader);
+            }
+            CoalesceRole::Bypass => {
+                return CacheMissResolution::FetchUncoalesced;
+            }
+            CoalesceRole::Waiter(mut rx) => {
+                let wait_res =
+                    match tokio::time::timeout_at(endpoint_deadline, rx.wait_for(|v| v.is_some()))
+                        .await
+                    {
+                        Ok(Ok(guard)) => Ok(guard.clone()),
+                        Ok(Err(_)) => Ok(None),
+                        Err(_) => Err(()),
+                    };
+                match wait_res {
+                    Ok(Some(CoalesceOutcome::Cached(cached))) => {
+                        state.metrics.inc_cache_coalesced();
+                        let resp = build_cached_response(
+                            endpoint,
+                            &parts.headers,
+                            is_head,
+                            &cached,
+                            "COALESCED",
+                        )
+                        .await;
+                        return CacheMissResolution::Serve(resp);
+                    }
+                    Ok(Some(CoalesceOutcome::Uncacheable)) => {
+                        return CacheMissResolution::FetchUncoalesced;
+                    }
+                    Ok(None) => {
+                        lookup = cache.lookup(key);
+                        continue;
+                    }
+                    Err(()) => {
+                        return CacheMissResolution::Serve(error_json(
+                            StatusCode::GATEWAY_TIMEOUT,
+                            "endpoint timeout exceeded",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_swr_background_refresh(
+    state: &GatewayState,
+    endpoint: Arc<CompiledEndpoint>,
+    cache: Arc<ResponseCache>,
+    cache_key: String,
+    leader: InFlightLeader,
+    upstream_method: Method,
+    req_headers: HeaderMap,
+    req_authority: Option<http::uri::Authority>,
+    forwarding_headers: SmallVec<[(HeaderName, HeaderValue); 4]>,
+    propagated_headers: SmallVec<[(HeaderName, HeaderValue); 4]>,
+    params: Vec<(String, String)>,
+    filtered_query: Option<String>,
+    is_head: bool,
+) {
+    // Capture only owned/Arc handles (NEVER Arc<GatewayState>, so GatewayState drops cleanly on reload).
+    let client = state.client.clone();
+    let h2_client = state.h2_client.clone();
+    let metrics = Arc::clone(&state.metrics);
+    let tracing_enabled = state.config.tracing_enabled;
+    let mut cancel_rx = state.swr_lifecycle.subscribe();
+
+    tokio::spawn(async move {
+        if *cancel_rx.borrow() {
+            drop(leader);
+            return;
+        }
+
+        let refresh_deadline = tokio::time::Instant::now() + endpoint.timeout;
+        let outer_deadline = refresh_deadline + Duration::from_millis(50);
+        let max_body = endpoint.max_body_bytes;
+        let param_refs: SmallVec<[(&str, &str); 4]> = params
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+
+        let refresh_fut = tokio::time::timeout_at(outer_deadline, async {
+            match endpoint.output_encoding {
+                OutputEncoding::NoOp => {
+                    let backend0 = &endpoint.backends[0];
+                    let upstream_client =
+                        backend0
+                            .client
+                            .as_deref()
+                            .unwrap_or(if backend0.http2_only {
+                                &h2_client
+                            } else {
+                                &client
+                            });
+                    let res = execute_passthrough(
+                        upstream_client,
+                        &metrics,
+                        &endpoint,
+                        &upstream_method,
+                        &req_headers,
+                        req_authority.as_ref(),
+                        &forwarding_headers,
+                        &propagated_headers,
+                        &param_refs,
+                        filtered_query.as_deref(),
+                        PassthroughReqBody::Empty,
+                        None,
+                        true,
+                        is_head,
+                        max_body,
+                        refresh_deadline,
+                        tracing_enabled,
+                    )
+                    .await
+                    .ok()?;
+                    match res.body {
+                        PassthroughBody::Buffered(body) => {
+                            let upstream_cacheable = is_response_cacheable(&res.headers);
+                            Some((res.status, res.headers, body, upstream_cacheable))
+                        }
+                        PassthroughBody::Stream(_) => None,
+                    }
+                }
+                OutputEncoding::Json => {
+                    let empty_body = Bytes::new();
+                    let res = execute_aggregate(
+                        &client,
+                        &h2_client,
+                        &metrics,
+                        &endpoint,
+                        &upstream_method,
+                        &req_headers,
+                        req_authority.as_ref(),
+                        &forwarding_headers,
+                        &propagated_headers,
+                        &param_refs,
+                        filtered_query.as_deref(),
+                        &empty_body,
+                        max_body,
+                        refresh_deadline,
+                        tracing_enabled,
+                    )
+                    .await
+                    .ok()?;
+                    let mut headers = HeaderMap::with_capacity(endpoint.response_headers.len() + 3);
+                    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                    Some((res.status, headers, res.body, res.upstream_cacheable))
+                }
+            }
+        });
+
+        let result = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
+                // GatewayState dropped on reload/shutdown: stop background refresh immediately
+                // and drop `leader` to release the singleflight slot cleanly.
+                drop(leader);
+                return;
+            }
+            res = refresh_fut => res,
+        };
+
+        if let Ok(Some((status, mut headers, body, upstream_cacheable))) = result {
+            for (k, v) in &endpoint.response_headers {
+                headers.append(k.clone(), v.clone());
+            }
+            if status.is_success() && upstream_cacheable && is_response_cacheable(&headers) {
+                if let Some(entry) = cache.insert(cache_key, status, headers, body) {
+                    leader.complete_cached(entry);
+                    return;
+                }
+            }
+            // Non-cacheable response: keep existing stale entry intact and release singleflight slot.
+            leader.complete_uncacheable();
+        } else {
+            // Upstream failure or timeout: keep existing stale entry intact until stale_until ends.
+            drop(leader);
+        }
+    });
+}
+
+#[inline]
+async fn build_cached_response(
+    endpoint: &CompiledEndpoint,
+    req_headers: &HeaderMap,
+    is_head: bool,
+    cached: &CachedResponse,
+    cache_status: &'static str,
+) -> Response<ProxyBody> {
+    let mut resp_headers = cached.headers.clone();
+    resp_headers.insert(
+        HeaderName::from_static("x-axle-cache"),
+        HeaderValue::from_static(cache_status),
+    );
+
+    let out_bytes = if let Some(comp) = endpoint.compression.as_ref() {
+        if comp.should_compress(cached.body.len(), &resp_headers) {
+            ensure_vary_accept_encoding(&mut resp_headers);
+            if let Some(enc) = comp.negotiate(req_headers) {
+                if let Some(compressed) = cached.get_or_compress_async(comp, enc).await {
+                    resp_headers.insert(CONTENT_ENCODING, enc.header_value());
+                    compressed
+                } else {
+                    cached.body.clone()
+                }
+            } else {
+                cached.body.clone()
+            }
+        } else {
+            cached.body.clone()
+        }
+    } else {
+        cached.body.clone()
+    };
+
+    let resp_body = if is_head {
+        resp_headers.insert(CONTENT_LENGTH, HeaderValue::from(out_bytes.len()));
+        full_body(Bytes::new())
+    } else {
+        full_body(out_bytes)
+    };
+    let mut resp = Response::new(resp_body);
+    *resp.status_mut() = cached.status;
+    *resp.headers_mut() = resp_headers;
+    resp
 }
 
 #[inline]

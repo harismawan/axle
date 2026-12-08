@@ -14,7 +14,7 @@
 #   WARMUP_DURATION=3s       Discarded warmup duration per scenario (default: 3s)
 #   CONCURRENCY=100          oha concurrency (default: 100)
 #   ROUNDS=3                 Alternating measurement rounds (default: 3)
-#   SCENARIOS=noop,transform,fanout,secure
+#   SCENARIOS=noop,transform,fanout,secure,cached
 #   GW_CORES=0-1             CPU affinity for axle gateway
 #   UP1_CORES=2              CPU affinity for mock upstream 1
 #   UP2_CORES=3              CPU affinity for mock upstream 2
@@ -58,7 +58,7 @@ export DURATION="${DURATION:-10s}"
 export WARMUP_DURATION="${WARMUP_DURATION:-3s}"
 export CONCURRENCY="${CONCURRENCY:-100}"
 export ROUNDS="${ROUNDS:-3}"
-export SCENARIOS="${SCENARIOS:-noop,transform,fanout,secure}"
+export SCENARIOS="${SCENARIOS:-noop,transform,fanout,secure,cached}"
 export GW_CORES="${GW_CORES:-0-1}"
 export UP1_CORES="${UP1_CORES:-2}"
 export UP2_CORES="${UP2_CORES:-3}"
@@ -230,6 +230,16 @@ endpoints:
     backends:
       - hosts: ["http://127.0.0.1:{up1_port}"]
         url_pattern: "/ping"
+
+  - path: "/bench/cached"
+    method: "GET"
+    output_encoding: "json"
+    cache_ttl: "300s"
+    backends:
+      - hosts: ["http://127.0.0.1:{up1_port}"]
+        url_pattern: "/users/42"
+        target: "data"
+        allow: ["id", "name", "email"]
 """
 
 
@@ -297,6 +307,7 @@ def main():
             f"http://127.0.0.1:{gw_port}/bench/secure",
             ["-H", f"Authorization: Bearer {JWT_TOKEN}"],
         ),
+        "cached": (f"http://127.0.0.1:{gw_port}/bench/cached", []),
     }
     scenarios = []
     for name in SCENARIO_NAMES:

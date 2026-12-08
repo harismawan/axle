@@ -22,7 +22,7 @@ High-performance, stateless, YAML-configured API Gateway built in Rust.
   - **Response Compression** (`br` / `gzip`) with `Accept-Encoding` negotiation
   - **TLS & Listener mTLS** (HTTPS + HTTP/2 ALPN via pure-Rust `rustls`, optional/required client certificate verification with CA/CRL rotation on `SIGHUP`, per-route `auth.mtls` Subject/SAN allowlists, and verified `X-Client-Cert-Subject`/`X-Client-Cert-SAN` propagation)
   - Auto **`X-Request-Id`** correlation header & optional structured `access_log`
-  - Optional in-memory **TTL Response Cache** (zero-copy `Bytes` clone)
+  - Optional in-memory **TTL Response Cache** (zero-copy `Bytes` clone, per-key singleflight stampede protection with `X-Axle-Cache: HIT | MISS | COALESCED | STALE`, and optional `cache_stale_while_revalidate` background refresh)
   - Built-in `/__health`, lock-free sharded Prometheus `/__metrics` (global, per-endpoint, and per-backend latency histograms with configurable `metrics.latency_buckets`), and optional OpenTelemetry **OTLP distributed tracing** (`grpc` / `http`, W3C `traceparent` propagation, parent-based ratio sampling)
   - Graceful shutdown with active connection draining (`SIGINT`/`SIGTERM`)
 

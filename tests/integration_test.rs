@@ -8001,3 +8001,744 @@ endpoints:
 
     let _ = shutdown.send(());
 }
+
+#[tokio::test]
+async fn test_cache_stampede_singleflight_coalescing_non_cacheable_and_distinct_keys() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let json_calls = Arc::new(AtomicUsize::new(0));
+    let noop_calls = Arc::new(AtomicUsize::new(0));
+    let cookie_calls = Arc::new(AtomicUsize::new(0));
+    let err500_calls = Arc::new(AtomicUsize::new(0));
+    let item_calls = Arc::new(AtomicUsize::new(0));
+
+    let jc = Arc::clone(&json_calls);
+    let nc = Arc::clone(&noop_calls);
+    let cc = Arc::clone(&cookie_calls);
+    let ec = Arc::clone(&err500_calls);
+    let ic = Arc::clone(&item_calls);
+
+    let upstream_url = spawn_mock_server(move |req| {
+        let jc = Arc::clone(&jc);
+        let nc = Arc::clone(&nc);
+        let cc = Arc::clone(&cc);
+        let ec = Arc::clone(&ec);
+        let ic = Arc::clone(&ic);
+        async move {
+            let path = req.uri().path().to_string();
+            match path.as_str() {
+                "/slow-json" => {
+                    let n = jc.fetch_add(1, Ordering::SeqCst) + 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                    let body = format!(r#"{{"gen":{n}}}"#);
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Full::new(Bytes::from(body)))
+                        .unwrap()
+                }
+                "/slow-noop" => {
+                    let n = nc.fetch_add(1, Ordering::SeqCst) + 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "text/plain")
+                        .body(Full::new(Bytes::from(format!("noop-gen-{n}"))))
+                        .unwrap()
+                }
+                "/with-cookie" => {
+                    let n = cc.fetch_add(1, Ordering::SeqCst) + 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "application/json")
+                        .header("set-cookie", format!("sid={n}; HttpOnly"))
+                        .body(Full::new(Bytes::from(format!(r#"{{"call":{n}}}"#))))
+                        .unwrap()
+                }
+                "/fail500" => {
+                    ec.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                    Response::builder()
+                        .status(StatusCode::INTERNAL_SERVER_ERROR)
+                        .body(Full::new(Bytes::from_static(b"upstream boom")))
+                        .unwrap()
+                }
+                "/items/slow" => {
+                    ic.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Full::new(Bytes::from_static(br#"{"id":"slow"}"#)))
+                        .unwrap()
+                }
+                "/items/fast" => {
+                    ic.fetch_add(1, Ordering::SeqCst);
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Full::new(Bytes::from_static(br#"{"id":"fast"}"#)))
+                        .unwrap()
+                }
+                _ => Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            }
+        }
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  timeout: "5s"
+endpoints:
+  - path: "/cached-json"
+    method: "GET"
+    output_encoding: "json"
+    cache_ttl: "150ms"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/slow-json"
+  - path: "/cached-noop"
+    method: "GET"
+    output_encoding: "no-op"
+    cache_ttl: "10s"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/slow-noop"
+  - path: "/cached-cookie"
+    method: "GET"
+    output_encoding: "no-op"
+    cache_ttl: "10s"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/with-cookie"
+  - path: "/cached-500"
+    method: "GET"
+    output_encoding: "no-op"
+    cache_ttl: "10s"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/fail500"
+  - path: "/items/{{id}}"
+    method: "GET"
+    output_encoding: "json"
+    cache_ttl: "10s"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/items/{{id}}"
+"#
+    );
+
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let client = reqwest::Client::new();
+
+    // 1. 50 concurrent requests on missing key (json mode) -> strictly 1 upstream call, 1 MISS + 49 COALESCED
+    let mut handles = Vec::with_capacity(50);
+    for i in 0..50 {
+        let c = client.clone();
+        let url = format!("{gw_url}/cached-json");
+        handles.push(tokio::spawn(async move {
+            let rid = format!("req-{i}");
+            let r = c
+                .get(url)
+                .header("x-request-id", &rid)
+                .send()
+                .await
+                .unwrap();
+            let status = r.status();
+            let x_cache = r
+                .headers()
+                .get("x-axle-cache")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            let echo_rid = r
+                .headers()
+                .get("x-request-id")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            let body = r.text().await.unwrap();
+            (status, x_cache, rid, echo_rid, body)
+        }));
+    }
+    let mut misses = 0usize;
+    let mut coalesced = 0usize;
+    for h in handles {
+        let (status, x_cache, rid, echo_rid, body) = h.await.unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(echo_rid, rid, "each waiter keeps its own X-Request-Id");
+        assert_eq!(body, r#"{"gen":1}"#);
+        match x_cache.as_str() {
+            "MISS" => misses += 1,
+            "COALESCED" => coalesced += 1,
+            other => panic!("unexpected x-axle-cache: {other}"),
+        }
+    }
+    assert_eq!(json_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(misses, 1);
+    assert_eq!(coalesced, 49);
+
+    let prom = client
+        .get(format!("{gw_url}/__metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        prom.contains("axle_cache_coalesced_total 49\n"),
+        "expected axle_cache_coalesced_total 49, got:\n{prom}"
+    );
+
+    // Wait for TTL (150ms) to expire and repeat 50 concurrent requests -> strictly 1 more upstream call
+    tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+    let mut exp_handles = Vec::with_capacity(50);
+    for _ in 0..50 {
+        let c = client.clone();
+        let url = format!("{gw_url}/cached-json");
+        exp_handles.push(tokio::spawn(async move {
+            let r = c.get(url).send().await.unwrap();
+            (r.status(), r.text().await.unwrap())
+        }));
+    }
+    for h in exp_handles {
+        let (status, body) = h.await.unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, r#"{"gen":2}"#);
+    }
+    assert_eq!(json_calls.load(Ordering::SeqCst), 2);
+
+    // 2. Also coalesces in no-op passthrough cached mode
+    let mut noop_handles = Vec::with_capacity(20);
+    for _ in 0..20 {
+        let c = client.clone();
+        let url = format!("{gw_url}/cached-noop");
+        noop_handles.push(tokio::spawn(async move {
+            let r = c.get(url).send().await.unwrap();
+            (r.status(), r.text().await.unwrap())
+        }));
+    }
+    for h in noop_handles {
+        let (status, body) = h.await.unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, "noop-gen-1");
+    }
+    assert_eq!(noop_calls.load(Ordering::SeqCst), 1);
+
+    // 3. Non-cacheable Set-Cookie response is NEVER shared: 5 concurrent callers -> 5 distinct Set-Cookie values
+    let mut cookie_handles = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let c = client.clone();
+        let url = format!("{gw_url}/cached-cookie");
+        cookie_handles.push(tokio::spawn(async move {
+            let r = c.get(url).send().await.unwrap();
+            let status = r.status();
+            let cookie = r
+                .headers()
+                .get("set-cookie")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            let x_cache = r
+                .headers()
+                .get("x-axle-cache")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            (status, cookie, x_cache)
+        }));
+    }
+    let mut seen_cookies = std::collections::HashSet::new();
+    for h in cookie_handles {
+        let (status, cookie, x_cache) = h.await.unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(x_cache, "MISS");
+        assert!(
+            seen_cookies.insert(cookie.clone()),
+            "Set-Cookie was shared across callers: {cookie}"
+        );
+    }
+    assert_eq!(cookie_calls.load(Ordering::SeqCst), 5);
+
+    // 4. Non-cacheable 500 response is NOT shared: all 5 callers make their own upstream call
+    let mut err_handles = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let c = client.clone();
+        let url = format!("{gw_url}/cached-500");
+        err_handles.push(tokio::spawn(async move {
+            c.get(url).send().await.unwrap().status()
+        }));
+    }
+    for h in err_handles {
+        assert_eq!(h.await.unwrap(), 500);
+    }
+    assert_eq!(err500_calls.load(Ordering::SeqCst), 5);
+
+    // 5. Different keys are not coalesced together: /items/fast finishes immediately while /items/slow is in-flight
+    let slow_c = client.clone();
+    let slow_url = format!("{gw_url}/items/slow");
+    let slow_task = tokio::spawn(async move { slow_c.get(slow_url).send().await.unwrap() });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let fast_start = std::time::Instant::now();
+    let fast_resp = client
+        .get(format!("{gw_url}/items/fast"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fast_resp.status(), 200);
+    assert!(
+        fast_start.elapsed() < std::time::Duration::from_millis(120),
+        "distinct key /items/fast waited behind /items/slow ({:?})",
+        fast_start.elapsed()
+    );
+    assert_eq!(slow_task.await.unwrap().status(), 200);
+    assert_eq!(item_calls.load(Ordering::SeqCst), 2);
+
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn test_cache_singleflight_leader_disconnect_and_leader_timeout_takeover() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncWriteExt;
+
+    let disc_calls = Arc::new(AtomicUsize::new(0));
+    let first_started = Arc::new(tokio::sync::Notify::new());
+    let timeout_calls = Arc::new(AtomicUsize::new(0));
+
+    let dc = Arc::clone(&disc_calls);
+    let fs = Arc::clone(&first_started);
+    let tc = Arc::clone(&timeout_calls);
+
+    let upstream_url = spawn_mock_server(move |req| {
+        let dc = Arc::clone(&dc);
+        let fs = Arc::clone(&fs);
+        let tc = Arc::clone(&tc);
+        async move {
+            match req.uri().path() {
+                "/disconnect-case" => {
+                    let n = dc.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        fs.notify_one();
+                        // Hold first call until cancelled by leader client disconnect
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    } else {
+                        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                    }
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Full::new(Bytes::from(format!(r#"{{"attempt":{n}}}"#))))
+                        .unwrap()
+                }
+                "/timeout-takeover" => {
+                    let n = tc.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    }
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Full::new(Bytes::from(format!(r#"{{"attempt":{n}}}"#))))
+                        .unwrap()
+                }
+                "/hang-all" => {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .body(Full::new(Bytes::from_static(br#"{}"#)))
+                        .unwrap()
+                }
+                _ => Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            }
+        }
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  timeout: "5s"
+endpoints:
+  - path: "/disc"
+    method: "GET"
+    timeout: "2s"
+    output_encoding: "json"
+    cache_ttl: "10s"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/disconnect-case"
+  - path: "/to-takeover"
+    method: "GET"
+    timeout: "220ms"
+    output_encoding: "json"
+    cache_ttl: "10s"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/timeout-takeover"
+  - path: "/hang"
+    method: "GET"
+    timeout: "150ms"
+    output_encoding: "json"
+    cache_ttl: "10s"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/hang-all"
+"#
+    );
+
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let gw_addr = gw_url.strip_prefix("http://").unwrap().to_string();
+    let client = reqwest::Client::new();
+
+    // 1. Leader connects on raw TCP, triggers upstream call #1, then disconnects mid-flight;
+    //    5 waiting clients must complete with 200 and strictly 1 waiter takes over (total upstream calls == 2).
+    let mut raw_leader = tokio::net::TcpStream::connect(&gw_addr).await.unwrap();
+    raw_leader
+        .write_all(b"GET /disc HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    first_started.notified().await;
+
+    let mut waiters = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let c = client.clone();
+        let url = format!("{gw_url}/disc");
+        waiters.push(tokio::spawn(async move {
+            let r = c.get(url).send().await.unwrap();
+            (r.status(), r.text().await.unwrap())
+        }));
+    }
+    // Give waiters a moment to queue on the leader's in-flight watch channel
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    // Abort leader client connection mid-flight
+    drop(raw_leader);
+
+    for w in waiters {
+        let (status, body) = w.await.unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, r#"{"attempt":2}"#);
+    }
+    assert_eq!(
+        disc_calls.load(Ordering::SeqCst),
+        2,
+        "exactly 1 waiter must take over after leader disconnect"
+    );
+
+    // 2. Leader times out at 220ms; staggered waiter (started at +100ms, deadline +320ms) takes over and succeeds
+    let leader_c = client.clone();
+    let leader_url = format!("{gw_url}/to-takeover");
+    let leader_task = tokio::spawn(async move { leader_c.get(leader_url).send().await.unwrap() });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let waiter_resp = client
+        .get(format!("{gw_url}/to-takeover"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(leader_task.await.unwrap().status(), 504);
+    assert_eq!(waiter_resp.status(), 200);
+    assert_eq!(waiter_resp.text().await.unwrap(), r#"{"attempt":2}"#);
+
+    // 3. When all upstream attempts hang, all concurrent waiters get 504 within their deadline and none hangs
+    let hang_start = std::time::Instant::now();
+    let mut hang_handles = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let c = client.clone();
+        let url = format!("{gw_url}/hang");
+        hang_handles.push(tokio::spawn(async move {
+            c.get(url).send().await.unwrap().status()
+        }));
+    }
+    for h in hang_handles {
+        assert_eq!(h.await.unwrap(), 504);
+    }
+    assert!(
+        hang_start.elapsed() < std::time::Duration::from_millis(800),
+        "waiters hung past endpoint deadline: {:?}",
+        hang_start.elapsed()
+    );
+
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn test_cache_stale_while_revalidate_refresh_failure_and_reload_cancellation() {
+    use axle::server::{reload_state_from_config, run_server};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let version = Arc::new(AtomicUsize::new(1));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let slow_ms = Arc::new(AtomicUsize::new(0));
+    let fail_mode = Arc::new(AtomicBool::new(false));
+    let reload_refresh_started = Arc::new(tokio::sync::Notify::new());
+    let reload_refresh_completed = Arc::new(AtomicBool::new(false));
+    let hold_reload_refresh = Arc::new(AtomicBool::new(false));
+
+    let v_c = Arc::clone(&version);
+    let c_c = Arc::clone(&calls);
+    let s_c = Arc::clone(&slow_ms);
+    let f_c = Arc::clone(&fail_mode);
+    let rs_c = Arc::clone(&reload_refresh_started);
+    let rc_c = Arc::clone(&reload_refresh_completed);
+    let hr_c = Arc::clone(&hold_reload_refresh);
+
+    let upstream_url = spawn_mock_server(move |req| {
+        let v_c = Arc::clone(&v_c);
+        let c_c = Arc::clone(&c_c);
+        let s_c = Arc::clone(&s_c);
+        let f_c = Arc::clone(&f_c);
+        let rs_c = Arc::clone(&rs_c);
+        let rc_c = Arc::clone(&rc_c);
+        let hr_c = Arc::clone(&hr_c);
+        async move {
+            let path = req.uri().path().to_string();
+            c_c.fetch_add(1, Ordering::SeqCst);
+            if path == "/reload-swr" && hr_c.load(Ordering::SeqCst) {
+                rs_c.notify_one();
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                rc_c.store(true, Ordering::SeqCst);
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from_static(br#"{"v":"reloaded"}"#)))
+                    .unwrap();
+            }
+            let delay = s_c.load(Ordering::SeqCst);
+            if delay > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay as u64)).await;
+            }
+            if f_c.load(Ordering::SeqCst) {
+                return Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .body(Full::new(Bytes::from_static(b"fail")))
+                    .unwrap();
+            }
+            let v = v_c.load(Ordering::SeqCst);
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(format!(r#"{{"v":{v}}}"#))))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let yaml_v1 = format!(
+        r#"
+version: 1
+server:
+  listen: "{addr}"
+  timeout: "2s"
+endpoints:
+  - path: "/swr"
+    method: "GET"
+    output_encoding: "json"
+    cache_ttl: "120ms"
+    cache_stale_while_revalidate: "500ms"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/data"
+  - path: "/reload-swr"
+    method: "GET"
+    output_encoding: "json"
+    cache_ttl: "80ms"
+    cache_stale_while_revalidate: "1s"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/reload-swr"
+"#
+    );
+
+    let cfg_v1 = GatewayConfig::from_yaml_str(&yaml_v1).unwrap();
+    let state_v1 = GatewayState::from_config(&cfg_v1).unwrap();
+    let holder = Arc::new(ArcSwap::from_pointee(state_v1));
+    let (tx, rx) = oneshot::channel::<()>();
+    let h_clone = Arc::clone(&holder);
+    tokio::spawn(async move {
+        let _ = run_server(h_clone, async {
+            let _ = rx.await;
+        })
+        .await;
+    });
+    for _ in 0..50 {
+        if tokio::net::TcpStream::connect(addr).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let gw_url = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. Prime cache with v1
+    let r1 = client.get(format!("{gw_url}/swr")).send().await.unwrap();
+    assert_eq!(r1.status(), 200);
+    assert_eq!(r1.headers().get("x-axle-cache").unwrap(), "MISS");
+    assert_eq!(r1.text().await.unwrap(), r#"{"v":1}"#);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // 2. Wait past TTL (120ms) into SWR window (500ms); slow upstream to 180ms returning v2
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    version.store(2, Ordering::SeqCst);
+    slow_ms.store(180, Ordering::SeqCst);
+
+    // 10 concurrent requests within SWR window get STALE instantly (<80ms, well under 180ms upstream)
+    // and trigger strictly 1 background refresh.
+    let swr_start = std::time::Instant::now();
+    let mut swr_handles = Vec::with_capacity(10);
+    for _ in 0..10 {
+        let c = client.clone();
+        let url = format!("{gw_url}/swr");
+        swr_handles.push(tokio::spawn(async move {
+            let r = c.get(url).send().await.unwrap();
+            let status = r.status();
+            let x_cache = r
+                .headers()
+                .get("x-axle-cache")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            let body = r.text().await.unwrap();
+            (status, x_cache, body)
+        }));
+    }
+    for h in swr_handles {
+        let (status, x_cache, body) = h.await.unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(x_cache, "STALE");
+        assert_eq!(body, r#"{"v":1}"#);
+    }
+    assert!(
+        swr_start.elapsed() < std::time::Duration::from_millis(100),
+        "STALE responses must return immediately without waiting for slow upstream ({:?})",
+        swr_start.elapsed()
+    );
+
+    // Wait for the single background refresh (180ms) to finish -> next request is HIT with v2
+    tokio::time::sleep(std::time::Duration::from_millis(230)).await;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "strictly 1 background refresh must have occurred"
+    );
+    let r_hit = client.get(format!("{gw_url}/swr")).send().await.unwrap();
+    assert_eq!(r_hit.status(), 200);
+    assert_eq!(r_hit.headers().get("x-axle-cache").unwrap(), "HIT");
+    assert_eq!(r_hit.text().await.unwrap(), r#"{"v":2}"#);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // 3. Refresh failure keeps serving stale until SWR window ends, then behaves as normal miss
+    slow_ms.store(0, Ordering::SeqCst);
+    fail_mode.store(true, Ordering::SeqCst);
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let r_stale_fail = client.get(format!("{gw_url}/swr")).send().await.unwrap();
+    assert_eq!(r_stale_fail.status(), 200);
+    assert_eq!(r_stale_fail.headers().get("x-axle-cache").unwrap(), "STALE");
+    assert_eq!(r_stale_fail.text().await.unwrap(), r#"{"v":2}"#);
+    // Let failed background refresh finish; stale entry must still be served within window
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    let r_still_stale = client.get(format!("{gw_url}/swr")).send().await.unwrap();
+    assert_eq!(r_still_stale.status(), 200);
+    assert_eq!(
+        r_still_stale.headers().get("x-axle-cache").unwrap(),
+        "STALE"
+    );
+    assert_eq!(r_still_stale.text().await.unwrap(), r#"{"v":2}"#);
+
+    // Wait past the 500ms SWR window -> normal miss (upstream is failing -> 502)
+    tokio::time::sleep(std::time::Duration::from_millis(480)).await;
+    let r_expired_miss = client.get(format!("{gw_url}/swr")).send().await.unwrap();
+    assert_eq!(r_expired_miss.status(), 502);
+
+    // 4. SWR + reload: background refresh aborts when old GatewayState drops on reload
+    fail_mode.store(false, Ordering::SeqCst);
+    let r_prime = client
+        .get(format!("{gw_url}/reload-swr"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_prime.status(), 200);
+    tokio::time::sleep(std::time::Duration::from_millis(110)).await;
+
+    hold_reload_refresh.store(true, Ordering::SeqCst);
+    let r_trig = client
+        .get(format!("{gw_url}/reload-swr"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_trig.status(), 200);
+    assert_eq!(r_trig.headers().get("x-axle-cache").unwrap(), "STALE");
+
+    // Wait until the background refresh actually reaches the mock upstream
+    reload_refresh_started.notified().await;
+    assert!(!reload_refresh_completed.load(Ordering::SeqCst));
+
+    let old_cache = holder
+        .load()
+        .config
+        .endpoints
+        .iter()
+        .find(|e| e.path == "/reload-swr")
+        .unwrap()
+        .cache
+        .clone()
+        .unwrap();
+    assert_eq!(
+        old_cache.in_flight_len(),
+        1,
+        "SWR background refresh must be in-flight before reload"
+    );
+
+    // Reload config so old GatewayState drops -> SwrLifecycle aborts background refresh immediately
+    let yaml_v2 = yaml_v1.replace("cache_ttl: \"80ms\"", "cache_ttl: \"5s\"");
+    let cfg_v2 = GatewayConfig::from_yaml_str(&yaml_v2).unwrap();
+    reload_state_from_config(&holder, &cfg_v2).unwrap();
+
+    // Give cancellation a brief moment (far less than the 400ms upstream sleep);
+    // old SWR task must abort immediately and release its in_flight slot.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        old_cache.in_flight_len(),
+        0,
+        "aborted old SWR background task must release its singleflight slot immediately on GatewayState drop"
+    );
+    let new_cache = holder
+        .load()
+        .config
+        .endpoints
+        .iter()
+        .find(|e| e.path == "/reload-swr")
+        .unwrap()
+        .cache
+        .clone()
+        .unwrap();
+    assert_eq!(new_cache.in_flight_len(), 0);
+    assert!(
+        new_cache.is_empty(),
+        "aborted old SWR task must never populate the reloaded cache"
+    );
+
+    let _ = tx.send(());
+}

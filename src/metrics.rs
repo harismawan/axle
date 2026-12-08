@@ -238,6 +238,8 @@ struct HotMetricsShard {
     status_5xx: AtomicU64,
     cache_hits: AtomicU64,
     cache_misses: AtomicU64,
+    cache_stale: AtomicU64,
+    cache_coalesced: AtomicU64,
     backend_requests: AtomicU64,
     latency_sum_us: AtomicU64,
     latency_buckets: AlignedBuckets,
@@ -254,6 +256,8 @@ impl HotMetricsShard {
             status_5xx: AtomicU64::new(0),
             cache_hits: AtomicU64::new(0),
             cache_misses: AtomicU64::new(0),
+            cache_stale: AtomicU64::new(0),
+            cache_coalesced: AtomicU64::new(0),
             backend_requests: AtomicU64::new(0),
             latency_sum_us: AtomicU64::new(0),
             latency_buckets: AlignedBuckets::new(num_buckets),
@@ -326,6 +330,20 @@ impl Metrics {
     pub fn inc_cache_miss(&self) {
         self.shards[current_shard()]
             .cache_misses
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn inc_cache_stale(&self) {
+        self.shards[current_shard()]
+            .cache_stale
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn inc_cache_coalesced(&self) {
+        self.shards[current_shard()]
+            .cache_coalesced
             .fetch_add(1, Ordering::Relaxed);
     }
 
@@ -416,6 +434,8 @@ impl Metrics {
         let mut s5 = 0u64;
         let mut ch = 0u64;
         let mut cm = 0u64;
+        let mut cs = 0u64;
+        let mut cc = 0u64;
         let mut breq = 0u64;
         let mut lat_sum_us = 0u64;
         let mut buckets = vec![0u64; num_bounds + 1];
@@ -429,6 +449,8 @@ impl Metrics {
             s5 += s.status_5xx.load(Ordering::Relaxed);
             ch += s.cache_hits.load(Ordering::Relaxed);
             cm += s.cache_misses.load(Ordering::Relaxed);
+            cs += s.cache_stale.load(Ordering::Relaxed);
+            cc += s.cache_coalesced.load(Ordering::Relaxed);
             breq += s.backend_requests.load(Ordering::Relaxed);
             lat_sum_us += s.latency_sum_us.load(Ordering::Relaxed);
             for (i, b) in buckets.iter_mut().enumerate() {
@@ -483,6 +505,13 @@ impl Metrics {
         out.push_str("# TYPE axle_cache_requests_total counter\n");
         let _ = writeln!(out, "axle_cache_requests_total{{result=\"hit\"}} {ch}");
         let _ = writeln!(out, "axle_cache_requests_total{{result=\"miss\"}} {cm}");
+        let _ = writeln!(out, "axle_cache_requests_total{{result=\"stale\"}} {cs}");
+
+        out.push_str(
+            "# HELP axle_cache_coalesced_total Cache miss requests coalesced and served from an in-flight leader.\n",
+        );
+        out.push_str("# TYPE axle_cache_coalesced_total counter\n");
+        let _ = writeln!(out, "axle_cache_coalesced_total {cc}");
 
         out.push_str("# HELP axle_backend_requests_total Total upstream backend calls.\n");
         out.push_str("# TYPE axle_backend_requests_total counter\n");
