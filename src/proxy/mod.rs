@@ -1343,7 +1343,15 @@ async fn dispatch_request(
             let mut stored_entry = None;
             if let (Some(cache), Some(key)) = (&endpoint.cache, cache_key) {
                 if status.is_success() && upstream_cacheable && is_response_cacheable(&headers) {
-                    stored_entry = cache.insert(key, status, headers.clone(), body.clone());
+                    if let Some(cluster_cache) = &endpoint.cluster_cache {
+                        stored_entry =
+                            cache.insert(key.clone(), status, headers.clone(), body.clone());
+                        if let Some(entry) = &stored_entry {
+                            cluster_cache.put_detached(&key, entry);
+                        }
+                    } else {
+                        stored_entry = cache.insert(key, status, headers.clone(), body.clone());
+                    }
                 }
             }
             if let Some(leader) = coalesce_leader.take() {
@@ -1467,13 +1475,81 @@ async fn resolve_cache_miss_or_stale(
 
         match cache.begin_coalesce(key) {
             CoalesceRole::Leader(leader) => {
-                if let CacheLookup::Fresh(cached) = cache.lookup(key) {
-                    leader.complete_cached(Arc::clone(&cached));
-                    state.metrics.inc_cache_hit();
-                    let resp =
-                        build_cached_response(endpoint, &parts.headers, is_head, &cached, "HIT")
-                            .await;
-                    return CacheMissResolution::Serve(resp);
+                match cache.lookup(key) {
+                    CacheLookup::Fresh(cached) => {
+                        leader.complete_cached(Arc::clone(&cached));
+                        state.metrics.inc_cache_hit();
+                        let resp = build_cached_response(
+                            endpoint,
+                            &parts.headers,
+                            is_head,
+                            &cached,
+                            "HIT",
+                        )
+                        .await;
+                        return CacheMissResolution::Serve(resp);
+                    }
+                    CacheLookup::Stale(stale) => {
+                        drop(leader);
+                        lookup = CacheLookup::Stale(stale);
+                        continue;
+                    }
+                    CacheLookup::Miss => {}
+                }
+                if let Some(cluster_cache) = &endpoint.cluster_cache {
+                    if let Some(l2) = cluster_cache.get(key).await {
+                        if !l2.fresh_for.is_zero() {
+                            let inserted = cache.insert_with_deadlines(
+                                key.to_string(),
+                                l2.status,
+                                l2.headers.clone(),
+                                l2.body.clone(),
+                                l2.fresh_for,
+                                l2.stale_for,
+                            );
+                            state.metrics.inc_cache_hit_l2();
+                            state.metrics.inc_cache_hit();
+                            let resp = if let Some(cached) = inserted {
+                                leader.complete_cached(Arc::clone(&cached));
+                                build_cached_response(
+                                    endpoint,
+                                    &parts.headers,
+                                    is_head,
+                                    &cached,
+                                    "HIT",
+                                )
+                                .await
+                            } else {
+                                leader.complete_uncacheable();
+                                build_l2_response(
+                                    endpoint,
+                                    &parts.headers,
+                                    is_head,
+                                    l2.status,
+                                    l2.headers,
+                                    l2.body,
+                                    "HIT",
+                                )
+                                .await
+                            };
+                            return CacheMissResolution::Serve(resp);
+                        } else if !l2.stale_for.is_zero()
+                            && cache
+                                .insert_with_deadlines(
+                                    key.to_string(),
+                                    l2.status,
+                                    l2.headers,
+                                    l2.body,
+                                    Duration::ZERO,
+                                    l2.stale_for,
+                                )
+                                .is_some()
+                        {
+                            drop(leader);
+                            lookup = cache.lookup(key);
+                            continue;
+                        }
+                    }
                 }
                 return CacheMissResolution::FetchAsLeader(leader);
             }
@@ -1644,7 +1720,13 @@ fn spawn_swr_background_refresh(
                 headers.append(k.clone(), v.clone());
             }
             if status.is_success() && upstream_cacheable && is_response_cacheable(&headers) {
-                if let Some(entry) = cache.insert(cache_key, status, headers, body) {
+                if let Some(cluster_cache) = &endpoint.cluster_cache {
+                    if let Some(entry) = cache.insert(cache_key.clone(), status, headers, body) {
+                        cluster_cache.put_detached(&cache_key, &entry);
+                        leader.complete_cached(entry);
+                        return;
+                    }
+                } else if let Some(entry) = cache.insert(cache_key, status, headers, body) {
                     leader.complete_cached(entry);
                     return;
                 }
@@ -1700,6 +1782,38 @@ async fn build_cached_response(
     };
     let mut resp = Response::new(resp_body);
     *resp.status_mut() = cached.status;
+    *resp.headers_mut() = resp_headers;
+    resp
+}
+
+async fn build_l2_response(
+    endpoint: &CompiledEndpoint,
+    req_headers: &HeaderMap,
+    is_head: bool,
+    status: StatusCode,
+    mut resp_headers: HeaderMap,
+    body: Bytes,
+    cache_status: &'static str,
+) -> Response<ProxyBody> {
+    resp_headers.insert(
+        HeaderName::from_static("x-axle-cache"),
+        HeaderValue::from_static(cache_status),
+    );
+    let out_bytes = maybe_compress_async(
+        endpoint.compression.as_ref(),
+        req_headers,
+        &mut resp_headers,
+        body,
+    )
+    .await;
+    let resp_body = if is_head {
+        resp_headers.insert(CONTENT_LENGTH, HeaderValue::from(out_bytes.len()));
+        full_body(Bytes::new())
+    } else {
+        full_body(out_bytes)
+    };
+    let mut resp = Response::new(resp_body);
+    *resp.status_mut() = status;
     *resp.headers_mut() = resp_headers;
     resp
 }

@@ -4,7 +4,9 @@ use super::{
     IntrospectionAuthConfig, IntrospectionClientAuth, OutlierDetectionConfig, OutputEncoding,
     RateLimitConfig, RateLimitStrategy, ServerConfig, TracingConfig,
 };
-use crate::cluster::{rate_limit as cluster_rate_limit, ClusterHandle, ClusterRateLimiter};
+use crate::cluster::{
+    rate_limit as cluster_rate_limit, ClusterCache, ClusterHandle, ClusterRateLimiter,
+};
 use crate::metrics::{BackendMetrics, EndpointMetrics, Metrics};
 use crate::middleware::auth::{CompiledAuth, CompiledAuthorization, IntrospectionCache, JwksCache};
 use crate::middleware::cache::{GlobalCacheBudget, ResponseCache};
@@ -807,6 +809,7 @@ pub struct CompiledEndpoint {
     pub input_query_strings: QueryFilter,
     pub response_headers: Vec<(HeaderName, HeaderValue)>,
     pub cache: Option<Arc<ResponseCache>>,
+    pub cluster_cache: Option<Arc<ClusterCache>>,
     pub rate_limit: Option<EffectiveRateLimiter>,
     pub auth: Option<Arc<CompiledAuth>>,
     pub authorization: Option<CompiledAuthorization>,
@@ -1438,46 +1441,61 @@ impl CompiledEndpoint {
             )?);
         }
 
-        let cache = cfg.cache_ttl.map(|ttl| {
-            let swr = cfg
-                .cache_stale_while_revalidate
-                .or(defaults.cache_stale_while_revalidate)
-                .unwrap_or(Duration::ZERO);
-            let fp = EndpointCacheFingerprint::from_effective(
-                &method,
-                cfg,
-                ttl,
-                swr,
-                cache_max_bytes,
-                defaults,
-            );
-            let reused = if defaults.cache_budget_reused {
-                prev_state
-                    .and_then(|p| p.response_caches.get(&ep_id))
-                    .filter(|(prev_fp, _)| *prev_fp == fp)
-                    .map(|(_, c)| Arc::clone(c))
-            } else {
-                None
-            };
-            let cache = match reused {
-                Some(c) => c,
-                None => {
-                    if prev_state.is_some() {
-                        resets.push(format!("endpoint {} {} response_cache", method, cfg.path));
+        let (cache, cluster_cache) = match cfg.cache_ttl {
+            Some(ttl) => {
+                let swr = cfg
+                    .cache_stale_while_revalidate
+                    .or(defaults.cache_stale_while_revalidate)
+                    .unwrap_or(Duration::ZERO);
+                let fp = EndpointCacheFingerprint::from_effective(
+                    &method,
+                    cfg,
+                    ttl,
+                    swr,
+                    cache_max_bytes,
+                    defaults,
+                );
+                let cluster_cache = defaults.cluster.and_then(|handle| {
+                    if handle.cfg.cache.enabled {
+                        let fp_debug = format!("{fp:?}");
+                        Some(ClusterCache::new(
+                            handle,
+                            &fp_debug,
+                            handle.cfg.cache.max_entry_bytes,
+                        ))
+                    } else {
+                        None
                     }
-                    ResponseCache::new_shared_with_swr(
-                        ttl,
-                        swr,
-                        cache_max_bytes,
-                        Arc::clone(defaults.global_cache_budget),
-                    )
-                }
-            };
-            next_state
-                .response_caches
-                .insert(ep_id, (fp, Arc::clone(&cache)));
-            cache
-        });
+                });
+                let reused = if defaults.cache_budget_reused {
+                    prev_state
+                        .and_then(|p| p.response_caches.get(&ep_id))
+                        .filter(|(prev_fp, _)| *prev_fp == fp)
+                        .map(|(_, c)| Arc::clone(c))
+                } else {
+                    None
+                };
+                let cache = match reused {
+                    Some(c) => c,
+                    None => {
+                        if prev_state.is_some() {
+                            resets.push(format!("endpoint {} {} response_cache", method, cfg.path));
+                        }
+                        ResponseCache::new_shared_with_swr(
+                            ttl,
+                            swr,
+                            cache_max_bytes,
+                            Arc::clone(defaults.global_cache_budget),
+                        )
+                    }
+                };
+                next_state
+                    .response_caches
+                    .insert(ep_id, (fp, Arc::clone(&cache)));
+                (Some(cache), cluster_cache)
+            }
+            None => (None, None),
+        };
 
         let metrics = registry.register_endpoint(&method, &cfg.path);
         let catch_all_params = extract_catch_all_params(&cfg.path);
@@ -1495,6 +1513,7 @@ impl CompiledEndpoint {
             input_query_strings,
             response_headers,
             cache,
+            cluster_cache,
             rate_limit,
             auth,
             authorization,

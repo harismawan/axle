@@ -14,7 +14,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -1375,4 +1375,616 @@ endpoints:
 
     let _ = s1.send(());
     let _ = s2.send(());
+}
+
+/// Spawn a mock JSON upstream returning `{"hit": <n>}` and incrementing `hits` on every request.
+async fn spawn_counting_upstream() -> (String, Arc<AtomicUsize>) {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let url = spawn_mock_server(move |_req| {
+        let hits = Arc::clone(&hits_srv);
+        async move {
+            let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(format!(r#"{{"hit":{n}}}"#))))
+                .unwrap()
+        }
+    })
+    .await;
+    (url, hits)
+}
+
+#[tokio::test]
+async fn l2_shared_between_gateways() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+
+    let (upstream_url, hits) = spawn_counting_upstream().await;
+    let prefix = unique_prefix();
+    let yaml = format!(
+        r#"
+version: 1
+name: cluster-l2-shared-test
+server:
+  listen: "127.0.0.1:0"
+cluster:
+  enabled: true
+  redis:
+    url: "{url}"
+    key_prefix: "{prefix}"
+    timeout: "500ms"
+  cache:
+    enabled: true
+endpoints:
+  - path: "/v1/item"
+    method: "GET"
+    cache_ttl: "10s"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/item"
+"#
+    );
+
+    let (gw_a, _ha, sa) = start_gateway_with_holder(&yaml).await;
+    let (gw_b, _hb, sb) = start_gateway_with_holder(&yaml).await;
+    let client = reqwest::Client::new();
+
+    // Fill cache via gateway A
+    let resp_a = client.get(format!("{gw_a}/v1/item")).send().await.unwrap();
+    assert_eq!(resp_a.status(), 200);
+    assert_eq!(
+        resp_a
+            .headers()
+            .get("x-axle-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
+    let body_a = resp_a.text().await.unwrap();
+    assert_eq!(body_a, r#"{"hit":1}"#);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Allow A's detached L2 SET to complete
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Fetch via gateway B -> must hit L2 without calling upstream
+    let resp_b = client.get(format!("{gw_b}/v1/item")).send().await.unwrap();
+    assert_eq!(resp_b.status(), 200);
+    assert_eq!(
+        resp_b
+            .headers()
+            .get("x-axle-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("HIT"),
+        "gateway B should serve L2 cache HIT"
+    );
+    let body_b = resp_b.text().await.unwrap();
+    assert_eq!(body_b, body_a);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "upstream must only be hit once across both gateways"
+    );
+
+    let metrics_b = client
+        .get(format!("{gw_b}/__metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        metrics_b.contains("axle_cache_l2_hits_total 1\n"),
+        "expected axle_cache_l2_hits_total 1 on gateway B:\n{metrics_b}"
+    );
+
+    let _ = sa.send(());
+    let _ = sb.send(());
+}
+
+#[tokio::test]
+async fn l2_not_shared_across_fingerprints() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+
+    let (upstream_url, hits) = spawn_counting_upstream().await;
+    let prefix = unique_prefix();
+    let make_yaml = |pattern: &str| {
+        format!(
+            r#"
+version: 1
+name: cluster-l2-fp-test
+server:
+  listen: "127.0.0.1:0"
+cluster:
+  enabled: true
+  redis:
+    url: "{url}"
+    key_prefix: "{prefix}"
+    timeout: "500ms"
+  cache:
+    enabled: true
+endpoints:
+  - path: "/v1/item"
+    method: "GET"
+    cache_ttl: "10s"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "{pattern}"
+"#
+        )
+    };
+
+    let (gw_a, _ha, sa) = start_gateway_with_holder(&make_yaml("/item-v1")).await;
+    let (gw_b, _hb, sb) = start_gateway_with_holder(&make_yaml("/item-v2")).await;
+    let client = reqwest::Client::new();
+
+    let resp_a = client.get(format!("{gw_a}/v1/item")).send().await.unwrap();
+    assert_eq!(resp_a.status(), 200);
+    assert_eq!(
+        resp_a
+            .headers()
+            .get("x-axle-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let resp_b = client.get(format!("{gw_b}/v1/item")).send().await.unwrap();
+    assert_eq!(resp_b.status(), 200);
+    assert_eq!(
+        resp_b
+            .headers()
+            .get("x-axle-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("MISS"),
+        "gateway B with different backend url_pattern must not hit A's L2 entry"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        2,
+        "upstream must be hit twice when endpoint fingerprints differ"
+    );
+
+    let _ = sa.send(());
+    let _ = sb.send(());
+}
+
+#[tokio::test]
+async fn l2_roundtrip_binary_head_and_compression() {
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+
+    let Some(url) = redis_url() else {
+        return;
+    };
+
+    // 4 KiB non-UTF-8 compressible binary payload
+    let pattern = [0x00u8, 0xff, 0x80, 0xfe];
+    let payload: Vec<u8> = pattern.iter().copied().cycle().take(4096).collect();
+    assert!(std::str::from_utf8(&payload).is_err());
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let payload_srv = Bytes::from(payload.clone());
+    let upstream_url = spawn_mock_server(move |_req| {
+        let hits = Arc::clone(&hits_srv);
+        let body = payload_srv.clone();
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/x-axle-binary")
+                .header("x-custom", "a")
+                .header("x-custom", "b")
+                .body(Full::new(body))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let prefix = unique_prefix();
+    let yaml = format!(
+        r#"
+version: 1
+name: cluster-l2-binary-test
+server:
+  listen: "127.0.0.1:0"
+  compression:
+    enabled: true
+    min_bytes: 256
+    gzip: true
+    brotli: false
+cluster:
+  enabled: true
+  redis:
+    url: "{url}"
+    key_prefix: "{prefix}"
+    timeout: "500ms"
+  cache:
+    enabled: true
+endpoints:
+  - path: "/v1/bin"
+    method: "GET"
+    output_encoding: "no-op"
+    cache_ttl: "10s"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/bin"
+"#
+    );
+
+    let (gw_a, _ha, sa) = start_gateway_with_holder(&yaml).await;
+    let (gw_b, _hb, sb) = start_gateway_with_holder(&yaml).await;
+
+    let raw_client = reqwest::Client::builder()
+        .gzip(false)
+        .brotli(false)
+        .build()
+        .unwrap();
+
+    // Populate L2 via gateway A
+    let resp_a = raw_client
+        .get(format!("{gw_a}/v1/bin"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_a.status(), 200);
+    assert_eq!(resp_a.bytes().await.unwrap().as_ref(), payload.as_slice());
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 1. Plain GET via B -> identical non-UTF-8 bytes + both X-Custom values
+    let resp_b = raw_client
+        .get(format!("{gw_b}/v1/bin"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_b.status(), 200);
+    assert_eq!(
+        resp_b
+            .headers()
+            .get("x-axle-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("HIT")
+    );
+    let custom_vals: Vec<&str> = resp_b
+        .headers()
+        .get_all("x-custom")
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .collect();
+    assert_eq!(custom_vals, vec!["a", "b"]);
+    let body_b = resp_b.bytes().await.unwrap();
+    assert_eq!(body_b.as_ref(), payload.as_slice());
+
+    // 2. GET with Accept-Encoding: gzip via B -> gzip-encoded bytes decode to exact payload
+    let resp_gz = raw_client
+        .get(format!("{gw_b}/v1/bin"))
+        .header("Accept-Encoding", "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_gz.status(), 200);
+    assert_eq!(
+        resp_gz
+            .headers()
+            .get("x-axle-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("HIT")
+    );
+    assert_eq!(
+        resp_gz
+            .headers()
+            .get("content-encoding")
+            .and_then(|v| v.to_str().ok()),
+        Some("gzip"),
+        "expected gzip-compressed response from B"
+    );
+    let gz_bytes = resp_gz.bytes().await.unwrap();
+    let mut decoder = GzDecoder::new(gz_bytes.as_ref());
+    let mut decoded = Vec::new();
+    decoder.read_to_end(&mut decoded).unwrap();
+    assert_eq!(decoded, payload);
+
+    // 3. HEAD via B -> headers preserved, empty body
+    let resp_head = raw_client
+        .head(format!("{gw_b}/v1/bin"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_head.status(), 200);
+    assert_eq!(
+        resp_head
+            .headers()
+            .get("x-axle-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("HIT")
+    );
+    let head_custom_vals: Vec<&str> = resp_head
+        .headers()
+        .get_all("x-custom")
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .collect();
+    assert_eq!(head_custom_vals, vec!["a", "b"]);
+    assert_eq!(
+        resp_head
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok()),
+        Some("4096")
+    );
+    let head_body = resp_head.bytes().await.unwrap();
+    assert!(head_body.is_empty(), "HEAD response must have empty body");
+
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "upstream must only be called once"
+    );
+
+    let _ = sa.send(());
+    let _ = sb.send(());
+}
+
+#[tokio::test]
+async fn l2_skips_entries_over_max_entry_bytes() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let payload = Bytes::from(vec![b'x'; 4096]);
+    let upstream_url = spawn_mock_server(move |_req| {
+        let hits = Arc::clone(&hits_srv);
+        let body = payload.clone();
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "text/plain")
+                .body(Full::new(body))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let prefix = unique_prefix();
+    let yaml = format!(
+        r#"
+version: 1
+name: cluster-l2-max-bytes-test
+server:
+  listen: "127.0.0.1:0"
+cluster:
+  enabled: true
+  redis:
+    url: "{url}"
+    key_prefix: "{prefix}"
+    timeout: "500ms"
+  cache:
+    enabled: true
+    max_entry_bytes: 1024
+endpoints:
+  - path: "/v1/big"
+    method: "GET"
+    output_encoding: "no-op"
+    cache_ttl: "10s"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/big"
+"#
+    );
+
+    let (gw_a, _ha, sa) = start_gateway_with_holder(&yaml).await;
+    let (gw_b, _hb, sb) = start_gateway_with_holder(&yaml).await;
+    let client = reqwest::Client::new();
+
+    let resp_a = client.get(format!("{gw_a}/v1/big")).send().await.unwrap();
+    assert_eq!(resp_a.status(), 200);
+    assert_eq!(resp_a.bytes().await.unwrap().len(), 4096);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 4 KiB > 1024 max_entry_bytes -> not stored in L2 -> B must go upstream
+    let resp_b = client.get(format!("{gw_b}/v1/big")).send().await.unwrap();
+    assert_eq!(resp_b.status(), 200);
+    assert_eq!(
+        resp_b
+            .headers()
+            .get("x-axle-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("MISS"),
+        "entry over max_entry_bytes must not be cached in L2"
+    );
+    assert_eq!(resp_b.bytes().await.unwrap().len(), 4096);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        2,
+        "gateway B must call upstream when body exceeds max_entry_bytes"
+    );
+
+    let _ = sa.send(());
+    let _ = sb.send(());
+}
+
+#[tokio::test]
+async fn l2_stale_served_and_refreshed() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+
+    let (upstream_url, hits) = spawn_counting_upstream().await;
+    let prefix = unique_prefix();
+    let yaml = format!(
+        r#"
+version: 1
+name: cluster-l2-swr-test
+server:
+  listen: "127.0.0.1:0"
+cluster:
+  enabled: true
+  redis:
+    url: "{url}"
+    key_prefix: "{prefix}"
+    timeout: "500ms"
+  cache:
+    enabled: true
+endpoints:
+  - path: "/v1/swr"
+    method: "GET"
+    cache_ttl: "1s"
+    cache_stale_while_revalidate: "10s"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/swr"
+"#
+    );
+
+    let (gw_a, _ha, sa) = start_gateway_with_holder(&yaml).await;
+    let (gw_b, _hb, sb) = start_gateway_with_holder(&yaml).await;
+    let client = reqwest::Client::new();
+
+    // Fill L2 via A
+    let resp_a = client.get(format!("{gw_a}/v1/swr")).send().await.unwrap();
+    assert_eq!(resp_a.status(), 200);
+    assert_eq!(resp_a.text().await.unwrap(), r#"{"hit":1}"#);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Wait past 1s cache_ttl while still inside 10s SWR window
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    // Request via B must immediately serve STALE and trigger exactly one background refresh
+    let resp_b = client.get(format!("{gw_b}/v1/swr")).send().await.unwrap();
+    assert_eq!(resp_b.status(), 200);
+    assert_eq!(
+        resp_b
+            .headers()
+            .get("x-axle-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("STALE"),
+        "gateway B should serve expired-but-within-SWR L2 entry as STALE"
+    );
+    assert_eq!(resp_b.text().await.unwrap(), r#"{"hit":1}"#);
+
+    // Wait for background refresh to complete
+    for _ in 0..40 {
+        if hits.load(Ordering::SeqCst) >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        2,
+        "upstream must receive exactly one background refresh"
+    );
+
+    // Next request via B serves refreshed entry as fresh HIT
+    let resp_b2 = client.get(format!("{gw_b}/v1/swr")).send().await.unwrap();
+    assert_eq!(resp_b2.status(), 200);
+    assert_eq!(
+        resp_b2
+            .headers()
+            .get("x-axle-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("HIT")
+    );
+    assert_eq!(resp_b2.text().await.unwrap(), r#"{"hit":2}"#);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    let _ = sa.send(());
+    let _ = sb.send(());
+}
+
+#[tokio::test]
+async fn l2_unavailable_falls_back_to_l1() {
+    let (upstream_url, hits) = spawn_counting_upstream().await;
+    let yaml = format!(
+        r#"
+version: 1
+name: cluster-l2-fallback-test
+server:
+  listen: "127.0.0.1:0"
+  timeout: "2s"
+cluster:
+  enabled: true
+  redis:
+    url: "redis://127.0.0.1:1"
+    timeout: "50ms"
+  cache:
+    enabled: true
+endpoints:
+  - path: "/v1/local"
+    method: "GET"
+    cache_ttl: "10s"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/local"
+"#
+    );
+
+    let (gw_url, _holder, shutdown) = start_gateway_with_holder(&yaml).await;
+    let client = reqwest::Client::new();
+
+    // First request misses L1 and L2 (Redis down), fetches upstream, stores in L1
+    let r1 = client
+        .get(format!("{gw_url}/v1/local"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+    assert_eq!(
+        r1.headers()
+            .get("x-axle-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
+    let body1 = r1.text().await.unwrap();
+    assert_eq!(body1, r#"{"hit":1}"#);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Second request hits L1 directly despite Redis being down
+    let r2 = client
+        .get(format!("{gw_url}/v1/local"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+    assert_eq!(
+        r2.headers()
+            .get("x-axle-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("HIT"),
+        "second request must HIT from L1 even when Redis is unavailable"
+    );
+    assert_eq!(r2.text().await.unwrap(), body1);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Metrics should record cache fallback when Redis failed during miss/put
+    let metrics_text = client
+        .get(format!("{gw_url}/__metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        metrics_text.contains(r#"axle_cluster_fallback_total{component="cache"}"#),
+        "expected cache fallback metric when Redis is unavailable:\n{metrics_text}"
+    );
+
+    let _ = shutdown.send(());
 }
