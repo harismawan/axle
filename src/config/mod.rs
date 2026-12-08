@@ -69,10 +69,35 @@ fn default_name() -> String {
     "axle".to_string()
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClientAuthMode {
+    #[default]
+    None,
+    Optional,
+    Required,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
+pub struct ClientAuthConfig {
+    /// Client certificate verification mode: "none", "optional", or "required"
+    #[serde(default)]
+    pub mode: ClientAuthMode,
+    /// Path to PEM file containing trusted client CA certificate(s)
+    #[serde(default)]
+    pub ca_file: String,
+    /// Optional path to PEM file containing Certificate Revocation List(s) (CRLs)
+    #[serde(default)]
+    pub crl_file: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct TlsConfig {
     pub cert_path: String,
     pub key_path: String,
+    /// Optional client certificate verification (mTLS) on the public TLS listener
+    #[serde(default)]
+    pub client_auth: Option<ClientAuthConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -412,6 +437,19 @@ pub enum RateLimitStrategy {
     Ip,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct MtlsAuthConfig {
+    /// Require a verified client certificate on this route (useful with listener client_auth.mode: optional)
+    #[serde(default)]
+    pub required: bool,
+    /// Optional allowlist of exact RFC 2253 / X.500 client certificate Subject DNs (e.g. "CN=service-a")
+    #[serde(default)]
+    pub allowed_subjects: Vec<String>,
+    /// Optional allowlist of client certificate Subject Alternative Names (DNS, URI, email, or IP)
+    #[serde(default)]
+    pub allowed_sans: Vec<String>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct AuthConfig {
     /// Set true on an endpoint to explicitly disable global authentication
@@ -421,6 +459,94 @@ pub struct AuthConfig {
     pub api_key: Option<ApiKeyAuthConfig>,
     #[serde(default)]
     pub jwt: Option<JwtAuthConfig>,
+    /// OAuth2 RFC 7662 token introspection (mutually exclusive with `jwt` on the same `auth` block)
+    #[serde(default)]
+    pub introspection: Option<IntrospectionAuthConfig>,
+    /// Optional client certificate (mTLS) policy for this route/global auth block
+    #[serde(default)]
+    pub mtls: Option<MtlsAuthConfig>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IntrospectionClientAuth {
+    /// RFC 6749 §2.3.1 HTTP Basic authentication header
+    #[default]
+    Basic,
+    /// Client credentials sent as `client_id` / `client_secret` form parameters
+    Post,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct IntrospectionAuthConfig {
+    /// RFC 7662 token introspection endpoint URL (`http://` or `https://`)
+    pub url: String,
+    /// OAuth2 client identifier
+    pub client_id: String,
+    /// OAuth2 client secret (supports `${ENV}` interpolation; redacted from Debug output)
+    pub client_secret: String,
+    /// How client credentials are presented to the introspection endpoint: "basic" or "post"
+    #[serde(default)]
+    pub client_auth: IntrospectionClientAuth,
+    /// Optional RFC 7662 `token_type_hint` (e.g. "access_token", "refresh_token")
+    #[serde(default)]
+    pub token_type_hint: Option<String>,
+    /// Per-call HTTP timeout to the introspection endpoint (default: 3s)
+    #[serde(default = "default_introspection_timeout", with = "humantime_serde")]
+    pub timeout: Duration,
+    /// Maximum TTL for caching active token responses (never exceeds the token's `exp`; default: 60s)
+    #[serde(default = "default_introspection_cache_ttl", with = "humantime_serde")]
+    pub cache_ttl: Duration,
+    /// Maximum number of entries in the bounded SHA-256 keyed introspection cache (default: 10000)
+    #[serde(default = "default_introspection_cache_max_entries")]
+    pub cache_max_entries: usize,
+    /// TTL for caching inactive (`active: false`) token responses (default: 5s; 0s disables)
+    #[serde(
+        default = "default_introspection_negative_cache_ttl",
+        with = "humantime_serde"
+    )]
+    pub negative_cache_ttl: Duration,
+    /// Incoming request header carrying the token (default: "Authorization")
+    #[serde(default = "default_jwt_header")]
+    pub header: String,
+    /// Map of introspected claim name -> upstream HTTP header name
+    #[serde(default)]
+    pub propagate_claims: HashMap<String, String>,
+    /// Optional circuit breaker guarding the introspection IdP (defaults to max_errors: 5, timeout: 30s)
+    #[serde(default)]
+    pub circuit_breaker: Option<CircuitBreakerConfig>,
+}
+
+impl std::fmt::Debug for IntrospectionAuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IntrospectionAuthConfig")
+            .field("url", &self.url)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"<redacted>")
+            .field("client_auth", &self.client_auth)
+            .field("token_type_hint", &self.token_type_hint)
+            .field("timeout", &self.timeout)
+            .field("cache_ttl", &self.cache_ttl)
+            .field("cache_max_entries", &self.cache_max_entries)
+            .field("negative_cache_ttl", &self.negative_cache_ttl)
+            .field("header", &self.header)
+            .field("propagate_claims", &self.propagate_claims)
+            .field("circuit_breaker", &self.circuit_breaker)
+            .finish()
+    }
+}
+
+fn default_introspection_timeout() -> Duration {
+    Duration::from_secs(3)
+}
+fn default_introspection_cache_ttl() -> Duration {
+    Duration::from_secs(60)
+}
+fn default_introspection_cache_max_entries() -> usize {
+    10_000
+}
+fn default_introspection_negative_cache_ttl() -> Duration {
+    Duration::from_secs(5)
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -502,6 +628,36 @@ fn default_cb_timeout() -> Duration {
     Duration::from_secs(30)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct AuthorizationConfig {
+    /// All listed scopes must be present in the token's scope claim
+    #[serde(default)]
+    pub scopes_all: Vec<String>,
+    /// At least one listed scope must be present in the token's scope claim
+    #[serde(default)]
+    pub scopes_any: Vec<String>,
+    /// All listed roles must be present in the token's roles claim
+    #[serde(default)]
+    pub roles_all: Vec<String>,
+    /// At least one listed role must be present in the token's roles claim
+    #[serde(default)]
+    pub roles_any: Vec<String>,
+    /// Dot-separated claim path containing roles (e.g. "realm_access.roles"; default: "roles")
+    #[serde(default = "default_roles_claim")]
+    pub roles_claim: String,
+    /// Dot-separated claim path containing scopes (default: "scope"; also checks "scp" when using default)
+    #[serde(default = "default_scope_claim")]
+    pub scope_claim: String,
+}
+
+fn default_roles_claim() -> String {
+    "roles".to_string()
+}
+
+fn default_scope_claim() -> String {
+    "scope".to_string()
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct EndpointConfig {
     /// Route path, e.g. "/v1/users/{id}" or "/v1/files/{*rest}"
@@ -548,6 +704,9 @@ pub struct EndpointConfig {
     /// Per-endpoint auth override (set `disabled: true` to disable global auth)
     #[serde(default)]
     pub auth: Option<AuthConfig>,
+    /// Per-endpoint claim-based authorization requirements (scopes/roles; works with inherited global auth)
+    #[serde(default)]
+    pub authorization: Option<AuthorizationConfig>,
     /// Upstream backend definitions (executed concurrently on fan-out)
     pub backends: Vec<BackendConfig>,
 }

@@ -1,4 +1,7 @@
-use super::{AuthConfig, ConfigError, CorsConfig, GatewayConfig, OutputEncoding, RateLimitConfig};
+use super::{
+    AuthConfig, ClientAuthMode, ConfigError, CorsConfig, GatewayConfig, OutputEncoding,
+    RateLimitConfig,
+};
 use http::header::{HeaderName, HeaderValue};
 use http::{Method, Uri};
 use ipnet::IpNet;
@@ -107,9 +110,29 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         }
     }
 
+    let listener_mtls_enabled = cfg
+        .server
+        .tls
+        .as_ref()
+        .and_then(|t| t.client_auth.as_ref())
+        .is_some_and(|ca| ca.mode != ClientAuthMode::None);
+
     if let Some(tls) = &cfg.server.tls {
         if tls.cert_path.trim().is_empty() || tls.key_path.trim().is_empty() {
             errors.push("server.tls requires non-empty cert_path and key_path".into());
+        }
+        if let Some(ca) = &tls.client_auth {
+            if ca.mode != ClientAuthMode::None && ca.ca_file.trim().is_empty() {
+                errors.push(
+                    "server.tls.client_auth.ca_file must be non-empty when mode is 'optional' or 'required'"
+                        .into(),
+                );
+            }
+            if let Some(crl) = &ca.crl_file {
+                if crl.trim().is_empty() {
+                    errors.push("server.tls.client_auth.crl_file must not be empty".into());
+                }
+            }
         }
     }
 
@@ -181,7 +204,7 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
     }
 
     if let Some(auth) = &cfg.auth {
-        validate_auth("auth", auth, &mut errors);
+        validate_auth("auth", auth, listener_mtls_enabled, &mut errors);
     }
 
     for hdr in &cfg.input_headers {
@@ -267,7 +290,62 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         }
 
         if let Some(auth) = &ep.auth {
-            validate_auth(&format!("{prefix}.auth"), auth, &mut errors);
+            validate_auth(
+                &format!("{prefix}.auth"),
+                auth,
+                listener_mtls_enabled,
+                &mut errors,
+            );
+        }
+
+        if let Some(authz) = &ep.authorization {
+            let effective_auth = match &ep.auth {
+                Some(a) if a.disabled => None,
+                Some(a) => Some(a),
+                None => cfg.auth.as_ref().filter(|a| !a.disabled),
+            };
+            let has_claims_auth =
+                effective_auth.is_some_and(|a| a.jwt.is_some() || a.introspection.is_some());
+            if !has_claims_auth {
+                errors.push(format!(
+                    "{prefix}.authorization requires effective 'jwt' or 'introspection' authentication (endpoint or global)"
+                ));
+            }
+            if authz.scopes_all.is_empty()
+                && authz.scopes_any.is_empty()
+                && authz.roles_all.is_empty()
+                && authz.roles_any.is_empty()
+            {
+                errors.push(format!(
+                    "{prefix}.authorization must specify at least one of scopes_all, scopes_any, roles_all, or roles_any"
+                ));
+            }
+            for (field, vals) in [
+                ("scopes_all", &authz.scopes_all),
+                ("scopes_any", &authz.scopes_any),
+                ("roles_all", &authz.roles_all),
+                ("roles_any", &authz.roles_any),
+            ] {
+                for (i, v) in vals.iter().enumerate() {
+                    if v.trim().is_empty() {
+                        errors.push(format!(
+                            "{prefix}.authorization.{field}[{i}] must not be empty"
+                        ));
+                    }
+                }
+            }
+            if !is_valid_field_path(&authz.roles_claim) {
+                errors.push(format!(
+                    "{prefix}.authorization.roles_claim '{}' is not a valid dot-separated claim path",
+                    authz.roles_claim
+                ));
+            }
+            if !is_valid_field_path(&authz.scope_claim) {
+                errors.push(format!(
+                    "{prefix}.authorization.scope_claim '{}' is not a valid dot-separated claim path",
+                    authz.scope_claim
+                ));
+            }
         }
 
         for (k, v) in &ep.response_headers {
@@ -641,14 +719,51 @@ fn validate_rate_limit(prefix: &str, rl: &RateLimitConfig, errors: &mut Vec<Stri
     }
 }
 
-fn validate_auth(prefix: &str, auth: &AuthConfig, errors: &mut Vec<String>) {
+fn validate_auth(
+    prefix: &str,
+    auth: &AuthConfig,
+    listener_mtls_enabled: bool,
+    errors: &mut Vec<String>,
+) {
     if auth.disabled {
         return;
     }
-    if auth.api_key.is_none() && auth.jwt.is_none() {
+    if auth.api_key.is_none()
+        && auth.jwt.is_none()
+        && auth.introspection.is_none()
+        && auth.mtls.is_none()
+    {
         errors.push(format!(
-            "{prefix}: must configure either 'api_key' or 'jwt'"
+            "{prefix}: must configure at least one of 'api_key', 'jwt', 'introspection', or 'mtls'"
         ));
+    }
+    if auth.jwt.is_some() && auth.introspection.is_some() {
+        errors.push(format!(
+            "{prefix}: 'jwt' and 'introspection' are mutually exclusive on the same auth block"
+        ));
+    }
+    if let Some(mtls) = &auth.mtls {
+        for (idx, s) in mtls.allowed_subjects.iter().enumerate() {
+            if s.trim().is_empty() {
+                errors.push(format!(
+                    "{prefix}.mtls.allowed_subjects[{idx}] must not be empty"
+                ));
+            }
+        }
+        for (idx, s) in mtls.allowed_sans.iter().enumerate() {
+            if s.trim().is_empty() {
+                errors.push(format!(
+                    "{prefix}.mtls.allowed_sans[{idx}] must not be empty"
+                ));
+            }
+        }
+        if (mtls.required || !mtls.allowed_subjects.is_empty() || !mtls.allowed_sans.is_empty())
+            && !listener_mtls_enabled
+        {
+            errors.push(format!(
+                "{prefix}.mtls requires server.tls.client_auth with mode 'optional' or 'required'"
+            ));
+        }
     }
     if let Some(ak) = &auth.api_key {
         if ak.keys.is_empty() {
@@ -720,6 +835,65 @@ fn validate_auth(prefix: &str, auth: &AuthConfig, errors: &mut Vec<String>) {
             if HeaderName::from_bytes(hdr.as_bytes()).is_err() {
                 errors.push(format!(
                     "{prefix}.jwt.propagate_claims contains invalid header name '{hdr}'"
+                ));
+            }
+        }
+    }
+    if let Some(intro) = &auth.introspection {
+        if !intro.url.starts_with("http://") && !intro.url.starts_with("https://") {
+            errors.push(format!(
+                "{prefix}.introspection.url '{}' must start with http:// or https://",
+                intro.url
+            ));
+        } else if intro.url.parse::<Uri>().is_err() {
+            errors.push(format!(
+                "{prefix}.introspection.url '{}' is not a valid URI",
+                intro.url
+            ));
+        }
+        if intro.client_id.trim().is_empty() {
+            errors.push(format!(
+                "{prefix}.introspection.client_id must not be empty"
+            ));
+        }
+        if intro.client_secret.trim().is_empty() {
+            errors.push(format!(
+                "{prefix}.introspection.client_secret must not be empty"
+            ));
+        }
+        if intro.timeout.is_zero() {
+            errors.push(format!("{prefix}.introspection.timeout must be > 0"));
+        }
+        if intro.cache_ttl.is_zero() {
+            errors.push(format!("{prefix}.introspection.cache_ttl must be > 0"));
+        }
+        if intro.cache_max_entries == 0 {
+            errors.push(format!(
+                "{prefix}.introspection.cache_max_entries must be >= 1"
+            ));
+        }
+        if HeaderName::from_bytes(intro.header.as_bytes()).is_err() {
+            errors.push(format!(
+                "{prefix}.introspection.header '{}' is not a valid header name",
+                intro.header
+            ));
+        }
+        for hdr in intro.propagate_claims.values() {
+            if HeaderName::from_bytes(hdr.as_bytes()).is_err() {
+                errors.push(format!(
+                    "{prefix}.introspection.propagate_claims contains invalid header name '{hdr}'"
+                ));
+            }
+        }
+        if let Some(cb) = &intro.circuit_breaker {
+            if cb.max_errors == 0 {
+                errors.push(format!(
+                    "{prefix}.introspection.circuit_breaker.max_errors must be >= 1"
+                ));
+            }
+            if cb.timeout.is_zero() {
+                errors.push(format!(
+                    "{prefix}.introspection.circuit_breaker.timeout must be > 0"
                 ));
             }
         }
@@ -1260,5 +1434,220 @@ endpoints:
         );
         assert!(cfg.tracing.trust_incoming_trace);
         assert_eq!(cfg.tracing.sample_ratio, 0.25);
+    }
+
+    #[test]
+    fn validates_listener_mtls_and_endpoint_auth_mtls() {
+        let yaml_missing_ca = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8443"
+  tls:
+    cert_path: "/tmp/s.crt"
+    key_path: "/tmp/s.key"
+    client_auth:
+      mode: "required"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_missing_ca)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("client_auth.ca_file"), "got: {err}");
+
+        let yaml_mtls_without_listener = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - path: "/a"
+    auth:
+      mtls:
+        required: true
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_mtls_without_listener)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("requires server.tls.client_auth"),
+            "got: {err}"
+        );
+
+        let yaml_ok = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8443"
+  tls:
+    cert_path: "/tmp/s.crt"
+    key_path: "/tmp/s.key"
+    client_auth:
+      mode: "optional"
+      ca_file: "/tmp/ca.pem"
+endpoints:
+  - path: "/a"
+    auth:
+      mtls:
+        required: true
+        allowed_sans: ["svc-a.internal"]
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let cfg = GatewayConfig::from_yaml_str(yaml_ok).unwrap();
+        assert_eq!(
+            cfg.server.tls.unwrap().client_auth.unwrap().mode,
+            crate::config::ClientAuthMode::Optional
+        );
+    }
+
+    #[test]
+    fn validates_endpoint_authorization() {
+        let yaml_no_auth = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - path: "/admin"
+    authorization:
+      roles_any: ["admin"]
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/admin"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_no_auth)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("authorization requires effective"),
+            "got: {err}"
+        );
+
+        let yaml_disabled_auth = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+auth:
+  jwt:
+    secret: "0123456789abcdef0123456789abcdef"
+endpoints:
+  - path: "/admin"
+    auth:
+      disabled: true
+    authorization:
+      scopes_all: ["read"]
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/admin"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_disabled_auth)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("authorization requires effective"),
+            "got: {err}"
+        );
+
+        let yaml_empty_rules = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+auth:
+  jwt:
+    secret: "0123456789abcdef0123456789abcdef"
+endpoints:
+  - path: "/admin"
+    authorization:
+      roles_claim: "realm_access..roles"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/admin"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_empty_rules)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("must specify at least one"), "got: {err}");
+        assert!(err.contains("roles_claim"), "got: {err}");
+
+        let yaml_ok = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+auth:
+  jwt:
+    secret: "0123456789abcdef0123456789abcdef"
+endpoints:
+  - path: "/admin"
+    authorization:
+      scopes_all: ["orders:write"]
+      roles_any: ["admin", "ops"]
+      roles_claim: "realm_access.roles"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/admin"
+"#;
+        let cfg = GatewayConfig::from_yaml_str(yaml_ok).unwrap();
+        let authz = cfg.endpoints[0].authorization.as_ref().unwrap();
+        assert_eq!(authz.roles_claim, "realm_access.roles");
+        assert_eq!(authz.scope_claim, "scope");
+    }
+
+    #[test]
+    fn validates_introspection_config_and_mutual_exclusion() {
+        let yaml_both = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+auth:
+  jwt:
+    secret: "0123456789abcdef0123456789abcdef"
+  introspection:
+    url: "https://idp.example.com/introspect"
+    client_id: "gw"
+    client_secret: "secret"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_both)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("mutually exclusive"), "got: {err}");
+
+        let yaml_ok = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+auth:
+  introspection:
+    url: "http://127.0.0.1:9999/introspect"
+    client_id: "axle-gw"
+    client_secret: "top-secret"
+    client_auth: "post"
+    token_type_hint: "access_token"
+    timeout: "2s"
+    cache_ttl: "30s"
+    cache_max_entries: 500
+    negative_cache_ttl: "3s"
+endpoints:
+  - path: "/a"
+    authorization:
+      scopes_all: ["api:read"]
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let cfg = GatewayConfig::from_yaml_str(yaml_ok).unwrap();
+        let intro = cfg.auth.unwrap().introspection.unwrap();
+        assert_eq!(intro.cache_max_entries, 500);
+        // Debug representation must never leak client_secret
+        assert!(!format!("{intro:?}").contains("top-secret"));
     }
 }

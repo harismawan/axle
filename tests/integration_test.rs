@@ -1212,6 +1212,7 @@ endpoints:
     let tls_acceptor = build_tls_acceptor(&TlsConfig {
         cert_path: cert_path.display().to_string(),
         key_path: key_path.display().to_string(),
+        client_auth: None,
     })
     .unwrap();
     let state = GatewayState::from_config(&cfg_v1).unwrap();
@@ -2093,6 +2094,7 @@ endpoints:
     let tls_acceptor = build_tls_acceptor(&TlsConfig {
         cert_path: cert_path.display().to_string(),
         key_path: key_path.display().to_string(),
+        client_auth: None,
     })
     .unwrap();
     let holder = Arc::new(ArcSwap::from_pointee(
@@ -2424,6 +2426,7 @@ endpoints:
     let tls_acceptor = build_tls_acceptor(&TlsConfig {
         cert_path: cert_path.display().to_string(),
         key_path: key_path.display().to_string(),
+        client_auth: None,
     })
     .unwrap();
     let tls_holder = Arc::new(ArcSwap::from_pointee(
@@ -7220,6 +7223,781 @@ endpoints:
     assert!(prom.contains(
         "axle_backend_request_duration_seconds_count{endpoint=\"GET /v1/agg\",backend=\"1\"} 1"
     ));
+
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn test_listener_mtls_required_optional_san_header_stripping_and_sighup_ca_rotation() {
+    use axle::server::{
+        build_tls_acceptor, reload_state_from_config_with_tls, run_server_with_tls_holder,
+    };
+    use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair};
+
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let echo_upstream = spawn_mock_server(|req| async move {
+        let subj = req
+            .headers()
+            .get("x-client-cert-subject")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let san = req
+            .headers()
+            .get("x-client-cert-san")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let body = serde_json::to_vec(&json!({ "subject": subj, "san": san })).unwrap();
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(body)))
+            .unwrap()
+    })
+    .await;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "axle_mtls_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Generate server cert
+    let srv =
+        rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
+    let srv_cert_path = tmp.join("server.crt");
+    let srv_key_path = tmp.join("server.key");
+    std::fs::write(&srv_cert_path, srv.cert.pem()).unwrap();
+    std::fs::write(&srv_key_path, srv.key_pair.serialize_pem()).unwrap();
+
+    // Helper to build a CA + signed client cert
+    let make_ca = |cn: &str| {
+        let mut p = CertificateParams::default();
+        p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, cn);
+        p.distinguished_name = dn;
+        let key = KeyPair::generate().unwrap();
+        let cert = p.self_signed(&key).unwrap();
+        (cert, key)
+    };
+    let sign_client = |cn: &str, sans: Vec<String>, ca: &rcgen::Certificate, ca_key: &KeyPair| {
+        let mut p = CertificateParams::new(sans).unwrap();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, cn);
+        p.distinguished_name = dn;
+        let key = KeyPair::generate().unwrap();
+        let cert = p.signed_by(&key, ca, ca_key).unwrap();
+        format!("{}\n{}", cert.pem(), key.serialize_pem())
+    };
+
+    let (ca1, ca1_key) = make_ca("Axle Client CA 1");
+    let (ca2, ca2_key) = make_ca("Axle Client CA 2");
+    let ca1_path = tmp.join("ca1.pem");
+    let ca2_path = tmp.join("ca2.pem");
+    std::fs::write(&ca1_path, ca1.pem()).unwrap();
+    std::fs::write(&ca2_path, ca2.pem()).unwrap();
+
+    let cli_a_pem = sign_client("svc-a", vec!["svc-a.internal".into()], &ca1, &ca1_key);
+    let cli_b_pem = sign_client("svc-b", vec!["svc-b.internal".into()], &ca1, &ca1_key);
+    let cli_ca2_pem = sign_client("svc-a", vec!["svc-a.internal".into()], &ca2, &ca2_key);
+
+    let make_client = |identity_pem: Option<&str>| {
+        let mut b = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .pool_max_idle_per_host(0);
+        if let Some(pem) = identity_pem {
+            b = b.identity(reqwest::Identity::from_pem(pem.as_bytes()).unwrap());
+        }
+        b.build().unwrap()
+    };
+
+    // 1. Required mode: rejects handshake without cert, accepts valid cert, strips spoofed headers
+    let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr1 = listener1.local_addr().unwrap();
+    drop(listener1);
+
+    let yaml_req = format!(
+        r#"
+version: 1
+server:
+  listen: "{addr1}"
+  timeout: "5s"
+  tls:
+    cert_path: "{}"
+    key_path: "{}"
+    client_auth:
+      mode: "required"
+      ca_file: "{}"
+endpoints:
+  - path: "/echo"
+    method: "GET"
+    output_encoding: "no-op"
+    input_headers: ["*"]
+    backends:
+      - hosts: ["{echo_upstream}"]
+        url_pattern: "/echo"
+"#,
+        srv_cert_path.display(),
+        srv_key_path.display(),
+        ca1_path.display(),
+    );
+    let cfg_req = GatewayConfig::from_yaml_str(&yaml_req).unwrap();
+    let state_req = GatewayState::from_config(&cfg_req).unwrap();
+    let tls_req = build_tls_acceptor(cfg_req.server.tls.as_ref().unwrap()).unwrap();
+    let holder1 = Arc::new(ArcSwap::from_pointee(state_req));
+    let tls_holder1 = Arc::new(ArcSwap::from_pointee(Some(tls_req)));
+    let (tx1, rx1) = oneshot::channel::<()>();
+    let h1_clone = Arc::clone(&holder1);
+    let th1_clone = Arc::clone(&tls_holder1);
+    tokio::spawn(async move {
+        let _ = run_server_with_tls_holder(h1_clone, th1_clone, async {
+            let _ = rx1.await;
+        })
+        .await;
+    });
+    for _ in 0..50 {
+        if tokio::net::TcpStream::connect(addr1).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // Without client cert -> TLS handshake failure
+    let no_cert_client = make_client(None);
+    assert!(
+        no_cert_client
+            .get(format!("https://{addr1}/echo"))
+            .send()
+            .await
+            .is_err(),
+        "required mode must reject TLS handshake without a client cert"
+    );
+
+    // With valid CA1 client cert + spoofed identity headers -> 200 with verified identity only
+    let cli_a = make_client(Some(&cli_a_pem));
+    let r = cli_a
+        .get(format!("https://{addr1}/echo"))
+        .header("X-Client-Cert-Subject", "CN=spoofed")
+        .header("X-Client-Cert-SAN", "evil.attacker")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["subject"], "CN=svc-a");
+    assert_eq!(body["san"], "svc-a.internal");
+
+    // 2. SIGHUP CA rotation: switch ca_file to CA2 -> CA1 cert rejected, CA2 cert succeeds
+    let yaml_rot = yaml_req.replace(
+        &ca1_path.display().to_string(),
+        &ca2_path.display().to_string(),
+    );
+    let cfg_rot = GatewayConfig::from_yaml_str(&yaml_rot).unwrap();
+    reload_state_from_config_with_tls(&holder1, Some(&tls_holder1), &cfg_rot).unwrap();
+
+    assert!(
+        cli_a
+            .get(format!("https://{addr1}/echo"))
+            .send()
+            .await
+            .is_err(),
+        "CA1 cert must be rejected after SIGHUP rotation to CA2"
+    );
+    let cli_ca2 = make_client(Some(&cli_ca2_pem));
+    let r_rot = cli_ca2
+        .get(format!("https://{addr1}/echo"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_rot.status(), 200);
+    let body_rot: Value = r_rot.json().await.unwrap();
+    assert_eq!(body_rot["subject"], "CN=svc-a");
+    assert_eq!(body_rot["san"], "svc-a.internal");
+
+    let _ = tx1.send(());
+
+    // 3. Optional mode + per-route auth.mtls (allowed_sans) + spoofed header stripping on unauthenticated requests
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    drop(listener2);
+
+    let yaml_opt = format!(
+        r#"
+version: 1
+server:
+  listen: "{addr2}"
+  timeout: "5s"
+  tls:
+    cert_path: "{}"
+    key_path: "{}"
+    client_auth:
+      mode: "optional"
+      ca_file: "{}"
+endpoints:
+  - path: "/public"
+    method: "GET"
+    output_encoding: "no-op"
+    input_headers: ["*"]
+    backends:
+      - hosts: ["{echo_upstream}"]
+        url_pattern: "/echo"
+  - path: "/admin"
+    method: "GET"
+    output_encoding: "no-op"
+    input_headers: ["*"]
+    auth:
+      mtls:
+        required: true
+        allowed_sans: ["svc-a.internal"]
+    backends:
+      - hosts: ["{echo_upstream}"]
+        url_pattern: "/echo"
+"#,
+        srv_cert_path.display(),
+        srv_key_path.display(),
+        ca1_path.display(),
+    );
+    let cfg_opt = GatewayConfig::from_yaml_str(&yaml_opt).unwrap();
+    let state_opt = GatewayState::from_config(&cfg_opt).unwrap();
+    let tls_opt = build_tls_acceptor(cfg_opt.server.tls.as_ref().unwrap()).unwrap();
+    let holder2 = Arc::new(ArcSwap::from_pointee(state_opt));
+    let tls_holder2 = Arc::new(ArcSwap::from_pointee(Some(tls_opt)));
+    let (tx2, rx2) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = run_server_with_tls_holder(holder2, tls_holder2, async {
+            let _ = rx2.await;
+        })
+        .await;
+    });
+    for _ in 0..50 {
+        if tokio::net::TcpStream::connect(addr2).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // Public route without cert succeeds AND strips spoofed client cert headers
+    let r_pub = no_cert_client
+        .get(format!("https://{addr2}/public"))
+        .header("X-Client-Cert-Subject", "CN=spoofed")
+        .header("X-Client-Cert-SAN", "svc-a.internal")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_pub.status(), 200);
+    let pub_body: Value = r_pub.json().await.unwrap();
+    assert_eq!(pub_body["subject"], "");
+    assert_eq!(pub_body["san"], "");
+
+    // Protected route without cert -> 403
+    let r_no_cert = no_cert_client
+        .get(format!("https://{addr2}/admin"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_no_cert.status(), 403);
+
+    // Protected route with valid CA1 cert but disallowed SAN (svc-b.internal) -> 403
+    let cli_b = make_client(Some(&cli_b_pem));
+    let r_wrong_san = cli_b
+        .get(format!("https://{addr2}/admin"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_wrong_san.status(), 403);
+
+    // Protected route with allowed SAN (svc-a.internal) -> 200
+    let r_ok = cli_a
+        .get(format!("https://{addr2}/admin"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ok.status(), 200);
+    let admin_body: Value = r_ok.json().await.unwrap();
+    assert_eq!(admin_body["subject"], "CN=svc-a");
+    assert_eq!(admin_body["san"], "svc-a.internal");
+
+    let _ = tx2.send(());
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_per_route_jwt_authorization_scopes_roles_nested_paths_and_www_authenticate() {
+    use jsonwebtoken::{Algorithm, EncodingKey, Header};
+
+    let secret = "0123456789abcdef0123456789abcdef";
+    let upstream_url = spawn_mock_server(|_req| async move {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+            .unwrap()
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  timeout: "5s"
+auth:
+  jwt:
+    secret: "{secret}"
+    algorithm: "HS256"
+endpoints:
+  - path: "/v1/orders"
+    method: "POST"
+    output_encoding: "no-op"
+    authorization:
+      scopes_all: ["orders:read", "orders:write"]
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/orders"
+  - path: "/v1/reports"
+    method: "GET"
+    output_encoding: "no-op"
+    authorization:
+      scopes_any: ["reports:read", "admin"]
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/reports"
+  - path: "/v1/admin"
+    method: "GET"
+    output_encoding: "no-op"
+    authorization:
+      roles_all: ["ops"]
+      roles_any: ["superadmin", "admin"]
+      roles_claim: "realm_access.roles"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/admin"
+"#
+    );
+
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let client = reqwest::Client::new();
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    let sign = |claims: Value| {
+        jsonwebtoken::encode(
+            &Header::new(Algorithm::HS256),
+            &claims,
+            &EncodingKey::from_secret(secret.as_bytes()),
+        )
+        .unwrap()
+    };
+
+    // 1. Missing / invalid token stays 401
+    let r_missing = client
+        .post(format!("{gw_url}/v1/orders"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_missing.status(), 401);
+    let r_bad = client
+        .post(format!("{gw_url}/v1/orders"))
+        .header("Authorization", "Bearer not-a-jwt")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bad.status(), 401);
+
+    // 2. Valid token missing one scope in scopes_all -> 403 + WWW-Authenticate: Bearer error="insufficient_scope"
+    let tok_partial = sign(json!({ "sub": "u1", "exp": exp, "scope": "orders:read" }));
+    let r_scope_fail = client
+        .post(format!("{gw_url}/v1/orders"))
+        .header("Authorization", format!("Bearer {tok_partial}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_scope_fail.status(), 403);
+    let www_auth = r_scope_fail
+        .headers()
+        .get("www-authenticate")
+        .expect("missing WWW-Authenticate header on scope failure")
+        .to_str()
+        .unwrap();
+    assert!(
+        www_auth.contains("Bearer") && www_auth.contains("error=\"insufficient_scope\""),
+        "unexpected WWW-Authenticate: {www_auth}"
+    );
+
+    // 3. Valid token with both scopes via space-delimited `scope` -> 200
+    let tok_full = sign(json!({ "sub": "u1", "exp": exp, "scope": "orders:read orders:write" }));
+    let r_scope_ok = client
+        .post(format!("{gw_url}/v1/orders"))
+        .header("Authorization", format!("Bearer {tok_full}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_scope_ok.status(), 200);
+
+    // 4. `scp` JSON array claim accepted automatically when default `scope_claim` ("scope") is absent
+    let tok_scp = sign(json!({ "sub": "u2", "exp": exp, "scp": ["profile", "reports:read"] }));
+    let r_scp_ok = client
+        .get(format!("{gw_url}/v1/reports"))
+        .header("Authorization", format!("Bearer {tok_scp}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_scp_ok.status(), 200);
+
+    // 5. Nested dot-path `realm_access.roles`: missing role -> 403; matching roles_all + roles_any -> 200
+    let tok_no_role = sign(json!({
+        "sub": "u3",
+        "exp": exp,
+        "realm_access": { "roles": ["ops", "viewer"] }
+    }));
+    let r_role_fail = client
+        .get(format!("{gw_url}/v1/admin"))
+        .header("Authorization", format!("Bearer {tok_no_role}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_role_fail.status(), 403);
+
+    let tok_admin = sign(json!({
+        "sub": "u3",
+        "exp": exp,
+        "realm_access": { "roles": ["ops", "admin"] }
+    }));
+    let r_role_ok = client
+        .get(format!("{gw_url}/v1/admin"))
+        .header("Authorization", format!("Bearer {tok_admin}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_role_ok.status(), 200);
+
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn test_oauth2_token_introspection_caching_exp_coalescing_fail_closed_and_authz() {
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine as _;
+    use http_body_util::BodyExt as _;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let upstream_url = spawn_mock_server(|req| async move {
+        let user = req
+            .headers()
+            .get("x-user-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let body = serde_json::to_vec(&json!({ "user": user })).unwrap();
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(body)))
+            .unwrap()
+    })
+    .await;
+
+    let idp_hits = Arc::new(AtomicUsize::new(0));
+    let idp_down = Arc::new(AtomicBool::new(false));
+    let last_basic_hdr: Arc<parking_lot::Mutex<Option<String>>> =
+        Arc::new(parking_lot::Mutex::new(None));
+    let last_form_body: Arc<parking_lot::Mutex<String>> =
+        Arc::new(parking_lot::Mutex::new(String::new()));
+
+    let hits_c = Arc::clone(&idp_hits);
+    let down_c = Arc::clone(&idp_down);
+    let basic_c = Arc::clone(&last_basic_hdr);
+    let form_c = Arc::clone(&last_form_body);
+
+    let idp_url = spawn_mock_server(move |req| {
+        let hits_c = Arc::clone(&hits_c);
+        let down_c = Arc::clone(&down_c);
+        let basic_c = Arc::clone(&basic_c);
+        let form_c = Arc::clone(&form_c);
+        async move {
+            hits_c.fetch_add(1, Ordering::SeqCst);
+            let auth_hdr = req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            *basic_c.lock() = auth_hdr;
+
+            let body_bytes = req.into_body().collect().await.unwrap().to_bytes();
+            let form = String::from_utf8_lossy(&body_bytes).to_string();
+            *form_c.lock() = form.clone();
+
+            if down_c.load(Ordering::SeqCst) {
+                return Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .body(Full::new(Bytes::from_static(b"idp outage")))
+                    .unwrap();
+            }
+
+            let token = form
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("token="))
+                .unwrap_or("");
+
+            if token == "coalesce-tok" {
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            }
+
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+
+            let payload = match token {
+                "active-ok" | "coalesce-tok" => json!({
+                    "active": true,
+                    "sub": "alice",
+                    "scope": "orders:read orders:write",
+                    "exp": now + 300
+                }),
+                "active-readonly" => json!({
+                    "active": true,
+                    "sub": "bob",
+                    "scope": "orders:read",
+                    "exp": now + 300
+                }),
+                "short-exp" => json!({
+                    "active": true,
+                    "sub": "carol",
+                    "scope": "orders:read orders:write",
+                    "exp": now + 1
+                }),
+                "inactive-tok" => json!({ "active": false }),
+                _ => json!({ "active": false }),
+            };
+
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(
+                    serde_json::to_vec(&payload).unwrap(),
+                )))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  timeout: "5s"
+auth:
+  introspection:
+    url: "{idp_url}/introspect"
+    client_id: "axle-gw"
+    client_secret: "s3cr3t"
+    client_auth: "basic"
+    token_type_hint: "access_token"
+    timeout: "2s"
+    cache_ttl: "60s"
+    cache_max_entries: 100
+    negative_cache_ttl: "5s"
+    propagate_claims:
+      sub: "X-User-Id"
+    circuit_breaker:
+      max_errors: 2
+      timeout: "30s"
+endpoints:
+  - path: "/v1/orders"
+    method: "GET"
+    output_encoding: "no-op"
+    input_headers: ["*"]
+    authorization:
+      scopes_all: ["orders:write"]
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/orders"
+  - path: "/v1/post-auth"
+    method: "GET"
+    output_encoding: "no-op"
+    auth:
+      introspection:
+        url: "{idp_url}/introspect"
+        client_id: "post-client"
+        client_secret: "post-secret"
+        client_auth: "post"
+        cache_ttl: "60s"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/orders"
+"#
+    );
+
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let client = reqwest::Client::new();
+
+    // 1. Active token: 200, Basic auth + token_type_hint sent to IdP, sub propagated & spoofed stripped
+    let r1 = client
+        .get(format!("{gw_url}/v1/orders"))
+        .header("Authorization", "Bearer active-ok")
+        .header("X-User-Id", "spoofed-user")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+    assert_eq!(r1.json::<Value>().await.unwrap()["user"], "alice");
+    assert_eq!(idp_hits.load(Ordering::SeqCst), 1);
+    let expected_basic = format!("Basic {}", B64.encode("axle-gw:s3cr3t"));
+    assert_eq!(
+        last_basic_hdr.lock().as_deref(),
+        Some(expected_basic.as_str())
+    );
+    assert!(last_form_body
+        .lock()
+        .contains("token_type_hint=access_token"));
+
+    // 2. Cache hit: second request with same active token makes NO second IdP call
+    let r2 = client
+        .get(format!("{gw_url}/v1/orders"))
+        .header("Authorization", "Bearer active-ok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+    assert_eq!(
+        idp_hits.load(Ordering::SeqCst),
+        1,
+        "cached active token must not trigger a second IdP call"
+    );
+
+    // 3. Inactive token -> 401 and negative cache avoids second IdP call
+    let r_inact1 = client
+        .get(format!("{gw_url}/v1/orders"))
+        .header("Authorization", "Bearer inactive-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_inact1.status(), 401);
+    assert_eq!(idp_hits.load(Ordering::SeqCst), 2);
+    let r_inact2 = client
+        .get(format!("{gw_url}/v1/orders"))
+        .header("Authorization", "Bearer inactive-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_inact2.status(), 401);
+    assert_eq!(
+        idp_hits.load(Ordering::SeqCst),
+        2,
+        "negative cache must prevent duplicate IdP calls for inactive token"
+    );
+
+    // 4. Scope authorization via introspected claims -> 403 + WWW-Authenticate insufficient_scope
+    let r_scope = client
+        .get(format!("{gw_url}/v1/orders"))
+        .header("Authorization", "Bearer active-readonly")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_scope.status(), 403);
+    assert!(r_scope
+        .headers()
+        .get("www-authenticate")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("error=\"insufficient_scope\""));
+
+    // 5. Token `exp` bound: cached <= exp (1s), then re-introspected after expiry even though cache_ttl=60s
+    let hits_before_exp = idp_hits.load(Ordering::SeqCst);
+    let r_short1 = client
+        .get(format!("{gw_url}/v1/orders"))
+        .header("Authorization", "Bearer short-exp")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_short1.status(), 200);
+    assert_eq!(idp_hits.load(Ordering::SeqCst), hits_before_exp + 1);
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let r_short2 = client
+        .get(format!("{gw_url}/v1/orders"))
+        .header("Authorization", "Bearer short-exp")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_short2.status(), 200);
+    assert_eq!(
+        idp_hits.load(Ordering::SeqCst),
+        hits_before_exp + 2,
+        "cache entry must not outlive token exp"
+    );
+
+    // 6. Concurrent miss coalescing (singleflight): 10 parallel requests -> strictly 1 IdP call
+    let hits_before_sf = idp_hits.load(Ordering::SeqCst);
+    let mut handles = Vec::new();
+    for _ in 0..10 {
+        let c = client.clone();
+        let url = format!("{gw_url}/v1/orders");
+        handles.push(tokio::spawn(async move {
+            c.get(url)
+                .header("Authorization", "Bearer coalesce-tok")
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }));
+    }
+    for h in handles {
+        assert_eq!(h.await.unwrap(), 200);
+    }
+    assert_eq!(
+        idp_hits.load(Ordering::SeqCst),
+        hits_before_sf + 1,
+        "10 concurrent misses for the same token must coalesce into 1 IdP call"
+    );
+
+    // 7. client_auth: post sends client_id & client_secret in form body (no Authorization header)
+    let r_post = client
+        .get(format!("{gw_url}/v1/post-auth"))
+        .header("Authorization", "Bearer active-ok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_post.status(), 200);
+    assert!(last_basic_hdr.lock().is_none());
+    let post_form = last_form_body.lock().clone();
+    assert!(post_form.contains("client_id=post-client"));
+    assert!(post_form.contains("client_secret=post-secret"));
+
+    // 8. IdP outage -> fail closed with 503 (never fail open) and circuit breaker opens
+    idp_down.store(true, Ordering::SeqCst);
+    let hits_before_down = idp_hits.load(Ordering::SeqCst);
+    for i in 0..3 {
+        let r_down = client
+            .get(format!("{gw_url}/v1/orders"))
+            .header("Authorization", format!("Bearer uncached-down-{i}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r_down.status(),
+            503,
+            "unreachable/failing IdP must fail closed with 503"
+        );
+    }
+    // max_errors=2 opened the breaker on attempt 2, so attempt 3 was short-circuited without calling IdP
+    assert_eq!(
+        idp_hits.load(Ordering::SeqCst),
+        hits_before_down + 2,
+        "open circuit breaker must short-circuit 3rd call without hitting IdP"
+    );
 
     let _ = shutdown.send(());
 }

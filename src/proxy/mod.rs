@@ -8,6 +8,7 @@ use crate::config::compiled::{
 };
 use crate::config::{ConfigError, GatewayConfig, OutputEncoding};
 use crate::metrics::Metrics;
+use crate::middleware::auth::{AuthError, ClientCertIdentity};
 use crate::middleware::compression::{ensure_vary_accept_encoding, CompiledCompression};
 use crate::middleware::health::{
     spawn_dns_discovery_task, spawn_health_check_task, BackgroundTaskGuard,
@@ -23,7 +24,7 @@ use crate::router::Router;
 use bytes::Bytes;
 use http::header::{
     HeaderMap, HeaderName, HeaderValue, ACCESS_CONTROL_REQUEST_METHOD, ALLOW, CACHE_CONTROL,
-    CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST, SET_COOKIE,
+    CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST, SET_COOKIE, WWW_AUTHENTICATE,
 };
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -430,12 +431,14 @@ pub async fn handle_admin_request(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_request(
     state: &GatewayState,
     mut req: Request<Incoming>,
     peer_addr: SocketAddr,
     peer_ip_header: &HeaderValue,
     is_tls: bool,
+    client_cert: Option<&ClientCertIdentity>,
     serve_ops: bool,
 ) -> Result<Response<ProxyBody>, std::convert::Infallible> {
     let start = Instant::now();
@@ -553,6 +556,7 @@ pub async fn handle_request(
             peer_ip_header,
             client_ip,
             is_tls,
+            client_cert,
             client_upgrade,
             req_id_header,
             &request_id_val,
@@ -570,6 +574,7 @@ pub async fn handle_request(
             peer_ip_header,
             client_ip,
             is_tls,
+            client_cert,
             client_upgrade,
             req_id_header,
             &request_id_val,
@@ -845,6 +850,7 @@ async fn dispatch_request(
     peer_ip_header: &HeaderValue,
     client_ip: IpAddr,
     is_tls: bool,
+    client_cert: Option<&ClientCertIdentity>,
     client_upgrade: Option<OnUpgrade>,
     req_id_header: &HeaderName,
     request_id_val: &HeaderValue,
@@ -913,29 +919,73 @@ async fn dispatch_request(
         }
     }
 
-    // 4. Effective authentication (endpoint override, inherited global, or None if disabled)
+    // 4. Effective authentication & per-route authorization (endpoint override, inherited global, or None if disabled)
     let mut propagated_headers: SmallVec<[(HeaderName, HeaderValue); 4]> =
         if let Some(auth) = &endpoint.auth {
-            match auth.authenticate(&parts.headers, &state.client).await {
+            if let Err(reason) = auth.check_mtls(client_cert) {
+                state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+                return (error_json(StatusCode::FORBIDDEN, reason), matched_ep);
+            }
+            match auth
+                .authenticate_with_authz(
+                    &parts.headers,
+                    &state.client,
+                    endpoint.authorization.as_ref(),
+                )
+                .await
+            {
                 Ok(hdrs) => hdrs,
-                Err(reason) => {
+                Err(AuthError::Unauthorized(reason)) => {
                     state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
                     return (error_json(StatusCode::UNAUTHORIZED, reason), matched_ep);
+                }
+                Err(AuthError::Forbidden {
+                    message,
+                    www_authenticate,
+                }) => {
+                    state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+                    let mut resp = error_json(StatusCode::FORBIDDEN, message);
+                    if let Some(hdr) = www_authenticate {
+                        resp.headers_mut().insert(WWW_AUTHENTICATE, hdr);
+                    }
+                    return (resp, matched_ep);
+                }
+                Err(AuthError::ServiceUnavailable(reason)) => {
+                    state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+                    return (
+                        error_json(StatusCode::SERVICE_UNAVAILABLE, reason),
+                        matched_ep,
+                    );
                 }
             }
         } else {
             SmallVec::new()
         };
 
+    // Propagate verified mTLS client identity headers upstream (client-supplied copies are always stripped)
+    if let Some(cert) = client_cert {
+        propagated_headers.push((
+            HeaderName::from_static("x-client-cert-subject"),
+            cert.subject_header.clone(),
+        ));
+        if let Some(san_hdr) = &cert.san_header {
+            propagated_headers.push((
+                HeaderName::from_static("x-client-cert-san"),
+                san_hdr.clone(),
+            ));
+        }
+    }
+
     // Always propagate correlation Request ID to backends
     propagated_headers.push((req_id_header.clone(), request_id_val.clone()));
 
     // 5. Filtered query string & cache key
-    // Bypass cache when endpoint has auth (prevent cross-user leaks) or wildcard input_headers "*"
-    // (prevent unbounded cache cardinality via User-Agent, Cookie, or arbitrary headers).
+    // Bypass cache when endpoint has auth or a verified client cert (prevent cross-identity leaks)
+    // or wildcard input_headers "*" (prevent unbounded cache cardinality).
     let filtered_query = endpoint.input_query_strings.filter_query(parts.uri.query());
     let is_cacheable = endpoint.cache.is_some()
         && endpoint.auth.is_none()
+        && client_cert.is_none()
         && !matches!(endpoint.input_headers, HeaderFilter::All)
         && client_upgrade.is_none()
         && (parts.method == Method::GET || parts.method == Method::HEAD);

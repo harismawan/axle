@@ -1,11 +1,11 @@
 use super::{
     AuthConfig, BackendConfig, BackendTlsConfig, CircuitBreakerConfig, CompressionConfig,
     ConfigError, DiscoveryConfig, EndpointConfig, ErrorStrategy, GatewayConfig, HealthCheckConfig,
-    OutlierDetectionConfig, OutputEncoding, RateLimitConfig, RateLimitStrategy, ServerConfig,
-    TracingConfig,
+    IntrospectionAuthConfig, IntrospectionClientAuth, OutlierDetectionConfig, OutputEncoding,
+    RateLimitConfig, RateLimitStrategy, ServerConfig, TracingConfig,
 };
 use crate::metrics::{BackendMetrics, EndpointMetrics, Metrics};
-use crate::middleware::auth::{CompiledAuth, JwksCache};
+use crate::middleware::auth::{CompiledAuth, CompiledAuthorization, IntrospectionCache, JwksCache};
 use crate::middleware::cache::{GlobalCacheBudget, ResponseCache};
 use crate::middleware::circuit_breaker::CircuitBreaker;
 use crate::middleware::compression::CompiledCompression;
@@ -808,6 +808,7 @@ pub struct CompiledEndpoint {
     pub cache: Option<Arc<ResponseCache>>,
     pub rate_limit: Option<Arc<RateLimiter>>,
     pub auth: Option<Arc<CompiledAuth>>,
+    pub authorization: Option<CompiledAuthorization>,
     pub backends: Vec<CompiledBackend>,
     pub metrics: Arc<EndpointMetrics>,
     catch_all_params: HashSet<String>,
@@ -1002,6 +1003,38 @@ struct JwksCacheKey {
     refresh_interval: Duration,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct IntrospectionCacheKey {
+    url: String,
+    client_id: String,
+    client_secret_hash: [u8; 32],
+    client_auth: IntrospectionClientAuth,
+    token_type_hint: Option<String>,
+    cache_ttl: Duration,
+    cache_max_entries: usize,
+    negative_cache_ttl: Duration,
+    cb_max_errors: Option<u32>,
+    cb_timeout: Option<Duration>,
+}
+
+impl IntrospectionCacheKey {
+    fn from_cfg(cfg: &IntrospectionAuthConfig) -> Self {
+        use sha2::{Digest, Sha256};
+        Self {
+            url: cfg.url.clone(),
+            client_id: cfg.client_id.clone(),
+            client_secret_hash: Sha256::digest(cfg.client_secret.as_bytes()).into(),
+            client_auth: cfg.client_auth,
+            token_type_hint: cfg.token_type_hint.clone(),
+            cache_ttl: cfg.cache_ttl,
+            cache_max_entries: cfg.cache_max_entries,
+            negative_cache_ttl: cfg.negative_cache_ttl,
+            cb_max_errors: cfg.circuit_breaker.as_ref().map(|c| c.max_errors),
+            cb_timeout: cfg.circuit_breaker.as_ref().map(|c| c.timeout),
+        }
+    }
+}
+
 /// Full effective endpoint fingerprint guarding response cache reuse so a stale cached
 /// response can never be served under a changed backend, transform, filter, auth, or budget.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1171,6 +1204,27 @@ fn canonical_auth_fingerprint(auth: Option<&AuthConfig>) -> String {
             claims
         ));
     }
+    if let Some(intro) = &a.introspection {
+        use sha2::{Digest, Sha256};
+        let claims: BTreeMap<&String, &String> = intro.propagate_claims.iter().collect();
+        let secret_hash: [u8; 32] = Sha256::digest(intro.client_secret.as_bytes()).into();
+        parts.push(format!(
+            "intro:{}:{}:{:x?}:{:?}:{:?}:{}:{:?}",
+            intro.url,
+            intro.client_id,
+            secret_hash,
+            intro.client_auth,
+            intro.token_type_hint,
+            intro.header.to_ascii_lowercase(),
+            claims
+        ));
+    }
+    if let Some(mtls) = &a.mtls {
+        parts.push(format!(
+            "mtls:{}:{:?}:{:?}",
+            mtls.required, mtls.allowed_subjects, mtls.allowed_sans
+        ));
+    }
     parts.join("|")
 }
 
@@ -1237,6 +1291,7 @@ pub struct ReloadStateRegistry {
     circuit_breakers:
         HashMap<(String, String, usize), (CircuitBreakerFingerprint, Arc<CircuitBreaker>)>,
     jwks_caches: HashMap<JwksCacheKey, Arc<JwksCache>>,
+    introspection_caches: HashMap<IntrospectionCacheKey, Arc<IntrospectionCache>>,
     health_pools: HashMap<(String, String, usize), (HealthPoolFingerprint, Arc<HostHealthPool>)>,
     global_cache_budget: Option<(usize, Arc<GlobalCacheBudget>)>,
     response_caches: HashMap<(String, String), (EndpointCacheFingerprint, Arc<ResponseCache>)>,
@@ -1299,14 +1354,30 @@ impl CompiledEndpoint {
 
         let auth = match &cfg.auth {
             Some(a) if a.disabled => None,
-            Some(a) => Some(Arc::new(CompiledAuth::compile_with_jwks(
-                a,
-                &mut |url, interval| {
-                    get_or_create_jwks_cache(url, interval, prev_state, next_state, resets)
-                },
-            )?)),
+            Some(a) => {
+                let jwks = a.jwt.as_ref().and_then(|j| {
+                    j.jwks_url.as_deref().map(|url| {
+                        get_or_create_jwks_cache(
+                            url,
+                            j.jwks_refresh_interval,
+                            prev_state,
+                            next_state,
+                            resets,
+                        )
+                    })
+                });
+                let intro = a.introspection.as_ref().map(|ic| {
+                    get_or_create_introspection_cache(ic, prev_state, next_state, resets)
+                });
+                Some(Arc::new(CompiledAuth::compile_with_caches(a, jwks, intro)?))
+            }
             None => defaults.auth.cloned(),
         };
+
+        let authorization = cfg
+            .authorization
+            .as_ref()
+            .map(CompiledAuthorization::compile);
 
         let input_headers = match &cfg.input_headers {
             Some(list) => HeaderFilter::compile(list)?,
@@ -1408,6 +1479,7 @@ impl CompiledEndpoint {
             cache,
             rate_limit,
             auth,
+            authorization,
             backends,
             metrics,
             catch_all_params,
@@ -1438,6 +1510,34 @@ fn get_or_create_jwks_cache(
         Arc::new(JwksCache::new(url.to_string(), refresh_interval))
     };
     next_state.jwks_caches.insert(key, Arc::clone(&cache));
+    cache
+}
+
+fn get_or_create_introspection_cache(
+    cfg: &IntrospectionAuthConfig,
+    prev_state: Option<&ReloadStateRegistry>,
+    next_state: &mut ReloadStateRegistry,
+    resets: &mut Vec<String>,
+) -> Arc<IntrospectionCache> {
+    let key = IntrospectionCacheKey::from_cfg(cfg);
+    if let Some(existing) = next_state.introspection_caches.get(&key) {
+        return Arc::clone(existing);
+    }
+    let cache = if let Some(prev_cache) = prev_state.and_then(|p| p.introspection_caches.get(&key))
+    {
+        Arc::clone(prev_cache)
+    } else {
+        if prev_state.is_some() {
+            resets.push(format!("introspection_cache({})", cfg.url));
+        }
+        Arc::new(IntrospectionCache::new(
+            cfg.cache_max_entries,
+            cfg.circuit_breaker.as_ref(),
+        ))
+    };
+    next_state
+        .introspection_caches
+        .insert(key, Arc::clone(&cache));
     cache
 }
 
@@ -1508,18 +1608,23 @@ impl CompiledGateway {
         };
 
         let global_auth = match &cfg.auth {
-            Some(a) if !a.disabled => Some(Arc::new(CompiledAuth::compile_with_jwks(
-                a,
-                &mut |url, interval| {
-                    get_or_create_jwks_cache(
-                        url,
-                        interval,
-                        prev_state,
-                        &mut next_state,
-                        &mut resets,
-                    )
-                },
-            )?)),
+            Some(a) if !a.disabled => {
+                let jwks = a.jwt.as_ref().and_then(|j| {
+                    j.jwks_url.as_deref().map(|url| {
+                        get_or_create_jwks_cache(
+                            url,
+                            j.jwks_refresh_interval,
+                            prev_state,
+                            &mut next_state,
+                            &mut resets,
+                        )
+                    })
+                });
+                let intro = a.introspection.as_ref().map(|ic| {
+                    get_or_create_introspection_cache(ic, prev_state, &mut next_state, &mut resets)
+                });
+                Some(Arc::new(CompiledAuth::compile_with_caches(a, jwks, intro)?))
+            }
             _ => None,
         };
 

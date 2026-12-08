@@ -420,11 +420,17 @@ pub fn parse_connection_headers(headers: &HeaderMap) -> SmallVec<[HeaderName; 4]
     nominated
 }
 
-/// Client-supplied proxy forwarding headers that must never be forwarded verbatim upstream.
+/// Client-supplied proxy forwarding and gateway identity headers that must never be forwarded verbatim upstream.
 #[inline]
 pub fn is_forwarding_header(name: &str) -> bool {
     matches!(
         name,
-        "x-forwarded-for" | "x-forwarded-proto" | "x-forwarded-host" | "x-real-ip" | "forwarded"
+        "x-forwarded-for"
+            | "x-forwarded-proto"
+            | "x-forwarded-host"
+            | "x-real-ip"
+            | "forwarded"
+            | "x-client-cert-subject"
+            | "x-client-cert-san"
     )
 }
