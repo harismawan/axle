@@ -372,15 +372,15 @@ impl ClusterConfig {
 }
 
 /// Redis connection settings for cluster mode
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
 pub struct ClusterRedisConfig {
-    /// Redis connection URI (`redis://` or `rediss://`)
+    /// Redis connection URI (`redis://` or `rediss://`; userinfo redacted from Debug output)
     #[serde(default)]
     pub url: String,
     /// Optional Redis ACL username (empty strings deserialize to `None`)
     #[serde(default, deserialize_with = "deserialize_non_empty_string")]
     pub username: Option<String>,
-    /// Optional Redis password (empty strings deserialize to `None`)
+    /// Optional Redis password (empty strings deserialize to `None`; redacted from Debug output)
     #[serde(default, deserialize_with = "deserialize_non_empty_string")]
     pub password: Option<String>,
     /// Key namespace prefix allowing multiple gateways to share one Redis (default: "axle:")
@@ -392,6 +392,35 @@ pub struct ClusterRedisConfig {
     /// Number of multiplexed Redis connections / pool size (default: 8)
     #[serde(default = "default_cluster_redis_pool_size")]
     pub pool_size: usize,
+}
+
+impl std::fmt::Debug for ClusterRedisConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClusterRedisConfig")
+            .field("url", &redact_url_userinfo(&self.url))
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("key_prefix", &self.key_prefix)
+            .field("timeout", &self.timeout)
+            .field("pool_size", &self.pool_size)
+            .finish()
+    }
+}
+
+/// Redact any `userinfo@` segment in a URI authority so embedded credentials are
+/// never exposed in logs, validation errors, or `Debug` output.
+pub(crate) fn redact_url_userinfo(url: &str) -> std::borrow::Cow<'_, str> {
+    let (prefix, rest) = match url.find("://") {
+        Some(idx) => (&url[..idx + 3], &url[idx + 3..]),
+        None => ("", url),
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if let Some(at_idx) = authority.rfind('@') {
+        std::borrow::Cow::Owned(format!("{prefix}[REDACTED]{}", &rest[at_idx..]))
+    } else {
+        std::borrow::Cow::Borrowed(url)
+    }
 }
 
 impl Default for ClusterRedisConfig {

@@ -710,14 +710,14 @@ fn validate_cluster(cluster: &ClusterConfig, errors: &mut Vec<String>) {
     if !(url.starts_with("redis://") || url.starts_with("rediss://")) {
         errors.push(format!(
             "cluster.redis.url '{}' must start with redis:// or rediss://",
-            cluster.redis.url
+            super::redact_url_userinfo(&cluster.redis.url)
         ));
     } else {
         match url.parse::<Uri>() {
             Ok(uri) if uri.authority().is_some() && uri.host().is_some() => {}
             _ => errors.push(format!(
                 "cluster.redis.url '{}' is not a valid Redis URI",
-                cluster.redis.url
+                super::redact_url_userinfo(&cluster.redis.url)
             )),
         }
     }
@@ -1941,5 +1941,98 @@ endpoints:
             rl.cluster_mode,
             Some(crate::config::ClusterRateLimitMode::Batched)
         );
+    }
+
+    #[test]
+    fn cluster_validation_error_redacts_url_credentials() {
+        let yaml_bad_scheme = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+cluster:
+  enabled: true
+  redis:
+    url: "http://user:s3cret@host"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_bad_scheme)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cluster.redis.url"), "got: {err}");
+        assert!(!err.contains("s3cret"), "error leaked credential: {err}");
+
+        let yaml_malformed_uri = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+cluster:
+  enabled: true
+  redis:
+    url: "redis://:s3cret@bad host:6379"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_malformed_uri)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cluster.redis.url"), "got: {err}");
+        assert!(!err.contains("s3cret"), "error leaked credential: {err}");
+
+        let yaml_missing_host = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+cluster:
+  enabled: true
+  redis:
+    url: "redis://user:s3cret@"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_missing_host)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cluster.redis.url"), "got: {err}");
+        assert!(!err.contains("s3cret"), "error leaked credential: {err}");
+    }
+
+    #[test]
+    fn cluster_redis_config_debug_redacts_secrets() {
+        let cfg = crate::config::ClusterRedisConfig {
+            url: "redis://u:pw2@h:6379".to_string(),
+            username: Some("u".to_string()),
+            password: Some("s3cret".to_string()),
+            ..Default::default()
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("s3cret"), "Debug leaked password: {dbg}");
+        assert!(!dbg.contains("pw2"), "Debug leaked url userinfo: {dbg}");
+        assert!(
+            dbg.contains("[REDACTED]"),
+            "Debug should show [REDACTED]: {dbg}"
+        );
+        assert!(dbg.contains("h:6379"), "Debug should keep host:port: {dbg}");
+
+        let cfg_plain = crate::config::ClusterRedisConfig {
+            url: "redis://127.0.0.1:6379".to_string(),
+            password: None,
+            ..Default::default()
+        };
+        let dbg_plain = format!("{cfg_plain:?}");
+        assert!(
+            dbg_plain.contains("redis://127.0.0.1:6379"),
+            "got: {dbg_plain}"
+        );
+        assert!(dbg_plain.contains("password: None"), "got: {dbg_plain}");
     }
 }
