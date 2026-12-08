@@ -441,6 +441,13 @@ impl RateLimiter {
         }
     }
 
+    /// Clear any unreported batched admission counts and dirty-bucket pins.
+    /// Called when a carried-over limiter transitions out of `batched` mode on SIGHUP reload
+    /// so stale per-IP buckets are no longer pinned from eviction.
+    pub fn clear_unreported(&self) {
+        self.drain_unreported(&mut |_, _| {});
+    }
+
     /// Advance the local bucket TAT forward only: `tat = max(tat, now + debt)`.
     pub fn apply_shared_debt(&self, ip: Option<IpAddr>, debt: Duration) {
         if debt.is_zero() {
@@ -861,5 +868,36 @@ mod tests {
         let mut second = Vec::new();
         rl.drain_unreported(&mut |ip, count| second.push((ip, count)));
         assert_eq!(second, vec![(Some(ip_a), 1)]);
+    }
+
+    #[test]
+    fn clear_unreported_unpins_dirty_ip_buckets_for_sweep() {
+        let rl = RateLimiter::from_config_with_limits(
+            &ip_cfg(10.0, 2),
+            2,
+            10,
+            Duration::from_millis(25),
+            OVERFLOW_WARN_INTERVAL_MS,
+        );
+        let ip_a: IpAddr = "10.2.0.1".parse().unwrap();
+        let ip_b: IpAddr = "10.2.0.2".parse().unwrap();
+        let ip_c: IpAddr = "10.2.0.3".parse().unwrap();
+
+        // Mark both buckets dirty via batched admission
+        assert!(rl.check_and_count(ip_a, 10).0);
+        assert!(rl.check_and_count(ip_b, 10).0);
+        assert_eq!(rl.bucket_count(), 2);
+
+        // Even past stale_after, dirty buckets stay pinned during sweep
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(rl.check(ip_c)); // triggers sweep; a & b remain pinned so c uses overflow
+        assert_eq!(rl.bucket_count(), 2);
+        assert_eq!(rl.overflow_warn_count(), 1);
+
+        // Clearing unreported counts unpins a & b so the next sweep evicts them and tracks c
+        rl.clear_unreported();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(rl.check(ip_c));
+        assert_eq!(rl.bucket_count(), 1);
     }
 }

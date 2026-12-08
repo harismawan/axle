@@ -54,7 +54,10 @@ pub struct ClusterRateLimiter {
 }
 
 impl ClusterRateLimiter {
-    pub fn new(
+    /// Construct a `ClusterRateLimiter` without registering it on `handle` for batched settling.
+    /// Used during side-effect-free config compilation; `CompiledGateway::activate_cluster` registers
+    /// batched limiters once reload succeeds.
+    pub(crate) fn new_unregistered(
         local: Arc<RateLimiter>,
         handle: &Arc<ClusterHandle>,
         scope_id: String,
@@ -80,7 +83,7 @@ impl ClusterRateLimiter {
         let global_key = handle.store.key("rl", &scope_id, "");
         let overflow_key = handle.store.key("rl", &scope_id, ":overflow");
 
-        let limiter = Arc::new(Self {
+        Arc::new(Self {
             local,
             store: Arc::clone(&handle.store),
             metrics: Arc::clone(&handle.metrics),
@@ -95,12 +98,20 @@ impl ClusterRateLimiter {
             mode,
             max_batch: handle.cfg.rate_limit.max_batch.max(1),
             settle_notify: handle.settle_notify(),
-        });
+        })
+    }
 
+    pub fn new(
+        local: Arc<RateLimiter>,
+        handle: &Arc<ClusterHandle>,
+        scope_id: String,
+        cfg: &RateLimitConfig,
+        mode: ClusterRateLimitMode,
+    ) -> Arc<Self> {
+        let limiter = Self::new_unregistered(local, handle, scope_id, cfg, mode);
         if mode == ClusterRateLimitMode::Batched {
             handle.register_batched(&limiter);
         }
-
         limiter
     }
 

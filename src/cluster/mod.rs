@@ -40,33 +40,20 @@ pub struct ClusterHandle {
     batched_limiters: Arc<Mutex<Vec<Weak<ClusterRateLimiter>>>>,
     settle_notify: Arc<Notify>,
     settle_started: AtomicBool,
+    pending_event_rx: Mutex<Option<tokio::sync::mpsc::Receiver<events::ClusterEvent>>>,
+    started: AtomicBool,
     bg_tasks: Mutex<BackgroundTaskGuard>,
 }
 
 impl ClusterHandle {
-    /// Construct the cluster store and start background connectivity tracking without blocking startup.
-    pub fn start(cfg: &ClusterConfig, metrics: Arc<Metrics>) -> Result<Arc<Self>, ConfigError> {
-        let store = RedisStore::new(&cfg.redis, Arc::clone(&metrics))?;
+    /// Prepare a `ClusterHandle` (parse/validate Redis URI and build the client) without
+    /// spawning background tasks, mutating live `Metrics`, or emitting startup logs.
+    /// Call `activate()` once the surrounding configuration reload is committed.
+    pub fn prepare(cfg: &ClusterConfig, metrics: Arc<Metrics>) -> Result<Arc<Self>, ConfigError> {
+        let store = RedisStore::prepare(&cfg.redis, Arc::clone(&metrics))?;
         let raw_id = Uuid::new_v4().as_u128() as u64;
         let instance_id = if raw_id == 0 { 1 } else { raw_id };
         let (events, event_rx) = EventBus::new(Arc::clone(&store), Arc::clone(&metrics));
-
-        let mut guard = BackgroundTaskGuard::new();
-        if tokio::runtime::Handle::try_current().is_ok() {
-            guard.push(spawn_connectivity_task(Arc::clone(&store)));
-            guard.push(events::spawn_publisher_task(
-                Arc::clone(&store),
-                event_rx,
-                instance_id,
-            ));
-            if cfg.circuit_breaker.enabled || cfg.health.enabled {
-                guard.push(events::spawn_subscriber_task(
-                    Arc::clone(&store),
-                    Arc::downgrade(&events),
-                    instance_id,
-                ));
-            }
-        }
 
         Ok(Arc::new(Self {
             cfg: cfg.clone(),
@@ -77,8 +64,46 @@ impl ClusterHandle {
             batched_limiters: Arc::new(Mutex::new(Vec::new())),
             settle_notify: Arc::new(Notify::new()),
             settle_started: AtomicBool::new(false),
-            bg_tasks: Mutex::new(guard),
+            pending_event_rx: Mutex::new(Some(event_rx)),
+            started: AtomicBool::new(false),
+            bg_tasks: Mutex::new(BackgroundTaskGuard::new()),
         }))
+    }
+
+    /// Commit a prepared `ClusterHandle`: activate the store (touching `axle_cluster_redis_up`
+    /// and emitting startup security warnings) and spawn background connectivity/event tasks.
+    /// Idempotent: subsequent calls on an already-activated handle are a no-op.
+    pub fn activate(&self) {
+        if self.started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.store.activate();
+        let event_rx = self.pending_event_rx.lock().take();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let mut guard = self.bg_tasks.lock();
+            guard.push(spawn_connectivity_task(Arc::clone(&self.store)));
+            if let Some(rx) = event_rx {
+                guard.push(events::spawn_publisher_task(
+                    Arc::clone(&self.store),
+                    rx,
+                    self.instance_id,
+                ));
+            }
+            if self.cfg.circuit_breaker.enabled || self.cfg.health.enabled {
+                guard.push(events::spawn_subscriber_task(
+                    Arc::clone(&self.store),
+                    Arc::downgrade(&self.events),
+                    self.instance_id,
+                ));
+            }
+        }
+    }
+
+    /// Construct the cluster store and start background connectivity tracking without blocking startup.
+    pub fn start(cfg: &ClusterConfig, metrics: Arc<Metrics>) -> Result<Arc<Self>, ConfigError> {
+        let handle = Self::prepare(cfg, metrics)?;
+        handle.activate();
+        Ok(handle)
     }
 
     /// Attach a cluster-scoped background task that will be aborted when this handle is dropped.

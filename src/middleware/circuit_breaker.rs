@@ -174,8 +174,8 @@ impl CircuitBreaker {
         self.cluster_sink.store(None);
     }
 
-    #[cfg(test)]
-    pub(crate) fn has_cluster_sink(&self) -> bool {
+    /// Returns `true` if a cluster event sink is currently attached to this breaker.
+    pub fn has_cluster_sink(&self) -> bool {
         self.cluster_sink.load().is_some()
     }
 

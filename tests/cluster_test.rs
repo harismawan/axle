@@ -3799,3 +3799,381 @@ async fn breaker_close_deletes_open_marker() {
     let _ = sa.send(());
     let _ = sc.send(());
 }
+
+#[tokio::test]
+async fn failed_reload_preserves_live_cluster_sinks_registrations_and_redis_up() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+
+    let prefix_a = unique_prefix();
+    let prefix_b = unique_prefix();
+
+    let base_yaml = format!(
+        r#"
+version: 1
+name: failed-reload-cluster-test
+server:
+  listen: "127.0.0.1:0"
+  timeout: "5s"
+cluster:
+  enabled: true
+  redis:
+    url: "{url}"
+    key_prefix: "{prefix_a}"
+    timeout: "500ms"
+endpoints:
+  - path: "/v1/data"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:19001", "http://127.0.0.1:19002"]
+        url_pattern: "/data"
+        health_check:
+          path: "/health"
+          interval: "5s"
+          timeout: "500ms"
+          unhealthy_threshold: 2
+          healthy_threshold: 2
+        outlier_detection:
+          consecutive_failures: 2
+          base_ejection_time: "10s"
+          max_ejection_time: "30s"
+        circuit_breaker:
+          max_errors: 1
+          timeout: "5s"
+"#
+    );
+
+    let cfg_a = GatewayConfig::from_yaml_str(&base_yaml).expect("cfg_a");
+    let state_a = GatewayState::from_config(&cfg_a).expect("state_a");
+    let holder = Arc::new(ArcSwap::from_pointee(state_a));
+    let live_handle = Arc::clone(holder.load().cluster.as_ref().expect("live cluster"));
+    let live_metrics = Arc::clone(&holder.load().metrics);
+    let live_pool = Arc::clone(
+        holder.load().config.endpoints[0].backends[0]
+            .health_pool
+            .as_ref()
+            .expect("live pool"),
+    );
+    let live_cb = Arc::clone(
+        holder.load().config.endpoints[0].backends[0]
+            .circuit_breaker
+            .as_ref()
+            .expect("live cb"),
+    );
+
+    // Wait for connectivity task to mark Redis UP.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !live_metrics.is_cluster_redis_up() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        live_metrics.is_cluster_redis_up(),
+        "initial gateway must report axle_cluster_redis_up == 1"
+    );
+    assert_eq!(live_handle.events.registered_pool_count(), 1);
+    assert_eq!(live_handle.events.registered_breaker_count(), 1);
+
+    // Case 1: Reload changing cluster key_prefix (new ClusterHandle) + duplicate route (Router::build fails).
+    let fail_new_cluster_yaml = format!(
+        r#"
+version: 1
+name: failed-reload-cluster-test
+server:
+  listen: "127.0.0.1:0"
+  timeout: "5s"
+cluster:
+  enabled: true
+  redis:
+    url: "{url}"
+    key_prefix: "{prefix_b}"
+    timeout: "500ms"
+endpoints:
+  - path: "/v1/data"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:19001", "http://127.0.0.1:19002"]
+        url_pattern: "/data"
+        health_check:
+          path: "/health"
+          interval: "5s"
+          timeout: "500ms"
+          unhealthy_threshold: 2
+          healthy_threshold: 2
+        outlier_detection:
+          consecutive_failures: 2
+          base_ejection_time: "10s"
+          max_ejection_time: "30s"
+        circuit_breaker:
+          max_errors: 1
+          timeout: "5s"
+  - path: "/v1/conflict/{{a}}"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:19001"]
+        url_pattern: "/a"
+  - path: "/v1/conflict/{{b}}"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:19001"]
+        url_pattern: "/b"
+"#
+    );
+    let cfg_fail_1 = GatewayConfig::from_yaml_str(&fail_new_cluster_yaml).expect("cfg_fail_1");
+    assert!(
+        reload_state_from_config(&holder, &cfg_fail_1).is_err(),
+        "duplicate route reload must fail"
+    );
+    assert!(
+        live_metrics.is_cluster_redis_up(),
+        "failed reload with new ClusterHandle must not flip live axle_cluster_redis_up to 0"
+    );
+    assert!(live_cb.has_cluster_sink());
+    assert!(live_pool.has_cluster_sink());
+
+    // Case 2: Reload disabling cluster mode + duplicate route -> must NOT detach live sinks.
+    let fail_disable_cluster_yaml = r#"
+version: 1
+name: failed-reload-cluster-test
+server:
+  listen: "127.0.0.1:0"
+  timeout: "5s"
+cluster:
+  enabled: false
+endpoints:
+  - path: "/v1/data"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:19001", "http://127.0.0.1:19002"]
+        url_pattern: "/data"
+        health_check:
+          path: "/health"
+          interval: "5s"
+          timeout: "500ms"
+          unhealthy_threshold: 2
+          healthy_threshold: 2
+        outlier_detection:
+          consecutive_failures: 2
+          base_ejection_time: "10s"
+          max_ejection_time: "30s"
+        circuit_breaker:
+          max_errors: 1
+          timeout: "5s"
+  - path: "/v1/conflict/{a}"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:19001"]
+        url_pattern: "/a"
+  - path: "/v1/conflict/{b}"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:19001"]
+        url_pattern: "/b"
+"#;
+    let cfg_fail_2 = GatewayConfig::from_yaml_str(fail_disable_cluster_yaml).expect("cfg_fail_2");
+    assert!(reload_state_from_config(&holder, &cfg_fail_2).is_err());
+    assert!(
+        live_cb.has_cluster_sink(),
+        "failed cluster-off reload must not detach live breaker sink"
+    );
+    assert!(
+        live_pool.has_cluster_sink(),
+        "failed cluster-off reload must not detach live pool sink"
+    );
+    assert!(live_metrics.is_cluster_redis_up());
+
+    // Case 3: Reload reusing ClusterHandle, recreating HostHealthPool (changed health_check.interval)
+    // with the same cluster_health_pool_id, plus duplicate route -> must NOT overwrite EventBus::pools
+    // with a Weak to the discarded pool.
+    let fail_recreate_pool_yaml = format!(
+        r#"
+version: 1
+name: failed-reload-cluster-test
+server:
+  listen: "127.0.0.1:0"
+  timeout: "5s"
+cluster:
+  enabled: true
+  redis:
+    url: "{url}"
+    key_prefix: "{prefix_a}"
+    timeout: "500ms"
+endpoints:
+  - path: "/v1/data"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:19001", "http://127.0.0.1:19002"]
+        url_pattern: "/data"
+        health_check:
+          path: "/health"
+          interval: "10s"
+          timeout: "500ms"
+          unhealthy_threshold: 2
+          healthy_threshold: 2
+        outlier_detection:
+          consecutive_failures: 2
+          base_ejection_time: "10s"
+          max_ejection_time: "30s"
+        circuit_breaker:
+          max_errors: 1
+          timeout: "5s"
+  - path: "/v1/conflict/{{a}}"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:19001"]
+        url_pattern: "/a"
+  - path: "/v1/conflict/{{b}}"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:19001"]
+        url_pattern: "/b"
+"#
+    );
+    let cfg_fail_3 = GatewayConfig::from_yaml_str(&fail_recreate_pool_yaml).expect("cfg_fail_3");
+    assert!(reload_state_from_config(&holder, &cfg_fail_3).is_err());
+    assert_eq!(
+        live_handle.events.registered_pool_count(),
+        1,
+        "failed reload recreating a pool must not overwrite live EventBus pool registration with a dropped Weak"
+    );
+    assert_eq!(
+        live_handle.events.registered_breaker_count(),
+        1,
+        "failed reload must leave live EventBus breaker registration intact"
+    );
+
+    // Verify outbound emission from the live breaker still reaches the live EventBus (not a dead Weak).
+    let mut sub = live_handle.store.subscribe().await.expect("subscribe");
+    live_cb.record_failure();
+    assert!(live_cb.is_open());
+    let msg = tokio::time::timeout(Duration::from_secs(1), sub.next())
+        .await
+        .expect("live breaker must still emit CbOpen to live EventBus after failed reloads")
+        .expect("pubsub message");
+    let text = String::from_utf8_lossy(&msg);
+    assert!(
+        text.contains("\"cb_open\""),
+        "expected cb_open on live channel, got: {text}"
+    );
+}
+
+#[tokio::test]
+async fn reload_batched_to_exact_or_off_clears_dirty_ip_buckets() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+
+    let prefix = unique_prefix();
+    let make_yaml = |cluster_block: &str| {
+        format!(
+            r#"
+version: 1
+name: reload-batched-clear-test
+server:
+  listen: "127.0.0.1:0"
+{cluster_block}
+endpoints:
+  - path: "/v1/rl"
+    method: "GET"
+    rate_limit:
+      per_second: 10
+      burst: 10
+      strategy: "ip"
+    backends:
+      - hosts: ["http://127.0.0.1:19001"]
+        url_pattern: "/rl"
+"#
+        )
+    };
+
+    let batched_cluster = format!(
+        r#"cluster:
+  enabled: true
+  redis:
+    url: "{url}"
+    key_prefix: "{prefix}"
+    timeout: "500ms"
+  rate_limit:
+    enabled: true
+    mode: "batched"
+    max_batch: 16
+    settle_interval: "60s""#
+    );
+    let exact_cluster = format!(
+        r#"cluster:
+  enabled: true
+  redis:
+    url: "{url}"
+    key_prefix: "{prefix}"
+    timeout: "500ms"
+  rate_limit:
+    enabled: true
+    mode: "exact""#
+    );
+    let off_cluster = "cluster:\n  enabled: false";
+
+    let cfg_batched = GatewayConfig::from_yaml_str(&make_yaml(&batched_cluster)).unwrap();
+    let state = GatewayState::from_config(&cfg_batched).unwrap();
+    let holder = Arc::new(ArcSwap::from_pointee(state));
+
+    let ip: std::net::IpAddr = "198.51.100.10".parse().unwrap();
+    let rl_batched = holder.load().config.endpoints[0]
+        .rate_limit
+        .clone()
+        .expect("batched rl");
+    let local_before = Arc::clone(rl_batched.local());
+    match &rl_batched {
+        axle::middleware::rate_limit::EffectiveRateLimiter::Cluster(c) => {
+            assert!(c.check(ip).await);
+        }
+        _ => panic!("expected cluster batched limiter"),
+    }
+
+    // Reload batched -> exact: reuses local RateLimiter and clears unreported/dirty state.
+    let cfg_exact = GatewayConfig::from_yaml_str(&make_yaml(&exact_cluster)).unwrap();
+    reload_state_from_config(&holder, &cfg_exact).expect("reload to exact");
+    let rl_exact = holder.load().config.endpoints[0]
+        .rate_limit
+        .clone()
+        .expect("exact rl");
+    assert!(Arc::ptr_eq(&local_before, rl_exact.local()));
+
+    let mut leftover = Vec::new();
+    rl_exact
+        .local()
+        .drain_unreported(&mut |reported_ip, count| leftover.push((reported_ip, count)));
+    assert!(
+        leftover.is_empty(),
+        "reloading batched -> exact must clear unreported/dirty per-IP buckets, got {leftover:?}"
+    );
+
+    // Reload exact -> batched -> dirty again -> cluster off: must also clear unreported/dirty state.
+    reload_state_from_config(&holder, &cfg_batched).expect("reload back to batched");
+    let rl_batched2 = holder.load().config.endpoints[0]
+        .rate_limit
+        .clone()
+        .expect("batched2 rl");
+    match &rl_batched2 {
+        axle::middleware::rate_limit::EffectiveRateLimiter::Cluster(c) => {
+            assert!(c.check(ip).await);
+        }
+        _ => panic!("expected cluster batched limiter"),
+    }
+
+    let cfg_off = GatewayConfig::from_yaml_str(&make_yaml(off_cluster)).unwrap();
+    reload_state_from_config(&holder, &cfg_off).expect("reload to cluster off");
+    let rl_off = holder.load().config.endpoints[0]
+        .rate_limit
+        .clone()
+        .expect("local rl");
+    assert!(Arc::ptr_eq(&local_before, rl_off.local()));
+
+    let mut leftover_off = Vec::new();
+    rl_off
+        .local()
+        .drain_unreported(&mut |reported_ip, count| leftover_off.push((reported_ip, count)));
+    assert!(
+        leftover_off.is_empty(),
+        "reloading batched -> cluster-off must clear unreported/dirty per-IP buckets, got {leftover_off:?}"
+    );
+}

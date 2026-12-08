@@ -202,21 +202,21 @@ impl GatewayState {
         spawn_bg: bool,
     ) -> Result<Self, ConfigError> {
         let active_cluster_cfg = cfg.cluster.as_ref().filter(|c| c.active());
-        let (cluster, cluster_reset) = if spawn_bg {
+        let (cluster, cluster_reset, is_new_cluster) = if spawn_bg {
             match active_cluster_cfg {
                 Some(new_cluster_cfg) => match prev.and_then(|p| p.cluster.as_ref()) {
                     Some(prev_cluster) if prev_cluster.cfg == *new_cluster_cfg => {
-                        (Some(Arc::clone(prev_cluster)), false)
+                        (Some(Arc::clone(prev_cluster)), false, false)
                     }
                     _ => {
-                        let handle = ClusterHandle::start(new_cluster_cfg, Arc::clone(&metrics))?;
-                        (Some(handle), prev.is_some())
+                        let handle = ClusterHandle::prepare(new_cluster_cfg, Arc::clone(&metrics))?;
+                        (Some(handle), prev.is_some(), true)
                     }
                 },
-                None => (None, prev.is_some_and(|p| p.cluster.is_some())),
+                None => (None, prev.is_some_and(|p| p.cluster.is_some()), false),
             }
         } else {
-            (None, false)
+            (None, false, false)
         };
 
         let (compiled, mut resets) = CompiledGateway::compile_with_carryover(
@@ -229,6 +229,17 @@ impl GatewayState {
             resets.push("cluster".to_string());
         }
         let router = Router::build(&compiled.endpoints)?;
+
+        // Point of no return: all fallible config/router steps have succeeded.
+        // Activate any newly prepared ClusterHandle and commit cluster sinks / registrations.
+        if is_new_cluster {
+            if let Some(handle) = &cluster {
+                handle.activate();
+            }
+        }
+        if spawn_bg {
+            compiled.activate_cluster(cluster.as_ref());
+        }
 
         let pool_fingerprint = PoolConfigFingerprint::from_server(&compiled.server);
         let (client, h2_client, default_pools_reused) = match prev {

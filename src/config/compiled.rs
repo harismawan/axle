@@ -454,6 +454,9 @@ pub struct CompiledBackend {
     pub health_pool: Option<Arc<HostHealthPool>>,
     /// Optional DNS discovery config (when set, `health_pool` is populated by background DNS refreshes).
     pub discovery: Option<DiscoveryConfig>,
+    /// Precomputed cluster IDs for deferred sink attachment / EventBus registration after reload commit.
+    cluster_health_pool_id: Option<String>,
+    cluster_cb_id: Option<String>,
     /// Per-endpoint+backend sharded upstream call latency histogram.
     pub metrics: Arc<BackendMetrics>,
 }
@@ -607,7 +610,7 @@ impl CompiledBackend {
             HostOverride::Default
         };
 
-        let health_pool = if cfg.health_check.is_some()
+        let (health_pool, cluster_health_pool_id) = if cfg.health_check.is_some()
             || cfg.outlier_detection.is_some()
             || cfg.discovery.is_some()
         {
@@ -640,68 +643,59 @@ impl CompiledBackend {
                     ))
                 }
             };
-            if let Some(handle) = cluster.filter(|h| h.cfg.health.enabled) {
-                let cluster_pool_id = cluster_health_pool_id(
+            let cluster_pool_id = cluster.filter(|h| h.cfg.health.enabled).map(|_| {
+                cluster_health_pool_id(
                     ep_method,
                     ep_path,
                     backend_idx,
                     &hosts,
                     cfg.discovery.as_ref(),
-                );
-                pool.attach_cluster(
-                    &handle.events,
-                    cluster_pool_id.clone(),
-                    handle.cfg.health.max_remote_ejection_percent,
-                );
-                handle.events.register_pool(cluster_pool_id, &pool);
-            } else {
-                pool.detach_cluster();
-            }
+                )
+            });
             next_state
                 .health_pools
                 .insert(pool_id, (fp, Arc::clone(&pool)));
-            Some(pool)
+            (Some(pool), cluster_pool_id)
         } else {
-            None
+            (None, None)
         };
 
-        let circuit_breaker = cfg.circuit_breaker.as_ref().map(|cb_cfg| {
-            let cb_id = (ep_method.to_string(), ep_path.to_string(), backend_idx);
-            let fp = CircuitBreakerFingerprint::from_backend(&hosts, cfg, cb_cfg);
-            let reused = prev_state
-                .and_then(|p| p.circuit_breakers.get(&cb_id))
-                .filter(|(prev_fp, _)| *prev_fp == fp)
-                .map(|(_, cb)| Arc::clone(cb));
-            let cb = match reused {
-                Some(cb) => cb,
-                None => {
-                    if prev_state.is_some() {
-                        resets.push(format!(
-                            "endpoint {ep_method} {ep_path} backend[{backend_idx}] circuit_breaker"
-                        ));
+        let (circuit_breaker, cluster_cb_id) = match cfg.circuit_breaker.as_ref() {
+            Some(cb_cfg) => {
+                let cb_id = (ep_method.to_string(), ep_path.to_string(), backend_idx);
+                let fp = CircuitBreakerFingerprint::from_backend(&hosts, cfg, cb_cfg);
+                let reused = prev_state
+                    .and_then(|p| p.circuit_breakers.get(&cb_id))
+                    .filter(|(prev_fp, _)| *prev_fp == fp)
+                    .map(|(_, cb)| Arc::clone(cb));
+                let cb = match reused {
+                    Some(cb) => cb,
+                    None => {
+                        if prev_state.is_some() {
+                            resets.push(format!(
+                                "endpoint {ep_method} {ep_path} backend[{backend_idx}] circuit_breaker"
+                            ));
+                        }
+                        Arc::new(CircuitBreaker::from_config(cb_cfg))
                     }
-                    Arc::new(CircuitBreaker::from_config(cb_cfg))
-                }
-            };
-            if let Some(handle) = cluster.filter(|h| h.cfg.circuit_breaker.enabled) {
-                let idx_bytes = (backend_idx as u64).to_be_bytes();
-                let fp_debug = format!("{fp:?}");
-                let cluster_cb_id = crate::cluster::id_hash(&[
-                    ep_method.as_bytes(),
-                    ep_path.as_bytes(),
-                    &idx_bytes,
-                    fp_debug.as_bytes(),
-                ]);
-                cb.attach_cluster(&handle.events, cluster_cb_id.clone());
-                handle.events.register_breaker(cluster_cb_id, &cb);
-            } else {
-                cb.detach_cluster();
+                };
+                let cluster_cb_id = cluster.filter(|h| h.cfg.circuit_breaker.enabled).map(|_| {
+                    let idx_bytes = (backend_idx as u64).to_be_bytes();
+                    let fp_debug = format!("{fp:?}");
+                    crate::cluster::id_hash(&[
+                        ep_method.as_bytes(),
+                        ep_path.as_bytes(),
+                        &idx_bytes,
+                        fp_debug.as_bytes(),
+                    ])
+                });
+                next_state
+                    .circuit_breakers
+                    .insert(cb_id, (fp, Arc::clone(&cb)));
+                (Some(cb), cluster_cb_id)
             }
-            next_state
-                .circuit_breakers
-                .insert(cb_id, (fp, Arc::clone(&cb)));
-            cb
-        });
+            None => (None, None),
+        };
 
         Ok(Self {
             hosts,
@@ -728,6 +722,8 @@ impl CompiledBackend {
             host_override,
             health_pool,
             discovery: cfg.discovery.clone(),
+            cluster_health_pool_id,
+            cluster_cb_id,
             metrics: registry.register_backend(ep_method, ep_path, backend_idx),
         })
     }
@@ -1676,7 +1672,7 @@ fn wrap_rate_limit(
         if handle.cfg.rate_limit.enabled {
             let mode = cfg.cluster_mode.unwrap_or(handle.cfg.rate_limit.mode);
             let scope_id = cluster_rate_limit::scope_id(method, path, cfg);
-            return EffectiveRateLimiter::Cluster(ClusterRateLimiter::new(
+            return EffectiveRateLimiter::Cluster(ClusterRateLimiter::new_unregistered(
                 local, handle, scope_id, cfg, mode,
             ));
         }
@@ -1856,6 +1852,67 @@ impl CompiledGateway {
             resets,
         ))
     }
+
+    /// Commit cluster wiring for a compiled gateway after all fallible compilation and router
+    /// construction steps have succeeded.
+    ///
+    /// Attaches/detaches circuit-breaker and health-pool event sinks, updates `EventBus`
+    /// registrations, registers batched rate limiters on the settle loop, and clears stale
+    /// unreported/dirty counters on carried-over limiters switched to `Local` or `Exact` mode.
+    pub fn activate_cluster(&self, cluster: Option<&Arc<ClusterHandle>>) {
+        let activate_rl = |rl: &EffectiveRateLimiter| match rl {
+            EffectiveRateLimiter::Cluster(crl) => {
+                if crl.mode() == crate::config::ClusterRateLimitMode::Batched {
+                    if let Some(handle) = cluster {
+                        handle.register_batched(crl);
+                    }
+                } else {
+                    crl.local().clear_unreported();
+                }
+            }
+            EffectiveRateLimiter::Local(local) => {
+                local.clear_unreported();
+            }
+        };
+
+        if let Some(rl) = &self.global_rate_limit {
+            activate_rl(rl);
+        }
+
+        for ep in &self.endpoints {
+            if let Some(rl) = &ep.rate_limit {
+                activate_rl(rl);
+            }
+            for backend in &ep.backends {
+                if let Some(pool) = &backend.health_pool {
+                    if let (Some(handle), Some(pool_id)) = (
+                        cluster.filter(|h| h.cfg.health.enabled),
+                        &backend.cluster_health_pool_id,
+                    ) {
+                        pool.attach_cluster(
+                            &handle.events,
+                            pool_id.clone(),
+                            handle.cfg.health.max_remote_ejection_percent,
+                        );
+                        handle.events.register_pool(pool_id.clone(), pool);
+                    } else {
+                        pool.detach_cluster();
+                    }
+                }
+                if let Some(cb) = &backend.circuit_breaker {
+                    if let (Some(handle), Some(cb_id)) = (
+                        cluster.filter(|h| h.cfg.circuit_breaker.enabled),
+                        &backend.cluster_cb_id,
+                    ) {
+                        cb.attach_cluster(&handle.events, cb_id.clone());
+                        handle.events.register_breaker(cb_id.clone(), cb);
+                    } else {
+                        cb.detach_cluster();
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2013,10 +2070,19 @@ endpoints:
         let b1 = &compiled1.endpoints[0].backends[0];
         let pool1 = b1.health_pool.as_ref().expect("pool1");
         let cb1 = b1.circuit_breaker.as_ref().expect("cb1");
+        assert!(
+            !pool1.has_cluster_sink(),
+            "prepare phase must not attach pool sink before activation"
+        );
+        assert!(
+            !cb1.has_cluster_sink(),
+            "prepare phase must not attach breaker sink before activation"
+        );
+        compiled1.activate_cluster(Some(&cluster_on));
         assert!(pool1.has_cluster_sink());
         assert!(cb1.has_cluster_sink());
 
-        // Reload with health & circuit_breaker toggles disabled: reuses pool/cb and detaches sinks.
+        // Reload with health & circuit_breaker toggles disabled: reuses pool/cb and detaches sinks only on activate.
         let cluster_toggles_off = ClusterHandle::start(
             &ClusterConfig {
                 enabled: true,
@@ -2045,6 +2111,11 @@ endpoints:
         assert!(Arc::ptr_eq(pool1, pool2), "health pool must be reused");
         assert!(Arc::ptr_eq(cb1, cb2), "circuit breaker must be reused");
         assert!(
+            pool2.has_cluster_sink() && cb2.has_cluster_sink(),
+            "prepare phase must not detach live sinks before activation"
+        );
+        compiled2.activate_cluster(Some(&cluster_toggles_off));
+        assert!(
             !pool2.has_cluster_sink(),
             "reused pool must detach sink when cluster.health.enabled is false"
         );
@@ -2053,7 +2124,7 @@ endpoints:
             "reused breaker must detach sink when cluster.circuit_breaker.enabled is false"
         );
 
-        // Reload with cluster re-enabled on a fresh handle: reuses pool/cb and re-attaches sinks.
+        // Reload with cluster re-enabled on a fresh handle: reuses pool/cb and re-attaches sinks on activate.
         let cluster_on_2 = ClusterHandle::start(
             &ClusterConfig {
                 enabled: true,
@@ -2075,10 +2146,11 @@ endpoints:
         let cb3 = b3.circuit_breaker.as_ref().expect("cb3");
         assert!(Arc::ptr_eq(pool1, pool3));
         assert!(Arc::ptr_eq(cb1, cb3));
+        compiled3.activate_cluster(Some(&cluster_on_2));
         assert!(pool3.has_cluster_sink());
         assert!(cb3.has_cluster_sink());
 
-        // Reload with cluster removed (None): reuses pool/cb and detaches sinks.
+        // Reload with cluster removed (None): reuses pool/cb and detaches sinks on activate.
         let (compiled4, _) = CompiledGateway::compile_with_carryover(
             &cfg,
             &metrics,
@@ -2091,6 +2163,11 @@ endpoints:
         let cb4 = b4.circuit_breaker.as_ref().expect("cb4");
         assert!(Arc::ptr_eq(pool1, pool4));
         assert!(Arc::ptr_eq(cb1, cb4));
+        assert!(
+            pool4.has_cluster_sink() && cb4.has_cluster_sink(),
+            "prepare phase must not detach live sinks before activation"
+        );
+        compiled4.activate_cluster(None);
         assert!(!pool4.has_cluster_sink());
         assert!(!cb4.has_cluster_sink());
     }
