@@ -108,6 +108,8 @@ impl ClusterRateLimiter {
         let limiter = Self::new_unregistered(local, handle, scope_id, cfg, mode);
         if mode == ClusterRateLimitMode::Batched {
             handle.register_batched(&limiter);
+        } else {
+            limiter.local.set_batched_active(false);
         }
         limiter
     }

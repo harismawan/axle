@@ -3,7 +3,7 @@ use crate::config::{RateLimitConfig, RateLimitStrategy};
 use dashmap::DashMap;
 use parking_lot::Mutex;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -179,7 +179,10 @@ impl AtomicGcraBucket {
     }
 }
 
-pub struct RateLimiter(RateLimiterInner);
+pub struct RateLimiter {
+    inner: RateLimiterInner,
+    batched_active: AtomicBool,
+}
 
 /// Active rate limiter for a route or global scope.
 /// Call sites match on this enum so the local path remains synchronous with zero async overhead.
@@ -295,7 +298,38 @@ impl RateLimiter {
                 }
             }
         };
-        Self(inner)
+        Self {
+            inner,
+            batched_active: AtomicBool::new(false),
+        }
+    }
+
+    /// Enable or disable batched unreported-count tracking on this limiter.
+    ///
+    /// - Disabling (`active == false`) turns off recording immediately so in-flight requests
+    ///   still executing on a pre-reload `GatewayState` cannot re-dirty buckets, then clears
+    ///   any already-recorded unreported counts and dirty-bucket pins.
+    /// - Re-enabling (`active == true` after `false`) clears any residual unreported counts
+    ///   before turning recording back on so stale pre-reload counts can never be flushed to
+    ///   Redis as fresh consumption.
+    /// - Calling `set_batched_active(true)` while already active is a no-op so unrelated
+    ///   reloads that keep this limiter in batched mode preserve pending counts.
+    pub fn set_batched_active(&self, active: bool) {
+        if active {
+            if !self.batched_active.load(Ordering::Acquire) {
+                self.clear_unreported();
+                self.batched_active.store(true, Ordering::Release);
+            }
+        } else {
+            self.batched_active.store(false, Ordering::Release);
+            self.clear_unreported();
+        }
+    }
+
+    /// Returns `true` while batched unreported-count tracking is active on this limiter.
+    #[inline]
+    pub fn is_batched_active(&self) -> bool {
+        self.batched_active.load(Ordering::Acquire)
     }
 
     /// Check whether a request from `client_ip` is permitted.
@@ -308,17 +342,24 @@ impl RateLimiter {
         self.check_inner(client_ip, None).0
     }
 
-    /// Admit exactly like `check`; when allowed, increment the bucket's unreported counter
-    /// and return `flush_now = true` once the counter reaches `max_batch`.
+    /// Admit exactly like `check`; when allowed and batched mode is active, increment the
+    /// bucket's unreported counter and return `flush_now = true` once the counter reaches
+    /// `max_batch`. When batched mode is inactive, behaves like `check` without mutating
+    /// unreported counters or dirty-bucket pins.
     #[inline]
     pub fn check_and_count(&self, ip: IpAddr, max_batch: u32) -> (bool, bool) {
-        self.check_inner(ip, Some(max_batch))
+        let count_batch = if self.batched_active.load(Ordering::Acquire) {
+            Some(max_batch)
+        } else {
+            None
+        };
+        self.check_inner(ip, count_batch)
     }
 
     #[inline]
     fn check_inner(&self, client_ip: IpAddr, count_batch: Option<u32>) -> (bool, bool) {
         let now = Instant::now();
-        match &self.0 {
+        match &self.inner {
             RateLimiterInner::Global(bucket) => match count_batch {
                 Some(max_batch) => bucket.try_acquire_and_count(now, max_batch),
                 None => (bucket.try_acquire(now), false),
@@ -387,7 +428,14 @@ impl RateLimiter {
                             .is_ok()
                     {
                         let stale_limit = *stale_after;
+                        let batched = self.batched_active.load(Ordering::Acquire);
                         buckets.retain(|_, v| {
+                            if !batched {
+                                v.unreported = 0;
+                                v.earliest_unreported = None;
+                                v.in_dirty = false;
+                                return now.saturating_duration_since(v.last_active) < stale_limit;
+                            }
                             v.unreported > 0
                                 || v.in_dirty
                                 || now.saturating_duration_since(v.last_active) < stale_limit
@@ -445,7 +493,7 @@ impl RateLimiter {
     /// `f(ip, count, earliest_at)` for each bucket with `count > 0`.
     /// In per-IP mode, visits only dirty buckets (O(dirty) rather than O(all buckets)).
     pub fn drain_unreported_with_earliest(&self, f: &mut dyn FnMut(Option<IpAddr>, u32, Instant)) {
-        match &self.0 {
+        match &self.inner {
             RateLimiterInner::Global(bucket) => {
                 let (count, earliest) = bucket.drain_unreported();
                 if count > 0 {
@@ -512,7 +560,7 @@ impl RateLimiter {
             return;
         }
         let now = Instant::now();
-        match &self.0 {
+        match &self.inner {
             RateLimiterInner::Global(bucket) => {
                 bucket.apply_shared_debt(debt, reference);
             }
@@ -553,7 +601,7 @@ impl RateLimiter {
 
     #[cfg(test)]
     fn bucket_count(&self) -> usize {
-        match &self.0 {
+        match &self.inner {
             RateLimiterInner::Global(_) => 1,
             RateLimiterInner::PerIp { buckets, .. } => buckets.len(),
         }
@@ -561,7 +609,7 @@ impl RateLimiter {
 
     #[cfg(test)]
     fn overflow_warn_count(&self) -> u64 {
-        match &self.0 {
+        match &self.inner {
             RateLimiterInner::Global(_) => 0,
             RateLimiterInner::PerIp {
                 overflow_warn_count,
@@ -861,6 +909,7 @@ mod tests {
                 cluster_mode: None,
             };
             let rl = RateLimiter::from_config(&cfg);
+            rl.set_batched_active(true);
             let ip: IpAddr = "198.51.100.77".parse().unwrap();
 
             // 5 admits + 3 rejects with max_batch = 4
@@ -909,6 +958,7 @@ mod tests {
 
         // Per-IP dirty tracking: only buckets with new admissions appear in subsequent drains
         let rl = RateLimiter::from_config(&ip_cfg(10.0, 5));
+        rl.set_batched_active(true);
         let ip_a: IpAddr = "10.1.0.1".parse().unwrap();
         let ip_b: IpAddr = "10.1.0.2".parse().unwrap();
 
@@ -937,6 +987,7 @@ mod tests {
             Duration::from_millis(25),
             OVERFLOW_WARN_INTERVAL_MS,
         );
+        rl.set_batched_active(true);
         let ip_a: IpAddr = "10.2.0.1".parse().unwrap();
         let ip_b: IpAddr = "10.2.0.2".parse().unwrap();
         let ip_c: IpAddr = "10.2.0.3".parse().unwrap();
@@ -960,6 +1011,152 @@ mod tests {
     }
 
     #[test]
+    fn disabling_batched_prevents_inflight_check_and_count_from_pinning_bucket() {
+        let rl = RateLimiter::from_config_with_limits(
+            &ip_cfg(10.0, 4),
+            2,
+            10,
+            Duration::from_millis(25),
+            OVERFLOW_WARN_INTERVAL_MS,
+        );
+        let ip_a: IpAddr = "10.3.0.1".parse().unwrap();
+        let ip_b: IpAddr = "10.3.0.2".parse().unwrap();
+        let ip_c: IpAddr = "10.3.0.3".parse().unwrap();
+        let ip_d: IpAddr = "10.3.0.4".parse().unwrap();
+
+        rl.set_batched_active(true);
+        assert!(rl.is_batched_active());
+        assert!(rl.check_and_count(ip_a, 10).0);
+        assert!(rl.check_and_count(ip_b, 10).0);
+        assert_eq!(rl.bucket_count(), 2);
+
+        // Simulate reload switching out of batched mode before holder.store() swaps state
+        rl.set_batched_active(false);
+        assert!(!rl.is_batched_active());
+
+        // Simulate an in-flight request still on the old batched state calling check_and_count
+        let (allowed, flush_now) = rl.check_and_count(ip_a, 1);
+        assert!(allowed);
+        assert!(!flush_now, "inactive batched mode must never request flush");
+
+        // Wait past stale_after and sweep_interval_ms, then trigger sweep with a new IP
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(rl.check(ip_c));
+        assert_eq!(
+            rl.bucket_count(),
+            1,
+            "stale buckets must be evicted after batched mode is disabled, not pinned by old-state check_and_count"
+        );
+        assert_eq!(rl.overflow_warn_count(), 0);
+
+        let mut drained = Vec::new();
+        rl.drain_unreported(&mut |ip, count| drained.push((ip, count)));
+        assert!(
+            drained.is_empty(),
+            "drain_unreported must report nothing after batched mode is disabled, got {drained:?}"
+        );
+
+        // Defense-in-depth: even if a racing thread had read batched_active=true just before
+        // store(false) and left unreported/in_dirty set on a bucket, the sweep while inactive
+        // must ignore and clear those fields and evict the stale bucket.
+        assert!(rl.check(ip_d));
+        assert_eq!(rl.bucket_count(), 2);
+        if let RateLimiterInner::PerIp { buckets, dirty, .. } = &rl.inner {
+            let key_c = IpBucketKey::from_ip(ip_c);
+            if let Some(mut entry) = buckets.get_mut(&key_c) {
+                entry.unreported = 1;
+                entry.earliest_unreported = Some(Instant::now());
+                entry.in_dirty = true;
+            }
+            dirty.lock().push(key_c);
+        }
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(rl.check(ip_a));
+        assert_eq!(
+            rl.bucket_count(),
+            1,
+            "sweep while batched_active is false must evict stale buckets even if residual dirty/unreported flags remain"
+        );
+        assert_eq!(rl.overflow_warn_count(), 0);
+    }
+
+    #[test]
+    fn reenabling_batched_does_not_report_counts_made_while_batched_off() {
+        for strategy in [RateLimitStrategy::Global, RateLimitStrategy::Ip] {
+            let cfg = RateLimitConfig {
+                disabled: false,
+                per_second: 10.0,
+                burst: Some(10),
+                strategy,
+                overflow_multiplier: 1,
+                cluster_mode: None,
+            };
+            let rl = RateLimiter::from_config(&cfg);
+            let ip: IpAddr = "198.51.100.91".parse().unwrap();
+
+            // Record counts while batched is active
+            rl.set_batched_active(true);
+            assert!(rl.check_and_count(ip, 10).0);
+            assert!(rl.check_and_count(ip, 10).0);
+
+            // Disable batched mode and simulate in-flight old-state check_and_count calls
+            rl.set_batched_active(false);
+            for _ in 0..3 {
+                let (allowed, flush_now) = rl.check_and_count(ip, 1);
+                assert!(allowed);
+                assert!(!flush_now);
+            }
+
+            // Simulate a residual count left by a thread that raced across store(false)
+            match &rl.inner {
+                RateLimiterInner::Global(bucket) => {
+                    let mut batch = bucket.unreported.lock();
+                    batch.count = 1;
+                    batch.earliest = Some(Instant::now());
+                }
+                RateLimiterInner::PerIp { buckets, dirty, .. } => {
+                    let key = IpBucketKey::from_ip(ip);
+                    if let Some(mut entry) = buckets.get_mut(&key) {
+                        entry.unreported = 1;
+                        entry.earliest_unreported = Some(Instant::now());
+                        entry.in_dirty = true;
+                    }
+                    dirty.lock().push(key);
+                }
+            }
+
+            // Re-enable batched mode: clears any residual counts before enabling recording
+            rl.set_batched_active(true);
+            let mut drained_after_reenable = Vec::new();
+            rl.drain_unreported(&mut |reported_ip, count| {
+                drained_after_reenable.push((reported_ip, count));
+            });
+            assert!(
+                drained_after_reenable.is_empty(),
+                "{strategy:?} switching back to batched must not report counts made while off, got {drained_after_reenable:?}"
+            );
+
+            // Fresh admission after re-enable is reported, and an idempotent set_batched_active(true)
+            // (as on an unrelated reload keeping batched active) preserves that pending count.
+            assert!(rl.check_and_count(ip, 10).0);
+            rl.set_batched_active(true);
+            let mut drained_fresh = Vec::new();
+            rl.drain_unreported(&mut |reported_ip, count| {
+                drained_fresh.push((reported_ip, count));
+            });
+            let expected_ip = match strategy {
+                RateLimitStrategy::Global => None,
+                RateLimitStrategy::Ip => Some(ip),
+            };
+            assert_eq!(
+                drained_fresh,
+                vec![(expected_ip, 1)],
+                "{strategy:?} must report only fresh post-reenable admissions"
+            );
+        }
+    }
+
+    #[test]
     fn drain_unreported_with_earliest_tracks_first_admission_and_resets() {
         for strategy in [RateLimitStrategy::Global, RateLimitStrategy::Ip] {
             let cfg = RateLimitConfig {
@@ -971,6 +1168,7 @@ mod tests {
                 cluster_mode: None,
             };
             let rl = RateLimiter::from_config(&cfg);
+            rl.set_batched_active(true);
             let ip: IpAddr = "198.51.100.88".parse().unwrap();
 
             let t0 = Instant::now();

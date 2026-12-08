@@ -114,6 +114,7 @@ impl ClusterHandle {
     /// Register a batched-mode `ClusterRateLimiter` for periodic and threshold-triggered settling.
     /// Stores a `Weak` reference so limiters replaced across SIGHUP reloads are pruned automatically.
     pub fn register_batched(&self, limiter: &Arc<ClusterRateLimiter>) {
+        limiter.local().set_batched_active(true);
         {
             let weak = Arc::downgrade(limiter);
             let mut list = self.batched_limiters.lock();

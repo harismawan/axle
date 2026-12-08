@@ -1857,21 +1857,24 @@ impl CompiledGateway {
     /// construction steps have succeeded.
     ///
     /// Attaches/detaches circuit-breaker and health-pool event sinks, updates `EventBus`
-    /// registrations, registers batched rate limiters on the settle loop, and clears stale
-    /// unreported/dirty counters on carried-over limiters switched to `Local` or `Exact` mode.
+    /// registrations, activates/registers batched rate limiters on the settle loop, and disables
+    /// batched tracking (clearing stale unreported/dirty counters) on carried-over limiters
+    /// switched to `Local` or `Exact` mode.
     pub fn activate_cluster(&self, cluster: Option<&Arc<ClusterHandle>>) {
         let activate_rl = |rl: &EffectiveRateLimiter| match rl {
             EffectiveRateLimiter::Cluster(crl) => {
                 if crl.mode() == crate::config::ClusterRateLimitMode::Batched {
                     if let Some(handle) = cluster {
                         handle.register_batched(crl);
+                    } else {
+                        crl.local().set_batched_active(false);
                     }
                 } else {
-                    crl.local().clear_unreported();
+                    crl.local().set_batched_active(false);
                 }
             }
             EffectiveRateLimiter::Local(local) => {
-                local.clear_unreported();
+                local.set_batched_active(false);
             }
         };
 
