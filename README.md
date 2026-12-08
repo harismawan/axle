@@ -10,7 +10,7 @@ High-performance, stateless, YAML-configured API Gateway built in Rust.
 
 ## Design Principles
 
-- **Stateless by default**: Single declarative YAML file (`axle.yaml`) with `${ENV_VAR:-default}` interpolation and zero-downtime `SIGHUP` hot-reload (`ArcSwap`). No database or control plane needed.
+- **Stateless by default**: Single declarative YAML file (`axle.yaml`) with `${ENV_VAR:-default}` interpolation and zero-downtime `SIGHUP` hot-reload (`ArcSwap`). No database or control plane needed; opt-in Redis/Valkey-backed `cluster` mode is available when multiple replicas need shared state, with zero overhead when disabled.
 - **Performance-first HTTP stack**: Built directly on `hyper 1.x` + `tokio` multi-threaded runtime + `matchit` zero-allocation radix-tree router.
 - **Pre-compiled hot path**: At startup, routes, URL templates, nested `allow`/`deny` prefix trees, `mapping` paths, header filters, CORS headers, JWT/JWKS validators, trusted proxy CIDRs, rate limiters, and circuit breakers are compiled into immutable in-memory structures.
 - **True zero-copy streaming pass-through (`output_encoding: no-op`)**: Streams both request and response frames chunk-by-chunk directly without buffering (enforcing `max_body_bytes` incrementally, preserving HTTP/2 trailers for gRPC, SSE streams, large uploads/downloads, and full-duplex WebSocket upgrades). Retries apply only when the request body is not streamed (e.g. `GET`/`HEAD` or empty body).
@@ -25,6 +25,7 @@ High-performance, stateless, YAML-configured API Gateway built in Rust.
   - Auto **`X-Request-Id`** correlation header & optional structured `access_log`
   - Optional in-memory **TTL Response Cache** (zero-copy `Bytes` clone, per-key singleflight stampede protection with `X-Axle-Cache: HIT | MISS | COALESCED | STALE`, and optional `cache_stale_while_revalidate` background refresh)
   - Built-in `/__health`, lock-free sharded Prometheus `/__metrics` (global, per-endpoint, and per-backend latency histograms with configurable `metrics.latency_buckets`), and optional OpenTelemetry **OTLP distributed tracing** (`grpc` / `http`, W3C `traceparent` propagation, parent-based ratio sampling)
+  - Opt-in Redis/Valkey **Cluster Mode** (`cluster`: exact or async-batched distributed rate limiting, shared L2 response and OAuth2 introspection caches, cross-pod circuit breaker and host health/outlier propagation, bounded timeouts with automatic local fallback)
   - Graceful shutdown with active connection draining (`SIGINT`/`SIGTERM`)
 
 ## Quick Start
@@ -47,7 +48,7 @@ cargo run --release -- run -c axle.yaml
 
 ### 3. Zero-Downtime Config Reload (Unix)
 
-Edit `axle.yaml` (or rotate TLS cert/key files on disk) and send `SIGHUP` — Axle validates the new YAML, reloads TLS certificates for new connections, and swaps routes atomically without dropping active connections. Unchanged stateful components (rate limiters, circuit breakers, JWKS caches, host health/outlier pools, response caches, and upstream connection pools) are preserved across reload while only changed components are reset (logged at `INFO`). Changes to listener/socket fields (`server.listen`, `server.admin_listen`, `server.max_connections`, connection timeouts, etc.) log a warning and require a restart:
+Edit `axle.yaml` (or rotate TLS cert/key files on disk) and send `SIGHUP` — Axle validates the new YAML, reloads TLS certificates for new connections, and swaps routes atomically without dropping active connections. Unchanged stateful components (rate limiters, circuit breakers, JWKS caches, host health/outlier pools, response caches, cluster handles, and upstream connection pools) are preserved across reload while only changed components are reset (logged at `INFO`). Changes to listener/socket fields (`server.listen`, `server.admin_listen`, `server.max_connections`, connection timeouts, etc.) log a warning and require a restart:
 
 ```bash
 kill -HUP $(pidof axle)
@@ -99,8 +100,9 @@ See [USAGE.md](./USAGE.md) for the complete reference of every configuration opt
 | `server.max_connections` | Max concurrent client TCP connections (default `10000`) |
 | `server.cache_max_bytes` | Default per-endpoint response cache byte budget (default `64 MiB`) |
 | `server.cache_total_max_bytes` | Gateway-wide total response cache byte budget shared across all cached endpoints (default `256 MiB`) |
+| `cluster` | Opt-in Redis/Valkey cluster mode (`enabled`, `redis`, `rate_limit`, `cache`, `introspection`, `circuit_breaker`, `health`; see [USAGE.md Section 14](./USAGE.md#14-cluster)) |
 | `cors` | Global default CORS policy (overridable or `disabled: true` per endpoint) |
-| `rate_limit` | Global default rate limiter (`per_second`, `burst`, `strategy: global\|ip`, `overflow_multiplier`; overridable or `disabled: true` per endpoint) |
+| `rate_limit` | Global default rate limiter (`per_second`, `burst`, `strategy: global\|ip`, `overflow_multiplier`, optional `cluster_mode: exact\|batched`; overridable or `disabled: true` per endpoint) |
 | `auth` | Global default `api_key`/`jwt` auth (overridable or `disabled: true` per endpoint) |
 | `input_headers` / `input_query_strings` | Global default forwarded headers/query strings (overridable per endpoint) |
 | `response_headers` | Global default static response headers (merged with endpoint `response_headers`) |

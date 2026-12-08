@@ -46,6 +46,33 @@ data:
       level: "info"
       format: "json"
 
+    # Opt-in Redis/Valkey cluster mode (uncomment and inject AXLE_REDIS_* from a Secret;
+    # run Redis separately and update NetworkPolicy egress if restricted):
+    # cluster:
+    #   enabled: true
+    #   redis:
+    #     url: "${AXLE_REDIS_URL}"             # prefer rediss:// (TLS via rustls) in production
+    #     username: "${AXLE_REDIS_USER:-}"     # optional Redis ACL username
+    #     password: "${AXLE_REDIS_PASSWORD:-}" # optional Redis password
+    #     key_prefix: "axle:"
+    #     timeout: "50ms"
+    #     pool_size: 8
+    #   rate_limit:
+    #     enabled: true
+    #     mode: "exact"                        # "exact" (default) | "batched"
+    #     max_batch: 16
+    #     settle_interval: "50ms"
+    #   cache:
+    #     enabled: true
+    #     max_entry_bytes: 1048576             # 1 MiB
+    #   introspection:
+    #     enabled: true
+    #   circuit_breaker:
+    #     enabled: true
+    #   health:
+    #     enabled: true
+    #     max_remote_ejection_percent: 50
+
     rate_limit:
       per_second: 5000
       burst: 10000

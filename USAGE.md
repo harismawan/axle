@@ -37,6 +37,14 @@ Complete guide for running **Axle API Gateway**, covering every YAML configurati
     - [Production BFF, Public, Upload, & Streaming Gateway](#121-production-bff-public-upload--streaming-gateway)
     - [DNS Discovery, Upstream mTLS, Health Checks, Outlier Detection, & gRPC over h2c](#122-dns-discovery-upstream-mtls-health-checks-outlier-detection--grpc-over-h2c)
 13. [Deploying to Kubernetes](#13-deploying-to-kubernetes)
+14. [`cluster`](#14-cluster)
+    - [Configuration Reference](#141-configuration-reference)
+    - [Shared Components & Semantics](#142-shared-components--semantics)
+    - [Failure Behavior (Redis Unreachable or Slow)](#143-failure-behavior-redis-unreachable-or-slow)
+    - [Metrics](#144-metrics)
+    - [Security](#145-security)
+    - [Pros / Cons](#146-pros--cons)
+    - [When to Use / When Not to Use](#147-when-to-use--when-not-to-use)
 
 ---
 
@@ -87,6 +95,7 @@ kill -HUP $(pidof axle)
   - **Host health / outlier / discovery pools**: reused per `(method, path, backend_index)` when `(hosts, url_pattern, discovery, health_check, outlier_detection)` is unchanged. Background probe and DNS-discovery tasks attached to a reused pool are carried over when their probe client and `Host` override are also unchanged so at most one set of tasks runs per live pool; tasks for removed or replaced pools abort when the old state drops.
   - **Response caches & global cache budget**: the shared `GlobalCacheBudget` is reused when `server.cache_total_max_bytes` is unchanged (dropped endpoint caches release their bytes on `Drop`). An endpoint's `ResponseCache` is reused only when its entire effective config (backends, transforms, filters, headers, compression, auth, `cache_ttl`, `cache_stale_while_revalidate`, `cache_max_bytes`) is identical, so stale responses can never be served under modified transforms. Any in-flight stale-while-revalidate background refresh tasks bound to the old `GatewayState` are cancelled when it drops.
   - **Upstream HTTP/HTTPS/h2c clients & connection pools**: default pools are reused when `(pool_max_idle_per_host, pool_idle_timeout, tcp_nodelay, timeout)` is unchanged; per-backend custom TLS clients are reused when pool settings, `backends[].tls`, `http2_only`, and on-disk CA/client cert file timestamps and sizes are unchanged.
+  - **Cluster mode handle (`cluster`)**: when `cluster.enabled: true` and the `cluster` block is unchanged, the existing `ClusterHandle` (Redis connection pool, pub/sub subscriber, and background tasks) is reused. Changing any field under `cluster` creates a new `ClusterHandle` and aborts the previous handle's background tasks once the old state drops; enabling or disabling `cluster` attaches or detaches shared sinks on carried-over breakers and health pools.
 
 ### Graceful Shutdown (`SIGINT` / `SIGTERM`)
 
@@ -130,6 +139,7 @@ All `duration` fields use human-readable `humantime` syntax:
 | `logging` | `LoggingConfig` | No | see [Section 5](#5-logging) | Application log level and format. |
 | `metrics` | `MetricsConfig` | No | default buckets | Prometheus latency histogram bucket configuration (see [Section 11](#11-operational-endpoints-__health--__metrics)). |
 | `tracing` | `TracingConfig` | No | disabled (`enabled: false`) | OpenTelemetry OTLP distributed tracing configuration (see [Section 5.1](#51-tracing-opentelemetry)). |
+| `cluster` | `ClusterConfig` | No | `null` (disabled) | Optional Redis-backed cluster mode for sharing rate limits, L2 caches, circuit breakers, and host health across replicas (see [Section 14](#14-cluster)). |
 | `cors` | `CorsConfig` | No | `null` (disabled) | Global default CORS policy (overridable or disableable per endpoint). |
 | `rate_limit` | `RateLimitConfig` | No | `null` (disabled) | Global default rate limiter (overridable or disableable per endpoint; also protects unmatched 404/405 routes). |
 | `auth` | `AuthConfig` | No | `null` (disabled) | Global default authentication (overridable or disableable per endpoint; shares compiled validator/JWKS cache). |
@@ -319,6 +329,7 @@ rate_limit:
 | `burst` | `u32` | `max(1, ceil(per_second))` | Maximum burst capacity. Must be `>= 1` if set. |
 | `strategy` | `"global" \| "ip"` | `"global"` | `"global"` = one shared lock-free GCRA bucket across all callers; `"ip"` = one bucket per client IP (honoring `server.trusted_proxies`). |
 | `overflow_multiplier` | `u32` | `10` | Scales `per_second` and `burst` for the shared per-IP overflow bucket when the `100,000`-entry IP table is saturated. Must be `>= 1`. |
+| `cluster_mode` | `"exact" \| "batched"` | Inherits `cluster.rate_limit.mode` (`"exact"`) | Optional per-endpoint override for cluster rate-limit synchronization mode when `cluster.enabled: true` and `cluster.rate_limit.enabled: true` (see [Section 14.2](#142-shared-components--semantics)). Ignored when cluster mode is disabled. |
 
 Rate-limited requests receive `429 Too Many Requests` and increment `axle_rate_limited_total`.
 
@@ -458,9 +469,9 @@ auth:
 | `client_auth` | `"basic" \| "post"` | No | `"basic"` | Presents credentials via RFC 6749 HTTP Basic `Authorization` header (`basic`) or `client_id`/`client_secret` form fields (`post`). |
 | `token_type_hint` | `string` | No | `null` | Optional RFC 7662 `token_type_hint` form parameter (e.g. `"access_token"`). |
 | `timeout` | `duration` | No | `"3s"` | Per-request timeout for calling the introspection IdP. Must be `> 0`. |
-| `cache_ttl` | `duration` | No | `"60s"` | Maximum cache duration for `active: true` responses. Effective TTL is strictly bounded by `min(cache_ttl, exp - now)` so cached entries never outlive the token's `exp`. Must be `> 0`. |
+| `cache_ttl` | `duration` | No | `"60s"` | Maximum cache duration for `active: true` responses. Effective TTL is strictly bounded by `min(cache_ttl, exp - now)` so cached entries never outlive the token's `exp`. Must be `> 0` (`0s` is rejected by validation). |
 | `cache_max_entries` | `usize` | No | `10000` | Maximum number of SHA-256 keyed cache entries (FIFO eviction when full). Must be `>= 1`. |
-| `negative_cache_ttl` | `duration` | No | `"5s"` | Cache duration for `active: false` responses (`0s` disables negative caching). |
+| `negative_cache_ttl` | `duration` | No | `"5s"` | Cache duration for `active: false` responses (`0s` disables negative caching, including L2 Redis reads for inactive tokens in cluster mode). |
 | `header` | `string` | No | `"Authorization"` | Incoming request header carrying the token (strips `Bearer ` / `bearer ` prefix). |
 | `propagate_claims` | `map<string, string>` | No | `{}` | Map of introspected JSON claim name -> upstream HTTP header name (client-supplied copies are always stripped). |
 | `circuit_breaker` | `CircuitBreakerConfig` | No | `max_errors: 5`, `timeout: 30s` | Circuit breaker guarding the IdP. |
@@ -754,6 +765,8 @@ Enabled when `server.metrics_enabled: true`, returning **Prometheus 0.0.4** text
 | `axle_backend_request_duration_seconds{endpoint="...",backend="..."}` | histogram | Per-endpoint and per-backend index upstream call latency histogram (`_bucket` with `le`, `_sum`, `_count`) using `metrics.latency_buckets`. |
 | `axle_backend_host_healthy{endpoint="...",backend="...",host="..."}` | gauge | Per-host upstream health (`1` = healthy and active, `0` = unhealthy or ejected). |
 
+When `cluster.enabled: true`, `/__metrics` also emits cluster-specific Prometheus series (`axle_cluster_redis_up`, `axle_cluster_redis_errors_total`, `axle_cluster_redis_latency_seconds`, `axle_cluster_fallback_total`, `axle_cache_l2_hits_total`, and `axle_cluster_events_dropped_total`). See [Section 14.4](#144-metrics) for details and cache hit-ratio notes.
+
 #### `metrics` Configuration
 
 ```yaml
@@ -1044,3 +1057,230 @@ Updating a Kubernetes `ConfigMap` does **not** automatically reload Axle (no `SI
    ```bash
    kubectl rollout restart deployment/axle
    ```
+
+---
+
+## 14. `cluster`
+
+Opt-in Redis/Valkey-backed cluster mode for sharing runtime state across multiple Axle replicas:
+
+- Distributed **rate limiting** (`global` and `ip` strategies, in `exact` or `batched` mode).
+- Shared L2 **response cache** behind each pod's in-memory L1 cache.
+- Shared L2 **OAuth2 token introspection cache** behind each pod's in-memory L1 cache.
+- Cross-pod **circuit breaker** `OPEN`/`CLOSE` propagation.
+- Cross-pod **host health / outlier ejection** propagation with a blast-radius cap.
+
+When the `cluster:` block is omitted or `cluster.enabled: false`, Axle constructs no Redis client, spawns no cluster background tasks, emits no cluster metrics, and keeps the local synchronous fast path untouched.
+
+Cluster mode v1 targets a single Redis-compatible endpoint (including managed single-endpoint services such as ElastiCache non-cluster mode, Memorystore, or Upstash). Redis Cluster sharding and Sentinel are not supported in v1, though Redis keys already use `{id}` hash tags to avoid key-layout migrations later. Prometheus metrics remain per pod and are aggregated by Prometheus; config distribution remains per pod (`axle.yaml`).
+
+### 14.1 Configuration Reference
+
+```yaml
+cluster:
+  enabled: true
+  redis:
+    url: "${AXLE_REDIS_URL}"             # redis:// or rediss:// (TLS via rustls)
+    username: "${AXLE_REDIS_USER:-}"     # optional Redis ACL username
+    password: "${AXLE_REDIS_PASSWORD:-}" # optional Redis password
+    key_prefix: "axle:"
+    timeout: "50ms"
+    pool_size: 8
+  rate_limit:
+    enabled: true
+    mode: "exact"                        # "exact" (default) | "batched"
+    max_batch: 16
+    settle_interval: "50ms"
+  cache:
+    enabled: true
+    max_entry_bytes: 1048576             # 1 MiB
+  introspection:
+    enabled: true
+  circuit_breaker:
+    enabled: true
+  health:
+    enabled: true
+    max_remote_ejection_percent: 50
+```
+
+#### Top-Level `cluster`
+
+| Field | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `enabled` | `bool` | No | `false` | Enables cluster mode. When `false`, no Redis client is constructed and all other fields under `cluster` are ignored during validation. |
+| `redis` | `ClusterRedisConfig` | When `enabled: true` | see below | Redis connection, credentials, namespace prefix, timeout, and pool size. |
+| `rate_limit` | `ClusterRateLimitConfig` | No | `enabled: true`, `mode: "exact"` | Distributed rate-limiting settings. |
+| `cache` | `ClusterCacheConfig` | No | `enabled: true`, `max_entry_bytes: 1048576` | Shared L2 response cache settings. |
+| `introspection` | `ClusterToggle` | No | `enabled: true` | Shared L2 OAuth2 introspection cache toggle (`enabled: bool`). |
+| `circuit_breaker` | `ClusterToggle` | No | `enabled: true` | Cross-pod circuit breaker propagation toggle (`enabled: bool`). |
+| `health` | `ClusterHealthConfig` | No | `enabled: true`, `max_remote_ejection_percent: 50` | Cross-pod host health and outlier ejection propagation settings. |
+
+#### `cluster.redis`
+
+| Field | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `url` | `string` | **Yes** (when `cluster.enabled: true`) | `""` | Redis connection URI starting with `redis://` or `rediss://` (TLS via pure-Rust `rustls`; no OpenSSL). Embedded `userinfo@` is redacted from debug output and logs. |
+| `username` | `string` | No | `null` | Optional Redis ACL username. Empty strings (e.g. `${AXLE_REDIS_USER:-}`) deserialize as unset. |
+| `password` | `string` | No | `null` | Optional Redis password. Empty strings deserialize as unset; redacted from debug output and logs. |
+| `key_prefix` | `string` | No | `"axle:"` | Namespace prefix prepended to all Redis keys and the pub/sub channel (`<key_prefix>events`), allowing multiple gateways to share one Redis instance. |
+| `timeout` | `duration` | No | `"50ms"` | Per-command timeout covering TCP connect, response wait, and overall operation deadline. Must be `> 0`. No request waits longer than one timeout on Redis. |
+| `pool_size` | `usize` | No | `8` | Number of multiplexed Redis connections maintained by the client pool. Must be `>= 1`. |
+
+#### `cluster.rate_limit`
+
+| Field | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `enabled` | `bool` | No | `true` | Enables distributed rate limiting across replicas when `cluster.enabled: true`. |
+| `mode` | `"exact" \| "batched"` | No | `"exact"` | Cluster synchronization mode (`exact` = atomic Redis Lua GCRA per request; `batched` = local GCRA admission with async pipelined settling). Overridable per endpoint via `endpoints[].rate_limit.cluster_mode`. |
+| `max_batch` | `u32` | No | `16` | Maximum unreported local admissions per key in `batched` mode before waking the background settle task immediately. Must be `>= 1`. |
+| `settle_interval` | `duration` | No | `"50ms"` | Background flush interval for unreported counts in `batched` mode. Must be `> 0`. |
+
+#### `cluster.cache`
+
+| Field | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `enabled` | `bool` | No | `true` | Enables the shared L2 response cache when `cluster.enabled: true`. |
+| `max_entry_bytes` | `usize` | No | `1048576` (1 MiB) | Maximum uncompressed response body size (bytes) eligible for L2 storage. Larger responses stay L1-only. Must be `> 0`. |
+
+#### `cluster.introspection` & `cluster.circuit_breaker`
+
+| Field | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `introspection.enabled` | `bool` | No | `true` | Enables the shared L2 OAuth2 introspection cache when `cluster.enabled: true`. |
+| `circuit_breaker.enabled` | `bool` | No | `true` | Enables cross-pod circuit breaker state propagation when `cluster.enabled: true`. |
+
+#### `cluster.health`
+
+| Field | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `enabled` | `bool` | No | `true` | Enables cross-pod active health and passive outlier ejection propagation when `cluster.enabled: true`. |
+| `max_remote_ejection_percent` | `u8` | No | `50` | Maximum percentage (`0..=100`) of a backend's hosts that may remain unavailable as a result of remote ejection signals. Prevents one pod with a localized network failure from ejecting every host cluster-wide; local health decisions are unaffected. |
+
+Validation and reload notes:
+- `axle check` validates all `cluster` fields (URI scheme/syntax, positive timeouts/intervals, `pool_size >= 1`, `max_batch >= 1`, `max_entry_bytes > 0`, `max_remote_ejection_percent <= 100`) without connecting to Redis.
+- All shared keys and event IDs are derived from deterministic config fingerprints (128-bit truncated SHA-256 hex inside `{id}` hash tags), so pods with identical config share state and pods running different configs during a rolling deploy do not collide.
+- On `SIGHUP`, an unchanged `cluster` block reuses the existing `ClusterHandle`; changing any field under `cluster` builds a new handle and swaps it in atomically.
+
+### 14.2 Shared Components & Semantics
+
+#### Rate Limiting (`exact` vs `batched`)
+
+Every rate-limit rule (`global` or per-endpoint) derives a stable scope hash from `(method, path or "__global__", per_second, burst, strategy)`. For `strategy: ip`, IPv4 addresses and IPv4-mapped IPv6 addresses use the IPv4 key, IPv6 addresses use their `/64` prefix, and saturated per-IP tables settle their shared overflow bucket under `:overflow`.
+
+- **`exact` (default)**:
+  - Runs an atomic Lua GCRA script in Redis using Redis `TIME` (microsecond resolution) with `PEXPIRE` on every rate-limited request.
+  - Adds one Redis round-trip per rate-limited request.
+  - Enforces the exact configured `per_second` and `burst` cluster-wide while Redis is reachable.
+- **`batched` (opt-in globally via `cluster.rate_limit.mode: "batched"` or per endpoint via `endpoints[].rate_limit.cluster_mode: "batched"`)**:
+  - Decides synchronously against the pod's local GCRA bucket without awaiting Redis on the request path (for both `global` and `ip` strategies).
+  - Counts admitted-but-unreported requests per key; rejections (`429`) are never counted or sent to Redis.
+  - A background settle task wakes every `settle_interval` (default `50ms`) or immediately when a key reaches `max_batch` (default `16`), drains unreported counts, pipelines Lua GCRA updates to Redis, and advances each local bucket's TAT monotonically forward (`tat = max(local_tat, now + shared_debt)`) so consumption by sibling pods is reflected locally.
+  - **Error direction**: over-admission only — a request is never rejected while cluster-wide quota remains.
+  - **Over-admission bound**: over a window of duration `T`, total admitted requests per key across `P` replicas are bounded roughly by:
+    ```text
+    Admitted(T) <= B + floor(R * T) + P * (max(M, k_rtt) + k_rtt)
+    ```
+    where `B` is `burst`, `R` is `per_second`, `M` is `max_batch`, and `k_rtt` is the number of requests a single replica admits during one settle round-trip to Redis.
+  - **Measured example**: in a localhost multi-instance test (`per_second: 10`, `burst: 10`, `max_batch: 4`, `settle_interval: 50ms`, `P = 3` replicas, 300 requests over `T = 1s`, exact quota `20`), Axle admitted `21` requests across repeated runs against an asserted upper bound of `32`.
+
+#### Response Cache (L2)
+
+- Lookup flow: L1 in-memory hit stays on the unchanged zero-copy path. On an L1 miss, the singleflight leader checks Redis L2 (`<key_prefix>rc:{<id>}:<sha256(cache_key)>`). On a fresh L2 hit, Axle populates L1, serves `X-Axle-Cache: HIT`, and releases coalesced followers. On an L2 miss, Axle fetches upstream, writes L1, and asynchronously writes L2 (fire-and-forget, never blocking the response) if the uncompressed body is `<= cluster.cache.max_entry_bytes`.
+- **Versioning**: L2 values use a versioned binary encoding (status, headers, uncompressed body, expiry/SWR deadlines; compressed variants remain computed lazily per pod). Keys include both the endpoint config fingerprint and the Axle build version (`CARGO_PKG_VERSION`), so pods with different configs or versions never poison each other; the trade-off is that L2 starts cold after each Axle release.
+- **Stale-while-revalidate & singleflight**: L2 entries past `expires_at` but before `stale_until` populate L1 and serve `X-Axle-Cache: STALE` with the existing background refresh. Singleflight remains per pod (at most `N` concurrent upstream fetches per key across `N` replicas).
+- Cluster mode does not change cacheability rules: authenticated endpoints, `input_headers: ["*"]`, `Set-Cookie`, and `Cache-Control: no-store`/`private` responses remain uncacheable.
+
+#### OAuth2 Introspection Cache (L2)
+
+- Uses the same L1 -> L2 -> IdP lookup flow, keyed by `<key_prefix>ic:{<id>}:<sha256(token)>` where `id` hashes `(url, client_id)`.
+- Stores only `{active, claims}` JSON (with empty claims for inactive entries) and reads remaining TTL atomically via pipelined `GET` + `PTTL` (no cross-pod wall-clock comparison). Effective TTL remains capped by the token's `exp`.
+- `auth.introspection.cache_ttl` cannot be `0s` (rejected by config validation). Setting `negative_cache_ttl: "0s"` disables negative caching entirely, including L2 reads for inactive tokens.
+- The introspection IdP circuit breaker stays local to each pod and still fails closed with `503 Service Unavailable`.
+
+#### Circuit Breaker Propagation
+
+- When a pod's backend circuit breaker transitions `Closed -> Open`, it sets a Redis OPEN marker (`<key_prefix>cb:{<id>}`) with `PX = timeout` and publishes a `cb_open` event with relative `timeout_ms` on `<key_prefix>events`. Receiving pods force their matching local breaker open for that duration.
+- When a half-open probe succeeds and closes the breaker, the pod publishes `cb_close`; receiving pods that are open for the same backend close early.
+- Newly started pods (or pods registering a breaker after reload) check `PTTL` on the OPEN marker once and inherit any remaining open duration rather than starting fresh against a known-dead backend.
+- Each pod still executes its own half-open probe when its open timer expires (at most `N` probes per timeout window across `N` pods).
+
+#### Host Health & Outlier Ejection Propagation
+
+- Remote ejections are tracked in a dedicated per-host slot (`remote_ejected_until_ms`) separate from local health/outlier state. A single local request succeeding (`record_passive_success`) clears only local ejection and does not cancel an active remote ejection.
+- **Passive outlier ejection**: publishes `host_eject` with relative `for_ms`. Receivers cap the remote duration at `outlier_detection.base_ejection_time` (or `30s` if outlier detection is not configured); exponential backoff remains local.
+- **Active health checks**: when a pod marks a host unhealthy, it publishes `host_down` with `for_ms = interval * healthy_threshold` and re-publishes at most once per `interval` while the host stays unhealthy. When the host recovers, it publishes `host_up` and receivers clear the remote ejection. Because every remote ejection is time-bounded, a lost `host_up` event cannot leave a host stuck permanently.
+- **Blast-radius cap**: a receiver ignores a remote ejection if applying it would leave more than `cluster.health.max_remote_ejection_percent` (default `50%`) of that backend's hosts unavailable in the receiver's view. Local active/passive decisions are unaffected by this cap.
+- Event delivery is non-blocking and best-effort (bounded 1,024-event outbound queue); missed pub/sub messages only delay convergence.
+
+### 14.3 Failure Behavior (Redis Unreachable or Slow)
+
+Axle never lets a Redis outage hang requests or take down the gateway. Every Redis command is bounded by `cluster.redis.timeout` (default `50ms`) and routed through an availability tracker:
+
+- After **3 consecutive** Redis errors or timeouts, the tracker trips to fallback mode, sets `axle_cluster_redis_up` to `0`, emits a `WARN` log, and skips Redis calls without waiting for `timeout`.
+- While tripped, the tracker allows a single recovery probe on an exponential backoff starting at `1s` and doubling up to `30s` (while a background connectivity task probes every `5s` when healthy and follows the tracker's backoff when down).
+- On the first successful Redis call, the tracker resets, sets `axle_cluster_redis_up` to `1`, emits an `INFO` recovery log, and resumes shared state.
+
+| Component | Fallback Behavior When Redis Is Unreachable or Slow |
+| --- | --- |
+| Rate limit | `batched`: local buckets keep deciding and background settles are skipped (enforces per-pod limit). `exact`: falls back to the local limiter with the configured values. Fail-open relative to the cluster-wide limit. |
+| Response cache | L1 in-memory cache only (L2 reads/writes bypassed). |
+| Introspection cache | L1 in-memory cache only; calls to the OAuth2 introspection endpoint remain governed by the local fail-closed circuit breaker (`503` on IdP failure). |
+| Circuit breaker / Host health | Local per-pod decisions only; outbound pub/sub events are skipped or dropped when Redis is unavailable. |
+
+### 14.4 Metrics
+
+The following Prometheus metrics are appended to `GET /__metrics` only when `cluster.enabled: true` (when disabled, `/__metrics` output is unchanged):
+
+| Metric | Type | Description |
+| --- | --- | --- |
+| `axle_cluster_redis_up` | gauge | Current cluster Redis availability (`1` = up, `0` = down/fallback). |
+| `axle_cluster_redis_errors_total{op="..."}` | counter | Total Redis command errors and timeouts by operation (`ping`, `gcra`, `get`, `set_px`, `pttl`, `publish`, `subscribe`). Emitted once at least one error has occurred. |
+| `axle_cluster_redis_latency_seconds` | histogram | Cluster Redis command latency histogram (`_bucket`, `_sum`, `_count`) using `metrics.latency_buckets`. |
+| `axle_cluster_fallback_total{component="..."}` | counter | Total operations that fell back to local state by component (`rate_limit`, `cache`, `introspection`). Emitted once at least one fallback has occurred. |
+| `axle_cache_l2_hits_total` | counter | Total L2 shared response cache hits. |
+| `axle_cluster_events_dropped_total` | counter | Total outbound cluster pub/sub events dropped because the bounded 1,024-item publish queue was full. |
+
+> **Response cache hit-ratio note**: A fresh L2 response-cache hit increments `axle_cache_requests_total{result="miss"}` (for the initial L1 miss), `axle_cache_requests_total{result="hit"}`, **and** `axle_cache_l2_hits_total`. Dashboards computing cache hit ratios when cluster caching is enabled should account for this so L2 hits are not double-counted in the denominator:
+> - Total non-stale cache lookups: `hit + miss - l2_hits`
+> - Combined L1 + L2 hit ratio: `hit / (hit + miss - l2_hits)`
+> - L1-only hit ratio: `(hit - l2_hits) / (hit + miss - l2_hits)`
+
+### 14.5 Security
+
+- **Transport encryption and authentication**: Use `rediss://` (TLS via `rustls`) together with Redis ACL `username` and `password` (supplied via environment variables such as `${AXLE_REDIS_USER}` and `${AXLE_REDIS_PASSWORD}`). If `cluster.redis.url` uses plaintext `redis://` against a non-loopback host, Axle logs a startup `WARN` (it warns rather than rejecting startup).
+- **Credential redaction**: Embedded URI userinfo (`redis://user:pass@host`) and `cluster.redis.password` are redacted from debug output, validation errors, and startup logs.
+- **Data stored in Redis**: Redis holds cached HTTP response bodies/headers and OAuth2 introspection claims (`active` + claim JSON). Treat Redis as trusted infrastructure with the same network isolation, encryption, and access controls as Axle itself.
+- **No raw bearer tokens**: Raw bearer tokens are never written to Redis keys or values. Introspection cache keys use the SHA-256 hash of the token.
+- **Unchanged cacheability boundary**: Enabling cluster mode does not widen what gets cached — authenticated routes, `input_headers: ["*"]`, `Set-Cookie`, and `Cache-Control: no-store`/`private` responses remain uncacheable.
+
+### 14.6 Pros / Cons
+
+#### Pros
+
+- **Config-accurate rate limits across replicas**: `per_second: 100` enforces 100 req/s cluster-wide instead of roughly `100 * N` across `N` pods.
+- **Fewer upstream and introspection calls**: Shared L2 response and OAuth2 introspection caches avoid duplicating misses across every replica.
+- **Faster failure isolation across pods**: Circuit breaker opens and host ejections propagate across replicas instead of every pod independently rediscovering a failing upstream.
+- **Warm L2 cache for new pods**: Newly scaled or restarted pods benefit immediately from L2 entries populated by peer pods (within the same Axle release; because L2 keys include the Axle version, L2 starts cold after each release).
+
+#### Cons
+
+- **New operational dependency**: Redis/Valkey must be deployed, monitored, backed up/sized for memory, and secured alongside Axle.
+- **Extra network hop on the hot path**: Every L1 cache miss and every rate-limited request in the default `exact` mode incurs a Redis round-trip, and Redis load grows directly with rate-limited RPS.
+- **Bounded over-admission in `batched` mode**: Opting into `batched` removes Redis from the request path, at the cost of bounded over-admission per key (though it never wrongly rejects requests while cluster quota remains).
+- **Per-pod fallback during Redis outages**: If Redis becomes unreachable, rate limits revert to per-pod limits, L2 caches fall back to L1-only, and circuit breakers/host health remain local until Redis recovers.
+- **Sensitive data outside the pod**: Cached response payloads and introspection claims live in Redis rather than solely in gateway process memory.
+- **Single-instance Redis throughput ceiling**: At very high RPS, a single Redis endpoint can become the throughput bottleneck (Redis Cluster sharding and Sentinel are not supported in v1).
+
+### 14.7 When to Use / When Not to Use
+
+**Use cluster mode when:**
+- You run multiple Axle replicas (e.g. Kubernetes HPA) and need rate limits in `axle.yaml` to match cluster-wide quotas rather than scaling with replica count.
+- Upstreams or OAuth2 introspection IdPs are sensitive to `N`-times miss amplification across replicas and benefit from shared L2 caching.
+- You want faster cluster-wide convergence when an upstream host or backend starts failing.
+- You can use component toggles (`cluster.rate_limit.enabled`, `cluster.cache.enabled`, `cluster.introspection.enabled`, `cluster.circuit_breaker.enabled`, `cluster.health.enabled`) to enable only the shared behaviors you need, and per-endpoint `rate_limit.cluster_mode: "batched"` on ultra-high-RPS routes where latency matters more than strict exactness.
+
+**Do not use cluster mode when:**
+- You run a single Axle instance, or per-pod rate limits and per-pod caches are acceptable for your workload.
+- Avoiding any external runtime dependency ("stateless, zero-dependency gateway") is a hard operational requirement.
+- Compliance or threat-model constraints prohibit storing cached response bodies or OAuth2 introspection claims in an external in-memory store (or disable `cluster.cache` / `cluster.introspection` while keeping other toggles enabled).
+- Your rate-limited traffic exceeds what a single Redis/Valkey endpoint can handle and `batched` over-admission bounds are not acceptable.
