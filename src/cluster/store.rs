@@ -555,6 +555,25 @@ impl RedisStore {
         Ok(raw.map(Bytes::from))
     }
 
+    /// Fetch raw bytes and remaining TTL for `key` in a single Redis pipeline round-trip.
+    /// Returns `Ok(None)` if the key does not exist or has no positive expiry.
+    pub async fn get_with_pttl(&self, key: &str) -> Result<Option<(Bytes, Duration)>, Unavailable> {
+        let mut pipe = redis::pipe();
+        pipe.cmd("GET").arg(key).cmd("PTTL").arg(key);
+        let (raw, pttl_ms): (Option<Vec<u8>>, i64) = self
+            .run_op("get", |mut conn| async move {
+                pipe.query_async(&mut conn).await
+            })
+            .await?;
+        match raw {
+            Some(bytes) if pttl_ms > 0 => Ok(Some((
+                Bytes::from(bytes),
+                Duration::from_millis(pttl_ms as u64),
+            ))),
+            _ => Ok(None),
+        }
+    }
+
     /// Store `value` at `key` with millisecond expiration `ttl`.
     pub async fn set_px(&self, key: &str, value: Bytes, ttl: Duration) -> Result<(), Unavailable> {
         let key = key.to_string();

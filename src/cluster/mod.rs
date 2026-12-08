@@ -1,10 +1,12 @@
 pub mod cache;
 pub mod ids;
+pub mod introspection;
 pub mod rate_limit;
 pub mod store;
 
 pub use cache::{ClusterCache, L2Entry};
 pub use ids::id_hash;
+pub use introspection::ClusterIntrospectionCache;
 pub use rate_limit::ClusterRateLimiter;
 pub use store::{GcraReply, GcraRequest, RedisStore, Unavailable};
 

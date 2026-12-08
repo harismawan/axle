@@ -1,3 +1,4 @@
+use crate::cluster::ClusterIntrospectionCache;
 use crate::config::{
     ApiKeyAuthConfig, AuthConfig, AuthorizationConfig, CircuitBreakerConfig, ConfigError,
     IntrospectionAuthConfig, IntrospectionClientAuth, JwtAuthConfig, MtlsAuthConfig,
@@ -401,12 +402,14 @@ struct CompiledIntrospection {
     negative_cache_ttl: Duration,
     propagate_claims: Vec<(String, HeaderName)>,
     cache: Arc<IntrospectionCache>,
+    cluster: Option<Arc<ClusterIntrospectionCache>>,
 }
 
 impl CompiledIntrospection {
     fn compile(
         cfg: &IntrospectionAuthConfig,
         cache: Arc<IntrospectionCache>,
+        cluster: Option<Arc<ClusterIntrospectionCache>>,
     ) -> Result<Self, ConfigError> {
         let url = cfg.url.parse::<http::Uri>().map_err(|e| {
             ConfigError::Compile(format!("invalid introspection url '{}': {e}", cfg.url))
@@ -463,6 +466,7 @@ impl CompiledIntrospection {
             negative_cache_ttl: cfg.negative_cache_ttl,
             propagate_claims,
             cache,
+            cluster,
         })
     }
 
@@ -526,6 +530,56 @@ impl CompiledIntrospection {
                 disarmed: false,
             };
 
+            if let Some(cluster) = &self.cluster {
+                if let Some((active, claims, remaining_ttl)) = cluster.get(&key).await {
+                    if active {
+                        let mut ttl = remaining_ttl.min(self.cache_ttl);
+                        if let Some(exp_secs) = claims.get("exp").and_then(|v| v.as_f64()) {
+                            let now_unix = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs_f64();
+                            if exp_secs <= now_unix {
+                                cleanup.remove_now();
+                                let _ = leader_tx.send(Some(IntrospectionOutcome::Inactive));
+                                return Err(AuthError::Unauthorized("expired token"));
+                            }
+                            let remaining = Duration::from_secs_f64((exp_secs - now_unix).max(0.0));
+                            ttl = ttl.min(remaining);
+                        }
+                        if !ttl.is_zero() {
+                            self.cache.insert(
+                                key,
+                                IntrospectionCacheEntry {
+                                    active: true,
+                                    claims: Arc::clone(&claims),
+                                    expires_at: Instant::now() + ttl,
+                                },
+                            );
+                        }
+                        cleanup.remove_now();
+                        let _ =
+                            leader_tx.send(Some(IntrospectionOutcome::Active(Arc::clone(&claims))));
+                        return Ok(claims);
+                    } else {
+                        let ttl = remaining_ttl.min(self.negative_cache_ttl);
+                        if !ttl.is_zero() {
+                            self.cache.insert(
+                                key,
+                                IntrospectionCacheEntry {
+                                    active: false,
+                                    claims: Arc::new(serde_json::Map::new()),
+                                    expires_at: Instant::now() + ttl,
+                                },
+                            );
+                        }
+                        cleanup.remove_now();
+                        let _ = leader_tx.send(Some(IntrospectionOutcome::Inactive));
+                        return Err(AuthError::Unauthorized("inactive token"));
+                    }
+                }
+            }
+
             let outcome = self.call_idp(token, client).await;
 
             // Cache active / inactive outcomes (never cache 503 outage errors)
@@ -554,6 +608,9 @@ impl CompiledIntrospection {
                                 expires_at: Instant::now() + ttl,
                             },
                         );
+                        if let Some(cluster) = &self.cluster {
+                            cluster.put_detached(&key, true, Some(claims.as_ref()), ttl);
+                        }
                     }
                 }
                 IntrospectionOutcome::Inactive => {
@@ -566,6 +623,9 @@ impl CompiledIntrospection {
                                 expires_at: Instant::now() + self.negative_cache_ttl,
                             },
                         );
+                        if let Some(cluster) = &self.cluster {
+                            cluster.put_detached(&key, false, None, self.negative_cache_ttl);
+                        }
                     }
                 }
                 IntrospectionOutcome::Unavailable(_) => {}
@@ -984,9 +1044,18 @@ impl CompiledAuth {
         jwks_cache: Option<Arc<JwksCache>>,
         introspection_cache: Option<Arc<IntrospectionCache>>,
     ) -> Result<Self, ConfigError> {
+        Self::compile_with_caches_and_cluster(cfg, jwks_cache, introspection_cache, None)
+    }
+
+    pub fn compile_with_caches_and_cluster(
+        cfg: &AuthConfig,
+        jwks_cache: Option<Arc<JwksCache>>,
+        introspection_cache: Option<Arc<IntrospectionCache>>,
+        cluster_introspection: Option<Arc<ClusterIntrospectionCache>>,
+    ) -> Result<Self, ConfigError> {
         let mut jwks = jwks_cache;
         let mut intro_c = introspection_cache;
-        Self::compile_with_providers(
+        Self::compile_with_providers_inner(
             cfg,
             &mut |url, interval| {
                 jwks.take()
@@ -1000,6 +1069,7 @@ impl CompiledAuth {
                     ))
                 })
             },
+            cluster_introspection,
         )
     }
 
@@ -1007,6 +1077,15 @@ impl CompiledAuth {
         cfg: &AuthConfig,
         jwks_provider: &mut dyn FnMut(&str, Duration) -> Arc<JwksCache>,
         introspection_provider: &mut dyn FnMut(&IntrospectionAuthConfig) -> Arc<IntrospectionCache>,
+    ) -> Result<Self, ConfigError> {
+        Self::compile_with_providers_inner(cfg, jwks_provider, introspection_provider, None)
+    }
+
+    fn compile_with_providers_inner(
+        cfg: &AuthConfig,
+        jwks_provider: &mut dyn FnMut(&str, Duration) -> Arc<JwksCache>,
+        introspection_provider: &mut dyn FnMut(&IntrospectionAuthConfig) -> Arc<IntrospectionCache>,
+        cluster_introspection: Option<Arc<ClusterIntrospectionCache>>,
     ) -> Result<Self, ConfigError> {
         let api_key = match &cfg.api_key {
             Some(ak) => Some(CompiledApiKey::compile(ak)?),
@@ -1019,7 +1098,11 @@ impl CompiledAuth {
         let introspection = match &cfg.introspection {
             Some(intro) => {
                 let cache = introspection_provider(intro);
-                Some(CompiledIntrospection::compile(intro, cache)?)
+                Some(CompiledIntrospection::compile(
+                    intro,
+                    cache,
+                    cluster_introspection,
+                )?)
             }
             None => None,
         };

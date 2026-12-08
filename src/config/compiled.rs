@@ -5,7 +5,8 @@ use super::{
     RateLimitConfig, RateLimitStrategy, ServerConfig, TracingConfig,
 };
 use crate::cluster::{
-    rate_limit as cluster_rate_limit, ClusterCache, ClusterHandle, ClusterRateLimiter,
+    rate_limit as cluster_rate_limit, ClusterCache, ClusterHandle, ClusterIntrospectionCache,
+    ClusterRateLimiter,
 };
 use crate::metrics::{BackendMetrics, EndpointMetrics, Metrics};
 use crate::middleware::auth::{CompiledAuth, CompiledAuthorization, IntrospectionCache, JwksCache};
@@ -1384,7 +1385,16 @@ impl CompiledEndpoint {
                 let intro = a.introspection.as_ref().map(|ic| {
                     get_or_create_introspection_cache(ic, prev_state, next_state, resets)
                 });
-                Some(Arc::new(CompiledAuth::compile_with_caches(a, jwks, intro)?))
+                let cluster_intro = a
+                    .introspection
+                    .as_ref()
+                    .and_then(|ic| build_cluster_introspection(ic, defaults.cluster));
+                Some(Arc::new(CompiledAuth::compile_with_caches_and_cluster(
+                    a,
+                    jwks,
+                    intro,
+                    cluster_intro,
+                )?))
             }
             None => defaults.auth.cloned(),
         };
@@ -1578,6 +1588,23 @@ fn get_or_create_introspection_cache(
     cache
 }
 
+fn build_cluster_introspection(
+    cfg: &IntrospectionAuthConfig,
+    cluster: Option<&Arc<ClusterHandle>>,
+) -> Option<Arc<ClusterIntrospectionCache>> {
+    cluster.and_then(|handle| {
+        if handle.cfg.introspection.enabled {
+            Some(ClusterIntrospectionCache::new(
+                handle,
+                &cfg.url,
+                &cfg.client_id,
+            ))
+        } else {
+            None
+        }
+    })
+}
+
 fn wrap_rate_limit(
     local: Arc<RateLimiter>,
     cluster: Option<&Arc<ClusterHandle>>,
@@ -1680,7 +1707,16 @@ impl CompiledGateway {
                 let intro = a.introspection.as_ref().map(|ic| {
                     get_or_create_introspection_cache(ic, prev_state, &mut next_state, &mut resets)
                 });
-                Some(Arc::new(CompiledAuth::compile_with_caches(a, jwks, intro)?))
+                let cluster_intro = a
+                    .introspection
+                    .as_ref()
+                    .and_then(|ic| build_cluster_introspection(ic, cluster));
+                Some(Arc::new(CompiledAuth::compile_with_caches_and_cluster(
+                    a,
+                    jwks,
+                    intro,
+                    cluster_intro,
+                )?))
             }
             _ => None,
         };

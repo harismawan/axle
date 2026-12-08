@@ -1988,3 +1988,642 @@ endpoints:
 
     let _ = shutdown.send(());
 }
+
+async fn spawn_introspection_upstream() -> String {
+    spawn_mock_server(|req| async move {
+        let user = req
+            .headers()
+            .get("x-user-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let body = serde_json::to_vec(&serde_json::json!({ "user": user })).unwrap();
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(body)))
+            .unwrap()
+    })
+    .await
+}
+
+async fn spawn_mock_idp<F>(responder: F) -> (String, Arc<AtomicUsize>)
+where
+    F: Fn(&str) -> (StatusCode, serde_json::Value) + Send + Sync + 'static,
+{
+    use http_body_util::BodyExt as _;
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let responder = Arc::new(responder);
+
+    let url = spawn_mock_server(move |req| {
+        let hits = Arc::clone(&hits_srv);
+        let responder = Arc::clone(&responder);
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            let body_bytes = req.into_body().collect().await.unwrap().to_bytes();
+            let form = String::from_utf8_lossy(&body_bytes);
+            let token = form
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("token="))
+                .unwrap_or("");
+            let (status, payload) = responder(token);
+            Response::builder()
+                .status(status)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(
+                    serde_json::to_vec(&payload).unwrap(),
+                )))
+                .unwrap()
+        }
+    })
+    .await;
+
+    (url, hits)
+}
+
+fn introspection_gateway_yaml(
+    redis_url: &str,
+    prefix: &str,
+    idp_url: &str,
+    upstream_url: &str,
+    cache_ttl: &str,
+    negative_cache_ttl: &str,
+) -> String {
+    format!(
+        r#"
+version: 1
+name: cluster-introspection-test
+server:
+  listen: "127.0.0.1:0"
+  timeout: "5s"
+cluster:
+  enabled: true
+  redis:
+    url: "{redis_url}"
+    key_prefix: "{prefix}"
+    timeout: "500ms"
+  introspection:
+    enabled: true
+auth:
+  introspection:
+    url: "{idp_url}/introspect"
+    client_id: "axle-gw"
+    client_secret: "s3cr3t"
+    timeout: "2s"
+    cache_ttl: "{cache_ttl}"
+    negative_cache_ttl: "{negative_cache_ttl}"
+    propagate_claims:
+      sub: "X-User-Id"
+endpoints:
+  - path: "/v1/protected"
+    method: "GET"
+    output_encoding: "no-op"
+    input_headers: ["*"]
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/protected"
+"#
+    )
+}
+
+#[tokio::test]
+async fn introspection_l2_shared_between_gateways() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+
+    let upstream_url = spawn_introspection_upstream().await;
+    let (idp_url, idp_hits) = spawn_mock_idp(|token| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        if token == "shared-active-token" {
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "active": true,
+                    "sub": "alice",
+                    "scope": "orders:read",
+                    "exp": now + 300
+                }),
+            )
+        } else {
+            (StatusCode::OK, serde_json::json!({ "active": false }))
+        }
+    })
+    .await;
+
+    let prefix = unique_prefix();
+    let yaml = introspection_gateway_yaml(&url, &prefix, &idp_url, &upstream_url, "60s", "10s");
+
+    let (gw_a, _ha, sa) = start_gateway_with_holder(&yaml).await;
+    let (gw_b, _hb, sb) = start_gateway_with_holder(&yaml).await;
+    let client = reqwest::Client::new();
+
+    // First request via A -> IdP called once, 200 with propagated sub
+    let resp_a = client
+        .get(format!("{gw_a}/v1/protected"))
+        .header("Authorization", "Bearer shared-active-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_a.status(), 200);
+    let body_a: serde_json::Value = resp_a.json().await.unwrap();
+    assert_eq!(body_a["user"], "alice");
+    assert_eq!(idp_hits.load(Ordering::SeqCst), 1);
+
+    // Wait briefly for detached L2 write to settle
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Second request via B -> served from L2 without calling IdP again
+    let resp_b = client
+        .get(format!("{gw_b}/v1/protected"))
+        .header("Authorization", "Bearer shared-active-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_b.status(), 200);
+    let body_b: serde_json::Value = resp_b.json().await.unwrap();
+    assert_eq!(body_b["user"], "alice");
+    assert_eq!(
+        idp_hits.load(Ordering::SeqCst),
+        1,
+        "gateway B should reuse introspection outcome from L2 without calling IdP"
+    );
+
+    let _ = sa.send(());
+    let _ = sb.send(());
+}
+
+#[tokio::test]
+async fn introspection_negative_cached_in_l2() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+
+    let upstream_url = spawn_introspection_upstream().await;
+    let (idp_url, idp_hits) =
+        spawn_mock_idp(|_token| (StatusCode::OK, serde_json::json!({ "active": false }))).await;
+
+    let prefix = unique_prefix();
+    let yaml = introspection_gateway_yaml(&url, &prefix, &idp_url, &upstream_url, "60s", "10s");
+
+    let (gw_a, _ha, sa) = start_gateway_with_holder(&yaml).await;
+    let (gw_b, _hb, sb) = start_gateway_with_holder(&yaml).await;
+    let client = reqwest::Client::new();
+
+    // Inactive token via A -> 401, IdP called once
+    let resp_a = client
+        .get(format!("{gw_a}/v1/protected"))
+        .header("Authorization", "Bearer bad-token-1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_a.status(), 401);
+    assert_eq!(idp_hits.load(Ordering::SeqCst), 1);
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Same inactive token via B -> 401, served from L2 negative cache without calling IdP
+    let resp_b = client
+        .get(format!("{gw_b}/v1/protected"))
+        .header("Authorization", "Bearer bad-token-1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_b.status(), 401);
+    assert_eq!(
+        idp_hits.load(Ordering::SeqCst),
+        1,
+        "gateway B should reuse negative introspection cache entry from L2"
+    );
+
+    let _ = sa.send(());
+    let _ = sb.send(());
+}
+
+#[tokio::test]
+async fn introspection_l2_never_stores_raw_token() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+
+    let raw_active = "raw-secret-active-token-9f8e7d6c5b4a";
+    let raw_inactive = "raw-secret-inactive-token-1a2b3c4d5e6f";
+
+    let upstream_url = spawn_introspection_upstream().await;
+    let (idp_url, idp_hits) = spawn_mock_idp(move |token| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        if token == raw_active {
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "active": true,
+                    "sub": "alice",
+                    "exp": now + 300
+                }),
+            )
+        } else {
+            (StatusCode::OK, serde_json::json!({ "active": false }))
+        }
+    })
+    .await;
+
+    let prefix = unique_prefix();
+    let yaml = introspection_gateway_yaml(&url, &prefix, &idp_url, &upstream_url, "60s", "10s");
+
+    let (gw_a, _ha, sa) = start_gateway_with_holder(&yaml).await;
+    let client = reqwest::Client::new();
+
+    let r_act = client
+        .get(format!("{gw_a}/v1/protected"))
+        .header("Authorization", format!("Bearer {raw_active}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_act.status(), 200);
+
+    let r_inact = client
+        .get(format!("{gw_a}/v1/protected"))
+        .header("Authorization", format!("Bearer {raw_inactive}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_inact.status(), 401);
+    assert_eq!(idp_hits.load(Ordering::SeqCst), 2);
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Scan every key under the test prefix in Redis and inspect both key names and values
+    let redis_client = redis::Client::open(url.as_str()).expect("redis client");
+    let mut conn = redis_client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("redis conn");
+
+    let mut cursor: u64 = 0;
+    let mut keys: Vec<String> = Vec::new();
+    let pattern = format!("{prefix}*");
+    loop {
+        let (next_cursor, batch): (u64, Vec<String>) = redis::cmd("SCAN")
+            .arg(cursor)
+            .arg("MATCH")
+            .arg(&pattern)
+            .arg("COUNT")
+            .arg(100)
+            .query_async(&mut conn)
+            .await
+            .expect("SCAN");
+        keys.extend(batch);
+        cursor = next_cursor;
+        if cursor == 0 {
+            break;
+        }
+    }
+
+    assert!(
+        keys.len() >= 2,
+        "expected at least 2 introspection L2 keys under prefix {prefix}, found {keys:?}"
+    );
+
+    for key in &keys {
+        assert!(
+            !key.contains(raw_active) && !key.contains(raw_inactive),
+            "Redis key must never contain raw token: {key}"
+        );
+        let raw_val: Vec<u8> = redis::cmd("GET")
+            .arg(key)
+            .query_async(&mut conn)
+            .await
+            .expect("GET");
+        let val_lossy = String::from_utf8_lossy(&raw_val);
+        assert!(
+            !val_lossy.contains(raw_active) && !val_lossy.contains(raw_inactive),
+            "Redis value for {key} must never contain raw token: {val_lossy}"
+        );
+    }
+
+    let _ = sa.send(());
+}
+
+#[tokio::test]
+async fn introspection_l2_respects_exp() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+
+    let upstream_url = spawn_introspection_upstream().await;
+    // Compute fixed exp 1s ahead on the first IdP call so gateway startup never eats into the 1s
+    // window: A caches it with TTL capped by exp (~1s), and after 1.5s L2 has expired so B calls
+    // IdP again and rejects the now-expired token.
+    let exp_slot = Arc::new(std::sync::OnceLock::<f64>::new());
+    let exp_srv = Arc::clone(&exp_slot);
+
+    let (idp_url, idp_hits) = spawn_mock_idp(move |_token| {
+        let exp_at = *exp_srv.get_or_init(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs_f64()
+                + 1.0
+        });
+        (
+            StatusCode::OK,
+            serde_json::json!({
+                "active": true,
+                "sub": "carol",
+                "exp": exp_at
+            }),
+        )
+    })
+    .await;
+
+    let prefix = unique_prefix();
+    let yaml = introspection_gateway_yaml(&url, &prefix, &idp_url, &upstream_url, "60s", "5s");
+
+    let (gw_a, _ha, sa) = start_gateway_with_holder(&yaml).await;
+    let (gw_b, _hb, sb) = start_gateway_with_holder(&yaml).await;
+    let client = reqwest::Client::new();
+
+    // Request via A -> active, cached with TTL capped by exp (~1s) instead of cache_ttl (60s)
+    let resp_a = client
+        .get(format!("{gw_a}/v1/protected"))
+        .header("Authorization", "Bearer short-exp-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_a.status(), 200);
+    assert_eq!(idp_hits.load(Ordering::SeqCst), 1);
+
+    // Wait 1.5s so exp passes and L2 entry expires
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    // Request via B -> L2 expired, B calls IdP again and gets expired/inactive handling (401)
+    let resp_b = client
+        .get(format!("{gw_b}/v1/protected"))
+        .header("Authorization", "Bearer short-exp-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_b.status(), 401);
+    assert_eq!(
+        idp_hits.load(Ordering::SeqCst),
+        2,
+        "gateway B must call IdP again after token exp passes despite cache_ttl=60s"
+    );
+
+    let _ = sa.send(());
+    let _ = sb.send(());
+}
+
+#[tokio::test]
+async fn introspection_l2_rejects_locally_expired_claims() {
+    use sha2::{Digest, Sha256};
+
+    let Some(url) = redis_url() else {
+        return;
+    };
+
+    let upstream_url = spawn_introspection_upstream().await;
+    let (idp_url, idp_hits) = spawn_mock_idp(|_token| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        (
+            StatusCode::OK,
+            serde_json::json!({
+                "active": true,
+                "sub": "fresh",
+                "exp": now + 300
+            }),
+        )
+    })
+    .await;
+
+    let prefix = unique_prefix();
+    let yaml = introspection_gateway_yaml(&url, &prefix, &idp_url, &upstream_url, "60s", "5s");
+    let (gw_b, _hb, sb) = start_gateway_with_holder(&yaml).await;
+
+    // Seed L2 directly with an active entry whose Redis TTL is still 30s, but claims.exp is in the past
+    let store = RedisStore::new(
+        &ClusterRedisConfig {
+            url: url.clone(),
+            key_prefix: prefix.clone(),
+            timeout: Duration::from_secs(1),
+            pool_size: 1,
+            ..Default::default()
+        },
+        Arc::new(Metrics::new()),
+    )
+    .expect("store");
+
+    let introspect_url = format!("{idp_url}/introspect");
+    let id = axle::cluster::id_hash(&[introspect_url.as_bytes(), b"axle-gw"]);
+    let raw_token = "clock-skew-expired-token";
+    let digest: [u8; 32] = Sha256::digest(raw_token.as_bytes()).into();
+    let mut hex_hash = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex_hash, "{b:02x}");
+    }
+    let redis_key = store.key("ic", &id, &format!(":{hex_hash}"));
+    let payload = serde_json::to_vec(&serde_json::json!({
+        "active": true,
+        "claims": {
+            "active": true,
+            "sub": "stale-user",
+            "exp": 1
+        }
+    }))
+    .unwrap();
+    store
+        .set_px(&redis_key, Bytes::from(payload), Duration::from_secs(30))
+        .await
+        .expect("seed L2");
+
+    // Gateway B hits L2, sees exp <= now locally, and must reject with 401 (never serve it)
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(format!("{gw_b}/v1/protected"))
+        .header("Authorization", format!("Bearer {raw_token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        401,
+        "active L2 entry with locally expired exp must be rejected as 401"
+    );
+    assert_eq!(
+        idp_hits.load(Ordering::SeqCst),
+        0,
+        "expired L2 entry should be rejected like existing IdP exp check without serving"
+    );
+
+    let _ = sb.send(());
+}
+
+#[tokio::test]
+async fn introspection_l2_unavailable_falls_back_to_l1() {
+    let upstream_url = spawn_introspection_upstream().await;
+    let (idp_url, idp_hits) = spawn_mock_idp(|_token| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        (
+            StatusCode::OK,
+            serde_json::json!({
+                "active": true,
+                "sub": "alice",
+                "exp": now + 300
+            }),
+        )
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+version: 1
+name: cluster-introspection-fallback-test
+server:
+  listen: "127.0.0.1:0"
+  timeout: "5s"
+cluster:
+  enabled: true
+  redis:
+    url: "redis://127.0.0.1:1"
+    timeout: "50ms"
+  introspection:
+    enabled: true
+auth:
+  introspection:
+    url: "{idp_url}/introspect"
+    client_id: "axle-gw"
+    client_secret: "s3cr3t"
+    timeout: "2s"
+    cache_ttl: "60s"
+    negative_cache_ttl: "5s"
+    propagate_claims:
+      sub: "X-User-Id"
+endpoints:
+  - path: "/v1/protected"
+    method: "GET"
+    output_encoding: "no-op"
+    input_headers: ["*"]
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/protected"
+"#
+    );
+
+    let (gw_url, _holder, shutdown) = start_gateway_with_holder(&yaml).await;
+    let client = reqwest::Client::new();
+
+    // First request misses L1 and L2 (Redis down), calls IdP, caches in L1
+    let r1 = client
+        .get(format!("{gw_url}/v1/protected"))
+        .header("Authorization", "Bearer fallback-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+    assert_eq!(idp_hits.load(Ordering::SeqCst), 1);
+
+    // Second request hits L1 directly despite Redis being down
+    let r2 = client
+        .get(format!("{gw_url}/v1/protected"))
+        .header("Authorization", "Bearer fallback-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+    assert_eq!(idp_hits.load(Ordering::SeqCst), 1);
+
+    let metrics_text = client
+        .get(format!("{gw_url}/__metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        metrics_text.contains(r#"axle_cluster_fallback_total{component="introspection"}"#),
+        "expected introspection fallback metric when Redis is unavailable:\n{metrics_text}"
+    );
+
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn introspection_l2_never_caches_idp_503() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+
+    let upstream_url = spawn_introspection_upstream().await;
+    let idp_down = Arc::new(AtomicBool::new(true));
+    let down_srv = Arc::clone(&idp_down);
+    let (idp_url, idp_hits) = spawn_mock_idp(move |_token| {
+        if down_srv.load(Ordering::SeqCst) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": "outage" }),
+            );
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        (
+            StatusCode::OK,
+            serde_json::json!({
+                "active": true,
+                "sub": "recovered",
+                "exp": now + 300
+            }),
+        )
+    })
+    .await;
+
+    let prefix = unique_prefix();
+    let yaml = introspection_gateway_yaml(&url, &prefix, &idp_url, &upstream_url, "60s", "10s");
+
+    let (gw_a, _ha, sa) = start_gateway_with_holder(&yaml).await;
+    let (gw_b, _hb, sb) = start_gateway_with_holder(&yaml).await;
+    let client = reqwest::Client::new();
+
+    // IdP returns 500 -> gateway A fails closed with 503 and must NOT write to L2
+    let r_err = client
+        .get(format!("{gw_a}/v1/protected"))
+        .header("Authorization", "Bearer outage-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_err.status(), 503);
+    assert_eq!(idp_hits.load(Ordering::SeqCst), 1);
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // IdP recovers -> gateway B must call IdP (no cached 503 in L2) and succeed with 200
+    idp_down.store(false, Ordering::SeqCst);
+    let r_ok = client
+        .get(format!("{gw_b}/v1/protected"))
+        .header("Authorization", "Bearer outage-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ok.status(), 200);
+    assert_eq!(idp_hits.load(Ordering::SeqCst), 2);
+
+    let _ = sa.send(());
+    let _ = sb.send(());
+}
