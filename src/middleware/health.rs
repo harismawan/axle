@@ -987,6 +987,15 @@ mod tests {
             slot.record_active_result(true, &hc),
             ActiveTransition::Unchanged
         );
+        // Flapping back to failure before healthy_threshold stays unhealthy.
+        assert_eq!(
+            slot.record_active_result(false, &hc),
+            ActiveTransition::StillUnhealthy
+        );
+        assert_eq!(
+            slot.record_active_result(true, &hc),
+            ActiveTransition::Unchanged
+        );
         assert_eq!(
             slot.record_active_result(true, &hc),
             ActiveTransition::BecameHealthy

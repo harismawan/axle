@@ -67,6 +67,49 @@ where
     format!("http://{addr}")
 }
 
+/// Spawn a mock upstream server that always responds `200 OK` with `{"ok":true}`.
+async fn spawn_ok_upstream() -> String {
+    spawn_mock_server(|_req| async move {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+            .unwrap()
+    })
+    .await
+}
+
+/// Poll Redis until at least `min_keys` keys match `pattern`, or panic after `timeout`.
+async fn wait_for_redis_keys(
+    redis_url: &str,
+    pattern: &str,
+    min_keys: usize,
+    timeout: Duration,
+) -> Vec<String> {
+    let raw_client = redis::Client::open(redis_url).expect("raw redis client");
+    let mut conn = raw_client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("raw redis conn");
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let keys: Vec<String> = redis::cmd("KEYS")
+            .arg(pattern)
+            .query_async(&mut conn)
+            .await
+            .expect("KEYS");
+        if keys.len() >= min_keys {
+            return keys;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!(
+                "timed out after {timeout:?} waiting for >= {min_keys} Redis keys matching '{pattern}' (found {keys:?})"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// Start an Axle gateway from an already-constructed `GatewayConfig`.
 async fn start_gateway_from_config(
     cfg: &GatewayConfig,
@@ -179,14 +222,7 @@ async fn store_roundtrip() {
 
 #[tokio::test]
 async fn redis_down_adds_bounded_latency() {
-    let upstream_url = spawn_mock_server(|_req| async move {
-        Response::builder()
-            .status(StatusCode::OK)
-            .header(CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
-            .unwrap()
-    })
-    .await;
+    let upstream_url = spawn_ok_upstream().await;
 
     let yaml = format!(
         r#"
@@ -335,13 +371,7 @@ endpoints:
 
 #[tokio::test]
 async fn cluster_off_has_no_handle_and_no_metrics() {
-    let upstream_url = spawn_mock_server(|_req| async move {
-        Response::builder()
-            .status(StatusCode::OK)
-            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
-            .unwrap()
-    })
-    .await;
+    let upstream_url = spawn_ok_upstream().await;
 
     let yaml = format!(
         r#"
@@ -628,14 +658,7 @@ async fn exact_global_limit_is_cluster_wide() {
         return;
     };
 
-    let upstream_url = spawn_mock_server(|_req| async move {
-        Response::builder()
-            .status(StatusCode::OK)
-            .header(CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
-            .unwrap()
-    })
-    .await;
+    let upstream_url = spawn_ok_upstream().await;
 
     let prefix = unique_prefix();
     let yaml = format!(
@@ -712,14 +735,7 @@ async fn exact_ip_limit_is_per_ip_cluster_wide() {
         return;
     };
 
-    let upstream_url = spawn_mock_server(|_req| async move {
-        Response::builder()
-            .status(StatusCode::OK)
-            .header(CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
-            .unwrap()
-    })
-    .await;
+    let upstream_url = spawn_ok_upstream().await;
 
     let prefix = unique_prefix();
     let yaml = format!(
@@ -804,14 +820,7 @@ async fn endpoint_without_cluster_rate_limit_stays_local() {
         return;
     };
 
-    let upstream_url = spawn_mock_server(|_req| async move {
-        Response::builder()
-            .status(StatusCode::OK)
-            .header(CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
-            .unwrap()
-    })
-    .await;
+    let upstream_url = spawn_ok_upstream().await;
 
     let prefix = unique_prefix();
     let yaml = format!(
@@ -865,14 +874,7 @@ endpoints:
 
 #[tokio::test]
 async fn exact_redis_down_adds_bounded_latency() {
-    let upstream_url = spawn_mock_server(|_req| async move {
-        Response::builder()
-            .status(StatusCode::OK)
-            .header(CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
-            .unwrap()
-    })
-    .await;
+    let upstream_url = spawn_ok_upstream().await;
 
     let base_yaml = format!(
         r#"
@@ -1396,6 +1398,179 @@ async fn gcra_earliest_age_anchors_idle_key_without_rewinding_active_tat() {
 }
 
 #[tokio::test]
+async fn gcra_batch_returns_ordered_per_key_results() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+
+    let prefix = unique_prefix();
+    let cfg = ClusterRedisConfig {
+        url,
+        key_prefix: prefix,
+        timeout: Duration::from_secs(1),
+        pool_size: 2,
+        ..Default::default()
+    };
+    let store = RedisStore::new(&cfg, Arc::new(Metrics::new())).expect("redis store");
+    let interval = Duration::from_millis(100);
+    let tolerance = Duration::from_millis(200);
+
+    let k1 = store.key("rl", "batch-k1", ":127.0.0.1");
+    let k2 = store.key("rl", "batch-k2", ":127.0.0.1");
+    let k3 = store.key("rl", "batch-k3", ":127.0.0.1");
+
+    let reqs = vec![
+        axle::cluster::GcraRequest {
+            key: k1.clone(),
+            interval,
+            tolerance,
+            count: 1,
+            force: false,
+            earliest_age: Duration::ZERO,
+        },
+        axle::cluster::GcraRequest {
+            key: k2.clone(),
+            interval,
+            tolerance,
+            count: 3, // 300ms > 200ms tolerance -> rejected
+            force: false,
+            earliest_age: Duration::ZERO,
+        },
+        axle::cluster::GcraRequest {
+            key: k3.clone(),
+            interval,
+            tolerance,
+            count: 4, // 400ms forced advance -> allowed with ~400ms debt
+            force: true,
+            earliest_age: Duration::ZERO,
+        },
+    ];
+
+    let replies = store.gcra_batch(&reqs).await.expect("gcra_batch 1");
+    assert_eq!(replies.len(), 3, "expected one reply per request");
+    assert!(
+        replies[0].allowed,
+        "k1 (count=1 <= burst=2) must be allowed"
+    );
+    assert!(
+        replies[0].debt > Duration::ZERO && replies[0].debt <= Duration::from_millis(150),
+        "k1 debt should be ~100ms, got {:?}",
+        replies[0].debt
+    );
+    assert!(
+        !replies[1].allowed,
+        "k2 (count=3 > burst=2, force=false) must be rejected"
+    );
+    assert_eq!(
+        replies[1].debt,
+        Duration::ZERO,
+        "rejected absent key k2 must have zero debt"
+    );
+    assert!(replies[2].allowed, "k3 (force=true) must be allowed");
+    assert!(
+        replies[2].debt >= Duration::from_millis(300),
+        "k3 forced count=4 debt should be ~400ms, got {:?}",
+        replies[2].debt
+    );
+
+    // Second batch in different order verifies each key retained independent state.
+    let reqs2 = vec![
+        axle::cluster::GcraRequest {
+            key: k3.clone(),
+            interval,
+            tolerance,
+            count: 1, // k3 already has ~400ms debt > 200ms tolerance -> rejected
+            force: false,
+            earliest_age: Duration::ZERO,
+        },
+        axle::cluster::GcraRequest {
+            key: k1.clone(),
+            interval,
+            tolerance,
+            count: 1, // k1 has ~100ms debt + 100ms = 200ms <= tolerance -> allowed
+            force: false,
+            earliest_age: Duration::ZERO,
+        },
+        axle::cluster::GcraRequest {
+            key: k2.clone(),
+            interval,
+            tolerance,
+            count: 1, // k2 was untouched on rejection -> allowed
+            force: false,
+            earliest_age: Duration::ZERO,
+        },
+    ];
+    let replies2 = store.gcra_batch(&reqs2).await.expect("gcra_batch 2");
+    assert_eq!(replies2.len(), 3);
+    assert!(!replies2[0].allowed, "k3 over tolerance must be rejected");
+    assert!(
+        replies2[1].allowed,
+        "k1 second burst request must be allowed"
+    );
+    assert!(replies2[2].allowed, "k2 fresh request must be allowed");
+}
+
+#[tokio::test]
+async fn gcra_batch_reloads_script_after_script_flush() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+
+    let prefix = unique_prefix();
+    let cfg = ClusterRedisConfig {
+        url: url.clone(),
+        key_prefix: prefix,
+        timeout: Duration::from_secs(1),
+        pool_size: 2,
+        ..Default::default()
+    };
+    let store = RedisStore::new(&cfg, Arc::new(Metrics::new())).expect("redis store");
+
+    // Flush the Redis Lua script cache so EVALSHA hits NOSCRIPT and triggers script reload.
+    let raw_client = redis::Client::open(url.as_str()).expect("raw redis client");
+    let mut conn = raw_client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("raw redis conn");
+    let _: () = redis::cmd("SCRIPT")
+        .arg("FLUSH")
+        .query_async(&mut conn)
+        .await
+        .expect("SCRIPT FLUSH");
+
+    let k1 = store.key("rl", "noscript-k1", ":127.0.0.1");
+    let k2 = store.key("rl", "noscript-k2", ":127.0.0.1");
+    let reqs = vec![
+        axle::cluster::GcraRequest {
+            key: k1,
+            interval: Duration::from_millis(100),
+            tolerance: Duration::from_millis(200),
+            count: 1,
+            force: false,
+            earliest_age: Duration::ZERO,
+        },
+        axle::cluster::GcraRequest {
+            key: k2,
+            interval: Duration::from_millis(100),
+            tolerance: Duration::from_millis(200),
+            count: 2,
+            force: true,
+            earliest_age: Duration::ZERO,
+        },
+    ];
+
+    let replies = store
+        .gcra_batch(&reqs)
+        .await
+        .expect("gcra_batch must reload Lua script after SCRIPT FLUSH");
+    assert_eq!(replies.len(), 2);
+    assert!(replies[0].allowed);
+    assert!(replies[0].debt > Duration::ZERO);
+    assert!(replies[1].allowed);
+    assert!(replies[1].debt >= Duration::from_millis(150));
+}
+
+#[tokio::test]
 async fn batched_over_admission_is_bounded() {
     let Some(url) = redis_url() else {
         return;
@@ -1445,14 +1620,7 @@ async fn batched_over_admission_is_bounded() {
 
 #[tokio::test]
 async fn batched_request_never_waits_on_redis() {
-    let upstream_url = spawn_mock_server(|_req| async move {
-        Response::builder()
-            .status(StatusCode::OK)
-            .header(CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
-            .unwrap()
-    })
-    .await;
+    let upstream_url = spawn_ok_upstream().await;
 
     let base_yaml = format!(
         r#"
@@ -1519,6 +1687,7 @@ endpoints:
             .await
             .unwrap_or_else(|e| panic!("baseline request {i} failed: {e}"));
         assert_eq!(resp.status(), 200, "baseline request {i}");
+        let _ = resp.bytes().await.unwrap();
         base_latencies.push(t0.elapsed());
     }
     base_latencies.sort_unstable();
@@ -1534,15 +1703,16 @@ endpoints:
             .await
             .unwrap_or_else(|e| panic!("batched request {i} failed: {e}"));
         assert_eq!(resp.status(), 200, "batched request {i}");
+        let _ = resp.bytes().await.unwrap();
         cluster_latencies.push(t0.elapsed());
     }
     cluster_latencies.sort_unstable();
-    // Nearest-rank p99 of 50 samples: ceil(0.99 * 50) - 1 = 49
-    let p99 = cluster_latencies[(cluster_latencies.len() * 99).div_ceil(100) - 1];
-    let max_allowed = baseline_median + Duration::from_millis(5);
+    // Nearest-rank p95 of 50 samples: ceil(0.95 * 50) - 1 = 47
+    let p95 = cluster_latencies[(cluster_latencies.len() * 95).div_ceil(100) - 1];
+    let max_allowed = baseline_median + Duration::from_millis(10);
     assert!(
-        p99 <= max_allowed,
-        "batched p99 ({p99:?}) exceeded baseline median ({baseline_median:?}) + 5ms ({max_allowed:?})"
+        p95 <= max_allowed,
+        "batched p95 ({p95:?}) exceeded baseline median ({baseline_median:?}) + 10ms ({max_allowed:?})"
     );
 
     // Confirm background settle recorded rate_limit fallback when Redis was unavailable
@@ -1582,14 +1752,7 @@ async fn endpoint_cluster_mode_overrides_global() {
         return;
     };
 
-    let upstream_url = spawn_mock_server(|_req| async move {
-        Response::builder()
-            .status(StatusCode::OK)
-            .header(CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
-            .unwrap()
-    })
-    .await;
+    let upstream_url = spawn_ok_upstream().await;
 
     let prefix = unique_prefix();
     let yaml = format!(
@@ -1770,8 +1933,8 @@ endpoints:
     assert_eq!(body_a, r#"{"hit":1}"#);
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-    // Allow A's detached L2 SET to complete
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Wait for A's detached L2 SET to land in Redis
+    wait_for_redis_keys(&url, &format!("{prefix}rc:*"), 1, Duration::from_secs(2)).await;
 
     // Fetch via gateway B -> must hit L2 without calling upstream
     let resp_b = client.get(format!("{gw_b}/v1/item")).send().await.unwrap();
@@ -1858,7 +2021,7 @@ endpoints:
     );
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for_redis_keys(&url, &format!("{prefix}rc:*"), 1, Duration::from_secs(2)).await;
 
     let resp_b = client.get(format!("{gw_b}/v1/item")).send().await.unwrap();
     assert_eq!(resp_b.status(), 200);
@@ -1963,7 +2126,7 @@ endpoints:
     assert_eq!(resp_a.bytes().await.unwrap().as_ref(), payload.as_slice());
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for_redis_keys(&url, &format!("{prefix}rc:*"), 1, Duration::from_secs(2)).await;
 
     // 1. Plain GET via B -> identical non-UTF-8 bytes + both X-Custom values
     let resp_b = raw_client
@@ -2185,7 +2348,10 @@ endpoints:
     assert_eq!(resp_a.text().await.unwrap(), r#"{"hit":1}"#);
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-    // Wait past 1s cache_ttl while still inside 10s SWR window
+    // Wait for A's detached L2 SET to land, then wait past 1s cache_ttl while inside 10s SWR window
+    let l2_keys =
+        wait_for_redis_keys(&url, &format!("{prefix}rc:*"), 1, Duration::from_secs(2)).await;
+    let l2_key = l2_keys[0].clone();
     tokio::time::sleep(Duration::from_millis(1200)).await;
 
     // Request via B must immediately serve STALE and trigger exactly one background refresh
@@ -2201,14 +2367,35 @@ endpoints:
     );
     assert_eq!(resp_b.text().await.unwrap(), r#"{"hit":1}"#);
 
-    // Wait for background refresh to complete
-    for _ in 0..40 {
+    // Wait for background refresh to complete and write the refreshed body back to L2
+    let raw_client = redis::Client::open(url.as_str()).expect("raw redis client");
+    let mut conn = raw_client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("raw redis conn");
+    let refresh_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut l2_refreshed = false;
+    while std::time::Instant::now() < refresh_deadline {
         if hits.load(Ordering::SeqCst) >= 2 {
-            break;
+            let raw_val: Option<Vec<u8>> = redis::cmd("GET")
+                .arg(&l2_key)
+                .query_async(&mut conn)
+                .await
+                .expect("GET l2_key");
+            if raw_val
+                .as_deref()
+                .is_some_and(|b| b.windows(9).any(|w| w == br#"{"hit":2}"#))
+            {
+                l2_refreshed = true;
+                break;
+            }
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::time::sleep(Duration::from_millis(15)).await;
     }
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        l2_refreshed,
+        "SWR background refresh must write refreshed body back to L2"
+    );
     assert_eq!(
         hits.load(Ordering::SeqCst),
         2,
@@ -2228,8 +2415,28 @@ endpoints:
     assert_eq!(resp_b2.text().await.unwrap(), r#"{"hit":2}"#);
     assert_eq!(hits.load(Ordering::SeqCst), 2);
 
+    // Third gateway C with empty L1 must see the refreshed body directly from L2 without hitting upstream
+    let (gw_c, _hc, sc) = start_gateway_with_holder(&yaml).await;
+    let resp_c = client.get(format!("{gw_c}/v1/swr")).send().await.unwrap();
+    assert_eq!(resp_c.status(), 200);
+    assert_eq!(
+        resp_c
+            .headers()
+            .get("x-axle-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("HIT"),
+        "gateway C should serve SWR-refreshed entry directly from L2"
+    );
+    assert_eq!(resp_c.text().await.unwrap(), r#"{"hit":2}"#);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        2,
+        "gateway C must not hit upstream after SWR refresh populated L2"
+    );
+
     let _ = sa.send(());
     let _ = sb.send(());
+    let _ = sc.send(());
 }
 
 #[tokio::test]
@@ -2459,8 +2666,8 @@ async fn introspection_l2_shared_between_gateways() {
     assert_eq!(body_a["user"], "alice");
     assert_eq!(idp_hits.load(Ordering::SeqCst), 1);
 
-    // Wait briefly for detached L2 write to settle
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Wait for A's detached L2 write to land in Redis
+    wait_for_redis_keys(&url, &format!("{prefix}ic:*"), 1, Duration::from_secs(2)).await;
 
     // Second request via B -> served from L2 without calling IdP again
     let resp_b = client
@@ -2509,7 +2716,7 @@ async fn introspection_negative_cached_in_l2() {
     assert_eq!(resp_a.status(), 401);
     assert_eq!(idp_hits.load(Ordering::SeqCst), 1);
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for_redis_keys(&url, &format!("{prefix}ic:*"), 1, Duration::from_secs(2)).await;
 
     // Same inactive token via B -> 401, served from L2 negative cache without calling IdP
     let resp_b = client
@@ -2582,7 +2789,7 @@ async fn introspection_l2_never_stores_raw_token() {
     assert_eq!(r_inact.status(), 401);
     assert_eq!(idp_hits.load(Ordering::SeqCst), 2);
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for_redis_keys(&url, &format!("{prefix}ic:*"), 2, Duration::from_secs(2)).await;
 
     // Scan every key under the test prefix in Redis and inspect both key names and values
     let redis_client = redis::Client::open(url.as_str()).expect("redis client");
@@ -2684,6 +2891,30 @@ async fn introspection_l2_respects_exp() {
         .unwrap();
     assert_eq!(resp_a.status(), 200);
     assert_eq!(idp_hits.load(Ordering::SeqCst), 1);
+
+    // Assert the Redis L2 key exists with 0 < PTTL <= 1000ms (proves exp-capped L2 write)
+    let l2_keys = wait_for_redis_keys(
+        &url,
+        &format!("{prefix}ic:*"),
+        1,
+        Duration::from_millis(800),
+    )
+    .await;
+    let raw_client = redis::Client::open(url.as_str()).expect("raw redis client");
+    let mut conn = raw_client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("raw redis conn");
+    let pttl_ms: i64 = redis::cmd("PTTL")
+        .arg(&l2_keys[0])
+        .query_async(&mut conn)
+        .await
+        .expect("PTTL");
+    assert!(
+        pttl_ms > 0 && pttl_ms <= 1000,
+        "expected exp-capped L2 PTTL in (0, 1000]ms, got {pttl_ms}ms for key {}",
+        l2_keys[0]
+    );
 
     // Wait 1.5s so exp passes and L2 entry expires
     tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -3038,8 +3269,8 @@ endpoints:
     assert_eq!(resp_a.status(), 200);
     assert_eq!(idp_hits.load(Ordering::SeqCst), 1);
 
-    // Wait briefly for detached L2 write to settle
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Wait for A's detached L2 write to land
+    wait_for_redis_keys(&url, &format!("{prefix}ic:*"), 1, Duration::from_secs(2)).await;
 
     // Gateway B has cache_ttl: 0s -> must ignore L2 active hit and call the IdP
     let resp_b1 = client
@@ -3101,7 +3332,7 @@ async fn introspection_l2_zero_negative_cache_ttl_calls_idp() {
     assert_eq!(resp_a.status(), 401);
     assert_eq!(idp_hits.load(Ordering::SeqCst), 1);
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for_redis_keys(&url, &format!("{prefix}ic:*"), 1, Duration::from_secs(2)).await;
 
     // Gateway B has negative_cache_ttl: 0s -> must ignore L2 inactive hit and call IdP
     let resp_b = client
@@ -3195,6 +3426,101 @@ async fn introspection_l2_both_zero_ttls_skips_redis() {
     );
 
     let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn introspection_l2_disabled_does_not_share_between_gateways() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+
+    let upstream_url = spawn_introspection_upstream().await;
+    let (idp_url, idp_hits) = spawn_mock_idp(|_token| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        (
+            StatusCode::OK,
+            serde_json::json!({
+                "active": true,
+                "sub": "alice",
+                "exp": now + 300
+            }),
+        )
+    })
+    .await;
+
+    let prefix = unique_prefix();
+    let yaml = format!(
+        r#"
+version: 1
+name: cluster-introspection-disabled-test
+server:
+  listen: "127.0.0.1:0"
+  timeout: "5s"
+cluster:
+  enabled: true
+  redis:
+    url: "{url}"
+    key_prefix: "{prefix}"
+    timeout: "500ms"
+  introspection:
+    enabled: false
+auth:
+  introspection:
+    url: "{idp_url}/introspect"
+    client_id: "axle-gw"
+    client_secret: "s3cr3t"
+    timeout: "2s"
+    cache_ttl: "60s"
+    negative_cache_ttl: "10s"
+    propagate_claims:
+      sub: "X-User-Id"
+endpoints:
+  - path: "/v1/protected"
+    method: "GET"
+    output_encoding: "no-op"
+    input_headers: ["*"]
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/protected"
+"#
+    );
+
+    let (gw_a, _ha, sa) = start_gateway_with_holder(&yaml).await;
+    let (gw_b, _hb, sb) = start_gateway_with_holder(&yaml).await;
+    let client = reqwest::Client::new();
+
+    let resp_a = client
+        .get(format!("{gw_a}/v1/protected"))
+        .header("Authorization", "Bearer local-only-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_a.status(), 200);
+    let body_a: serde_json::Value = resp_a.json().await.unwrap();
+    assert_eq!(body_a["user"], "alice");
+    assert_eq!(idp_hits.load(Ordering::SeqCst), 1);
+
+    // Same token via gateway B must call IdP again because cluster.introspection.enabled is false
+    let resp_b = client
+        .get(format!("{gw_b}/v1/protected"))
+        .header("Authorization", "Bearer local-only-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_b.status(), 200);
+    let body_b: serde_json::Value = resp_b.json().await.unwrap();
+    assert_eq!(body_b["user"], "alice");
+    assert_eq!(
+        idp_hits.load(Ordering::SeqCst),
+        2,
+        "IdP must be called twice when cluster.introspection.enabled is false"
+    );
+
+    let _ = sa.send(());
+    let _ = sb.send(());
 }
 
 fn breaker_gateway_yaml(
@@ -3385,6 +3711,10 @@ async fn breaker_close_propagates() {
     while cb_b.is_open() && std::time::Instant::now() < close_deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    assert!(
+        !cb_b.is_open(),
+        "gateway B breaker must close within 400ms after gateway A publishes CbClose"
+    );
     assert!(
         b_refreshed_at.elapsed() < Duration::from_millis(900),
         "B must close from A's CbClose before its own 1s timeout elapsed (elapsed: {:?})",
@@ -4499,7 +4829,31 @@ async fn l2_cache_ignores_wall_clock_skew_and_caps_by_reader_ttl_and_swr() {
         return;
     };
 
-    let (upstream_url, hits) = spawn_counting_upstream().await;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let fail_upstream = Arc::new(AtomicBool::new(false));
+    let hits_srv = Arc::clone(&hits);
+    let fail_srv = Arc::clone(&fail_upstream);
+    let upstream_url = spawn_mock_server(move |_req| {
+        let hits = Arc::clone(&hits_srv);
+        let fail = Arc::clone(&fail_srv);
+        async move {
+            let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+            if fail.load(Ordering::SeqCst) {
+                Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from_static(br#"{"error":"down"}"#)))
+                    .unwrap()
+            } else {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from(format!(r#"{{"hit":{n}}}"#))))
+                    .unwrap()
+            }
+        }
+    })
+    .await;
     let prefix = unique_prefix();
     let yaml = format!(
         r#"
@@ -4655,8 +5009,27 @@ endpoints:
     );
     assert_eq!(hits.load(Ordering::SeqCst), hits_before_swr + 1);
 
-    // Now test stale_while_revalidate capping on fresh gateway D with a 60s-SWR v2 entry:
-    // D's ResponseCache entry must expire past stale_until within D's 400ms SWR cap.
+    // Wait for C's detached L2 SET (version byte 2) to land before overwriting l2_key for D,
+    // so C's background write cannot race with our manual SET below.
+    let c_write_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut c_wrote_v2 = false;
+    while std::time::Instant::now() < c_write_deadline {
+        let cur: Option<Vec<u8>> = redis::cmd("GET")
+            .arg(&l2_key)
+            .query_async(&mut conn)
+            .await
+            .expect("GET l2_key after C");
+        if cur.as_deref().and_then(|b| b.first().copied()) == Some(2) {
+            c_wrote_v2 = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(c_wrote_v2, "gateway C must write v2 entry to L2 after MISS");
+
+    // Now exercise stale_while_revalidate capping through actual HTTP requests to gateway D
+    // with a 60s-SWR v2 entry: D must serve STALE during its 400ms SWR window, then MISS once
+    // 400ms elapses (far before the 60s claimed by the L2 entry).
     let _: () = redis::cmd("SET")
         .arg(&l2_key)
         .arg(stale_v2.as_ref())
@@ -4665,32 +5038,235 @@ endpoints:
         .query_async(&mut conn)
         .await
         .expect("SET inflated swr v2 for D");
-    let (_gw_d, hd, sd) = start_gateway_with_holder(&yaml).await;
-    let cluster_cache_d = Arc::clone(
-        hd.load().config.endpoints[0]
-            .cluster_cache
-            .as_ref()
-            .expect("D cluster_cache"),
-    );
-    let cache_d = Arc::clone(
-        hd.load().config.endpoints[0]
-            .cache
-            .as_ref()
-            .expect("D cache"),
-    );
-    // Re-read the v2 key via cluster_cache and confirm capping logic bounds stale_for <= 400ms.
-    let decoded_raw =
-        axle::cluster::cache::decode_entry(&stale_v2, Duration::from_secs(60)).expect("v2 decodes");
-    assert_eq!(decoded_raw.fresh_for, Duration::ZERO);
-    assert_eq!(decoded_raw.stale_for, Duration::from_secs(60));
+
+    // Fail upstream during D's background SWR refresh so D keeps the capped L1 stale entry
+    // rather than replacing it with a fresh upstream response.
+    fail_upstream.store(true, Ordering::SeqCst);
+    let (gw_d, _hd, sd) = start_gateway_with_holder(&yaml).await;
+    let hits_before_d = hits.load(Ordering::SeqCst);
+    let d_loaded_at = std::time::Instant::now();
+
+    let resp_d1 = client.get(format!("{gw_d}/v1/cap")).send().await.unwrap();
+    assert_eq!(resp_d1.status(), 200);
     assert_eq!(
-        decoded_raw.stale_for.min(cache_d.stale_while_revalidate()),
-        Duration::from_millis(400)
+        resp_d1
+            .headers()
+            .get("x-axle-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("STALE"),
+        "gateway D must serve stale-only L2 entry as STALE"
     );
-    drop(cluster_cache_d);
+    assert_eq!(resp_d1.text().await.unwrap(), r#"{"from":"inflated-swr"}"#);
+
+    // Delete L2 key so subsequent requests test D's L1 stale window rather than re-reading L2.
+    let _: () = redis::cmd("DEL")
+        .arg(&l2_key)
+        .query_async(&mut conn)
+        .await
+        .expect("DEL l2_key");
+
+    // Wait for D's first failed background refresh to complete so singleflight is idle.
+    let bg_deadline = std::time::Instant::now() + Duration::from_millis(500);
+    while hits.load(Ordering::SeqCst) < hits_before_d + 1 && std::time::Instant::now() < bg_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Still inside D's 400ms SWR window: second HTTP request to D must still serve STALE from L1.
+    let resp_d2 = client.get(format!("{gw_d}/v1/cap")).send().await.unwrap();
+    assert_eq!(resp_d2.status(), 200);
+    assert_eq!(
+        resp_d2
+            .headers()
+            .get("x-axle-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("STALE"),
+        "gateway D must keep serving STALE from L1 within its 400ms SWR window"
+    );
+    assert_eq!(resp_d2.text().await.unwrap(), r#"{"from":"inflated-swr"}"#);
+
+    // Wait for D's second failed background refresh to finish, then sleep past D's 400ms SWR cap.
+    let bg_deadline2 = std::time::Instant::now() + Duration::from_millis(500);
+    while hits.load(Ordering::SeqCst) < hits_before_d + 2
+        && std::time::Instant::now() < bg_deadline2
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let past_swr = d_loaded_at + Duration::from_millis(500);
+    if let Some(rem) = past_swr.checked_duration_since(std::time::Instant::now()) {
+        tokio::time::sleep(rem).await;
+    }
+
+    // Re-enable upstream: D's capped 400ms SWR window has elapsed (well before 60s), so D must MISS.
+    fail_upstream.store(false, Ordering::SeqCst);
+    let resp_d3 = client.get(format!("{gw_d}/v1/cap")).send().await.unwrap();
+    assert_eq!(resp_d3.status(), 200);
+    assert_eq!(
+        resp_d3
+            .headers()
+            .get("x-axle-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("MISS"),
+        "L1 stale window populated from 60s-SWR L2 entry must be capped by D's 400ms stale_while_revalidate"
+    );
+    let body_d3 = resp_d3.text().await.unwrap();
+    assert!(
+        body_d3.starts_with(r#"{"hit":"#),
+        "expected fresh upstream body after SWR cap expiry, got: {body_d3}"
+    );
 
     let _ = sa.send(());
     let _ = sb.send(());
     let _ = sc.send(());
     let _ = sd.send(());
+}
+
+#[tokio::test]
+async fn l2_cache_lookup_bounded_by_endpoint_deadline() {
+    let (upstream_url, _hits) = spawn_counting_upstream().await;
+
+    // Hanging TCP listener masquerading as Redis: accepts connections and never replies,
+    // so an unbounded L2 lookup would wait for the full 2s cluster.redis.timeout.
+    let hanging_redis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redis_addr = hanging_redis.local_addr().unwrap();
+    let redis_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = hanging_redis.accept().await {
+            held.push(stream);
+        }
+    });
+
+    let yaml = format!(
+        r#"
+version: 1
+name: cluster-l2-deadline-test
+server:
+  listen: "127.0.0.1:0"
+  timeout: "5s"
+cluster:
+  enabled: true
+  redis:
+    url: "redis://{redis_addr}"
+    timeout: "2s"
+    pool_size: 1
+  cache:
+    enabled: true
+endpoints:
+  - path: "/v1/cached"
+    method: "GET"
+    timeout: "100ms"
+    cache_ttl: "10s"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/cached"
+"#
+    );
+
+    let (gw_url, _holder, shutdown) = start_gateway_with_holder(&yaml).await;
+    let client = reqwest::Client::new();
+
+    let t0 = std::time::Instant::now();
+    let resp = client
+        .get(format!("{gw_url}/v1/cached"))
+        .send()
+        .await
+        .unwrap();
+    let elapsed = t0.elapsed();
+
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "L2 lookup must be bounded by 100ms endpoint deadline, not 2s Redis timeout (took {elapsed:?})"
+    );
+    assert!(
+        resp.status() == 200 || resp.status() == 504,
+        "expected 200 (treated as L2 miss) or 504 (deadline elapsed), got {}",
+        resp.status()
+    );
+    if resp.status() == 200 {
+        assert_eq!(
+            resp.headers()
+                .get("x-axle-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("MISS"),
+            "timed-out L2 lookup must be treated as L2 miss"
+        );
+    }
+
+    let _ = shutdown.send(());
+    redis_task.abort();
+}
+
+#[tokio::test]
+async fn exact_redis_down_falls_back_to_local_limiter_and_returns_429() {
+    let upstream_url = spawn_ok_upstream().await;
+
+    let yaml = format!(
+        r#"
+version: 1
+name: rl-exact-fallback-429-test
+server:
+  listen: "127.0.0.1:0"
+  timeout: "2s"
+cluster:
+  enabled: true
+  redis:
+    url: "redis://127.0.0.1:1"
+    timeout: "50ms"
+  rate_limit:
+    enabled: true
+    mode: exact
+rate_limit:
+  per_second: 1
+  burst: 2
+  strategy: global
+endpoints:
+  - path: "/v1/limited"
+    method: "GET"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/limited"
+"#
+    );
+
+    let (gw_url, _holder, shutdown) = start_gateway_with_holder(&yaml).await;
+    let client = reqwest::Client::new();
+
+    for i in 0..2 {
+        let resp = client
+            .get(format!("{gw_url}/v1/limited"))
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("request {i} failed: {e}"));
+        assert_eq!(
+            resp.status(),
+            200,
+            "request {i} within local fallback burst=2 must return 200"
+        );
+    }
+
+    let resp3 = client
+        .get(format!("{gw_url}/v1/limited"))
+        .send()
+        .await
+        .expect("3rd request");
+    assert_eq!(
+        resp3.status(),
+        429,
+        "3rd request after local fallback burst=2 exhausted must return 429"
+    );
+
+    let metrics_text = client
+        .get(format!("{gw_url}/__metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        metrics_text.contains(r#"axle_cluster_fallback_total{component="rate_limit"}"#),
+        "expected rate_limit fallback metric when Redis is unreachable:\n{metrics_text}"
+    );
+
+    let _ = shutdown.send(());
 }

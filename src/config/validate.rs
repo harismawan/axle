@@ -1841,6 +1841,56 @@ endpoints:
     }
 
     #[test]
+    fn cluster_non_empty_credentials_deserialize_to_some() {
+        let yaml = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+cluster:
+  enabled: true
+  redis:
+    url: "rediss://redis.internal:6379"
+    username: "axle-acl"
+    password: "axle-password"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let cfg = GatewayConfig::from_yaml_str(yaml).unwrap();
+        let cluster = cfg.cluster.unwrap();
+        assert_eq!(cluster.redis.username.as_deref(), Some("axle-acl"));
+        assert_eq!(cluster.redis.password.as_deref(), Some("axle-password"));
+    }
+
+    #[test]
+    fn cluster_rejects_hostless_redis_url() {
+        for url in ["redis://", "rediss://"] {
+            let yaml = format!(
+                r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+cluster:
+  enabled: true
+  redis:
+    url: "{url}"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#
+            );
+            let err = GatewayConfig::from_yaml_str(&yaml)
+                .expect_err(&format!("hostless url '{url}' must be rejected"))
+                .to_string();
+            assert!(err.contains("cluster.redis.url"), "got: {err}");
+        }
+    }
+
+    #[test]
     fn cluster_rejects_bad_scheme() {
         let yaml = r#"
 version: 1
