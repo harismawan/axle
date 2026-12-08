@@ -593,8 +593,11 @@ impl CompiledIntrospection {
                     if exp_secs <= now_unix {
                         true
                     } else {
-                        let remaining = Duration::from_secs_f64((exp_secs - now_unix).max(0.0));
-                        ttl = ttl.min(remaining);
+                        if let Ok(remaining) =
+                            Duration::try_from_secs_f64((exp_secs - now_unix).max(0.0))
+                        {
+                            ttl = ttl.min(remaining);
+                        }
                         false
                     }
                 } else {
@@ -1688,5 +1691,63 @@ mod tests {
 
         // Token without kid still falls back to the loaded key
         assert!(cache.resolve_key(None, &client).await.is_some());
+    }
+
+    #[test]
+    fn introspection_extreme_exp_does_not_panic_and_uses_cache_ttl() {
+        let cache_ttl = Duration::from_secs(60);
+        let cfg = IntrospectionAuthConfig {
+            url: "http://127.0.0.1:9999/introspect".to_string(),
+            client_id: "gw".to_string(),
+            client_secret: "secret".to_string(),
+            client_auth: IntrospectionClientAuth::Basic,
+            token_type_hint: None,
+            header: "Authorization".to_string(),
+            timeout: Duration::from_secs(2),
+            cache_ttl,
+            negative_cache_ttl: Duration::from_secs(5),
+            cache_max_entries: 64,
+            propagate_claims: HashMap::new(),
+            circuit_breaker: None,
+        };
+        let cache = Arc::new(IntrospectionCache::new(64, None));
+        let intro = CompiledIntrospection::compile(&cfg, Arc::clone(&cache), None).unwrap();
+
+        let key: [u8; 32] = Sha256::digest(b"extreme-exp-token").into();
+        let (tx, rx) = watch::channel(None);
+        cache.in_flight.insert(key, rx);
+        let cleanup = InFlightCleanup {
+            map: &cache.in_flight,
+            key,
+            disarmed: false,
+        };
+
+        let mut claims = serde_json::Map::new();
+        claims.insert("active".to_string(), Value::Bool(true));
+        claims.insert("sub".to_string(), Value::String("alice".to_string()));
+        claims.insert("exp".to_string(), serde_json::json!(1e30));
+
+        let before = Instant::now();
+        let res = intro.complete_introspection(
+            key,
+            IntrospectionOutcome::Active(Arc::new(claims)),
+            IntrospectionOrigin::Idp,
+            cleanup,
+            tx,
+        );
+        let after = Instant::now();
+
+        let returned = res.expect("extreme exp must succeed without panicking");
+        assert_eq!(returned.get("sub").and_then(Value::as_str), Some("alice"));
+
+        let entry = cache
+            .entries
+            .get(&key)
+            .expect("entry must be cached with configured cache_ttl");
+        assert!(entry.active);
+        assert!(
+            entry.expires_at >= before + cache_ttl && entry.expires_at <= after + cache_ttl,
+            "entry expires_at must match configured cache_ttl ({cache_ttl:?})"
+        );
     }
 }

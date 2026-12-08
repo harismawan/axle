@@ -1514,7 +1514,12 @@ async fn resolve_cache_miss_or_stale(
                     CacheLookup::Miss => {}
                 }
                 if let Some(cluster_cache) = &endpoint.cluster_cache {
-                    if let Some(l2) = cluster_cache.get(key).await {
+                    if let Some(l2) =
+                        tokio::time::timeout_at(endpoint_deadline, cluster_cache.get(key))
+                            .await
+                            .ok()
+                            .flatten()
+                    {
                         let fresh_for = l2.fresh_for.min(cache.ttl());
                         let stale_for = l2.stale_for.min(cache.stale_while_revalidate());
                         if !fresh_for.is_zero() {

@@ -1,7 +1,7 @@
 use crate::cluster::{id_hash, ClusterHandle, GcraRequest, RedisStore};
 use crate::config::{ClusterRateLimitMode, RateLimitConfig, RateLimitStrategy};
 use crate::metrics::Metrics;
-use crate::middleware::rate_limit::{IpBucketKey, RateLimiter};
+use crate::middleware::rate_limit::{effective_burst, IpBucketKey, RateLimiter};
 use parking_lot::Mutex;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Weak};
@@ -13,14 +13,6 @@ use tokio::task::JoinHandle;
 /// Bounds per-pipeline work under high-cardinality IP spikes so a single tick cannot exceed
 /// `cluster.redis.timeout` and trip the gateway-wide availability tracker.
 const SETTLE_CHUNK_SIZE: usize = 256;
-
-/// Effective burst capacity matching `RateLimiter::from_config`.
-pub(crate) fn effective_burst(cfg: &RateLimitConfig) -> u64 {
-    cfg.burst
-        .map(|b| b as u64)
-        .unwrap_or_else(|| cfg.per_second.ceil().max(1.0) as u64)
-        .max(1)
-}
 
 /// Stable cross-pod scope identifier for a rate-limit rule.
 pub fn scope_id(method: &str, path: Option<&str>, cfg: &RateLimitConfig) -> String {

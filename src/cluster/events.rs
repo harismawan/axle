@@ -254,49 +254,39 @@ pub(crate) fn spawn_subscriber_task(
             if events.strong_count() == 0 {
                 break;
             }
-            match store.subscribe().await {
-                Ok(mut stream) => {
-                    while let Some(payload) = stream.next().await {
-                        let Some(bus) = events.upgrade() else {
-                            return;
-                        };
-                        match decode_envelope(&payload, instance_id) {
-                            DecodeOutcome::Event(ev) => bus.dispatch(ev),
-                            DecodeOutcome::OwnOrigin => {}
-                            DecodeOutcome::Malformed(err) => {
-                                let now = Instant::now();
-                                let should_log = last_decode_log.is_none_or(|prev| {
-                                    now.duration_since(prev) >= DECODE_LOG_INTERVAL
-                                });
-                                if should_log {
-                                    debug!(
-                                        error = %err,
-                                        suppressed = suppressed_decode_errors,
-                                        "ignoring undecodable cluster event payload"
-                                    );
-                                    last_decode_log = Some(now);
-                                    suppressed_decode_errors = 0;
-                                } else {
-                                    suppressed_decode_errors =
-                                        suppressed_decode_errors.saturating_add(1);
-                                }
+            if let Ok(mut stream) = store.subscribe().await {
+                while let Some(payload) = stream.next().await {
+                    let Some(bus) = events.upgrade() else {
+                        return;
+                    };
+                    match decode_envelope(&payload, instance_id) {
+                        DecodeOutcome::Event(ev) => bus.dispatch(ev),
+                        DecodeOutcome::OwnOrigin => {}
+                        DecodeOutcome::Malformed(err) => {
+                            let now = Instant::now();
+                            let should_log = last_decode_log
+                                .is_none_or(|prev| now.duration_since(prev) >= DECODE_LOG_INTERVAL);
+                            if should_log {
+                                debug!(
+                                    error = %err,
+                                    suppressed = suppressed_decode_errors,
+                                    "ignoring undecodable cluster event payload"
+                                );
+                                last_decode_log = Some(now);
+                                suppressed_decode_errors = 0;
+                            } else {
+                                suppressed_decode_errors =
+                                    suppressed_decode_errors.saturating_add(1);
                             }
                         }
                     }
-                    let delay = store
-                        .next_probe_delay()
-                        .unwrap_or(SUBSCRIBER_INITIAL_RETRY_DELAY)
-                        .max(MIN_BACKOFF_SLEEP);
-                    tokio::time::sleep(delay).await;
-                }
-                Err(_) => {
-                    let delay = store
-                        .next_probe_delay()
-                        .unwrap_or(SUBSCRIBER_INITIAL_RETRY_DELAY)
-                        .max(MIN_BACKOFF_SLEEP);
-                    tokio::time::sleep(delay).await;
                 }
             }
+            let delay = store
+                .next_probe_delay()
+                .unwrap_or(SUBSCRIBER_INITIAL_RETRY_DELAY)
+                .max(MIN_BACKOFF_SLEEP);
+            tokio::time::sleep(delay).await;
         }
     })
 }

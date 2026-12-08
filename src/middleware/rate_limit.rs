@@ -233,6 +233,14 @@ enum RateLimiterInner {
     },
 }
 
+/// Effective burst capacity for a rate-limit rule.
+pub(crate) fn effective_burst(cfg: &RateLimitConfig) -> u64 {
+    cfg.burst
+        .map(|b| b as u64)
+        .unwrap_or_else(|| cfg.per_second.ceil().max(1.0) as u64)
+        .max(1)
+}
+
 impl RateLimiter {
     pub fn from_config(cfg: &RateLimitConfig) -> Self {
         Self::from_config_with_limits(
@@ -252,11 +260,7 @@ impl RateLimiter {
         overflow_warn_interval_ms: u64,
     ) -> Self {
         let rate = cfg.per_second;
-        let burst = cfg
-            .burst
-            .map(|b| b as u64)
-            .unwrap_or_else(|| rate.ceil().max(1.0) as u64)
-            .max(1);
+        let burst = effective_burst(cfg);
         let overflow_multiplier = cfg.overflow_multiplier.max(1);
         let now = Instant::now();
 

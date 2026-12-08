@@ -706,16 +706,21 @@ fn validate_cluster(cluster: &ClusterConfig, errors: &mut Vec<String>) {
         return;
     }
 
-    let url = cluster.redis.url.trim();
-    if !(url.starts_with("redis://") || url.starts_with("rediss://")) {
+    let url = &cluster.redis.url;
+    if url != url.trim() {
+        errors.push(format!(
+            "cluster.redis.url '{}' must not have leading or trailing whitespace",
+            super::redact_url_userinfo(url)
+        ));
+    } else if !(url.starts_with("redis://") || url.starts_with("rediss://")) {
         errors.push(format!(
             "cluster.redis.url '{}' must start with redis:// or rediss://",
-            super::redact_url_userinfo(&cluster.redis.url)
+            super::redact_url_userinfo(url)
         ));
-    } else if redis::IntoConnectionInfo::into_connection_info(url).is_err() {
+    } else if redis::IntoConnectionInfo::into_connection_info(url.as_str()).is_err() {
         errors.push(format!(
             "cluster.redis.url '{}' is not a valid Redis URI",
-            super::redact_url_userinfo(&cluster.redis.url)
+            super::redact_url_userinfo(url)
         ));
     }
 
@@ -2154,5 +2159,47 @@ endpoints:
             .to_string();
         assert!(err.contains("cluster.redis.url"), "got: {err}");
         assert!(!err.contains("s3cret"), "error leaked credential: {err}");
+    }
+
+    #[test]
+    fn cluster_rejects_redis_url_with_leading_or_trailing_whitespace() {
+        for raw in [
+            " redis://user:s3cret@127.0.0.1:6379",
+            "redis://user:s3cret@127.0.0.1:6379 ",
+            "\trediss://user:s3cret@redis.internal:6379\n",
+        ] {
+            let yaml = format!(
+                r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+cluster:
+  enabled: true
+  redis:
+    url: {raw:?}
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#
+            );
+            let err = GatewayConfig::from_yaml_str(&yaml)
+                .expect_err(&format!("whitespace url {raw:?} must be rejected"))
+                .to_string();
+            assert!(err.contains("cluster.redis.url"), "got: {err}");
+            assert!(
+                err.contains("whitespace"),
+                "expected whitespace error message, got: {err}"
+            );
+            assert!(
+                !err.contains("s3cret"),
+                "validation error leaked credential: {err}"
+            );
+            assert!(
+                err.contains("[REDACTED]"),
+                "validation error should redact userinfo: {err}"
+            );
+        }
     }
 }

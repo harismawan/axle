@@ -325,8 +325,7 @@ impl RedisStore {
             let _ = rustls::crypto::ring::default_provider().install_default();
         });
 
-        let trimmed = cfg.url.trim();
-        let mut conn_info = trimmed.into_connection_info().map_err(|_| {
+        let mut conn_info = cfg.url.as_str().into_connection_info().map_err(|_| {
             ConfigError::Compile(format!(
                 "invalid cluster.redis.url '{}'",
                 redact_url_userinfo(&cfg.url)
