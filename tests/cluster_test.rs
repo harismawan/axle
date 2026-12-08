@@ -2879,3 +2879,355 @@ async fn introspection_l2_both_zero_ttls_skips_redis() {
 
     let _ = shutdown.send(());
 }
+
+fn breaker_gateway_yaml(
+    redis_url: &str,
+    prefix: &str,
+    upstream_url: &str,
+    max_errors: u32,
+    timeout: &str,
+) -> String {
+    format!(
+        r#"
+version: 1
+name: cluster-cb-test
+server:
+  listen: "127.0.0.1:0"
+  timeout: "5s"
+cluster:
+  enabled: true
+  redis:
+    url: "{redis_url}"
+    key_prefix: "{prefix}"
+    timeout: "500ms"
+  circuit_breaker:
+    enabled: true
+endpoints:
+  - path: "/v1/flaky"
+    method: "GET"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/flaky"
+        circuit_breaker:
+          max_errors: {max_errors}
+          timeout: "{timeout}"
+"#
+    )
+}
+
+#[tokio::test]
+async fn breaker_open_propagates() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&upstream_hits);
+    let upstream_url = spawn_mock_server(move |_req| {
+        let hits = Arc::clone(&hits_clone);
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(br#"{"error":"boom"}"#)))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let prefix = unique_prefix();
+    let yaml = breaker_gateway_yaml(&url, &prefix, &upstream_url, 3, "5s");
+    let (gw_a, _ha, sa) = start_gateway_with_holder(&yaml).await;
+    let (gw_b, hb, sb) = start_gateway_with_holder(&yaml).await;
+
+    // Allow B's subscriber task to connect and subscribe before A trips.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let client = reqwest::Client::new();
+    for i in 0..3 {
+        let resp = client
+            .get(format!("{gw_a}/v1/flaky"))
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("A request {i} failed: {e}"));
+        assert_eq!(resp.status(), 502, "A request {i} status");
+    }
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 3);
+
+    // Wait up to 500ms for B's local breaker to open via cluster pub/sub.
+    let cb_b = Arc::clone(
+        hb.load().config.endpoints[0].backends[0]
+            .circuit_breaker
+            .as_ref()
+            .expect("B circuit breaker"),
+    );
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    while !cb_b.is_open() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        cb_b.is_open(),
+        "gateway B breaker must open within 500ms after gateway A trips"
+    );
+
+    // B must return the circuit-open response without calling upstream.
+    let resp_b = client
+        .get(format!("{gw_b}/v1/flaky"))
+        .send()
+        .await
+        .expect("B request");
+    assert_eq!(resp_b.status(), 503);
+    assert_eq!(
+        upstream_hits.load(Ordering::SeqCst),
+        3,
+        "gateway B must not call upstream while circuit is open"
+    );
+
+    let _ = sa.send(());
+    let _ = sb.send(());
+}
+
+#[tokio::test]
+async fn breaker_close_propagates() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+
+    let failing = Arc::new(AtomicBool::new(true));
+    let failing_clone = Arc::clone(&failing);
+    let upstream_url = spawn_mock_server(move |_req| {
+        let f = Arc::clone(&failing_clone);
+        async move {
+            if f.load(Ordering::SeqCst) {
+                Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from_static(br#"{"error":"down"}"#)))
+                    .unwrap()
+            } else {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+                    .unwrap()
+            }
+        }
+    })
+    .await;
+
+    let prefix = unique_prefix();
+    let yaml = breaker_gateway_yaml(&url, &prefix, &upstream_url, 2, "1s");
+    let (gw_a, _ha, sa) = start_gateway_with_holder(&yaml).await;
+    let (gw_b, hb, sb) = start_gateway_with_holder(&yaml).await;
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let client = reqwest::Client::new();
+    for i in 0..2 {
+        let resp = client.get(format!("{gw_a}/v1/flaky")).send().await.unwrap();
+        assert_eq!(resp.status(), 502, "A trip request {i}");
+    }
+
+    let cb_b = Arc::clone(
+        hb.load().config.endpoints[0].backends[0]
+            .circuit_breaker
+            .as_ref()
+            .expect("B circuit breaker"),
+    );
+    let open_deadline = std::time::Instant::now() + Duration::from_millis(500);
+    while !cb_b.is_open() && std::time::Instant::now() < open_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(cb_b.is_open(), "B must open after A trips");
+
+    // Push B's local open expiry forward to a full 1s at t ~ 700ms so B's own timeout
+    // will not elapse until ~1700ms (well after A's half-open probe at ~1050ms).
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let b_refreshed_at = std::time::Instant::now();
+    cb_b.force_open_for(Duration::from_secs(1));
+
+    // Upstream recovers before A's half-open probe runs.
+    failing.store(false, Ordering::SeqCst);
+
+    // Wait for A's 1s open timeout to elapse, then send A's half-open probe.
+    tokio::time::sleep(Duration::from_millis(380)).await;
+    let probe_resp = client
+        .get(format!("{gw_a}/v1/flaky"))
+        .send()
+        .await
+        .expect("A half-open probe");
+    assert_eq!(
+        probe_resp.status(),
+        200,
+        "A's half-open probe must succeed against recovered upstream"
+    );
+
+    // B must receive CbClose and serve 200 well before its own 1s timeout elapses.
+    let close_deadline = std::time::Instant::now() + Duration::from_millis(400);
+    while cb_b.is_open() && std::time::Instant::now() < close_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        b_refreshed_at.elapsed() < Duration::from_millis(900),
+        "B must close from A's CbClose before its own 1s timeout elapsed (elapsed: {:?})",
+        b_refreshed_at.elapsed()
+    );
+
+    let resp_b = client
+        .get(format!("{gw_b}/v1/flaky"))
+        .send()
+        .await
+        .expect("B request after close");
+    assert_eq!(resp_b.status(), 200);
+
+    let _ = sa.send(());
+    let _ = sb.send(());
+}
+
+#[tokio::test]
+async fn new_gateway_inherits_open_breaker() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&upstream_hits);
+    let upstream_url = spawn_mock_server(move |_req| {
+        let hits = Arc::clone(&hits_clone);
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(br#"{"error":"boom"}"#)))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let prefix = unique_prefix();
+    let yaml = breaker_gateway_yaml(&url, &prefix, &upstream_url, 3, "5s");
+    let (gw_a, _ha, sa) = start_gateway_with_holder(&yaml).await;
+
+    let client = reqwest::Client::new();
+    for i in 0..3 {
+        let resp = client.get(format!("{gw_a}/v1/flaky")).send().await.unwrap();
+        assert_eq!(resp.status(), 502, "A request {i}");
+    }
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 3);
+
+    // Give A's publisher task a brief moment to write the cb marker key in Redis.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Start a brand-new gateway C after A has already tripped.
+    let (gw_c, hc, sc) = start_gateway_with_holder(&yaml).await;
+    let cb_c = Arc::clone(
+        hc.load().config.endpoints[0].backends[0]
+            .circuit_breaker
+            .as_ref()
+            .expect("C circuit breaker"),
+    );
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    while !cb_c.is_open() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        cb_c.is_open(),
+        "new gateway C must inherit open breaker state from Redis"
+    );
+
+    // C's very first request must be circuit-open without hitting upstream.
+    let resp_c = client
+        .get(format!("{gw_c}/v1/flaky"))
+        .send()
+        .await
+        .expect("C first request");
+    assert_eq!(resp_c.status(), 503);
+    assert_eq!(
+        upstream_hits.load(Ordering::SeqCst),
+        3,
+        "new gateway C must not hit upstream on its first request"
+    );
+
+    let _ = sa.send(());
+    let _ = sc.send(());
+}
+
+#[tokio::test]
+async fn breaker_ids_differ_across_configs() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+
+    let upstream_a = spawn_mock_server(|_req| async move {
+        Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"error":"a-down"}"#)))
+            .unwrap()
+    })
+    .await;
+
+    let hits_b = Arc::new(AtomicUsize::new(0));
+    let hits_b_clone = Arc::clone(&hits_b);
+    let upstream_b = spawn_mock_server(move |_req| {
+        let hits = Arc::clone(&hits_b_clone);
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let prefix = unique_prefix();
+    let yaml_a = breaker_gateway_yaml(&url, &prefix, &upstream_a, 3, "5s");
+    let yaml_b = breaker_gateway_yaml(&url, &prefix, &upstream_b, 3, "5s");
+
+    let (gw_a, ha, sa) = start_gateway_with_holder(&yaml_a).await;
+    let (gw_b, hb, sb) = start_gateway_with_holder(&yaml_b).await;
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let client = reqwest::Client::new();
+    for i in 0..3 {
+        let resp = client.get(format!("{gw_a}/v1/flaky")).send().await.unwrap();
+        assert_eq!(resp.status(), 502, "A request {i}");
+    }
+    let cb_a = Arc::clone(
+        ha.load().config.endpoints[0].backends[0]
+            .circuit_breaker
+            .as_ref()
+            .expect("A circuit breaker"),
+    );
+    assert!(cb_a.is_open(), "A must be open after 3 failures");
+
+    // Allow time for any pub/sub message from A to arrive at B.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let cb_b = Arc::clone(
+        hb.load().config.endpoints[0].backends[0]
+            .circuit_breaker
+            .as_ref()
+            .expect("B circuit breaker"),
+    );
+    assert!(
+        !cb_b.is_open(),
+        "gateway B with different hosts list must not open when gateway A trips"
+    );
+
+    let resp_b = client
+        .get(format!("{gw_b}/v1/flaky"))
+        .send()
+        .await
+        .expect("B request");
+    assert_eq!(resp_b.status(), 200);
+    assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+
+    let _ = sa.send(());
+    let _ = sb.send(());
+}

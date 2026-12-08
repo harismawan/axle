@@ -477,6 +477,7 @@ impl CompiledBackend {
         prev_state: Option<&ReloadStateRegistry>,
         next_state: &mut ReloadStateRegistry,
         resets: &mut Vec<String>,
+        cluster: Option<&Arc<ClusterHandle>>,
     ) -> Result<Self, ConfigError> {
         let hosts: Vec<String> = cfg
             .hosts
@@ -665,6 +666,18 @@ impl CompiledBackend {
                     Arc::new(CircuitBreaker::from_config(cb_cfg))
                 }
             };
+            if let Some(handle) = cluster.filter(|h| h.cfg.circuit_breaker.enabled) {
+                let idx_bytes = (backend_idx as u64).to_be_bytes();
+                let fp_debug = format!("{fp:?}");
+                let cluster_cb_id = crate::cluster::id_hash(&[
+                    ep_method.as_bytes(),
+                    ep_path.as_bytes(),
+                    &idx_bytes,
+                    fp_debug.as_bytes(),
+                ]);
+                cb.attach_cluster(&handle.events, cluster_cb_id.clone());
+                handle.events.register_breaker(cluster_cb_id, &cb);
+            }
             next_state
                 .circuit_breakers
                 .insert(cb_id, (fp, Arc::clone(&cb)));
@@ -1448,6 +1461,7 @@ impl CompiledEndpoint {
                 prev_state,
                 next_state,
                 resets,
+                defaults.cluster,
             )?);
         }
 

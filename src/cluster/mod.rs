@@ -1,10 +1,12 @@
 pub mod cache;
+pub mod events;
 pub mod ids;
 pub mod introspection;
 pub mod rate_limit;
 pub mod store;
 
 pub use cache::{ClusterCache, L2Entry};
+pub use events::{ClusterEvent, EventBus};
 pub use ids::id_hash;
 pub use introspection::ClusterIntrospectionCache;
 pub use rate_limit::ClusterRateLimiter;
@@ -34,6 +36,7 @@ pub struct ClusterHandle {
     pub store: Arc<RedisStore>,
     pub metrics: Arc<Metrics>,
     pub instance_id: u64,
+    pub events: Arc<EventBus>,
     batched_limiters: Arc<Mutex<Vec<Weak<ClusterRateLimiter>>>>,
     settle_notify: Arc<Notify>,
     settle_started: AtomicBool,
@@ -46,10 +49,23 @@ impl ClusterHandle {
         let store = RedisStore::new(&cfg.redis, Arc::clone(&metrics))?;
         let raw_id = Uuid::new_v4().as_u128() as u64;
         let instance_id = if raw_id == 0 { 1 } else { raw_id };
+        let (events, event_rx) = EventBus::new(Arc::clone(&store), Arc::clone(&metrics));
 
         let mut guard = BackgroundTaskGuard::new();
         if tokio::runtime::Handle::try_current().is_ok() {
             guard.push(spawn_connectivity_task(Arc::clone(&store)));
+            guard.push(events::spawn_publisher_task(
+                Arc::clone(&store),
+                event_rx,
+                instance_id,
+            ));
+            if cfg.circuit_breaker.enabled || cfg.health.enabled {
+                guard.push(events::spawn_subscriber_task(
+                    Arc::clone(&store),
+                    Arc::downgrade(&events),
+                    instance_id,
+                ));
+            }
         }
 
         Ok(Arc::new(Self {
@@ -57,6 +73,7 @@ impl ClusterHandle {
             store,
             metrics,
             instance_id,
+            events,
             batched_limiters: Arc::new(Mutex::new(Vec::new())),
             settle_notify: Arc::new(Notify::new()),
             settle_started: AtomicBool::new(false),

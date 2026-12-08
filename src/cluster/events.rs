@@ -1,0 +1,460 @@
+use crate::cluster::RedisStore;
+use crate::metrics::Metrics;
+use crate::middleware::circuit_breaker::CircuitBreaker;
+use crate::middleware::health::HostHealthPool;
+use bytes::Bytes;
+use futures_util::StreamExt;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tracing::debug;
+
+const EVENT_CHANNEL_CAPACITY: usize = 1024;
+const DECODE_LOG_INTERVAL: Duration = Duration::from_secs(10);
+const SUBSCRIBER_INITIAL_RETRY_DELAY: Duration = Duration::from_millis(50);
+const MIN_BACKOFF_SLEEP: Duration = Duration::from_millis(10);
+
+/// Cluster-wide state propagation event broadcast over Redis pub/sub.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum ClusterEvent {
+    CbOpen {
+        id: String,
+        timeout_ms: u64,
+    },
+    CbClose {
+        id: String,
+    },
+    HostEject {
+        id: String,
+        host: String,
+        for_ms: u64,
+    },
+    HostDown {
+        id: String,
+        host: String,
+        for_ms: u64,
+    },
+    HostUp {
+        id: String,
+        host: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct EventEnvelope {
+    o: u64,
+    e: ClusterEvent,
+}
+
+enum DecodeOutcome {
+    Event(ClusterEvent),
+    OwnOrigin,
+    Malformed(serde_json::Error),
+}
+
+fn decode_envelope(payload: &[u8], own_instance_id: u64) -> DecodeOutcome {
+    match serde_json::from_slice::<EventEnvelope>(payload) {
+        Ok(env) if env.o == own_instance_id => DecodeOutcome::OwnOrigin,
+        Ok(env) => DecodeOutcome::Event(env.e),
+        Err(err) => DecodeOutcome::Malformed(err),
+    }
+}
+
+/// Non-blocking cluster event bus for propagating circuit breaker and host health state.
+pub struct EventBus {
+    tx: mpsc::Sender<ClusterEvent>,
+    store: Arc<RedisStore>,
+    metrics: Arc<Metrics>,
+    breakers: Mutex<HashMap<String, Weak<CircuitBreaker>>>,
+    pools: Mutex<HashMap<String, Weak<HostHealthPool>>>,
+}
+
+impl EventBus {
+    pub(crate) fn new(
+        store: Arc<RedisStore>,
+        metrics: Arc<Metrics>,
+    ) -> (Arc<Self>, mpsc::Receiver<ClusterEvent>) {
+        let (tx, rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+        let bus = Arc::new(Self {
+            tx,
+            store,
+            metrics,
+            breakers: Mutex::new(HashMap::new()),
+            pools: Mutex::new(HashMap::new()),
+        });
+        (bus, rx)
+    }
+
+    /// Queue an event for asynchronous publication without ever blocking the caller.
+    /// Drops the event and increments `axle_cluster_events_dropped_total` if the queue is full.
+    pub fn emit(&self, ev: ClusterEvent) {
+        match self.tx.try_send(ev) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.metrics.inc_cluster_event_dropped();
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {}
+        }
+    }
+
+    /// Register a circuit breaker under `id` using a `Weak` reference (replacing any prior entry
+    /// on reload) and spawn a one-shot task to inherit any currently open marker from Redis.
+    pub fn register_breaker(&self, id: String, cb: &Arc<CircuitBreaker>) {
+        let weak = Arc::downgrade(cb);
+        let already_registered = {
+            let mut map = self.breakers.lock();
+            map.retain(|_, w| w.strong_count() > 0);
+            let same = map.get(&id).is_some_and(|prev| prev.ptr_eq(&weak));
+            map.insert(id.clone(), weak.clone());
+            same
+        };
+
+        if !already_registered && tokio::runtime::Handle::try_current().is_ok() {
+            let store = Arc::clone(&self.store);
+            let key = store.key("cb", &id, "");
+            tokio::spawn(async move {
+                if let Ok(Some(remaining)) = store.pttl(&key).await {
+                    if !remaining.is_zero() {
+                        if let Some(breaker) = weak.upgrade() {
+                            breaker.force_open_for(remaining);
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    /// Register a host health pool under `id` using a `Weak` reference (replacing any prior entry
+    /// on reload).
+    pub fn register_pool(&self, id: String, pool: &Arc<HostHealthPool>) {
+        let weak = Arc::downgrade(pool);
+        let mut map = self.pools.lock();
+        map.retain(|_, w| w.strong_count() > 0);
+        map.insert(id, weak);
+    }
+
+    /// Number of currently live circuit breakers registered on this bus.
+    pub fn registered_breaker_count(&self) -> usize {
+        self.breakers
+            .lock()
+            .values()
+            .filter(|w| w.strong_count() > 0)
+            .count()
+    }
+
+    /// Number of currently live host health pools registered on this bus.
+    pub fn registered_pool_count(&self) -> usize {
+        self.pools
+            .lock()
+            .values()
+            .filter(|w| w.strong_count() > 0)
+            .count()
+    }
+
+    fn lookup_breaker(&self, id: &str) -> Option<Arc<CircuitBreaker>> {
+        let mut map = self.breakers.lock();
+        match map.get(id) {
+            Some(w) => match w.upgrade() {
+                Some(cb) => Some(cb),
+                None => {
+                    map.remove(id);
+                    None
+                }
+            },
+            None => None,
+        }
+    }
+
+    pub(crate) fn dispatch(&self, ev: ClusterEvent) {
+        match ev {
+            ClusterEvent::CbOpen { id, timeout_ms } => {
+                if let Some(cb) = self.lookup_breaker(&id) {
+                    cb.force_open_for(Duration::from_millis(timeout_ms));
+                }
+            }
+            ClusterEvent::CbClose { id } => {
+                if let Some(cb) = self.lookup_breaker(&id) {
+                    cb.force_close_if_open();
+                }
+            }
+            ClusterEvent::HostEject { .. }
+            | ClusterEvent::HostDown { .. }
+            | ClusterEvent::HostUp { .. } => {
+                // Host health propagation is wired in Task 8.
+            }
+        }
+    }
+}
+
+pub(crate) fn spawn_publisher_task(
+    store: Arc<RedisStore>,
+    mut rx: mpsc::Receiver<ClusterEvent>,
+    instance_id: u64,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(ev) = rx.recv().await {
+            if let ClusterEvent::CbOpen { ref id, timeout_ms } = ev {
+                let key = store.key("cb", id, "");
+                let ttl = Duration::from_millis(timeout_ms.max(1));
+                let _ = store.set_px(&key, Bytes::from_static(b"1"), ttl).await;
+            }
+            let envelope = EventEnvelope {
+                o: instance_id,
+                e: ev,
+            };
+            if let Ok(payload) = serde_json::to_vec(&envelope) {
+                let _ = store.publish(Bytes::from(payload)).await;
+            }
+        }
+    })
+}
+
+pub(crate) fn spawn_subscriber_task(
+    store: Arc<RedisStore>,
+    events: Weak<EventBus>,
+    instance_id: u64,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut last_decode_log: Option<Instant> = None;
+        let mut suppressed_decode_errors: u64 = 0;
+
+        loop {
+            if events.strong_count() == 0 {
+                break;
+            }
+            match store.subscribe().await {
+                Ok(mut stream) => {
+                    while let Some(payload) = stream.next().await {
+                        let Some(bus) = events.upgrade() else {
+                            return;
+                        };
+                        match decode_envelope(&payload, instance_id) {
+                            DecodeOutcome::Event(ev) => bus.dispatch(ev),
+                            DecodeOutcome::OwnOrigin => {}
+                            DecodeOutcome::Malformed(err) => {
+                                let now = Instant::now();
+                                let should_log = last_decode_log.is_none_or(|prev| {
+                                    now.duration_since(prev) >= DECODE_LOG_INTERVAL
+                                });
+                                if should_log {
+                                    debug!(
+                                        error = %err,
+                                        suppressed = suppressed_decode_errors,
+                                        "ignoring undecodable cluster event payload"
+                                    );
+                                    last_decode_log = Some(now);
+                                    suppressed_decode_errors = 0;
+                                } else {
+                                    suppressed_decode_errors =
+                                        suppressed_decode_errors.saturating_add(1);
+                                }
+                            }
+                        }
+                    }
+                    let delay = store
+                        .next_probe_delay()
+                        .unwrap_or(SUBSCRIBER_INITIAL_RETRY_DELAY)
+                        .max(MIN_BACKOFF_SLEEP);
+                    tokio::time::sleep(delay).await;
+                }
+                Err(_) => {
+                    let delay = store
+                        .next_probe_delay()
+                        .unwrap_or(SUBSCRIBER_INITIAL_RETRY_DELAY)
+                        .max(MIN_BACKOFF_SLEEP);
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{CircuitBreakerConfig, ClusterRedisConfig};
+
+    fn dummy_store(metrics: Arc<Metrics>) -> Arc<RedisStore> {
+        RedisStore::new(
+            &ClusterRedisConfig {
+                url: "redis://127.0.0.1:6379".to_string(),
+                ..Default::default()
+            },
+            metrics,
+        )
+        .expect("dummy store")
+    }
+
+    #[test]
+    fn event_wire_format_roundtrip() {
+        let cases = vec![
+            (
+                ClusterEvent::CbOpen {
+                    id: "cb1".to_string(),
+                    timeout_ms: 5000,
+                },
+                r#"{"o":42,"e":{"t":"cb_open","id":"cb1","timeout_ms":5000}}"#,
+            ),
+            (
+                ClusterEvent::CbClose {
+                    id: "cb1".to_string(),
+                },
+                r#"{"o":42,"e":{"t":"cb_close","id":"cb1"}}"#,
+            ),
+            (
+                ClusterEvent::HostEject {
+                    id: "p1".to_string(),
+                    host: "http://10.0.0.1:8080".to_string(),
+                    for_ms: 30000,
+                },
+                r#"{"o":42,"e":{"t":"host_eject","id":"p1","host":"http://10.0.0.1:8080","for_ms":30000}}"#,
+            ),
+            (
+                ClusterEvent::HostDown {
+                    id: "p1".to_string(),
+                    host: "http://10.0.0.1:8080".to_string(),
+                    for_ms: 15000,
+                },
+                r#"{"o":42,"e":{"t":"host_down","id":"p1","host":"http://10.0.0.1:8080","for_ms":15000}}"#,
+            ),
+            (
+                ClusterEvent::HostUp {
+                    id: "p1".to_string(),
+                    host: "http://10.0.0.1:8080".to_string(),
+                },
+                r#"{"o":42,"e":{"t":"host_up","id":"p1","host":"http://10.0.0.1:8080"}}"#,
+            ),
+        ];
+
+        for (ev, expected_json) in cases {
+            let env = EventEnvelope {
+                o: 42,
+                e: ev.clone(),
+            };
+            let raw = serde_json::to_string(&env).expect("serialize");
+            assert_eq!(raw, expected_json);
+
+            match decode_envelope(raw.as_bytes(), 99) {
+                DecodeOutcome::Event(decoded) => assert_eq!(decoded, ev),
+                _ => panic!("expected decoded event for {expected_json}"),
+            }
+        }
+    }
+
+    #[test]
+    fn decode_ignores_own_origin_and_malformed() {
+        let env = EventEnvelope {
+            o: 7,
+            e: ClusterEvent::CbClose {
+                id: "abc".to_string(),
+            },
+        };
+        let raw = serde_json::to_vec(&env).unwrap();
+        assert!(matches!(decode_envelope(&raw, 7), DecodeOutcome::OwnOrigin));
+        assert!(matches!(
+            decode_envelope(b"not-valid-json", 7),
+            DecodeOutcome::Malformed(_)
+        ));
+        assert!(matches!(
+            decode_envelope(br#"{"o":8,"e":{"t":"unknown_variant"}}"#, 7),
+            DecodeOutcome::Malformed(_)
+        ));
+    }
+
+    #[test]
+    fn emit_drops_and_counts_metric_when_channel_full() {
+        let metrics = Arc::new(Metrics::new());
+        let store = dummy_store(Arc::clone(&metrics));
+        let (bus, _rx) = EventBus::new(store, Arc::clone(&metrics));
+
+        for i in 0..EVENT_CHANNEL_CAPACITY {
+            bus.emit(ClusterEvent::CbClose {
+                id: format!("id-{i}"),
+            });
+        }
+        let mut prom_before = String::new();
+        metrics.append_cluster_prometheus(&mut prom_before);
+        assert!(
+            prom_before.contains("axle_cluster_events_dropped_total 0\n"),
+            "no events should be dropped before capacity is reached:\n{prom_before}"
+        );
+
+        // Next 3 events must be dropped without blocking
+        for i in 0..3 {
+            bus.emit(ClusterEvent::CbClose {
+                id: format!("overflow-{i}"),
+            });
+        }
+        let mut prom_after = String::new();
+        metrics.append_cluster_prometheus(&mut prom_after);
+        assert!(
+            prom_after.contains("axle_cluster_events_dropped_total 3\n"),
+            "expected 3 dropped events in metrics:\n{prom_after}"
+        );
+    }
+
+    #[test]
+    fn breaker_sink_does_not_hold_strong_ref_to_event_bus() {
+        let metrics = Arc::new(Metrics::new());
+        let store = dummy_store(Arc::clone(&metrics));
+        let (bus, _rx) = EventBus::new(store, metrics);
+        let weak_bus = Arc::downgrade(&bus);
+
+        let cb = Arc::new(CircuitBreaker::from_config(&CircuitBreakerConfig {
+            max_errors: 1,
+            timeout: Duration::from_secs(5),
+        }));
+        cb.attach_cluster(&bus, "weak-test".to_string());
+        bus.register_breaker("weak-test".to_string(), &cb);
+
+        drop(bus);
+        assert!(
+            weak_bus.upgrade().is_none(),
+            "attached CircuitBreaker must not keep EventBus alive"
+        );
+
+        // Tripping after EventBus drop must not panic
+        cb.record_failure();
+        assert!(cb.is_open());
+    }
+
+    #[test]
+    fn register_breaker_uses_weak_and_replaces_on_reload() {
+        let metrics = Arc::new(Metrics::new());
+        let store = dummy_store(Arc::clone(&metrics));
+        let (bus, _rx) = EventBus::new(store, metrics);
+
+        let cb1 = Arc::new(CircuitBreaker::from_config(&CircuitBreakerConfig {
+            max_errors: 2,
+            timeout: Duration::from_secs(5),
+        }));
+        bus.register_breaker("id1".to_string(), &cb1);
+        assert_eq!(bus.registered_breaker_count(), 1);
+
+        let cb2 = Arc::new(CircuitBreaker::from_config(&CircuitBreakerConfig {
+            max_errors: 2,
+            timeout: Duration::from_secs(5),
+        }));
+        bus.register_breaker("id1".to_string(), &cb2);
+        assert_eq!(bus.registered_breaker_count(), 1);
+
+        bus.dispatch(ClusterEvent::CbOpen {
+            id: "id1".to_string(),
+            timeout_ms: 5000,
+        });
+        assert!(!cb1.is_open(), "replaced breaker must not receive events");
+        assert!(cb2.is_open(), "replacement breaker must receive CbOpen");
+
+        drop(cb2);
+        assert_eq!(bus.registered_breaker_count(), 0);
+        // Dispatching to a dropped breaker prunes it cleanly
+        bus.dispatch(ClusterEvent::CbClose {
+            id: "id1".to_string(),
+        });
+    }
+}
