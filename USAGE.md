@@ -329,7 +329,7 @@ rate_limit:
 | `burst` | `u32` | `max(1, ceil(per_second))` | Maximum burst capacity. Must be `>= 1` if set. |
 | `strategy` | `"global" \| "ip"` | `"global"` | `"global"` = one shared lock-free GCRA bucket across all callers; `"ip"` = one bucket per client IP (honoring `server.trusted_proxies`). |
 | `overflow_multiplier` | `u32` | `10` | Scales `per_second` and `burst` for the shared per-IP overflow bucket when the `100,000`-entry IP table is saturated. Must be `>= 1`. |
-| `cluster_mode` | `"exact" \| "batched"` | Inherits `cluster.rate_limit.mode` (`"exact"`) | Optional per-endpoint override for cluster rate-limit synchronization mode when `cluster.enabled: true` and `cluster.rate_limit.enabled: true` (see [Section 14.2](#142-shared-components--semantics)). Ignored when cluster mode is disabled. |
+| `cluster_mode` | `"exact" \| "batched"` | Inherits `cluster.rate_limit.mode` (`"exact"`) | Optional override for cluster rate-limit synchronization mode on either the global `rate_limit` block or `endpoints[].rate_limit` when `cluster.enabled: true` and `cluster.rate_limit.enabled: true` (see [Section 14.2](#142-shared-components--semantics)). Ignored when cluster mode is disabled. |
 
 Rate-limited requests receive `429 Too Many Requests` and increment `axle_rate_limited_total`.
 
@@ -1131,7 +1131,7 @@ cluster:
 | Field | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `enabled` | `bool` | No | `true` | Enables distributed rate limiting across replicas when `cluster.enabled: true`. |
-| `mode` | `"exact" \| "batched"` | No | `"exact"` | Cluster synchronization mode (`exact` = atomic Redis Lua GCRA per request; `batched` = local GCRA admission with async pipelined settling). Overridable per endpoint via `endpoints[].rate_limit.cluster_mode`. |
+| `mode` | `"exact" \| "batched"` | No | `"exact"` | Cluster synchronization mode (`exact` = atomic Redis Lua GCRA per request; `batched` = local GCRA admission with async pipelined settling). Overridable via `rate_limit.cluster_mode` (on global `rate_limit` or `endpoints[].rate_limit`). |
 | `max_batch` | `u32` | No | `16` | Maximum unreported local admissions per key in `batched` mode before waking the background settle task immediately. Must be `>= 1`. |
 | `settle_interval` | `duration` | No | `"50ms"` | Background flush interval for unreported counts in `batched` mode. Must be `> 0`. |
 
@@ -1171,11 +1171,11 @@ Every rate-limit rule (`global` or per-endpoint) derives a stable scope hash fro
   - Runs an atomic Lua GCRA script in Redis using Redis `TIME` (microsecond resolution) with `PEXPIRE` on every rate-limited request.
   - Adds one Redis round-trip per rate-limited request.
   - Enforces the exact configured `per_second` and `burst` cluster-wide while Redis is reachable.
-- **`batched` (opt-in globally via `cluster.rate_limit.mode: "batched"` or per endpoint via `endpoints[].rate_limit.cluster_mode: "batched"`)**:
+- **`batched` (opt-in globally via `cluster.rate_limit.mode: "batched"` or via `rate_limit.cluster_mode: "batched"` on global `rate_limit` or `endpoints[].rate_limit`)**:
   - Decides synchronously against the pod's local GCRA bucket without awaiting Redis on the request path (for both `global` and `ip` strategies).
-  - Counts admitted-but-unreported requests per key; rejections (`429`) are never counted or sent to Redis.
-  - A background settle task wakes every `settle_interval` (default `50ms`) or immediately when a key reaches `max_batch` (default `16`), drains unreported counts, pipelines Lua GCRA updates to Redis, and advances each local bucket's TAT monotonically forward (`tat = max(local_tat, now + shared_debt)`) so consumption by sibling pods is reflected locally.
-  - **Error direction**: over-admission only — a request is never rejected while cluster-wide quota remains.
+  - Counts admitted-but-unreported requests per key along with the relative age since the earliest unreported admission; rejections (`429`) are never counted or sent to Redis.
+  - A background settle task wakes every `settle_interval` (default `50ms`) or immediately when a key reaches `max_batch` (default `16`), drains unreported counts, and pipelines Lua GCRA updates to Redis in bounded chunks (up to 256 keys per pipeline). For idle Redis keys, Lua anchors TAT at `now - earliest_age` (never earlier than an existing TAT), and each local bucket advances monotonically relative to the settle send time (`tat = max(local_tat, send_time + shared_debt)`) so consumption by sibling pods is reflected locally without RTT or idle-settle push-forward.
+  - **Error direction**: over-admission only — anchoring idle keys to `now - earliest_age` and applying debt relative to settle send time ensures a pod never wrongly rejects while quota remains (when multiple pods concurrently start from an idle key and a later-admitting pod settles before an earlier-admitting pod, Redis preserves the existing TAT rather than rewinding it, which can shift refill by at most the gap between those pods' first admissions within one `settle_interval`).
   - **Over-admission bound**: over a window of duration `T`, total admitted requests per key across `P` replicas are bounded roughly by:
     ```text
     Admitted(T) <= B + floor(R * T) + P * (max(M, k_rtt) + k_rtt)
@@ -1234,7 +1234,7 @@ The following Prometheus metrics are appended to `GET /__metrics` only when `clu
 | Metric | Type | Description |
 | --- | --- | --- |
 | `axle_cluster_redis_up` | gauge | Current cluster Redis availability (`1` = up, `0` = down/fallback). |
-| `axle_cluster_redis_errors_total{op="..."}` | counter | Total Redis command errors and timeouts by operation (`ping`, `gcra`, `get`, `set_px`, `pttl`, `publish`, `subscribe`). Emitted once at least one error has occurred. |
+| `axle_cluster_redis_errors_total{op="..."}` | counter | Total Redis command errors and timeouts by operation (`ping`, `gcra`, `get`, `set_px`, `del`, `pttl`, `publish`, `subscribe`). Emitted once at least one error has occurred. |
 | `axle_cluster_redis_latency_seconds` | histogram | Cluster Redis command latency histogram (`_bucket`, `_sum`, `_count`) using `metrics.latency_buckets`. |
 | `axle_cluster_fallback_total{component="..."}` | counter | Total operations that fell back to local state by component (`rate_limit`, `cache`, `introspection`). Emitted once at least one fallback has occurred. |
 | `axle_cache_l2_hits_total` | counter | Total L2 shared response cache hits. |

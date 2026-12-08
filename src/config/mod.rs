@@ -656,7 +656,7 @@ pub struct RateLimitConfig {
     /// when the per-IP table is saturated (default: 10, must be >= 1)
     #[serde(default = "default_overflow_multiplier")]
     pub overflow_multiplier: u32,
-    /// Optional per-endpoint cluster rate-limit mode override ("exact" or "batched")
+    /// Optional cluster rate-limit mode override ("exact" or "batched") on global `rate_limit` or `endpoints[].rate_limit`
     #[serde(default)]
     pub cluster_mode: Option<ClusterRateLimitMode>,
 }
