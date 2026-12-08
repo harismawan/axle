@@ -3519,6 +3519,43 @@ endpoints:
         "IdP must be called twice when cluster.introspection.enabled is false"
     );
 
+    // L2 writes are detached (tokio::spawn); poll briefly to catch any stray write under our prefix.
+    let redis_client = redis::Client::open(url.as_str()).expect("redis client");
+    let mut conn = redis_client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("redis conn");
+    let ic_pattern = format!("{prefix}ic:*");
+    let check_deadline = std::time::Instant::now() + Duration::from_millis(300);
+    loop {
+        let mut cursor: u64 = 0;
+        let mut keys: Vec<String> = Vec::new();
+        loop {
+            let (next_cursor, batch): (u64, Vec<String>) = redis::cmd("SCAN")
+                .arg(cursor)
+                .arg("MATCH")
+                .arg(&ic_pattern)
+                .arg("COUNT")
+                .arg(100)
+                .query_async(&mut conn)
+                .await
+                .expect("SCAN");
+            keys.extend(batch);
+            cursor = next_cursor;
+            if cursor == 0 {
+                break;
+            }
+        }
+        assert!(
+            keys.is_empty(),
+            "expected no Redis keys matching '{ic_pattern}' when cluster.introspection.enabled is false, found {keys:?}"
+        );
+        if std::time::Instant::now() >= check_deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
     let _ = sa.send(());
     let _ = sb.send(());
 }
@@ -5044,9 +5081,11 @@ endpoints:
     fail_upstream.store(true, Ordering::SeqCst);
     let (gw_d, _hd, sd) = start_gateway_with_holder(&yaml).await;
     let hits_before_d = hits.load(Ordering::SeqCst);
-    let d_loaded_at = std::time::Instant::now();
 
     let resp_d1 = client.get(format!("{gw_d}/v1/cap")).send().await.unwrap();
+    // Capture after resp_d1 returns so past_swr always exceeds D's 400ms SWR window
+    // regardless of resp_d1 latency.
+    let d_loaded_at = std::time::Instant::now();
     assert_eq!(resp_d1.status(), 200);
     assert_eq!(
         resp_d1
