@@ -14,10 +14,12 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{oneshot, watch};
 
 /// Return `AXLE_TEST_REDIS_URL` if set, otherwise print the standard skip message and return `None`.
 fn redis_url() -> Option<String> {
@@ -373,4 +375,240 @@ endpoints:
     );
 
     let _ = shutdown.send(());
+}
+
+/// Controllable TCP proxy for testing Redis disconnect/restart recovery without restarting
+/// the shared Redis container.
+struct FaultyTcpProxy {
+    addr: SocketAddr,
+    accepting: Arc<AtomicBool>,
+    gen_tx: watch::Sender<u64>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl FaultyTcpProxy {
+    async fn start(upstream_addr: String) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("proxy bind");
+        let addr = listener.local_addr().expect("proxy local addr");
+        let accepting = Arc::new(AtomicBool::new(true));
+        let (gen_tx, _gen_rx) = watch::channel(0u64);
+
+        let accepting_bg = Arc::clone(&accepting);
+        let gen_tx_bg = gen_tx.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut client, _)) = listener.accept().await else {
+                    break;
+                };
+                if !accepting_bg.load(Ordering::SeqCst) {
+                    drop(client);
+                    continue;
+                }
+                let upstream_addr = upstream_addr.clone();
+                let mut rx = gen_tx_bg.subscribe();
+                tokio::spawn(async move {
+                    let Ok(mut upstream) = TcpStream::connect(&upstream_addr).await else {
+                        return;
+                    };
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {}
+                        _ = rx.changed() => {}
+                    }
+                });
+            }
+        });
+
+        Self {
+            addr,
+            accepting,
+            gen_tx,
+            task,
+        }
+    }
+
+    fn set_accepting(&self, accepting: bool) {
+        self.accepting.store(accepting, Ordering::SeqCst);
+    }
+
+    fn kill_all_connections(&self) {
+        let next = *self.gen_tx.borrow() + 1;
+        let _ = self.gen_tx.send(next);
+    }
+}
+
+impl Drop for FaultyTcpProxy {
+    fn drop(&mut self) {
+        self.kill_all_connections();
+        self.task.abort();
+    }
+}
+
+#[tokio::test]
+async fn multi_slot_pool_recovers_after_disconnect() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+
+    let conn_info = redis::IntoConnectionInfo::into_connection_info(url.as_str())
+        .expect("valid AXLE_TEST_REDIS_URL");
+    let redis::ConnectionAddr::Tcp(host, port) = conn_info.addr else {
+        println!("skipping: multi_slot_pool_recovers_after_disconnect requires tcp redis:// URL");
+        return;
+    };
+
+    let proxy = FaultyTcpProxy::start(format!("{host}:{port}")).await;
+    let prefix = unique_prefix();
+    let cfg = ClusterRedisConfig {
+        url: format!("redis://{}/{}", proxy.addr, conn_info.redis.db),
+        username: conn_info.redis.username,
+        password: conn_info.redis.password,
+        key_prefix: prefix,
+        timeout: Duration::from_millis(250),
+        pool_size: 8,
+    };
+    let store = RedisStore::new(&cfg, Arc::new(Metrics::new())).expect("redis store");
+
+    let key = store.key("cache", "reconnect", ":v1");
+    let payload = Bytes::from_static(b"alive-after-restart");
+    store
+        .set_px(&key, payload.clone(), Duration::from_secs(30))
+        .await
+        .expect("initial set_px");
+
+    // Populate all 8 pool slots before triggering the disconnect
+    for i in 0..16 {
+        let got = store
+            .get(&key)
+            .await
+            .unwrap_or_else(|_| panic!("warmup get {i} failed"));
+        assert_eq!(got, Some(payload.clone()));
+    }
+    assert!(store.is_available());
+
+    // Simulate Redis restart: refuse new connections and kill all 8 active sockets
+    proxy.set_accepting(false);
+    proxy.kill_all_connections();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // 3 failures trip the tracker (1s backoff)
+    for i in 0..3 {
+        assert!(
+            store.get(&key).await.is_err(),
+            "expected failure {i} while proxy is down"
+        );
+    }
+    assert!(!store.is_available(), "tracker must trip after 3 failures");
+
+    // Redis comes back online before the 1s backoff expires
+    proxy.set_accepting(true);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+
+    // First 1s probe must recover immediately without cycling through dead slots
+    let recovered = store
+        .get(&key)
+        .await
+        .expect("first 1s recovery probe must succeed");
+    assert_eq!(recovered, Some(payload.clone()));
+    assert!(
+        store.is_available(),
+        "tracker must be available after probe"
+    );
+
+    // Post-recovery traffic across all 8 slots must not hit stale dead sockets or re-trip
+    for i in 0..16 {
+        let got = store
+            .get(&key)
+            .await
+            .unwrap_or_else(|_| panic!("post-recovery get {i} hit stale socket or re-tripped"));
+        assert_eq!(got, Some(payload.clone()));
+        assert!(store.is_available(), "tracker re-tripped on request {i}");
+    }
+}
+
+/// Read one RESP array command from `reader` and return its uppercase command name.
+async fn read_resp_command<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> Option<String> {
+    let mut header = String::new();
+    if reader.read_line(&mut header).await.ok()? == 0 {
+        return None;
+    }
+    let count: usize = header.trim().strip_prefix('*')?.parse().ok()?;
+    let mut cmd_name = None;
+    for i in 0..count {
+        let mut len_line = String::new();
+        reader.read_line(&mut len_line).await.ok()?;
+        let len: usize = len_line.trim().strip_prefix('$')?.parse().ok()?;
+        let mut arg = vec![0u8; len + 2];
+        reader.read_exact(&mut arg).await.ok()?;
+        if i == 0 {
+            cmd_name = Some(String::from_utf8_lossy(&arg[..len]).to_ascii_uppercase());
+        }
+    }
+    cmd_name
+}
+
+#[tokio::test]
+async fn non_io_error_evicts_slot_and_recovers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+
+    let server = tokio::spawn(async move {
+        // First connection completes handshake (CLIENT SETINFO), then responds to GET with a
+        // non-I/O Redis LOADING error and stays open so recovery only succeeds if slot 0 is evicted.
+        let _s1 = if let Ok((s1, _)) = listener.accept().await {
+            let mut reader = BufReader::new(s1);
+            while let Some(cmd) = read_resp_command(&mut reader).await {
+                if cmd == "GET" {
+                    let _ = reader
+                        .get_mut()
+                        .write_all(b"-LOADING Redis is loading the dataset in memory\r\n")
+                        .await;
+                    let _ = reader.get_mut().flush().await;
+                    break;
+                } else {
+                    let _ = reader.get_mut().write_all(b"+OK\r\n").await;
+                    let _ = reader.get_mut().flush().await;
+                }
+            }
+            Some(reader)
+        } else {
+            None
+        };
+        // Second connection completes handshake and responds normally to GET
+        if let Ok((s2, _)) = listener.accept().await {
+            let mut reader = BufReader::new(s2);
+            while let Some(cmd) = read_resp_command(&mut reader).await {
+                if cmd == "GET" {
+                    let _ = reader.get_mut().write_all(b"$2\r\nok\r\n").await;
+                    let _ = reader.get_mut().flush().await;
+                    break;
+                } else {
+                    let _ = reader.get_mut().write_all(b"+OK\r\n").await;
+                    let _ = reader.get_mut().flush().await;
+                }
+            }
+        }
+    });
+
+    let cfg = ClusterRedisConfig {
+        url: format!("redis://{addr}"),
+        key_prefix: unique_prefix(),
+        timeout: Duration::from_millis(250),
+        pool_size: 1,
+        ..Default::default()
+    };
+    let store = RedisStore::new(&cfg, Arc::new(Metrics::new())).expect("redis store");
+
+    let key = store.key("cache", "loading", "");
+    assert!(
+        store.get(&key).await.is_err(),
+        "first call must fail with LOADING error"
+    );
+    let got = store
+        .get(&key)
+        .await
+        .expect("slot must be evicted after non-I/O error and reconnect cleanly");
+    assert_eq!(got, Some(Bytes::from_static(b"ok")));
+    assert!(store.is_available());
+
+    let _ = server.await;
 }

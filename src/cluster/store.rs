@@ -1,17 +1,18 @@
 use crate::config::{redact_url_userinfo, ClusterRedisConfig, ConfigError};
 use crate::metrics::Metrics;
+use arc_swap::ArcSwapOption;
 use bytes::Bytes;
 use futures_util::stream::{BoxStream, StreamExt};
 use parking_lot::Mutex;
-use redis::aio::{ConnectionManager, ConnectionManagerConfig};
-use redis::{ConnectionAddr, IntoConnectionInfo};
+use redis::aio::MultiplexedConnection;
+use redis::{AsyncConnectionConfig, ConnectionAddr, IntoConnectionInfo};
 use std::fmt;
 use std::future::Future;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::OnceCell;
+use tokio::sync::Mutex as AsyncMutex;
 use tracing::{info, warn};
 
 const FAILURE_THRESHOLD: u32 = 3;
@@ -78,14 +79,14 @@ pub(crate) struct CallGuard<'a> {
 }
 
 impl CallGuard<'_> {
-    fn record_success(mut self) {
+    fn record_success(mut self) -> bool {
         self.completed = true;
-        self.tracker.record_success();
+        self.tracker.record_success()
     }
 
-    fn record_failure(mut self) {
+    fn record_failure(mut self) -> bool {
         self.completed = true;
-        self.tracker.record_failure();
+        self.tracker.record_failure_inner(self.is_probe)
     }
 }
 
@@ -146,8 +147,8 @@ impl AvailabilityTracker {
         None
     }
 
-    pub(crate) fn record_success(&self) {
-        let should_log = {
+    pub(crate) fn record_success(&self) -> bool {
+        let (was_tripped, should_log) = {
             let mut state = self.state.lock();
             let was_tripped = std::mem::replace(&mut state.tripped, false);
             let was_logged_down = std::mem::replace(&mut state.logged_down, false);
@@ -155,23 +156,33 @@ impl AvailabilityTracker {
             state.backoff = INITIAL_BACKOFF;
             state.next_probe_at = None;
             state.probe_in_flight = false;
-            was_tripped || was_logged_down
+            (was_tripped, was_tripped || was_logged_down)
         };
         self.metrics.set_cluster_redis_up(true);
         if should_log {
             info!("cluster Redis connection recovered; resuming shared state");
         }
+        was_tripped
     }
 
+    #[cfg(test)]
     pub(crate) fn record_failure(&self) {
+        self.record_failure_inner(false);
+    }
+
+    fn record_failure_inner(&self, is_probe: bool) -> bool {
         let now = (self.clock)();
-        let (update_down, should_log) = {
+        let (just_tripped, update_down, should_log) = {
             let mut state = self.state.lock();
             if state.tripped {
-                state.probe_in_flight = false;
-                state.backoff = state.backoff.saturating_mul(2).min(MAX_BACKOFF);
-                state.next_probe_at = Some(now + state.backoff);
-                (true, false)
+                if is_probe {
+                    state.probe_in_flight = false;
+                    state.backoff = state.backoff.saturating_mul(2).min(MAX_BACKOFF);
+                    state.next_probe_at = Some(now + state.backoff);
+                    (false, true, false)
+                } else {
+                    (false, false, false)
+                }
             } else {
                 state.consecutive_failures = state.consecutive_failures.saturating_add(1);
                 if state.consecutive_failures >= FAILURE_THRESHOLD {
@@ -181,9 +192,9 @@ impl AvailabilityTracker {
                     state.probe_in_flight = false;
                     let log = !state.logged_down;
                     state.logged_down = true;
-                    (true, log)
+                    (true, true, log)
                 } else {
-                    (false, false)
+                    (false, false, false)
                 }
             }
         };
@@ -197,6 +208,7 @@ impl AvailabilityTracker {
                 "cluster Redis unavailable; falling back to local mode"
             );
         }
+        just_tripped
     }
 
     pub(crate) fn next_probe_delay(&self) -> Option<Duration> {
@@ -220,11 +232,30 @@ fn is_loopback_host(host: &str) -> bool {
     host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
+struct SlotConn {
+    conn: MultiplexedConnection,
+}
+
+struct PoolSlot {
+    conn: ArcSwapOption<SlotConn>,
+    connect_lock: AsyncMutex<()>,
+}
+
+impl PoolSlot {
+    fn new() -> Self {
+        Self {
+            conn: ArcSwapOption::empty(),
+            connect_lock: AsyncMutex::new(()),
+        }
+    }
+}
+
 /// Timeout-bounded, fallback-aware Redis client wrapper for cluster mode.
 pub struct RedisStore {
     client: redis::Client,
-    conn_mgr_config: ConnectionManagerConfig,
-    pool: Box<[OnceCell<ConnectionManager>]>,
+    conn_config: AsyncConnectionConfig,
+    pool: Box<[PoolSlot]>,
+    pool_epoch: AtomicU64,
     next_conn: AtomicUsize,
     key_prefix: String,
     events_channel: String,
@@ -272,12 +303,11 @@ impl RedisStore {
 
         let pool_size = cfg.pool_size.max(1);
         let pool = (0..pool_size)
-            .map(|_| OnceCell::new())
+            .map(|_| PoolSlot::new())
             .collect::<Vec<_>>()
             .into_boxed_slice();
 
-        let conn_mgr_config = ConnectionManagerConfig::new()
-            .set_number_of_retries(0)
+        let conn_config = AsyncConnectionConfig::new()
             .set_connection_timeout(cfg.timeout)
             .set_response_timeout(cfg.timeout);
 
@@ -286,8 +316,9 @@ impl RedisStore {
 
         Ok(Arc::new(Self {
             client,
-            conn_mgr_config,
+            conn_config,
             pool,
+            pool_epoch: AtomicU64::new(0),
             next_conn: AtomicUsize::new(0),
             key_prefix: cfg.key_prefix.clone(),
             events_channel,
@@ -318,30 +349,73 @@ impl RedisStore {
         self.tracker.next_probe_delay()
     }
 
-    async fn get_conn(&self) -> redis::RedisResult<ConnectionManager> {
-        let idx = self.next_conn.fetch_add(1, Ordering::Relaxed) % self.pool.len();
-        let conn = self.pool[idx]
-            .get_or_try_init(|| {
-                ConnectionManager::new_with_config(
-                    self.client.clone(),
-                    self.conn_mgr_config.clone(),
-                )
-            })
+    async fn get_or_connect(
+        &self,
+        idx: usize,
+        force_fresh: bool,
+    ) -> redis::RedisResult<Arc<SlotConn>> {
+        let slot = &self.pool[idx];
+        if !force_fresh {
+            if let Some(entry) = slot.conn.load_full() {
+                return Ok(entry);
+            }
+        }
+        let _connect_guard = slot.connect_lock.lock().await;
+        if force_fresh {
+            slot.conn.store(None);
+        } else if let Some(entry) = slot.conn.load_full() {
+            return Ok(entry);
+        }
+        let epoch = self.pool_epoch.load(Ordering::Acquire);
+        let conn = self
+            .client
+            .get_multiplexed_async_connection_with_config(&self.conn_config)
             .await?;
-        Ok(conn.clone())
+        let entry = Arc::new(SlotConn { conn });
+        if self.pool_epoch.load(Ordering::Acquire) == epoch {
+            slot.conn.store(Some(Arc::clone(&entry)));
+        }
+        Ok(entry)
+    }
+
+    fn evict_slot(&self, idx: usize, failed: &Arc<SlotConn>) {
+        self.pool[idx].conn.compare_and_swap(failed, None);
+    }
+
+    fn clear_pool(&self) {
+        self.pool_epoch.fetch_add(1, Ordering::AcqRel);
+        for slot in &self.pool {
+            slot.conn.store(None);
+        }
+    }
+
+    fn clear_pool_except(&self, keep_idx: usize, keep: &Arc<SlotConn>) {
+        self.pool_epoch.fetch_add(1, Ordering::AcqRel);
+        for (i, slot) in self.pool.iter().enumerate() {
+            if i == keep_idx {
+                slot.conn.store(Some(Arc::clone(keep)));
+            } else {
+                slot.conn.store(None);
+            }
+        }
     }
 
     async fn run_op<T, F, Fut>(&self, op: &'static str, f: F) -> Result<T, Unavailable>
     where
-        F: FnOnce(ConnectionManager) -> Fut,
+        F: FnOnce(MultiplexedConnection) -> Fut,
         Fut: Future<Output = redis::RedisResult<T>>,
     {
         let Some(guard) = self.tracker.begin_call() else {
             return Err(Unavailable);
         };
+        let is_probe = guard.is_probe;
+        let idx = self.next_conn.fetch_add(1, Ordering::Relaxed) % self.pool.len();
         let start = Instant::now();
+        let mut used_entry: Option<Arc<SlotConn>> = None;
         let res = tokio::time::timeout(self.timeout, async {
-            let conn = self.get_conn().await?;
+            let entry = self.get_or_connect(idx, is_probe).await?;
+            let conn = entry.conn.clone();
+            used_entry = Some(entry);
             f(conn).await
         })
         .await;
@@ -349,12 +423,23 @@ impl RedisStore {
 
         match res {
             Ok(Ok(val)) => {
-                guard.record_success();
+                if guard.record_success() {
+                    if let Some(entry) = used_entry {
+                        self.clear_pool_except(idx, &entry);
+                    } else {
+                        self.clear_pool();
+                    }
+                }
                 Ok(val)
             }
             Ok(Err(_)) | Err(_) => {
+                if let Some(entry) = used_entry {
+                    self.evict_slot(idx, &entry);
+                }
                 self.metrics.inc_cluster_redis_error(op);
-                guard.record_failure();
+                if guard.record_failure() {
+                    self.clear_pool();
+                }
                 Err(Unavailable)
             }
         }
@@ -474,7 +559,9 @@ impl RedisStore {
 
         match res {
             Ok(Ok(pubsub)) => {
-                guard.record_success();
+                if guard.record_success() {
+                    self.clear_pool();
+                }
                 let (_sink, stream) = pubsub.split();
                 let mapped = stream
                     .map(|msg| Bytes::copy_from_slice(msg.get_payload_bytes()))
@@ -483,7 +570,9 @@ impl RedisStore {
             }
             Ok(Err(_)) | Err(_) => {
                 self.metrics.inc_cluster_redis_error("subscribe");
-                guard.record_failure();
+                if guard.record_failure() {
+                    self.clear_pool();
+                }
                 Err(Unavailable)
             }
         }
@@ -586,6 +675,72 @@ mod tests {
         *now.lock() += Duration::from_secs(1);
         let probe = tracker.begin_call().expect("reset 1s probe allowed");
         probe.record_success();
+        assert!(tracker.is_available());
+    }
+
+    #[test]
+    fn tracker_non_probe_failures_after_trip_keep_backoff_and_preserve_probe() {
+        let now = Arc::new(Mutex::new(Instant::now()));
+        let now_clone = Arc::clone(&now);
+        let metrics = Arc::new(Metrics::new());
+        let tracker =
+            AvailabilityTracker::with_clock(Arc::clone(&metrics), move || *now_clone.lock());
+
+        // Simulate 7 concurrent regular (non-probe) calls started before Redis goes down
+        let g1 = tracker.begin_call().expect("g1");
+        let g2 = tracker.begin_call().expect("g2");
+        let g3 = tracker.begin_call().expect("g3");
+        let g4 = tracker.begin_call().expect("g4");
+        let g5 = tracker.begin_call().expect("g5");
+        let g6 = tracker.begin_call().expect("g6");
+        let g_late = tracker.begin_call().expect("g_late");
+
+        // First 3 failures trip the circuit with 1s backoff
+        g1.record_failure();
+        g2.record_failure();
+        assert!(tracker.is_available());
+        g3.record_failure();
+        assert!(!tracker.is_available());
+        assert_eq!(tracker.next_probe_delay(), Some(Duration::from_secs(1)));
+
+        // Remaining in-flight non-probe failures must NOT escalate backoff past 1s
+        g4.record_failure();
+        g5.record_failure();
+        g6.record_failure();
+        assert!(!tracker.is_available());
+        assert_eq!(
+            tracker.next_probe_delay(),
+            Some(Duration::from_secs(1)),
+            "non-probe failures after trip must keep backoff at 1s"
+        );
+
+        // At 1s, exactly one probe is allowed
+        *now.lock() += Duration::from_secs(1);
+        let probe = tracker
+            .begin_call()
+            .expect("1s probe must be allowed despite concurrent non-probe failures");
+        assert!(
+            tracker.begin_call().is_none(),
+            "concurrent probe must be blocked"
+        );
+
+        // A lagging non-probe failure while the probe is in flight must NOT clear probe_in_flight
+        // and must NOT escalate backoff
+        g_late.record_failure();
+        assert!(
+            tracker.begin_call().is_none(),
+            "lagging non-probe failure must not clear active probe_in_flight"
+        );
+
+        // Failing the actual probe doubles backoff from 1s to 2s and clears probe_in_flight
+        probe.record_failure();
+        assert_eq!(tracker.next_probe_delay(), Some(Duration::from_secs(2)));
+
+        *now.lock() += Duration::from_secs(2);
+        let probe2 = tracker
+            .begin_call()
+            .expect("2s probe must be allowed after 1s probe failed");
+        probe2.record_success();
         assert!(tracker.is_available());
     }
 }
