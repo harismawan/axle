@@ -1,0 +1,591 @@
+use crate::config::{redact_url_userinfo, ClusterRedisConfig, ConfigError};
+use crate::metrics::Metrics;
+use bytes::Bytes;
+use futures_util::stream::{BoxStream, StreamExt};
+use parking_lot::Mutex;
+use redis::aio::{ConnectionManager, ConnectionManagerConfig};
+use redis::{ConnectionAddr, IntoConnectionInfo};
+use std::fmt;
+use std::future::Future;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::OnceCell;
+use tracing::{info, warn};
+
+const FAILURE_THRESHOLD: u32 = 3;
+const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+const GCRA_LUA: &str = r#"
+-- KEYS[1]=key ARGV: interval_us, tolerance_us, count, force(0|1)
+local t = redis.call('TIME'); local now = t[1]*1000000 + t[2]
+local tat = tonumber(redis.call('GET', KEYS[1]) or now); if tat < now then tat = now end
+local new = tat + ARGV[1]*ARGV[3]
+local allowed = 1
+if ARGV[4] == '0' and new - now > tonumber(ARGV[2]) then allowed = 0; new = tat end
+redis.call('SET', KEYS[1], new, 'PX', math.ceil((new - now)/1000) + 1000)
+return {allowed, new - now}
+"#;
+
+/// Returned when the cluster Redis store is unavailable (error, timeout, or circuit-tripped).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unavailable;
+
+impl fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("cluster Redis store unavailable")
+    }
+}
+
+impl std::error::Error for Unavailable {}
+
+/// Result of an atomic Redis GCRA evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GcraReply {
+    pub allowed: bool,
+    /// Shared TAT minus Redis `TIME` after the call, saturating at zero.
+    pub debt: Duration,
+}
+
+type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
+struct TrackerState {
+    consecutive_failures: u32,
+    tripped: bool,
+    backoff: Duration,
+    next_probe_at: Option<Instant>,
+    probe_in_flight: bool,
+    logged_down: bool,
+}
+
+/// Connection-health circuit tracker for Redis calls.
+///
+/// Trips after 3 consecutive failures, then allows a single probe after an exponential
+/// backoff starting at 1s and doubling up to 30s. Any successful operation resets the
+/// failure count and backoff.
+pub(crate) struct AvailabilityTracker {
+    state: Mutex<TrackerState>,
+    metrics: Arc<Metrics>,
+    clock: Clock,
+}
+
+pub(crate) struct CallGuard<'a> {
+    tracker: &'a AvailabilityTracker,
+    is_probe: bool,
+    completed: bool,
+}
+
+impl CallGuard<'_> {
+    fn record_success(mut self) {
+        self.completed = true;
+        self.tracker.record_success();
+    }
+
+    fn record_failure(mut self) {
+        self.completed = true;
+        self.tracker.record_failure();
+    }
+}
+
+impl Drop for CallGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed && self.is_probe {
+            let mut state = self.tracker.state.lock();
+            state.probe_in_flight = false;
+        }
+    }
+}
+
+impl AvailabilityTracker {
+    pub(crate) fn new(metrics: Arc<Metrics>) -> Self {
+        Self::with_clock(metrics, Instant::now)
+    }
+
+    pub(crate) fn with_clock(
+        metrics: Arc<Metrics>,
+        clock: impl Fn() -> Instant + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            state: Mutex::new(TrackerState {
+                consecutive_failures: 0,
+                tripped: false,
+                backoff: INITIAL_BACKOFF,
+                next_probe_at: None,
+                probe_in_flight: false,
+                logged_down: false,
+            }),
+            metrics,
+            clock: Arc::new(clock),
+        }
+    }
+
+    pub(crate) fn is_available(&self) -> bool {
+        !self.state.lock().tripped
+    }
+
+    pub(crate) fn begin_call(&self) -> Option<CallGuard<'_>> {
+        let mut state = self.state.lock();
+        if !state.tripped {
+            return Some(CallGuard {
+                tracker: self,
+                is_probe: false,
+                completed: false,
+            });
+        }
+        let now = (self.clock)();
+        if !state.probe_in_flight && state.next_probe_at.is_none_or(|due| now >= due) {
+            state.probe_in_flight = true;
+            return Some(CallGuard {
+                tracker: self,
+                is_probe: true,
+                completed: false,
+            });
+        }
+        None
+    }
+
+    pub(crate) fn record_success(&self) {
+        let should_log = {
+            let mut state = self.state.lock();
+            let was_tripped = std::mem::replace(&mut state.tripped, false);
+            let was_logged_down = std::mem::replace(&mut state.logged_down, false);
+            state.consecutive_failures = 0;
+            state.backoff = INITIAL_BACKOFF;
+            state.next_probe_at = None;
+            state.probe_in_flight = false;
+            was_tripped || was_logged_down
+        };
+        self.metrics.set_cluster_redis_up(true);
+        if should_log {
+            info!("cluster Redis connection recovered; resuming shared state");
+        }
+    }
+
+    pub(crate) fn record_failure(&self) {
+        let now = (self.clock)();
+        let (update_down, should_log) = {
+            let mut state = self.state.lock();
+            if state.tripped {
+                state.probe_in_flight = false;
+                state.backoff = state.backoff.saturating_mul(2).min(MAX_BACKOFF);
+                state.next_probe_at = Some(now + state.backoff);
+                (true, false)
+            } else {
+                state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+                if state.consecutive_failures >= FAILURE_THRESHOLD {
+                    state.tripped = true;
+                    state.backoff = INITIAL_BACKOFF;
+                    state.next_probe_at = Some(now + state.backoff);
+                    state.probe_in_flight = false;
+                    let log = !state.logged_down;
+                    state.logged_down = true;
+                    (true, log)
+                } else {
+                    (false, false)
+                }
+            }
+        };
+        if update_down {
+            self.metrics.set_cluster_redis_up(false);
+        }
+        if should_log {
+            warn!(
+                failures = FAILURE_THRESHOLD,
+                backoff_secs = INITIAL_BACKOFF.as_secs(),
+                "cluster Redis unavailable; falling back to local mode"
+            );
+        }
+    }
+
+    pub(crate) fn next_probe_delay(&self) -> Option<Duration> {
+        let state = self.state.lock();
+        if !state.tripped {
+            return None;
+        }
+        let now = (self.clock)();
+        Some(
+            state
+                .next_probe_at
+                .map_or(Duration::ZERO, |due| due.saturating_duration_since(now)),
+        )
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Timeout-bounded, fallback-aware Redis client wrapper for cluster mode.
+pub struct RedisStore {
+    client: redis::Client,
+    conn_mgr_config: ConnectionManagerConfig,
+    pool: Box<[OnceCell<ConnectionManager>]>,
+    next_conn: AtomicUsize,
+    key_prefix: String,
+    events_channel: String,
+    timeout: Duration,
+    gcra_script: redis::Script,
+    tracker: AvailabilityTracker,
+    metrics: Arc<Metrics>,
+}
+
+impl RedisStore {
+    /// Parse and configure a `RedisStore` without blocking startup on network I/O.
+    pub fn new(cfg: &ClusterRedisConfig, metrics: Arc<Metrics>) -> Result<Arc<Self>, ConfigError> {
+        let trimmed = cfg.url.trim();
+        let mut conn_info = trimmed.into_connection_info().map_err(|_| {
+            ConfigError::Compile(format!(
+                "invalid cluster.redis.url '{}'",
+                redact_url_userinfo(&cfg.url)
+            ))
+        })?;
+
+        if let Some(username) = &cfg.username {
+            conn_info.redis.username = Some(username.clone());
+        }
+        if let Some(password) = &cfg.password {
+            conn_info.redis.password = Some(password.clone());
+        }
+
+        if let ConnectionAddr::Tcp(ref host, _) = conn_info.addr {
+            if !is_loopback_host(host) {
+                warn!(
+                    url = %redact_url_userinfo(&cfg.url),
+                    "cluster.redis.url uses plaintext redis:// to a non-loopback host; consider rediss:// in production"
+                );
+            }
+        }
+
+        let client = redis::Client::open(conn_info).map_err(|_| {
+            ConfigError::Compile(format!(
+                "failed to configure Redis client for '{}'",
+                redact_url_userinfo(&cfg.url)
+            ))
+        })?;
+
+        metrics.set_cluster_redis_up(false);
+
+        let pool_size = cfg.pool_size.max(1);
+        let pool = (0..pool_size)
+            .map(|_| OnceCell::new())
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+
+        let conn_mgr_config = ConnectionManagerConfig::new()
+            .set_number_of_retries(0)
+            .set_connection_timeout(cfg.timeout)
+            .set_response_timeout(cfg.timeout);
+
+        let events_channel = format!("{}events", cfg.key_prefix);
+        let tracker = AvailabilityTracker::new(Arc::clone(&metrics));
+
+        Ok(Arc::new(Self {
+            client,
+            conn_mgr_config,
+            pool,
+            next_conn: AtomicUsize::new(0),
+            key_prefix: cfg.key_prefix.clone(),
+            events_channel,
+            timeout: cfg.timeout,
+            gcra_script: redis::Script::new(GCRA_LUA),
+            tracker,
+            metrics,
+        }))
+    }
+
+    /// Build a Redis key with a cluster-safe hash tag around `id`:
+    /// `"{prefix}{kind}:{{{id}}}{suffix}"`.
+    pub fn key(&self, kind: &str, id: &str, suffix: &str) -> String {
+        format!("{}{kind}:{{{id}}}{suffix}", self.key_prefix)
+    }
+
+    /// Return the pub/sub channel name for cluster events: `"{prefix}events"`.
+    pub fn channel(&self) -> String {
+        self.events_channel.clone()
+    }
+
+    /// Return `true` when the availability tracker has not tripped to fallback mode.
+    pub fn is_available(&self) -> bool {
+        self.tracker.is_available()
+    }
+
+    pub(crate) fn next_probe_delay(&self) -> Option<Duration> {
+        self.tracker.next_probe_delay()
+    }
+
+    async fn get_conn(&self) -> redis::RedisResult<ConnectionManager> {
+        let idx = self.next_conn.fetch_add(1, Ordering::Relaxed) % self.pool.len();
+        let conn = self.pool[idx]
+            .get_or_try_init(|| {
+                ConnectionManager::new_with_config(
+                    self.client.clone(),
+                    self.conn_mgr_config.clone(),
+                )
+            })
+            .await?;
+        Ok(conn.clone())
+    }
+
+    async fn run_op<T, F, Fut>(&self, op: &'static str, f: F) -> Result<T, Unavailable>
+    where
+        F: FnOnce(ConnectionManager) -> Fut,
+        Fut: Future<Output = redis::RedisResult<T>>,
+    {
+        let Some(guard) = self.tracker.begin_call() else {
+            return Err(Unavailable);
+        };
+        let start = Instant::now();
+        let res = tokio::time::timeout(self.timeout, async {
+            let conn = self.get_conn().await?;
+            f(conn).await
+        })
+        .await;
+        self.metrics.observe_cluster_redis_latency(start.elapsed());
+
+        match res {
+            Ok(Ok(val)) => {
+                guard.record_success();
+                Ok(val)
+            }
+            Ok(Err(_)) | Err(_) => {
+                self.metrics.inc_cluster_redis_error(op);
+                guard.record_failure();
+                Err(Unavailable)
+            }
+        }
+    }
+
+    pub(crate) async fn ping(&self) -> Result<(), Unavailable> {
+        self.run_op("ping", |mut conn| async move {
+            let _: String = redis::cmd("PING").query_async(&mut conn).await?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Execute the atomic Lua GCRA script using Redis `TIME` (microsecond resolution).
+    pub async fn gcra(
+        &self,
+        key: &str,
+        interval: Duration,
+        tolerance: Duration,
+        count: u32,
+        force: bool,
+    ) -> Result<GcraReply, Unavailable> {
+        let interval_us = u64::try_from(interval.as_micros()).unwrap_or(u64::MAX);
+        let tolerance_us = u64::try_from(tolerance.as_micros()).unwrap_or(u64::MAX);
+        let force_arg = if force { "1" } else { "0" };
+        let key = key.to_string();
+        let script = self.gcra_script.clone();
+
+        let (allowed, debt_us): (i64, i64) = self
+            .run_op("gcra", |mut conn| async move {
+                script
+                    .key(key)
+                    .arg(interval_us)
+                    .arg(tolerance_us)
+                    .arg(count)
+                    .arg(force_arg)
+                    .invoke_async(&mut conn)
+                    .await
+            })
+            .await?;
+
+        Ok(GcraReply {
+            allowed: allowed != 0,
+            debt: Duration::from_micros(debt_us.max(0) as u64),
+        })
+    }
+
+    /// Fetch raw bytes for `key`, returning `Ok(None)` if the key does not exist.
+    pub async fn get(&self, key: &str) -> Result<Option<Bytes>, Unavailable> {
+        let key = key.to_string();
+        let raw: Option<Vec<u8>> = self
+            .run_op("get", |mut conn| async move {
+                redis::cmd("GET").arg(key).query_async(&mut conn).await
+            })
+            .await?;
+        Ok(raw.map(Bytes::from))
+    }
+
+    /// Store `value` at `key` with millisecond expiration `ttl`.
+    pub async fn set_px(&self, key: &str, value: Bytes, ttl: Duration) -> Result<(), Unavailable> {
+        let key = key.to_string();
+        let px_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX).max(1);
+        self.run_op("set_px", |mut conn| async move {
+            redis::cmd("SET")
+                .arg(key)
+                .arg(value.as_ref())
+                .arg("PX")
+                .arg(px_ms)
+                .query_async::<()>(&mut conn)
+                .await
+        })
+        .await
+    }
+
+    /// Return the remaining TTL of `key`, or `Ok(None)` if the key does not exist or has no expiry.
+    pub async fn pttl(&self, key: &str) -> Result<Option<Duration>, Unavailable> {
+        let key = key.to_string();
+        let ms: i64 = self
+            .run_op("pttl", |mut conn| async move {
+                redis::cmd("PTTL").arg(key).query_async(&mut conn).await
+            })
+            .await?;
+        if ms < 0 {
+            Ok(None)
+        } else {
+            Ok(Some(Duration::from_millis(ms as u64)))
+        }
+    }
+
+    /// Publish an event payload to the cluster events channel.
+    pub async fn publish(&self, payload: Bytes) -> Result<(), Unavailable> {
+        let channel = self.events_channel.clone();
+        self.run_op("publish", |mut conn| async move {
+            redis::cmd("PUBLISH")
+                .arg(channel)
+                .arg(payload.as_ref())
+                .query_async::<()>(&mut conn)
+                .await
+        })
+        .await
+    }
+
+    /// Subscribe to the cluster events channel and return an owned stream of message payloads.
+    pub async fn subscribe(&self) -> Result<BoxStream<'static, Bytes>, Unavailable> {
+        let Some(guard) = self.tracker.begin_call() else {
+            return Err(Unavailable);
+        };
+        let start = Instant::now();
+        let channel = self.events_channel.clone();
+        let res = tokio::time::timeout(self.timeout, async {
+            let mut pubsub = self.client.get_async_pubsub().await?;
+            pubsub.subscribe(&channel).await?;
+            Ok::<_, redis::RedisError>(pubsub)
+        })
+        .await;
+        self.metrics.observe_cluster_redis_latency(start.elapsed());
+
+        match res {
+            Ok(Ok(pubsub)) => {
+                guard.record_success();
+                let (_sink, stream) = pubsub.split();
+                let mapped = stream
+                    .map(|msg| Bytes::copy_from_slice(msg.get_payload_bytes()))
+                    .boxed();
+                Ok(mapped)
+            }
+            Ok(Err(_)) | Err(_) => {
+                self.metrics.inc_cluster_redis_error("subscribe");
+                guard.record_failure();
+                Err(Unavailable)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster::ids::id_hash;
+
+    #[test]
+    fn id_hash_is_stable_and_length_prefixed() {
+        let h1 = id_hash(&[b"ab", b"c"]);
+        let h2 = id_hash(&[b"a", b"bc"]);
+        assert_ne!(h1, h2);
+        assert_eq!(h1.len(), 32);
+        assert_eq!(h2.len(), 32);
+        assert!(h1
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        assert_eq!(h1, id_hash(&[b"ab", b"c"]));
+    }
+
+    #[test]
+    fn key_layout_uses_hash_tag() {
+        let cfg = ClusterRedisConfig {
+            url: "redis://127.0.0.1:6379".to_string(),
+            key_prefix: "p:".to_string(),
+            ..Default::default()
+        };
+        let store = RedisStore::new(&cfg, Arc::new(Metrics::new())).unwrap();
+        assert_eq!(store.key("rl", "abc", ":1.2.3.4"), "p:rl:{abc}:1.2.3.4");
+        assert_eq!(store.channel(), "p:events");
+    }
+
+    #[test]
+    fn tracker_trips_after_three_failures_and_backs_off() {
+        let now = Arc::new(Mutex::new(Instant::now()));
+        let now_clone = Arc::clone(&now);
+        let metrics = Arc::new(Metrics::new());
+        let tracker =
+            AvailabilityTracker::with_clock(Arc::clone(&metrics), move || *now_clone.lock());
+
+        assert!(tracker.is_available());
+
+        // 2 failures do not trip; 1 success resets consecutive failure count
+        tracker.record_failure();
+        assert!(tracker.is_available());
+        tracker.record_failure();
+        assert!(tracker.is_available());
+        tracker.record_success();
+        assert!(tracker.is_available());
+
+        // After reset, 2 more failures still do not trip; 3rd trips
+        tracker.record_failure();
+        tracker.record_failure();
+        assert!(tracker.is_available());
+        tracker.record_failure();
+        assert!(!tracker.is_available());
+
+        // Before 1s backoff expires, calls are skipped immediately
+        assert!(tracker.begin_call().is_none());
+        *now.lock() += Duration::from_millis(999);
+        assert!(tracker.begin_call().is_none());
+
+        // At 1s, a single probe is allowed; failing it doubles backoff to 2s
+        *now.lock() += Duration::from_millis(1);
+        let probe = tracker.begin_call().expect("1s probe allowed");
+        assert!(tracker.begin_call().is_none(), "concurrent probe blocked");
+        probe.record_failure();
+        assert!(!tracker.is_available());
+
+        // Verify exponential backoff: 2s -> 4s -> 8s -> 16s -> 30s -> 30s (cap)
+        for expected_secs in [2u64, 4, 8, 16, 30, 30] {
+            *now.lock() += Duration::from_secs(expected_secs) - Duration::from_millis(1);
+            assert!(
+                tracker.begin_call().is_none(),
+                "probe should not fire before {expected_secs}s"
+            );
+            *now.lock() += Duration::from_millis(1);
+            let p = tracker
+                .begin_call()
+                .unwrap_or_else(|| panic!("probe should fire at {expected_secs}s"));
+            p.record_failure();
+            assert!(!tracker.is_available());
+        }
+
+        // After backoff expires, a successful probe restores availability and resets backoff
+        *now.lock() += Duration::from_secs(30);
+        let probe = tracker.begin_call().expect("recovery probe allowed");
+        probe.record_success();
+        assert!(tracker.is_available());
+
+        // Subsequent trip starts back at 1s backoff
+        for _ in 0..3 {
+            tracker.record_failure();
+        }
+        assert!(!tracker.is_available());
+        *now.lock() += Duration::from_secs(1);
+        let probe = tracker.begin_call().expect("reset 1s probe allowed");
+        probe.record_success();
+        assert!(tracker.is_available());
+    }
+}

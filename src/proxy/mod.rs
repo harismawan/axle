@@ -2,6 +2,7 @@ pub mod aggregate;
 pub mod client;
 pub mod passthrough;
 
+use crate::cluster::ClusterHandle;
 use crate::config::compiled::{
     validate_route_param, CompiledEndpoint, CompiledGateway, HeaderFilter, HostOverride,
     PoolConfigFingerprint,
@@ -155,6 +156,7 @@ pub struct GatewayState {
     pub client: UpstreamClient,
     pub h2_client: UpstreamClient,
     pub metrics: Arc<Metrics>,
+    pub cluster: Option<Arc<ClusterHandle>>,
     pool_fingerprint: PoolConfigFingerprint,
     pool_bg_tasks: std::collections::HashMap<PoolBgTaskKey, Arc<BackgroundTaskGuard>>,
     swr_lifecycle: SwrLifecycle,
@@ -198,11 +200,33 @@ impl GatewayState {
         prev: Option<&GatewayState>,
         spawn_bg: bool,
     ) -> Result<Self, ConfigError> {
+        let active_cluster_cfg = cfg.cluster.as_ref().filter(|c| c.active());
+        let (cluster, cluster_reset) = if spawn_bg {
+            match active_cluster_cfg {
+                Some(new_cluster_cfg) => match prev.and_then(|p| p.cluster.as_ref()) {
+                    Some(prev_cluster) if prev_cluster.cfg == *new_cluster_cfg => {
+                        (Some(Arc::clone(prev_cluster)), false)
+                    }
+                    _ => {
+                        let handle = ClusterHandle::start(new_cluster_cfg, Arc::clone(&metrics))?;
+                        (Some(handle), prev.is_some())
+                    }
+                },
+                None => (None, prev.is_some_and(|p| p.cluster.is_some())),
+            }
+        } else {
+            (None, false)
+        };
+
         let (compiled, mut resets) = CompiledGateway::compile_with_carryover(
             cfg,
             &metrics,
             prev.map(|p| &p.config.reload_state),
+            cluster.as_ref(),
         )?;
+        if cluster_reset {
+            resets.push("cluster".to_string());
+        }
         let router = Router::build(&compiled.endpoints)?;
 
         let pool_fingerprint = PoolConfigFingerprint::from_server(&compiled.server);
@@ -314,6 +338,7 @@ impl GatewayState {
             client,
             h2_client,
             metrics,
+            cluster,
             pool_fingerprint,
             pool_bg_tasks,
             swr_lifecycle: SwrLifecycle::new(),
@@ -397,6 +422,9 @@ fn try_serve_operational(
     if state.config.server.metrics_enabled && path == "/__metrics" {
         let mut text = state.metrics.render_prometheus();
         append_host_health_metrics(state, &mut text);
+        if state.cluster.is_some() {
+            state.metrics.append_cluster_prometheus(&mut text);
+        }
         let resp = Response::builder()
             .status(StatusCode::OK)
             .header(

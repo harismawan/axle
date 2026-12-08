@@ -1,8 +1,8 @@
 use dashmap::DashMap;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Default latency histogram upper bounds in seconds (1ms .. 1s).
 pub const DEFAULT_LATENCY_BUCKETS_SECS: [f64; 10] =
@@ -279,6 +279,12 @@ pub struct Metrics {
     pub config_reloads: AtomicU64,
     per_endpoint: DashMap<String, Arc<EndpointMetrics>>,
     per_backend: DashMap<(String, usize), Arc<BackendMetrics>>,
+    cluster_redis_up: AtomicBool,
+    cluster_redis_errors: DashMap<&'static str, AtomicU64>,
+    cluster_redis_latency: BackendMetrics,
+    cluster_fallbacks: DashMap<&'static str, AtomicU64>,
+    cache_hits_l2: AtomicU64,
+    cluster_events_dropped: AtomicU64,
 }
 
 impl Metrics {
@@ -289,6 +295,7 @@ impl Metrics {
     pub fn with_latency_buckets(custom_buckets_secs: &[f64]) -> Self {
         let (bounds_secs, bounds_us) = resolve_bucket_bounds(custom_buckets_secs);
         let num_buckets = bounds_us.len() + 1;
+        let cluster_redis_latency = BackendMetrics::new(Arc::clone(&bounds_us));
         Self {
             started_at: Instant::now(),
             bounds_secs,
@@ -302,6 +309,12 @@ impl Metrics {
             config_reloads: AtomicU64::new(0),
             per_endpoint: DashMap::with_capacity(64),
             per_backend: DashMap::with_capacity(64),
+            cluster_redis_up: AtomicBool::new(false),
+            cluster_redis_errors: DashMap::new(),
+            cluster_redis_latency,
+            cluster_fallbacks: DashMap::new(),
+            cache_hits_l2: AtomicU64::new(0),
+            cluster_events_dropped: AtomicU64::new(0),
         }
     }
 
@@ -419,6 +432,138 @@ impl Metrics {
 
     pub fn uptime_secs(&self) -> u64 {
         self.started_at.elapsed().as_secs()
+    }
+
+    #[inline]
+    pub fn set_cluster_redis_up(&self, up: bool) {
+        self.cluster_redis_up.store(up, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn inc_cluster_redis_error(&self, op: &'static str) {
+        if let Some(counter) = self.cluster_redis_errors.get(op) {
+            counter.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.cluster_redis_errors
+            .entry(op)
+            .or_insert_with(|| AtomicU64::new(0))
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn observe_cluster_redis_latency(&self, d: Duration) {
+        let elapsed_us = u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
+        self.cluster_redis_latency.record(elapsed_us);
+    }
+
+    #[inline]
+    pub fn inc_cluster_fallback(&self, component: &'static str) {
+        if let Some(counter) = self.cluster_fallbacks.get(component) {
+            counter.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.cluster_fallbacks
+            .entry(component)
+            .or_insert_with(|| AtomicU64::new(0))
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn inc_cache_hit_l2(&self) {
+        self.cache_hits_l2.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn inc_cluster_event_dropped(&self) {
+        self.cluster_events_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Append cluster-mode Prometheus series. Callers invoke this only when a `ClusterHandle` is active.
+    pub fn append_cluster_prometheus(&self, out: &mut String) {
+        let up = if self.cluster_redis_up.load(Ordering::Relaxed) {
+            1
+        } else {
+            0
+        };
+        out.push_str(
+            "# HELP axle_cluster_redis_up Whether the cluster Redis store is currently available (1=up, 0=down).\n",
+        );
+        out.push_str("# TYPE axle_cluster_redis_up gauge\n");
+        let _ = writeln!(out, "axle_cluster_redis_up {up}");
+
+        if !self.cluster_redis_errors.is_empty() {
+            out.push_str(
+                "# HELP axle_cluster_redis_errors_total Total Redis command errors and timeouts by operation.\n",
+            );
+            out.push_str("# TYPE axle_cluster_redis_errors_total counter\n");
+            let mut entries: Vec<(&'static str, u64)> = self
+                .cluster_redis_errors
+                .iter()
+                .map(|e| (*e.key(), e.value().load(Ordering::Relaxed)))
+                .collect();
+            entries.sort_by_key(|(op, _)| *op);
+            for (op, count) in entries {
+                let _ = writeln!(
+                    out,
+                    "axle_cluster_redis_errors_total{{op=\"{op}\"}} {count}"
+                );
+            }
+        }
+
+        let (sum_us, buckets) = self.cluster_redis_latency.snapshot();
+        let sum_sec = sum_us as f64 / 1_000_000.0;
+        let num_bounds = self.bounds_secs.len();
+        out.push_str(
+            "# HELP axle_cluster_redis_latency_seconds Cluster Redis command latency histogram.\n",
+        );
+        out.push_str("# TYPE axle_cluster_redis_latency_seconds histogram\n");
+        let mut cumulative = 0u64;
+        for (i, &bound) in self.bounds_secs.iter().enumerate() {
+            cumulative += buckets[i];
+            let _ = writeln!(
+                out,
+                "axle_cluster_redis_latency_seconds_bucket{{le=\"{bound}\"}} {cumulative}"
+            );
+        }
+        cumulative += buckets[num_bounds];
+        let _ = writeln!(
+            out,
+            "axle_cluster_redis_latency_seconds_bucket{{le=\"+Inf\"}} {cumulative}"
+        );
+        let _ = writeln!(out, "axle_cluster_redis_latency_seconds_sum {sum_sec:.6}");
+        let _ = writeln!(out, "axle_cluster_redis_latency_seconds_count {cumulative}");
+
+        if !self.cluster_fallbacks.is_empty() {
+            out.push_str(
+                "# HELP axle_cluster_fallback_total Total cluster operations that fell back to local state by component.\n",
+            );
+            out.push_str("# TYPE axle_cluster_fallback_total counter\n");
+            let mut entries: Vec<(&'static str, u64)> = self
+                .cluster_fallbacks
+                .iter()
+                .map(|e| (*e.key(), e.value().load(Ordering::Relaxed)))
+                .collect();
+            entries.sort_by_key(|(c, _)| *c);
+            for (component, count) in entries {
+                let _ = writeln!(
+                    out,
+                    "axle_cluster_fallback_total{{component=\"{component}\"}} {count}"
+                );
+            }
+        }
+
+        let l2_hits = self.cache_hits_l2.load(Ordering::Relaxed);
+        out.push_str("# HELP axle_cache_l2_hits_total Total L2 shared response cache hits.\n");
+        out.push_str("# TYPE axle_cache_l2_hits_total counter\n");
+        let _ = writeln!(out, "axle_cache_l2_hits_total {l2_hits}");
+
+        let dropped = self.cluster_events_dropped.load(Ordering::Relaxed);
+        out.push_str(
+            "# HELP axle_cluster_events_dropped_total Total cluster pub/sub events dropped.\n",
+        );
+        out.push_str("# TYPE axle_cluster_events_dropped_total counter\n");
+        let _ = writeln!(out, "axle_cluster_events_dropped_total {dropped}");
     }
 
     /// Render metrics in Prometheus text exposition format (0.0.4).
@@ -719,5 +864,30 @@ mod tests {
         assert!(prom.contains(
             "axle_backend_request_duration_seconds_count{endpoint=\"GET /v1/items\",backend=\"0\"} 1\n"
         ));
+    }
+
+    #[test]
+    fn renders_cluster_metrics_only_when_appended() {
+        let m = Metrics::with_latency_buckets(&[0.01, 0.1]);
+        m.set_cluster_redis_up(true);
+        m.inc_cluster_redis_error("get");
+        m.observe_cluster_redis_latency(Duration::from_millis(5));
+        m.inc_cluster_fallback("rate_limit");
+        m.inc_cache_hit_l2();
+        m.inc_cluster_event_dropped();
+
+        let base = m.render_prometheus();
+        assert!(!base.contains("axle_cluster_"));
+        assert!(!base.contains("axle_cache_l2_hits_total"));
+
+        let mut with_cluster = base;
+        m.append_cluster_prometheus(&mut with_cluster);
+        assert!(with_cluster.contains("axle_cluster_redis_up 1\n"));
+        assert!(with_cluster.contains("axle_cluster_redis_errors_total{op=\"get\"} 1\n"));
+        assert!(with_cluster.contains("axle_cluster_redis_latency_seconds_bucket{le=\"0.01\"} 1\n"));
+        assert!(with_cluster.contains("axle_cluster_redis_latency_seconds_count 1\n"));
+        assert!(with_cluster.contains("axle_cluster_fallback_total{component=\"rate_limit\"} 1\n"));
+        assert!(with_cluster.contains("axle_cache_l2_hits_total 1\n"));
+        assert!(with_cluster.contains("axle_cluster_events_dropped_total 1\n"));
     }
 }

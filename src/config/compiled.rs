@@ -4,6 +4,7 @@ use super::{
     IntrospectionAuthConfig, IntrospectionClientAuth, OutlierDetectionConfig, OutputEncoding,
     RateLimitConfig, RateLimitStrategy, ServerConfig, TracingConfig,
 };
+use crate::cluster::ClusterHandle;
 use crate::metrics::{BackendMetrics, EndpointMetrics, Metrics};
 use crate::middleware::auth::{CompiledAuth, CompiledAuthorization, IntrospectionCache, JwksCache};
 use crate::middleware::cache::{GlobalCacheBudget, ResponseCache};
@@ -867,6 +868,8 @@ struct GlobalDefaults<'a> {
     input_headers: &'a [String],
     input_query_strings: &'a [String],
     response_headers: &'a HashMap<String, String>,
+    #[allow(dead_code)]
+    cluster: Option<&'a Arc<ClusterHandle>>,
 }
 
 /// Canonical fingerprints for stateful components carried across SIGHUP reloads.
@@ -1569,7 +1572,7 @@ pub struct CompiledGateway {
 
 impl CompiledGateway {
     pub fn compile(cfg: &GatewayConfig, metrics: &Metrics) -> Result<Self, ConfigError> {
-        let (compiled, _) = Self::compile_with_carryover(cfg, metrics, None)?;
+        let (compiled, _) = Self::compile_with_carryover(cfg, metrics, None, None)?;
         Ok(compiled)
     }
 
@@ -1577,6 +1580,7 @@ impl CompiledGateway {
         cfg: &GatewayConfig,
         metrics: &Metrics,
         prev_state: Option<&ReloadStateRegistry>,
+        cluster: Option<&Arc<ClusterHandle>>,
     ) -> Result<(Self, Vec<String>), ConfigError> {
         let mut next_state = ReloadStateRegistry::default();
         let mut resets = Vec::new();
@@ -1679,6 +1683,7 @@ impl CompiledGateway {
             input_headers: &cfg.input_headers,
             input_query_strings: &cfg.input_query_strings,
             response_headers: &cfg.response_headers,
+            cluster,
         };
 
         let mut endpoints = Vec::with_capacity(cfg.endpoints.len());

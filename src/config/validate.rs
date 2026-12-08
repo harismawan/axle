@@ -712,14 +712,11 @@ fn validate_cluster(cluster: &ClusterConfig, errors: &mut Vec<String>) {
             "cluster.redis.url '{}' must start with redis:// or rediss://",
             super::redact_url_userinfo(&cluster.redis.url)
         ));
-    } else {
-        match url.parse::<Uri>() {
-            Ok(uri) if uri.authority().is_some() && uri.host().is_some() => {}
-            _ => errors.push(format!(
-                "cluster.redis.url '{}' is not a valid Redis URI",
-                super::redact_url_userinfo(&cluster.redis.url)
-            )),
-        }
+    } else if redis::IntoConnectionInfo::into_connection_info(url).is_err() {
+        errors.push(format!(
+            "cluster.redis.url '{}' is not a valid Redis URI",
+            super::redact_url_userinfo(&cluster.redis.url)
+        ));
     }
 
     if cluster.redis.timeout.is_zero() {
@@ -2034,5 +2031,54 @@ endpoints:
             "got: {dbg_plain}"
         );
         assert!(dbg_plain.contains("password: None"), "got: {dbg_plain}");
+    }
+
+    #[test]
+    fn cluster_accepts_rediss_insecure_fragment() {
+        for url in [
+            "rediss://127.0.0.1:6379/#insecure",
+            "rediss://127.0.0.1:6379#insecure",
+        ] {
+            let yaml = format!(
+                r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+cluster:
+  enabled: true
+  redis:
+    url: "{url}"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#
+            );
+            let cfg = GatewayConfig::from_yaml_str(&yaml).unwrap();
+            let cluster = cfg.cluster.unwrap();
+            assert!(cluster.active());
+            assert_eq!(cluster.redis.url, url);
+        }
+
+        let bad_fragment = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+cluster:
+  enabled: true
+  redis:
+    url: "rediss://user:s3cret@127.0.0.1:6379/#unknown"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let err = GatewayConfig::from_yaml_str(bad_fragment)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cluster.redis.url"), "got: {err}");
+        assert!(!err.contains("s3cret"), "error leaked credential: {err}");
     }
 }
