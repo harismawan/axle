@@ -2,8 +2,9 @@ use super::{
     AuthConfig, BackendConfig, BackendTlsConfig, CircuitBreakerConfig, CompressionConfig,
     ConfigError, DiscoveryConfig, EndpointConfig, ErrorStrategy, GatewayConfig, HealthCheckConfig,
     OutlierDetectionConfig, OutputEncoding, RateLimitConfig, RateLimitStrategy, ServerConfig,
+    TracingConfig,
 };
-use crate::metrics::{EndpointMetrics, Metrics};
+use crate::metrics::{BackendMetrics, EndpointMetrics, Metrics};
 use crate::middleware::auth::{CompiledAuth, JwksCache};
 use crate::middleware::cache::{GlobalCacheBudget, ResponseCache};
 use crate::middleware::circuit_breaker::CircuitBreaker;
@@ -449,6 +450,8 @@ pub struct CompiledBackend {
     pub health_pool: Option<Arc<HostHealthPool>>,
     /// Optional DNS discovery config (when set, `health_pool` is populated by background DNS refreshes).
     pub discovery: Option<DiscoveryConfig>,
+    /// Per-endpoint+backend sharded upstream call latency histogram.
+    pub metrics: Arc<BackendMetrics>,
 }
 
 #[derive(Debug)]
@@ -466,6 +469,7 @@ impl CompiledBackend {
         ep_method: &str,
         ep_path: &str,
         backend_idx: usize,
+        registry: &Metrics,
         prev_state: Option<&ReloadStateRegistry>,
         next_state: &mut ReloadStateRegistry,
         resets: &mut Vec<String>,
@@ -688,6 +692,7 @@ impl CompiledBackend {
             host_override,
             health_pool,
             discovery: cfg.discovery.clone(),
+            metrics: registry.register_backend(ep_method, ep_path, backend_idx),
         })
     }
 
@@ -1343,6 +1348,7 @@ impl CompiledEndpoint {
                 &method,
                 &cfg.path,
                 b_idx,
+                registry,
                 prev_state,
                 next_state,
                 resets,
@@ -1438,6 +1444,10 @@ fn get_or_create_jwks_cache(
 pub struct CompiledGateway {
     pub name: String,
     pub server: ServerConfig,
+    pub metrics_latency_buckets: Vec<f64>,
+    pub tracing: TracingConfig,
+    pub tracing_enabled: bool,
+    pub trust_incoming_trace: bool,
     pub trusted_proxies: TrustedProxies,
     pub compression: Option<CompiledCompression>,
     pub request_id_header: HeaderName,
@@ -1571,6 +1581,10 @@ impl CompiledGateway {
             Self {
                 name: cfg.name.clone(),
                 server: cfg.server.clone(),
+                metrics_latency_buckets: cfg.metrics.latency_buckets.clone(),
+                tracing_enabled: cfg.tracing.enabled,
+                trust_incoming_trace: cfg.tracing.trust_incoming_trace,
+                tracing: cfg.tracing.clone(),
                 trusted_proxies,
                 compression,
                 request_id_header,

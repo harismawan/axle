@@ -1,17 +1,17 @@
 use arc_swap::ArcSwap;
-use axle::config::{GatewayConfig, LogFormat};
+use axle::config::GatewayConfig;
 use axle::proxy::GatewayState;
 use axle::server::{
     build_tls_acceptor, reload_state_from_file_with_tls, run_server_with_tls_holder,
     TlsAcceptorHolder,
 };
+use axle::telemetry::init_logging_and_tracing;
 use clap::{Parser, Subcommand};
 use mimalloc::MiMalloc;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use tracing::{error, info};
-use tracing_subscriber::EnvFilter;
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -41,24 +41,6 @@ enum Commands {
         #[arg(short, long, default_value = "axle.yaml")]
         config: PathBuf,
     },
-}
-
-fn init_logging(level: &str, format: LogFormat) {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level));
-    match format {
-        LogFormat::Json => {
-            tracing_subscriber::fmt()
-                .with_env_filter(filter)
-                .json()
-                .init();
-        }
-        LogFormat::Pretty => {
-            tracing_subscriber::fmt()
-                .with_env_filter(filter)
-                .compact()
-                .init();
-        }
-    }
 }
 
 async fn shutdown_signal() {
@@ -152,12 +134,20 @@ async fn main() -> ExitCode {
                 }
             };
 
-            init_logging(&cfg.logging.level, cfg.logging.format);
+            let telemetry_guard =
+                match init_logging_and_tracing(&cfg.logging, &cfg.tracing, &cfg.name) {
+                    Ok(g) => g,
+                    Err(e) => {
+                        eprintln!("TRACING ERROR: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
 
             let state = match GatewayState::from_config(&cfg) {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("ERROR: {e}");
+                    telemetry_guard.shutdown();
                     return ExitCode::FAILURE;
                 }
             };
@@ -167,6 +157,7 @@ async fn main() -> ExitCode {
                     Ok(a) => Some(a),
                     Err(e) => {
                         eprintln!("TLS ERROR: {e}");
+                        telemetry_guard.shutdown();
                         return ExitCode::FAILURE;
                     }
                 },
@@ -179,8 +170,10 @@ async fn main() -> ExitCode {
             #[cfg(unix)]
             spawn_sighup_reloader(Arc::clone(&holder), Arc::clone(&tls_holder), config);
 
-            if let Err(e) = run_server_with_tls_holder(holder, tls_holder, shutdown_signal()).await
-            {
+            let run_res = run_server_with_tls_holder(holder, tls_holder, shutdown_signal()).await;
+            telemetry_guard.shutdown();
+
+            if let Err(e) = run_res {
                 eprintln!("SERVER ERROR: {e}");
                 return ExitCode::FAILURE;
             }

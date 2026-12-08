@@ -33,6 +33,12 @@ pub struct GatewayConfig {
     pub server: ServerConfig,
     #[serde(default)]
     pub logging: LoggingConfig,
+    /// Prometheus metrics configuration (e.g. custom latency histogram buckets)
+    #[serde(default)]
+    pub metrics: MetricsConfig,
+    /// OpenTelemetry distributed tracing configuration (disabled by default)
+    #[serde(default)]
+    pub tracing: TracingConfig,
     /// Global default CORS policy (overridable or disableable per endpoint)
     #[serde(default)]
     pub cors: Option<CorsConfig>,
@@ -237,6 +243,67 @@ fn default_shutdown_timeout() -> Duration {
 }
 fn default_true() -> bool {
     true
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct MetricsConfig {
+    /// Custom latency histogram upper bounds in seconds (strictly increasing, finite, > 0).
+    /// Empty uses the default buckets [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0].
+    #[serde(default)]
+    pub latency_buckets: Vec<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OtlpProtocol {
+    Grpc,
+    Http,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct TracingConfig {
+    /// Enable OpenTelemetry span creation, W3C trace propagation, and OTLP export.
+    #[serde(default)]
+    pub enabled: bool,
+    /// OTLP collector endpoint URL (falls back to OTEL_EXPORTER_OTLP_TRACES_ENDPOINT /
+    /// OTEL_EXPORTER_OTLP_ENDPOINT env vars).
+    #[serde(default)]
+    pub otlp_endpoint: Option<String>,
+    /// OTLP transport protocol: "grpc" or "http" (falls back to OTEL_EXPORTER_OTLP_TRACES_PROTOCOL /
+    /// OTEL_EXPORTER_OTLP_PROTOCOL env vars, then "grpc").
+    #[serde(default)]
+    pub protocol: Option<OtlpProtocol>,
+    /// Service name resource attribute (falls back to OTEL_SERVICE_NAME env var, then top-level `name`).
+    #[serde(default)]
+    pub service_name: Option<String>,
+    /// Head-based sampling ratio in [0.0, 1.0] inside a ParentBased sampler (default: 1.0).
+    #[serde(default = "default_sample_ratio")]
+    pub sample_ratio: f64,
+    /// Extra HTTP headers / gRPC metadata sent with OTLP exports (supports ${ENV} interpolation).
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    /// Trust and extract incoming W3C `traceparent`/`tracestate` headers as parent context.
+    /// Defaults to false so untrusted external clients cannot force trace sampling.
+    #[serde(default)]
+    pub trust_incoming_trace: bool,
+}
+
+impl Default for TracingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            otlp_endpoint: None,
+            protocol: None,
+            service_name: None,
+            sample_ratio: default_sample_ratio(),
+            headers: HashMap::new(),
+            trust_incoming_trace: false,
+        }
+    }
+}
+
+fn default_sample_ratio() -> f64 {
+    1.0
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

@@ -67,6 +67,7 @@ pub async fn execute_aggregate(
     req_body: &Bytes,
     max_body_bytes: usize,
     endpoint_deadline: tokio::time::Instant,
+    tracing_enabled: bool,
 ) -> Result<AggregatedResponse, BackendCallError> {
     // Single-backend fast path: direct `.await` avoids `FuturesUnordered` allocation
     if endpoint.backends.len() == 1 {
@@ -94,6 +95,7 @@ pub async fn execute_aggregate(
                 req_body,
                 max_body_bytes,
                 endpoint_deadline,
+                tracing_enabled,
             )
             .await;
 
@@ -143,6 +145,7 @@ pub async fn execute_aggregate(
             req_body,
             max_body_bytes,
             endpoint_deadline,
+            tracing_enabled,
         )
         .await;
 
@@ -207,6 +210,7 @@ pub async fn execute_aggregate(
             req_body,
             max_body_bytes,
             endpoint_deadline,
+            tracing_enabled,
         );
         let f1 = call_and_transform_backend(
             c1,
@@ -223,6 +227,7 @@ pub async fn execute_aggregate(
             req_body,
             max_body_bytes,
             endpoint_deadline,
+            tracing_enabled,
         );
         tokio::pin!(f0);
         tokio::pin!(f1);
@@ -311,6 +316,7 @@ pub async fn execute_aggregate(
                 req_body,
                 max_body_bytes,
                 endpoint_deadline,
+                tracing_enabled,
             )
             .await;
             (idx, res)
@@ -415,6 +421,7 @@ async fn call_and_transform_backend(
     req_body: &Bytes,
     max_body_bytes: usize,
     endpoint_deadline: tokio::time::Instant,
+    tracing_enabled: bool,
 ) -> Result<(StatusCode, Value, usize, HeaderMap), BackendCallError> {
     let (status, body_bytes, upstream_hdrs) = call_backend_raw(
         client,
@@ -431,6 +438,7 @@ async fn call_and_transform_backend(
         req_body,
         max_body_bytes,
         endpoint_deadline,
+        tracing_enabled,
     )
     .await?;
 
@@ -464,6 +472,7 @@ async fn call_backend_raw(
     req_body: &Bytes,
     max_body_bytes: usize,
     endpoint_deadline: tokio::time::Instant,
+    tracing_enabled: bool,
 ) -> Result<(StatusCode, Bytes, HeaderMap), BackendCallError> {
     // If pre-upstream work (auth/body read) already exhausted the endpoint budget,
     // fail without acquiring or blaming the backend's circuit breaker / outlier detector.
@@ -635,6 +644,28 @@ async fn call_backend_raw(
         }
 
         metrics.inc_backend_request();
+        let attempt_span = if tracing_enabled {
+            let server_addr = upstream_req
+                .uri()
+                .authority()
+                .map(|a| a.as_str())
+                .unwrap_or("");
+            let span_name = format!("upstream {method}");
+            let span = tracing::info_span!(
+                "upstream_attempt",
+                otel.name = %span_name,
+                otel.kind = "client",
+                server.address = server_addr,
+                retry.attempt = attempt as i64,
+                outcome = tracing::field::Empty,
+                http.response.status_code = tracing::field::Empty,
+            );
+            crate::telemetry::inject_span_context(&span, upstream_req.headers_mut());
+            Some(span)
+        } else {
+            None
+        };
+        let call_start = std::time::Instant::now();
 
         let resp_res = if need_inner_timeout {
             match tokio::time::timeout_at(attempt_deadline, client.request(upstream_req)).await {
@@ -661,6 +692,19 @@ async fn call_backend_raw(
         let resp = match resp_res {
             Ok(r) => r,
             Err((status, message)) => {
+                if let Some(span) = &attempt_span {
+                    span.record(
+                        "outcome",
+                        if status == StatusCode::GATEWAY_TIMEOUT {
+                            "timeout"
+                        } else {
+                            "error"
+                        },
+                    );
+                }
+                backend
+                    .metrics
+                    .record(call_start.elapsed().as_micros() as u64);
                 metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
                 backend.record_passive_outcome(host_slot.as_deref(), true);
                 last_err = Some(BackendCallError { status, message });
@@ -669,8 +713,17 @@ async fn call_backend_raw(
         };
 
         let status = resp.status();
+        if let Some(span) = &attempt_span {
+            span.record("http.response.status_code", status.as_u16() as i64);
+        }
 
         if status.is_server_error() {
+            if let Some(span) = &attempt_span {
+                span.record("outcome", "server_error");
+            }
+            backend
+                .metrics
+                .record(call_start.elapsed().as_micros() as u64);
             metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
             backend.record_passive_outcome(host_slot.as_deref(), true);
             last_err = Some(BackendCallError {
@@ -683,6 +736,12 @@ async fn call_backend_raw(
         backend.record_passive_outcome(host_slot.as_deref(), false);
 
         if !status.is_success() {
+            if let Some(span) = &attempt_span {
+                span.record("outcome", "client_error");
+            }
+            backend
+                .metrics
+                .record(call_start.elapsed().as_micros() as u64);
             if let Some(permit) = cb_permit.take() {
                 permit.record_success();
             }
@@ -723,8 +782,29 @@ async fn call_backend_raw(
         };
 
         let body_bytes = match body_res {
-            Ok(b) => b,
+            Ok(b) => {
+                if let Some(span) = &attempt_span {
+                    span.record("outcome", "ok");
+                }
+                backend
+                    .metrics
+                    .record(call_start.elapsed().as_micros() as u64);
+                b
+            }
             Err(err) => {
+                if let Some(span) = &attempt_span {
+                    span.record(
+                        "outcome",
+                        if err.status == StatusCode::GATEWAY_TIMEOUT {
+                            "timeout"
+                        } else {
+                            "error"
+                        },
+                    );
+                }
+                backend
+                    .metrics
+                    .record(call_start.elapsed().as_micros() as u64);
                 metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
                 last_err = Some(err);
                 continue;

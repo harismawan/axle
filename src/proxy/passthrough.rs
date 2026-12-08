@@ -110,6 +110,7 @@ pub async fn execute_passthrough(
     preserve_content_length: bool,
     max_body_bytes: usize,
     endpoint_deadline: tokio::time::Instant,
+    tracing_enabled: bool,
 ) -> Result<PassthroughResponse, BackendCallError> {
     let backend = &endpoint.backends[0];
 
@@ -319,6 +320,28 @@ pub async fn execute_passthrough(
         }
 
         metrics.inc_backend_request();
+        let attempt_span = if tracing_enabled {
+            let server_addr = upstream_req
+                .uri()
+                .authority()
+                .map(|a| a.as_str())
+                .unwrap_or("");
+            let span_name = format!("upstream {method}");
+            let span = tracing::info_span!(
+                "upstream_attempt",
+                otel.name = %span_name,
+                otel.kind = "client",
+                server.address = server_addr,
+                retry.attempt = attempt as i64,
+                outcome = tracing::field::Empty,
+                http.response.status_code = tracing::field::Empty,
+            );
+            crate::telemetry::inject_span_context(&span, upstream_req.headers_mut());
+            Some(span)
+        } else {
+            None
+        };
+        let call_start = std::time::Instant::now();
 
         let resp_res = if need_inner_timeout {
             match tokio::time::timeout_at(attempt_deadline, client.request(upstream_req)).await {
@@ -353,6 +376,9 @@ pub async fn execute_passthrough(
                     .map(|flag| flag.load(Ordering::Acquire))
                     .unwrap_or(BODY_ERR_NONE);
                 if client_err == BODY_ERR_TOO_LARGE {
+                    if let Some(span) = &attempt_span {
+                        span.record("outcome", "client_body_error");
+                    }
                     drop(cb_permit.take());
                     return Err(BackendCallError {
                         status: StatusCode::PAYLOAD_TOO_LARGE,
@@ -360,13 +386,29 @@ pub async fn execute_passthrough(
                     });
                 }
                 if client_err == BODY_ERR_CLIENT_ABORT {
+                    if let Some(span) = &attempt_span {
+                        span.record("outcome", "client_body_error");
+                    }
                     drop(cb_permit.take());
                     return Err(BackendCallError {
                         status: StatusCode::BAD_REQUEST,
                         message: "client request body aborted or unreadable".into(),
                     });
                 }
+                if let Some(span) = &attempt_span {
+                    span.record(
+                        "outcome",
+                        if status == StatusCode::GATEWAY_TIMEOUT {
+                            "timeout"
+                        } else {
+                            "error"
+                        },
+                    );
+                }
                 metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+                backend
+                    .metrics
+                    .record(call_start.elapsed().as_micros() as u64);
                 backend.record_passive_outcome(host_slot.as_deref(), true);
                 last_err = Some(BackendCallError { status, message });
                 continue;
@@ -381,6 +423,9 @@ pub async fn execute_passthrough(
                 .map(|flag| flag.load(Ordering::Acquire))
                 .unwrap_or(BODY_ERR_NONE);
             if client_err == BODY_ERR_TOO_LARGE {
+                if let Some(span) = &attempt_span {
+                    span.record("outcome", "client_body_error");
+                }
                 drop(cb_permit.take());
                 return Err(BackendCallError {
                     status: StatusCode::PAYLOAD_TOO_LARGE,
@@ -388,6 +433,9 @@ pub async fn execute_passthrough(
                 });
             }
             if client_err == BODY_ERR_CLIENT_ABORT {
+                if let Some(span) = &attempt_span {
+                    span.record("outcome", "client_body_error");
+                }
                 drop(cb_permit.take());
                 return Err(BackendCallError {
                     status: StatusCode::BAD_REQUEST,
@@ -395,6 +443,22 @@ pub async fn execute_passthrough(
                 });
             }
         }
+
+        if let Some(span) = &attempt_span {
+            span.record("http.response.status_code", status.as_u16() as i64);
+            let outcome = if status.is_server_error() {
+                "server_error"
+            } else if status.is_client_error() {
+                "client_error"
+            } else {
+                "ok"
+            };
+            span.record("outcome", outcome);
+        }
+
+        backend
+            .metrics
+            .record(call_start.elapsed().as_micros() as u64);
 
         if status.is_server_error() && attempt + 1 < max_attempts {
             metrics.backend_errors.fetch_add(1, Ordering::Relaxed);

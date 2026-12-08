@@ -113,6 +113,65 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         }
     }
 
+    if !cfg.metrics.latency_buckets.is_empty() {
+        if cfg.metrics.latency_buckets.len() > 64 {
+            errors.push("metrics.latency_buckets must contain at most 64 buckets".into());
+        }
+        let mut prev = 0.0f64;
+        for (idx, &bound) in cfg.metrics.latency_buckets.iter().enumerate() {
+            if !bound.is_finite() || bound <= 0.0 {
+                errors.push(format!(
+                    "metrics.latency_buckets[{idx}] must be a positive finite number"
+                ));
+            } else if bound <= prev {
+                errors.push(format!(
+                    "metrics.latency_buckets[{idx}] ({bound}) must be strictly greater than previous bound ({prev})"
+                ));
+            } else {
+                prev = bound;
+            }
+        }
+    }
+
+    if !cfg.tracing.sample_ratio.is_finite()
+        || cfg.tracing.sample_ratio < 0.0
+        || cfg.tracing.sample_ratio > 1.0
+    {
+        errors.push("tracing.sample_ratio must be a finite number between 0.0 and 1.0".into());
+    }
+    if let Some(ep) = &cfg.tracing.otlp_endpoint {
+        let trimmed = ep.trim();
+        if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+            errors.push(format!(
+                "tracing.otlp_endpoint '{ep}' must start with http:// or https://"
+            ));
+        } else {
+            match trimmed.parse::<http::Uri>() {
+                Ok(uri) if uri.authority().is_some() => {}
+                _ => errors.push(format!(
+                    "tracing.otlp_endpoint '{ep}' is not a valid HTTP/HTTPS URI"
+                )),
+            }
+        }
+    }
+    if let Some(svc) = &cfg.tracing.service_name {
+        if svc.trim().is_empty() {
+            errors.push("tracing.service_name must not be empty".into());
+        }
+    }
+    for (k, v) in &cfg.tracing.headers {
+        if k.trim().is_empty() || HeaderName::from_bytes(k.as_bytes()).is_err() {
+            errors.push(format!(
+                "tracing.headers contains invalid header name '{k}'"
+            ));
+        }
+        if HeaderValue::from_str(v).is_err() {
+            errors.push(format!(
+                "tracing.headers contains invalid header value for '{k}'"
+            ));
+        }
+    }
+
     if let Some(cors) = &cfg.cors {
         validate_cors("cors", cors, &mut errors);
     }
@@ -1109,5 +1168,97 @@ endpoints:
 "#;
         let cfg = GatewayConfig::from_yaml_str(yaml_default).unwrap();
         assert_eq!(cfg.server.write_timeout, std::time::Duration::from_secs(60));
+    }
+
+    #[test]
+    fn validates_metrics_latency_buckets() {
+        let yaml_bad = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+metrics:
+  latency_buckets: [0.1, 0.05, -1.0]
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_bad)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("strictly greater"), "got: {err}");
+        assert!(err.contains("positive finite"), "got: {err}");
+
+        let yaml_ok = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+metrics:
+  latency_buckets: [0.005, 0.05, 0.5]
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let cfg = GatewayConfig::from_yaml_str(yaml_ok).unwrap();
+        assert_eq!(cfg.metrics.latency_buckets, vec![0.005, 0.05, 0.5]);
+    }
+
+    #[test]
+    fn validates_tracing_config() {
+        let yaml_bad = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+tracing:
+  enabled: true
+  otlp_endpoint: "ftp://collector:4317"
+  service_name: "   "
+  sample_ratio: 1.5
+  headers:
+    "bad header": "val"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml_bad)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("tracing.sample_ratio"), "got: {err}");
+        assert!(err.contains("tracing.otlp_endpoint"), "got: {err}");
+        assert!(err.contains("tracing.service_name"), "got: {err}");
+        assert!(err.contains("tracing.headers"), "got: {err}");
+
+        let yaml_ok = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+tracing:
+  enabled: true
+  otlp_endpoint: "http://127.0.0.1:4318/v1/traces"
+  protocol: "http"
+  service_name: "axle-edge"
+  sample_ratio: 0.25
+  trust_incoming_trace: true
+  headers:
+    authorization: "Bearer tok"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let cfg = GatewayConfig::from_yaml_str(yaml_ok).unwrap();
+        assert!(cfg.tracing.enabled);
+        assert_eq!(
+            cfg.tracing.protocol,
+            Some(crate::config::OtlpProtocol::Http)
+        );
+        assert!(cfg.tracing.trust_incoming_trace);
+        assert_eq!(cfg.tracing.sample_ratio, 0.25);
     }
 }

@@ -1,0 +1,348 @@
+use crate::config::{ConfigError, LogFormat, LoggingConfig, OtlpProtocol, TracingConfig};
+use async_trait::async_trait;
+use bytes::Bytes;
+use http::header::{HeaderMap, HeaderName, HeaderValue};
+use http::{Request, Response};
+use http_body_util::{BodyExt, Full};
+use hyper_rustls::HttpsConnectorBuilder;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::TokioExecutor;
+use opentelemetry::propagation::TextMapPropagator;
+use opentelemetry::trace::TracerProvider as _;
+use opentelemetry::Context as OtelContext;
+use opentelemetry_http::{HeaderExtractor, HeaderInjector, HttpClient, HttpError};
+use opentelemetry_otlp::tonic_types::metadata::MetadataMap;
+use opentelemetry_otlp::{SpanExporter, WithExportConfig, WithHttpConfig, WithTonicConfig};
+use opentelemetry_sdk::propagation::TraceContextPropagator;
+use opentelemetry_sdk::resource::Resource;
+use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::EnvFilter;
+
+const DEFAULT_OTLP_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_OTLP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Guard that flushes and shuts down the OpenTelemetry tracer provider on graceful shutdown.
+pub struct TelemetryGuard {
+    provider: Option<SdkTracerProvider>,
+    shutdown_done: AtomicBool,
+}
+
+impl TelemetryGuard {
+    pub fn disabled() -> Self {
+        Self {
+            provider: None,
+            shutdown_done: AtomicBool::new(true),
+        }
+    }
+
+    pub fn enabled(provider: SdkTracerProvider) -> Self {
+        Self {
+            provider: Some(provider),
+            shutdown_done: AtomicBool::new(false),
+        }
+    }
+
+    pub fn force_flush(&self) {
+        if let Some(provider) = &self.provider {
+            if let Err(err) = provider.force_flush() {
+                eprintln!("WARN: OpenTelemetry tracer force_flush failed: {err}");
+            }
+        }
+    }
+
+    pub fn shutdown(&self) {
+        if self.shutdown_done.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Some(provider) = &self.provider {
+            if let Err(err) = provider.force_flush() {
+                eprintln!("WARN: OpenTelemetry tracer force_flush failed: {err}");
+            }
+            if let Err(err) = provider.shutdown() {
+                eprintln!("WARN: OpenTelemetry tracer shutdown failed: {err}");
+            }
+        }
+    }
+}
+
+impl Drop for TelemetryGuard {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Pure-Rust `hyper` + `hyper-rustls` (`ring`) HTTP client for OTLP/HTTP span export.
+/// Runs requests on the captured Tokio runtime handle so it works cleanly from the SDK's
+/// background `BatchSpanProcessor` thread.
+#[derive(Debug)]
+struct HyperOtlpClient {
+    client: Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>,
+    handle: tokio::runtime::Handle,
+    timeout: Duration,
+}
+
+impl HyperOtlpClient {
+    fn new(timeout: Duration) -> Result<Self, ConfigError> {
+        let handle = tokio::runtime::Handle::try_current().map_err(|_| {
+            ConfigError::Compile("OTLP HTTP exporter requires an active Tokio runtime".to_string())
+        })?;
+
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        let mut http = HttpConnector::new();
+        http.enforce_http(false);
+        http.set_nodelay(true);
+        http.set_connect_timeout(Some(timeout));
+
+        let https = HttpsConnectorBuilder::new()
+            .with_webpki_roots()
+            .https_or_http()
+            .enable_http1()
+            .enable_http2()
+            .wrap_connector(http);
+
+        let client = Client::builder(TokioExecutor::new())
+            .pool_idle_timeout(Duration::from_secs(60))
+            .pool_max_idle_per_host(4)
+            .build(https);
+
+        Ok(Self {
+            client,
+            handle,
+            timeout,
+        })
+    }
+}
+
+#[async_trait]
+impl HttpClient for HyperOtlpClient {
+    async fn send_bytes(&self, request: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
+        let client = self.client.clone();
+        let timeout = self.timeout;
+        let (parts, body) = request.into_parts();
+        let hyper_req = Request::from_parts(parts, Full::new(body));
+
+        let task = self.handle.spawn(async move {
+            let resp = tokio::time::timeout(timeout, client.request(hyper_req))
+                .await
+                .map_err(|_| -> HttpError { "OTLP HTTP export timed out".into() })?
+                .map_err(|e| -> HttpError { Box::new(e) })?;
+
+            let (resp_parts, mut resp_body) = resp.into_parts();
+            let mut buf = Vec::new();
+            while let Some(frame_res) = tokio::time::timeout(timeout, resp_body.frame())
+                .await
+                .map_err(|_| -> HttpError { "OTLP HTTP response read timed out".into() })?
+            {
+                let frame = frame_res.map_err(|e| -> HttpError { Box::new(e) })?;
+                if let Ok(data) = frame.into_data() {
+                    if buf.len().saturating_add(data.len()) > MAX_OTLP_RESPONSE_BYTES {
+                        return Err("OTLP HTTP response body exceeded 4 MiB limit".into());
+                    }
+                    buf.extend_from_slice(&data);
+                }
+            }
+
+            Ok::<Response<Bytes>, HttpError>(Response::from_parts(resp_parts, Bytes::from(buf)))
+        });
+
+        task.await
+            .map_err(|e| -> HttpError { format!("OTLP HTTP export task failed: {e}").into() })?
+    }
+}
+
+fn resolve_protocol(cfg: &TracingConfig) -> OtlpProtocol {
+    if let Some(proto) = cfg.protocol {
+        return proto;
+    }
+    let env_val = std::env::var("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("OTEL_EXPORTER_OTLP_PROTOCOL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    match env_val.as_deref().map(str::trim) {
+        Some("http/protobuf") | Some("http") => OtlpProtocol::Http,
+        _ => OtlpProtocol::Grpc,
+    }
+}
+
+fn resolve_service_name(cfg: &TracingConfig, default_name: &str) -> String {
+    if let Some(name) = &cfg.service_name {
+        return name.clone();
+    }
+    if let Ok(env_name) = std::env::var("OTEL_SERVICE_NAME") {
+        let trimmed = env_name.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    default_name.to_string()
+}
+
+fn resolve_otlp_timeout() -> Duration {
+    let raw = std::env::var("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("OTEL_EXPORTER_OTLP_TIMEOUT")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    if let Some(ms_str) = raw {
+        if let Ok(ms) = ms_str.trim().parse::<u64>() {
+            if ms > 0 {
+                return Duration::from_millis(ms);
+            }
+        }
+    }
+    DEFAULT_OTLP_TIMEOUT
+}
+
+/// Build an OpenTelemetry `SdkTracerProvider` configured with OTLP gRPC or HTTP export,
+/// a parent-based ratio sampler, and a batch span processor.
+pub fn build_tracer_provider(
+    cfg: &TracingConfig,
+    default_service_name: &str,
+) -> Result<SdkTracerProvider, ConfigError> {
+    let protocol = resolve_protocol(cfg);
+    let service_name = resolve_service_name(cfg, default_service_name);
+    let timeout = resolve_otlp_timeout();
+
+    let exporter = match protocol {
+        OtlpProtocol::Grpc => {
+            let mut builder = SpanExporter::builder().with_tonic();
+            if let Some(ep) = &cfg.otlp_endpoint {
+                builder = builder.with_endpoint(ep.clone());
+            }
+            if !cfg.headers.is_empty() {
+                let mut hdr_map = HeaderMap::with_capacity(cfg.headers.len());
+                for (k, v) in &cfg.headers {
+                    let name = HeaderName::from_bytes(k.as_bytes()).map_err(|e| {
+                        ConfigError::Compile(format!("invalid tracing.headers key '{k}': {e}"))
+                    })?;
+                    let val = HeaderValue::from_str(v).map_err(|e| {
+                        ConfigError::Compile(format!(
+                            "invalid tracing.headers value for '{k}': {e}"
+                        ))
+                    })?;
+                    hdr_map.insert(name, val);
+                }
+                builder = builder.with_metadata(MetadataMap::from_headers(hdr_map));
+            }
+            builder.build().map_err(|e| {
+                ConfigError::Compile(format!("failed to build OTLP gRPC span exporter: {e}"))
+            })?
+        }
+        OtlpProtocol::Http => {
+            let http_client = HyperOtlpClient::new(timeout)?;
+            let mut builder = SpanExporter::builder()
+                .with_http()
+                .with_http_client(http_client);
+            if let Some(ep) = &cfg.otlp_endpoint {
+                builder = builder.with_endpoint(ep.clone());
+            }
+            if !cfg.headers.is_empty() {
+                builder = builder.with_headers(cfg.headers.clone());
+            }
+            builder.build().map_err(|e| {
+                ConfigError::Compile(format!("failed to build OTLP HTTP span exporter: {e}"))
+            })?
+        }
+    };
+
+    let resource = Resource::builder().with_service_name(service_name).build();
+    let sampler = Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(cfg.sample_ratio)));
+
+    let provider = SdkTracerProvider::builder()
+        .with_batch_exporter(exporter)
+        .with_sampler(sampler)
+        .with_resource(resource)
+        .build();
+
+    opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
+    opentelemetry::global::set_tracer_provider(provider.clone());
+
+    Ok(provider)
+}
+
+/// Initialize the global `tracing` subscriber for logging and optional OpenTelemetry OTLP export.
+/// When `tracing_cfg.enabled` is `false`, no OpenTelemetry layer or exporter is installed.
+pub fn init_logging_and_tracing(
+    logging: &LoggingConfig,
+    tracing_cfg: &TracingConfig,
+    default_service_name: &str,
+) -> Result<TelemetryGuard, ConfigError> {
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&logging.level));
+
+    if !tracing_cfg.enabled {
+        match logging.format {
+            LogFormat::Json => {
+                tracing_subscriber::fmt()
+                    .with_env_filter(filter)
+                    .json()
+                    .init();
+            }
+            LogFormat::Pretty => {
+                tracing_subscriber::fmt()
+                    .with_env_filter(filter)
+                    .compact()
+                    .init();
+            }
+        }
+        return Ok(TelemetryGuard::disabled());
+    }
+
+    let provider = build_tracer_provider(tracing_cfg, default_service_name)?;
+    let tracer = provider.tracer("axle");
+
+    match logging.format {
+        LogFormat::Json => {
+            tracing_subscriber::registry()
+                .with(filter)
+                .with(tracing_subscriber::fmt::layer().json())
+                .with(tracing_opentelemetry::layer().with_tracer(tracer))
+                .init();
+        }
+        LogFormat::Pretty => {
+            tracing_subscriber::registry()
+                .with(filter)
+                .with(tracing_subscriber::fmt::layer().compact())
+                .with(tracing_opentelemetry::layer().with_tracer(tracer))
+                .init();
+        }
+    }
+
+    Ok(TelemetryGuard::enabled(provider))
+}
+
+/// Extract W3C `traceparent`/`tracestate` from incoming request headers when `trust_incoming`
+/// is `true`. When `false`, always returns a fresh empty context so untrusted clients cannot
+/// force trace sampling or spoof parent span IDs.
+#[inline]
+pub fn extract_parent_context(headers: &HeaderMap, trust_incoming: bool) -> OtelContext {
+    if !trust_incoming {
+        return OtelContext::new();
+    }
+    TraceContextPropagator::new().extract(&HeaderExtractor(headers))
+}
+
+/// Inject W3C `traceparent`/`tracestate` for `span` into outgoing upstream request headers,
+/// replacing any client-supplied copies.
+#[inline]
+pub fn inject_span_context(span: &tracing::Span, headers: &mut HeaderMap) {
+    headers.remove("traceparent");
+    headers.remove("tracestate");
+    let cx = span.context();
+    TraceContextPropagator::new().inject_context(&cx, &mut HeaderInjector(headers));
+}
