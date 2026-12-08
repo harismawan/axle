@@ -4,14 +4,16 @@ pub mod store;
 
 pub use ids::id_hash;
 pub use rate_limit::ClusterRateLimiter;
-pub use store::{GcraReply, RedisStore, Unavailable};
+pub use store::{GcraReply, GcraRequest, RedisStore, Unavailable};
 
 use crate::config::{ClusterConfig, ConfigError};
 use crate::metrics::Metrics;
 use crate::middleware::health::BackgroundTaskGuard;
 use parking_lot::Mutex;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -28,6 +30,9 @@ pub struct ClusterHandle {
     pub store: Arc<RedisStore>,
     pub metrics: Arc<Metrics>,
     pub instance_id: u64,
+    batched_limiters: Arc<Mutex<Vec<Weak<ClusterRateLimiter>>>>,
+    settle_notify: Arc<Notify>,
+    settle_started: AtomicBool,
     bg_tasks: Mutex<BackgroundTaskGuard>,
 }
 
@@ -48,6 +53,9 @@ impl ClusterHandle {
             store,
             metrics,
             instance_id,
+            batched_limiters: Arc::new(Mutex::new(Vec::new())),
+            settle_notify: Arc::new(Notify::new()),
+            settle_started: AtomicBool::new(false),
             bg_tasks: Mutex::new(guard),
         }))
     }
@@ -55,6 +63,44 @@ impl ClusterHandle {
     /// Attach a cluster-scoped background task that will be aborted when this handle is dropped.
     pub fn register_bg_task(&self, handle: JoinHandle<()>) {
         self.bg_tasks.lock().push(handle);
+    }
+
+    /// Register a batched-mode `ClusterRateLimiter` for periodic and threshold-triggered settling.
+    /// Stores a `Weak` reference so limiters replaced across SIGHUP reloads are pruned automatically.
+    pub fn register_batched(&self, limiter: &Arc<ClusterRateLimiter>) {
+        {
+            let weak = Arc::downgrade(limiter);
+            let mut list = self.batched_limiters.lock();
+            list.retain(|w| w.strong_count() > 0);
+            if !list.iter().any(|w| w.ptr_eq(&weak)) {
+                list.push(weak);
+            }
+        }
+        if tokio::runtime::Handle::try_current().is_ok()
+            && !self.settle_started.swap(true, Ordering::AcqRel)
+        {
+            let task = rate_limit::spawn_settle_task(
+                Arc::clone(&self.store),
+                Arc::clone(&self.metrics),
+                Arc::clone(&self.batched_limiters),
+                Arc::clone(&self.settle_notify),
+                self.cfg.rate_limit.settle_interval,
+            );
+            self.register_bg_task(task);
+        }
+    }
+
+    /// Number of currently live batched rate limiters registered for background settling.
+    pub fn batched_limiter_count(&self) -> usize {
+        self.batched_limiters
+            .lock()
+            .iter()
+            .filter(|w| w.strong_count() > 0)
+            .count()
+    }
+
+    pub(crate) fn settle_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.settle_notify)
     }
 }
 

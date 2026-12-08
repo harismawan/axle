@@ -42,6 +42,16 @@ impl fmt::Display for Unavailable {
 
 impl std::error::Error for Unavailable {}
 
+/// Input item for a pipelined GCRA evaluation.
+#[derive(Debug, Clone)]
+pub struct GcraRequest {
+    pub key: String,
+    pub interval: Duration,
+    pub tolerance: Duration,
+    pub count: u32,
+    pub force: bool,
+}
+
 /// Result of an atomic Redis GCRA evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GcraReply {
@@ -485,6 +495,53 @@ impl RedisStore {
             allowed: allowed != 0,
             debt: Duration::from_micros(debt_us.max(0) as u64),
         })
+    }
+
+    /// Execute multiple Lua GCRA evaluations in a single Redis pipeline round-trip.
+    pub async fn gcra_batch(
+        &self,
+        requests: &[GcraRequest],
+    ) -> Result<Vec<GcraReply>, Unavailable> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let script = self.gcra_script.clone();
+        let hash = script.get_hash().to_string();
+        let mut pipe = redis::pipe();
+        for req in requests {
+            let interval_us = u64::try_from(req.interval.as_micros()).unwrap_or(u64::MAX);
+            let tolerance_us = u64::try_from(req.tolerance.as_micros()).unwrap_or(u64::MAX);
+            let force_arg = if req.force { "1" } else { "0" };
+            pipe.cmd("EVALSHA")
+                .arg(&hash)
+                .arg(1)
+                .arg(&req.key)
+                .arg(interval_us)
+                .arg(tolerance_us)
+                .arg(req.count)
+                .arg(force_arg);
+        }
+
+        let raw: Vec<(i64, i64)> = self
+            .run_op("gcra", |mut conn| async move {
+                match pipe.query_async(&mut conn).await {
+                    Ok(vals) => Ok(vals),
+                    Err(err) if err.kind() == redis::ErrorKind::NoScriptError => {
+                        script.load_async(&mut conn).await?;
+                        pipe.query_async(&mut conn).await
+                    }
+                    Err(err) => Err(err),
+                }
+            })
+            .await?;
+
+        Ok(raw
+            .into_iter()
+            .map(|(allowed, debt_us)| GcraReply {
+                allowed: allowed != 0,
+                debt: Duration::from_micros(debt_us.max(0) as u64),
+            })
+            .collect())
     }
 
     /// Fetch raw bytes for `key`, returning `Ok(None)` if the key does not exist.

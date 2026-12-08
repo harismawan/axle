@@ -992,3 +992,387 @@ endpoints:
     let _ = sb.send(());
     let _ = sc.send(());
 }
+
+fn make_batched_limiter(
+    url: &str,
+    prefix: &str,
+    scope_id: &str,
+    rl_cfg: &axle::config::RateLimitConfig,
+    max_batch: u32,
+    settle_interval: Duration,
+) -> (
+    Arc<axle::cluster::ClusterHandle>,
+    Arc<axle::cluster::ClusterRateLimiter>,
+) {
+    let cluster_cfg = axle::config::ClusterConfig {
+        enabled: true,
+        redis: ClusterRedisConfig {
+            url: url.to_string(),
+            key_prefix: prefix.to_string(),
+            timeout: Duration::from_millis(500),
+            pool_size: 2,
+            ..Default::default()
+        },
+        rate_limit: axle::config::ClusterRateLimitConfig {
+            enabled: true,
+            mode: axle::config::ClusterRateLimitMode::Batched,
+            max_batch,
+            settle_interval,
+        },
+        ..Default::default()
+    };
+    let handle = axle::cluster::ClusterHandle::start(&cluster_cfg, Arc::new(Metrics::new()))
+        .expect("handle");
+    let local = Arc::new(axle::middleware::rate_limit::RateLimiter::from_config(
+        rl_cfg,
+    ));
+    let limiter = axle::cluster::ClusterRateLimiter::new(
+        local,
+        &handle,
+        scope_id.to_string(),
+        rl_cfg,
+        axle::config::ClusterRateLimitMode::Batched,
+    );
+    (handle, limiter)
+}
+
+#[tokio::test]
+async fn batched_never_rejects_while_quota_remains() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+
+    let prefix = unique_prefix();
+    let rl_cfg = axle::config::RateLimitConfig {
+        disabled: false,
+        per_second: 10.0,
+        burst: Some(10),
+        strategy: axle::config::RateLimitStrategy::Global,
+        overflow_multiplier: 10,
+        cluster_mode: Some(axle::config::ClusterRateLimitMode::Batched),
+    };
+    let sid = axle::cluster::rate_limit::scope_id("GET", Some("/v1/batched"), &rl_cfg);
+
+    let (_h1, l1) =
+        make_batched_limiter(&url, &prefix, &sid, &rl_cfg, 4, Duration::from_millis(50));
+    let (_h2, l2) =
+        make_batched_limiter(&url, &prefix, &sid, &rl_cfg, 4, Duration::from_millis(50));
+    let (_h3, l3) =
+        make_batched_limiter(&url, &prefix, &sid, &rl_cfg, 4, Duration::from_millis(50));
+    let limiters = [l1, l2, l3];
+    let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+
+    for i in 0..10 {
+        let allowed = limiters[i % 3].check(ip).await;
+        assert!(
+            allowed,
+            "request {i} (within burst=10) must be allowed in batched mode"
+        );
+    }
+}
+
+#[tokio::test]
+async fn batched_over_admission_is_bounded() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+
+    let prefix = unique_prefix();
+    let rl_cfg = axle::config::RateLimitConfig {
+        disabled: false,
+        per_second: 10.0,
+        burst: Some(10),
+        strategy: axle::config::RateLimitStrategy::Global,
+        overflow_multiplier: 10,
+        cluster_mode: Some(axle::config::ClusterRateLimitMode::Batched),
+    };
+    let sid = axle::cluster::rate_limit::scope_id("GET", Some("/v1/bounded"), &rl_cfg);
+
+    let (_h1, l1) =
+        make_batched_limiter(&url, &prefix, &sid, &rl_cfg, 4, Duration::from_millis(50));
+    let (_h2, l2) =
+        make_batched_limiter(&url, &prefix, &sid, &rl_cfg, 4, Duration::from_millis(50));
+    let (_h3, l3) =
+        make_batched_limiter(&url, &prefix, &sid, &rl_cfg, 4, Duration::from_millis(50));
+    let limiters = [l1, l2, l3];
+    let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+
+    let start = tokio::time::Instant::now();
+    let mut admitted = 0usize;
+    for i in 0..300u64 {
+        let target = start + Duration::from_micros(i * 1_000_000 / 300);
+        tokio::time::sleep_until(target).await;
+        if limiters[(i as usize) % 3].check(ip).await {
+            admitted += 1;
+        }
+    }
+
+    // Tighter bound: B + R*T + P*M = 10 + 10 + 3*4 = 32 (measured: 21; general bound with
+    // non-negligible settle RTT is B + R*T + P*(M + floor(r_pod * rtt))).
+    assert!(
+        admitted >= 20,
+        "expected at least exact quota (20) admitted over 1s, got {admitted}"
+    );
+    assert!(
+        admitted <= 32,
+        "expected bounded over-admission <= 32 over 1s, got {admitted}"
+    );
+}
+
+#[tokio::test]
+async fn batched_request_never_waits_on_redis() {
+    let upstream_url = spawn_mock_server(|_req| async move {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+            .unwrap()
+    })
+    .await;
+
+    let base_yaml = format!(
+        r#"
+version: 1
+name: rl-batched-baseline-test
+server:
+  listen: "127.0.0.1:0"
+  timeout: "2s"
+rate_limit:
+  per_second: 1000
+  burst: 1000
+  strategy: global
+endpoints:
+  - path: "/v1/ping"
+    method: "GET"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/ping"
+"#
+    );
+
+    let cluster_yaml = format!(
+        r#"
+version: 1
+name: rl-batched-down-test
+server:
+  listen: "127.0.0.1:0"
+  timeout: "2s"
+cluster:
+  enabled: true
+  redis:
+    url: "redis://127.0.0.1:1"
+    timeout: "50ms"
+  rate_limit:
+    enabled: true
+    mode: batched
+    max_batch: 4
+    settle_interval: "50ms"
+rate_limit:
+  per_second: 1000
+  burst: 1000
+  strategy: global
+endpoints:
+  - path: "/v1/ping"
+    method: "GET"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/ping"
+"#
+    );
+
+    let (base_gw, _hb, sb) = start_gateway_with_holder(&base_yaml).await;
+    let (cluster_gw, _hc, sc) = start_gateway_with_holder(&cluster_yaml).await;
+
+    let client = reqwest::Client::new();
+
+    // Measure 50 baseline requests on identical gateway without cluster block
+    let mut base_latencies = Vec::with_capacity(50);
+    for i in 0..50 {
+        let t0 = std::time::Instant::now();
+        let resp = client
+            .get(format!("{base_gw}/v1/ping"))
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("baseline request {i} failed: {e}"));
+        assert_eq!(resp.status(), 200, "baseline request {i}");
+        base_latencies.push(t0.elapsed());
+    }
+    base_latencies.sort_unstable();
+    let baseline_median = base_latencies[base_latencies.len() / 2];
+
+    // Measure 50 requests on batched gateway pointing at unreachable Redis
+    let mut cluster_latencies = Vec::with_capacity(50);
+    for i in 0..50 {
+        let t0 = std::time::Instant::now();
+        let resp = client
+            .get(format!("{cluster_gw}/v1/ping"))
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("batched request {i} failed: {e}"));
+        assert_eq!(resp.status(), 200, "batched request {i}");
+        cluster_latencies.push(t0.elapsed());
+    }
+    cluster_latencies.sort_unstable();
+    // Nearest-rank p99 of 50 samples: ceil(0.99 * 50) - 1 = 49
+    let p99 = cluster_latencies[(cluster_latencies.len() * 99).div_ceil(100) - 1];
+    let max_allowed = baseline_median + Duration::from_millis(5);
+    assert!(
+        p99 <= max_allowed,
+        "batched p99 ({p99:?}) exceeded baseline median ({baseline_median:?}) + 5ms ({max_allowed:?})"
+    );
+
+    // Confirm background settle recorded rate_limit fallback when Redis was unavailable
+    let mut fallback_count = 0u64;
+    for _ in 0..20 {
+        let metrics_text = client
+            .get(format!("{cluster_gw}/__metrics"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        if let Some(line) = metrics_text
+            .lines()
+            .find(|l| l.starts_with("axle_cluster_fallback_total{component=\"rate_limit\"} "))
+        {
+            fallback_count = line.rsplit(' ').next().unwrap().parse().unwrap_or(0);
+            if fallback_count > 0 {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        fallback_count > 0,
+        "expected non-zero rate_limit fallback counter from failed batched settles"
+    );
+
+    let _ = sb.send(());
+    let _ = sc.send(());
+}
+
+#[tokio::test]
+async fn endpoint_cluster_mode_overrides_global() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+
+    let upstream_url = spawn_mock_server(|_req| async move {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+            .unwrap()
+    })
+    .await;
+
+    let prefix = unique_prefix();
+    let yaml = format!(
+        r#"
+version: 1
+name: cluster-rl-override-test
+server:
+  listen: "127.0.0.1:0"
+cluster:
+  enabled: true
+  redis:
+    url: "{url}"
+    key_prefix: "{prefix}"
+    timeout: "500ms"
+  rate_limit:
+    enabled: true
+    mode: exact
+    max_batch: 4
+    settle_interval: "50ms"
+endpoints:
+  - path: "/v1/batched"
+    method: "GET"
+    rate_limit:
+      per_second: 1
+      burst: 3
+      strategy: global
+      cluster_mode: batched
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/batched"
+  - path: "/v1/exact"
+    method: "GET"
+    rate_limit:
+      per_second: 1
+      burst: 3
+      strategy: global
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/exact"
+"#
+    );
+
+    let (gw1, h1, s1) = start_gateway_with_holder(&yaml).await;
+    let (gw2, h2, s2) = start_gateway_with_holder(&yaml).await;
+
+    let c1 = Arc::clone(h1.load().cluster.as_ref().expect("cluster 1"));
+    let c2 = Arc::clone(h2.load().cluster.as_ref().expect("cluster 2"));
+    assert_eq!(
+        c1.batched_limiter_count(),
+        1,
+        "only the batched override endpoint should be registered for settling on gw1"
+    );
+    assert_eq!(
+        c2.batched_limiter_count(),
+        1,
+        "only the batched override endpoint should be registered for settling on gw2"
+    );
+
+    let client = reqwest::Client::new();
+
+    // Exact endpoint: strictly enforces burst=3 across both gateways immediately
+    for (i, base) in [&gw1, &gw2, &gw1].iter().enumerate() {
+        let resp = client.get(format!("{base}/v1/exact")).send().await.unwrap();
+        assert_eq!(resp.status(), 200, "exact request {i} should be admitted");
+    }
+    let resp = client.get(format!("{gw2}/v1/exact")).send().await.unwrap();
+    assert_eq!(
+        resp.status(),
+        429,
+        "exact endpoint 4th request across gateways must be rejected immediately"
+    );
+
+    // Batched endpoint: gw1 admits 3 and settles asynchronously; once gw2 settles, gw2 sees shared debt
+    for i in 0..3 {
+        let resp = client
+            .get(format!("{gw1}/v1/batched"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "gw1 batched request {i}");
+    }
+
+    // Wait for gw1's background settle task to flush its 3 admits to Redis
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // gw2 has not yet observed Redis debt -> admits 1 locally, then settles and learns shared debt
+    let resp = client
+        .get(format!("{gw2}/v1/batched"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "gw2 first local batched request");
+
+    // Wait for gw2's settle task to flush and apply shared debt (> tolerance)
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let resp = client
+        .get(format!("{gw2}/v1/batched"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        429,
+        "gw2 must reject after settling and receiving shared debt from gw1"
+    );
+
+    let _ = s1.send(());
+    let _ = s2.send(());
+}

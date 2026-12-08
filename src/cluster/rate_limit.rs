@@ -1,10 +1,13 @@
-use crate::cluster::{id_hash, ClusterHandle, RedisStore};
+use crate::cluster::{id_hash, ClusterHandle, GcraRequest, RedisStore};
 use crate::config::{ClusterRateLimitMode, RateLimitConfig, RateLimitStrategy};
 use crate::metrics::Metrics;
 use crate::middleware::rate_limit::{IpBucketKey, RateLimiter};
+use parking_lot::Mutex;
 use std::net::{IpAddr, Ipv6Addr};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 
 /// Effective burst capacity matching `RateLimiter::from_config`.
 pub(crate) fn effective_burst(cfg: &RateLimitConfig) -> u64 {
@@ -39,10 +42,15 @@ pub struct ClusterRateLimiter {
     metrics: Arc<Metrics>,
     scope_id: String,
     global_key: String,
+    overflow_key: String,
     strategy: RateLimitStrategy,
     interval: Duration,
     tolerance: Duration,
+    overflow_interval: Duration,
+    overflow_tolerance: Duration,
     mode: ClusterRateLimitMode,
+    max_batch: u32,
+    settle_notify: Arc<Notify>,
 }
 
 impl ClusterRateLimiter {
@@ -59,24 +67,51 @@ impl ClusterRateLimiter {
         let interval = Duration::from_micros(interval_us);
         let burst = effective_burst(cfg);
         let tolerance = Duration::from_micros(interval_us.saturating_mul(burst));
-        let global_key = handle.store.key("rl", &scope_id, "");
 
-        Arc::new(Self {
+        let overflow_multiplier = cfg.overflow_multiplier.max(1) as u64;
+        let overflow_interval_us = (1_000_000.0 / (cfg.per_second * overflow_multiplier as f64))
+            .round()
+            .clamp(1.0, u64::MAX as f64) as u64;
+        let overflow_interval = Duration::from_micros(overflow_interval_us);
+        let overflow_burst = burst.saturating_mul(overflow_multiplier);
+        let overflow_tolerance =
+            Duration::from_micros(overflow_interval_us.saturating_mul(overflow_burst));
+
+        let global_key = handle.store.key("rl", &scope_id, "");
+        let overflow_key = handle.store.key("rl", &scope_id, ":overflow");
+
+        let limiter = Arc::new(Self {
             local,
             store: Arc::clone(&handle.store),
             metrics: Arc::clone(&handle.metrics),
             scope_id,
             global_key,
+            overflow_key,
             strategy: cfg.strategy,
             interval,
             tolerance,
+            overflow_interval,
+            overflow_tolerance,
             mode,
-        })
+            max_batch: handle.cfg.rate_limit.max_batch.max(1),
+            settle_notify: handle.settle_notify(),
+        });
+
+        if mode == ClusterRateLimitMode::Batched {
+            handle.register_batched(&limiter);
+        }
+
+        limiter
     }
 
     #[inline]
     pub fn local(&self) -> &Arc<RateLimiter> {
         &self.local
+    }
+
+    #[inline]
+    pub fn mode(&self) -> ClusterRateLimitMode {
+        self.mode
     }
 
     fn key_for_ip(&self, client_ip: IpAddr) -> String {
@@ -89,13 +124,36 @@ impl ClusterRateLimiter {
         self.store.key("rl", &self.scope_id, &suffix)
     }
 
+    fn settle_params(&self, ip: Option<IpAddr>) -> (String, Duration, Duration) {
+        match (self.strategy, ip) {
+            (RateLimitStrategy::Global, _) => {
+                (self.global_key.clone(), self.interval, self.tolerance)
+            }
+            (RateLimitStrategy::Ip, Some(addr)) => {
+                (self.key_for_ip(addr), self.interval, self.tolerance)
+            }
+            (RateLimitStrategy::Ip, None) => (
+                self.overflow_key.clone(),
+                self.overflow_interval,
+                self.overflow_tolerance,
+            ),
+        }
+    }
+
     pub async fn check(&self, client_ip: IpAddr) -> bool {
         match self.mode {
-            // Task 4: dispatch Batched to local admit + async settle.
-            ClusterRateLimitMode::Exact | ClusterRateLimitMode::Batched => {
-                self.check_exact(client_ip).await
-            }
+            ClusterRateLimitMode::Exact => self.check_exact(client_ip).await,
+            ClusterRateLimitMode::Batched => self.check_batched(client_ip),
         }
+    }
+
+    #[inline]
+    fn check_batched(&self, client_ip: IpAddr) -> bool {
+        let (allowed, flush_now) = self.local.check_and_count(client_ip, self.max_batch);
+        if flush_now {
+            self.settle_notify.notify_one();
+        }
+        allowed
     }
 
     async fn check_exact(&self, client_ip: IpAddr) -> bool {
@@ -123,6 +181,102 @@ impl ClusterRateLimiter {
                 self.metrics.inc_cluster_fallback("rate_limit");
                 self.local.check(client_ip)
             }
+        }
+    }
+}
+
+pub(crate) fn spawn_settle_task(
+    store: Arc<RedisStore>,
+    metrics: Arc<Metrics>,
+    limiters: Arc<Mutex<Vec<Weak<ClusterRateLimiter>>>>,
+    notify: Arc<Notify>,
+    settle_interval: Duration,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(settle_interval.max(Duration::from_millis(1)));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Consume the immediate first tick so settling runs on notify or after one full interval.
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {}
+                _ = notify.notified() => {}
+            }
+            settle_once(&store, &metrics, &limiters).await;
+        }
+    })
+}
+
+async fn settle_once(
+    store: &RedisStore,
+    metrics: &Metrics,
+    limiters: &Mutex<Vec<Weak<ClusterRateLimiter>>>,
+) {
+    let live: Vec<Arc<ClusterRateLimiter>> = {
+        let mut guard = limiters.lock();
+        let mut live = Vec::with_capacity(guard.len());
+        guard.retain(|w| {
+            if let Some(arc) = w.upgrade() {
+                live.push(arc);
+                true
+            } else {
+                false
+            }
+        });
+        live
+    };
+
+    if live.is_empty() {
+        return;
+    }
+
+    struct PendingItem {
+        limiter_idx: usize,
+        ip: Option<IpAddr>,
+    }
+
+    let mut pending = Vec::new();
+    let mut requests = Vec::new();
+
+    for (idx, limiter) in live.iter().enumerate() {
+        limiter.local.drain_unreported(&mut |ip, count| {
+            if count == 0 {
+                return;
+            }
+            let (key, interval, tolerance) = limiter.settle_params(ip);
+            pending.push(PendingItem {
+                limiter_idx: idx,
+                ip,
+            });
+            requests.push(GcraRequest {
+                key,
+                interval,
+                tolerance,
+                count,
+                force: true,
+            });
+        });
+    }
+
+    if requests.is_empty() {
+        return;
+    }
+
+    if !store.is_available() {
+        metrics.inc_cluster_fallback("rate_limit");
+        return;
+    }
+
+    match store.gcra_batch(&requests).await {
+        Ok(replies) => {
+            for (item, reply) in pending.into_iter().zip(replies) {
+                live[item.limiter_idx]
+                    .local
+                    .apply_shared_debt(item.ip, reply.debt);
+            }
+        }
+        Err(_) => {
+            metrics.inc_cluster_fallback("rate_limit");
         }
     }
 }
@@ -210,5 +364,56 @@ mod tests {
             "p:rl:{deadbeef}:2001:db8:abcd:1::/64"
         );
         assert_ne!(limiter.key_for_ip(v6_a), limiter.key_for_ip(v6_other));
+    }
+
+    #[test]
+    fn batched_registration_stores_weak_and_skips_exact() {
+        let cluster_cfg = ClusterConfig {
+            enabled: true,
+            redis: ClusterRedisConfig {
+                url: "redis://127.0.0.1:6379".to_string(),
+                key_prefix: "p:".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let handle = ClusterHandle::start(&cluster_cfg, Arc::new(Metrics::new())).unwrap();
+        let cfg = rl_cfg(10.0, Some(5), RateLimitStrategy::Ip);
+        let local_exact = Arc::new(RateLimiter::from_config(&cfg));
+        let _exact = ClusterRateLimiter::new(
+            local_exact,
+            &handle,
+            "s1".to_string(),
+            &cfg,
+            ClusterRateLimitMode::Exact,
+        );
+        assert_eq!(handle.batched_limiter_count(), 0);
+
+        let local_batched = Arc::new(RateLimiter::from_config(&cfg));
+        let batched = ClusterRateLimiter::new(
+            local_batched,
+            &handle,
+            "s2".to_string(),
+            &cfg,
+            ClusterRateLimitMode::Batched,
+        );
+        assert_eq!(handle.batched_limiter_count(), 1);
+        assert_eq!(batched.mode(), ClusterRateLimitMode::Batched);
+
+        // Verify settle_params maps IP and overflow (None) buckets to distinct keys
+        let v4: IpAddr = "198.51.100.7".parse().unwrap();
+        let (ip_key, ip_interval, ip_tol) = batched.settle_params(Some(v4));
+        assert_eq!(ip_key, "p:rl:{s2}:198.51.100.7");
+        assert_eq!(ip_interval, Duration::from_millis(100));
+        assert_eq!(ip_tol, Duration::from_millis(500));
+
+        let (ov_key, ov_interval, ov_tol) = batched.settle_params(None);
+        assert_eq!(ov_key, "p:rl:{s2}:overflow");
+        assert_eq!(ov_interval, Duration::from_millis(10));
+        assert_eq!(ov_tol, Duration::from_millis(500));
+
+        // Dropping the limiter releases the Weak entry
+        drop(batched);
+        assert_eq!(handle.batched_limiter_count(), 0);
     }
 }
