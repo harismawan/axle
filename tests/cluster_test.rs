@@ -67,12 +67,11 @@ where
     format!("http://{addr}")
 }
 
-/// Start an Axle gateway on an ephemeral local port and return `(base_url, holder, shutdown_tx)`.
-async fn start_gateway_with_holder(
-    yaml: &str,
+/// Start an Axle gateway from an already-constructed `GatewayConfig`.
+async fn start_gateway_from_config(
+    cfg: &GatewayConfig,
 ) -> (String, Arc<ArcSwap<GatewayState>>, oneshot::Sender<()>) {
-    let cfg = GatewayConfig::from_yaml_str(yaml).expect("valid test config");
-    let state = GatewayState::from_config(&cfg).expect("gateway state");
+    let state = GatewayState::from_config(cfg).expect("gateway state");
     let holder = Arc::new(ArcSwap::from_pointee(state));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -88,6 +87,14 @@ async fn start_gateway_with_holder(
     });
 
     (format!("http://{addr}"), holder, tx)
+}
+
+/// Start an Axle gateway on an ephemeral local port and return `(base_url, holder, shutdown_tx)`.
+async fn start_gateway_with_holder(
+    yaml: &str,
+) -> (String, Arc<ArcSwap<GatewayState>>, oneshot::Sender<()>) {
+    let cfg = GatewayConfig::from_yaml_str(yaml).expect("valid test config");
+    start_gateway_from_config(&cfg).await
 }
 
 #[tokio::test]
@@ -2626,4 +2633,249 @@ async fn introspection_l2_never_caches_idp_503() {
 
     let _ = sa.send(());
     let _ = sb.send(());
+}
+
+#[tokio::test]
+async fn introspection_l2_zero_cache_ttl_calls_idp() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+
+    let upstream_url = spawn_introspection_upstream().await;
+    let (idp_url, idp_hits) = spawn_mock_idp(|_token| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        (
+            StatusCode::OK,
+            serde_json::json!({
+                "active": true,
+                "sub": "alice",
+                "exp": now + 300
+            }),
+        )
+    })
+    .await;
+
+    let prefix = unique_prefix();
+    // Gateway A: endpoint with default cache_ttl (60s)
+    let yaml_a = format!(
+        r#"
+version: 1
+name: cluster-introspection-zero-ttl-a
+server:
+  listen: "127.0.0.1:0"
+  timeout: "5s"
+cluster:
+  enabled: true
+  redis:
+    url: "{url}"
+    key_prefix: "{prefix}"
+    timeout: "500ms"
+  introspection:
+    enabled: true
+endpoints:
+  - path: "/v1/protected"
+    method: "GET"
+    output_encoding: "no-op"
+    input_headers: ["*"]
+    auth:
+      introspection:
+        url: "{idp_url}/introspect"
+        client_id: "axle-gw"
+        client_secret: "s3cr3t"
+        timeout: "2s"
+        propagate_claims:
+          sub: "X-User-Id"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/protected"
+"#
+    );
+    // Gateway B: same introspection url and client_id, but endpoint configured with cache_ttl: 0s.
+    // Note: validate_config currently requires YAML cache_ttl > 0, so we set Duration::ZERO on the
+    // parsed GatewayConfig to exercise the CompiledIntrospection runtime path directly.
+    let mut cfg_b = GatewayConfig::from_yaml_str(&yaml_a).expect("valid test config");
+    cfg_b.name = "cluster-introspection-zero-ttl-b".to_string();
+    cfg_b.endpoints[0]
+        .auth
+        .as_mut()
+        .unwrap()
+        .introspection
+        .as_mut()
+        .unwrap()
+        .cache_ttl = Duration::ZERO;
+
+    let (gw_a, _ha, sa) = start_gateway_with_holder(&yaml_a).await;
+    let (gw_b, _hb, sb) = start_gateway_from_config(&cfg_b).await;
+    let client = reqwest::Client::new();
+
+    // Gateway A introspects active token and caches it in L2
+    let resp_a = client
+        .get(format!("{gw_a}/v1/protected"))
+        .header("Authorization", "Bearer sensitive-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_a.status(), 200);
+    assert_eq!(idp_hits.load(Ordering::SeqCst), 1);
+
+    // Wait briefly for detached L2 write to settle
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Gateway B has cache_ttl: 0s -> must ignore L2 active hit and call the IdP
+    let resp_b1 = client
+        .get(format!("{gw_b}/v1/protected"))
+        .header("Authorization", "Bearer sensitive-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_b1.status(), 200);
+    assert_eq!(
+        idp_hits.load(Ordering::SeqCst),
+        2,
+        "gateway B with cache_ttl: 0s must call IdP instead of serving cached L2 active hit"
+    );
+
+    // Second request on B must also call IdP (no L1 insertion either)
+    let resp_b2 = client
+        .get(format!("{gw_b}/v1/protected"))
+        .header("Authorization", "Bearer sensitive-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_b2.status(), 200);
+    assert_eq!(
+        idp_hits.load(Ordering::SeqCst),
+        3,
+        "gateway B with cache_ttl: 0s must call IdP on every request"
+    );
+
+    let _ = sa.send(());
+    let _ = sb.send(());
+}
+
+#[tokio::test]
+async fn introspection_l2_zero_negative_cache_ttl_calls_idp() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+
+    let upstream_url = spawn_introspection_upstream().await;
+    let (idp_url, idp_hits) =
+        spawn_mock_idp(|_token| (StatusCode::OK, serde_json::json!({ "active": false }))).await;
+
+    let prefix = unique_prefix();
+    let yaml_a = introspection_gateway_yaml(&url, &prefix, &idp_url, &upstream_url, "60s", "10s");
+    let yaml_b = introspection_gateway_yaml(&url, &prefix, &idp_url, &upstream_url, "60s", "0s");
+
+    let (gw_a, _ha, sa) = start_gateway_with_holder(&yaml_a).await;
+    let (gw_b, _hb, sb) = start_gateway_with_holder(&yaml_b).await;
+    let client = reqwest::Client::new();
+
+    // Gateway A caches inactive token in L2
+    let resp_a = client
+        .get(format!("{gw_a}/v1/protected"))
+        .header("Authorization", "Bearer inactive-no-neg-cache")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_a.status(), 401);
+    assert_eq!(idp_hits.load(Ordering::SeqCst), 1);
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Gateway B has negative_cache_ttl: 0s -> must ignore L2 inactive hit and call IdP
+    let resp_b = client
+        .get(format!("{gw_b}/v1/protected"))
+        .header("Authorization", "Bearer inactive-no-neg-cache")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_b.status(), 401);
+    assert_eq!(
+        idp_hits.load(Ordering::SeqCst),
+        2,
+        "gateway B with negative_cache_ttl: 0s must call IdP instead of serving cached L2 inactive hit"
+    );
+
+    let _ = sa.send(());
+    let _ = sb.send(());
+}
+
+#[tokio::test]
+async fn introspection_l2_both_zero_ttls_skips_redis() {
+    let upstream_url = spawn_introspection_upstream().await;
+    let (idp_url, idp_hits) = spawn_mock_idp(|token| {
+        if token == "active-tok" {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "active": true,
+                    "sub": "alice",
+                    "exp": now + 300
+                }),
+            )
+        } else {
+            (StatusCode::OK, serde_json::json!({ "active": false }))
+        }
+    })
+    .await;
+
+    let yaml = introspection_gateway_yaml(
+        "redis://127.0.0.1:1",
+        &unique_prefix(),
+        &idp_url,
+        &upstream_url,
+        "60s",
+        "0s",
+    );
+    let mut cfg = GatewayConfig::from_yaml_str(&yaml).expect("valid test config");
+    cfg.auth
+        .as_mut()
+        .unwrap()
+        .introspection
+        .as_mut()
+        .unwrap()
+        .cache_ttl = Duration::ZERO;
+
+    let (gw_url, _holder, shutdown) = start_gateway_from_config(&cfg).await;
+    let client = reqwest::Client::new();
+
+    let r1 = client
+        .get(format!("{gw_url}/v1/protected"))
+        .header("Authorization", "Bearer active-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+
+    let r2 = client
+        .get(format!("{gw_url}/v1/protected"))
+        .header("Authorization", "Bearer inactive-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 401);
+    assert_eq!(idp_hits.load(Ordering::SeqCst), 2);
+
+    let metrics_text = client
+        .get(format!("{gw_url}/__metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !metrics_text.contains(r#"axle_cluster_fallback_total{component="introspection"}"#),
+        "cluster.get must be skipped when both cache_ttl and negative_cache_ttl are 0s:\n{metrics_text}"
+    );
+
+    let _ = shutdown.send(());
 }
