@@ -5,6 +5,7 @@
 [![GitHub release](https://img.shields.io/github/v/release/harismawan/axle?sort=semver)](https://github.com/harismawan/axle/releases)
 [![Container image](https://img.shields.io/badge/ghcr.io-harismawan%2Faxle-blue?logo=docker)](https://github.com/harismawan/axle/pkgs/container/axle)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
 High-performance, stateless, YAML-configured API Gateway built in Rust.
 
 ## Design Principles
