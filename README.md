@@ -149,7 +149,12 @@ cargo test --release --test integration_test bench_local_throughput -- --ignored
 
 # Run pinned CPU-time-per-request A/B harness (gateway cores 0-1, upstreams 2-3, oha 4-7)
 scripts/cpu_per_request.sh base=/path/to/axle-base cand=/path/to/axle-cand
+
+# Run throughput/latency scenarios (CLUSTER_MODE=off|exact|batched, REDIS_URL, AXLE_BIN)
+scripts/perf_test.sh
 ```
+
+See [PERFORMANCE.md](./PERFORMANCE.md) for benchmark results, including the cost of cluster mode.
 
 ## Container Image & Releasing
 
