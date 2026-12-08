@@ -156,10 +156,20 @@ impl ClusterRateLimiter {
         }
     }
 
-    pub async fn check(&self, client_ip: IpAddr) -> bool {
+    /// Synchronous fast path for `Batched` mode; returns `None` for `Exact` mode
+    /// (which requires an async Redis round-trip via `check_exact`).
+    #[inline]
+    pub fn try_check_sync(&self, client_ip: IpAddr) -> Option<bool> {
         match self.mode {
-            ClusterRateLimitMode::Exact => self.check_exact(client_ip).await,
-            ClusterRateLimitMode::Batched => self.check_batched(client_ip),
+            ClusterRateLimitMode::Batched => Some(self.check_batched(client_ip)),
+            ClusterRateLimitMode::Exact => None,
+        }
+    }
+
+    pub async fn check(&self, client_ip: IpAddr) -> bool {
+        match self.try_check_sync(client_ip) {
+            Some(allowed) => allowed,
+            None => self.check_exact(client_ip).await,
         }
     }
 
@@ -172,7 +182,8 @@ impl ClusterRateLimiter {
         allowed
     }
 
-    async fn check_exact(&self, client_ip: IpAddr) -> bool {
+    /// Execute the exact-mode Redis GCRA check (falling back to the local limiter on Redis error).
+    pub async fn check_exact(&self, client_ip: IpAddr) -> bool {
         if !self.store.is_available() {
             self.metrics.inc_cluster_fallback("rate_limit");
             return self.local.check(client_ip);
@@ -446,5 +457,53 @@ mod tests {
         // Dropping the limiter releases the Weak entry
         drop(batched);
         assert_eq!(handle.batched_limiter_count(), 0);
+    }
+
+    #[test]
+    fn try_check_sync_handles_local_and_batched_synchronously_and_defers_exact() {
+        use crate::middleware::rate_limit::EffectiveRateLimiter;
+
+        let cluster_cfg = ClusterConfig {
+            enabled: true,
+            redis: ClusterRedisConfig {
+                url: "redis://127.0.0.1:6379".to_string(),
+                key_prefix: "p:".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let handle = ClusterHandle::prepare(&cluster_cfg, Arc::new(Metrics::new())).unwrap();
+        let cfg = rl_cfg(10.0, Some(2), RateLimitStrategy::Global);
+        let ip: IpAddr = "198.51.100.9".parse().unwrap();
+
+        // Local path stays purely synchronous
+        let local_eff = EffectiveRateLimiter::Local(Arc::new(RateLimiter::from_config(&cfg)));
+        assert_eq!(local_eff.try_check_sync(ip), Some(true));
+        assert_eq!(local_eff.try_check_sync(ip), Some(true));
+        assert_eq!(local_eff.try_check_sync(ip), Some(false));
+
+        // Batched cluster path stays purely synchronous (works without any tokio runtime)
+        let batched_crl = ClusterRateLimiter::new_unregistered(
+            Arc::new(RateLimiter::from_config(&cfg)),
+            &handle,
+            "sb".to_string(),
+            &cfg,
+            ClusterRateLimitMode::Batched,
+        );
+        let batched_eff = EffectiveRateLimiter::Cluster(Arc::clone(&batched_crl));
+        assert_eq!(batched_eff.try_check_sync(ip), Some(true));
+        assert_eq!(batched_eff.try_check_sync(ip), Some(true));
+        assert_eq!(batched_eff.try_check_sync(ip), Some(false));
+
+        // Exact cluster path returns None so callers box only the cold Redis call
+        let exact_crl = ClusterRateLimiter::new_unregistered(
+            Arc::new(RateLimiter::from_config(&cfg)),
+            &handle,
+            "se".to_string(),
+            &cfg,
+            ClusterRateLimitMode::Exact,
+        );
+        let exact_eff = EffectiveRateLimiter::Cluster(exact_crl);
+        assert_eq!(exact_eff.try_check_sync(ip), None);
     }
 }

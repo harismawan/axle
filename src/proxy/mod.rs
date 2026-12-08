@@ -933,7 +933,10 @@ async fn dispatch_request(
             if let Some(rl) = &state.config.global_rate_limit {
                 let allowed = match rl {
                     EffectiveRateLimiter::Local(l) => l.check(client_ip),
-                    EffectiveRateLimiter::Cluster(c) => c.check(client_ip).await,
+                    EffectiveRateLimiter::Cluster(c) => match c.try_check_sync(client_ip) {
+                        Some(allowed) => allowed,
+                        None => Box::pin(c.check_exact(client_ip)).await,
+                    },
                 };
                 if !allowed {
                     state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
@@ -985,7 +988,10 @@ async fn dispatch_request(
     if let Some(rl) = &endpoint.rate_limit {
         let allowed = match rl {
             EffectiveRateLimiter::Local(l) => l.check(client_ip),
-            EffectiveRateLimiter::Cluster(c) => c.check(client_ip).await,
+            EffectiveRateLimiter::Cluster(c) => match c.try_check_sync(client_ip) {
+                Some(allowed) => allowed,
+                None => Box::pin(c.check_exact(client_ip)).await,
+            },
         };
         if !allowed {
             state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);

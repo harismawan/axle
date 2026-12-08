@@ -537,8 +537,7 @@ impl CompiledIntrospection {
 
             let l2_hit = if !self.cache_ttl.is_zero() || !self.negative_cache_ttl.is_zero() {
                 if let Some(cluster) = &self.cluster {
-                    cluster
-                        .get(&key)
+                    Box::pin(cluster.get(&key))
                         .await
                         .and_then(|(active, claims, remaining_ttl)| {
                             if (active && self.cache_ttl.is_zero())

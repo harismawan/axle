@@ -197,6 +197,16 @@ impl EffectiveRateLimiter {
             Self::Cluster(c) => c.local(),
         }
     }
+
+    /// Synchronous fast path for `Local` and `Cluster(Batched)` limiters.
+    /// Returns `None` only for `Cluster(Exact)`, which must await `ClusterRateLimiter::check_exact`.
+    #[inline]
+    pub fn try_check_sync(&self, client_ip: IpAddr) -> Option<bool> {
+        match self {
+            Self::Local(l) => Some(l.check(client_ip)),
+            Self::Cluster(c) => c.try_check_sync(client_ip),
+        }
+    }
 }
 
 enum RateLimiterInner {
