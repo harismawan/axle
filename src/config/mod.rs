@@ -39,6 +39,9 @@ pub struct GatewayConfig {
     /// OpenTelemetry distributed tracing configuration (disabled by default)
     #[serde(default)]
     pub tracing: TracingConfig,
+    /// Optional Redis-backed cluster mode configuration (disabled by default)
+    #[serde(default)]
+    pub cluster: Option<ClusterConfig>,
     /// Global default CORS policy (overridable or disableable per endpoint)
     #[serde(default)]
     pub cors: Option<CorsConfig>,
@@ -335,6 +338,204 @@ fn default_sample_ratio() -> f64 {
     1.0
 }
 
+/// Opt-in Redis-backed cluster mode configuration shared across gateway replicas
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+pub struct ClusterConfig {
+    /// Enable cluster mode (disabled by default; when false, no Redis connection is made)
+    #[serde(default)]
+    pub enabled: bool,
+    /// Redis connection and pooling settings
+    #[serde(default)]
+    pub redis: ClusterRedisConfig,
+    /// Distributed rate-limiting settings
+    #[serde(default)]
+    pub rate_limit: ClusterRateLimitConfig,
+    /// Shared L2 response cache settings
+    #[serde(default)]
+    pub cache: ClusterCacheConfig,
+    /// Shared L2 OAuth2 token introspection cache toggle
+    #[serde(default)]
+    pub introspection: ClusterToggle,
+    /// Shared circuit breaker state propagation toggle
+    #[serde(default)]
+    pub circuit_breaker: ClusterToggle,
+    /// Shared host health / outlier ejection settings
+    #[serde(default)]
+    pub health: ClusterHealthConfig,
+}
+
+impl ClusterConfig {
+    /// Returns true when cluster mode is enabled.
+    pub fn active(&self) -> bool {
+        self.enabled
+    }
+}
+
+/// Redis connection settings for cluster mode
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct ClusterRedisConfig {
+    /// Redis connection URI (`redis://` or `rediss://`)
+    #[serde(default)]
+    pub url: String,
+    /// Optional Redis ACL username (empty strings deserialize to `None`)
+    #[serde(default, deserialize_with = "deserialize_non_empty_string")]
+    pub username: Option<String>,
+    /// Optional Redis password (empty strings deserialize to `None`)
+    #[serde(default, deserialize_with = "deserialize_non_empty_string")]
+    pub password: Option<String>,
+    /// Key namespace prefix allowing multiple gateways to share one Redis (default: "axle:")
+    #[serde(default = "default_cluster_key_prefix")]
+    pub key_prefix: String,
+    /// Per-command Redis timeout (default: 50ms)
+    #[serde(default = "default_cluster_redis_timeout", with = "humantime_serde")]
+    pub timeout: Duration,
+    /// Number of multiplexed Redis connections / pool size (default: 8)
+    #[serde(default = "default_cluster_redis_pool_size")]
+    pub pool_size: usize,
+}
+
+impl Default for ClusterRedisConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            username: None,
+            password: None,
+            key_prefix: default_cluster_key_prefix(),
+            timeout: default_cluster_redis_timeout(),
+            pool_size: default_cluster_redis_pool_size(),
+        }
+    }
+}
+
+fn deserialize_non_empty_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    Ok(opt.filter(|s| !s.is_empty()))
+}
+
+fn default_cluster_key_prefix() -> String {
+    "axle:".to_string()
+}
+
+fn default_cluster_redis_timeout() -> Duration {
+    Duration::from_millis(50)
+}
+
+fn default_cluster_redis_pool_size() -> usize {
+    8
+}
+
+/// Cluster rate-limiting synchronization mode
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClusterRateLimitMode {
+    /// Atomic Redis Lua GCRA check on every request
+    #[default]
+    Exact,
+    /// Admit locally and settle accumulated counts asynchronously
+    Batched,
+}
+
+/// Cluster-wide rate-limiting configuration
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct ClusterRateLimitConfig {
+    /// Enable cluster-wide rate limiting (default: true when cluster is enabled)
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Synchronization mode: "exact" (default) or "batched"
+    #[serde(default)]
+    pub mode: ClusterRateLimitMode,
+    /// Maximum unreported local admissions per key before triggering an immediate settle (default: 16)
+    #[serde(default = "default_cluster_max_batch")]
+    pub max_batch: u32,
+    /// Background flush interval for batched mode (default: 50ms)
+    #[serde(default = "default_cluster_settle_interval", with = "humantime_serde")]
+    pub settle_interval: Duration,
+}
+
+impl Default for ClusterRateLimitConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            mode: ClusterRateLimitMode::default(),
+            max_batch: default_cluster_max_batch(),
+            settle_interval: default_cluster_settle_interval(),
+        }
+    }
+}
+
+fn default_cluster_max_batch() -> u32 {
+    16
+}
+
+fn default_cluster_settle_interval() -> Duration {
+    Duration::from_millis(50)
+}
+
+/// Shared L2 response cache configuration
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct ClusterCacheConfig {
+    /// Enable shared L2 response cache (default: true when cluster is enabled)
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Maximum entry size eligible for L2 storage in bytes (default: 1 MiB)
+    #[serde(default = "default_cluster_cache_max_entry_bytes")]
+    pub max_entry_bytes: usize,
+}
+
+impl Default for ClusterCacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_entry_bytes: default_cluster_cache_max_entry_bytes(),
+        }
+    }
+}
+
+fn default_cluster_cache_max_entry_bytes() -> usize {
+    1024 * 1024
+}
+
+/// Boolean enable toggle for a cluster sub-component
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct ClusterToggle {
+    /// Enable sharing for this component (default: true when cluster is enabled)
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for ClusterToggle {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+/// Shared host health and outlier ejection configuration
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct ClusterHealthConfig {
+    /// Enable shared host health signals (default: true when cluster is enabled)
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Maximum percentage of a backend's hosts that may remain ejected via remote signals (default: 50)
+    #[serde(default = "default_cluster_max_remote_ejection_percent")]
+    pub max_remote_ejection_percent: u8,
+}
+
+impl Default for ClusterHealthConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_remote_ejection_percent: default_cluster_max_remote_ejection_percent(),
+        }
+    }
+}
+
+fn default_cluster_max_remote_ejection_percent() -> u8 {
+    50
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct LoggingConfig {
     #[serde(default = "default_log_level")]
@@ -427,6 +628,9 @@ pub struct RateLimitConfig {
     /// when the per-IP table is saturated (default: 10, must be >= 1)
     #[serde(default = "default_overflow_multiplier")]
     pub overflow_multiplier: u32,
+    /// Optional per-endpoint cluster rate-limit mode override ("exact" or "batched")
+    #[serde(default)]
+    pub cluster_mode: Option<ClusterRateLimitMode>,
 }
 
 fn default_overflow_multiplier() -> u32 {

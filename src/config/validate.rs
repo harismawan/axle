@@ -1,6 +1,6 @@
 use super::{
-    AuthConfig, ClientAuthMode, ConfigError, CorsConfig, GatewayConfig, OutputEncoding,
-    RateLimitConfig,
+    AuthConfig, ClientAuthMode, ClusterConfig, ConfigError, CorsConfig, GatewayConfig,
+    OutputEncoding, RateLimitConfig,
 };
 use http::header::{HeaderName, HeaderValue};
 use http::{Method, Uri};
@@ -193,6 +193,10 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
                 "tracing.headers contains invalid header value for '{k}'"
             ));
         }
+    }
+
+    if let Some(cluster) = &cfg.cluster {
+        validate_cluster(cluster, &mut errors);
     }
 
     if let Some(cors) = &cfg.cors {
@@ -695,6 +699,47 @@ fn extract_url_pattern_params(pattern: &str) -> Vec<String> {
         i += 1;
     }
     params
+}
+
+fn validate_cluster(cluster: &ClusterConfig, errors: &mut Vec<String>) {
+    if !cluster.enabled {
+        return;
+    }
+
+    let url = cluster.redis.url.trim();
+    if !(url.starts_with("redis://") || url.starts_with("rediss://")) {
+        errors.push(format!(
+            "cluster.redis.url '{}' must start with redis:// or rediss://",
+            cluster.redis.url
+        ));
+    } else {
+        match url.parse::<Uri>() {
+            Ok(uri) if uri.authority().is_some() && uri.host().is_some() => {}
+            _ => errors.push(format!(
+                "cluster.redis.url '{}' is not a valid Redis URI",
+                cluster.redis.url
+            )),
+        }
+    }
+
+    if cluster.redis.timeout.is_zero() {
+        errors.push("cluster.redis.timeout must be greater than 0".into());
+    }
+    if cluster.redis.pool_size == 0 {
+        errors.push("cluster.redis.pool_size must be >= 1".into());
+    }
+    if cluster.rate_limit.max_batch == 0 {
+        errors.push("cluster.rate_limit.max_batch must be >= 1".into());
+    }
+    if cluster.rate_limit.settle_interval.is_zero() {
+        errors.push("cluster.rate_limit.settle_interval must be greater than 0".into());
+    }
+    if cluster.cache.max_entry_bytes == 0 {
+        errors.push("cluster.cache.max_entry_bytes must be greater than 0".into());
+    }
+    if cluster.health.max_remote_ejection_percent > 100 {
+        errors.push("cluster.health.max_remote_ejection_percent must be <= 100".into());
+    }
 }
 
 fn validate_cors(prefix: &str, cors: &CorsConfig, errors: &mut Vec<String>) {
@@ -1706,6 +1751,195 @@ endpoints:
         assert_eq!(
             cfg.endpoints[1].cache_stale_while_revalidate,
             Some(std::time::Duration::ZERO)
+        );
+    }
+
+    #[test]
+    fn cluster_absent_is_none() {
+        let yaml = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let cfg = GatewayConfig::from_yaml_str(yaml).unwrap();
+        assert!(cfg.cluster.is_none());
+    }
+
+    #[test]
+    fn cluster_defaults_applied() {
+        let yaml = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+cluster:
+  enabled: true
+  redis:
+    url: "redis://127.0.0.1:6379"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let cfg = GatewayConfig::from_yaml_str(yaml).unwrap();
+        let cluster = cfg.cluster.expect("cluster config should be Some");
+        assert!(cluster.enabled);
+        assert!(cluster.active());
+        assert_eq!(cluster.redis.url, "redis://127.0.0.1:6379");
+        assert_eq!(cluster.redis.username, None);
+        assert_eq!(cluster.redis.password, None);
+        assert_eq!(cluster.redis.key_prefix, "axle:");
+        assert_eq!(cluster.redis.timeout, std::time::Duration::from_millis(50));
+        assert_eq!(cluster.redis.pool_size, 8);
+        assert!(cluster.rate_limit.enabled);
+        assert_eq!(
+            cluster.rate_limit.mode,
+            crate::config::ClusterRateLimitMode::Exact
+        );
+        assert_eq!(cluster.rate_limit.max_batch, 16);
+        assert_eq!(
+            cluster.rate_limit.settle_interval,
+            std::time::Duration::from_millis(50)
+        );
+        assert!(cluster.cache.enabled);
+        assert_eq!(cluster.cache.max_entry_bytes, 1_048_576);
+        assert!(cluster.introspection.enabled);
+        assert!(cluster.circuit_breaker.enabled);
+        assert!(cluster.health.enabled);
+        assert_eq!(cluster.health.max_remote_ejection_percent, 50);
+    }
+
+    #[test]
+    fn cluster_empty_credentials_are_none() {
+        let yaml = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+cluster:
+  enabled: true
+  redis:
+    url: "rediss://redis.internal:6379"
+    username: ""
+    password: ""
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let cfg = GatewayConfig::from_yaml_str(yaml).unwrap();
+        let cluster = cfg.cluster.unwrap();
+        assert_eq!(cluster.redis.username, None);
+        assert_eq!(cluster.redis.password, None);
+    }
+
+    #[test]
+    fn cluster_rejects_bad_scheme() {
+        let yaml = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+cluster:
+  enabled: true
+  redis:
+    url: "http://x"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml).unwrap_err().to_string();
+        assert!(err.contains("cluster.redis.url"), "got: {err}");
+    }
+
+    #[test]
+    fn cluster_rejects_zero_values() {
+        let yaml = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+cluster:
+  enabled: true
+  redis:
+    url: "redis://127.0.0.1:6379"
+    timeout: "0s"
+    pool_size: 0
+  rate_limit:
+    max_batch: 0
+    settle_interval: "0s"
+  cache:
+    max_entry_bytes: 0
+  health:
+    max_remote_ejection_percent: 101
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml).unwrap_err().to_string();
+        assert!(err.contains("cluster.redis.timeout"), "got: {err}");
+        assert!(err.contains("cluster.redis.pool_size"), "got: {err}");
+        assert!(err.contains("cluster.rate_limit.max_batch"), "got: {err}");
+        assert!(
+            err.contains("cluster.rate_limit.settle_interval"),
+            "got: {err}"
+        );
+        assert!(err.contains("cluster.cache.max_entry_bytes"), "got: {err}");
+        assert!(
+            err.contains("cluster.health.max_remote_ejection_percent"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn cluster_disabled_skips_redis_validation() {
+        let yaml = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+cluster:
+  enabled: false
+  redis:
+    url: ""
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let cfg = GatewayConfig::from_yaml_str(yaml).unwrap();
+        let cluster = cfg.cluster.unwrap();
+        assert!(!cluster.enabled);
+        assert!(!cluster.active());
+    }
+
+    #[test]
+    fn endpoint_cluster_mode_parses() {
+        let yaml = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - path: "/a"
+    rate_limit:
+      per_second: 5
+      cluster_mode: batched
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#;
+        let cfg = GatewayConfig::from_yaml_str(yaml).unwrap();
+        let rl = cfg.endpoints[0].rate_limit.as_ref().unwrap();
+        assert_eq!(
+            rl.cluster_mode,
+            Some(crate::config::ClusterRateLimitMode::Batched)
         );
     }
 }

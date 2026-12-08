@@ -312,6 +312,7 @@ mod tests {
             burst: Some(burst),
             strategy: RateLimitStrategy::Ip,
             overflow_multiplier: 1,
+            cluster_mode: None,
         }
     }
 
@@ -391,6 +392,7 @@ mod tests {
             burst: Some(2),
             strategy: RateLimitStrategy::Ip,
             overflow_multiplier: 5,
+            cluster_mode: None,
         };
         let rl = RateLimiter::from_config_with_limits(&cfg, 2, 10_000, Duration::from_secs(60), 50);
 
@@ -430,6 +432,7 @@ mod tests {
             burst: Some(4),
             strategy: RateLimitStrategy::Global,
             overflow_multiplier: 10,
+            cluster_mode: None,
         };
         let rl = RateLimiter::from_config(&cfg);
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
@@ -467,6 +470,7 @@ mod tests {
             burst: Some(burst),
             strategy: RateLimitStrategy::Global,
             overflow_multiplier: 10,
+            cluster_mode: None,
         };
         let rl = Arc::new(RateLimiter::from_config(&cfg));
         let admitted = Arc::new(AtomicUsize::new(0));
