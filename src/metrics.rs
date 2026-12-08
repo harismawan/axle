@@ -436,7 +436,12 @@ impl Metrics {
 
     #[inline]
     pub fn set_cluster_redis_up(&self, up: bool) {
-        self.cluster_redis_up.store(up, Ordering::Relaxed);
+        self.cluster_redis_up.store(up, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_cluster_redis_up(&self) -> bool {
+        self.cluster_redis_up.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -481,11 +486,7 @@ impl Metrics {
 
     /// Append cluster-mode Prometheus series. Callers invoke this only when a `ClusterHandle` is active.
     pub fn append_cluster_prometheus(&self, out: &mut String) {
-        let up = if self.cluster_redis_up.load(Ordering::Relaxed) {
-            1
-        } else {
-            0
-        };
+        let up = if self.is_cluster_redis_up() { 1 } else { 0 };
         out.push_str(
             "# HELP axle_cluster_redis_up Whether the cluster Redis store is currently available (1=up, 0=down).\n",
         );

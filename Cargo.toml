@@ -42,7 +42,7 @@ parking_lot = "0.12"
 arc-swap = "1"
 
 # Optional cluster mode (Redis/Valkey via rustls, no OpenSSL)
-redis = { version = "0.32", default-features = false, features = ["tokio-rustls-comp", "tls-rustls-webpki-roots", "tls-rustls-insecure", "connection-manager", "script"] }
+redis = { version = "0.32", default-features = false, features = ["tokio-rustls-comp", "tls-rustls-webpki-roots", "tls-rustls-insecure", "script"] }
 
 # Networking, Compression & Request IDs
 ipnet = "2"

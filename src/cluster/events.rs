@@ -218,10 +218,17 @@ pub(crate) fn spawn_publisher_task(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(ev) = rx.recv().await {
-            if let ClusterEvent::CbOpen { ref id, timeout_ms } = ev {
-                let key = store.key("cb", id, "");
-                let ttl = Duration::from_millis(timeout_ms.max(1));
-                let _ = store.set_px(&key, Bytes::from_static(b"1"), ttl).await;
+            match ev {
+                ClusterEvent::CbOpen { ref id, timeout_ms } => {
+                    let key = store.key("cb", id, "");
+                    let ttl = Duration::from_millis(timeout_ms.max(1));
+                    let _ = store.set_px(&key, Bytes::from_static(b"1"), ttl).await;
+                }
+                ClusterEvent::CbClose { ref id } => {
+                    let key = store.key("cb", id, "");
+                    let _ = store.del(&key).await;
+                }
+                _ => {}
             }
             let envelope = EventEnvelope {
                 o: instance_id,

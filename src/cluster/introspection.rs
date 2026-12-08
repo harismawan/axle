@@ -126,6 +126,9 @@ impl ClusterIntrospectionCache {
             self.metrics.inc_cluster_fallback("introspection");
             return;
         }
+        let Some(write_guard) = self.store.try_acquire_detached_write() else {
+            return;
+        };
         let Some(encoded) = encode_value(active, claims) else {
             return;
         };
@@ -135,6 +138,7 @@ impl ClusterIntrospectionCache {
 
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(async move {
+                let _write_guard = write_guard;
                 if store.set_px(&redis_key, encoded, ttl).await.is_err() {
                     metrics.inc_cluster_fallback("introspection");
                 }

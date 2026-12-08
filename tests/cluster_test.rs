@@ -133,6 +133,8 @@ async fn store_roundtrip() {
         ttl > Duration::ZERO && ttl <= Duration::from_secs(10),
         "unexpected pttl: {ttl:?}"
     );
+    store.del(&key).await.expect("del");
+    assert_eq!(store.get(&key).await.expect("get after del"), None);
     assert!(store.is_available());
 
     // Verify Lua GCRA script round-trip
@@ -3613,4 +3615,187 @@ endpoints:
 
     let _ = sa.send(());
     let _ = sb.send(());
+}
+
+#[tokio::test]
+async fn rediss_insecure_connects_without_prior_crypto_init() {
+    use rustls::pki_types::PrivateKeyDer;
+
+    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+    let cert_der = cert.cert.der().clone();
+    let key_der = PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
+
+    // Explicitly supply the ring provider to the mock server without touching the process-global
+    // rustls default CryptoProvider, so RedisStore::new must install it itself.
+    #[allow(deprecated)]
+    let ring_provider = rustls::crypto::ring::default_provider();
+    let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(ring_provider))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            if let Ok(tls_stream) = acceptor.accept(stream).await {
+                let (r, mut w) = tokio::io::split(tls_stream);
+                let mut reader = BufReader::new(r);
+                while let Some(cmd) = read_resp_command(&mut reader).await {
+                    let reply: &[u8] = match cmd.as_str() {
+                        "PING" => b"+PONG\r\n",
+                        "GET" => b"$2\r\nok\r\n",
+                        _ => b"+OK\r\n",
+                    };
+                    if w.write_all(reply).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let cfg = ClusterRedisConfig {
+        url: format!("rediss://127.0.0.1:{}/#insecure", addr.port()),
+        key_prefix: unique_prefix(),
+        timeout: Duration::from_secs(2),
+        pool_size: 1,
+        ..Default::default()
+    };
+    let store = RedisStore::new(&cfg, Arc::new(Metrics::new())).expect("redis store");
+    assert!(
+        rustls::crypto::CryptoProvider::get_default().is_some(),
+        "RedisStore::new must install the rustls CryptoProvider before any Redis TLS use"
+    );
+    let val = store
+        .get("test-key")
+        .await
+        .expect("rediss://.../#insecure must succeed without prior rustls provider install");
+    assert_eq!(val, Some(Bytes::from_static(b"ok")));
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn breaker_close_deletes_open_marker() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+
+    let failing = Arc::new(AtomicBool::new(true));
+    let failing_clone = Arc::clone(&failing);
+    let upstream_url = spawn_mock_server(move |_req| {
+        let f = Arc::clone(&failing_clone);
+        async move {
+            if f.load(Ordering::SeqCst) {
+                Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from_static(br#"{"error":"down"}"#)))
+                    .unwrap()
+            } else {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+                    .unwrap()
+            }
+        }
+    })
+    .await;
+
+    let prefix = unique_prefix();
+    let yaml = breaker_gateway_yaml(&url, &prefix, &upstream_url, 2, "600ms");
+    let (gw_a, _ha, sa) = start_gateway_with_holder(&yaml).await;
+
+    let client = reqwest::Client::new();
+    for i in 0..2 {
+        let resp = client.get(format!("{gw_a}/v1/flaky")).send().await.unwrap();
+        assert_eq!(resp.status(), 502, "A trip request {i}");
+    }
+
+    // Locate the cb:{id} marker key in Redis and extend its TTL to 30s (simulating another pod
+    // that refreshed the open marker later than A).
+    let raw_client = redis::Client::open(url.as_str()).expect("raw redis client");
+    let mut conn = raw_client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("raw redis conn");
+    let pattern = format!("{prefix}cb:*");
+    let mut cb_key = None;
+    for _ in 0..40 {
+        let keys: Vec<String> = redis::cmd("KEYS")
+            .arg(&pattern)
+            .query_async(&mut conn)
+            .await
+            .expect("KEYS");
+        if let Some(k) = keys.into_iter().next() {
+            cb_key = Some(k);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let cb_key = cb_key.expect("CbOpen must write cb:{id} marker key to Redis");
+    let _: bool = redis::cmd("PEXPIRE")
+        .arg(&cb_key)
+        .arg(30_000)
+        .query_async(&mut conn)
+        .await
+        .expect("PEXPIRE");
+
+    // Upstream recovers; wait for A's 600ms open timeout to expire and close A via half-open probe.
+    failing.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(680)).await;
+    let probe = client
+        .get(format!("{gw_a}/v1/flaky"))
+        .send()
+        .await
+        .expect("A half-open probe");
+    assert_eq!(probe.status(), 200);
+
+    // CbClose must delete the cb:{id} marker from Redis even though its TTL was 30s.
+    let mut deleted = false;
+    for _ in 0..40 {
+        let pttl: i64 = redis::cmd("PTTL")
+            .arg(&cb_key)
+            .query_async(&mut conn)
+            .await
+            .expect("PTTL");
+        if pttl == -2 {
+            deleted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        deleted,
+        "CbClose must delete the Redis cb:{{id}} OPEN marker"
+    );
+
+    // A brand-new gateway C must not inherit an open breaker.
+    let (gw_c, hc, sc) = start_gateway_with_holder(&yaml).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let cb_c = Arc::clone(
+        hc.load().config.endpoints[0].backends[0]
+            .circuit_breaker
+            .as_ref()
+            .expect("C circuit breaker"),
+    );
+    assert!(
+        !cb_c.is_open(),
+        "new gateway C must not inherit open breaker after CbClose deleted the marker"
+    );
+    let resp_c = client
+        .get(format!("{gw_c}/v1/flaky"))
+        .send()
+        .await
+        .expect("C request");
+    assert_eq!(resp_c.status(), 200);
+
+    let _ = sa.send(());
+    let _ = sc.send(());
 }

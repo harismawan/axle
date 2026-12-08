@@ -10,7 +10,7 @@ use std::fmt;
 use std::future::Future;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{info, warn};
@@ -18,6 +18,9 @@ use tracing::{info, warn};
 const FAILURE_THRESHOLD: u32 = 3;
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+pub(crate) const MAX_IN_FLIGHT_DETACHED_WRITES: usize = 128;
+
+static INIT_CRYPTO: Once = Once::new();
 
 const GCRA_LUA: &str = r#"
 -- KEYS[1]=key ARGV: interval_us, tolerance_us, count, force(0|1)
@@ -166,9 +169,9 @@ impl AvailabilityTracker {
             state.backoff = INITIAL_BACKOFF;
             state.next_probe_at = None;
             state.probe_in_flight = false;
+            self.metrics.set_cluster_redis_up(true);
             (was_tripped, was_tripped || was_logged_down)
         };
-        self.metrics.set_cluster_redis_up(true);
         if should_log {
             info!("cluster Redis connection recovered; resuming shared state");
         }
@@ -182,16 +185,17 @@ impl AvailabilityTracker {
 
     fn record_failure_inner(&self, is_probe: bool) -> bool {
         let now = (self.clock)();
-        let (just_tripped, update_down, should_log) = {
+        let (just_tripped, should_log) = {
             let mut state = self.state.lock();
             if state.tripped {
                 if is_probe {
                     state.probe_in_flight = false;
                     state.backoff = state.backoff.saturating_mul(2).min(MAX_BACKOFF);
                     state.next_probe_at = Some(now + state.backoff);
-                    (false, true, false)
+                    self.metrics.set_cluster_redis_up(false);
+                    (false, false)
                 } else {
-                    (false, false, false)
+                    (false, false)
                 }
             } else {
                 state.consecutive_failures = state.consecutive_failures.saturating_add(1);
@@ -200,17 +204,15 @@ impl AvailabilityTracker {
                     state.backoff = INITIAL_BACKOFF;
                     state.next_probe_at = Some(now + state.backoff);
                     state.probe_in_flight = false;
+                    self.metrics.set_cluster_redis_up(false);
                     let log = !state.logged_down;
                     state.logged_down = true;
-                    (true, true, log)
+                    (true, log)
                 } else {
-                    (false, false, false)
+                    (false, false)
                 }
             }
         };
-        if update_down {
-            self.metrics.set_cluster_redis_up(false);
-        }
         if should_log {
             warn!(
                 failures = FAILURE_THRESHOLD,
@@ -260,6 +262,22 @@ impl PoolSlot {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StartupWarning {
+    PlaintextNonLoopback(String),
+    InsecureTls(String),
+}
+
+pub(crate) struct DetachedWriteGuard {
+    store: Arc<RedisStore>,
+}
+
+impl Drop for DetachedWriteGuard {
+    fn drop(&mut self) {
+        self.store.in_flight_writes.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Timeout-bounded, fallback-aware Redis client wrapper for cluster mode.
 pub struct RedisStore {
     client: redis::Client,
@@ -267,17 +285,29 @@ pub struct RedisStore {
     pool: Box<[PoolSlot]>,
     pool_epoch: AtomicU64,
     next_conn: AtomicUsize,
+    in_flight_writes: AtomicUsize,
     key_prefix: String,
     events_channel: String,
     timeout: Duration,
     gcra_script: redis::Script,
     tracker: AvailabilityTracker,
     metrics: Arc<Metrics>,
+    startup_warning: Option<StartupWarning>,
 }
 
 impl RedisStore {
-    /// Parse and configure a `RedisStore` without blocking startup on network I/O.
-    pub fn new(cfg: &ClusterRedisConfig, metrics: Arc<Metrics>) -> Result<Arc<Self>, ConfigError> {
+    /// Parse and configure a `RedisStore` without touching live metrics or emitting startup logs.
+    /// Call `activate()` once the surrounding configuration is committed.
+    pub(crate) fn prepare(
+        cfg: &ClusterRedisConfig,
+        metrics: Arc<Metrics>,
+    ) -> Result<Arc<Self>, ConfigError> {
+        // Install the rustls ring CryptoProvider once before any Redis TLS use (e.g. rediss://.../#insecure).
+        INIT_CRYPTO.call_once(|| {
+            #[allow(deprecated)]
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        });
+
         let trimmed = cfg.url.trim();
         let mut conn_info = trimmed.into_connection_info().map_err(|_| {
             ConfigError::Compile(format!(
@@ -293,14 +323,15 @@ impl RedisStore {
             conn_info.redis.password = Some(password.clone());
         }
 
-        if let ConnectionAddr::Tcp(ref host, _) = conn_info.addr {
-            if !is_loopback_host(host) {
-                warn!(
-                    url = %redact_url_userinfo(&cfg.url),
-                    "cluster.redis.url uses plaintext redis:// to a non-loopback host; consider rediss:// in production"
-                );
-            }
-        }
+        let startup_warning = match conn_info.addr {
+            ConnectionAddr::Tcp(ref host, _) if !is_loopback_host(host) => Some(
+                StartupWarning::PlaintextNonLoopback(redact_url_userinfo(&cfg.url).into_owned()),
+            ),
+            ConnectionAddr::TcpTls { insecure: true, .. } => Some(StartupWarning::InsecureTls(
+                redact_url_userinfo(&cfg.url).into_owned(),
+            )),
+            _ => None,
+        };
 
         let client = redis::Client::open(conn_info).map_err(|_| {
             ConfigError::Compile(format!(
@@ -308,8 +339,6 @@ impl RedisStore {
                 redact_url_userinfo(&cfg.url)
             ))
         })?;
-
-        metrics.set_cluster_redis_up(false);
 
         let pool_size = cfg.pool_size.max(1);
         let pool = (0..pool_size)
@@ -330,13 +359,66 @@ impl RedisStore {
             pool,
             pool_epoch: AtomicU64::new(0),
             next_conn: AtomicUsize::new(0),
+            in_flight_writes: AtomicUsize::new(0),
             key_prefix: cfg.key_prefix.clone(),
             events_channel,
             timeout: cfg.timeout,
             gcra_script: redis::Script::new(GCRA_LUA),
             tracker,
             metrics,
+            startup_warning,
         }))
+    }
+
+    /// Commit a prepared `RedisStore`: reset `axle_cluster_redis_up` to `0` until the first
+    /// successful Redis command and emit any security warnings for the configured URI.
+    pub(crate) fn activate(&self) {
+        self.metrics.set_cluster_redis_up(false);
+        match &self.startup_warning {
+            Some(StartupWarning::PlaintextNonLoopback(url)) => {
+                warn!(
+                    url = %url,
+                    "cluster.redis.url uses plaintext redis:// to a non-loopback host; consider rediss:// in production"
+                );
+            }
+            Some(StartupWarning::InsecureTls(url)) => {
+                warn!(
+                    url = %url,
+                    "cluster.redis.url disables TLS certificate verification (#insecure); do not use in production"
+                );
+            }
+            None => {}
+        }
+    }
+
+    /// Parse and configure a `RedisStore` without blocking startup on network I/O.
+    pub fn new(cfg: &ClusterRedisConfig, metrics: Arc<Metrics>) -> Result<Arc<Self>, ConfigError> {
+        let store = Self::prepare(cfg, metrics)?;
+        store.activate();
+        Ok(store)
+    }
+
+    /// Reserve one bounded in-flight detached L2 write slot, returning `None` when saturated.
+    pub(crate) fn try_acquire_detached_write(self: &Arc<Self>) -> Option<DetachedWriteGuard> {
+        let mut cur = self.in_flight_writes.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_IN_FLIGHT_DETACHED_WRITES {
+                return None;
+            }
+            match self.in_flight_writes.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(DetachedWriteGuard {
+                        store: Arc::clone(self),
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     /// Build a Redis key with a cluster-safe hash tag around `id`:
@@ -590,6 +672,18 @@ impl RedisStore {
         .await
     }
 
+    /// Delete `key` from Redis (best-effort; succeeds whether or not the key existed).
+    pub async fn del(&self, key: &str) -> Result<(), Unavailable> {
+        let key = key.to_string();
+        self.run_op("del", |mut conn| async move {
+            redis::cmd("DEL")
+                .arg(key)
+                .query_async::<()>(&mut conn)
+                .await
+        })
+        .await
+    }
+
     /// Return the remaining TTL of `key`, or `Ok(None)` if the key does not exist or has no expiry.
     pub async fn pttl(&self, key: &str) -> Result<Option<Duration>, Unavailable> {
         let key = key.to_string();
@@ -818,5 +912,138 @@ mod tests {
             .expect("2s probe must be allowed after 1s probe failed");
         probe2.record_success();
         assert!(tracker.is_available());
+    }
+
+    #[test]
+    fn startup_warning_detects_plaintext_non_loopback_and_insecure_tls() {
+        let metrics = Arc::new(Metrics::new());
+
+        let loopback = RedisStore::prepare(
+            &ClusterRedisConfig {
+                url: "redis://127.0.0.1:6379".into(),
+                ..Default::default()
+            },
+            Arc::clone(&metrics),
+        )
+        .unwrap();
+        assert_eq!(loopback.startup_warning, None);
+
+        let verified_tls = RedisStore::prepare(
+            &ClusterRedisConfig {
+                url: "rediss://redis.internal:6379".into(),
+                ..Default::default()
+            },
+            Arc::clone(&metrics),
+        )
+        .unwrap();
+        assert_eq!(verified_tls.startup_warning, None);
+
+        let plaintext = RedisStore::prepare(
+            &ClusterRedisConfig {
+                url: "redis://user:s3cret@redis.internal:6379".into(),
+                ..Default::default()
+            },
+            Arc::clone(&metrics),
+        )
+        .unwrap();
+        assert_eq!(
+            plaintext.startup_warning,
+            Some(StartupWarning::PlaintextNonLoopback(
+                "redis://[REDACTED]@redis.internal:6379".into()
+            ))
+        );
+
+        let insecure = RedisStore::prepare(
+            &ClusterRedisConfig {
+                url: "rediss://user:s3cret@redis.internal:6379/#insecure".into(),
+                ..Default::default()
+            },
+            Arc::clone(&metrics),
+        )
+        .unwrap();
+        assert_eq!(
+            insecure.startup_warning,
+            Some(StartupWarning::InsecureTls(
+                "rediss://[REDACTED]@redis.internal:6379/#insecure".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn tracker_redis_up_metric_stays_consistent_with_tripped_state() {
+        use std::sync::Barrier;
+
+        let metrics = Arc::new(Metrics::new());
+        let tracker = Arc::new(AvailabilityTracker::new(Arc::clone(&metrics)));
+        tracker.record_success();
+        assert!(metrics.is_cluster_redis_up());
+
+        // Hammer concurrent record_success and 3x record_failure across threads.
+        // Because set_cluster_redis_up runs inside the tracker mutex, once all threads
+        // complete a round the gauge must always agree with tracker.is_available().
+        for _ in 0..200 {
+            let barrier = Arc::new(Barrier::new(4));
+            let mut handles = Vec::new();
+            for i in 0..4 {
+                let t = Arc::clone(&tracker);
+                let b = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    if i == 0 {
+                        t.record_success();
+                    } else {
+                        t.record_failure();
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+            assert_eq!(
+                metrics.is_cluster_redis_up(),
+                tracker.is_available(),
+                "axle_cluster_redis_up must never disagree with tracker tripped state"
+            );
+            // Reset to known-good for next round
+            tracker.record_success();
+            assert!(metrics.is_cluster_redis_up());
+            assert!(tracker.is_available());
+        }
+    }
+
+    #[test]
+    fn detached_write_cap_bounds_concurrent_tasks() {
+        let store = RedisStore::new(
+            &ClusterRedisConfig {
+                url: "redis://127.0.0.1:6379".into(),
+                ..Default::default()
+            },
+            Arc::new(Metrics::new()),
+        )
+        .unwrap();
+
+        let mut guards = Vec::with_capacity(MAX_IN_FLIGHT_DETACHED_WRITES);
+        for i in 0..MAX_IN_FLIGHT_DETACHED_WRITES {
+            guards.push(
+                store
+                    .try_acquire_detached_write()
+                    .unwrap_or_else(|| panic!("slot {i} should be acquired")),
+            );
+        }
+        assert!(
+            store.try_acquire_detached_write().is_none(),
+            "acquiring past MAX_IN_FLIGHT_DETACHED_WRITES must fail"
+        );
+
+        // Dropping one guard releases a slot cleanly.
+        guards.pop();
+        let reused = store
+            .try_acquire_detached_write()
+            .expect("slot must reopen after guard drop");
+        assert!(store.try_acquire_detached_write().is_none());
+
+        drop(reused);
+        drop(guards);
+        assert_eq!(store.in_flight_writes.load(Ordering::Acquire), 0);
     }
 }
