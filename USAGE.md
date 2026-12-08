@@ -1200,7 +1200,7 @@ Every rate-limit rule (`global` or per-endpoint) derives a stable scope hash fro
 #### Circuit Breaker Propagation
 
 - When a pod's backend circuit breaker transitions `Closed -> Open`, it sets a Redis OPEN marker (`<key_prefix>cb:{<id>}`) with `PX = timeout` and publishes a `cb_open` event with relative `timeout_ms` on `<key_prefix>events`. Receiving pods force their matching local breaker open for that duration.
-- When a half-open probe succeeds and closes the breaker, the pod publishes `cb_close`; receiving pods that are open for the same backend close early.
+- When a half-open probe succeeds and closes the breaker, the pod publishes `cb_close`; receiving pods that are open for the same backend close early. Publishing `cb_close` also deletes the Redis `<key_prefix>cb:{<id>}` OPEN marker so newly started pods do not inherit a stale open state.
 - Newly started pods (or pods registering a breaker after reload) check `PTTL` on the OPEN marker once and inherit any remaining open duration rather than starting fresh against a known-dead backend.
 - Each pod still executes its own half-open probe when its open timer expires (at most `N` probes per timeout window across `N` pods).
 
