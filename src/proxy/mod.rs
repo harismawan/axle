@@ -17,6 +17,7 @@ use crate::middleware::compression::{ensure_vary_accept_encoding, CompiledCompre
 use crate::middleware::health::{
     spawn_dns_discovery_task, spawn_health_check_task, BackgroundTaskGuard,
 };
+use crate::middleware::rate_limit::EffectiveRateLimiter;
 use crate::proxy::aggregate::execute_aggregate;
 use crate::proxy::client::{
     is_forwarding_header, is_hop_by_hop_header, parse_connection_headers, UpstreamClient,
@@ -919,7 +920,11 @@ async fn dispatch_request(
         None => {
             // Apply global rate limit on unmatched routes to protect against 404 floods
             if let Some(rl) = &state.config.global_rate_limit {
-                if !rl.check(client_ip) {
+                let allowed = match rl {
+                    EffectiveRateLimiter::Local(l) => l.check(client_ip),
+                    EffectiveRateLimiter::Cluster(c) => c.check(client_ip).await,
+                };
+                if !allowed {
                     state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
                     return (
                         error_json(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded"),
@@ -967,7 +972,11 @@ async fn dispatch_request(
 
     // 3. Effective rate limit (endpoint override, inherited global, or None if disabled)
     if let Some(rl) = &endpoint.rate_limit {
-        if !rl.check(client_ip) {
+        let allowed = match rl {
+            EffectiveRateLimiter::Local(l) => l.check(client_ip),
+            EffectiveRateLimiter::Cluster(c) => c.check(client_ip).await,
+        };
+        if !allowed {
             state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
             return (
                 error_json(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded"),

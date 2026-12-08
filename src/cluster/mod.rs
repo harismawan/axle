@@ -1,7 +1,9 @@
 pub mod ids;
+pub mod rate_limit;
 pub mod store;
 
 pub use ids::id_hash;
+pub use rate_limit::ClusterRateLimiter;
 pub use store::{GcraReply, RedisStore, Unavailable};
 
 use crate::config::{ClusterConfig, ConfigError};
@@ -24,6 +26,7 @@ const MIN_BACKOFF_SLEEP: Duration = Duration::from_millis(10);
 pub struct ClusterHandle {
     pub cfg: ClusterConfig,
     pub store: Arc<RedisStore>,
+    pub metrics: Arc<Metrics>,
     pub instance_id: u64,
     bg_tasks: Mutex<BackgroundTaskGuard>,
 }
@@ -31,7 +34,7 @@ pub struct ClusterHandle {
 impl ClusterHandle {
     /// Construct the cluster store and start background connectivity tracking without blocking startup.
     pub fn start(cfg: &ClusterConfig, metrics: Arc<Metrics>) -> Result<Arc<Self>, ConfigError> {
-        let store = RedisStore::new(&cfg.redis, metrics)?;
+        let store = RedisStore::new(&cfg.redis, Arc::clone(&metrics))?;
         let raw_id = Uuid::new_v4().as_u128() as u64;
         let instance_id = if raw_id == 0 { 1 } else { raw_id };
 
@@ -43,6 +46,7 @@ impl ClusterHandle {
         Ok(Arc::new(Self {
             cfg: cfg.clone(),
             store,
+            metrics,
             instance_id,
             bg_tasks: Mutex::new(guard),
         }))

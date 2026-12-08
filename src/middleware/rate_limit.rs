@@ -1,7 +1,9 @@
+use crate::cluster::ClusterRateLimiter;
 use crate::config::{RateLimitConfig, RateLimitStrategy};
 use dashmap::DashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MAX_IP_BUCKETS: usize = 100_000;
@@ -118,6 +120,24 @@ impl AtomicGcraBucket {
 }
 
 pub struct RateLimiter(RateLimiterInner);
+
+/// Active rate limiter for a route or global scope.
+/// Call sites match on this enum so the local path remains synchronous with zero async overhead.
+#[derive(Clone)]
+pub enum EffectiveRateLimiter {
+    Local(Arc<RateLimiter>),
+    Cluster(Arc<ClusterRateLimiter>),
+}
+
+impl EffectiveRateLimiter {
+    #[inline]
+    pub fn local(&self) -> &Arc<RateLimiter> {
+        match self {
+            Self::Local(l) => l,
+            Self::Cluster(c) => c.local(),
+        }
+    }
+}
 
 enum RateLimiterInner {
     Global(AtomicGcraBucket),

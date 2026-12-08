@@ -4,7 +4,7 @@ use super::{
     IntrospectionAuthConfig, IntrospectionClientAuth, OutlierDetectionConfig, OutputEncoding,
     RateLimitConfig, RateLimitStrategy, ServerConfig, TracingConfig,
 };
-use crate::cluster::ClusterHandle;
+use crate::cluster::{rate_limit as cluster_rate_limit, ClusterHandle, ClusterRateLimiter};
 use crate::metrics::{BackendMetrics, EndpointMetrics, Metrics};
 use crate::middleware::auth::{CompiledAuth, CompiledAuthorization, IntrospectionCache, JwksCache};
 use crate::middleware::cache::{GlobalCacheBudget, ResponseCache};
@@ -12,7 +12,7 @@ use crate::middleware::circuit_breaker::CircuitBreaker;
 use crate::middleware::compression::CompiledCompression;
 use crate::middleware::cors::CompiledCors;
 use crate::middleware::health::{HostHealthPool, HostSlot};
-use crate::middleware::rate_limit::RateLimiter;
+use crate::middleware::rate_limit::{EffectiveRateLimiter, RateLimiter};
 use crate::middleware::trusted_proxy::TrustedProxies;
 use crate::proxy::client::{build_custom_upstream_client, UpstreamClient};
 use http::header::{HeaderName, HeaderValue};
@@ -807,7 +807,7 @@ pub struct CompiledEndpoint {
     pub input_query_strings: QueryFilter,
     pub response_headers: Vec<(HeaderName, HeaderValue)>,
     pub cache: Option<Arc<ResponseCache>>,
-    pub rate_limit: Option<Arc<RateLimiter>>,
+    pub rate_limit: Option<EffectiveRateLimiter>,
     pub auth: Option<Arc<CompiledAuth>>,
     pub authorization: Option<CompiledAuthorization>,
     pub backends: Vec<CompiledBackend>,
@@ -862,13 +862,12 @@ struct GlobalDefaults<'a> {
     compression: Option<&'a CompiledCompression>,
     compression_cfg: Option<&'a CompressionConfig>,
     cors: Option<&'a Arc<CompiledCors>>,
-    rate_limit: Option<&'a Arc<RateLimiter>>,
+    rate_limit: Option<&'a EffectiveRateLimiter>,
     auth: Option<&'a Arc<CompiledAuth>>,
     auth_cfg: Option<&'a AuthConfig>,
     input_headers: &'a [String],
     input_query_strings: &'a [String],
     response_headers: &'a HashMap<String, String>,
-    #[allow(dead_code)]
     cluster: Option<&'a Arc<ClusterHandle>>,
 }
 
@@ -1354,7 +1353,13 @@ impl CompiledEndpoint {
                 next_state
                     .endpoint_rate_limits
                     .insert(ep_id.clone(), (fp, Arc::clone(&limiter)));
-                Some(limiter)
+                Some(wrap_rate_limit(
+                    limiter,
+                    defaults.cluster,
+                    &method,
+                    Some(&cfg.path),
+                    rl,
+                ))
             }
             None => defaults.rate_limit.cloned(),
         };
@@ -1554,6 +1559,25 @@ fn get_or_create_introspection_cache(
     cache
 }
 
+fn wrap_rate_limit(
+    local: Arc<RateLimiter>,
+    cluster: Option<&Arc<ClusterHandle>>,
+    method: &str,
+    path: Option<&str>,
+    cfg: &RateLimitConfig,
+) -> EffectiveRateLimiter {
+    if let Some(handle) = cluster {
+        if handle.cfg.rate_limit.enabled {
+            let mode = cfg.cluster_mode.unwrap_or(handle.cfg.rate_limit.mode);
+            let scope_id = cluster_rate_limit::scope_id(method, path, cfg);
+            return EffectiveRateLimiter::Cluster(ClusterRateLimiter::new(
+                local, handle, scope_id, cfg, mode,
+            ));
+        }
+    }
+    EffectiveRateLimiter::Local(local)
+}
+
 pub struct CompiledGateway {
     pub name: String,
     pub server: ServerConfig,
@@ -1565,7 +1589,7 @@ pub struct CompiledGateway {
     pub compression: Option<CompiledCompression>,
     pub request_id_header: HeaderName,
     pub cors: Option<Arc<CompiledCors>>,
-    pub global_rate_limit: Option<Arc<RateLimiter>>,
+    pub global_rate_limit: Option<EffectiveRateLimiter>,
     pub endpoints: Vec<Arc<CompiledEndpoint>>,
     pub reload_state: ReloadStateRegistry,
 }
@@ -1616,7 +1640,7 @@ impl CompiledGateway {
                     }
                 };
                 next_state.global_rate_limit = Some((fp, Arc::clone(&limiter)));
-                Some(limiter)
+                Some(wrap_rate_limit(limiter, cluster, "", None, rl))
             }
             _ => None,
         };

@@ -612,3 +612,383 @@ async fn non_io_error_evicts_slot_and_recovers() {
 
     let _ = server.await;
 }
+
+#[tokio::test]
+async fn exact_global_limit_is_cluster_wide() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+
+    let upstream_url = spawn_mock_server(|_req| async move {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+            .unwrap()
+    })
+    .await;
+
+    let prefix = unique_prefix();
+    let yaml = format!(
+        r#"
+version: 1
+name: cluster-rl-global-test
+server:
+  listen: "127.0.0.1:0"
+cluster:
+  enabled: true
+  redis:
+    url: "{url}"
+    key_prefix: "{prefix}"
+    timeout: "500ms"
+  rate_limit:
+    enabled: true
+    mode: exact
+rate_limit:
+  per_second: 1
+  burst: 5
+  strategy: global
+endpoints:
+  - path: "/v1/data"
+    method: "GET"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/data"
+"#
+    );
+
+    let (gw1, _h1, s1) = start_gateway_with_holder(&yaml).await;
+    let (gw2, _h2, s2) = start_gateway_with_holder(&yaml).await;
+
+    let client = reqwest::Client::new();
+    let start = std::time::Instant::now();
+    let mut ok_count = 0usize;
+    let mut limited_count = 0usize;
+
+    for i in 0..10 {
+        let base = if i % 2 == 0 { &gw1 } else { &gw2 };
+        let resp = client
+            .get(format!("{base}/v1/data"))
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("request {i} failed: {e}"));
+        match resp.status().as_u16() {
+            200 => ok_count += 1,
+            429 => limited_count += 1,
+            other => panic!("unexpected status {other} on request {i}"),
+        }
+    }
+
+    assert!(
+        start.elapsed() < Duration::from_millis(500),
+        "10 requests took {:?}, expected well under 1s refill interval",
+        start.elapsed()
+    );
+    assert_eq!(
+        ok_count, 5,
+        "expected exactly 5 admitted across both gateways"
+    );
+    assert_eq!(
+        limited_count, 5,
+        "expected exactly 5 rate-limited across both gateways"
+    );
+
+    let _ = s1.send(());
+    let _ = s2.send(());
+}
+
+#[tokio::test]
+async fn exact_ip_limit_is_per_ip_cluster_wide() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+
+    let upstream_url = spawn_mock_server(|_req| async move {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+            .unwrap()
+    })
+    .await;
+
+    let prefix = unique_prefix();
+    let yaml = format!(
+        r#"
+version: 1
+name: cluster-rl-ip-test
+server:
+  listen: "127.0.0.1:0"
+  trusted_proxies: ["127.0.0.1/32"]
+cluster:
+  enabled: true
+  redis:
+    url: "{url}"
+    key_prefix: "{prefix}"
+    timeout: "500ms"
+  rate_limit:
+    enabled: true
+    mode: exact
+endpoints:
+  - path: "/v1/ip"
+    method: "GET"
+    rate_limit:
+      per_second: 1
+      burst: 3
+      strategy: ip
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/ip"
+"#
+    );
+
+    let (gw1, _h1, s1) = start_gateway_with_holder(&yaml).await;
+    let (gw2, _h2, s2) = start_gateway_with_holder(&yaml).await;
+
+    let client = reqwest::Client::new();
+    let ip_a = "198.51.100.10";
+    let ip_b = "198.51.100.20";
+
+    // IP A gets 3 x 200 across both gateways, then 429 on both
+    for (i, base) in [&gw1, &gw2, &gw1].iter().enumerate() {
+        let resp = client
+            .get(format!("{base}/v1/ip"))
+            .header("X-Forwarded-For", ip_a)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "IP A request {i} should be admitted");
+    }
+
+    for (i, base) in [&gw2, &gw1].iter().enumerate() {
+        let resp = client
+            .get(format!("{base}/v1/ip"))
+            .header("X-Forwarded-For", ip_a)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            429,
+            "IP A post-burst request {i} should be rate limited"
+        );
+    }
+
+    // IP B is independent and still gets 200 on both gateways
+    for (i, base) in [&gw1, &gw2].iter().enumerate() {
+        let resp = client
+            .get(format!("{base}/v1/ip"))
+            .header("X-Forwarded-For", ip_b)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "IP B request {i} should be admitted");
+    }
+
+    let _ = s1.send(());
+    let _ = s2.send(());
+}
+
+#[tokio::test]
+async fn endpoint_without_cluster_rate_limit_stays_local() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+
+    let upstream_url = spawn_mock_server(|_req| async move {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+            .unwrap()
+    })
+    .await;
+
+    let prefix = unique_prefix();
+    let yaml = format!(
+        r#"
+version: 1
+name: cluster-rl-disabled-test
+server:
+  listen: "127.0.0.1:0"
+cluster:
+  enabled: true
+  redis:
+    url: "{url}"
+    key_prefix: "{prefix}"
+    timeout: "500ms"
+  rate_limit:
+    enabled: false
+endpoints:
+  - path: "/v1/local"
+    method: "GET"
+    rate_limit:
+      per_second: 0.1
+      burst: 2
+      strategy: global
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/local"
+"#
+    );
+
+    let (gw1, _h1, s1) = start_gateway_with_holder(&yaml).await;
+    let (gw2, _h2, s2) = start_gateway_with_holder(&yaml).await;
+
+    let client = reqwest::Client::new();
+    let mut total_ok = 0usize;
+
+    for (name, base) in [("gw1", &gw1), ("gw2", &gw2)] {
+        for i in 0..2 {
+            let resp = client.get(format!("{base}/v1/local")).send().await.unwrap();
+            assert_eq!(resp.status(), 200, "{name} request {i} should be admitted");
+            total_ok += 1;
+        }
+        let resp = client.get(format!("{base}/v1/local")).send().await.unwrap();
+        assert_eq!(resp.status(), 429, "{name} 3rd request should be limited");
+    }
+
+    assert_eq!(total_ok, 4, "each gateway should admit 2 locally (4 total)");
+
+    let _ = s1.send(());
+    let _ = s2.send(());
+}
+
+#[tokio::test]
+async fn exact_redis_down_adds_bounded_latency() {
+    let upstream_url = spawn_mock_server(|_req| async move {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+            .unwrap()
+    })
+    .await;
+
+    let base_yaml = format!(
+        r#"
+version: 1
+name: rl-baseline-test
+server:
+  listen: "127.0.0.1:0"
+  timeout: "2s"
+rate_limit:
+  per_second: 1000
+  burst: 1000
+  strategy: global
+endpoints:
+  - path: "/v1/ping"
+    method: "GET"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/ping"
+"#
+    );
+
+    let cluster_yaml = format!(
+        r#"
+version: 1
+name: rl-cluster-down-test
+server:
+  listen: "127.0.0.1:0"
+  timeout: "2s"
+cluster:
+  enabled: true
+  redis:
+    url: "redis://127.0.0.1:1"
+    timeout: "50ms"
+  rate_limit:
+    enabled: true
+    mode: exact
+rate_limit:
+  per_second: 1000
+  burst: 1000
+  strategy: global
+endpoints:
+  - path: "/v1/ping"
+    method: "GET"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/ping"
+"#
+    );
+
+    let (base_gw, _hb, sb) = start_gateway_with_holder(&base_yaml).await;
+    let (cluster_gw, _hc, sc) = start_gateway_with_holder(&cluster_yaml).await;
+
+    let client = reqwest::Client::new();
+
+    // Measure baseline latency on identical gateway without cluster block
+    let mut base_latencies = Vec::with_capacity(20);
+    for i in 0..20 {
+        let t0 = std::time::Instant::now();
+        let resp = client
+            .get(format!("{base_gw}/v1/ping"))
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("baseline request {i} failed: {e}"));
+        assert_eq!(resp.status(), 200, "baseline request {i}");
+        base_latencies.push(t0.elapsed());
+    }
+    base_latencies.sort_unstable();
+    let baseline_median = base_latencies[base_latencies.len() / 2];
+
+    // Send 20 sequential requests against cluster gateway with Redis down
+    let mut cluster_latencies = Vec::with_capacity(20);
+    for i in 0..20 {
+        let t0 = std::time::Instant::now();
+        let resp = client
+            .get(format!("{cluster_gw}/v1/ping"))
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("cluster request {i} failed: {e}"));
+        assert_eq!(
+            resp.status(),
+            200,
+            "cluster fallback request {i} must return 200"
+        );
+        cluster_latencies.push(t0.elapsed());
+    }
+
+    let max_allowed = baseline_median + Duration::from_millis(40);
+    for (idx, lat) in cluster_latencies.iter().enumerate().skip(3) {
+        assert!(
+            *lat <= max_allowed,
+            "request {idx} took {lat:?}, exceeding baseline median ({baseline_median:?}) + 40ms ({max_allowed:?})"
+        );
+    }
+
+    let metrics_text = client
+        .get(format!("{cluster_gw}/__metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    assert!(
+        metrics_text.contains("axle_cluster_redis_up 0\n"),
+        "expected axle_cluster_redis_up 0 in metrics:\n{metrics_text}"
+    );
+
+    let fallback_line = metrics_text
+        .lines()
+        .find(|line| line.starts_with("axle_cluster_fallback_total{component=\"rate_limit\"} "))
+        .unwrap_or_else(|| {
+            panic!("expected axle_cluster_fallback_total{{component=\"rate_limit\"}} in metrics:\n{metrics_text}")
+        });
+    let fallback_count: u64 = fallback_line
+        .rsplit(' ')
+        .next()
+        .unwrap()
+        .parse()
+        .expect("numeric fallback counter");
+    assert!(
+        fallback_count > 0,
+        "expected non-zero rate_limit fallback counter, got {fallback_count}"
+    );
+
+    let _ = sb.send(());
+    let _ = sc.send(());
+}
