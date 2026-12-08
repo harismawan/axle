@@ -3231,3 +3231,386 @@ async fn breaker_ids_differ_across_configs() {
     let _ = sa.send(());
     let _ = sb.send(());
 }
+
+#[tokio::test]
+async fn outlier_ejection_propagates() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+
+    let bad_hits = Arc::new(AtomicUsize::new(0));
+    let bad_hits_c = Arc::clone(&bad_hits);
+    let host_bad = spawn_mock_server(move |_req| {
+        let hits = Arc::clone(&bad_hits_c);
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(br#"{"error":"bad"}"#)))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let good_hits = Arc::new(AtomicUsize::new(0));
+    let good_hits_c = Arc::clone(&good_hits);
+    let host_good = spawn_mock_server(move |_req| {
+        let hits = Arc::clone(&good_hits_c);
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let prefix = unique_prefix();
+    let yaml = format!(
+        r#"
+version: 1
+name: cluster-outlier-test
+server:
+  listen: "127.0.0.1:0"
+  timeout: "5s"
+cluster:
+  enabled: true
+  redis:
+    url: "{url}"
+    key_prefix: "{prefix}"
+    timeout: "500ms"
+  health:
+    enabled: true
+    max_remote_ejection_percent: 50
+endpoints:
+  - path: "/v1/items"
+    method: "GET"
+    backends:
+      - hosts: ["{host_bad}", "{host_good}"]
+        url_pattern: "/items"
+        outlier_detection:
+          consecutive_failures: 2
+          base_ejection_time: "10s"
+          max_ejection_time: "30s"
+"#
+    );
+
+    let (gw_a, ha, sa) = start_gateway_with_holder(&yaml).await;
+    let (gw_b, hb, sb) = start_gateway_with_holder(&yaml).await;
+
+    // Allow B's subscriber task to connect and subscribe before A ejects host_bad.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let client = reqwest::Client::new();
+    // 4 requests across 2 round-robin hosts hit host_bad twice, triggering local ejection on A.
+    for i in 0..4 {
+        let resp = client
+            .get(format!("{gw_a}/v1/items"))
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("A request {i} failed: {e}"));
+        assert!(
+            resp.status() == 200 || resp.status() == 502,
+            "unexpected status {} on A request {i}",
+            resp.status()
+        );
+    }
+
+    let pool_a = Arc::clone(
+        ha.load().config.endpoints[0].backends[0]
+            .health_pool
+            .as_ref()
+            .expect("A health pool"),
+    );
+    let bad_slot_a = pool_a
+        .hosts
+        .load()
+        .iter()
+        .find(|s| s.host == host_bad)
+        .cloned()
+        .expect("bad slot on A");
+    assert!(
+        !bad_slot_a.is_available(pool_a.now_ms()),
+        "gateway A must have ejected host_bad after 2 consecutive failures"
+    );
+
+    // Wait up to 500ms for B to receive HostEject and mark host_bad unavailable.
+    let pool_b = Arc::clone(
+        hb.load().config.endpoints[0].backends[0]
+            .health_pool
+            .as_ref()
+            .expect("B health pool"),
+    );
+    let bad_slot_b = pool_b
+        .hosts
+        .load()
+        .iter()
+        .find(|s| s.host == host_bad)
+        .cloned()
+        .expect("bad slot on B");
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    while bad_slot_b.is_available(pool_b.now_ms()) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !bad_slot_b.is_available(pool_b.now_ms()),
+        "gateway B must mark host_bad unavailable within 500ms after gateway A ejects it"
+    );
+
+    let bad_before = bad_hits.load(Ordering::SeqCst);
+    let good_before = good_hits.load(Ordering::SeqCst);
+
+    for i in 0..10 {
+        let resp = client
+            .get(format!("{gw_b}/v1/items"))
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("B request {i} failed: {e}"));
+        assert_eq!(
+            resp.status(),
+            200,
+            "B request {i} must succeed via host_good"
+        );
+    }
+
+    assert_eq!(
+        bad_hits.load(Ordering::SeqCst) - bad_before,
+        0,
+        "gateway B must not route any of the 10 requests to ejected host_bad"
+    );
+    assert_eq!(
+        good_hits.load(Ordering::SeqCst) - good_before,
+        10,
+        "gateway B must route all 10 requests to host_good"
+    );
+
+    let _ = sa.send(());
+    let _ = sb.send(());
+}
+
+#[tokio::test]
+async fn active_down_and_up_propagate() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+
+    let host1_health_ok = Arc::new(AtomicBool::new(true));
+    let host1_health_ok_c = Arc::clone(&host1_health_ok);
+    let host1_data_hits = Arc::new(AtomicUsize::new(0));
+    let host1_data_hits_c = Arc::clone(&host1_data_hits);
+    let host1 = spawn_mock_server(move |req| {
+        let ok = Arc::clone(&host1_health_ok_c);
+        let hits = Arc::clone(&host1_data_hits_c);
+        async move {
+            if req.uri().path() == "/health" {
+                let status = if ok.load(Ordering::SeqCst) {
+                    StatusCode::OK
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                };
+                Response::builder()
+                    .status(status)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap()
+            } else {
+                hits.fetch_add(1, Ordering::SeqCst);
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from_static(br#"{"host":1}"#)))
+                    .unwrap()
+            }
+        }
+    })
+    .await;
+
+    let host2_data_hits = Arc::new(AtomicUsize::new(0));
+    let host2_data_hits_c = Arc::clone(&host2_data_hits);
+    let host2 = spawn_mock_server(move |req| {
+        let hits = Arc::clone(&host2_data_hits_c);
+        async move {
+            if req.uri().path() == "/health" {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap()
+            } else {
+                hits.fetch_add(1, Ordering::SeqCst);
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from_static(br#"{"host":2}"#)))
+                    .unwrap()
+            }
+        }
+    })
+    .await;
+
+    let prefix = unique_prefix();
+    // Gateway A runs active health checks; Gateway B has no health_check and only outlier_detection
+    // with consecutive_failures: 1000 so B has a registered health pool and never ejects locally.
+    let yaml_a = format!(
+        r#"
+version: 1
+name: cluster-active-health-a
+server:
+  listen: "127.0.0.1:0"
+  timeout: "5s"
+cluster:
+  enabled: true
+  redis:
+    url: "{url}"
+    key_prefix: "{prefix}"
+    timeout: "500ms"
+  health:
+    enabled: true
+    max_remote_ejection_percent: 50
+endpoints:
+  - path: "/v1/data"
+    method: "GET"
+    backends:
+      - hosts: ["{host1}", "{host2}"]
+        url_pattern: "/data"
+        health_check:
+          path: "/health"
+          interval: "80ms"
+          timeout: "200ms"
+          unhealthy_threshold: 2
+          healthy_threshold: 2
+          expected_status: 200
+"#
+    );
+
+    let yaml_b = format!(
+        r#"
+version: 1
+name: cluster-active-health-b
+server:
+  listen: "127.0.0.1:0"
+  timeout: "5s"
+cluster:
+  enabled: true
+  redis:
+    url: "{url}"
+    key_prefix: "{prefix}"
+    timeout: "500ms"
+  health:
+    enabled: true
+    max_remote_ejection_percent: 50
+endpoints:
+  - path: "/v1/data"
+    method: "GET"
+    backends:
+      - hosts: ["{host1}", "{host2}"]
+        url_pattern: "/data"
+        outlier_detection:
+          consecutive_failures: 1000
+          base_ejection_time: "10s"
+          max_ejection_time: "30s"
+"#
+    );
+
+    let (_gw_a, _ha, sa) = start_gateway_with_holder(&yaml_a).await;
+    let (gw_b, hb, sb) = start_gateway_with_holder(&yaml_b).await;
+
+    // Allow B's subscriber to connect before driving host1's health endpoint down.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let pool_b = Arc::clone(
+        hb.load().config.endpoints[0].backends[0]
+            .health_pool
+            .as_ref()
+            .expect("B health pool"),
+    );
+    let slot1_b = pool_b
+        .hosts
+        .load()
+        .iter()
+        .find(|s| s.host == host1)
+        .cloned()
+        .expect("host1 slot on B");
+
+    // Drive host1 health endpoint to fail -> A marks it DOWN and publishes HostDown -> B avoids it.
+    host1_health_ok.store(false, Ordering::SeqCst);
+    let down_deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while slot1_b.is_available(pool_b.now_ms()) && std::time::Instant::now() < down_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !slot1_b.is_available(pool_b.now_ms()),
+        "gateway B must mark host1 unavailable after gateway A marks it DOWN"
+    );
+
+    let client = reqwest::Client::new();
+    let h1_before_down = host1_data_hits.load(Ordering::SeqCst);
+    let h2_before_down = host2_data_hits.load(Ordering::SeqCst);
+    for i in 0..10 {
+        let resp = client
+            .get(format!("{gw_b}/v1/data"))
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("B down-phase request {i} failed: {e}"));
+        assert_eq!(resp.status(), 200);
+    }
+    assert_eq!(
+        host1_data_hits.load(Ordering::SeqCst) - h1_before_down,
+        0,
+        "gateway B must avoid host1 while A reports it DOWN"
+    );
+    assert_eq!(
+        host2_data_hits.load(Ordering::SeqCst) - h2_before_down,
+        10,
+        "gateway B must send all down-phase requests to host2"
+    );
+
+    // Extend B's remote ejection to 5s before recovering host1 so the test proves A's HostUp
+    // actively clears B's remote ejection rather than waiting for the short HostDown TTL to expire.
+    assert!(pool_b.apply_remote_ejection(&host1, Duration::from_secs(5)));
+    let recovery_start = std::time::Instant::now();
+
+    // Make host1 healthy again -> A publishes HostUp -> B clears remote ejection and uses host1 again.
+    host1_health_ok.store(true, Ordering::SeqCst);
+    let up_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !slot1_b.is_available(pool_b.now_ms()) && std::time::Instant::now() < up_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        slot1_b.is_available(pool_b.now_ms()),
+        "gateway B must mark host1 available again after gateway A publishes HostUp"
+    );
+    assert!(
+        recovery_start.elapsed() < Duration::from_secs(2),
+        "HostUp must clear B's 5s remote ejection well before expiry (elapsed: {:?})",
+        recovery_start.elapsed()
+    );
+
+    let h1_before_up = host1_data_hits.load(Ordering::SeqCst);
+    let h2_before_up = host2_data_hits.load(Ordering::SeqCst);
+    for i in 0..10 {
+        let resp = client
+            .get(format!("{gw_b}/v1/data"))
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("B up-phase request {i} failed: {e}"));
+        assert_eq!(resp.status(), 200);
+    }
+    assert!(
+        host1_data_hits.load(Ordering::SeqCst) - h1_before_up > 0,
+        "gateway B must route traffic to host1 again after HostUp"
+    );
+    assert!(
+        host2_data_hits.load(Ordering::SeqCst) - h2_before_up > 0,
+        "gateway B must continue routing traffic to host2"
+    );
+    assert_eq!(
+        (host1_data_hits.load(Ordering::SeqCst) - h1_before_up)
+            + (host2_data_hits.load(Ordering::SeqCst) - h2_before_up),
+        10
+    );
+
+    let _ = sa.send(());
+    let _ = sb.send(());
+}

@@ -640,6 +640,21 @@ impl CompiledBackend {
                     ))
                 }
             };
+            if let Some(handle) = cluster.filter(|h| h.cfg.health.enabled) {
+                let cluster_pool_id = cluster_health_pool_id(
+                    ep_method,
+                    ep_path,
+                    backend_idx,
+                    &hosts,
+                    cfg.discovery.as_ref(),
+                );
+                pool.attach_cluster(
+                    &handle.events,
+                    cluster_pool_id.clone(),
+                    handle.cfg.health.max_remote_ejection_percent,
+                );
+                handle.events.register_pool(cluster_pool_id, &pool);
+            }
             next_state
                 .health_pools
                 .insert(pool_id, (fp, Arc::clone(&pool)));
@@ -988,6 +1003,33 @@ impl CircuitBreakerFingerprint {
             timeout: cb.timeout,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct HealthPoolHostIdentity {
+    hosts: Vec<String>,
+    discovery: Option<DiscoveryFingerprint>,
+}
+
+fn cluster_health_pool_id(
+    ep_method: &str,
+    ep_path: &str,
+    backend_idx: usize,
+    hosts: &[String],
+    discovery: Option<&DiscoveryConfig>,
+) -> String {
+    let idx_bytes = (backend_idx as u64).to_be_bytes();
+    let identity = HealthPoolHostIdentity {
+        hosts: hosts.to_vec(),
+        discovery: discovery.map(DiscoveryFingerprint::from_cfg),
+    };
+    let identity_debug = format!("{identity:?}");
+    crate::cluster::id_hash(&[
+        ep_method.as_bytes(),
+        ep_path.as_bytes(),
+        &idx_bytes,
+        identity_debug.as_bytes(),
+    ])
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1809,5 +1851,112 @@ impl CompiledGateway {
             },
             resets,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cluster_health_pool_id_uses_host_identity_only() {
+        let hosts_a = vec!["http://10.0.0.1:8080".into(), "http://10.0.0.2:8080".into()];
+        let hosts_b = vec!["http://10.0.0.1:8080".into(), "http://10.0.0.3:8080".into()];
+
+        let id_no_disc_1 = cluster_health_pool_id("GET", "/v1/data", 0, &hosts_a, None);
+        let id_no_disc_2 = cluster_health_pool_id("GET", "/v1/data", 0, &hosts_a, None);
+        assert_eq!(
+            id_no_disc_1, id_no_disc_2,
+            "identical host identity must produce identical cluster pool id"
+        );
+
+        let id_diff_hosts = cluster_health_pool_id("GET", "/v1/data", 0, &hosts_b, None);
+        assert_ne!(
+            id_no_disc_1, id_diff_hosts,
+            "pools with different hosts must produce different cluster pool ids"
+        );
+
+        // Two full BackendConfigs with the same hosts but different health_check / outlier settings
+        // must yield the same cluster pool id (while their SIGHUP HealthPoolFingerprint differs).
+        let cfg_hc = GatewayConfig::from_yaml_str(
+            r#"
+version: 1
+name: id-test-hc
+endpoints:
+  - path: "/v1/data"
+    method: "GET"
+    backends:
+      - hosts: ["http://10.0.0.1:8080", "http://10.0.0.2:8080"]
+        url_pattern: "/data"
+        health_check:
+          path: "/health"
+          interval: "5s"
+          timeout: "1s"
+          healthy_threshold: 2
+          unhealthy_threshold: 3
+"#,
+        )
+        .expect("cfg_hc");
+        let cfg_od = GatewayConfig::from_yaml_str(
+            r#"
+version: 1
+name: id-test-od
+endpoints:
+  - path: "/v1/data"
+    method: "GET"
+    backends:
+      - hosts: ["http://10.0.0.1:8080", "http://10.0.0.2:8080"]
+        url_pattern: "/data"
+        outlier_detection:
+          consecutive_failures: 1000
+          base_ejection_time: "10s"
+          max_ejection_time: "30s"
+"#,
+        )
+        .expect("cfg_od");
+        let backend_hc = &cfg_hc.endpoints[0].backends[0];
+        let backend_od = &cfg_od.endpoints[0].backends[0];
+
+        assert_ne!(
+            HealthPoolFingerprint::from_backend(&hosts_a, backend_hc),
+            HealthPoolFingerprint::from_backend(&hosts_a, backend_od),
+            "SIGHUP HealthPoolFingerprint must still distinguish health_check vs outlier_detection"
+        );
+        assert_eq!(
+            cluster_health_pool_id(
+                "GET",
+                "/v1/data",
+                0,
+                &hosts_a,
+                backend_hc.discovery.as_ref()
+            ),
+            cluster_health_pool_id(
+                "GET",
+                "/v1/data",
+                0,
+                &hosts_a,
+                backend_od.discovery.as_ref()
+            ),
+            "pools with same hosts but different health_check settings must get the same cluster id"
+        );
+
+        // Different discovery configs must produce different cluster pool ids.
+        let disc1 = DiscoveryConfig {
+            dns: "svc-a.internal".into(),
+            port: 8080,
+            scheme: "http".into(),
+            refresh_interval: Duration::from_secs(10),
+        };
+        let disc2 = DiscoveryConfig {
+            dns: "svc-b.internal".into(),
+            port: 8080,
+            scheme: "http".into(),
+            refresh_interval: Duration::from_secs(10),
+        };
+        assert_ne!(
+            cluster_health_pool_id("GET", "/v1/data", 0, &[], Some(&disc1)),
+            cluster_health_pool_id("GET", "/v1/data", 0, &[], Some(&disc2)),
+            "pools with different discovery configs must get different cluster ids"
+        );
     }
 }

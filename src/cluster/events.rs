@@ -170,6 +170,20 @@ impl EventBus {
         }
     }
 
+    fn lookup_pool(&self, id: &str) -> Option<Arc<HostHealthPool>> {
+        let mut map = self.pools.lock();
+        match map.get(id) {
+            Some(w) => match w.upgrade() {
+                Some(pool) => Some(pool),
+                None => {
+                    map.remove(id);
+                    None
+                }
+            },
+            None => None,
+        }
+    }
+
     pub(crate) fn dispatch(&self, ev: ClusterEvent) {
         match ev {
             ClusterEvent::CbOpen { id, timeout_ms } => {
@@ -182,10 +196,16 @@ impl EventBus {
                     cb.force_close_if_open();
                 }
             }
-            ClusterEvent::HostEject { .. }
-            | ClusterEvent::HostDown { .. }
-            | ClusterEvent::HostUp { .. } => {
-                // Host health propagation is wired in Task 8.
+            ClusterEvent::HostEject { id, host, for_ms }
+            | ClusterEvent::HostDown { id, host, for_ms } => {
+                if let Some(pool) = self.lookup_pool(&id) {
+                    let _ = pool.apply_remote_ejection(&host, Duration::from_millis(for_ms));
+                }
+            }
+            ClusterEvent::HostUp { id, host } => {
+                if let Some(pool) = self.lookup_pool(&id) {
+                    pool.clear_remote_ejection(&host);
+                }
             }
         }
     }
@@ -455,6 +475,99 @@ mod tests {
         // Dispatching to a dropped breaker prunes it cleanly
         bus.dispatch(ClusterEvent::CbClose {
             id: "id1".to_string(),
+        });
+    }
+
+    #[test]
+    fn pool_sink_does_not_hold_strong_ref_to_event_bus() {
+        use crate::middleware::health::HostSlot;
+
+        let metrics = Arc::new(Metrics::new());
+        let store = dummy_store(Arc::clone(&metrics));
+        let (bus, _rx) = EventBus::new(store, metrics);
+        let weak_bus = Arc::downgrade(&bus);
+
+        let s1 = Arc::new(HostSlot::new("http://h1".into(), None));
+        let s2 = Arc::new(HostSlot::new("http://h2".into(), None));
+        let pool = Arc::new(HostHealthPool::new(vec![s1, s2], None, None));
+        pool.attach_cluster(&bus, "pool-weak".to_string(), 50);
+        bus.register_pool("pool-weak".to_string(), &pool);
+
+        drop(bus);
+        assert!(
+            weak_bus.upgrade().is_none(),
+            "attached HostHealthPool must not keep EventBus alive"
+        );
+    }
+
+    #[test]
+    fn register_pool_dispatches_host_events_and_replaces_on_reload() {
+        use crate::middleware::health::HostSlot;
+
+        let metrics = Arc::new(Metrics::new());
+        let store = dummy_store(Arc::clone(&metrics));
+        let (bus, _rx) = EventBus::new(store, metrics);
+
+        let s1_a = Arc::new(HostSlot::new("http://h1".into(), None));
+        let s2_a = Arc::new(HostSlot::new("http://h2".into(), None));
+        let pool1 = Arc::new(HostHealthPool::new(
+            vec![Arc::clone(&s1_a), Arc::clone(&s2_a)],
+            None,
+            None,
+        ));
+        bus.register_pool("p1".to_string(), &pool1);
+        assert_eq!(bus.registered_pool_count(), 1);
+
+        let s1_b = Arc::new(HostSlot::new("http://h1".into(), None));
+        let s2_b = Arc::new(HostSlot::new("http://h2".into(), None));
+        let pool2 = Arc::new(HostHealthPool::new(
+            vec![Arc::clone(&s1_b), Arc::clone(&s2_b)],
+            None,
+            None,
+        ));
+        bus.register_pool("p1".to_string(), &pool2);
+        assert_eq!(bus.registered_pool_count(), 1);
+
+        bus.dispatch(ClusterEvent::HostEject {
+            id: "p1".to_string(),
+            host: "http://h1".to_string(),
+            for_ms: 10_000,
+        });
+        assert!(
+            s1_a.is_available(pool1.now_ms()),
+            "replaced pool must not receive events"
+        );
+        assert!(
+            !s1_b.is_available(pool2.now_ms()),
+            "replacement pool must apply HostEject"
+        );
+
+        // HostUp clears the 10s remote ejection immediately
+        bus.dispatch(ClusterEvent::HostUp {
+            id: "p1".to_string(),
+            host: "http://h1".to_string(),
+        });
+        assert!(
+            s1_b.is_available(pool2.now_ms()),
+            "HostUp must clear remote ejection immediately"
+        );
+
+        // HostDown also applies remote ejection
+        bus.dispatch(ClusterEvent::HostDown {
+            id: "p1".to_string(),
+            host: "http://h1".to_string(),
+            for_ms: 5_000,
+        });
+        assert!(
+            !s1_b.is_available(pool2.now_ms()),
+            "HostDown must apply remote ejection"
+        );
+
+        drop(pool2);
+        assert_eq!(bus.registered_pool_count(), 0);
+        bus.dispatch(ClusterEvent::HostUp {
+            id: "p1".to_string(),
+            host: "http://h1".to_string(),
         });
     }
 }
