@@ -3,7 +3,7 @@ use crate::config::{RateLimitConfig, RateLimitStrategy};
 use dashmap::DashMap;
 use parking_lot::Mutex;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -49,6 +49,7 @@ struct BucketState {
     tat_ns: u64,
     last_active: Instant,
     unreported: u32,
+    earliest_unreported: Option<Instant>,
     in_dirty: bool,
 }
 
@@ -58,6 +59,7 @@ impl BucketState {
             tat_ns: 0,
             last_active: now,
             unreported: 0,
+            earliest_unreported: None,
             in_dirty: false,
         }
     }
@@ -85,6 +87,12 @@ impl BucketState {
 #[repr(align(64))]
 struct AlignedAtomicU64(AtomicU64);
 
+#[derive(Default)]
+struct UnreportedBatch {
+    count: u32,
+    earliest: Option<Instant>,
+}
+
 /// Lock-free Generic Cell Rate Algorithm (GCRA) bucket keyed on a single `AtomicU64`
 /// theoretical arrival time (nanoseconds since `epoch`), updated via CAS loop.
 /// Mathematically equivalent to a token bucket with sustained `per_second` and `burst` capacity.
@@ -93,7 +101,8 @@ struct AtomicGcraBucket {
     interval_ns: u64,
     burst_window_ns: u64,
     tat_ns: AlignedAtomicU64,
-    unreported: AtomicU32,
+    /// Batched-mode unreported count + earliest admission timestamp (never touched on local/exact paths).
+    unreported: Mutex<UnreportedBatch>,
 }
 
 impl AtomicGcraBucket {
@@ -105,7 +114,7 @@ impl AtomicGcraBucket {
             interval_ns,
             burst_window_ns,
             tat_ns: AlignedAtomicU64(AtomicU64::new(0)),
-            unreported: AtomicU32::new(0),
+            unreported: Mutex::new(UnreportedBatch::default()),
         }
     }
 
@@ -140,26 +149,32 @@ impl AtomicGcraBucket {
         if !self.try_acquire(now) {
             return (false, false);
         }
-        let new_count = self
-            .unreported
-            .fetch_add(1, Ordering::AcqRel)
-            .saturating_add(1);
-        (true, new_count >= max_batch.max(1))
+        let mut batch = self.unreported.lock();
+        batch.earliest = Some(match batch.earliest {
+            Some(prev) if prev <= now => prev,
+            _ => now,
+        });
+        batch.count = batch.count.saturating_add(1);
+        let flush_now = batch.count >= max_batch.max(1);
+        (true, flush_now)
     }
 
     #[inline]
-    fn drain_unreported(&self) -> u32 {
-        self.unreported.swap(0, Ordering::AcqRel)
+    fn drain_unreported(&self) -> (u32, Option<Instant>) {
+        let mut batch = self.unreported.lock();
+        let count = std::mem::replace(&mut batch.count, 0);
+        let earliest = batch.earliest.take();
+        (count, earliest)
     }
 
     #[inline]
-    fn apply_shared_debt(&self, debt: Duration, now: Instant) {
-        let now_ns = now
+    fn apply_shared_debt(&self, debt: Duration, reference: Instant) {
+        let ref_ns = reference
             .saturating_duration_since(self.epoch)
             .as_nanos()
             .min(u64::MAX as u128) as u64;
         let debt_ns = debt.as_nanos().min(u64::MAX as u128) as u64;
-        let target_tat = now_ns.saturating_add(debt_ns);
+        let target_tat = ref_ns.saturating_add(debt_ns);
         self.tat_ns.0.fetch_max(target_tat, Ordering::AcqRel);
     }
 }
@@ -322,6 +337,10 @@ impl RateLimiter {
                         return (false, false, false);
                     }
                     if let Some(mb) = count_batch {
+                        entry.earliest_unreported = Some(match entry.earliest_unreported {
+                            Some(prev) if prev <= now => prev,
+                            _ => now,
+                        });
                         entry.unreported = entry.unreported.saturating_add(1);
                         let flush_now = entry.unreported >= mb.max(1);
                         let needs_queue = !entry.in_dirty;
@@ -405,11 +424,18 @@ impl RateLimiter {
     /// Swap unreported admission counters to 0 and invoke `f` for each bucket with count > 0.
     /// In per-IP mode, visits only dirty buckets (O(dirty) rather than O(all buckets)).
     pub fn drain_unreported(&self, f: &mut dyn FnMut(Option<IpAddr>, u32)) {
+        self.drain_unreported_with_earliest(&mut |ip, count, _| f(ip, count));
+    }
+
+    /// Swap unreported admission counters and earliest-admission timestamps to 0/None and invoke
+    /// `f(ip, count, earliest_at)` for each bucket with `count > 0`.
+    /// In per-IP mode, visits only dirty buckets (O(dirty) rather than O(all buckets)).
+    pub fn drain_unreported_with_earliest(&self, f: &mut dyn FnMut(Option<IpAddr>, u32, Instant)) {
         match &self.0 {
             RateLimiterInner::Global(bucket) => {
-                let count = bucket.drain_unreported();
+                let (count, earliest) = bucket.drain_unreported();
                 if count > 0 {
-                    f(None, count);
+                    f(None, count, earliest.unwrap_or_else(Instant::now));
                 }
             }
             RateLimiterInner::PerIp {
@@ -423,19 +449,29 @@ impl RateLimiter {
                     std::mem::take(&mut *guard)
                 };
                 for key in keys {
-                    let count = if let Some(mut entry) = buckets.get_mut(&key) {
+                    let (count, earliest) = if let Some(mut entry) = buckets.get_mut(&key) {
                         entry.in_dirty = false;
-                        std::mem::replace(&mut entry.unreported, 0)
+                        let count = std::mem::replace(&mut entry.unreported, 0);
+                        let earliest = entry.earliest_unreported.take();
+                        (count, earliest)
                     } else {
-                        0
+                        (0, None)
                     };
                     if count > 0 {
-                        f(Some(key.to_ip()), count);
+                        f(
+                            Some(key.to_ip()),
+                            count,
+                            earliest.unwrap_or_else(Instant::now),
+                        );
                     }
                 }
-                let overflow_count = overflow.drain_unreported();
+                let (overflow_count, overflow_earliest) = overflow.drain_unreported();
                 if overflow_count > 0 {
-                    f(None, overflow_count);
+                    f(
+                        None,
+                        overflow_count,
+                        overflow_earliest.unwrap_or_else(Instant::now),
+                    );
                 }
             }
         }
@@ -450,13 +486,21 @@ impl RateLimiter {
 
     /// Advance the local bucket TAT forward only: `tat = max(tat, now + debt)`.
     pub fn apply_shared_debt(&self, ip: Option<IpAddr>, debt: Duration) {
+        self.apply_shared_debt_at(ip, debt, Instant::now());
+    }
+
+    /// Advance the local bucket TAT forward only relative to `reference`:
+    /// `tat = max(tat, reference + debt)`.
+    /// Batched settling passes the settle send timestamp so network RTT never shifts local TAT
+    /// forward past the true admission deadline.
+    pub fn apply_shared_debt_at(&self, ip: Option<IpAddr>, debt: Duration, reference: Instant) {
         if debt.is_zero() {
             return;
         }
         let now = Instant::now();
         match &self.0 {
             RateLimiterInner::Global(bucket) => {
-                bucket.apply_shared_debt(debt, now);
+                bucket.apply_shared_debt(debt, reference);
             }
             RateLimiterInner::PerIp {
                 epoch,
@@ -467,12 +511,12 @@ impl RateLimiter {
             } => match ip {
                 Some(addr) => {
                     let key = IpBucketKey::from_ip(addr);
-                    let now_ns = now
+                    let ref_ns = reference
                         .saturating_duration_since(*epoch)
                         .as_nanos()
                         .min(u64::MAX as u128) as u64;
                     let debt_ns = debt.as_nanos().min(u64::MAX as u128) as u64;
-                    let target_tat = now_ns.saturating_add(debt_ns);
+                    let target_tat = ref_ns.saturating_add(debt_ns);
                     if let Some(mut entry) = buckets.get_mut(&key) {
                         if target_tat > entry.tat_ns {
                             entry.tat_ns = target_tat;
@@ -487,7 +531,7 @@ impl RateLimiter {
                     }
                 }
                 None => {
-                    overflow.apply_shared_debt(debt, now);
+                    overflow.apply_shared_debt(debt, reference);
                 }
             },
         }
@@ -899,5 +943,52 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         assert!(rl.check(ip_c));
         assert_eq!(rl.bucket_count(), 1);
+    }
+
+    #[test]
+    fn drain_unreported_with_earliest_tracks_first_admission_and_resets() {
+        for strategy in [RateLimitStrategy::Global, RateLimitStrategy::Ip] {
+            let cfg = RateLimitConfig {
+                disabled: false,
+                per_second: 100.0,
+                burst: Some(10),
+                strategy,
+                overflow_multiplier: 1,
+                cluster_mode: None,
+            };
+            let rl = RateLimiter::from_config(&cfg);
+            let ip: IpAddr = "198.51.100.88".parse().unwrap();
+
+            let t0 = Instant::now();
+            assert!(rl.check_and_count(ip, 10).0);
+            let after_first = Instant::now();
+            std::thread::sleep(Duration::from_millis(25));
+            assert!(rl.check_and_count(ip, 10).0);
+
+            let mut drained = Vec::new();
+            rl.drain_unreported_with_earliest(&mut |reported_ip, count, earliest| {
+                drained.push((reported_ip, count, earliest));
+            });
+            assert_eq!(drained.len(), 1);
+            assert_eq!(drained[0].1, 2);
+            assert!(
+                drained[0].2 >= t0 && drained[0].2 <= after_first,
+                "{strategy:?} earliest timestamp must capture the first admission, not the second"
+            );
+
+            // Next admission after drain records a fresh earliest timestamp
+            let before_third = Instant::now();
+            assert!(rl.check_and_count(ip, 10).0);
+            let mut drained2 = Vec::new();
+            rl.drain_unreported_with_earliest(&mut |reported_ip, count, earliest| {
+                drained2.push((reported_ip, count, earliest));
+            });
+            assert_eq!(drained2.len(), 1);
+            assert_eq!(drained2[0].1, 1);
+            assert!(
+                drained2[0].2 >= before_third,
+                "{strategy:?} earliest timestamp must reset after drain"
+            );
+        }
     }
 }

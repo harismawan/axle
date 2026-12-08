@@ -5,9 +5,14 @@ use crate::middleware::rate_limit::{IpBucketKey, RateLimiter};
 use parking_lot::Mutex;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
+
+/// Maximum number of dirty rate-limit keys sent in a single pipelined `gcra_batch` call.
+/// Bounds per-pipeline work under high-cardinality IP spikes so a single tick cannot exceed
+/// `cluster.redis.timeout` and trip the gateway-wide availability tracker.
+const SETTLE_CHUNK_SIZE: usize = 256;
 
 /// Effective burst capacity matching `RateLimiter::from_config`.
 pub(crate) fn effective_burst(cfg: &RateLimitConfig) -> u64 {
@@ -244,50 +249,65 @@ async fn settle_once(
     struct PendingItem {
         limiter_idx: usize,
         ip: Option<IpAddr>,
+        count: u32,
+        earliest_at: Instant,
     }
 
     let mut pending = Vec::new();
-    let mut requests = Vec::new();
 
     for (idx, limiter) in live.iter().enumerate() {
-        limiter.local.drain_unreported(&mut |ip, count| {
-            if count == 0 {
-                return;
-            }
-            let (key, interval, tolerance) = limiter.settle_params(ip);
-            pending.push(PendingItem {
-                limiter_idx: idx,
-                ip,
+        limiter
+            .local
+            .drain_unreported_with_earliest(&mut |ip, count, earliest_at| {
+                if count == 0 {
+                    return;
+                }
+                pending.push(PendingItem {
+                    limiter_idx: idx,
+                    ip,
+                    count,
+                    earliest_at,
+                });
             });
+    }
+
+    if pending.is_empty() {
+        return;
+    }
+
+    let mut requests = Vec::with_capacity(pending.len().min(SETTLE_CHUNK_SIZE));
+    for chunk in pending.chunks(SETTLE_CHUNK_SIZE) {
+        if !store.is_available() {
+            metrics.inc_cluster_fallback("rate_limit");
+            return;
+        }
+        let chunk_send = Instant::now();
+        requests.clear();
+        for item in chunk {
+            let limiter = &live[item.limiter_idx];
+            let (key, interval, tolerance) = limiter.settle_params(item.ip);
             requests.push(GcraRequest {
                 key,
                 interval,
                 tolerance,
-                count,
+                count: item.count,
                 force: true,
+                earliest_age: chunk_send.saturating_duration_since(item.earliest_at),
             });
-        });
-    }
-
-    if requests.is_empty() {
-        return;
-    }
-
-    if !store.is_available() {
-        metrics.inc_cluster_fallback("rate_limit");
-        return;
-    }
-
-    match store.gcra_batch(&requests).await {
-        Ok(replies) => {
-            for (item, reply) in pending.into_iter().zip(replies) {
-                live[item.limiter_idx]
-                    .local
-                    .apply_shared_debt(item.ip, reply.debt);
-            }
         }
-        Err(_) => {
-            metrics.inc_cluster_fallback("rate_limit");
+
+        match store.gcra_batch(&requests).await {
+            Ok(replies) => {
+                for (item, reply) in chunk.iter().zip(replies) {
+                    live[item.limiter_idx]
+                        .local
+                        .apply_shared_debt_at(item.ip, reply.debt, chunk_send);
+                }
+            }
+            Err(_) => {
+                metrics.inc_cluster_fallback("rate_limit");
+                return;
+            }
         }
     }
 }

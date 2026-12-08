@@ -1063,21 +1063,336 @@ async fn batched_never_rejects_while_quota_remains() {
     let sid = axle::cluster::rate_limit::scope_id("GET", Some("/v1/batched"), &rl_cfg);
 
     let (_h1, l1) =
-        make_batched_limiter(&url, &prefix, &sid, &rl_cfg, 4, Duration::from_millis(50));
+        make_batched_limiter(&url, &prefix, &sid, &rl_cfg, 16, Duration::from_millis(50));
     let (_h2, l2) =
-        make_batched_limiter(&url, &prefix, &sid, &rl_cfg, 4, Duration::from_millis(50));
+        make_batched_limiter(&url, &prefix, &sid, &rl_cfg, 16, Duration::from_millis(50));
     let (_h3, l3) =
-        make_batched_limiter(&url, &prefix, &sid, &rl_cfg, 4, Duration::from_millis(50));
+        make_batched_limiter(&url, &prefix, &sid, &rl_cfg, 16, Duration::from_millis(50));
     let limiters = [l1, l2, l3];
     let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
 
-    for i in 0..10 {
-        let allowed = limiters[i % 3].check(ip).await;
+    // Space 10 requests (equal to burst=10) across 90ms so at least one 50ms settle
+    // lands mid-burst against the initially idle Redis key.
+    let start = tokio::time::Instant::now();
+    for i in 0..10u64 {
+        if i > 0 {
+            tokio::time::sleep_until(start + Duration::from_millis(i * 10)).await;
+        }
+        let allowed = limiters[(i as usize) % 3].check(ip).await;
         assert!(
             allowed,
-            "request {i} (within burst=10) must be allowed in batched mode"
+            "request {i} (within burst=10) must be allowed even across mid-burst settle"
         );
     }
+
+    // Confirm at least one settle actually landed in Redis during the burst.
+    let raw_client = redis::Client::open(url.as_str()).expect("raw redis client");
+    let mut conn = raw_client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("raw redis conn");
+    let rl_key = format!("{prefix}rl:{{{sid}}}");
+    let settled: Option<String> = redis::cmd("GET")
+        .arg(&rl_key)
+        .query_async(&mut conn)
+        .await
+        .expect("GET");
+    assert!(
+        settled.is_some(),
+        "expected at least one mid-burst settle to write {rl_key} to Redis"
+    );
+}
+
+#[tokio::test]
+async fn batched_idle_key_settle_does_not_reject_at_steady_state() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+
+    for strategy in [
+        axle::config::RateLimitStrategy::Global,
+        axle::config::RateLimitStrategy::Ip,
+    ] {
+        let prefix = unique_prefix();
+        let rl_cfg = axle::config::RateLimitConfig {
+            disabled: false,
+            per_second: 10.0, // 100ms interval
+            burst: Some(1),
+            strategy,
+            overflow_multiplier: 10,
+            cluster_mode: Some(axle::config::ClusterRateLimitMode::Batched),
+        };
+        let sid = axle::cluster::rate_limit::scope_id("GET", Some("/v1/steady"), &rl_cfg);
+        let (_h, limiter) =
+            make_batched_limiter(&url, &prefix, &sid, &rl_cfg, 16, Duration::from_millis(50));
+        let ip: std::net::IpAddr = "198.51.100.55".parse().unwrap();
+
+        // Request 1 at t=0ms admitted; settle fires around t=50ms against idle Redis key.
+        assert!(
+            limiter.check(ip).await,
+            "{strategy:?}: request at t=0ms must be admitted"
+        );
+        let after_first = tokio::time::Instant::now();
+
+        // Request 2 at t=100ms is strictly within quota (10 req/s, burst 1) and must be admitted.
+        tokio::time::sleep_until(after_first + Duration::from_millis(100)).await;
+        assert!(
+            limiter.check(ip).await,
+            "{strategy:?}: request at t=100ms must not be rejected after 50ms idle-key settle"
+        );
+        let after_second = tokio::time::Instant::now();
+
+        // Request 3 at t=200ms checks steady-state after a second settle against the existing key.
+        tokio::time::sleep_until(after_second + Duration::from_millis(100)).await;
+        assert!(
+            limiter.check(ip).await,
+            "{strategy:?}: request at t=200ms must not be rejected after second idle-key settle"
+        );
+    }
+}
+
+fn cluster_redis_op_count(metrics: &Metrics) -> u64 {
+    let mut out = String::new();
+    metrics.append_cluster_prometheus(&mut out);
+    out.lines()
+        .find_map(|line| {
+            line.strip_prefix("axle_cluster_redis_latency_seconds_count ")
+                .and_then(|v| v.parse::<u64>().ok())
+        })
+        .unwrap_or(0)
+}
+
+#[tokio::test]
+async fn batched_per_ip_settles_over_256_keys_in_chunks() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+
+    let prefix = unique_prefix();
+    let rl_cfg = axle::config::RateLimitConfig {
+        disabled: false,
+        per_second: 10.0,
+        burst: Some(5),
+        strategy: axle::config::RateLimitStrategy::Ip,
+        overflow_multiplier: 10,
+        cluster_mode: Some(axle::config::ClusterRateLimitMode::Batched),
+    };
+    let sid = axle::cluster::rate_limit::scope_id("GET", Some("/v1/chunked"), &rl_cfg);
+    let (handle, limiter) = make_batched_limiter(
+        &url,
+        &prefix,
+        &sid,
+        &rl_cfg,
+        1000,
+        Duration::from_millis(40),
+    );
+
+    // Wait for initial connectivity ping so op count baseline is clean.
+    for _ in 0..50 {
+        if handle.metrics.is_cluster_redis_up() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let ops_before = cluster_redis_op_count(&handle.metrics);
+
+    // Admit 600 distinct IPs synchronously (<1ms, well before the 40ms settle tick).
+    // With a 256-key chunk cap, settling 600 keys requires ceil(600 / 256) = 3 gcra_batch calls.
+    for i in 0..600u32 {
+        let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+            10,
+            20,
+            (i / 250) as u8,
+            ((i % 250) + 1) as u8,
+        ));
+        assert!(limiter.check(ip).await, "ip {i} must be admitted");
+    }
+
+    let raw_client = redis::Client::open(url.as_str()).expect("raw redis client");
+    let mut conn = raw_client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("raw redis conn");
+    let pattern = format!("{prefix}rl:*");
+    let mut settled_keys = 0usize;
+    for _ in 0..40 {
+        let keys: Vec<String> = redis::cmd("KEYS")
+            .arg(&pattern)
+            .query_async(&mut conn)
+            .await
+            .expect("KEYS");
+        settled_keys = keys.len();
+        if settled_keys == 600 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        settled_keys, 600,
+        "all 600 dirty per-IP keys must settle across bounded 256-key chunks"
+    );
+
+    let ops_delta = cluster_redis_op_count(&handle.metrics).saturating_sub(ops_before);
+    assert!(
+        ops_delta >= 3,
+        "expected >= 3 chunked gcra_batch calls for 600 keys (256/chunk), observed {ops_delta}"
+    );
+}
+
+#[tokio::test]
+async fn gcra_rejected_request_does_not_rewrite_key_ttl() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+
+    let prefix = unique_prefix();
+    let cfg = ClusterRedisConfig {
+        url: url.clone(),
+        key_prefix: prefix,
+        timeout: Duration::from_secs(1),
+        pool_size: 2,
+        ..Default::default()
+    };
+    let store = RedisStore::new(&cfg, Arc::new(Metrics::new())).expect("redis store");
+    let rl_key = store.key("rl", "reject-nowrite", ":127.0.0.1");
+    let interval = Duration::from_millis(100);
+    let tolerance = Duration::from_millis(200);
+
+    assert!(
+        store
+            .gcra(&rl_key, interval, tolerance, 1, false)
+            .await
+            .unwrap()
+            .allowed
+    );
+    assert!(
+        store
+            .gcra(&rl_key, interval, tolerance, 1, false)
+            .await
+            .unwrap()
+            .allowed
+    );
+
+    // Extend TTL to 5s via raw Redis, then send a rejected GCRA call.
+    // Because GCRA_LUA skips SET when allowed == 0, TTL must remain near 5s instead of being
+    // overwritten down to ~1.2s.
+    let raw_client = redis::Client::open(url.as_str()).expect("raw redis client");
+    let mut conn = raw_client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("raw redis conn");
+    let _: bool = redis::cmd("PEXPIRE")
+        .arg(&rl_key)
+        .arg(5_000)
+        .query_async(&mut conn)
+        .await
+        .expect("PEXPIRE");
+
+    let rej = store
+        .gcra(&rl_key, interval, tolerance, 1, false)
+        .await
+        .expect("gcra reject");
+    assert!(!rej.allowed);
+    assert!(rej.debt > Duration::ZERO);
+
+    let ttl = store
+        .pttl(&rl_key)
+        .await
+        .expect("pttl")
+        .expect("key exists");
+    assert!(
+        ttl > Duration::from_millis(3_000),
+        "rejected GCRA call must not overwrite key with SET/PX (pttl dropped to {ttl:?})"
+    );
+
+    // Rejected call on an absent key (count*interval > tolerance) must not create the key.
+    let absent_key = store.key("rl", "reject-absent", ":127.0.0.1");
+    let absent_rej = store
+        .gcra(&absent_key, interval, tolerance, 3, false)
+        .await
+        .expect("absent gcra reject");
+    assert!(!absent_rej.allowed);
+    assert_eq!(
+        store.get(&absent_key).await.expect("get absent"),
+        None,
+        "rejected GCRA call must not create a Redis key"
+    );
+}
+
+#[tokio::test]
+async fn gcra_earliest_age_anchors_idle_key_without_rewinding_active_tat() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+
+    let prefix = unique_prefix();
+    let cfg = ClusterRedisConfig {
+        url,
+        key_prefix: prefix,
+        timeout: Duration::from_secs(1),
+        pool_size: 2,
+        ..Default::default()
+    };
+    let store = RedisStore::new(&cfg, Arc::new(Metrics::new())).expect("redis store");
+    let interval = Duration::from_millis(100);
+    let tolerance = Duration::from_millis(100);
+
+    // 1. Idle (absent) key with earliest_age = 50ms anchors at now - 50ms -> debt ~ 50ms (not 100ms).
+    let idle_key = store.key("rl", "age-idle", ":127.0.0.1");
+    let r1 = store
+        .gcra_with_age(
+            &idle_key,
+            interval,
+            tolerance,
+            1,
+            true,
+            Duration::from_millis(50),
+        )
+        .await
+        .expect("gcra idle with age");
+    assert!(r1.allowed);
+    assert!(
+        r1.debt >= Duration::from_millis(25) && r1.debt <= Duration::from_millis(65),
+        "idle key anchored 50ms in the past should have ~50ms debt, got {:?}",
+        r1.debt
+    );
+
+    // 2. Active key (TAT ~50ms in the future) with a large earliest_age (80ms) must NOT rewind
+    //    existing TAT backward: new debt must advance from existing TAT (~50ms + 100ms = ~150ms).
+    let r2 = store
+        .gcra_with_age(
+            &idle_key,
+            interval,
+            tolerance,
+            1,
+            true,
+            Duration::from_millis(80),
+        )
+        .await
+        .expect("gcra active with age");
+    assert!(r2.allowed);
+    assert!(
+        r2.debt >= Duration::from_millis(120),
+        "existing future TAT must not be rewound by earliest_age, got {:?}",
+        r2.debt
+    );
+
+    // 3. Very old earliest_age (500ms > count * interval = 100ms) yields new < now:
+    //    Lua must clamp debt to 0 and keep PX >= 1000ms (no negative-PX Redis error).
+    let old_key = store.key("rl", "age-old", ":127.0.0.1");
+    let r3 = store
+        .gcra_with_age(
+            &old_key,
+            interval,
+            tolerance,
+            1,
+            true,
+            Duration::from_millis(500),
+        )
+        .await
+        .expect("gcra very old age must not error");
+    assert!(r3.allowed);
+    assert_eq!(r3.debt, Duration::ZERO);
 }
 
 #[tokio::test]

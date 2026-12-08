@@ -23,14 +23,22 @@ pub(crate) const MAX_IN_FLIGHT_DETACHED_WRITES: usize = 128;
 static INIT_CRYPTO: Once = Once::new();
 
 const GCRA_LUA: &str = r#"
--- KEYS[1]=key ARGV: interval_us, tolerance_us, count, force(0|1)
+-- KEYS[1]=key ARGV: interval_us, tolerance_us, count, force(0|1), earliest_age_us(optional)
 local t = redis.call('TIME'); local now = t[1]*1000000 + t[2]
-local tat = tonumber(redis.call('GET', KEYS[1]) or now); if tat < now then tat = now end
-local new = tat + ARGV[1]*ARGV[3]
+local age = tonumber(ARGV[5] or 0)
+if age < 0 then age = 0 elseif age > now then age = now end
+local anchor = now - age
+local tat = tonumber(redis.call('GET', KEYS[1]))
+if not tat or tat < anchor then tat = anchor end
+local new = tat + tonumber(ARGV[1])*tonumber(ARGV[3])
 local allowed = 1
 if ARGV[4] == '0' and new - now > tonumber(ARGV[2]) then allowed = 0; new = tat end
-redis.call('SET', KEYS[1], new, 'PX', math.ceil((new - now)/1000) + 1000)
-return {allowed, new - now}
+local debt = new - now
+if debt < 0 then debt = 0 end
+if allowed == 1 then
+  redis.call('SET', KEYS[1], new, 'PX', math.ceil(debt/1000) + 1000)
+end
+return {allowed, debt}
 "#;
 
 /// Returned when the cluster Redis store is unavailable (error, timeout, or circuit-tripped).
@@ -53,6 +61,15 @@ pub struct GcraRequest {
     pub tolerance: Duration,
     pub count: u32,
     pub force: bool,
+    /// Relative age since the earliest unreported local admission for this key.
+    /// Anchors an idle Redis key at `now - earliest_age` (never earlier than its existing TAT).
+    pub earliest_age: Duration,
+}
+
+#[inline]
+fn duration_to_us_ceil(d: Duration) -> u64 {
+    let micros = d.as_nanos().saturating_add(999) / 1_000;
+    u64::try_from(micros).unwrap_or(u64::MAX)
 }
 
 /// Result of an atomic Redis GCRA evaluation.
@@ -554,9 +571,25 @@ impl RedisStore {
         count: u32,
         force: bool,
     ) -> Result<GcraReply, Unavailable> {
+        self.gcra_with_age(key, interval, tolerance, count, force, Duration::ZERO)
+            .await
+    }
+
+    /// Execute the atomic Lua GCRA script, anchoring an idle Redis key at `now - earliest_age`
+    /// (never earlier than its existing TAT).
+    pub async fn gcra_with_age(
+        &self,
+        key: &str,
+        interval: Duration,
+        tolerance: Duration,
+        count: u32,
+        force: bool,
+        earliest_age: Duration,
+    ) -> Result<GcraReply, Unavailable> {
         let interval_us = u64::try_from(interval.as_micros()).unwrap_or(u64::MAX);
         let tolerance_us = u64::try_from(tolerance.as_micros()).unwrap_or(u64::MAX);
         let force_arg = if force { "1" } else { "0" };
+        let age_us = duration_to_us_ceil(earliest_age);
         let key = key.to_string();
         let script = self.gcra_script.clone();
 
@@ -568,6 +601,7 @@ impl RedisStore {
                     .arg(tolerance_us)
                     .arg(count)
                     .arg(force_arg)
+                    .arg(age_us)
                     .invoke_async(&mut conn)
                     .await
             })
@@ -594,6 +628,7 @@ impl RedisStore {
             let interval_us = u64::try_from(req.interval.as_micros()).unwrap_or(u64::MAX);
             let tolerance_us = u64::try_from(req.tolerance.as_micros()).unwrap_or(u64::MAX);
             let force_arg = if req.force { "1" } else { "0" };
+            let age_us = duration_to_us_ceil(req.earliest_age);
             pipe.cmd("EVALSHA")
                 .arg(&hash)
                 .arg(1)
@@ -601,7 +636,8 @@ impl RedisStore {
                 .arg(interval_us)
                 .arg(tolerance_us)
                 .arg(req.count)
-                .arg(force_arg);
+                .arg(force_arg)
+                .arg(age_us);
         }
 
         let raw: Vec<(i64, i64)> = self
