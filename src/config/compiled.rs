@@ -854,6 +854,7 @@ struct GlobalDefaults<'a> {
     timeout: Duration,
     max_body_bytes: usize,
     cache_max_bytes: usize,
+    cache_stale_while_revalidate: Option<Duration>,
     global_cache_budget: &'a Arc<GlobalCacheBudget>,
     cache_budget_reused: bool,
     access_log: bool,
@@ -1043,6 +1044,7 @@ struct EndpointCacheFingerprint {
     path: String,
     output_encoding: OutputEncoding,
     cache_ttl: Duration,
+    cache_stale_while_revalidate: Duration,
     cache_max_bytes: usize,
     input_headers: Vec<String>,
     input_query_strings: Vec<String>,
@@ -1078,6 +1080,7 @@ impl EndpointCacheFingerprint {
         method: &str,
         cfg: &EndpointConfig,
         cache_ttl: Duration,
+        cache_stale_while_revalidate: Duration,
         cache_max_bytes: usize,
         defaults: &GlobalDefaults<'_>,
     ) -> Self {
@@ -1165,6 +1168,7 @@ impl EndpointCacheFingerprint {
             path: cfg.path.clone(),
             output_encoding: cfg.output_encoding,
             cache_ttl,
+            cache_stale_while_revalidate,
             cache_max_bytes,
             input_headers,
             input_query_strings,
@@ -1427,10 +1431,15 @@ impl CompiledEndpoint {
         }
 
         let cache = cfg.cache_ttl.map(|ttl| {
+            let swr = cfg
+                .cache_stale_while_revalidate
+                .or(defaults.cache_stale_while_revalidate)
+                .unwrap_or(Duration::ZERO);
             let fp = EndpointCacheFingerprint::from_effective(
                 &method,
                 cfg,
                 ttl,
+                swr,
                 cache_max_bytes,
                 defaults,
             );
@@ -1448,8 +1457,9 @@ impl CompiledEndpoint {
                     if prev_state.is_some() {
                         resets.push(format!("endpoint {} {} response_cache", method, cfg.path));
                     }
-                    ResponseCache::new_shared(
+                    ResponseCache::new_shared_with_swr(
                         ttl,
+                        swr,
                         cache_max_bytes,
                         Arc::clone(defaults.global_cache_budget),
                     )
@@ -1656,6 +1666,7 @@ impl CompiledGateway {
             timeout: cfg.server.timeout,
             max_body_bytes: cfg.server.max_body_bytes,
             cache_max_bytes: cfg.server.cache_max_bytes,
+            cache_stale_while_revalidate: cfg.server.cache_stale_while_revalidate,
             global_cache_budget: &global_cache_budget,
             cache_budget_reused,
             access_log: cfg.server.access_log,

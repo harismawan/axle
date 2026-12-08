@@ -5,7 +5,7 @@ use http::header::HeaderMap;
 use http::StatusCode;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -154,18 +154,25 @@ pub struct CachedResponse {
     pub headers: HeaderMap,
     pub body: Bytes,
     pub expires_at: Instant,
+    pub stale_until: Instant,
     generation: u64,
     base_bytes: usize,
     extra_bytes: AtomicUsize,
+    evicted: AtomicBool,
     budget: Arc<CacheBudget>,
     gzip_body: OnceLock<Option<Bytes>>,
     br_body: OnceLock<Option<Bytes>>,
 }
 
 impl CachedResponse {
+    /// Atomically mark this entry removed from the cache and release its base + memoized
+    /// compressed bytes exactly once without double-counting or underflow.
     #[inline]
-    fn total_bytes(&self) -> usize {
-        self.base_bytes + self.extra_bytes.load(Ordering::Relaxed)
+    fn release_from_budget(&self) {
+        if !self.evicted.swap(true, Ordering::AcqRel) {
+            let extra = self.extra_bytes.swap(0, Ordering::AcqRel);
+            self.budget.release_both(self.base_bytes + extra);
+        }
     }
 
     #[inline]
@@ -178,11 +185,21 @@ impl CachedResponse {
             let _ = slot.set(None);
             return None;
         };
+        if self.evicted.load(Ordering::Acquire) {
+            return Some(bytes);
+        }
         // Only memoize the compressed variant if it fits within both endpoint and global byte budgets.
         // If budgets are full, still return the compressed bytes for this request without exceeding limits.
         if self.budget.try_reserve_variant(bytes.len()) {
             if slot.set(Some(bytes.clone())).is_ok() {
-                self.extra_bytes.fetch_add(bytes.len(), Ordering::Relaxed);
+                self.extra_bytes.fetch_add(bytes.len(), Ordering::AcqRel);
+                // Re-check in case eviction raced right after our reservation; if so, reclaim immediately.
+                if self.evicted.load(Ordering::Acquire) {
+                    let leaked = self.extra_bytes.swap(0, Ordering::AcqRel);
+                    if leaked > 0 {
+                        self.budget.release_both(leaked);
+                    }
+                }
             } else {
                 // Another task populated the slot concurrently; release our duplicate reservation.
                 self.budget.release_both(bytes.len());
@@ -225,6 +242,16 @@ impl CachedResponse {
         let compressed = CompiledCompression::compress_bytes_async(enc, self.body.clone()).await;
         self.try_memoize_variant(slot, compressed)
     }
+}
+
+/// Outcome of looking up a key in `ResponseCache` with optional stale-while-revalidate.
+pub enum CacheLookup {
+    /// Entry is within its fresh `cache_ttl`.
+    Fresh(Arc<CachedResponse>),
+    /// Entry is past `cache_ttl` but still within `cache_stale_while_revalidate`.
+    Stale(Arc<CachedResponse>),
+    /// Entry is absent or past both `cache_ttl` and `cache_stale_while_revalidate`.
+    Miss,
 }
 
 /// Outcome broadcast by a singleflight cache miss leader to all waiting callers.
@@ -290,6 +317,7 @@ impl Drop for InFlightLeader {
 
 pub struct ResponseCache {
     ttl: Duration,
+    stale_while_revalidate: Duration,
     max_entries: usize,
     max_entry_bytes: usize,
     budget: Arc<CacheBudget>,
@@ -330,7 +358,22 @@ impl ResponseCache {
         max_bytes: usize,
         global: Arc<GlobalCacheBudget>,
     ) -> Arc<Self> {
-        Self::with_limits_shared(ttl, MAX_CACHE_ENTRIES, max_bytes, global)
+        Self::new_shared_with_swr(ttl, Duration::ZERO, max_bytes, global)
+    }
+
+    pub fn new_shared_with_swr(
+        ttl: Duration,
+        stale_while_revalidate: Duration,
+        max_bytes: usize,
+        global: Arc<GlobalCacheBudget>,
+    ) -> Arc<Self> {
+        Self::with_limits_shared_swr(
+            ttl,
+            stale_while_revalidate,
+            MAX_CACHE_ENTRIES,
+            max_bytes,
+            global,
+        )
     }
 
     pub fn with_limits(ttl: Duration, max_entries: usize, max_bytes: usize) -> Arc<Self> {
@@ -344,6 +387,16 @@ impl ResponseCache {
         max_bytes: usize,
         global: Arc<GlobalCacheBudget>,
     ) -> Arc<Self> {
+        Self::with_limits_shared_swr(ttl, Duration::ZERO, max_entries, max_bytes, global)
+    }
+
+    pub fn with_limits_shared_swr(
+        ttl: Duration,
+        stale_while_revalidate: Duration,
+        max_entries: usize,
+        max_bytes: usize,
+        global: Arc<GlobalCacheBudget>,
+    ) -> Arc<Self> {
         let max_bytes = max_bytes.max(1);
         let max_entries = max_entries.max(1);
         let effective_cap = max_bytes.min(global.max_bytes());
@@ -351,6 +404,7 @@ impl ResponseCache {
         let max_entry_bytes = (effective_cap / 4).clamp(1, MAX_SINGLE_ENTRY_CAP_BYTES);
         let cache = Arc::new(Self {
             ttl,
+            stale_while_revalidate,
             max_entries,
             max_entry_bytes,
             budget: Arc::new(CacheBudget {
@@ -425,24 +479,66 @@ impl ResponseCache {
         }
     }
 
+    /// Claim leadership for a background stale-while-revalidate refresh without blocking.
+    /// Reuses the same singleflight `in_flight` map as `begin_coalesce` so at most one refresh
+    /// ever runs per key at a time. Returns `None` if a refresh is already active or cap is full.
+    pub fn try_begin_background_refresh(self: &Arc<Self>, key: &str) -> Option<InFlightLeader> {
+        if self.in_flight.contains_key(key) {
+            return None;
+        }
+        if self.in_flight_count.load(Ordering::Relaxed) >= self.max_entries {
+            return None;
+        }
+        use dashmap::mapref::entry::Entry;
+        match self.in_flight.entry(key.to_string()) {
+            Entry::Occupied(_) => None,
+            Entry::Vacant(vac) => {
+                if !atomic_try_add_bounded(&self.in_flight_count, 1, self.max_entries) {
+                    return None;
+                }
+                let (tx, rx) = watch::channel(None);
+                vac.insert(rx);
+                Some(InFlightLeader {
+                    cache: Arc::clone(self),
+                    key: key.to_string(),
+                    tx: Some(tx),
+                    finished: false,
+                })
+            }
+        }
+    }
+
     #[inline]
     pub fn get(&self, key: &str) -> Option<Arc<CachedResponse>> {
+        match self.lookup(key) {
+            CacheLookup::Fresh(entry) => Some(entry),
+            CacheLookup::Stale(_) | CacheLookup::Miss => None,
+        }
+    }
+
+    #[inline]
+    pub fn lookup(&self, key: &str) -> CacheLookup {
         let now = Instant::now();
         let expired_gen = {
-            let entry = self.entries.get(key)?;
+            let Some(entry) = self.entries.get(key) else {
+                return CacheLookup::Miss;
+            };
             if entry.expires_at > now {
-                return Some(Arc::clone(entry.value()));
+                return CacheLookup::Fresh(Arc::clone(entry.value()));
+            }
+            if entry.stale_until > now {
+                return CacheLookup::Stale(Arc::clone(entry.value()));
             }
             entry.generation
         };
-        // Lazily remove expired entry and reclaim its byte accounting
+        // Lazily remove entry past both TTL and SWR window and reclaim its byte accounting
         if let Some((_, old)) = self
             .entries
             .remove_if(key, |_, v| v.generation == expired_gen)
         {
-            self.budget.release_both(old.total_bytes());
+            old.release_from_budget();
         }
-        None
+        CacheLookup::Miss
     }
 
     /// Pop and evict one live entry from the front of this cache's FIFO queue.
@@ -454,7 +550,7 @@ impl ResponseCache {
                 .entries
                 .remove_if(&old_key, |_, v| v.generation == old_gen)
             {
-                self.budget.release_both(removed.total_bytes());
+                removed.release_from_budget();
                 return true;
             }
         }
@@ -502,15 +598,19 @@ impl ResponseCache {
         }
 
         let now = Instant::now();
+        let expires_at = now + self.ttl;
+        let stale_until = expires_at + self.stale_while_revalidate;
         let gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
         let new_entry = Arc::new(CachedResponse {
             status,
             headers,
             body,
-            expires_at: now + self.ttl,
+            expires_at,
+            stale_until,
             generation: gen,
             base_bytes,
             extra_bytes: AtomicUsize::new(0),
+            evicted: AtomicBool::new(false),
             budget: Arc::clone(&self.budget),
             gzip_body: OnceLock::new(),
             br_body: OnceLock::new(),
@@ -520,7 +620,7 @@ impl ResponseCache {
 
         // Remove any prior version of the same key so byte accounting stays exact
         if let Some(prev) = self.entries.insert(key.clone(), Arc::clone(&new_entry)) {
-            self.budget.release_both(prev.total_bytes());
+            prev.release_from_budget();
         }
         self.budget
             .endpoint_bytes
@@ -543,7 +643,7 @@ impl ResponseCache {
                 .entries
                 .remove_if(&old_key, |_, v| v.generation == old_gen)
             {
-                self.budget.release_both(removed.total_bytes());
+                removed.release_from_budget();
             }
         }
 
@@ -556,7 +656,7 @@ impl ResponseCache {
                 .entries
                 .remove_if(&old_key, |_, v| v.generation == old_gen)
             {
-                self.budget.release_both(removed.total_bytes());
+                removed.release_from_budget();
             }
         }
 

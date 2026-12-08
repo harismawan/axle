@@ -9,7 +9,9 @@ use crate::config::compiled::{
 use crate::config::{ConfigError, GatewayConfig, OutputEncoding};
 use crate::metrics::Metrics;
 use crate::middleware::auth::{AuthError, ClientCertIdentity};
-use crate::middleware::cache::{CachedResponse, CoalesceOutcome, CoalesceRole, InFlightLeader};
+use crate::middleware::cache::{
+    CacheLookup, CachedResponse, CoalesceOutcome, CoalesceRole, InFlightLeader, ResponseCache,
+};
 use crate::middleware::compression::{ensure_vary_accept_encoding, CompiledCompression};
 use crate::middleware::health::{
     spawn_dns_discovery_task, spawn_health_check_task, BackgroundTaskGuard,
@@ -123,6 +125,30 @@ struct PoolBgTaskKey {
     preserve_host: bool,
 }
 
+/// Cancellation lifecycle tied to a `GatewayState`: dropping the state on SIGHUP reload
+/// or shutdown notifies all spawned stale-while-revalidate refresh tasks to abort immediately.
+struct SwrLifecycle {
+    cancel_tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl SwrLifecycle {
+    fn new() -> Self {
+        let (cancel_tx, _) = tokio::sync::watch::channel(false);
+        Self { cancel_tx }
+    }
+
+    #[inline]
+    fn subscribe(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.cancel_tx.subscribe()
+    }
+}
+
+impl Drop for SwrLifecycle {
+    fn drop(&mut self) {
+        let _ = self.cancel_tx.send(true);
+    }
+}
+
 pub struct GatewayState {
     pub config: CompiledGateway,
     pub router: Router,
@@ -131,6 +157,7 @@ pub struct GatewayState {
     pub metrics: Arc<Metrics>,
     pool_fingerprint: PoolConfigFingerprint,
     pool_bg_tasks: std::collections::HashMap<PoolBgTaskKey, Arc<BackgroundTaskGuard>>,
+    swr_lifecycle: SwrLifecycle,
     pub _bg_tasks: BackgroundTaskGuard,
 }
 
@@ -289,6 +316,7 @@ impl GatewayState {
             metrics,
             pool_fingerprint,
             pool_bg_tasks,
+            swr_lifecycle: SwrLifecycle::new(),
             _bg_tasks: bg_tasks,
         })
     }
@@ -1003,17 +1031,60 @@ async fn dispatch_request(
         None
     };
 
-    // 6. Check stateless in-memory response cache (Arc<CachedResponse> + memoized compressed body)
-    //    and coalesce concurrent misses per key via singleflight.
+    // 6. Check stateless in-memory response cache (Arc<CachedResponse> + memoized compressed body),
+    //    handle stale-while-revalidate background refresh, and coalesce concurrent misses via singleflight.
     let mut coalesce_leader: Option<InFlightLeader> = None;
     if let (Some(cache), Some(key)) = (&endpoint.cache, &cache_key) {
         let mut counted_miss = false;
         loop {
-            if let Some(cached) = cache.get(key) {
-                state.metrics.inc_cache_hit();
-                let resp =
-                    build_cached_response(endpoint, &parts.headers, is_head, &cached, "HIT").await;
-                return (resp, matched_ep);
+            match cache.lookup(key) {
+                CacheLookup::Fresh(cached) => {
+                    state.metrics.inc_cache_hit();
+                    let resp =
+                        build_cached_response(endpoint, &parts.headers, is_head, &cached, "HIT")
+                            .await;
+                    return (resp, matched_ep);
+                }
+                CacheLookup::Stale(stale) => {
+                    state.metrics.inc_cache_stale();
+                    // Trigger at most one background refresh via the shared singleflight map.
+                    if tokio::runtime::Handle::try_current().is_ok() {
+                        if let Some(leader) = cache.try_begin_background_refresh(key) {
+                            let forwarding_headers = build_forwarding_headers(
+                                state,
+                                parts,
+                                peer_ip,
+                                peer_ip_header,
+                                client_ip,
+                                is_tls,
+                            );
+                            spawn_swr_background_refresh(
+                                state,
+                                Arc::clone(endpoint),
+                                Arc::clone(cache),
+                                key.clone(),
+                                leader,
+                                upstream_method.clone(),
+                                parts.headers.clone(),
+                                parts.uri.authority().cloned(),
+                                forwarding_headers,
+                                propagated_headers.clone(),
+                                matched
+                                    .params
+                                    .iter()
+                                    .map(|&(k, v)| (k.to_string(), v.to_string()))
+                                    .collect(),
+                                filtered_query.as_deref().map(str::to_string),
+                                is_head,
+                            );
+                        }
+                    }
+                    let resp =
+                        build_cached_response(endpoint, &parts.headers, is_head, &stale, "STALE")
+                            .await;
+                    return (resp, matched_ep);
+                }
+                CacheLookup::Miss => {}
             }
             if !counted_miss {
                 state.metrics.inc_cache_miss();
@@ -1024,7 +1095,7 @@ async fn dispatch_request(
                 CoalesceRole::Leader(leader) => {
                     // Double-check cache in case a previous leader stored the entry right before
                     // we acquired leadership, avoiding a redundant upstream call.
-                    if let Some(cached) = cache.get(key) {
+                    if let CacheLookup::Fresh(cached) = cache.lookup(key) {
                         leader.complete_cached(Arc::clone(&cached));
                         state.metrics.inc_cache_hit();
                         let resp = build_cached_response(
@@ -1363,6 +1434,143 @@ async fn dispatch_request(
             (resp, matched_ep)
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_swr_background_refresh(
+    state: &GatewayState,
+    endpoint: Arc<CompiledEndpoint>,
+    cache: Arc<ResponseCache>,
+    cache_key: String,
+    leader: InFlightLeader,
+    upstream_method: Method,
+    req_headers: HeaderMap,
+    req_authority: Option<http::uri::Authority>,
+    forwarding_headers: SmallVec<[(HeaderName, HeaderValue); 4]>,
+    propagated_headers: SmallVec<[(HeaderName, HeaderValue); 4]>,
+    params: Vec<(String, String)>,
+    filtered_query: Option<String>,
+    is_head: bool,
+) {
+    // Capture only owned/Arc handles (NEVER Arc<GatewayState>, so GatewayState drops cleanly on reload).
+    let client = state.client.clone();
+    let h2_client = state.h2_client.clone();
+    let metrics = Arc::clone(&state.metrics);
+    let tracing_enabled = state.config.tracing_enabled;
+    let mut cancel_rx = state.swr_lifecycle.subscribe();
+
+    tokio::spawn(async move {
+        if *cancel_rx.borrow() {
+            drop(leader);
+            return;
+        }
+
+        let refresh_deadline = tokio::time::Instant::now() + endpoint.timeout;
+        let outer_deadline = refresh_deadline + Duration::from_millis(50);
+        let max_body = endpoint.max_body_bytes;
+        let param_refs: SmallVec<[(&str, &str); 4]> = params
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+
+        let refresh_fut = tokio::time::timeout_at(outer_deadline, async {
+            match endpoint.output_encoding {
+                OutputEncoding::NoOp => {
+                    let backend0 = &endpoint.backends[0];
+                    let upstream_client =
+                        backend0
+                            .client
+                            .as_deref()
+                            .unwrap_or(if backend0.http2_only {
+                                &h2_client
+                            } else {
+                                &client
+                            });
+                    let res = execute_passthrough(
+                        upstream_client,
+                        &metrics,
+                        &endpoint,
+                        &upstream_method,
+                        &req_headers,
+                        req_authority.as_ref(),
+                        &forwarding_headers,
+                        &propagated_headers,
+                        &param_refs,
+                        filtered_query.as_deref(),
+                        PassthroughReqBody::Empty,
+                        None,
+                        true,
+                        is_head,
+                        max_body,
+                        refresh_deadline,
+                        tracing_enabled,
+                    )
+                    .await
+                    .ok()?;
+                    match res.body {
+                        PassthroughBody::Buffered(body) => {
+                            let upstream_cacheable = is_response_cacheable(&res.headers);
+                            Some((res.status, res.headers, body, upstream_cacheable))
+                        }
+                        PassthroughBody::Stream(_) => None,
+                    }
+                }
+                OutputEncoding::Json => {
+                    let empty_body = Bytes::new();
+                    let res = execute_aggregate(
+                        &client,
+                        &h2_client,
+                        &metrics,
+                        &endpoint,
+                        &upstream_method,
+                        &req_headers,
+                        req_authority.as_ref(),
+                        &forwarding_headers,
+                        &propagated_headers,
+                        &param_refs,
+                        filtered_query.as_deref(),
+                        &empty_body,
+                        max_body,
+                        refresh_deadline,
+                        tracing_enabled,
+                    )
+                    .await
+                    .ok()?;
+                    let mut headers = HeaderMap::with_capacity(endpoint.response_headers.len() + 3);
+                    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                    Some((res.status, headers, res.body, res.upstream_cacheable))
+                }
+            }
+        });
+
+        let result = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
+                // GatewayState dropped on reload/shutdown: stop background refresh immediately
+                // and drop `leader` to release the singleflight slot cleanly.
+                drop(leader);
+                return;
+            }
+            res = refresh_fut => res,
+        };
+
+        if let Ok(Some((status, mut headers, body, upstream_cacheable))) = result {
+            for (k, v) in &endpoint.response_headers {
+                headers.append(k.clone(), v.clone());
+            }
+            if status.is_success() && upstream_cacheable && is_response_cacheable(&headers) {
+                if let Some(entry) = cache.insert(cache_key, status, headers, body) {
+                    leader.complete_cached(entry);
+                    return;
+                }
+            }
+            // Non-cacheable response: keep existing stale entry intact and release singleflight slot.
+            leader.complete_uncacheable();
+        } else {
+            // Upstream failure or timeout: keep existing stale entry intact until stale_until ends.
+            drop(leader);
+        }
+    });
 }
 
 #[inline]
