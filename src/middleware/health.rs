@@ -2,7 +2,7 @@ use crate::cluster::events::{ClusterEvent, EventBus};
 use crate::config::compiled::{CompiledUrlTemplate, HostOverride};
 use crate::config::{DiscoveryConfig, HealthCheckConfig, OutlierDetectionConfig};
 use crate::proxy::client::{UpstreamBody, UpstreamClient};
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use futures_util::stream::{self, StreamExt};
 use http::header::HOST;
 use http::{Method, Request, Uri};
@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
@@ -20,7 +20,7 @@ use tracing::{debug, warn};
 const HEALTH_PROBE_CONCURRENCY: usize = 32;
 /// Default cap for remote ejection durations when passive outlier detection is not configured.
 const DEFAULT_REMOTE_EJECTION_CAP: Duration = Duration::from_secs(30);
-/// Default minimum percentage of hosts that must remain available after a remote ejection.
+/// Default maximum percentage of a backend's hosts that may remain ejected via remote signals.
 const DEFAULT_MAX_REMOTE_EJECTION_PERCENT: u8 = 50;
 
 /// State transition reported by [`HostSlot::record_active_result`].
@@ -267,7 +267,7 @@ pub struct HostHealthPool {
     pub health_check: Option<HealthCheckConfig>,
     pub outlier_detection: Option<OutlierDetectionConfig>,
     rr_counter: AtomicUsize,
-    cluster_sink: OnceLock<ClusterSink>,
+    cluster_sink: ArcSwapOption<ClusterSink>,
     max_remote_ejection_percent: AtomicU8,
     remote_eject_lock: Mutex<()>,
 }
@@ -284,23 +284,34 @@ impl HostHealthPool {
             health_check,
             outlier_detection,
             rr_counter: AtomicUsize::new(0),
-            cluster_sink: OnceLock::new(),
+            cluster_sink: ArcSwapOption::empty(),
             max_remote_ejection_percent: AtomicU8::new(DEFAULT_MAX_REMOTE_EJECTION_PERCENT),
             remote_eject_lock: Mutex::new(()),
         }
     }
 
-    /// Attach this pool to the cluster event bus (idempotent via `OnceLock`).
+    /// Attach (or re-attach) this pool to the cluster event bus.
     ///
-    /// Stores only a `Weak` reference to `bus` so pools held in old reload state
-    /// never prevent `ClusterHandle` shutdown.
+    /// Replaces any previously attached sink (e.g. across SIGHUP cluster reloads) and stores only
+    /// a `Weak` reference to `bus` so pools held in old reload state never prevent `ClusterHandle`
+    /// shutdown.
     pub fn attach_cluster(&self, bus: &Arc<EventBus>, id: String, max_remote_ejection_percent: u8) {
         self.max_remote_ejection_percent
             .store(max_remote_ejection_percent.min(100), Ordering::Relaxed);
-        let _ = self.cluster_sink.set(ClusterSink {
+        self.cluster_sink.store(Some(Arc::new(ClusterSink {
             id,
             target: SinkTarget::Bus(Arc::downgrade(bus)),
-        });
+        })));
+    }
+
+    /// Detach this pool from any previously attached cluster event bus.
+    pub fn detach_cluster(&self) {
+        self.cluster_sink.store(None);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_cluster_sink(&self) -> bool {
+        self.cluster_sink.load().is_some()
     }
 
     #[cfg(test)]
@@ -312,15 +323,16 @@ impl HostHealthPool {
     ) {
         self.max_remote_ejection_percent
             .store(max_remote_ejection_percent.min(100), Ordering::Relaxed);
-        let _ = self.cluster_sink.set(ClusterSink {
+        self.cluster_sink.store(Some(Arc::new(ClusterSink {
             id,
             target: SinkTarget::Test(Arc::new(sink)),
-        });
+        })));
     }
 
     #[inline]
     fn emit_host_eject(&self, host: &str, dur: Duration) {
-        if let Some(sink) = self.cluster_sink.get() {
+        let guard = self.cluster_sink.load();
+        if let Some(sink) = guard.as_deref() {
             let for_ms = u64::try_from(dur.as_millis()).unwrap_or(u64::MAX).max(1);
             sink.emit(ClusterEvent::HostEject {
                 id: sink.id.clone(),
@@ -332,7 +344,8 @@ impl HostHealthPool {
 
     #[inline]
     fn emit_host_down(&self, host: &str, dur: Duration) {
-        if let Some(sink) = self.cluster_sink.get() {
+        let guard = self.cluster_sink.load();
+        if let Some(sink) = guard.as_deref() {
             let for_ms = u64::try_from(dur.as_millis()).unwrap_or(u64::MAX).max(1);
             sink.emit(ClusterEvent::HostDown {
                 id: sink.id.clone(),
@@ -344,7 +357,8 @@ impl HostHealthPool {
 
     #[inline]
     fn emit_host_up(&self, host: &str) {
-        if let Some(sink) = self.cluster_sink.get() {
+        let guard = self.cluster_sink.load();
+        if let Some(sink) = guard.as_deref() {
             sink.emit(ClusterEvent::HostUp {
                 id: sink.id.clone(),
                 host: host.to_string(),
@@ -356,7 +370,8 @@ impl HostHealthPool {
     ///
     /// Caps `dur` at `outlier_detection.base_ejection_time` (or 30s when outlier detection is not
     /// configured). Returns `false` and ignores the event when `host` is unknown, `dur` is zero,
-    /// or applying it would leave `available_hosts * 100 < total_hosts * max_remote_ejection_percent`.
+    /// or applying it would make `unavailable_hosts * 100 > total_hosts * max_remote_ejection_percent`
+    /// (exceeding the maximum percentage of hosts that may remain ejected via remote signals).
     /// Never emits a cluster event.
     pub fn apply_remote_ejection(&self, host: &str, dur: Duration) -> bool {
         if dur.is_zero() {
@@ -384,8 +399,9 @@ impl HostHealthPool {
             .iter()
             .filter(|s| !Arc::ptr_eq(s, target) && s.is_available(now_ms))
             .count();
+        let unavailable_after = total_hosts.saturating_sub(available_after);
         let max_pct = self.max_remote_ejection_percent.load(Ordering::Relaxed) as usize;
-        if available_after.saturating_mul(100) < total_hosts.saturating_mul(max_pct) {
+        if unavailable_after.saturating_mul(100) > total_hosts.saturating_mul(max_pct) {
             return false;
         }
 
@@ -1086,5 +1102,150 @@ mod tests {
             until >= before + 30_000 && until <= after + 30_000,
             "without outlier_detection, remote ejection must be capped at 30s (before={before}, until={until}, after={after})"
         );
+    }
+
+    #[test]
+    fn remote_ejection_blast_radius_caps_25_0_100() {
+        use crate::cluster::RedisStore;
+        use crate::config::ClusterRedisConfig;
+        use crate::metrics::Metrics;
+
+        let metrics = Arc::new(Metrics::new());
+        let store = RedisStore::new(
+            &ClusterRedisConfig {
+                url: "redis://127.0.0.1:6379".to_string(),
+                ..Default::default()
+            },
+            Arc::clone(&metrics),
+        )
+        .expect("dummy store");
+        let (bus, _rx) = EventBus::new(store, metrics);
+
+        let make_4_host_pool = |max_pct: u8| {
+            let slots: Vec<Arc<HostSlot>> = (1..=4)
+                .map(|i| Arc::new(HostSlot::new(format!("http://h{i}"), None)))
+                .collect();
+            let pool = HostHealthPool::new(slots.clone(), None, None);
+            pool.attach_cluster(&bus, format!("pool-{max_pct}"), max_pct);
+            (pool, slots)
+        };
+
+        // 25% of 4 hosts = 1 host may be ejected; 2nd is rejected.
+        let (pool25, slots25) = make_4_host_pool(25);
+        assert!(
+            pool25.apply_remote_ejection("http://h1", Duration::from_secs(10)),
+            "1st of 4 hosts (25%) must be allowed under 25% cap"
+        );
+        assert!(!slots25[0].is_available(pool25.now_ms()));
+        assert!(
+            pool25.apply_remote_ejection("http://h1", Duration::from_secs(10)),
+            "refreshing already-ejected 1st host must still succeed under 25% cap"
+        );
+        assert!(
+            !pool25.apply_remote_ejection("http://h2", Duration::from_secs(10)),
+            "2nd of 4 hosts (50%) must be rejected under 25% cap"
+        );
+        assert!(slots25[1].is_available(pool25.now_ms()));
+
+        // 0% cap: every remote ejection is rejected.
+        let (pool0, slots0) = make_4_host_pool(0);
+        assert!(
+            !pool0.apply_remote_ejection("http://h1", Duration::from_secs(10)),
+            "0% cap must reject every remote ejection"
+        );
+        assert!(slots0[0].is_available(pool0.now_ms()));
+
+        // 100% cap: all 4 hosts may be remotely ejected.
+        let (pool100, slots100) = make_4_host_pool(100);
+        for (idx, host) in ["http://h1", "http://h2", "http://h3", "http://h4"]
+            .iter()
+            .enumerate()
+        {
+            assert!(
+                pool100.apply_remote_ejection(host, Duration::from_secs(10)),
+                "100% cap must allow ejecting host {host}"
+            );
+            assert!(!slots100[idx].is_available(pool100.now_ms()));
+        }
+    }
+
+    #[test]
+    fn reattach_cluster_emits_to_new_bus_and_detach_stops_emission() {
+        use crate::cluster::RedisStore;
+        use crate::config::ClusterRedisConfig;
+        use crate::metrics::Metrics;
+        use tokio::sync::mpsc::error::TryRecvError;
+
+        let metrics = Arc::new(Metrics::new());
+        let store1 = RedisStore::new(
+            &ClusterRedisConfig {
+                url: "redis://127.0.0.1:6379".to_string(),
+                ..Default::default()
+            },
+            Arc::clone(&metrics),
+        )
+        .expect("dummy store 1");
+        let store2 = RedisStore::new(
+            &ClusterRedisConfig {
+                url: "redis://127.0.0.1:6379".to_string(),
+                ..Default::default()
+            },
+            Arc::clone(&metrics),
+        )
+        .expect("dummy store 2");
+        let (bus1, mut rx1) = EventBus::new(store1, Arc::clone(&metrics));
+        let (bus2, mut rx2) = EventBus::new(store2, metrics);
+
+        let od = OutlierDetectionConfig {
+            consecutive_failures: 1,
+            base_ejection_time: Duration::from_secs(5),
+            max_ejection_time: Duration::from_secs(30),
+            ejection_decay: None,
+        };
+        let s1 = Arc::new(HostSlot::new("http://h1".into(), None));
+        let s2 = Arc::new(HostSlot::new("http://h2".into(), None));
+        let s3 = Arc::new(HostSlot::new("http://h3".into(), None));
+        let pool = HostHealthPool::new(
+            vec![Arc::clone(&s1), Arc::clone(&s2), Arc::clone(&s3)],
+            None,
+            Some(od),
+        );
+
+        // Attach to bus1: emits to bus1 only.
+        pool.attach_cluster(&bus1, "pool-bus1".to_string(), 50);
+        pool.record_passive_outcome(&s1, true);
+        assert_eq!(
+            rx1.try_recv().expect("bus1 must receive HostEject"),
+            ClusterEvent::HostEject {
+                id: "pool-bus1".to_string(),
+                host: "http://h1".to_string(),
+                for_ms: 5_000,
+            }
+        );
+        assert_eq!(rx2.try_recv(), Err(TryRecvError::Empty));
+
+        // Re-attach to bus2: emits to bus2 and NOT bus1.
+        pool.attach_cluster(&bus2, "pool-bus2".to_string(), 50);
+        pool.record_passive_outcome(&s2, true);
+        assert_eq!(
+            rx2.try_recv()
+                .expect("bus2 must receive HostEject after re-attach"),
+            ClusterEvent::HostEject {
+                id: "pool-bus2".to_string(),
+                host: "http://h2".to_string(),
+                for_ms: 5_000,
+            }
+        );
+        assert_eq!(
+            rx1.try_recv(),
+            Err(TryRecvError::Empty),
+            "old bus1 must not receive events after re-attach"
+        );
+
+        // Detach: stops emitting to either bus.
+        pool.detach_cluster();
+        pool.record_passive_outcome(&s3, true);
+        assert_eq!(rx1.try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(rx2.try_recv(), Err(TryRecvError::Empty));
     }
 }

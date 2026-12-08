@@ -654,6 +654,8 @@ impl CompiledBackend {
                     handle.cfg.health.max_remote_ejection_percent,
                 );
                 handle.events.register_pool(cluster_pool_id, &pool);
+            } else {
+                pool.detach_cluster();
             }
             next_state
                 .health_pools
@@ -692,6 +694,8 @@ impl CompiledBackend {
                 ]);
                 cb.attach_cluster(&handle.events, cluster_cb_id.clone());
                 handle.events.register_breaker(cluster_cb_id, &cb);
+            } else {
+                cb.detach_cluster();
             }
             next_state
                 .circuit_breakers
@@ -1958,5 +1962,136 @@ endpoints:
             cluster_health_pool_id("GET", "/v1/data", 0, &[], Some(&disc2)),
             "pools with different discovery configs must get different cluster ids"
         );
+    }
+
+    #[test]
+    fn compile_with_carryover_reattaches_and_detaches_cluster_sinks() {
+        use crate::config::{
+            ClusterConfig, ClusterHealthConfig, ClusterRedisConfig, ClusterToggle,
+        };
+
+        let redis_cfg = || ClusterRedisConfig {
+            url: "redis://127.0.0.1:6379".to_string(),
+            ..Default::default()
+        };
+
+        let cfg = GatewayConfig::from_yaml_str(
+            r#"
+version: 1
+name: reload-sink-test
+endpoints:
+  - path: "/v1/data"
+    method: "GET"
+    backends:
+      - hosts: ["http://10.0.0.1:8080", "http://10.0.0.2:8080"]
+        url_pattern: "/data"
+        outlier_detection:
+          consecutive_failures: 2
+          base_ejection_time: "5s"
+          max_ejection_time: "30s"
+        circuit_breaker:
+          max_errors: 3
+          timeout: "5s"
+"#,
+        )
+        .expect("cfg");
+
+        let metrics = Arc::new(Metrics::new());
+        let cluster_on = ClusterHandle::start(
+            &ClusterConfig {
+                enabled: true,
+                redis: redis_cfg(),
+                ..Default::default()
+            },
+            Arc::clone(&metrics),
+        )
+        .expect("cluster_on");
+
+        let (compiled1, _) =
+            CompiledGateway::compile_with_carryover(&cfg, &metrics, None, Some(&cluster_on))
+                .expect("compile 1");
+        let b1 = &compiled1.endpoints[0].backends[0];
+        let pool1 = b1.health_pool.as_ref().expect("pool1");
+        let cb1 = b1.circuit_breaker.as_ref().expect("cb1");
+        assert!(pool1.has_cluster_sink());
+        assert!(cb1.has_cluster_sink());
+
+        // Reload with health & circuit_breaker toggles disabled: reuses pool/cb and detaches sinks.
+        let cluster_toggles_off = ClusterHandle::start(
+            &ClusterConfig {
+                enabled: true,
+                redis: redis_cfg(),
+                health: ClusterHealthConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+                circuit_breaker: ClusterToggle { enabled: false },
+                ..Default::default()
+            },
+            Arc::clone(&metrics),
+        )
+        .expect("cluster_toggles_off");
+
+        let (compiled2, _) = CompiledGateway::compile_with_carryover(
+            &cfg,
+            &metrics,
+            Some(&compiled1.reload_state),
+            Some(&cluster_toggles_off),
+        )
+        .expect("compile 2");
+        let b2 = &compiled2.endpoints[0].backends[0];
+        let pool2 = b2.health_pool.as_ref().expect("pool2");
+        let cb2 = b2.circuit_breaker.as_ref().expect("cb2");
+        assert!(Arc::ptr_eq(pool1, pool2), "health pool must be reused");
+        assert!(Arc::ptr_eq(cb1, cb2), "circuit breaker must be reused");
+        assert!(
+            !pool2.has_cluster_sink(),
+            "reused pool must detach sink when cluster.health.enabled is false"
+        );
+        assert!(
+            !cb2.has_cluster_sink(),
+            "reused breaker must detach sink when cluster.circuit_breaker.enabled is false"
+        );
+
+        // Reload with cluster re-enabled on a fresh handle: reuses pool/cb and re-attaches sinks.
+        let cluster_on_2 = ClusterHandle::start(
+            &ClusterConfig {
+                enabled: true,
+                redis: redis_cfg(),
+                ..Default::default()
+            },
+            Arc::clone(&metrics),
+        )
+        .expect("cluster_on_2");
+        let (compiled3, _) = CompiledGateway::compile_with_carryover(
+            &cfg,
+            &metrics,
+            Some(&compiled2.reload_state),
+            Some(&cluster_on_2),
+        )
+        .expect("compile 3");
+        let b3 = &compiled3.endpoints[0].backends[0];
+        let pool3 = b3.health_pool.as_ref().expect("pool3");
+        let cb3 = b3.circuit_breaker.as_ref().expect("cb3");
+        assert!(Arc::ptr_eq(pool1, pool3));
+        assert!(Arc::ptr_eq(cb1, cb3));
+        assert!(pool3.has_cluster_sink());
+        assert!(cb3.has_cluster_sink());
+
+        // Reload with cluster removed (None): reuses pool/cb and detaches sinks.
+        let (compiled4, _) = CompiledGateway::compile_with_carryover(
+            &cfg,
+            &metrics,
+            Some(&compiled3.reload_state),
+            None,
+        )
+        .expect("compile 4");
+        let b4 = &compiled4.endpoints[0].backends[0];
+        let pool4 = b4.health_pool.as_ref().expect("pool4");
+        let cb4 = b4.circuit_breaker.as_ref().expect("cb4");
+        assert!(Arc::ptr_eq(pool1, pool4));
+        assert!(Arc::ptr_eq(cb1, cb4));
+        assert!(!pool4.has_cluster_sink());
+        assert!(!cb4.has_cluster_sink());
     }
 }

@@ -1,7 +1,8 @@
 use crate::cluster::events::{ClusterEvent, EventBus};
 use crate::config::CircuitBreakerConfig;
+use arc_swap::ArcSwapOption;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 const STATE_CLOSED: u8 = 0;
@@ -85,7 +86,7 @@ pub struct CircuitBreaker {
     timeout_ms: u64,
     epoch: Instant,
     state_and_data: AtomicU64,
-    cluster_sink: OnceLock<ClusterSink>,
+    cluster_sink: ArcSwapOption<ClusterSink>,
 }
 
 /// RAII guard for an acquired circuit breaker slot.
@@ -152,32 +153,44 @@ impl CircuitBreaker {
             timeout_ms,
             epoch: Instant::now(),
             state_and_data: AtomicU64::new(pack_state(STATE_CLOSED, 0, 0)),
-            cluster_sink: OnceLock::new(),
+            cluster_sink: ArcSwapOption::empty(),
         }
     }
 
-    /// Attach this breaker to the cluster event bus (idempotent via `OnceLock`).
+    /// Attach (or re-attach) this breaker to the cluster event bus.
     ///
-    /// Stores only a `Weak` reference to `bus` so breakers held in old reload state
-    /// never prevent `ClusterHandle` shutdown.
+    /// Replaces any previously attached sink (e.g. across SIGHUP cluster reloads) and stores only
+    /// a `Weak` reference to `bus` so breakers held in old reload state never prevent
+    /// `ClusterHandle` shutdown.
     pub fn attach_cluster(&self, bus: &Arc<EventBus>, id: String) {
-        let _ = self.cluster_sink.set(ClusterSink {
+        self.cluster_sink.store(Some(Arc::new(ClusterSink {
             id,
             target: SinkTarget::Bus(Arc::downgrade(bus)),
-        });
+        })));
+    }
+
+    /// Detach this breaker from any previously attached cluster event bus.
+    pub fn detach_cluster(&self) {
+        self.cluster_sink.store(None);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_cluster_sink(&self) -> bool {
+        self.cluster_sink.load().is_some()
     }
 
     #[cfg(test)]
     fn attach_test_sink(&self, id: String, sink: impl Fn(ClusterEvent) + Send + Sync + 'static) {
-        let _ = self.cluster_sink.set(ClusterSink {
+        self.cluster_sink.store(Some(Arc::new(ClusterSink {
             id,
             target: SinkTarget::Test(Arc::new(sink)),
-        });
+        })));
     }
 
     #[inline]
     fn emit_open(&self) {
-        if let Some(sink) = self.cluster_sink.get() {
+        let guard = self.cluster_sink.load();
+        if let Some(sink) = guard.as_deref() {
             sink.emit(ClusterEvent::CbOpen {
                 id: sink.id.clone(),
                 timeout_ms: self.timeout_ms,
@@ -187,7 +200,8 @@ impl CircuitBreaker {
 
     #[inline]
     fn emit_close(&self) {
-        if let Some(sink) = self.cluster_sink.get() {
+        let guard = self.cluster_sink.load();
+        if let Some(sink) = guard.as_deref() {
             sink.emit(ClusterEvent::CbClose {
                 id: sink.id.clone(),
             });
@@ -875,5 +889,72 @@ mod tests {
                 id: "cb-own".to_string(),
             }
         );
+    }
+
+    #[test]
+    fn reattach_cluster_emits_to_new_bus_and_detach_stops_emission() {
+        use crate::cluster::RedisStore;
+        use crate::config::ClusterRedisConfig;
+        use crate::metrics::Metrics;
+        use tokio::sync::mpsc::error::TryRecvError;
+
+        let metrics = Arc::new(Metrics::new());
+        let store1 = RedisStore::new(
+            &ClusterRedisConfig {
+                url: "redis://127.0.0.1:6379".to_string(),
+                ..Default::default()
+            },
+            Arc::clone(&metrics),
+        )
+        .expect("dummy store 1");
+        let store2 = RedisStore::new(
+            &ClusterRedisConfig {
+                url: "redis://127.0.0.1:6379".to_string(),
+                ..Default::default()
+            },
+            Arc::clone(&metrics),
+        )
+        .expect("dummy store 2");
+        let (bus1, mut rx1) = EventBus::new(store1, Arc::clone(&metrics));
+        let (bus2, mut rx2) = EventBus::new(store2, metrics);
+
+        let cb = breaker(1, 500);
+
+        // Attach to bus1: emits to bus1 only.
+        cb.attach_cluster(&bus1, "cb-bus1".to_string());
+        cb.record_failure();
+        assert_eq!(
+            rx1.try_recv().expect("bus1 must receive CbOpen"),
+            ClusterEvent::CbOpen {
+                id: "cb-bus1".to_string(),
+                timeout_ms: 500,
+            }
+        );
+        assert_eq!(rx2.try_recv(), Err(TryRecvError::Empty));
+
+        // Reset without emitting, then re-attach to bus2: emits to bus2 and NOT bus1.
+        cb.force_close_if_open();
+        cb.attach_cluster(&bus2, "cb-bus2".to_string());
+        cb.record_failure();
+        assert_eq!(
+            rx2.try_recv()
+                .expect("bus2 must receive CbOpen after re-attach"),
+            ClusterEvent::CbOpen {
+                id: "cb-bus2".to_string(),
+                timeout_ms: 500,
+            }
+        );
+        assert_eq!(
+            rx1.try_recv(),
+            Err(TryRecvError::Empty),
+            "old bus1 must not receive events after re-attach"
+        );
+
+        // Reset without emitting, then detach: stops emitting to either bus.
+        cb.force_close_if_open();
+        cb.detach_cluster();
+        cb.record_failure();
+        assert_eq!(rx1.try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(rx2.try_recv(), Err(TryRecvError::Empty));
     }
 }
