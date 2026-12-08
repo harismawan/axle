@@ -212,6 +212,9 @@ impl EffectiveRateLimiter {
     }
 }
 
+#[cfg(test)]
+type SweepVisitHook = Box<dyn FnMut(IpBucketKey, &AtomicBool) + Send>;
+
 enum RateLimiterInner {
     Global(AtomicGcraBucket),
     PerIp {
@@ -227,6 +230,8 @@ enum RateLimiterInner {
         last_overflow_warn_ms: AtomicU64,
         #[cfg(test)]
         overflow_warn_count: AtomicU64,
+        #[cfg(test)]
+        on_sweep_visit: Mutex<Option<SweepVisitHook>>,
         buckets: DashMap<IpBucketKey, BucketState>,
         dirty: Mutex<Vec<IpBucketKey>>,
         /// Lock-free shared overflow bucket used when `buckets` is saturated at `max_buckets`,
@@ -288,6 +293,8 @@ impl RateLimiter {
                     last_overflow_warn_ms: AtomicU64::new(0),
                     #[cfg(test)]
                     overflow_warn_count: AtomicU64::new(0),
+                    #[cfg(test)]
+                    on_sweep_visit: Mutex::new(None),
                     buckets: DashMap::with_capacity(max_buckets.min(1024)),
                     dirty: Mutex::new(Vec::new()),
                     overflow: AtomicGcraBucket::new(
@@ -377,6 +384,8 @@ impl RateLimiter {
                 last_overflow_warn_ms,
                 #[cfg(test)]
                 overflow_warn_count,
+                #[cfg(test)]
+                on_sweep_visit,
                 buckets,
                 dirty,
                 overflow,
@@ -428,9 +437,20 @@ impl RateLimiter {
                             .is_ok()
                     {
                         let stale_limit = *stale_after;
-                        let batched = self.batched_active.load(Ordering::Acquire);
-                        buckets.retain(|_, v| {
-                            if !batched {
+                        // Load `batched_active` per visited bucket so a SIGHUP reload flipping
+                        // false -> true mid-sweep is observed on subsequent shards rather than
+                        // clearing post-reload batched admissions. `dirty` is intentionally not
+                        // locked here to preserve lock ordering; any residual keys left in `dirty`
+                        // when `in_dirty` is cleared are drained by `set_batched_active(true)`
+                        // (`clear_unreported`) and tolerated by `drain_unreported_with_earliest`.
+                        buckets.retain(|key, v| {
+                            #[cfg(test)]
+                            if let Some(hook) = on_sweep_visit.lock().as_mut() {
+                                hook(*key, &self.batched_active);
+                            }
+                            #[cfg(not(test))]
+                            let _ = key;
+                            if !self.batched_active.load(Ordering::Acquire) {
                                 v.unreported = 0;
                                 v.earliest_unreported = None;
                                 v.in_dirty = false;
@@ -512,10 +532,14 @@ impl RateLimiter {
                 };
                 for key in keys {
                     let (count, earliest) = if let Some(mut entry) = buckets.get_mut(&key) {
-                        entry.in_dirty = false;
-                        let count = std::mem::replace(&mut entry.unreported, 0);
-                        let earliest = entry.earliest_unreported.take();
-                        (count, earliest)
+                        if !entry.in_dirty && entry.unreported == 0 {
+                            (0, None)
+                        } else {
+                            entry.in_dirty = false;
+                            let count = std::mem::replace(&mut entry.unreported, 0);
+                            let earliest = entry.earliest_unreported.take();
+                            (count, earliest)
+                        }
                     } else {
                         (0, None)
                     };
@@ -615,6 +639,13 @@ impl RateLimiter {
                 overflow_warn_count,
                 ..
             } => overflow_warn_count.load(Ordering::Relaxed),
+        }
+    }
+
+    #[cfg(test)]
+    fn set_sweep_visit_hook(&self, hook: Option<SweepVisitHook>) {
+        if let RateLimiterInner::PerIp { on_sweep_visit, .. } = &self.inner {
+            *on_sweep_visit.lock() = hook;
         }
     }
 }
@@ -1202,5 +1233,173 @@ mod tests {
                 "{strategy:?} earliest timestamp must reset after drain"
             );
         }
+    }
+
+    #[test]
+    fn sweep_observes_batched_active_flip_mid_iteration() {
+        let rl = RateLimiter::from_config_with_limits(
+            &ip_cfg(10.0, 4),
+            2,
+            10,
+            Duration::from_millis(25),
+            OVERFLOW_WARN_INTERVAL_MS,
+        );
+        let ip_a: IpAddr = "10.4.0.1".parse().unwrap();
+        let ip_b: IpAddr = "10.4.0.2".parse().unwrap();
+        let ip_c: IpAddr = "10.4.0.3".parse().unwrap();
+        let key_a = IpBucketKey::from_ip(ip_a);
+        let key_b = IpBucketKey::from_ip(ip_b);
+
+        // Fill table to max_buckets while batched mode is inactive
+        assert!(rl.check(ip_a));
+        assert!(rl.check(ip_b));
+        assert_eq!(rl.bucket_count(), 2);
+
+        // Wait past stale_after and sweep_interval_ms so both buckets are eligible for eviction
+        std::thread::sleep(Duration::from_millis(40));
+
+        // Seed both buckets with unreported counts and dirty pins (simulating a pre-flip stale
+        // bucket on the first visited shard and a post-flip batched admission on a later shard)
+        if let RateLimiterInner::PerIp { buckets, dirty, .. } = &rl.inner {
+            for key in [key_a, key_b] {
+                if let Some(mut entry) = buckets.get_mut(&key) {
+                    entry.unreported = 1;
+                    entry.earliest_unreported = Some(Instant::now());
+                    entry.in_dirty = true;
+                }
+                dirty.lock().push(key);
+            }
+        }
+
+        // Flip batched_active from false to true right before the second bucket is evaluated
+        let visited = Arc::new(Mutex::new(Vec::new()));
+        let visited_hook = Arc::clone(&visited);
+        rl.set_sweep_visit_hook(Some(Box::new(move |key, batched_active| {
+            let mut log = visited_hook.lock();
+            log.push(key);
+            if log.len() == 2 {
+                batched_active.store(true, Ordering::Release);
+            }
+        })));
+
+        // Trigger the saturated-table sweep
+        assert!(rl.check(ip_c));
+        rl.set_sweep_visit_hook(None);
+
+        let visited_keys = visited.lock().clone();
+        assert_eq!(
+            visited_keys.len(),
+            2,
+            "sweep must visit both buckets in the saturated table"
+        );
+        let first_key = visited_keys[0];
+        let second_key = visited_keys[1];
+
+        // First bucket (visited while batched_active == false) was cleared and evicted;
+        // second bucket (visited after flip to true) stayed pinned, and ip_c took the freed slot.
+        assert_eq!(rl.bucket_count(), 2);
+        if let RateLimiterInner::PerIp { buckets, .. } = &rl.inner {
+            assert!(
+                buckets.get(&first_key).is_none(),
+                "bucket visited before batched flip must be evicted"
+            );
+            let second_entry = buckets
+                .get(&second_key)
+                .expect("bucket visited after batched flip must remain pinned");
+            assert_eq!(second_entry.unreported, 1);
+            assert!(second_entry.earliest_unreported.is_some());
+            assert!(second_entry.in_dirty);
+        }
+
+        // Drain must tolerate the evicted first_key still sitting in dirty and report only second_key once
+        let mut drained = Vec::new();
+        rl.drain_unreported(&mut |ip, count| drained.push((ip, count)));
+        assert_eq!(
+            drained,
+            vec![(Some(second_key.to_ip()), 1)],
+            "drain must preserve post-flip bucket count and ignore evicted dirty key"
+        );
+
+        let mut drained_again = Vec::new();
+        rl.drain_unreported(&mut |ip, count| drained_again.push((ip, count)));
+        assert!(drained_again.is_empty());
+    }
+
+    #[test]
+    fn inactive_sweep_clearing_in_dirty_does_not_panic_or_double_report_on_drain() {
+        let rl = RateLimiter::from_config_with_limits(
+            &ip_cfg(10.0, 10),
+            2,
+            10,
+            Duration::from_millis(80),
+            OVERFLOW_WARN_INTERVAL_MS,
+        );
+        let ip_a: IpAddr = "10.5.0.1".parse().unwrap();
+        let ip_b: IpAddr = "10.5.0.2".parse().unwrap();
+        let ip_c: IpAddr = "10.5.0.3".parse().unwrap();
+        let key_b = IpBucketKey::from_ip(ip_b);
+
+        // Admit ip_a, wait until ip_a is stale, then admit fresh ip_b
+        assert!(rl.check(ip_a));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(rl.check(ip_b));
+        assert_eq!(rl.bucket_count(), 2);
+
+        // Simulate residual dirty state on fresh bucket ip_b while batched_active == false
+        if let RateLimiterInner::PerIp { buckets, dirty, .. } = &rl.inner {
+            if let Some(mut entry) = buckets.get_mut(&key_b) {
+                entry.unreported = 1;
+                entry.earliest_unreported = Some(Instant::now());
+                entry.in_dirty = true;
+            }
+            dirty.lock().push(key_b);
+        }
+
+        // Sweep while inactive: ip_a is evicted; ip_b is retained (fresh) with in_dirty cleared,
+        // while key_b remains in the dirty list.
+        assert!(rl.check(ip_c));
+        assert_eq!(rl.bucket_count(), 2);
+        if let RateLimiterInner::PerIp { buckets, dirty, .. } = &rl.inner {
+            let entry_b = buckets
+                .get(&key_b)
+                .expect("fresh bucket ip_b must be retained");
+            assert!(!entry_b.in_dirty);
+            assert_eq!(entry_b.unreported, 0);
+            assert!(entry_b.earliest_unreported.is_none());
+            assert_eq!(
+                dirty.lock().as_slice(),
+                &[key_b],
+                "dirty list still contains key_b prior to drain/clear"
+            );
+        }
+
+        // Case 1: drain directly while key_b is in dirty but bucket is no longer dirty
+        let mut drained_empty = Vec::new();
+        rl.drain_unreported(&mut |ip, count| drained_empty.push((ip, count)));
+        assert!(
+            drained_empty.is_empty(),
+            "drain must tolerate non-dirty bucket keys without reporting or panicking"
+        );
+
+        // Case 2: even if a residual key_b remained in dirty across a batched re-enable race
+        // and a subsequent batched admission re-queues key_b (creating a duplicate in dirty),
+        // drain must report the fresh admission exactly once without double-reporting.
+        if let RateLimiterInner::PerIp { dirty, .. } = &rl.inner {
+            dirty.lock().push(key_b);
+        }
+        rl.batched_active.store(true, Ordering::Release);
+        assert!(rl.check_and_count(ip_b, 10).0);
+
+        let mut drained_once = Vec::new();
+        rl.drain_unreported(&mut |ip, count| drained_once.push((ip, count)));
+        assert_eq!(
+            drained_once,
+            vec![(Some(ip_b), 1)],
+            "duplicate dirty key must not double-report fresh batched admission"
+        );
+
+        let mut drained_second = Vec::new();
+        rl.drain_unreported(&mut |ip, count| drained_second.push((ip, count)));
+        assert!(drained_second.is_empty());
     }
 }
