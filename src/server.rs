@@ -738,8 +738,7 @@ pub fn reload_state_from_config_with_tls(
         None
     };
 
-    let metrics = Arc::clone(&current.metrics);
-    let new_state = GatewayState::from_config_with_metrics(cfg, metrics)?;
+    let new_state = GatewayState::from_config_reloading(cfg, &current)?;
     new_state
         .metrics
         .config_reloads

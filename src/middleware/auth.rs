@@ -26,7 +26,7 @@ struct CompiledApiKey {
 
 enum JwtKeySource {
     Static(DecodingKey),
-    Jwks(JwksCache),
+    Jwks(Arc<JwksCache>),
 }
 
 /// Maximum allowed JWKS response body size (1 MiB) to prevent memory exhaustion.
@@ -41,7 +41,7 @@ struct JwksSnapshot {
     last_failure_at: Option<Instant>,
 }
 
-struct JwksCache {
+pub struct JwksCache {
     url: String,
     refresh_interval: Duration,
     failure_cooldown: Duration,
@@ -70,7 +70,7 @@ struct JwkEntry {
 }
 
 impl JwksCache {
-    fn new(url: String, refresh_interval: Duration) -> Self {
+    pub fn new(url: String, refresh_interval: Duration) -> Self {
         Self::with_cooldown(url, refresh_interval, DEFAULT_JWKS_FAILURE_COOLDOWN)
     }
 
@@ -245,12 +245,21 @@ struct EmptyClaims {}
 
 impl CompiledAuth {
     pub fn compile(cfg: &AuthConfig) -> Result<Self, ConfigError> {
+        Self::compile_with_jwks(cfg, &mut |url, interval| {
+            Arc::new(JwksCache::new(url.to_string(), interval))
+        })
+    }
+
+    pub fn compile_with_jwks(
+        cfg: &AuthConfig,
+        jwks_provider: &mut dyn FnMut(&str, Duration) -> Arc<JwksCache>,
+    ) -> Result<Self, ConfigError> {
         let api_key = match &cfg.api_key {
             Some(ak) => Some(CompiledApiKey::compile(ak)?),
             None => None,
         };
         let jwt = match &cfg.jwt {
-            Some(j) => Some(CompiledJwt::compile(j)?),
+            Some(j) => Some(CompiledJwt::compile_with_jwks(j, jwks_provider)?),
             None => None,
         };
         let propagated_header_names = jwt
@@ -358,7 +367,10 @@ impl CompiledApiKey {
 }
 
 impl CompiledJwt {
-    fn compile(cfg: &JwtAuthConfig) -> Result<Self, ConfigError> {
+    fn compile_with_jwks(
+        cfg: &JwtAuthConfig,
+        jwks_provider: &mut dyn FnMut(&str, Duration) -> Arc<JwksCache>,
+    ) -> Result<Self, ConfigError> {
         let header = HeaderName::from_bytes(cfg.header.as_bytes())
             .map_err(|e| ConfigError::Compile(format!("invalid jwt header: {e}")))?;
 
@@ -379,7 +391,7 @@ impl CompiledJwt {
         };
 
         let key_source = if let Some(jwks_url) = &cfg.jwks_url {
-            JwtKeySource::Jwks(JwksCache::new(jwks_url.clone(), cfg.jwks_refresh_interval))
+            JwtKeySource::Jwks(jwks_provider(jwks_url, cfg.jwks_refresh_interval))
         } else {
             let secret = cfg
                 .secret

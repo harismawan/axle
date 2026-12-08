@@ -4,6 +4,7 @@ pub mod passthrough;
 
 use crate::config::compiled::{
     validate_route_param, CompiledEndpoint, CompiledGateway, HeaderFilter, HostOverride,
+    PoolConfigFingerprint,
 };
 use crate::config::{ConfigError, GatewayConfig, OutputEncoding};
 use crate::metrics::Metrics;
@@ -110,12 +111,23 @@ pub fn is_response_cacheable(headers: &HeaderMap) -> bool {
     true
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PoolBgTaskKey {
+    pool_ptr: usize,
+    http2_only: bool,
+    custom_client_ptr: usize,
+    host_override_bytes: Option<Vec<u8>>,
+    preserve_host: bool,
+}
+
 pub struct GatewayState {
     pub config: CompiledGateway,
     pub router: Router,
     pub client: UpstreamClient,
     pub h2_client: UpstreamClient,
     pub metrics: Arc<Metrics>,
+    pool_fingerprint: PoolConfigFingerprint,
+    pool_bg_tasks: std::collections::HashMap<PoolBgTaskKey, Arc<BackgroundTaskGuard>>,
     pub _bg_tasks: BackgroundTaskGuard,
 }
 
@@ -129,34 +141,113 @@ impl GatewayState {
     /// (used by `axle check` dry-run validation).
     pub fn from_config_for_check(cfg: &GatewayConfig) -> Result<Self, ConfigError> {
         let metrics = Arc::new(Metrics::new());
-        Self::build_state(cfg, metrics, false)
+        Self::build_state(cfg, metrics, None, false)
     }
 
-    /// Build a fresh `GatewayState` preserving an existing `Metrics` registry (used for SIGHUP reload).
+    /// Build a fresh `GatewayState` preserving an existing `Metrics` registry.
     pub fn from_config_with_metrics(
         cfg: &GatewayConfig,
         metrics: Arc<Metrics>,
     ) -> Result<Self, ConfigError> {
-        Self::build_state(cfg, metrics, true)
+        Self::build_state(cfg, metrics, None, true)
+    }
+
+    /// Build a reloaded `GatewayState` carrying over unchanged stateful components
+    /// (rate limiters, circuit breakers, JWKS caches, health/outlier pools, response caches)
+    /// from `prev` and logging any reset components.
+    pub fn from_config_reloading(
+        cfg: &GatewayConfig,
+        prev: &GatewayState,
+    ) -> Result<Self, ConfigError> {
+        Self::build_state(cfg, Arc::clone(&prev.metrics), Some(prev), true)
     }
 
     fn build_state(
         cfg: &GatewayConfig,
         metrics: Arc<Metrics>,
+        prev: Option<&GatewayState>,
         spawn_bg: bool,
     ) -> Result<Self, ConfigError> {
-        let compiled = CompiledGateway::compile(cfg, &metrics)?;
+        let (compiled, mut resets) = CompiledGateway::compile_with_carryover(
+            cfg,
+            &metrics,
+            prev.map(|p| &p.config.reload_state),
+        )?;
         let router = Router::build(&compiled.endpoints)?;
-        let client = client::build_upstream_client(&compiled.server);
-        let h2_client = client::build_upstream_client_h2c(&compiled.server);
-        let mut bg_tasks = BackgroundTaskGuard::new();
+
+        let pool_fingerprint = PoolConfigFingerprint::from_server(&compiled.server);
+        let (client, h2_client, default_pools_reused) = match prev {
+            Some(p) if p.pool_fingerprint == pool_fingerprint => {
+                (p.client.clone(), p.h2_client.clone(), true)
+            }
+            Some(_) => {
+                resets.push("upstream_connection_pools".to_string());
+                (
+                    client::build_upstream_client(&compiled.server),
+                    client::build_upstream_client_h2c(&compiled.server),
+                    false,
+                )
+            }
+            None => (
+                client::build_upstream_client(&compiled.server),
+                client::build_upstream_client_h2c(&compiled.server),
+                false,
+            ),
+        };
+
+        if prev.is_some() {
+            if resets.is_empty() {
+                info!("configuration reload preserved all stateful components and upstream pools");
+            } else {
+                info!(
+                    reset_components = %resets.join(", "),
+                    "configuration reload reset changed stateful components"
+                );
+            }
+        }
+
+        let bg_tasks = BackgroundTaskGuard::new();
+        let mut pool_bg_tasks: std::collections::HashMap<PoolBgTaskKey, Arc<BackgroundTaskGuard>> =
+            std::collections::HashMap::new();
 
         if spawn_bg && tokio::runtime::Handle::try_current().is_ok() {
             for ep in &compiled.endpoints {
                 for backend in &ep.backends {
                     if let Some(pool) = &backend.health_pool {
+                        let (host_override_bytes, preserve_host) = match &backend.host_override {
+                            HostOverride::Default => (None, false),
+                            HostOverride::Fixed(hv) => (Some(hv.as_bytes().to_vec()), false),
+                            HostOverride::Preserve => (None, true),
+                        };
+                        let custom_client_ptr = backend
+                            .client
+                            .as_ref()
+                            .map(|c| Arc::as_ptr(c) as usize)
+                            .unwrap_or(0);
+                        let task_key = PoolBgTaskKey {
+                            pool_ptr: Arc::as_ptr(pool) as usize,
+                            http2_only: backend.http2_only,
+                            custom_client_ptr,
+                            host_override_bytes,
+                            preserve_host,
+                        };
+
+                        // If the pool AND its probe client/config were carried over unchanged,
+                        // carry over the existing Arc<BackgroundTaskGuard> so at most one set of
+                        // background tasks runs per live pool (zero duplicate probes during drain).
+                        let can_reuse_tasks = custom_client_ptr != 0 || default_pools_reused;
+                        if can_reuse_tasks {
+                            if let Some(existing_guard) =
+                                prev.and_then(|p| p.pool_bg_tasks.get(&task_key))
+                            {
+                                pool_bg_tasks.insert(task_key, Arc::clone(existing_guard));
+                                continue;
+                            }
+                        }
+
+                        let mut pool_guard = BackgroundTaskGuard::new();
                         if let Some(disc) = &backend.discovery {
-                            bg_tasks.push(spawn_dns_discovery_task(
+                            pool_guard.push(spawn_dns_discovery_task(
                                 Arc::clone(pool),
                                 disc.clone(),
                                 backend.url_template.clone(),
@@ -172,12 +263,15 @@ impl GatewayState {
                                     &client
                                 })
                                 .clone();
-                            bg_tasks.push(spawn_health_check_task(
+                            pool_guard.push(spawn_health_check_task(
                                 Arc::clone(pool),
                                 hc.clone(),
                                 probe_client,
                                 backend.host_override.clone(),
                             ));
+                        }
+                        if !pool_guard.is_empty() {
+                            pool_bg_tasks.insert(task_key, Arc::new(pool_guard));
                         }
                     }
                 }
@@ -190,6 +284,8 @@ impl GatewayState {
             client,
             h2_client,
             metrics,
+            pool_fingerprint,
+            pool_bg_tasks,
             _bg_tasks: bg_tasks,
         })
     }

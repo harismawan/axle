@@ -75,6 +75,11 @@ impl GlobalCacheBudget {
         self.caches.lock().push(Arc::downgrade(cache));
     }
 
+    /// Remove stale `Weak` handles left behind by dropped endpoint caches (e.g. after SIGHUP reload).
+    pub fn prune_dropped(&self) {
+        self.caches.lock().retain(|w| w.strong_count() > 0);
+    }
+
     #[inline]
     fn try_reserve(&self, amount: usize) -> bool {
         atomic_try_add_bounded(&self.current_bytes, amount, self.max_bytes)
@@ -230,6 +235,15 @@ pub struct ResponseCache {
     entries: DashMap<String, Arc<CachedResponse>>,
     /// FIFO insertion order `(key, generation)` for O(1) amortized eviction.
     evict_queue: Mutex<VecDeque<(String, u64)>>,
+}
+
+impl Drop for ResponseCache {
+    fn drop(&mut self) {
+        let remaining = self.budget.endpoint_bytes.swap(0, Ordering::AcqRel);
+        if remaining > 0 {
+            self.budget.global.release(remaining);
+        }
+    }
 }
 
 fn estimate_entry_bytes(key: &str, headers: &HeaderMap, body: &Bytes) -> usize {

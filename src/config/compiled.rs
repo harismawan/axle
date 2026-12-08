@@ -1,9 +1,10 @@
 use super::{
-    BackendConfig, BackendTlsConfig, ConfigError, DiscoveryConfig, EndpointConfig, ErrorStrategy,
-    GatewayConfig, OutputEncoding, ServerConfig,
+    AuthConfig, BackendConfig, BackendTlsConfig, CircuitBreakerConfig, CompressionConfig,
+    ConfigError, DiscoveryConfig, EndpointConfig, ErrorStrategy, GatewayConfig, HealthCheckConfig,
+    OutlierDetectionConfig, OutputEncoding, RateLimitConfig, RateLimitStrategy, ServerConfig,
 };
 use crate::metrics::{EndpointMetrics, Metrics};
-use crate::middleware::auth::CompiledAuth;
+use crate::middleware::auth::{CompiledAuth, JwksCache};
 use crate::middleware::cache::{GlobalCacheBudget, ResponseCache};
 use crate::middleware::circuit_breaker::CircuitBreaker;
 use crate::middleware::compression::CompiledCompression;
@@ -14,7 +15,7 @@ use crate::middleware::trusted_proxy::TrustedProxies;
 use crate::proxy::client::{build_custom_upstream_client, UpstreamClient};
 use http::header::{HeaderName, HeaderValue};
 use http::{Method, Uri};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -438,7 +439,7 @@ pub struct CompiledBackend {
     pub retries: u32,
     pub retry_backoff: Duration,
     pub retry_non_idempotent: bool,
-    pub circuit_breaker: Option<CircuitBreaker>,
+    pub circuit_breaker: Option<Arc<CircuitBreaker>>,
     pub http2_only: bool,
     /// Optional per-backend custom TLS client (deduplicated at compile time across identical TLS configs).
     pub client: Option<Arc<UpstreamClient>>,
@@ -457,11 +458,17 @@ pub enum ResolveUriError {
 }
 
 impl CompiledBackend {
+    #[allow(clippy::too_many_arguments)]
     pub fn compile(
         cfg: &BackendConfig,
         default_timeout: Duration,
         server_cfg: &ServerConfig,
-        tls_clients: &mut HashMap<(BackendTlsConfig, bool), Arc<UpstreamClient>>,
+        ep_method: &str,
+        ep_path: &str,
+        backend_idx: usize,
+        prev_state: Option<&ReloadStateRegistry>,
+        next_state: &mut ReloadStateRegistry,
+        resets: &mut Vec<String>,
     ) -> Result<Self, ConfigError> {
         let hosts: Vec<String> = cfg
             .hosts
@@ -552,16 +559,28 @@ impl CompiledBackend {
         };
 
         let client = if let Some(tls_cfg) = &effective_tls {
-            let key = (tls_cfg.clone(), cfg.http2_only);
-            if let Some(existing) = tls_clients.get(&key) {
+            let key = CustomTlsClientKey::new(server_cfg, tls_cfg, cfg.http2_only);
+            if let Some(existing) = next_state.custom_tls_clients.get(&key) {
                 Some(Arc::clone(existing))
+            } else if let Some(reused) = prev_state.and_then(|p| p.custom_tls_clients.get(&key)) {
+                next_state
+                    .custom_tls_clients
+                    .insert(key, Arc::clone(reused));
+                Some(Arc::clone(reused))
             } else {
+                if prev_state.is_some() {
+                    resets.push(format!(
+                        "endpoint {ep_method} {ep_path} backend[{backend_idx}] upstream_tls_client"
+                    ));
+                }
                 let built = Arc::new(build_custom_upstream_client(
                     server_cfg,
                     tls_cfg,
                     cfg.http2_only,
                 )?);
-                tls_clients.insert(key, Arc::clone(&built));
+                next_state
+                    .custom_tls_clients
+                    .insert(key, Arc::clone(&built));
                 Some(built)
             }
         } else {
@@ -583,22 +602,66 @@ impl CompiledBackend {
             || cfg.outlier_detection.is_some()
             || cfg.discovery.is_some()
         {
-            let slots: Vec<Arc<HostSlot>> = hosts
-                .iter()
-                .enumerate()
-                .map(|(i, h)| {
-                    let uri = static_uris.as_ref().and_then(|u| u.get(i).cloned());
-                    Arc::new(HostSlot::new(h.clone(), uri))
-                })
-                .collect();
-            Some(Arc::new(HostHealthPool::new(
-                slots,
-                cfg.health_check.clone(),
-                cfg.outlier_detection.clone(),
-            )))
+            let pool_id = (ep_method.to_string(), ep_path.to_string(), backend_idx);
+            let fp = HealthPoolFingerprint::from_backend(&hosts, cfg);
+            let reused = prev_state
+                .and_then(|p| p.health_pools.get(&pool_id))
+                .filter(|(prev_fp, _)| *prev_fp == fp)
+                .map(|(_, pool)| Arc::clone(pool));
+            let pool = match reused {
+                Some(pool) => pool,
+                None => {
+                    if prev_state.is_some() {
+                        resets.push(format!(
+                            "endpoint {ep_method} {ep_path} backend[{backend_idx}] health_pool"
+                        ));
+                    }
+                    let slots: Vec<Arc<HostSlot>> = hosts
+                        .iter()
+                        .enumerate()
+                        .map(|(i, h)| {
+                            let uri = static_uris.as_ref().and_then(|u| u.get(i).cloned());
+                            Arc::new(HostSlot::new(h.clone(), uri))
+                        })
+                        .collect();
+                    Arc::new(HostHealthPool::new(
+                        slots,
+                        cfg.health_check.clone(),
+                        cfg.outlier_detection.clone(),
+                    ))
+                }
+            };
+            next_state
+                .health_pools
+                .insert(pool_id, (fp, Arc::clone(&pool)));
+            Some(pool)
         } else {
             None
         };
+
+        let circuit_breaker = cfg.circuit_breaker.as_ref().map(|cb_cfg| {
+            let cb_id = (ep_method.to_string(), ep_path.to_string(), backend_idx);
+            let fp = CircuitBreakerFingerprint::from_backend(&hosts, cfg, cb_cfg);
+            let reused = prev_state
+                .and_then(|p| p.circuit_breakers.get(&cb_id))
+                .filter(|(prev_fp, _)| *prev_fp == fp)
+                .map(|(_, cb)| Arc::clone(cb));
+            let cb = match reused {
+                Some(cb) => cb,
+                None => {
+                    if prev_state.is_some() {
+                        resets.push(format!(
+                            "endpoint {ep_method} {ep_path} backend[{backend_idx}] circuit_breaker"
+                        ));
+                    }
+                    Arc::new(CircuitBreaker::from_config(cb_cfg))
+                }
+            };
+            next_state
+                .circuit_breakers
+                .insert(cb_id, (fp, Arc::clone(&cb)));
+            cb
+        });
 
         Ok(Self {
             hosts,
@@ -619,10 +682,7 @@ impl CompiledBackend {
             retries: cfg.retries,
             retry_backoff: cfg.retry_backoff,
             retry_non_idempotent: cfg.retry_non_idempotent,
-            circuit_breaker: cfg
-                .circuit_breaker
-                .as_ref()
-                .map(CircuitBreaker::from_config),
+            circuit_breaker,
             http2_only: cfg.http2_only,
             client,
             host_override,
@@ -789,23 +849,407 @@ struct GlobalDefaults<'a> {
     max_body_bytes: usize,
     cache_max_bytes: usize,
     global_cache_budget: &'a Arc<GlobalCacheBudget>,
+    cache_budget_reused: bool,
     access_log: bool,
     compression: Option<&'a CompiledCompression>,
+    compression_cfg: Option<&'a CompressionConfig>,
     cors: Option<&'a Arc<CompiledCors>>,
     rate_limit: Option<&'a Arc<RateLimiter>>,
     auth: Option<&'a Arc<CompiledAuth>>,
+    auth_cfg: Option<&'a AuthConfig>,
     input_headers: &'a [String],
     input_query_strings: &'a [String],
     response_headers: &'a HashMap<String, String>,
 }
 
+/// Canonical fingerprints for stateful components carried across SIGHUP reloads.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RateLimitFingerprint {
+    per_second_bits: u64,
+    burst: Option<u32>,
+    strategy: RateLimitStrategy,
+    overflow_multiplier: u32,
+}
+
+impl RateLimitFingerprint {
+    fn from_cfg(cfg: &RateLimitConfig) -> Self {
+        Self {
+            per_second_bits: cfg.per_second.to_bits(),
+            burst: cfg.burst,
+            strategy: cfg.strategy,
+            overflow_multiplier: cfg.overflow_multiplier,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DiscoveryFingerprint {
+    dns: String,
+    port: u16,
+    scheme: String,
+    refresh_interval: Duration,
+}
+
+impl DiscoveryFingerprint {
+    fn from_cfg(cfg: &DiscoveryConfig) -> Self {
+        Self {
+            dns: cfg.dns.clone(),
+            port: cfg.port,
+            scheme: cfg.scheme.to_ascii_lowercase(),
+            refresh_interval: cfg.refresh_interval,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct HealthCheckFingerprint {
+    path: String,
+    interval: Duration,
+    timeout: Duration,
+    healthy_threshold: u32,
+    unhealthy_threshold: u32,
+    expected_status: u16,
+}
+
+impl HealthCheckFingerprint {
+    fn from_cfg(cfg: &HealthCheckConfig) -> Self {
+        Self {
+            path: cfg.path.clone(),
+            interval: cfg.interval,
+            timeout: cfg.timeout,
+            healthy_threshold: cfg.healthy_threshold,
+            unhealthy_threshold: cfg.unhealthy_threshold,
+            expected_status: cfg.expected_status,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct OutlierFingerprint {
+    consecutive_failures: u32,
+    base_ejection_time: Duration,
+    max_ejection_time: Duration,
+    ejection_decay: Option<Duration>,
+}
+
+impl OutlierFingerprint {
+    fn from_cfg(cfg: &OutlierDetectionConfig) -> Self {
+        Self {
+            consecutive_failures: cfg.consecutive_failures,
+            base_ejection_time: cfg.base_ejection_time,
+            max_ejection_time: cfg.max_ejection_time,
+            ejection_decay: cfg.ejection_decay,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CircuitBreakerFingerprint {
+    hosts: Vec<String>,
+    discovery: Option<DiscoveryFingerprint>,
+    url_pattern: String,
+    max_errors: u32,
+    timeout: Duration,
+}
+
+impl CircuitBreakerFingerprint {
+    fn from_backend(hosts: &[String], cfg: &BackendConfig, cb: &CircuitBreakerConfig) -> Self {
+        Self {
+            hosts: hosts.to_vec(),
+            discovery: cfg.discovery.as_ref().map(DiscoveryFingerprint::from_cfg),
+            url_pattern: cfg.url_pattern.clone(),
+            max_errors: cb.max_errors,
+            timeout: cb.timeout,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct HealthPoolFingerprint {
+    hosts: Vec<String>,
+    url_pattern: String,
+    discovery: Option<DiscoveryFingerprint>,
+    health_check: Option<HealthCheckFingerprint>,
+    outlier_detection: Option<OutlierFingerprint>,
+}
+
+impl HealthPoolFingerprint {
+    fn from_backend(hosts: &[String], cfg: &BackendConfig) -> Self {
+        Self {
+            hosts: hosts.to_vec(),
+            url_pattern: cfg.url_pattern.clone(),
+            discovery: cfg.discovery.as_ref().map(DiscoveryFingerprint::from_cfg),
+            health_check: cfg
+                .health_check
+                .as_ref()
+                .map(HealthCheckFingerprint::from_cfg),
+            outlier_detection: cfg
+                .outlier_detection
+                .as_ref()
+                .map(OutlierFingerprint::from_cfg),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct JwksCacheKey {
+    url: String,
+    refresh_interval: Duration,
+}
+
+/// Full effective endpoint fingerprint guarding response cache reuse so a stale cached
+/// response can never be served under a changed backend, transform, filter, auth, or budget.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EndpointCacheFingerprint {
+    method: String,
+    path: String,
+    output_encoding: OutputEncoding,
+    cache_ttl: Duration,
+    cache_max_bytes: usize,
+    input_headers: Vec<String>,
+    input_query_strings: Vec<String>,
+    response_headers: BTreeMap<String, String>,
+    compression: Option<(usize, bool, bool)>,
+    auth_canonical: String,
+    backends: Vec<BackendCacheFingerprint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BackendCacheFingerprint {
+    hosts: Vec<String>,
+    discovery: Option<DiscoveryFingerprint>,
+    url_pattern: String,
+    method: Option<String>,
+    group: Option<String>,
+    target: Option<String>,
+    is_collection: bool,
+    allow: Vec<String>,
+    deny: Vec<String>,
+    mapping: BTreeMap<String, String>,
+    extra_headers: BTreeMap<String, String>,
+    on_error: ErrorStrategy,
+    fallback_json: Option<String>,
+    http2_only: bool,
+    tls: Option<BackendTlsConfig>,
+    host_header: Option<String>,
+    preserve_host: bool,
+}
+
+impl EndpointCacheFingerprint {
+    fn from_effective(
+        method: &str,
+        cfg: &EndpointConfig,
+        cache_ttl: Duration,
+        cache_max_bytes: usize,
+        defaults: &GlobalDefaults<'_>,
+    ) -> Self {
+        let mut input_headers: Vec<String> = cfg
+            .input_headers
+            .as_deref()
+            .unwrap_or(defaults.input_headers)
+            .iter()
+            .map(|h| h.to_ascii_lowercase())
+            .collect();
+        input_headers.sort();
+
+        let mut input_query_strings: Vec<String> = cfg
+            .input_query_strings
+            .as_deref()
+            .unwrap_or(defaults.input_query_strings)
+            .to_vec();
+        input_query_strings.sort();
+
+        let mut response_headers = BTreeMap::new();
+        for (k, v) in defaults.response_headers {
+            response_headers.insert(k.to_ascii_lowercase(), v.clone());
+        }
+        for (k, v) in &cfg.response_headers {
+            response_headers.insert(k.to_ascii_lowercase(), v.clone());
+        }
+
+        let effective_comp = match &cfg.compression {
+            Some(c) if c.enabled => Some((c.min_bytes, c.gzip, c.brotli)),
+            Some(_) => None,
+            None => defaults
+                .compression_cfg
+                .filter(|c| c.enabled)
+                .map(|c| (c.min_bytes, c.gzip, c.brotli)),
+        };
+
+        let effective_auth = match &cfg.auth {
+            Some(a) if a.disabled => None,
+            Some(a) => Some(a),
+            None => defaults.auth_cfg.filter(|a| !a.disabled),
+        };
+        let auth_canonical = canonical_auth_fingerprint(effective_auth);
+
+        let backends = cfg
+            .backends
+            .iter()
+            .map(|b| BackendCacheFingerprint {
+                hosts: b
+                    .hosts
+                    .iter()
+                    .map(|h| h.trim_end_matches('/').to_string())
+                    .collect(),
+                discovery: b.discovery.as_ref().map(DiscoveryFingerprint::from_cfg),
+                url_pattern: b.url_pattern.clone(),
+                method: b.method.as_ref().map(|m| m.to_uppercase()),
+                group: b.group.clone(),
+                target: b.target.clone(),
+                is_collection: b.is_collection,
+                allow: b.allow.clone(),
+                deny: b.deny.clone(),
+                mapping: b
+                    .mapping
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+                extra_headers: b
+                    .extra_headers
+                    .iter()
+                    .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+                    .collect(),
+                on_error: b.on_error,
+                fallback_json: b
+                    .fallback
+                    .as_ref()
+                    .and_then(|v| serde_json::to_string(v).ok()),
+                http2_only: b.http2_only,
+                tls: b.tls.clone(),
+                host_header: b.host_header.clone(),
+                preserve_host: b.preserve_host,
+            })
+            .collect();
+
+        Self {
+            method: method.to_string(),
+            path: cfg.path.clone(),
+            output_encoding: cfg.output_encoding,
+            cache_ttl,
+            cache_max_bytes,
+            input_headers,
+            input_query_strings,
+            response_headers,
+            compression: effective_comp,
+            auth_canonical,
+            backends,
+        }
+    }
+}
+
+fn canonical_auth_fingerprint(auth: Option<&AuthConfig>) -> String {
+    let Some(a) = auth else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    if let Some(ak) = &a.api_key {
+        let mut keys = ak.keys.clone();
+        keys.sort();
+        parts.push(format!(
+            "ak:{}:{}",
+            ak.header.to_ascii_lowercase(),
+            keys.join(",")
+        ));
+    }
+    if let Some(j) = &a.jwt {
+        let claims: BTreeMap<&String, &String> = j.propagate_claims.iter().collect();
+        parts.push(format!(
+            "jwt:{:?}:{:?}:{}:{}:{:?}:{:?}:{:?}:{:?}",
+            j.secret,
+            j.jwks_url,
+            j.jwks_refresh_interval.as_nanos(),
+            j.algorithm.to_uppercase(),
+            j.issuer,
+            j.audience,
+            j.header.to_ascii_lowercase(),
+            claims
+        ));
+    }
+    parts.join("|")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PoolConfigFingerprint {
+    pub pool_max_idle_per_host: usize,
+    pub pool_idle_timeout: Duration,
+    pub tcp_nodelay: bool,
+    pub connect_timeout: Duration,
+}
+
+impl PoolConfigFingerprint {
+    pub fn from_server(cfg: &ServerConfig) -> Self {
+        Self {
+            pool_max_idle_per_host: cfg.pool_max_idle_per_host,
+            pool_idle_timeout: cfg.pool_idle_timeout,
+            tcp_nodelay: cfg.tcp_nodelay,
+            connect_timeout: cfg.timeout,
+        }
+    }
+}
+
+fn file_stamp(path: Option<&str>) -> Option<(u64, u64)> {
+    let p = path?;
+    let meta = std::fs::metadata(p).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    Some((mtime_ns, meta.len()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CustomTlsClientKey {
+    pool: PoolConfigFingerprint,
+    tls: BackendTlsConfig,
+    http2_only: bool,
+    file_stamps: [Option<(u64, u64)>; 3],
+}
+
+impl CustomTlsClientKey {
+    fn new(server_cfg: &ServerConfig, tls: &BackendTlsConfig, http2_only: bool) -> Self {
+        Self {
+            pool: PoolConfigFingerprint::from_server(server_cfg),
+            tls: tls.clone(),
+            http2_only,
+            file_stamps: [
+                file_stamp(tls.ca_file.as_deref()),
+                file_stamp(tls.client_cert_file.as_deref()),
+                file_stamp(tls.client_key_file.as_deref()),
+            ],
+        }
+    }
+}
+
+/// Registry of stateful components owned by a `CompiledGateway`, used to carry unchanged
+/// runtime state over across `SIGHUP` configuration reloads. Never read on the hot path.
+#[derive(Default)]
+pub struct ReloadStateRegistry {
+    global_rate_limit: Option<(RateLimitFingerprint, Arc<RateLimiter>)>,
+    endpoint_rate_limits: HashMap<(String, String), (RateLimitFingerprint, Arc<RateLimiter>)>,
+    circuit_breakers:
+        HashMap<(String, String, usize), (CircuitBreakerFingerprint, Arc<CircuitBreaker>)>,
+    jwks_caches: HashMap<JwksCacheKey, Arc<JwksCache>>,
+    health_pools: HashMap<(String, String, usize), (HealthPoolFingerprint, Arc<HostHealthPool>)>,
+    global_cache_budget: Option<(usize, Arc<GlobalCacheBudget>)>,
+    response_caches: HashMap<(String, String), (EndpointCacheFingerprint, Arc<ResponseCache>)>,
+    custom_tls_clients: HashMap<CustomTlsClientKey, Arc<UpstreamClient>>,
+}
+
 impl CompiledEndpoint {
+    #[allow(clippy::too_many_arguments)]
     fn compile(
         cfg: &EndpointConfig,
         defaults: &GlobalDefaults<'_>,
         registry: &Metrics,
-        tls_clients: &mut HashMap<(BackendTlsConfig, bool), Arc<UpstreamClient>>,
+        prev_state: Option<&ReloadStateRegistry>,
+        next_state: &mut ReloadStateRegistry,
+        resets: &mut Vec<String>,
     ) -> Result<Self, ConfigError> {
+        let method = cfg.method.to_uppercase();
+        let ep_id = (method.clone(), cfg.path.clone());
         let ep_timeout = cfg.timeout.unwrap_or(defaults.timeout);
         let max_body_bytes = cfg.max_body_bytes.unwrap_or(defaults.max_body_bytes);
         let cache_max_bytes = cfg.cache_max_bytes.unwrap_or(defaults.cache_max_bytes);
@@ -825,13 +1269,37 @@ impl CompiledEndpoint {
 
         let rate_limit = match &cfg.rate_limit {
             Some(rl) if rl.disabled => None,
-            Some(rl) => Some(Arc::new(RateLimiter::from_config(rl))),
+            Some(rl) => {
+                let fp = RateLimitFingerprint::from_cfg(rl);
+                let reused = prev_state
+                    .and_then(|p| p.endpoint_rate_limits.get(&ep_id))
+                    .filter(|(prev_fp, _)| *prev_fp == fp)
+                    .map(|(_, limiter)| Arc::clone(limiter));
+                let limiter = match reused {
+                    Some(l) => l,
+                    None => {
+                        if prev_state.is_some() {
+                            resets.push(format!("endpoint {} {} rate_limit", method, cfg.path));
+                        }
+                        Arc::new(RateLimiter::from_config(rl))
+                    }
+                };
+                next_state
+                    .endpoint_rate_limits
+                    .insert(ep_id.clone(), (fp, Arc::clone(&limiter)));
+                Some(limiter)
+            }
             None => defaults.rate_limit.cloned(),
         };
 
         let auth = match &cfg.auth {
             Some(a) if a.disabled => None,
-            Some(a) => Some(Arc::new(CompiledAuth::compile(a)?)),
+            Some(a) => Some(Arc::new(CompiledAuth::compile_with_jwks(
+                a,
+                &mut |url, interval| {
+                    get_or_create_jwks_cache(url, interval, prev_state, next_state, resets)
+                },
+            )?)),
             None => defaults.auth.cloned(),
         };
 
@@ -867,16 +1335,55 @@ impl CompiledEndpoint {
         let response_headers: Vec<(HeaderName, HeaderValue)> = merged_hdrs.into_iter().collect();
 
         let mut backends = Vec::with_capacity(cfg.backends.len());
-        for b in &cfg.backends {
+        for (b_idx, b) in cfg.backends.iter().enumerate() {
             backends.push(CompiledBackend::compile(
                 b,
                 ep_timeout,
                 defaults.server,
-                tls_clients,
+                &method,
+                &cfg.path,
+                b_idx,
+                prev_state,
+                next_state,
+                resets,
             )?);
         }
 
-        let method = cfg.method.to_uppercase();
+        let cache = cfg.cache_ttl.map(|ttl| {
+            let fp = EndpointCacheFingerprint::from_effective(
+                &method,
+                cfg,
+                ttl,
+                cache_max_bytes,
+                defaults,
+            );
+            let reused = if defaults.cache_budget_reused {
+                prev_state
+                    .and_then(|p| p.response_caches.get(&ep_id))
+                    .filter(|(prev_fp, _)| *prev_fp == fp)
+                    .map(|(_, c)| Arc::clone(c))
+            } else {
+                None
+            };
+            let cache = match reused {
+                Some(c) => c,
+                None => {
+                    if prev_state.is_some() {
+                        resets.push(format!("endpoint {} {} response_cache", method, cfg.path));
+                    }
+                    ResponseCache::new_shared(
+                        ttl,
+                        cache_max_bytes,
+                        Arc::clone(defaults.global_cache_budget),
+                    )
+                }
+            };
+            next_state
+                .response_caches
+                .insert(ep_id, (fp, Arc::clone(&cache)));
+            cache
+        });
+
         let metrics = registry.register_endpoint(&method, &cfg.path);
         let catch_all_params = extract_catch_all_params(&cfg.path);
 
@@ -892,13 +1399,7 @@ impl CompiledEndpoint {
             input_headers,
             input_query_strings,
             response_headers,
-            cache: cfg.cache_ttl.map(|ttl| {
-                ResponseCache::new_shared(
-                    ttl,
-                    cache_max_bytes,
-                    Arc::clone(defaults.global_cache_budget),
-                )
-            }),
+            cache,
             rate_limit,
             auth,
             backends,
@@ -906,6 +1407,32 @@ impl CompiledEndpoint {
             catch_all_params,
         })
     }
+}
+
+fn get_or_create_jwks_cache(
+    url: &str,
+    refresh_interval: Duration,
+    prev_state: Option<&ReloadStateRegistry>,
+    next_state: &mut ReloadStateRegistry,
+    resets: &mut Vec<String>,
+) -> Arc<JwksCache> {
+    let key = JwksCacheKey {
+        url: url.to_string(),
+        refresh_interval,
+    };
+    if let Some(existing) = next_state.jwks_caches.get(&key) {
+        return Arc::clone(existing);
+    }
+    let cache = if let Some(prev_cache) = prev_state.and_then(|p| p.jwks_caches.get(&key)) {
+        Arc::clone(prev_cache)
+    } else {
+        if prev_state.is_some() {
+            resets.push(format!("jwks_cache({url})"));
+        }
+        Arc::new(JwksCache::new(url.to_string(), refresh_interval))
+    };
+    next_state.jwks_caches.insert(key, Arc::clone(&cache));
+    cache
 }
 
 pub struct CompiledGateway {
@@ -917,10 +1444,23 @@ pub struct CompiledGateway {
     pub cors: Option<Arc<CompiledCors>>,
     pub global_rate_limit: Option<Arc<RateLimiter>>,
     pub endpoints: Vec<Arc<CompiledEndpoint>>,
+    pub reload_state: ReloadStateRegistry,
 }
 
 impl CompiledGateway {
     pub fn compile(cfg: &GatewayConfig, metrics: &Metrics) -> Result<Self, ConfigError> {
+        let (compiled, _) = Self::compile_with_carryover(cfg, metrics, None)?;
+        Ok(compiled)
+    }
+
+    pub fn compile_with_carryover(
+        cfg: &GatewayConfig,
+        metrics: &Metrics,
+        prev_state: Option<&ReloadStateRegistry>,
+    ) -> Result<(Self, Vec<String>), ConfigError> {
+        let mut next_state = ReloadStateRegistry::default();
+        let mut resets = Vec::new();
+
         let trusted_proxies = TrustedProxies::compile(&cfg.server.trusted_proxies)?;
         let compression = cfg
             .server
@@ -934,16 +1474,67 @@ impl CompiledGateway {
             Some(c) if !c.disabled => Some(Arc::new(CompiledCors::compile(c)?)),
             _ => None,
         };
+
         let global_rate_limit = match &cfg.rate_limit {
-            Some(rl) if !rl.disabled => Some(Arc::new(RateLimiter::from_config(rl))),
-            _ => None,
-        };
-        let global_auth = match &cfg.auth {
-            Some(a) if !a.disabled => Some(Arc::new(CompiledAuth::compile(a)?)),
+            Some(rl) if !rl.disabled => {
+                let fp = RateLimitFingerprint::from_cfg(rl);
+                let reused = prev_state
+                    .and_then(|p| p.global_rate_limit.as_ref())
+                    .filter(|(prev_fp, _)| *prev_fp == fp)
+                    .map(|(_, l)| Arc::clone(l));
+                let limiter = match reused {
+                    Some(l) => l,
+                    None => {
+                        if prev_state.is_some() {
+                            resets.push("global rate_limit".to_string());
+                        }
+                        Arc::new(RateLimiter::from_config(rl))
+                    }
+                };
+                next_state.global_rate_limit = Some((fp, Arc::clone(&limiter)));
+                Some(limiter)
+            }
             _ => None,
         };
 
-        let global_cache_budget = GlobalCacheBudget::new(cfg.server.cache_total_max_bytes);
+        let global_auth = match &cfg.auth {
+            Some(a) if !a.disabled => Some(Arc::new(CompiledAuth::compile_with_jwks(
+                a,
+                &mut |url, interval| {
+                    get_or_create_jwks_cache(
+                        url,
+                        interval,
+                        prev_state,
+                        &mut next_state,
+                        &mut resets,
+                    )
+                },
+            )?)),
+            _ => None,
+        };
+
+        let (global_cache_budget, cache_budget_reused) = match prev_state
+            .and_then(|p| p.global_cache_budget.as_ref())
+            .filter(|(prev_max, _)| *prev_max == cfg.server.cache_total_max_bytes)
+        {
+            Some((_, budget)) => {
+                budget.prune_dropped();
+                (Arc::clone(budget), true)
+            }
+            None => {
+                if prev_state.is_some() {
+                    resets.push("global cache_total_max_bytes".to_string());
+                }
+                (
+                    GlobalCacheBudget::new(cfg.server.cache_total_max_bytes),
+                    false,
+                )
+            }
+        };
+        next_state.global_cache_budget = Some((
+            cfg.server.cache_total_max_bytes,
+            Arc::clone(&global_cache_budget),
+        ));
 
         let defaults = GlobalDefaults {
             server: &cfg.server,
@@ -951,37 +1542,44 @@ impl CompiledGateway {
             max_body_bytes: cfg.server.max_body_bytes,
             cache_max_bytes: cfg.server.cache_max_bytes,
             global_cache_budget: &global_cache_budget,
+            cache_budget_reused,
             access_log: cfg.server.access_log,
             compression: compression.as_ref(),
+            compression_cfg: cfg.server.compression.as_ref(),
             cors: cors.as_ref(),
             rate_limit: global_rate_limit.as_ref(),
             auth: global_auth.as_ref(),
+            auth_cfg: cfg.auth.as_ref(),
             input_headers: &cfg.input_headers,
             input_query_strings: &cfg.input_query_strings,
             response_headers: &cfg.response_headers,
         };
 
-        let mut tls_clients: HashMap<(BackendTlsConfig, bool), Arc<UpstreamClient>> =
-            HashMap::new();
         let mut endpoints = Vec::with_capacity(cfg.endpoints.len());
         for ep in &cfg.endpoints {
             endpoints.push(Arc::new(CompiledEndpoint::compile(
                 ep,
                 &defaults,
                 metrics,
-                &mut tls_clients,
+                prev_state,
+                &mut next_state,
+                &mut resets,
             )?));
         }
 
-        Ok(Self {
-            name: cfg.name.clone(),
-            server: cfg.server.clone(),
-            trusted_proxies,
-            compression,
-            request_id_header,
-            cors,
-            global_rate_limit,
-            endpoints,
-        })
+        Ok((
+            Self {
+                name: cfg.name.clone(),
+                server: cfg.server.clone(),
+                trusted_proxies,
+                compression,
+                request_id_header,
+                cors,
+                global_rate_limit,
+                endpoints,
+                reload_state: next_state,
+            },
+            resets,
+        ))
     }
 }

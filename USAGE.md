@@ -77,10 +77,16 @@ kill -HUP $(pidof axle)
 
 - Axle re-reads, validates, and compiles the new configuration.
 - When `server.tls` is enabled, Axle reloads the TLS certificate and private key files from disk and swaps the `TlsAcceptor` atomically for new connections (zero-downtime certificate rotation).
-- If valid, the active state is swapped atomically via `ArcSwap` **without dropping in-flight connections**, preserving metric counters (`axle_config_reloads_total` increments). Background health-check and DNS-discovery tasks from the previous state are aborted when the old state is dropped.
+- If valid, the active state is swapped atomically via `ArcSwap` **without dropping in-flight connections**, preserving metric counters (`axle_config_reloads_total` increments).
 - If the new YAML or TLS certificate files are invalid, Axle logs the error and **keeps the previous active configuration and certificates**.
 - Changes to listener/socket `server.*` fields captured at startup (`listen`, `admin_listen`, `max_connections`, `header_read_timeout`, `tls_handshake_timeout`, `http2_keep_alive_interval`, `http2_keep_alive_timeout`, `idle_timeout`, `write_timeout`, `tcp_nodelay`, `shutdown_timeout`, or enabling/disabling `tls`) require a full process restart. Axle logs a `WARN` listing the changed fields; in particular, adding or removing `server.admin_listen` keeps the startup listener behavior until restart so `/__health` is never orphaned.
-- In-memory state (rate limiters, circuit breakers, response caches, and per-host health/outlier state) is reset on reload because endpoints are recompiled.
+- **Selective state preservation**: Unchanged runtime state is carried over across reload by fingerprinting each owning component's effective config, and only changed components are reset (logged at `INFO`):
+  - **Global & per-endpoint rate limiters**: reused when `(per_second, burst, strategy, overflow_multiplier)` is unchanged (for per-endpoint limiters, also keyed by `(method, path)`). Endpoints inheriting the global rate limiter continue sharing the reused global `Arc<RateLimiter>`.
+  - **Circuit breakers**: reused per `(method, path, backend_index)` when `(hosts, discovery, url_pattern, max_errors, timeout)` is unchanged.
+  - **JWKS caches**: reused per `(jwks_url, jwks_refresh_interval)` across global and per-endpoint auth blocks.
+  - **Host health / outlier / discovery pools**: reused per `(method, path, backend_index)` when `(hosts, url_pattern, discovery, health_check, outlier_detection)` is unchanged. Background probe and DNS-discovery tasks attached to a reused pool are carried over when their probe client and `Host` override are also unchanged so at most one set of tasks runs per live pool; tasks for removed or replaced pools abort when the old state drops.
+  - **Response caches & global cache budget**: the shared `GlobalCacheBudget` is reused when `server.cache_total_max_bytes` is unchanged (dropped endpoint caches release their bytes on `Drop`). An endpoint's `ResponseCache` is reused only when its entire effective config (backends, transforms, filters, headers, compression, auth, `cache_ttl`, `cache_max_bytes`) is identical, so stale responses can never be served under modified transforms.
+  - **Upstream HTTP/HTTPS/h2c clients & connection pools**: default pools are reused when `(pool_max_idle_per_host, pool_idle_timeout, tcp_nodelay, timeout)` is unchanged; per-backend custom TLS clients are reused when pool settings, `backends[].tls`, `http2_only`, and on-disk CA/client cert file timestamps and sizes are unchanged.
 
 ### Graceful Shutdown (`SIGINT` / `SIGTERM`)
 
