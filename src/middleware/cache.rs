@@ -824,4 +824,102 @@ mod tests {
             "ep_b must be able to cache by evicting peer entries"
         );
     }
+
+    #[test]
+    fn swr_stale_entries_keep_exact_byte_budget_across_replace_evict_and_expiry() {
+        let global = GlobalCacheBudget::new(8192);
+        let cache = ResponseCache::with_limits_shared_swr(
+            Duration::from_millis(40),
+            Duration::from_millis(300),
+            2,
+            4096,
+            Arc::clone(&global),
+        );
+        let comp = CompiledCompression {
+            enabled: true,
+            min_bytes: 32,
+            gzip: true,
+            brotli: true,
+        };
+        let payload = Bytes::from("swr-budget-payload-0123456789-".repeat(8));
+
+        let e1 = cache
+            .insert(
+                "k1".into(),
+                StatusCode::OK,
+                HeaderMap::new(),
+                payload.clone(),
+            )
+            .expect("k1 cached");
+        assert!(e1.get_or_compress(&comp, Encoding::Gzip).is_some());
+        let bytes_with_gzip = cache.current_bytes();
+        assert_eq!(bytes_with_gzip, global.current_bytes());
+        assert!(bytes_with_gzip > payload.len());
+
+        // Wait past TTL (40ms) into SWR window (300ms): stale entry still counts against both budgets
+        std::thread::sleep(Duration::from_millis(60));
+        match cache.lookup("k1") {
+            CacheLookup::Stale(stale) => assert_eq!(stale.body, payload),
+            _ => panic!("expected CacheLookup::Stale inside SWR window"),
+        }
+        assert_eq!(cache.current_bytes(), bytes_with_gzip);
+        assert_eq!(global.current_bytes(), bytes_with_gzip);
+
+        // Replacing stale entry with a smaller payload releases old base+gzip bytes exactly once
+        let small = Bytes::from_static(b"tiny");
+        cache
+            .insert("k1".into(), StatusCode::OK, HeaderMap::new(), small.clone())
+            .expect("k1 replaced");
+        let after_replace = cache.current_bytes();
+        assert_eq!(after_replace, global.current_bytes());
+        assert!(
+            after_replace < bytes_with_gzip,
+            "old stale entry bytes must be released on replace"
+        );
+
+        // Evicting stale/live entries via max_entries=2 keeps budgets exact
+        cache
+            .insert("k2".into(), StatusCode::OK, HeaderMap::new(), small.clone())
+            .unwrap();
+        cache
+            .insert("k3".into(), StatusCode::OK, HeaderMap::new(), small.clone())
+            .unwrap();
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.current_bytes(), global.current_bytes());
+
+        // Wait past TTL + SWR window: lazy lookup removes entries and brings both budgets to 0
+        std::thread::sleep(Duration::from_millis(380));
+        assert!(matches!(cache.lookup("k2"), CacheLookup::Miss));
+        assert!(matches!(cache.lookup("k3"), CacheLookup::Miss));
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.current_bytes(), 0);
+        assert_eq!(global.current_bytes(), 0);
+    }
+
+    #[test]
+    fn singleflight_in_flight_map_is_bounded_and_bypasses_when_full() {
+        let cache = ResponseCache::with_limits(Duration::from_secs(60), 2, 1024 * 1024);
+
+        let l1 = match cache.begin_coalesce("k1") {
+            CoalesceRole::Leader(l) => l,
+            _ => panic!("expected Leader for k1"),
+        };
+        let l2 = match cache.begin_coalesce("k2") {
+            CoalesceRole::Leader(l) => l,
+            _ => panic!("expected Leader for k2"),
+        };
+        assert_eq!(cache.in_flight_len(), 2);
+
+        // Existing key still coalesces even at capacity
+        assert!(matches!(
+            cache.begin_coalesce("k1"),
+            CoalesceRole::Waiter(_)
+        ));
+        // New distinct key beyond max_entries proceeds uncoalesced (Bypass) instead of blocking
+        assert!(matches!(cache.begin_coalesce("k3"), CoalesceRole::Bypass));
+
+        drop(l1);
+        drop(l2);
+        assert_eq!(cache.in_flight_len(), 0);
+    }
 }
