@@ -1509,14 +1509,16 @@ async fn resolve_cache_miss_or_stale(
                 }
                 if let Some(cluster_cache) = &endpoint.cluster_cache {
                     if let Some(l2) = cluster_cache.get(key).await {
-                        if !l2.fresh_for.is_zero() {
+                        let fresh_for = l2.fresh_for.min(cache.ttl());
+                        let stale_for = l2.stale_for.min(cache.stale_while_revalidate());
+                        if !fresh_for.is_zero() {
                             let inserted = cache.insert_with_deadlines(
                                 key.to_string(),
                                 l2.status,
                                 l2.headers.clone(),
                                 l2.body.clone(),
-                                l2.fresh_for,
-                                l2.stale_for,
+                                fresh_for,
+                                stale_for,
                             );
                             state.metrics.inc_cache_hit_l2();
                             state.metrics.inc_cache_hit();
@@ -1544,7 +1546,7 @@ async fn resolve_cache_miss_or_stale(
                                 .await
                             };
                             return CacheMissResolution::Serve(resp);
-                        } else if !l2.stale_for.is_zero()
+                        } else if !stale_for.is_zero()
                             && cache
                                 .insert_with_deadlines(
                                     key.to_string(),
@@ -1552,7 +1554,7 @@ async fn resolve_cache_miss_or_stale(
                                     l2.headers,
                                     l2.body,
                                     Duration::ZERO,
-                                    l2.stale_for,
+                                    stale_for,
                                 )
                                 .is_some()
                         {

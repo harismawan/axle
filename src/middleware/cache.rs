@@ -423,6 +423,16 @@ impl ResponseCache {
     }
 
     #[inline]
+    pub fn ttl(&self) -> Duration {
+        self.ttl
+    }
+
+    #[inline]
+    pub fn stale_while_revalidate(&self) -> Duration {
+        self.stale_while_revalidate
+    }
+
+    #[inline]
     pub fn max_entry_bytes(&self) -> usize {
         self.max_entry_bytes
     }

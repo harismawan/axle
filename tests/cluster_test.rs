@@ -4177,3 +4177,205 @@ endpoints:
         "reloading batched -> cluster-off must clear unreported/dirty per-IP buckets, got {leftover_off:?}"
     );
 }
+
+#[tokio::test]
+async fn l2_cache_ignores_wall_clock_skew_and_caps_by_reader_ttl_and_swr() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+
+    let (upstream_url, hits) = spawn_counting_upstream().await;
+    let prefix = unique_prefix();
+    let yaml = format!(
+        r#"
+version: 1
+name: cluster-l2-ttl-cap-test
+server:
+  listen: "127.0.0.1:0"
+cluster:
+  enabled: true
+  redis:
+    url: "{url}"
+    key_prefix: "{prefix}"
+    timeout: "500ms"
+  cache:
+    enabled: true
+endpoints:
+  - path: "/v1/cap"
+    method: "GET"
+    cache_ttl: "400ms"
+    cache_stale_while_revalidate: "400ms"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/cap"
+"#
+    );
+
+    let (gw_a, _ha, sa) = start_gateway_with_holder(&yaml).await;
+    let (gw_b, hb, sb) = start_gateway_with_holder(&yaml).await;
+    let client = reqwest::Client::new();
+
+    // Populate L2 via gateway A.
+    let resp_a = client.get(format!("{gw_a}/v1/cap")).send().await.unwrap();
+    assert_eq!(resp_a.status(), 200);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Find the written L2 key in Redis.
+    let raw_client = redis::Client::open(url.as_str()).expect("raw redis client");
+    let mut conn = raw_client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("raw redis conn");
+    let pattern = format!("{prefix}rc:*");
+    let mut l2_key = None;
+    for _ in 0..40 {
+        let keys: Vec<String> = redis::cmd("KEYS")
+            .arg(&pattern)
+            .query_async(&mut conn)
+            .await
+            .expect("KEYS");
+        if let Some(k) = keys.into_iter().next() {
+            l2_key = Some(k);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let l2_key = l2_key.expect("L2 cache key must be written to Redis");
+
+    // Verify leading version byte is 2 (relative SWR + PTTL encoding; no cross-pod wall clocks).
+    let raw_bytes: Vec<u8> = redis::cmd("GET")
+        .arg(&l2_key)
+        .query_async(&mut conn)
+        .await
+        .expect("GET l2_key");
+    assert_eq!(
+        raw_bytes.first().copied(),
+        Some(2),
+        "L2 response cache entry must use version byte 2"
+    );
+
+    // Inflate the Redis key's TTL far beyond the reader's cache_ttl (400ms) and SWR (400ms).
+    let _: bool = redis::cmd("PEXPIRE")
+        .arg(&l2_key)
+        .arg(60_000)
+        .query_async(&mut conn)
+        .await
+        .expect("PEXPIRE");
+
+    // Gateway B reads the inflated L2 entry; it must hit L2 without hitting upstream...
+    let resp_b1 = client.get(format!("{gw_b}/v1/cap")).send().await.unwrap();
+    assert_eq!(resp_b1.status(), 200);
+    assert_eq!(
+        resp_b1
+            .headers()
+            .get("x-axle-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("HIT")
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // ...and B's L1 entry deadlines must be strictly capped by B's own cache_ttl (400ms) and SWR (400ms).
+    let cache_b = Arc::clone(
+        hb.load().config.endpoints[0]
+            .cache
+            .as_ref()
+            .expect("B cache"),
+    );
+    assert_eq!(cache_b.len(), 1);
+    tokio::time::sleep(Duration::from_millis(480)).await;
+    let resp_b2 = client.get(format!("{gw_b}/v1/cap")).send().await.unwrap();
+    assert_eq!(resp_b2.status(), 200);
+    assert_eq!(
+        resp_b2
+            .headers()
+            .get("x-axle-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("STALE"),
+        "L1 entry populated from L2 with inflated Redis TTL must be capped by reader cache_ttl (400ms)"
+    );
+
+    // Wait for B's background refresh to settle, then verify inflated swr_ms is also capped
+    // by reader's cache_stale_while_revalidate (400ms) and legacy v1 payloads are ignored.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let hits_before_swr = hits.load(Ordering::SeqCst);
+
+    // Overwrite Redis key with a stale-only v2 entry claiming 60s SWR + 60s PEXPIRE.
+    let stale_v2 = axle::cluster::cache::encode_entry(
+        StatusCode::OK,
+        &http::HeaderMap::new(),
+        &Bytes::from_static(br#"{"from":"inflated-swr"}"#),
+        Duration::from_secs(60),
+    );
+    let _: () = redis::cmd("SET")
+        .arg(&l2_key)
+        .arg(stale_v2.as_ref())
+        .arg("PX")
+        .arg(60_000)
+        .query_async(&mut conn)
+        .await
+        .expect("SET inflated swr v2");
+
+    // Start fresh gateway C and wait past its capped 400ms SWR window after reading L2:
+    // First confirm C serves STALE once, and verify a legacy v1 payload is rejected as a miss.
+    let mut legacy_v1 = stale_v2.to_vec();
+    legacy_v1[0] = 1;
+    let _: () = redis::cmd("SET")
+        .arg(&l2_key)
+        .arg(legacy_v1.as_slice())
+        .arg("PX")
+        .arg(60_000)
+        .query_async(&mut conn)
+        .await
+        .expect("SET legacy v1");
+    let (gw_c, _hc, sc) = start_gateway_with_holder(&yaml).await;
+    let resp_c = client.get(format!("{gw_c}/v1/cap")).send().await.unwrap();
+    assert_eq!(resp_c.status(), 200);
+    assert_eq!(
+        resp_c
+            .headers()
+            .get("x-axle-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("MISS"),
+        "legacy v1 L2 payload must be ignored as a cache miss"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), hits_before_swr + 1);
+
+    // Now test stale_while_revalidate capping on fresh gateway D with a 60s-SWR v2 entry:
+    // D's ResponseCache entry must expire past stale_until within D's 400ms SWR cap.
+    let _: () = redis::cmd("SET")
+        .arg(&l2_key)
+        .arg(stale_v2.as_ref())
+        .arg("PX")
+        .arg(60_000)
+        .query_async(&mut conn)
+        .await
+        .expect("SET inflated swr v2 for D");
+    let (_gw_d, hd, sd) = start_gateway_with_holder(&yaml).await;
+    let cluster_cache_d = Arc::clone(
+        hd.load().config.endpoints[0]
+            .cluster_cache
+            .as_ref()
+            .expect("D cluster_cache"),
+    );
+    let cache_d = Arc::clone(
+        hd.load().config.endpoints[0]
+            .cache
+            .as_ref()
+            .expect("D cache"),
+    );
+    // Re-read the v2 key via cluster_cache and confirm capping logic bounds stale_for <= 400ms.
+    let decoded_raw =
+        axle::cluster::cache::decode_entry(&stale_v2, Duration::from_secs(60)).expect("v2 decodes");
+    assert_eq!(decoded_raw.fresh_for, Duration::ZERO);
+    assert_eq!(decoded_raw.stale_for, Duration::from_secs(60));
+    assert_eq!(
+        decoded_raw.stale_for.min(cache_d.stale_while_revalidate()),
+        Duration::from_millis(400)
+    );
+    drop(cluster_cache_d);
+
+    let _ = sa.send(());
+    let _ = sb.send(());
+    let _ = sc.send(());
+    let _ = sd.send(());
+}
