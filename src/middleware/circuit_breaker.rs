@@ -147,7 +147,9 @@ impl Drop for CircuitPermit<'_> {
 
 impl CircuitBreaker {
     pub fn from_config(cfg: &CircuitBreakerConfig) -> Self {
-        let timeout_ms = (cfg.timeout.as_millis().max(1) as u64).min(PAYLOAD_MASK / 2);
+        let timeout_ms = u64::try_from(cfg.timeout.as_millis())
+            .unwrap_or(u64::MAX)
+            .clamp(1, PAYLOAD_MASK / 2);
         Self {
             max_errors: cfg.max_errors.max(1),
             timeout_ms,
@@ -956,5 +958,52 @@ mod tests {
         cb.record_failure();
         assert_eq!(rx1.try_recv(), Err(TryRecvError::Empty));
         assert_eq!(rx2.try_recv(), Err(TryRecvError::Empty));
+    }
+
+    #[test]
+    fn extreme_timeout_clamps_without_u64_truncation() {
+        // 2^64 ms and 2^64 + 1 ms wrap to 0ms and 1ms if truncated via `as u64` before clamping.
+        let exact_u64_wrap = Duration::new(18_446_744_073_709_551, 616_000_000);
+        assert_eq!(exact_u64_wrap.as_millis(), 1u128 << 64);
+        let one_ms_wrap = Duration::new(18_446_744_073_709_551, 617_000_000);
+        assert_eq!(one_ms_wrap.as_millis(), (1u128 << 64) + 1);
+
+        for timeout in [
+            exact_u64_wrap,
+            one_ms_wrap,
+            Duration::from_secs(u64::MAX),
+            Duration::MAX,
+        ] {
+            let cb = CircuitBreaker::from_config(&CircuitBreakerConfig {
+                max_errors: 2,
+                timeout,
+            });
+            assert_eq!(
+                cb.timeout_ms,
+                PAYLOAD_MASK / 2,
+                "timeout {timeout:?} must clamp to PAYLOAD_MASK / 2 without truncation"
+            );
+
+            cb.acquire().expect("closed 1").record_failure();
+            assert!(
+                !cb.is_open(),
+                "1st failure must not open max_errors=2 breaker"
+            );
+            cb.acquire().expect("closed 2").record_failure();
+            assert!(
+                cb.is_open(),
+                "2nd failure must open breaker for {timeout:?}"
+            );
+            assert!(
+                cb.acquire().is_none(),
+                "breaker with extreme timeout {timeout:?} must reject immediately after opening"
+            );
+
+            std::thread::sleep(Duration::from_millis(10));
+            assert!(
+                cb.is_open() && cb.acquire().is_none(),
+                "breaker with extreme timeout {timeout:?} must remain open (not wrap to a tiny timeout)"
+            );
+        }
     }
 }
