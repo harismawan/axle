@@ -407,16 +407,15 @@ impl std::fmt::Debug for ClusterRedisConfig {
     }
 }
 
-/// Redact any `userinfo@` segment in a URI authority so embedded credentials are
-/// never exposed in logs, validation errors, or `Debug` output.
+/// Redact any `userinfo@` segment in a URI so embedded credentials are never
+/// exposed in logs, validation errors, or `Debug` output — even when an
+/// unencoded `/`, `?`, `#`, or `@` appears inside the password.
 pub(crate) fn redact_url_userinfo(url: &str) -> std::borrow::Cow<'_, str> {
     let (prefix, rest) = match url.find("://") {
         Some(idx) => (&url[..idx + 3], &url[idx + 3..]),
         None => ("", url),
     };
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    if let Some(at_idx) = authority.rfind('@') {
+    if let Some(at_idx) = rest.rfind('@') {
         std::borrow::Cow::Owned(format!("{prefix}[REDACTED]{}", &rest[at_idx..]))
     } else {
         std::borrow::Cow::Borrowed(url)

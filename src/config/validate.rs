@@ -2034,6 +2034,80 @@ endpoints:
     }
 
     #[test]
+    fn redact_url_userinfo_handles_unencoded_delimiters_in_password() {
+        let cases = [
+            (
+                "redis://user:p/ss123@redis.internal:6379/0",
+                "p/ss123",
+                "redis://[REDACTED]@redis.internal:6379/0",
+            ),
+            (
+                "redis://user:p?ss123@redis.internal:6379",
+                "p?ss123",
+                "redis://[REDACTED]@redis.internal:6379",
+            ),
+            (
+                "rediss://user:p#ss123@redis.internal:6379/#insecure",
+                "p#ss123",
+                "rediss://[REDACTED]@redis.internal:6379/#insecure",
+            ),
+            (
+                "redis://user:p/a?b#c@redis.internal:6379",
+                "p/a?b#c",
+                "redis://[REDACTED]@redis.internal:6379",
+            ),
+            (
+                "redis://user:p@ss/word@redis.internal:6379",
+                "ss/word",
+                "redis://[REDACTED]@redis.internal:6379",
+            ),
+            (
+                "redis://:p/ss?123@redis.internal:6379",
+                "p/ss?123",
+                "redis://[REDACTED]@redis.internal:6379",
+            ),
+        ];
+
+        for (raw, secret, expected) in cases {
+            let redacted = crate::config::redact_url_userinfo(raw);
+            assert_eq!(redacted.as_ref(), expected, "raw={raw}");
+            assert!(
+                !redacted.contains(secret),
+                "secret '{secret}' leaked in '{redacted}'"
+            );
+
+            // Also ensure validation error output never leaks the password.
+            let yaml = format!(
+                r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+cluster:
+  enabled: true
+  redis:
+    url: "{raw}"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+"#
+            );
+            let err = GatewayConfig::from_yaml_str(&yaml)
+                .expect_err("unencoded password delimiter must fail URI validation")
+                .to_string();
+            assert!(
+                !err.contains(secret),
+                "validation error leaked secret '{secret}': {err}"
+            );
+            assert!(
+                err.contains("[REDACTED]"),
+                "validation error should include [REDACTED]: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn cluster_accepts_rediss_insecure_fragment() {
         for url in [
             "rediss://127.0.0.1:6379/#insecure",
