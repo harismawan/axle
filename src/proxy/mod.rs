@@ -1031,134 +1031,45 @@ async fn dispatch_request(
         None
     };
 
-    // 6. Check stateless in-memory response cache (Arc<CachedResponse> + memoized compressed body),
-    //    handle stale-while-revalidate background refresh, and coalesce concurrent misses via singleflight.
-    let mut coalesce_leader: Option<InFlightLeader> = None;
+    // 6. Check stateless in-memory response cache (Arc<CachedResponse> + memoized compressed body).
+    //    Warm HIT runs inline with zero extra allocations; cold STALE / MISS singleflight paths
+    //    are boxed out-of-line so uncached routes (`noop`/`transform`/`fanout`/`secure`) keep a
+    //    compact `dispatch_request` Future frame.
+    let mut coalesce_leader: Option<Box<InFlightLeader>> = None;
     if let (Some(cache), Some(key)) = (&endpoint.cache, &cache_key) {
-        let mut counted_miss = false;
-        loop {
-            match cache.lookup(key) {
-                CacheLookup::Fresh(cached) => {
-                    state.metrics.inc_cache_hit();
-                    let resp =
-                        build_cached_response(endpoint, &parts.headers, is_head, &cached, "HIT")
-                            .await;
-                    return (resp, matched_ep);
-                }
-                CacheLookup::Stale(stale) => {
-                    state.metrics.inc_cache_stale();
-                    // Trigger at most one background refresh via the shared singleflight map.
-                    if tokio::runtime::Handle::try_current().is_ok() {
-                        if let Some(leader) = cache.try_begin_background_refresh(key) {
-                            let forwarding_headers = build_forwarding_headers(
-                                state,
-                                parts,
-                                peer_ip,
-                                peer_ip_header,
-                                client_ip,
-                                is_tls,
-                            );
-                            spawn_swr_background_refresh(
-                                state,
-                                Arc::clone(endpoint),
-                                Arc::clone(cache),
-                                key.clone(),
-                                leader,
-                                upstream_method.clone(),
-                                parts.headers.clone(),
-                                parts.uri.authority().cloned(),
-                                forwarding_headers,
-                                propagated_headers.clone(),
-                                matched
-                                    .params
-                                    .iter()
-                                    .map(|&(k, v)| (k.to_string(), v.to_string()))
-                                    .collect(),
-                                filtered_query.as_deref().map(str::to_string),
-                                is_head,
-                            );
-                        }
-                    }
-                    let resp =
-                        build_cached_response(endpoint, &parts.headers, is_head, &stale, "STALE")
-                            .await;
-                    return (resp, matched_ep);
-                }
-                CacheLookup::Miss => {}
+        match cache.lookup(key) {
+            CacheLookup::Fresh(cached) => {
+                state.metrics.inc_cache_hit();
+                let resp =
+                    build_cached_response(endpoint, &parts.headers, is_head, &cached, "HIT").await;
+                return (resp, matched_ep);
             }
-            if !counted_miss {
-                state.metrics.inc_cache_miss();
-                counted_miss = true;
-            }
-
-            match cache.begin_coalesce(key) {
-                CoalesceRole::Leader(leader) => {
-                    // Double-check cache in case a previous leader stored the entry right before
-                    // we acquired leadership, avoiding a redundant upstream call.
-                    if let CacheLookup::Fresh(cached) = cache.lookup(key) {
-                        leader.complete_cached(Arc::clone(&cached));
-                        state.metrics.inc_cache_hit();
-                        let resp = build_cached_response(
-                            endpoint,
-                            &parts.headers,
-                            is_head,
-                            &cached,
-                            "HIT",
-                        )
-                        .await;
-                        return (resp, matched_ep);
+            initial_miss_or_stale => {
+                match Box::pin(resolve_cache_miss_or_stale(
+                    state,
+                    endpoint,
+                    cache,
+                    key,
+                    initial_miss_or_stale,
+                    parts,
+                    peer_ip,
+                    peer_ip_header,
+                    client_ip,
+                    is_tls,
+                    upstream_method,
+                    &propagated_headers,
+                    &matched.params,
+                    filtered_query.as_deref(),
+                    is_head,
+                    endpoint_deadline,
+                ))
+                .await
+                {
+                    CacheMissResolution::Serve(resp) => return (resp, matched_ep),
+                    CacheMissResolution::FetchAsLeader(leader) => {
+                        coalesce_leader = Some(Box::new(leader));
                     }
-                    coalesce_leader = Some(leader);
-                    break;
-                }
-                CoalesceRole::Bypass => {
-                    // In-flight distinct key cap reached; proceed uncoalesced without blocking.
-                    break;
-                }
-                CoalesceRole::Waiter(mut rx) => {
-                    let wait_res = match tokio::time::timeout_at(
-                        endpoint_deadline,
-                        rx.wait_for(|v| v.is_some()),
-                    )
-                    .await
-                    {
-                        Ok(Ok(guard)) => Ok(guard.clone()),
-                        Ok(Err(_)) => Ok(None),
-                        Err(_) => Err(()),
-                    };
-                    match wait_res {
-                        Ok(Some(CoalesceOutcome::Cached(cached))) => {
-                            state.metrics.inc_cache_coalesced();
-                            let resp = build_cached_response(
-                                endpoint,
-                                &parts.headers,
-                                is_head,
-                                &cached,
-                                "COALESCED",
-                            )
-                            .await;
-                            return (resp, matched_ep);
-                        }
-                        Ok(Some(CoalesceOutcome::Uncacheable)) => {
-                            // Leader's response was not cacheable; fall back to an
-                            // uncoalesced upstream call so uncacheable responses are never shared.
-                            break;
-                        }
-                        Ok(None) => {
-                            // Leader dropped/cancelled/timed out without publishing; loop so one
-                            // remaining waiter takes over as the new leader.
-                            continue;
-                        }
-                        Err(()) => {
-                            return (
-                                error_json(
-                                    StatusCode::GATEWAY_TIMEOUT,
-                                    "endpoint timeout exceeded",
-                                ),
-                                matched_ep,
-                            );
-                        }
-                    }
+                    CacheMissResolution::FetchUncoalesced => {}
                 }
             }
         }
@@ -1432,6 +1343,143 @@ async fn dispatch_request(
             *resp.status_mut() = status;
             *resp.headers_mut() = headers;
             (resp, matched_ep)
+        }
+    }
+}
+
+enum CacheMissResolution {
+    Serve(Response<ProxyBody>),
+    FetchAsLeader(InFlightLeader),
+    FetchUncoalesced,
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+async fn resolve_cache_miss_or_stale(
+    state: &GatewayState,
+    endpoint: &Arc<CompiledEndpoint>,
+    cache: &Arc<ResponseCache>,
+    key: &str,
+    initial: CacheLookup,
+    parts: &http::request::Parts,
+    peer_ip: IpAddr,
+    peer_ip_header: &HeaderValue,
+    client_ip: IpAddr,
+    is_tls: bool,
+    upstream_method: &Method,
+    propagated_headers: &SmallVec<[(HeaderName, HeaderValue); 4]>,
+    params: &[(&str, &str)],
+    filtered_query: Option<&str>,
+    is_head: bool,
+    endpoint_deadline: tokio::time::Instant,
+) -> CacheMissResolution {
+    let mut lookup = initial;
+    let mut counted_miss = false;
+
+    loop {
+        match lookup {
+            CacheLookup::Fresh(cached) => {
+                state.metrics.inc_cache_hit();
+                let resp =
+                    build_cached_response(endpoint, &parts.headers, is_head, &cached, "HIT").await;
+                return CacheMissResolution::Serve(resp);
+            }
+            CacheLookup::Stale(stale) => {
+                state.metrics.inc_cache_stale();
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    if let Some(leader) = cache.try_begin_background_refresh(key) {
+                        let forwarding_headers = build_forwarding_headers(
+                            state,
+                            parts,
+                            peer_ip,
+                            peer_ip_header,
+                            client_ip,
+                            is_tls,
+                        );
+                        spawn_swr_background_refresh(
+                            state,
+                            Arc::clone(endpoint),
+                            Arc::clone(cache),
+                            key.to_string(),
+                            leader,
+                            upstream_method.clone(),
+                            parts.headers.clone(),
+                            parts.uri.authority().cloned(),
+                            forwarding_headers,
+                            propagated_headers.clone(),
+                            params
+                                .iter()
+                                .map(|&(k, v)| (k.to_string(), v.to_string()))
+                                .collect(),
+                            filtered_query.map(str::to_string),
+                            is_head,
+                        );
+                    }
+                }
+                let resp =
+                    build_cached_response(endpoint, &parts.headers, is_head, &stale, "STALE").await;
+                return CacheMissResolution::Serve(resp);
+            }
+            CacheLookup::Miss => {}
+        }
+
+        if !counted_miss {
+            state.metrics.inc_cache_miss();
+            counted_miss = true;
+        }
+
+        match cache.begin_coalesce(key) {
+            CoalesceRole::Leader(leader) => {
+                if let CacheLookup::Fresh(cached) = cache.lookup(key) {
+                    leader.complete_cached(Arc::clone(&cached));
+                    state.metrics.inc_cache_hit();
+                    let resp =
+                        build_cached_response(endpoint, &parts.headers, is_head, &cached, "HIT")
+                            .await;
+                    return CacheMissResolution::Serve(resp);
+                }
+                return CacheMissResolution::FetchAsLeader(leader);
+            }
+            CoalesceRole::Bypass => {
+                return CacheMissResolution::FetchUncoalesced;
+            }
+            CoalesceRole::Waiter(mut rx) => {
+                let wait_res =
+                    match tokio::time::timeout_at(endpoint_deadline, rx.wait_for(|v| v.is_some()))
+                        .await
+                    {
+                        Ok(Ok(guard)) => Ok(guard.clone()),
+                        Ok(Err(_)) => Ok(None),
+                        Err(_) => Err(()),
+                    };
+                match wait_res {
+                    Ok(Some(CoalesceOutcome::Cached(cached))) => {
+                        state.metrics.inc_cache_coalesced();
+                        let resp = build_cached_response(
+                            endpoint,
+                            &parts.headers,
+                            is_head,
+                            &cached,
+                            "COALESCED",
+                        )
+                        .await;
+                        return CacheMissResolution::Serve(resp);
+                    }
+                    Ok(Some(CoalesceOutcome::Uncacheable)) => {
+                        return CacheMissResolution::FetchUncoalesced;
+                    }
+                    Ok(None) => {
+                        lookup = cache.lookup(key);
+                        continue;
+                    }
+                    Err(()) => {
+                        return CacheMissResolution::Serve(error_json(
+                            StatusCode::GATEWAY_TIMEOUT,
+                            "endpoint timeout exceeded",
+                        ));
+                    }
+                }
+            }
         }
     }
 }
