@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 const MAX_CACHE_ENTRIES: usize = 10_000;
 const MAX_SINGLE_ENTRY_CAP_BYTES: usize = 2 * 1024 * 1024; // 2 MiB hard per-entry cap
@@ -226,6 +227,67 @@ impl CachedResponse {
     }
 }
 
+/// Outcome broadcast by a singleflight cache miss leader to all waiting callers.
+#[derive(Clone)]
+pub enum CoalesceOutcome {
+    /// Leader stored a cacheable entry; waiters serve this entry with `x-axle-cache: COALESCED`.
+    Cached(Arc<CachedResponse>),
+    /// Leader received a non-cacheable response (e.g. Set-Cookie, no-store, 5xx, too large, streamed);
+    /// waiters must NOT share it and must fall back to their own uncoalesced upstream call.
+    Uncacheable,
+}
+
+/// Role assigned by `ResponseCache::begin_coalesce` on a cache miss.
+pub enum CoalesceRole {
+    /// Caller owns the upstream fetch for `key` and must publish an outcome (or drop to trigger takeover).
+    Leader(InFlightLeader),
+    /// Another task is already fetching `key`; await `rx.wait_for(|v| v.is_some())`.
+    Waiter(watch::Receiver<Option<CoalesceOutcome>>),
+    /// Distinct in-flight key cap reached; proceed uncoalesced without blocking.
+    Bypass,
+}
+
+/// RAII guard for a singleflight cache-miss leader. Dropping without calling `complete_cached`
+/// or `complete_uncacheable` (e.g. client disconnect or timeout) removes the in-flight entry and
+/// closes the watch channel so one waiting caller takes over immediately.
+pub struct InFlightLeader {
+    cache: Arc<ResponseCache>,
+    key: String,
+    tx: Option<watch::Sender<Option<CoalesceOutcome>>>,
+    finished: bool,
+}
+
+impl InFlightLeader {
+    /// Publish a freshly stored cacheable entry to all waiters and release the in-flight slot.
+    pub fn complete_cached(mut self, entry: Arc<CachedResponse>) {
+        self.finish(Some(CoalesceOutcome::Cached(entry)));
+    }
+
+    /// Notify waiters that the leader's response was not cacheable so each falls back uncoalesced.
+    pub fn complete_uncacheable(mut self) {
+        self.finish(Some(CoalesceOutcome::Uncacheable));
+    }
+
+    fn finish(&mut self, outcome: Option<CoalesceOutcome>) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        if self.cache.in_flight.remove(&self.key).is_some() {
+            atomic_sub_saturating(&self.cache.in_flight_count, 1);
+        }
+        if let (Some(tx), Some(val)) = (self.tx.take(), outcome) {
+            let _ = tx.send(Some(val));
+        }
+    }
+}
+
+impl Drop for InFlightLeader {
+    fn drop(&mut self) {
+        self.finish(None);
+    }
+}
+
 pub struct ResponseCache {
     ttl: Duration,
     max_entries: usize,
@@ -235,6 +297,9 @@ pub struct ResponseCache {
     entries: DashMap<String, Arc<CachedResponse>>,
     /// FIFO insertion order `(key, generation)` for O(1) amortized eviction.
     evict_queue: Mutex<VecDeque<(String, u64)>>,
+    /// Per-cache singleflight map coalescing concurrent misses per key, bounded by `max_entries`.
+    in_flight: DashMap<String, watch::Receiver<Option<CoalesceOutcome>>>,
+    in_flight_count: AtomicUsize,
 }
 
 impl Drop for ResponseCache {
@@ -296,6 +361,8 @@ impl ResponseCache {
             next_gen: AtomicU64::new(1),
             entries: DashMap::with_capacity(max_entries.min(256)),
             evict_queue: Mutex::new(VecDeque::with_capacity(max_entries.min(256))),
+            in_flight: DashMap::with_capacity(64),
+            in_flight_count: AtomicUsize::new(0),
         });
         global.register(&cache);
         cache
@@ -319,6 +386,43 @@ impl ResponseCache {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    #[inline]
+    pub fn in_flight_len(&self) -> usize {
+        self.in_flight_count.load(Ordering::Relaxed)
+    }
+
+    /// Coordinate concurrent misses for `key` via per-cache singleflight.
+    /// Bounded to `self.max_entries` distinct in-flight keys; beyond that returns `CoalesceRole::Bypass`.
+    pub fn begin_coalesce(self: &Arc<Self>, key: &str) -> CoalesceRole {
+        // Fast check: if a leader is already active for this key, always coalesce onto it.
+        if let Some(rx) = self.in_flight.get(key) {
+            return CoalesceRole::Waiter(rx.clone());
+        }
+
+        // Fast reject without acquiring shard write lock if in-flight cap is already full.
+        if self.in_flight_count.load(Ordering::Relaxed) >= self.max_entries {
+            return CoalesceRole::Bypass;
+        }
+
+        use dashmap::mapref::entry::Entry;
+        match self.in_flight.entry(key.to_string()) {
+            Entry::Occupied(occ) => CoalesceRole::Waiter(occ.get().clone()),
+            Entry::Vacant(vac) => {
+                if !atomic_try_add_bounded(&self.in_flight_count, 1, self.max_entries) {
+                    return CoalesceRole::Bypass;
+                }
+                let (tx, rx) = watch::channel(None);
+                vac.insert(rx);
+                CoalesceRole::Leader(InFlightLeader {
+                    cache: Arc::clone(self),
+                    key: key.to_string(),
+                    tx: Some(tx),
+                    finished: false,
+                })
+            }
+        }
     }
 
     #[inline]
@@ -357,15 +461,21 @@ impl ResponseCache {
         false
     }
 
-    pub fn insert(&self, key: String, status: StatusCode, headers: HeaderMap, body: Bytes) {
+    pub fn insert(
+        &self,
+        key: String,
+        status: StatusCode,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> Option<Arc<CachedResponse>> {
         if body.len() > self.max_entry_bytes {
-            return;
+            return None;
         }
         let base_bytes = estimate_entry_bytes(&key, &headers, &body);
         if base_bytes > self.budget.endpoint_max_bytes
             || base_bytes > self.budget.global.max_bytes()
         {
-            return;
+            return None;
         }
 
         // Step 1: Reserve `base_bytes` from the gateway-wide budget without holding nested locks.
@@ -386,7 +496,7 @@ impl ResponseCache {
                 // Reclaim space fairly from peer endpoint caches (no lock held here)
                 self.budget.global.evict_from_peers(base_bytes);
                 if !self.budget.global.try_reserve(base_bytes) {
-                    return;
+                    return None;
                 }
             }
         }
@@ -409,7 +519,7 @@ impl ResponseCache {
         let mut queue = self.evict_queue.lock();
 
         // Remove any prior version of the same key so byte accounting stays exact
-        if let Some(prev) = self.entries.insert(key.clone(), new_entry) {
+        if let Some(prev) = self.entries.insert(key.clone(), Arc::clone(&new_entry)) {
             self.budget.release_both(prev.total_bytes());
         }
         self.budget
@@ -449,6 +559,8 @@ impl ResponseCache {
                 self.budget.release_both(removed.total_bytes());
             }
         }
+
+        Some(new_entry)
     }
 }
 

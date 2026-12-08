@@ -9,6 +9,7 @@ use crate::config::compiled::{
 use crate::config::{ConfigError, GatewayConfig, OutputEncoding};
 use crate::metrics::Metrics;
 use crate::middleware::auth::{AuthError, ClientCertIdentity};
+use crate::middleware::cache::{CachedResponse, CoalesceOutcome, CoalesceRole, InFlightLeader};
 use crate::middleware::compression::{ensure_vary_accept_encoding, CompiledCompression};
 use crate::middleware::health::{
     spawn_dns_discovery_task, spawn_health_check_task, BackgroundTaskGuard,
@@ -1003,47 +1004,93 @@ async fn dispatch_request(
     };
 
     // 6. Check stateless in-memory response cache (Arc<CachedResponse> + memoized compressed body)
+    //    and coalesce concurrent misses per key via singleflight.
+    let mut coalesce_leader: Option<InFlightLeader> = None;
     if let (Some(cache), Some(key)) = (&endpoint.cache, &cache_key) {
-        if let Some(cached) = cache.get(key) {
-            state.metrics.inc_cache_hit();
-            let mut resp_headers = cached.headers.clone();
-            resp_headers.insert(
-                HeaderName::from_static("x-axle-cache"),
-                HeaderValue::from_static("HIT"),
-            );
+        let mut counted_miss = false;
+        loop {
+            if let Some(cached) = cache.get(key) {
+                state.metrics.inc_cache_hit();
+                let resp =
+                    build_cached_response(endpoint, &parts.headers, is_head, &cached, "HIT").await;
+                return (resp, matched_ep);
+            }
+            if !counted_miss {
+                state.metrics.inc_cache_miss();
+                counted_miss = true;
+            }
 
-            let out_bytes = if let Some(comp) = endpoint.compression.as_ref() {
-                if comp.should_compress(cached.body.len(), &resp_headers) {
-                    ensure_vary_accept_encoding(&mut resp_headers);
-                    if let Some(enc) = comp.negotiate(&parts.headers) {
-                        if let Some(compressed) = cached.get_or_compress_async(comp, enc).await {
-                            resp_headers.insert(CONTENT_ENCODING, enc.header_value());
-                            compressed
-                        } else {
-                            cached.body.clone()
-                        }
-                    } else {
-                        cached.body.clone()
+            match cache.begin_coalesce(key) {
+                CoalesceRole::Leader(leader) => {
+                    // Double-check cache in case a previous leader stored the entry right before
+                    // we acquired leadership, avoiding a redundant upstream call.
+                    if let Some(cached) = cache.get(key) {
+                        leader.complete_cached(Arc::clone(&cached));
+                        state.metrics.inc_cache_hit();
+                        let resp = build_cached_response(
+                            endpoint,
+                            &parts.headers,
+                            is_head,
+                            &cached,
+                            "HIT",
+                        )
+                        .await;
+                        return (resp, matched_ep);
                     }
-                } else {
-                    cached.body.clone()
+                    coalesce_leader = Some(leader);
+                    break;
                 }
-            } else {
-                cached.body.clone()
-            };
-
-            let resp_body = if is_head {
-                resp_headers.insert(CONTENT_LENGTH, HeaderValue::from(out_bytes.len()));
-                full_body(Bytes::new())
-            } else {
-                full_body(out_bytes)
-            };
-            let mut resp = Response::new(resp_body);
-            *resp.status_mut() = cached.status;
-            *resp.headers_mut() = resp_headers;
-            return (resp, matched_ep);
+                CoalesceRole::Bypass => {
+                    // In-flight distinct key cap reached; proceed uncoalesced without blocking.
+                    break;
+                }
+                CoalesceRole::Waiter(mut rx) => {
+                    let wait_res = match tokio::time::timeout_at(
+                        endpoint_deadline,
+                        rx.wait_for(|v| v.is_some()),
+                    )
+                    .await
+                    {
+                        Ok(Ok(guard)) => Ok(guard.clone()),
+                        Ok(Err(_)) => Ok(None),
+                        Err(_) => Err(()),
+                    };
+                    match wait_res {
+                        Ok(Some(CoalesceOutcome::Cached(cached))) => {
+                            state.metrics.inc_cache_coalesced();
+                            let resp = build_cached_response(
+                                endpoint,
+                                &parts.headers,
+                                is_head,
+                                &cached,
+                                "COALESCED",
+                            )
+                            .await;
+                            return (resp, matched_ep);
+                        }
+                        Ok(Some(CoalesceOutcome::Uncacheable)) => {
+                            // Leader's response was not cacheable; fall back to an
+                            // uncoalesced upstream call so uncacheable responses are never shared.
+                            break;
+                        }
+                        Ok(None) => {
+                            // Leader dropped/cancelled/timed out without publishing; loop so one
+                            // remaining waiter takes over as the new leader.
+                            continue;
+                        }
+                        Err(()) => {
+                            return (
+                                error_json(
+                                    StatusCode::GATEWAY_TIMEOUT,
+                                    "endpoint timeout exceeded",
+                                ),
+                                matched_ep,
+                            );
+                        }
+                    }
+                }
+            }
         }
-        state.metrics.inc_cache_miss();
     }
 
     // 7. Prepare incoming request body:
@@ -1217,12 +1264,25 @@ async fn dispatch_request(
 
     let output = match exec_result {
         Ok(Ok(out)) => out,
-        Ok(Err(err)) => return (error_json(err.status, &err.message), matched_ep),
+        Ok(Err(err)) => {
+            if let Some(leader) = coalesce_leader.take() {
+                if err.status == StatusCode::GATEWAY_TIMEOUT {
+                    // Timeout: drop leader so any waiter with remaining deadline can take over.
+                    drop(leader);
+                } else {
+                    // Upstream error response (e.g. 5xx/4xx/502): do not share; waiters proceed uncoalesced.
+                    leader.complete_uncacheable();
+                }
+            }
+            return (error_json(err.status, &err.message), matched_ep);
+        }
         Err(_) => {
+            // Outer endpoint timeout: drop leader so waiters can take over or time out on their own deadline.
+            drop(coalesce_leader.take());
             return (
                 error_json(StatusCode::GATEWAY_TIMEOUT, "endpoint timeout exceeded"),
                 matched_ep,
-            )
+            );
         }
     };
 
@@ -1232,6 +1292,9 @@ async fn dispatch_request(
             mut headers,
             body,
         } => {
+            if let Some(leader) = coalesce_leader.take() {
+                leader.complete_uncacheable();
+            }
             for (k, v) in &endpoint.response_headers {
                 headers.append(k.clone(), v.clone());
             }
@@ -1258,9 +1321,17 @@ async fn dispatch_request(
 
             // Store uncompressed response in cache only when status is 2xx and neither upstream
             // nor endpoint response headers forbid caching (Set-Cookie, Cache-Control: no-store/private).
+            let mut stored_entry = None;
             if let (Some(cache), Some(key)) = (&endpoint.cache, cache_key) {
                 if status.is_success() && upstream_cacheable && is_response_cacheable(&headers) {
-                    cache.insert(key, status, headers.clone(), body.clone());
+                    stored_entry = cache.insert(key, status, headers.clone(), body.clone());
+                }
+            }
+            if let Some(leader) = coalesce_leader.take() {
+                if let Some(entry) = stored_entry {
+                    leader.complete_cached(entry);
+                } else {
+                    leader.complete_uncacheable();
                 }
             }
 
@@ -1292,6 +1363,52 @@ async fn dispatch_request(
             (resp, matched_ep)
         }
     }
+}
+
+#[inline]
+async fn build_cached_response(
+    endpoint: &CompiledEndpoint,
+    req_headers: &HeaderMap,
+    is_head: bool,
+    cached: &CachedResponse,
+    cache_status: &'static str,
+) -> Response<ProxyBody> {
+    let mut resp_headers = cached.headers.clone();
+    resp_headers.insert(
+        HeaderName::from_static("x-axle-cache"),
+        HeaderValue::from_static(cache_status),
+    );
+
+    let out_bytes = if let Some(comp) = endpoint.compression.as_ref() {
+        if comp.should_compress(cached.body.len(), &resp_headers) {
+            ensure_vary_accept_encoding(&mut resp_headers);
+            if let Some(enc) = comp.negotiate(req_headers) {
+                if let Some(compressed) = cached.get_or_compress_async(comp, enc).await {
+                    resp_headers.insert(CONTENT_ENCODING, enc.header_value());
+                    compressed
+                } else {
+                    cached.body.clone()
+                }
+            } else {
+                cached.body.clone()
+            }
+        } else {
+            cached.body.clone()
+        }
+    } else {
+        cached.body.clone()
+    };
+
+    let resp_body = if is_head {
+        resp_headers.insert(CONTENT_LENGTH, HeaderValue::from(out_bytes.len()));
+        full_body(Bytes::new())
+    } else {
+        full_body(out_bytes)
+    };
+    let mut resp = Response::new(resp_body);
+    *resp.status_mut() = cached.status;
+    *resp.headers_mut() = resp_headers;
+    resp
 }
 
 #[inline]
