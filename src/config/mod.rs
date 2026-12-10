@@ -1,26 +1,51 @@
 pub mod compiled;
+pub mod duration;
 pub mod validate;
+
+use duration as duration_serde;
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fmt;
 use std::path::Path;
 use std::time::Duration;
-use thiserror::Error;
 
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum ConfigError {
-    #[error("failed to read config file '{path}': {source}")]
     Io {
         path: String,
-        #[source]
         source: std::io::Error,
     },
-    #[error("failed to parse YAML config: {0}")]
-    Yaml(#[from] serde_yaml::Error),
-    #[error("config validation failed:\n{}", .0.join("\n"))]
+    Yaml(serde_saphyr::Error),
     Validation(Vec<String>),
-    #[error("config compilation failed: {0}")]
     Compile(String),
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, source } => write!(f, "failed to read config file '{path}': {source}"),
+            Self::Yaml(err) => write!(f, "failed to parse YAML config: {err}"),
+            Self::Validation(errs) => write!(f, "config validation failed:\n{}", errs.join("\n")),
+            Self::Compile(msg) => write!(f, "config compilation failed: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            Self::Yaml(err) => Some(err),
+            Self::Validation(_) | Self::Compile(_) => None,
+        }
+    }
+}
+
+impl From<serde_saphyr::Error> for ConfigError {
+    fn from(err: serde_saphyr::Error) -> Self {
+        Self::Yaml(err)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -138,31 +163,31 @@ pub struct ServerConfig {
     /// Optional separate listener address exclusively for operational endpoints (/__health, /__metrics)
     #[serde(default)]
     pub admin_listen: Option<String>,
-    #[serde(default = "default_timeout", with = "humantime_serde")]
+    #[serde(default = "default_timeout", with = "duration_serde")]
     pub timeout: Duration,
     /// Optional separate TCP connect timeout for upstream connections (defaults to `server.timeout`)
-    #[serde(default, with = "humantime_serde")]
+    #[serde(default, with = "duration_serde")]
     pub connect_timeout: Option<Duration>,
     /// Optional TCP keepalive probe interval for upstream sockets (default: 60s; "0s" disables)
-    #[serde(default = "default_upstream_tcp_keepalive", with = "humantime_serde")]
+    #[serde(default = "default_upstream_tcp_keepalive", with = "duration_serde")]
     pub upstream_tcp_keepalive: Option<Duration>,
     /// Optional HTTP/2 PING keep-alive interval for upstream connections (default: 30s; "0s" disables)
     #[serde(
         default = "default_upstream_h2_keep_alive_interval",
-        with = "humantime_serde"
+        with = "duration_serde"
     )]
     pub upstream_http2_keep_alive_interval: Option<Duration>,
     /// Timeout waiting for upstream HTTP/2 PING keep-alive acknowledgement (default: 10s)
     #[serde(
         default = "default_upstream_h2_keep_alive_timeout",
-        with = "humantime_serde"
+        with = "duration_serde"
     )]
     pub upstream_http2_keep_alive_timeout: Duration,
     #[serde(default = "default_max_body_bytes")]
     pub max_body_bytes: usize,
     #[serde(default = "default_pool_max_idle_per_host")]
     pub pool_max_idle_per_host: usize,
-    #[serde(default = "default_pool_idle_timeout", with = "humantime_serde")]
+    #[serde(default = "default_pool_idle_timeout", with = "duration_serde")]
     pub pool_idle_timeout: Duration,
     #[serde(default = "default_true")]
     pub tcp_nodelay: bool,
@@ -170,7 +195,7 @@ pub struct ServerConfig {
     pub metrics_enabled: bool,
     #[serde(default = "default_true")]
     pub health_enabled: bool,
-    #[serde(default = "default_shutdown_timeout", with = "humantime_serde")]
+    #[serde(default = "default_shutdown_timeout", with = "duration_serde")]
     pub shutdown_timeout: Duration,
     /// CIDR subnets or IPs trusted to supply X-Forwarded-For / X-Real-IP headers
     #[serde(default)]
@@ -188,25 +213,22 @@ pub struct ServerConfig {
     #[serde(default = "default_request_id_header")]
     pub request_id_header: String,
     /// Timeout for reading incoming HTTP/1.1 request headers (Slowloris protection)
-    #[serde(default = "default_header_read_timeout", with = "humantime_serde")]
+    #[serde(default = "default_header_read_timeout", with = "duration_serde")]
     pub header_read_timeout: Duration,
     /// Timeout for completing incoming TLS handshakes
-    #[serde(default = "default_tls_handshake_timeout", with = "humantime_serde")]
+    #[serde(default = "default_tls_handshake_timeout", with = "duration_serde")]
     pub tls_handshake_timeout: Duration,
     /// Interval for HTTP/2 PING keep-alive frames
-    #[serde(
-        default = "default_http2_keep_alive_interval",
-        with = "humantime_serde"
-    )]
+    #[serde(default = "default_http2_keep_alive_interval", with = "duration_serde")]
     pub http2_keep_alive_interval: Duration,
     /// Timeout waiting for an HTTP/2 PING keep-alive acknowledgement
-    #[serde(default = "default_http2_keep_alive_timeout", with = "humantime_serde")]
+    #[serde(default = "default_http2_keep_alive_timeout", with = "duration_serde")]
     pub http2_keep_alive_timeout: Duration,
     /// Idle timeout before closing keep-alive HTTP/1.1 or HTTP/2 connections with no active streams
-    #[serde(default = "default_idle_timeout", with = "humantime_serde")]
+    #[serde(default = "default_idle_timeout", with = "duration_serde")]
     pub idle_timeout: Duration,
     /// Timeout before hard-closing a connection whose client stops reading response frames
-    #[serde(default = "default_write_timeout", with = "humantime_serde")]
+    #[serde(default = "default_write_timeout", with = "duration_serde")]
     pub write_timeout: Duration,
     /// Maximum concurrent client TCP connections accepted by the server
     #[serde(default = "default_max_connections")]
@@ -218,7 +240,7 @@ pub struct ServerConfig {
     #[serde(default = "default_cache_total_max_bytes")]
     pub cache_total_max_bytes: usize,
     /// Optional default stale-while-revalidate window inherited by cached endpoints (off by default)
-    #[serde(default, with = "humantime_serde")]
+    #[serde(default, with = "duration_serde")]
     pub cache_stale_while_revalidate: Option<Duration>,
 }
 
@@ -445,7 +467,7 @@ pub struct ClusterRedisConfig {
     #[serde(default = "default_cluster_key_prefix")]
     pub key_prefix: String,
     /// Per-command Redis timeout (default: 50ms)
-    #[serde(default = "default_cluster_redis_timeout", with = "humantime_serde")]
+    #[serde(default = "default_cluster_redis_timeout", with = "duration_serde")]
     pub timeout: Duration,
     /// Number of multiplexed Redis connections / pool size (default: 8)
     #[serde(default = "default_cluster_redis_pool_size")]
@@ -537,7 +559,7 @@ pub struct ClusterRateLimitConfig {
     #[serde(default = "default_cluster_max_batch")]
     pub max_batch: u32,
     /// Background flush interval for batched mode (default: 50ms)
-    #[serde(default = "default_cluster_settle_interval", with = "humantime_serde")]
+    #[serde(default = "default_cluster_settle_interval", with = "duration_serde")]
     pub settle_interval: Duration,
 }
 
@@ -668,7 +690,7 @@ pub struct CorsConfig {
     pub expose_headers: Vec<String>,
     #[serde(default)]
     pub allow_credentials: bool,
-    #[serde(default = "default_cors_max_age", with = "humantime_serde")]
+    #[serde(default = "default_cors_max_age", with = "duration_serde")]
     pub max_age: Duration,
 }
 
@@ -795,10 +817,10 @@ pub struct IntrospectionAuthConfig {
     #[serde(default)]
     pub token_type_hint: Option<String>,
     /// Per-call HTTP timeout to the introspection endpoint (default: 3s)
-    #[serde(default = "default_introspection_timeout", with = "humantime_serde")]
+    #[serde(default = "default_introspection_timeout", with = "duration_serde")]
     pub timeout: Duration,
     /// Maximum TTL for caching active token responses (never exceeds the token's `exp`; default: 60s)
-    #[serde(default = "default_introspection_cache_ttl", with = "humantime_serde")]
+    #[serde(default = "default_introspection_cache_ttl", with = "duration_serde")]
     pub cache_ttl: Duration,
     /// Maximum number of entries in the bounded SHA-256 keyed introspection cache (default: 10000)
     #[serde(default = "default_introspection_cache_max_entries")]
@@ -806,7 +828,7 @@ pub struct IntrospectionAuthConfig {
     /// TTL for caching inactive (`active: false`) token responses (default: 5s; 0s disables)
     #[serde(
         default = "default_introspection_negative_cache_ttl",
-        with = "humantime_serde"
+        with = "duration_serde"
     )]
     pub negative_cache_ttl: Duration,
     /// Incoming request header carrying the token (default: "Authorization")
@@ -881,7 +903,7 @@ pub struct JwtAuthConfig {
     #[serde(default)]
     pub jwks_url: Option<String>,
     /// Refresh interval for JWKS keys (default: 5m)
-    #[serde(default = "default_jwks_refresh", with = "humantime_serde")]
+    #[serde(default = "default_jwks_refresh", with = "duration_serde")]
     pub jwks_refresh_interval: Duration,
     #[serde(default = "default_jwt_alg")]
     pub algorithm: String,
@@ -944,7 +966,7 @@ pub struct CircuitBreakerConfig {
     #[serde(default = "default_cb_max_errors")]
     pub max_errors: u32,
     /// Duration the breaker remains open before trying a half-open probe
-    #[serde(default = "default_cb_timeout", with = "humantime_serde")]
+    #[serde(default = "default_cb_timeout", with = "duration_serde")]
     pub timeout: Duration,
 }
 
@@ -997,7 +1019,7 @@ pub struct EndpointConfig {
     #[serde(default = "default_method")]
     pub method: String,
     /// Per-endpoint timeout override
-    #[serde(default, with = "humantime_serde")]
+    #[serde(default, with = "duration_serde")]
     pub timeout: Option<Duration>,
     /// Per-endpoint max_body_bytes override
     #[serde(default)]
@@ -1036,13 +1058,13 @@ pub struct EndpointConfig {
     #[serde(default)]
     pub remove_response_headers: Vec<String>,
     /// Optional stateless in-memory TTL cache (GET/HEAD only)
-    #[serde(default, with = "humantime_serde")]
+    #[serde(default, with = "duration_serde")]
     pub cache_ttl: Option<Duration>,
     /// Optional per-endpoint response cache byte budget override (defaults to server.cache_max_bytes)
     #[serde(default)]
     pub cache_max_bytes: Option<usize>,
     /// Optional stale-while-revalidate window after `cache_ttl` expiry (inherits `server.cache_stale_while_revalidate`; `"0s"` disables)
-    #[serde(default, with = "humantime_serde")]
+    #[serde(default, with = "duration_serde")]
     pub cache_stale_while_revalidate: Option<Duration>,
     /// Per-endpoint rate limit override (set `disabled: true` to disable global rate limit)
     #[serde(default)]
@@ -1198,10 +1220,10 @@ pub struct HealthCheckConfig {
     /// Upstream HTTP path probed via GET (must start with '/')
     pub path: String,
     /// Interval between probes (default: 10s)
-    #[serde(default = "default_hc_interval", with = "humantime_serde")]
+    #[serde(default = "default_hc_interval", with = "duration_serde")]
     pub interval: Duration,
     /// Timeout per probe request (default: 2s)
-    #[serde(default = "default_hc_timeout", with = "humantime_serde")]
+    #[serde(default = "default_hc_timeout", with = "duration_serde")]
     pub timeout: Duration,
     /// Consecutive successes required to mark an unhealthy host healthy (default: 2)
     #[serde(default = "default_hc_healthy_threshold")]
@@ -1236,13 +1258,13 @@ pub struct OutlierDetectionConfig {
     #[serde(default = "default_od_consecutive_failures")]
     pub consecutive_failures: u32,
     /// Initial ejection duration (default: 30s)
-    #[serde(default = "default_od_base_ejection_time", with = "humantime_serde")]
+    #[serde(default = "default_od_base_ejection_time", with = "duration_serde")]
     pub base_ejection_time: Duration,
     /// Maximum ejection duration under exponential backoff (default: 300s)
-    #[serde(default = "default_od_max_ejection_time", with = "humantime_serde")]
+    #[serde(default = "default_od_max_ejection_time", with = "duration_serde")]
     pub max_ejection_time: Duration,
     /// Sustained healthy duration after ejection expires required to decay ejection backoff by one step (default: base_ejection_time)
-    #[serde(default, with = "humantime_serde")]
+    #[serde(default, with = "duration_serde")]
     pub ejection_decay: Option<Duration>,
 }
 
@@ -1268,7 +1290,7 @@ pub struct DiscoveryConfig {
     /// Interval between background DNS refreshes (default: 30s)
     #[serde(
         default = "default_discovery_refresh_interval",
-        with = "humantime_serde"
+        with = "duration_serde"
     )]
     pub refresh_interval: Duration,
 }
@@ -1369,7 +1391,7 @@ pub struct BackendConfig {
     #[serde(default)]
     pub method: Option<String>,
     /// Optional per-backend timeout override
-    #[serde(default, with = "humantime_serde")]
+    #[serde(default, with = "duration_serde")]
     pub timeout: Option<Duration>,
     /// Nest this backend's JSON response under a key in the merged response
     #[serde(default)]
@@ -1405,7 +1427,7 @@ pub struct BackendConfig {
     #[serde(default)]
     pub retries: u32,
     /// Base backoff duration between retries (exponential: backoff * 2^(attempt-1))
-    #[serde(default = "default_retry_backoff", with = "humantime_serde")]
+    #[serde(default = "default_retry_backoff", with = "duration_serde")]
     pub retry_backoff: Duration,
     /// Allow retrying non-idempotent methods (POST/PATCH). Default false (only GET/HEAD/PUT/DELETE/OPTIONS).
     #[serde(default)]
@@ -1491,8 +1513,69 @@ impl GatewayConfig {
 
     pub fn from_yaml_str(raw: &str) -> Result<Self, ConfigError> {
         let interpolated = interpolate_env(raw);
-        let cfg: GatewayConfig = serde_yaml::from_str(&interpolated)?;
+        let mut opts = serde_saphyr::Options::default();
+        // Never embed source snippets from the interpolated YAML into parse errors,
+        // as nearby lines may contain expanded secrets (${JWT_SECRET}, ${REDIS_PASSWORD}, etc.).
+        opts.with_snippet = false;
+        // Match YAML 1.2 (serde_yaml 0.9) so unquoted yes/no/on/off stay strings in Value fields.
+        opts.strict_booleans = true;
+        let cfg: GatewayConfig = serde_saphyr::from_str_with_options(&interpolated, opts)?;
         validate::validate_config(&cfg)?;
         Ok(cfg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn yaml_parse_error_does_not_leak_adjacent_secret() {
+        let secret = "super-secret-jwt-token-do-not-leak-9876543210";
+        let yaml = format!(
+            r#"
+version: 1
+endpoints:
+  - path: "/secure"
+    method: "GET"
+    auth:
+      jwt:
+        secret: "{secret}"
+        algorithm: "HS256"
+    timeout: "not-a-duration"
+    backends:
+      - hosts: ["http://127.0.0.1:8080"]
+        url_pattern: "/ok"
+"#
+        );
+        let err = GatewayConfig::from_yaml_str(&yaml).unwrap_err().to_string();
+        assert!(
+            !err.contains(secret),
+            "YAML parse error leaked adjacent secret: {err}"
+        );
+    }
+
+    #[test]
+    fn yaml_1_2_strict_booleans_preserve_yes_no_on_off_strings() {
+        let yaml = r#"
+version: 1
+endpoints:
+  - path: "/fallback"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:8080"]
+        url_pattern: "/ok"
+        fallback:
+          country: NO
+          status: on
+          confirm: yes
+          enabled: true
+"#;
+        let cfg = GatewayConfig::from_yaml_str(yaml).unwrap();
+        let fb = cfg.endpoints[0].backends[0].fallback.as_ref().unwrap();
+        assert_eq!(fb["country"], serde_json::json!("NO"));
+        assert_eq!(fb["status"], serde_json::json!("on"));
+        assert_eq!(fb["confirm"], serde_json::json!("yes"));
+        assert_eq!(fb["enabled"], serde_json::json!(true));
     }
 }

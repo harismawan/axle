@@ -7,11 +7,11 @@ use crate::middleware::circuit_breaker::CircuitBreaker;
 use crate::middleware::rate_limit::IdentityBucketKey;
 use crate::proxy::aggregate::{read_limited_body, BodyReadError};
 use crate::proxy::client::{UpstreamBody, UpstreamClient};
+use crate::sharded_map::ShardedMap;
 use arc_swap::ArcSwap;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use bytes::Bytes;
-use dashmap::DashMap;
 use http::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use http::{Method, Request, StatusCode};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
@@ -239,26 +239,50 @@ pub struct ClientCertIdentity {
 }
 
 impl ClientCertIdentity {
+    /// Format an X.509 `Name` (`RdnSequence`) in forward DER order with `", "` between RDNs
+    /// and `" + "` between multi-valued AVAs (preserving `x509-parser` output compatibility
+    /// for `auth.mtls.allowed_subjects` and `X-Client-Cert-Subject`).
+    fn format_subject_forward(name: &x509_cert::name::Name) -> String {
+        use std::fmt::Write as _;
+
+        let mut out = String::new();
+        for (i, rdn) in name.as_ref().iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            for (j, atv) in rdn.as_ref().iter().enumerate() {
+                if j > 0 {
+                    out.push_str(" + ");
+                }
+                let _ = write!(out, "{atv}");
+            }
+        }
+        out
+    }
+
     /// Parse a verified DER-encoded leaf X.509 certificate into a `ClientCertIdentity`.
     pub fn from_der(der: &[u8]) -> Option<Self> {
-        use x509_parser::extensions::GeneralName;
+        use x509_cert::der::Decode;
+        use x509_cert::ext::pkix::name::GeneralName;
+        use x509_cert::ext::pkix::SubjectAltName;
 
-        let (_, cert) = x509_parser::parse_x509_certificate(der).ok()?;
-        let subject = cert.subject().to_string();
+        let cert = x509_cert::Certificate::from_der(der).ok()?;
+        let subject = Self::format_subject_forward(cert.tbs_certificate().subject());
         let mut sans = Vec::new();
-        if let Ok(Some(san_ext)) = cert.subject_alternative_name() {
-            for gn in &san_ext.value.general_names {
+        if let Ok(Some((_, san_ext))) = cert.tbs_certificate().get_extension::<SubjectAltName>() {
+            for gn in &san_ext.0 {
                 match gn {
-                    GeneralName::DNSName(s) | GeneralName::URI(s) | GeneralName::RFC822Name(s) => {
-                        sans.push((*s).to_string())
-                    }
-                    GeneralName::IPAddress(bytes) => {
+                    GeneralName::DnsName(s)
+                    | GeneralName::UniformResourceIdentifier(s)
+                    | GeneralName::Rfc822Name(s) => sans.push(s.as_str().to_string()),
+                    GeneralName::IpAddress(octets) => {
+                        let bytes = octets.as_bytes();
                         if bytes.len() == 4 {
                             let ip =
                                 std::net::Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]);
                             sans.push(ip.to_string());
                         } else if bytes.len() == 16 {
-                            let octets: [u8; 16] = (*bytes).try_into().ok()?;
+                            let octets: [u8; 16] = bytes.try_into().ok()?;
                             let ip = std::net::Ipv6Addr::from(octets);
                             sans.push(ip.to_string());
                         }
@@ -354,7 +378,7 @@ struct IntrospectionCacheEntry {
 }
 
 struct InFlightCleanup<'a> {
-    map: &'a DashMap<[u8; 32], watch::Receiver<Option<IntrospectionOutcome>>>,
+    map: &'a ShardedMap<[u8; 32], watch::Receiver<Option<IntrospectionOutcome>>>,
     key: [u8; 32],
     disarmed: bool,
 }
@@ -380,9 +404,9 @@ impl Drop for InFlightCleanup<'_> {
 /// RFC 7662 OAuth2 token introspection. Raw tokens are never stored or logged.
 pub struct IntrospectionCache {
     max_entries: usize,
-    entries: DashMap<[u8; 32], IntrospectionCacheEntry>,
+    entries: ShardedMap<[u8; 32], IntrospectionCacheEntry>,
     eviction_order: SyncMutex<VecDeque<[u8; 32]>>,
-    in_flight: DashMap<[u8; 32], watch::Receiver<Option<IntrospectionOutcome>>>,
+    in_flight: ShardedMap<[u8; 32], watch::Receiver<Option<IntrospectionOutcome>>>,
     circuit_breaker: CircuitBreaker,
 }
 
@@ -397,9 +421,9 @@ impl IntrospectionCache {
         };
         Self {
             max_entries: max_entries.max(1),
-            entries: DashMap::with_capacity(max_entries.min(1024)),
+            entries: ShardedMap::with_capacity(max_entries.min(1024)),
             eviction_order: SyncMutex::new(VecDeque::with_capacity(max_entries.min(1024))),
-            in_flight: DashMap::with_capacity(64),
+            in_flight: ShardedMap::with_capacity(64),
             circuit_breaker: cb,
         }
     }
@@ -525,33 +549,35 @@ impl CompiledIntrospection {
                 .remove_if(&key, |_, e| now >= e.expires_at);
 
             // 2. Singleflight coalescing: only one task performs the IdP call per token hash
-            let leader_tx = {
-                use dashmap::mapref::entry::Entry;
-                match self.cache.in_flight.entry(key) {
-                    Entry::Occupied(occ) => {
-                        let mut rx = occ.get().clone();
-                        drop(occ);
-                        if rx.wait_for(|v| v.is_some()).await.is_ok() {
-                            if let Some(outcome) = rx.borrow().clone() {
-                                return match outcome {
-                                    IntrospectionOutcome::Active(claims) => Ok(claims),
-                                    IntrospectionOutcome::Inactive => {
-                                        Err(AuthError::Unauthorized("inactive token"))
-                                    }
-                                    IntrospectionOutcome::Unavailable(msg) => {
-                                        Err(AuthError::ServiceUnavailable(msg))
-                                    }
-                                };
-                            }
-                        }
-                        // Leader was cancelled before publishing; loop and retry cleanly
-                        continue;
-                    }
+            let role = self.cache.in_flight.with_entry(key, |entry| {
+                use std::collections::hash_map::Entry;
+                match entry {
+                    Entry::Occupied(occ) => Err(occ.get().clone()),
                     Entry::Vacant(vac) => {
                         let (tx, rx) = watch::channel(None);
                         vac.insert(rx);
-                        tx
+                        Ok(tx)
                     }
+                }
+            });
+            let leader_tx = match role {
+                Ok(tx) => tx,
+                Err(mut rx) => {
+                    if rx.wait_for(|v| v.is_some()).await.is_ok() {
+                        if let Some(outcome) = rx.borrow().clone() {
+                            return match outcome {
+                                IntrospectionOutcome::Active(claims) => Ok(claims),
+                                IntrospectionOutcome::Inactive => {
+                                    Err(AuthError::Unauthorized("inactive token"))
+                                }
+                                IntrospectionOutcome::Unavailable(msg) => {
+                                    Err(AuthError::ServiceUnavailable(msg))
+                                }
+                            };
+                        }
+                    }
+                    // Leader was cancelled before publishing; loop and retry cleanly
+                    continue;
                 }
             };
 
@@ -1475,6 +1501,7 @@ impl CompiledJwt {
             let decoding_key = match alg {
                 Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512 => {
                     DecodingKey::from_secret(secret.as_bytes())
+                        .map_err(|e| ConfigError::Compile(format!("invalid JWT secret: {e}")))?
                 }
                 Algorithm::RS256 | Algorithm::RS384 | Algorithm::RS512 => {
                     DecodingKey::from_rsa_pem(secret.as_bytes()).map_err(|e| {
@@ -1566,7 +1593,7 @@ mod tests {
                 exp: now + 3600,
                 nbf: Some(now + 600),
             },
-            &EncodingKey::from_secret(secret.as_bytes()),
+            &EncodingKey::from_secret(secret.as_bytes()).unwrap(),
         )
         .unwrap();
         let mut hdrs = HeaderMap::new();
@@ -1584,7 +1611,7 @@ mod tests {
                 exp: now + 3600,
                 nbf: Some(now.saturating_sub(10)),
             },
-            &EncodingKey::from_secret(secret.as_bytes()),
+            &EncodingKey::from_secret(secret.as_bytes()).unwrap(),
         )
         .unwrap();
         hdrs.insert(
@@ -1601,7 +1628,7 @@ mod tests {
                 exp: now + 3600,
                 nbf: None,
             },
-            &EncodingKey::from_secret(secret.as_bytes()),
+            &EncodingKey::from_secret(secret.as_bytes()).unwrap(),
         )
         .unwrap();
         hdrs.insert(
@@ -1876,5 +1903,24 @@ mod tests {
             entry.expires_at >= before + cache_ttl && entry.expires_at <= after + cache_ttl,
             "entry expires_at must match configured cache_ttl ({cache_ttl:?})"
         );
+    }
+
+    #[test]
+    fn client_cert_identity_formats_multi_rdn_subject_in_forward_order() {
+        use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
+
+        let mut params = CertificateParams::new(vec!["svc-a.internal".to_string()]).unwrap();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CountryName, "US");
+        dn.push(DnType::OrganizationName, "Acme");
+        dn.push(DnType::CommonName, "svc-a");
+        params.distinguished_name = dn;
+        let key = KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+
+        let id = ClientCertIdentity::from_der(cert.der().as_ref()).expect("valid leaf cert");
+        // Forward DER order with ", " separator (compatible with x509-parser format)
+        assert_eq!(id.subject, "C=US, O=Acme, CN=svc-a");
+        assert_eq!(id.sans, vec!["svc-a.internal".to_string()]);
     }
 }

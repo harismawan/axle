@@ -1,6 +1,6 @@
 use crate::middleware::compression::{CompiledCompression, Encoding, COMPRESS_OFFLOAD_THRESHOLD};
+use crate::sharded_map::ShardedMap;
 use bytes::Bytes;
-use dashmap::DashMap;
 use http::header::HeaderMap;
 use http::StatusCode;
 use parking_lot::Mutex;
@@ -322,11 +322,11 @@ pub struct ResponseCache {
     max_entry_bytes: usize,
     budget: Arc<CacheBudget>,
     next_gen: AtomicU64,
-    entries: DashMap<String, Arc<CachedResponse>>,
+    entries: ShardedMap<String, Arc<CachedResponse>>,
     /// FIFO insertion order `(key, generation)` for O(1) amortized eviction.
     evict_queue: Mutex<VecDeque<(String, u64)>>,
     /// Per-cache singleflight map coalescing concurrent misses per key, bounded by `max_entries`.
-    in_flight: DashMap<String, watch::Receiver<Option<CoalesceOutcome>>>,
+    in_flight: ShardedMap<String, watch::Receiver<Option<CoalesceOutcome>>>,
     in_flight_count: AtomicUsize,
 }
 
@@ -413,9 +413,9 @@ impl ResponseCache {
                 global: Arc::clone(&global),
             }),
             next_gen: AtomicU64::new(1),
-            entries: DashMap::with_capacity(max_entries.min(256)),
+            entries: ShardedMap::with_capacity(max_entries.min(256)),
             evict_queue: Mutex::new(VecDeque::with_capacity(max_entries.min(256))),
-            in_flight: DashMap::with_capacity(64),
+            in_flight: ShardedMap::with_capacity(64),
             in_flight_count: AtomicUsize::new(0),
         });
         global.register(&cache);
@@ -470,23 +470,25 @@ impl ResponseCache {
             return CoalesceRole::Bypass;
         }
 
-        use dashmap::mapref::entry::Entry;
-        match self.in_flight.entry(key.to_string()) {
-            Entry::Occupied(occ) => CoalesceRole::Waiter(occ.get().clone()),
-            Entry::Vacant(vac) => {
-                if !atomic_try_add_bounded(&self.in_flight_count, 1, self.max_entries) {
-                    return CoalesceRole::Bypass;
+        self.in_flight.with_entry(key.to_string(), |entry| {
+            use std::collections::hash_map::Entry;
+            match entry {
+                Entry::Occupied(occ) => CoalesceRole::Waiter(occ.get().clone()),
+                Entry::Vacant(vac) => {
+                    if !atomic_try_add_bounded(&self.in_flight_count, 1, self.max_entries) {
+                        return CoalesceRole::Bypass;
+                    }
+                    let (tx, rx) = watch::channel(None);
+                    vac.insert(rx);
+                    CoalesceRole::Leader(InFlightLeader {
+                        cache: Arc::clone(self),
+                        key: key.to_string(),
+                        tx: Some(tx),
+                        finished: false,
+                    })
                 }
-                let (tx, rx) = watch::channel(None);
-                vac.insert(rx);
-                CoalesceRole::Leader(InFlightLeader {
-                    cache: Arc::clone(self),
-                    key: key.to_string(),
-                    tx: Some(tx),
-                    finished: false,
-                })
             }
-        }
+        })
     }
 
     /// Claim leadership for a background stale-while-revalidate refresh without blocking.
@@ -499,23 +501,25 @@ impl ResponseCache {
         if self.in_flight_count.load(Ordering::Relaxed) >= self.max_entries {
             return None;
         }
-        use dashmap::mapref::entry::Entry;
-        match self.in_flight.entry(key.to_string()) {
-            Entry::Occupied(_) => None,
-            Entry::Vacant(vac) => {
-                if !atomic_try_add_bounded(&self.in_flight_count, 1, self.max_entries) {
-                    return None;
+        self.in_flight.with_entry(key.to_string(), |entry| {
+            use std::collections::hash_map::Entry;
+            match entry {
+                Entry::Occupied(_) => None,
+                Entry::Vacant(vac) => {
+                    if !atomic_try_add_bounded(&self.in_flight_count, 1, self.max_entries) {
+                        return None;
+                    }
+                    let (tx, rx) = watch::channel(None);
+                    vac.insert(rx);
+                    Some(InFlightLeader {
+                        cache: Arc::clone(self),
+                        key: key.to_string(),
+                        tx: Some(tx),
+                        finished: false,
+                    })
                 }
-                let (tx, rx) = watch::channel(None);
-                vac.insert(rx);
-                Some(InFlightLeader {
-                    cache: Arc::clone(self),
-                    key: key.to_string(),
-                    tx: Some(tx),
-                    finished: false,
-                })
             }
-        }
+        })
     }
 
     #[inline]

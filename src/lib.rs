@@ -5,4 +5,5 @@ pub mod middleware;
 pub mod proxy;
 pub mod router;
 pub mod server;
+pub(crate) mod sharded_map;
 pub mod telemetry;

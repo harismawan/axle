@@ -1,4 +1,4 @@
-use dashmap::DashMap;
+use crate::sharded_map::ShardedMap;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
@@ -282,12 +282,12 @@ pub struct Metrics {
     pub config_reloads: AtomicU64,
     active_connections: AtomicUsize,
     draining: AtomicBool,
-    per_endpoint: DashMap<String, Arc<EndpointMetrics>>,
-    per_backend: DashMap<(String, usize), Arc<BackendMetrics>>,
+    per_endpoint: ShardedMap<String, Arc<EndpointMetrics>>,
+    per_backend: ShardedMap<(String, usize), Arc<BackendMetrics>>,
     cluster_redis_up: AtomicBool,
-    cluster_redis_errors: DashMap<&'static str, AtomicU64>,
+    cluster_redis_errors: ShardedMap<&'static str, AtomicU64>,
     cluster_redis_latency: BackendMetrics,
-    cluster_fallbacks: DashMap<&'static str, AtomicU64>,
+    cluster_fallbacks: ShardedMap<&'static str, AtomicU64>,
     cache_hits_l2: AtomicU64,
     cluster_events_dropped: AtomicU64,
 }
@@ -316,12 +316,12 @@ impl Metrics {
             config_reloads: AtomicU64::new(0),
             active_connections: AtomicUsize::new(0),
             draining: AtomicBool::new(false),
-            per_endpoint: DashMap::with_capacity(64),
-            per_backend: DashMap::with_capacity(64),
+            per_endpoint: ShardedMap::with_capacity(64),
+            per_backend: ShardedMap::with_capacity(64),
             cluster_redis_up: AtomicBool::new(false),
-            cluster_redis_errors: DashMap::new(),
+            cluster_redis_errors: ShardedMap::new(),
             cluster_redis_latency,
-            cluster_fallbacks: DashMap::new(),
+            cluster_fallbacks: ShardedMap::new(),
             cache_hits_l2: AtomicU64::new(0),
             cluster_events_dropped: AtomicU64::new(0),
         }
@@ -390,10 +390,11 @@ impl Metrics {
 
     pub fn register_endpoint_key(&self, key: &str) -> Arc<EndpointMetrics> {
         let num_bounds = self.bounds_us.len();
-        self.per_endpoint
-            .entry(key.to_string())
-            .or_insert_with(|| Arc::new(EndpointMetrics::new_with_buckets(num_bounds)))
-            .clone()
+        self.per_endpoint.or_insert_with_and(
+            key.to_string(),
+            || Arc::new(EndpointMetrics::new_with_buckets(num_bounds)),
+            Arc::clone,
+        )
     }
 
     pub fn register_backend(
@@ -409,10 +410,11 @@ impl Metrics {
     pub fn register_backend_key(&self, ep_key: &str, backend_idx: usize) -> Arc<BackendMetrics> {
         let key = (ep_key.to_string(), backend_idx);
         let bounds_us = Arc::clone(&self.bounds_us);
-        self.per_backend
-            .entry(key)
-            .or_insert_with(|| Arc::new(BackendMetrics::new(bounds_us)))
-            .clone()
+        self.per_backend.or_insert_with_and(
+            key,
+            || Arc::new(BackendMetrics::new(bounds_us)),
+            Arc::clone,
+        )
     }
 
     #[inline]
@@ -509,10 +511,13 @@ impl Metrics {
             counter.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        self.cluster_redis_errors
-            .entry(op)
-            .or_insert_with(|| AtomicU64::new(0))
-            .fetch_add(1, Ordering::Relaxed);
+        self.cluster_redis_errors.or_insert_with_and(
+            op,
+            || AtomicU64::new(0),
+            |c| {
+                c.fetch_add(1, Ordering::Relaxed);
+            },
+        );
     }
 
     #[inline]
@@ -527,10 +532,13 @@ impl Metrics {
             counter.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        self.cluster_fallbacks
-            .entry(component)
-            .or_insert_with(|| AtomicU64::new(0))
-            .fetch_add(1, Ordering::Relaxed);
+        self.cluster_fallbacks.or_insert_with_and(
+            component,
+            || AtomicU64::new(0),
+            |c| {
+                c.fetch_add(1, Ordering::Relaxed);
+            },
+        );
     }
 
     #[inline]
@@ -557,11 +565,9 @@ impl Metrics {
                 "# HELP axle_cluster_redis_errors_total Total Redis command errors and timeouts by operation.\n",
             );
             out.push_str("# TYPE axle_cluster_redis_errors_total counter\n");
-            let mut entries: Vec<(&'static str, u64)> = self
-                .cluster_redis_errors
-                .iter()
-                .map(|e| (*e.key(), e.value().load(Ordering::Relaxed)))
-                .collect();
+            let mut entries: Vec<(&'static str, u64)> = Vec::new();
+            self.cluster_redis_errors
+                .for_each(|k, v| entries.push((*k, v.load(Ordering::Relaxed))));
             entries.sort_by_key(|(op, _)| *op);
             for (op, count) in entries {
                 let _ = writeln!(
@@ -599,11 +605,9 @@ impl Metrics {
                 "# HELP axle_cluster_fallback_total Total cluster operations that fell back to local state by component.\n",
             );
             out.push_str("# TYPE axle_cluster_fallback_total counter\n");
-            let mut entries: Vec<(&'static str, u64)> = self
-                .cluster_fallbacks
-                .iter()
-                .map(|e| (*e.key(), e.value().load(Ordering::Relaxed)))
-                .collect();
+            let mut entries: Vec<(&'static str, u64)> = Vec::new();
+            self.cluster_fallbacks
+                .for_each(|k, v| entries.push((*k, v.load(Ordering::Relaxed))));
             entries.sort_by_key(|(c, _)| *c);
             for (component, count) in entries {
                 let _ = writeln!(
@@ -773,11 +777,10 @@ impl Metrics {
                 "# HELP axle_endpoint_requests_total Per-endpoint HTTP requests by status class.\n",
             );
             out.push_str("# TYPE axle_endpoint_requests_total counter\n");
-            let mut entries: Vec<(String, Arc<EndpointMetrics>)> = self
-                .per_endpoint
-                .iter()
-                .map(|e| (e.key().clone(), Arc::clone(e.value())))
-                .collect();
+            let mut entries: Vec<(String, Arc<EndpointMetrics>)> =
+                Vec::with_capacity(self.per_endpoint.len());
+            self.per_endpoint
+                .for_each(|k, v| entries.push((k.clone(), Arc::clone(v))));
             entries.sort_by(|a, b| a.0.cmp(&b.0));
 
             let mut ep_snapshots = Vec::with_capacity(entries.len());
@@ -856,11 +859,10 @@ impl Metrics {
                 "# HELP axle_backend_request_duration_seconds Per-endpoint and per-backend upstream call latency histogram.\n",
             );
             out.push_str("# TYPE axle_backend_request_duration_seconds histogram\n");
-            let mut entries: Vec<((String, usize), Arc<BackendMetrics>)> = self
-                .per_backend
-                .iter()
-                .map(|e| (e.key().clone(), Arc::clone(e.value())))
-                .collect();
+            let mut entries: Vec<((String, usize), Arc<BackendMetrics>)> =
+                Vec::with_capacity(self.per_backend.len());
+            self.per_backend
+                .for_each(|k, v| entries.push((k.clone(), Arc::clone(v))));
             entries.sort_by(|a, b| a.0.cmp(&b.0));
 
             for ((ep_key, b_idx), bm) in &entries {

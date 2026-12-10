@@ -15,7 +15,7 @@ use hyper_util::rt::TokioIo;
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use rsa::pkcs8::EncodePrivateKey;
 use rsa::traits::PublicKeyParts;
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
@@ -353,7 +353,7 @@ endpoints:
             role: "admin".into(),
             exp: 4_102_444_800, // year 2100
         },
-        &EncodingKey::from_secret(secret.as_bytes()),
+        &EncodingKey::from_secret(secret.as_bytes()).unwrap(),
     )
     .unwrap();
 
@@ -991,12 +991,12 @@ endpoints:
 #[tokio::test]
 async fn test_jwks_rs256_auth() {
     // Generate a real 2048-bit RSA keypair for JWKS testing
-    let mut rng = rand::thread_rng();
-    let priv_key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+    let mut rng = rand::rng();
+    let priv_key = PrivateKey::new(&mut rng, 2048).unwrap();
     let priv_pem = priv_key.to_pkcs8_pem(rsa::pkcs8::LineEnding::LF).unwrap();
 
-    let n_b64 = URL_SAFE_NO_PAD.encode(priv_key.n().to_bytes_be());
-    let e_b64 = URL_SAFE_NO_PAD.encode(priv_key.e().to_bytes_be());
+    let n_b64 = URL_SAFE_NO_PAD.encode(priv_key.n().as_ref().to_be_bytes_trimmed_vartime());
+    let e_b64 = URL_SAFE_NO_PAD.encode(priv_key.e().to_be_bytes_trimmed_vartime());
 
     let jwks_doc = json!({
         "keys": [{
@@ -1187,7 +1187,7 @@ async fn test_tls_termination_and_hot_reload() {
     let cert_path = tmp_dir.join(format!("axle_test_cert_{}.pem", std::process::id()));
     let key_path = tmp_dir.join(format!("axle_test_key_{}.pem", std::process::id()));
     std::fs::write(&cert_path, cert.cert.pem()).unwrap();
-    std::fs::write(&key_path, cert.key_pair.serialize_pem()).unwrap();
+    std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
 
     let yaml_v1 = format!(
         r#"
@@ -1578,7 +1578,7 @@ endpoints:
             sub: "alice".into(),
             exp: 4_102_444_800,
         },
-        &EncodingKey::from_secret(secret.as_bytes()),
+        &EncodingKey::from_secret(secret.as_bytes()).unwrap(),
     )
     .unwrap();
 
@@ -1753,7 +1753,7 @@ endpoints:
                 sub: sub.into(),
                 exp: 4_102_444_800,
             },
-            &EncodingKey::from_secret(secret.as_bytes()),
+            &EncodingKey::from_secret(secret.as_bytes()).unwrap(),
         )
         .unwrap()
     };
@@ -2072,7 +2072,7 @@ endpoints:
     let cert_path = tmp_dir.join(format!("axle_fwd_cert_{}.pem", std::process::id()));
     let key_path = tmp_dir.join(format!("axle_fwd_key_{}.pem", std::process::id()));
     std::fs::write(&cert_path, cert.cert.pem()).unwrap();
-    std::fs::write(&key_path, cert.key_pair.serialize_pem()).unwrap();
+    std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
 
     let yaml_trusted = format!(
         r#"
@@ -2420,7 +2420,7 @@ endpoints:
     let cert_path = tmp_dir.join(format!("axle_slowtls_cert_{}.pem", std::process::id()));
     let key_path = tmp_dir.join(format!("axle_slowtls_key_{}.pem", std::process::id()));
     std::fs::write(&cert_path, cert.cert.pem()).unwrap();
-    std::fs::write(&key_path, cert.key_pair.serialize_pem()).unwrap();
+    std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
 
     let tls_cfg = GatewayConfig::from_yaml_str(&yaml).unwrap();
     let tls_acceptor = build_tls_acceptor(&TlsConfig {
@@ -3800,7 +3800,7 @@ async fn test_group3_sighup_reloads_tls_cert_and_reports_restart_only_fields() {
     let cert_path = tmp_dir.join(format!("axle_rot_cert_{}.pem", std::process::id()));
     let key_path = tmp_dir.join(format!("axle_rot_key_{}.pem", std::process::id()));
     std::fs::write(&cert_path, cert_a.cert.pem()).unwrap();
-    std::fs::write(&key_path, cert_a.key_pair.serialize_pem()).unwrap();
+    std::fs::write(&key_path, cert_a.signing_key.serialize_pem()).unwrap();
 
     let make_yaml = |max_conns: usize, idle: &str| {
         format!(
@@ -3852,8 +3852,7 @@ endpoints:
 
     // Client trusting ONLY cert_a succeeds before rotation
     let client_a = reqwest::Client::builder()
-        .add_root_certificate(reqwest::Certificate::from_pem(cert_a.cert.pem().as_bytes()).unwrap())
-        .tls_built_in_root_certs(false)
+        .tls_certs_only([reqwest::Certificate::from_pem(cert_a.cert.pem().as_bytes()).unwrap()])
         .build()
         .unwrap();
     let r1 = client_a
@@ -3865,7 +3864,7 @@ endpoints:
 
     // Rotate cert on disk to cert_b and reload with changed restart-only server fields
     std::fs::write(&cert_path, cert_b.cert.pem()).unwrap();
-    std::fs::write(&key_path, cert_b.key_pair.serialize_pem()).unwrap();
+    std::fs::write(&key_path, cert_b.signing_key.serialize_pem()).unwrap();
     let cfg2 = GatewayConfig::from_yaml_str(&make_yaml(200, "30s")).unwrap();
     let restart_only =
         axle::server::reload_state_from_config_with_tls(&state_holder, Some(&tls_holder), &cfg2)
@@ -3875,8 +3874,7 @@ endpoints:
 
     // New client trusting ONLY cert_b must succeed; new client trusting ONLY cert_a must fail
     let client_b = reqwest::Client::builder()
-        .add_root_certificate(reqwest::Certificate::from_pem(cert_b.cert.pem().as_bytes()).unwrap())
-        .tls_built_in_root_certs(false)
+        .tls_certs_only([reqwest::Certificate::from_pem(cert_b.cert.pem().as_bytes()).unwrap()])
         .build()
         .unwrap();
     let r2 = client_b
@@ -3887,8 +3885,7 @@ endpoints:
     assert_eq!(r2.status(), 200);
 
     let fresh_client_a = reqwest::Client::builder()
-        .add_root_certificate(reqwest::Certificate::from_pem(cert_a.cert.pem().as_bytes()).unwrap())
-        .tls_built_in_root_certs(false)
+        .tls_certs_only([reqwest::Certificate::from_pem(cert_a.cert.pem().as_bytes()).unwrap()])
         .build()
         .unwrap();
     assert!(
@@ -4827,7 +4824,9 @@ endpoints:
 #[tokio::test]
 async fn test_item4_upstream_tls_custom_ca_mtls_server_name_and_skip_verify() {
     use hyper_util::rt::TokioIo;
-    use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair};
+    use rcgen::{
+        BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
+    };
     use tokio_rustls::TlsAcceptor;
 
     #[allow(deprecated)]
@@ -4841,6 +4840,7 @@ async fn test_item4_upstream_tls_custom_ca_mtls_server_name_and_skip_verify() {
     ca_params.distinguished_name = ca_dn;
     let ca_key = KeyPair::generate().unwrap();
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_issuer = Issuer::from_params(&ca_params, &ca_key);
 
     // 2. Generate a server cert signed by our CA with SAN = "upstream.internal" (NOT 127.0.0.1)
     let mut srv_params = CertificateParams::new(vec!["upstream.internal".to_string()]).unwrap();
@@ -4848,7 +4848,7 @@ async fn test_item4_upstream_tls_custom_ca_mtls_server_name_and_skip_verify() {
     srv_dn.push(DnType::CommonName, "upstream.internal");
     srv_params.distinguished_name = srv_dn;
     let srv_key = KeyPair::generate().unwrap();
-    let srv_cert = srv_params.signed_by(&srv_key, &ca_cert, &ca_key).unwrap();
+    let srv_cert = srv_params.signed_by(&srv_key, &ca_issuer).unwrap();
 
     // 3. Generate a client cert signed by our CA for mTLS
     let mut cli_params = CertificateParams::new(vec!["axle-client".to_string()]).unwrap();
@@ -4856,7 +4856,7 @@ async fn test_item4_upstream_tls_custom_ca_mtls_server_name_and_skip_verify() {
     cli_dn.push(DnType::CommonName, "axle-client");
     cli_params.distinguished_name = cli_dn;
     let cli_key = KeyPair::generate().unwrap();
-    let cli_cert = cli_params.signed_by(&cli_key, &ca_cert, &ca_key).unwrap();
+    let cli_cert = cli_params.signed_by(&cli_key, &ca_issuer).unwrap();
 
     // Write PEM files to temp dir
     let tmp_dir = std::env::temp_dir();
@@ -5825,7 +5825,9 @@ endpoints:
 #[tokio::test]
 async fn test_review_https_discovery_defaults_tls_server_name_to_dns() {
     use hyper_util::rt::TokioIo;
-    use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair};
+    use rcgen::{
+        BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
+    };
     use tokio_rustls::TlsAcceptor;
 
     #[allow(deprecated)]
@@ -5839,10 +5841,11 @@ async fn test_review_https_discovery_defaults_tls_server_name_to_dns() {
     ca_params.distinguished_name = ca_dn;
     let ca_key = KeyPair::generate().unwrap();
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_issuer = Issuer::from_params(&ca_params, &ca_key);
 
     let srv_params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
     let srv_key = KeyPair::generate().unwrap();
-    let srv_cert = srv_params.signed_by(&srv_key, &ca_cert, &ca_key).unwrap();
+    let srv_cert = srv_params.signed_by(&srv_key, &ca_issuer).unwrap();
 
     let tmp_dir = std::env::temp_dir();
     let ca_path = tmp_dir.join(format!("axle_disc_https_ca_{}.pem", std::process::id()));
@@ -7232,7 +7235,9 @@ async fn test_listener_mtls_required_optional_san_header_stripping_and_sighup_ca
     use axle::server::{
         build_tls_acceptor, reload_state_from_config_with_tls, run_server_with_tls_holder,
     };
-    use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair};
+    use rcgen::{
+        BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
+    };
 
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -7275,7 +7280,7 @@ async fn test_listener_mtls_required_optional_san_header_stripping_and_sighup_ca
     let srv_cert_path = tmp.join("server.crt");
     let srv_key_path = tmp.join("server.key");
     std::fs::write(&srv_cert_path, srv.cert.pem()).unwrap();
-    std::fs::write(&srv_key_path, srv.key_pair.serialize_pem()).unwrap();
+    std::fs::write(&srv_key_path, srv.signing_key.serialize_pem()).unwrap();
 
     // Helper to build a CA + signed client cert
     let make_ca = |cn: &str| {
@@ -7286,28 +7291,29 @@ async fn test_listener_mtls_required_optional_san_header_stripping_and_sighup_ca
         p.distinguished_name = dn;
         let key = KeyPair::generate().unwrap();
         let cert = p.self_signed(&key).unwrap();
-        (cert, key)
+        let issuer = Issuer::new(p, key);
+        (cert, issuer)
     };
-    let sign_client = |cn: &str, sans: Vec<String>, ca: &rcgen::Certificate, ca_key: &KeyPair| {
+    let sign_client = |cn: &str, sans: Vec<String>, ca_issuer: &Issuer<'static, KeyPair>| {
         let mut p = CertificateParams::new(sans).unwrap();
         let mut dn = DistinguishedName::new();
         dn.push(DnType::CommonName, cn);
         p.distinguished_name = dn;
         let key = KeyPair::generate().unwrap();
-        let cert = p.signed_by(&key, ca, ca_key).unwrap();
+        let cert = p.signed_by(&key, ca_issuer).unwrap();
         format!("{}\n{}", cert.pem(), key.serialize_pem())
     };
 
-    let (ca1, ca1_key) = make_ca("Axle Client CA 1");
-    let (ca2, ca2_key) = make_ca("Axle Client CA 2");
+    let (ca1, ca1_issuer) = make_ca("Axle Client CA 1");
+    let (ca2, ca2_issuer) = make_ca("Axle Client CA 2");
     let ca1_path = tmp.join("ca1.pem");
     let ca2_path = tmp.join("ca2.pem");
     std::fs::write(&ca1_path, ca1.pem()).unwrap();
     std::fs::write(&ca2_path, ca2.pem()).unwrap();
 
-    let cli_a_pem = sign_client("svc-a", vec!["svc-a.internal".into()], &ca1, &ca1_key);
-    let cli_b_pem = sign_client("svc-b", vec!["svc-b.internal".into()], &ca1, &ca1_key);
-    let cli_ca2_pem = sign_client("svc-a", vec!["svc-a.internal".into()], &ca2, &ca2_key);
+    let cli_a_pem = sign_client("svc-a", vec!["svc-a.internal".into()], &ca1_issuer);
+    let cli_b_pem = sign_client("svc-b", vec!["svc-b.internal".into()], &ca1_issuer);
+    let cli_ca2_pem = sign_client("svc-a", vec!["svc-a.internal".into()], &ca2_issuer);
 
     let make_client = |identity_pem: Option<&str>| {
         let mut b = reqwest::Client::builder()
@@ -7594,7 +7600,7 @@ endpoints:
         jsonwebtoken::encode(
             &Header::new(Algorithm::HS256),
             &claims,
-            &EncodingKey::from_secret(secret.as_bytes()),
+            &EncodingKey::from_secret(secret.as_bytes()).unwrap(),
         )
         .unwrap()
     };
@@ -9729,7 +9735,7 @@ endpoints:
         jsonwebtoken::encode(
             &Header::new(Algorithm::HS256),
             &claims,
-            &EncodingKey::from_secret(jwt_secret.as_bytes()),
+            &EncodingKey::from_secret(jwt_secret.as_bytes()).unwrap(),
         )
         .unwrap()
     };

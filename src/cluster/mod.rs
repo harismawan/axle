@@ -16,12 +16,13 @@ use crate::config::{ClusterConfig, ConfigError};
 use crate::metrics::Metrics;
 use crate::middleware::health::BackgroundTaskGuard;
 use parking_lot::Mutex;
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
-use uuid::Uuid;
 
 const HEALTHY_PROBE_INTERVAL: Duration = Duration::from_secs(5);
 const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(5);
@@ -51,7 +52,7 @@ impl ClusterHandle {
     /// Call `activate()` once the surrounding configuration reload is committed.
     pub fn prepare(cfg: &ClusterConfig, metrics: Arc<Metrics>) -> Result<Arc<Self>, ConfigError> {
         let store = RedisStore::prepare(&cfg.redis, Arc::clone(&metrics))?;
-        let raw_id = Uuid::new_v4().as_u128() as u64;
+        let raw_id = RandomState::new().hash_one(0u8);
         let instance_id = if raw_id == 0 { 1 } else { raw_id };
         let (events, event_rx) = EventBus::new(Arc::clone(&store), Arc::clone(&metrics));
 
