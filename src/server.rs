@@ -1,22 +1,23 @@
-use crate::config::{ClientAuthMode, GatewayConfig, ServerConfig, TlsConfig};
+use crate::config::{ClientAuthMode, GatewayConfig, ServerConfig};
 use crate::middleware::auth::ClientCertIdentity;
-use crate::proxy::{handle_admin_request, handle_request, ip_to_header_value, GatewayState};
+use crate::proxy::{
+    handle_admin_request, handle_request_with_proxy_trust, ip_to_header_value, GatewayState,
+};
+use crate::proxy_protocol::{read_proxy_header, ProxyHeader};
+pub use crate::tls::build_tls_acceptor;
 use arc_swap::ArcSwap;
 use hyper::body::{Body, Frame, SizeHint};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use parking_lot::Mutex;
-use rustls::pki_types::pem::{self, PemObject};
-use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer};
 use std::cell::Cell;
-use std::fs::File;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Once, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -25,8 +26,6 @@ use tokio::sync::{watch, Notify, Semaphore};
 use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, error, info, warn};
-
-static INIT_TLS_CRYPTO: Once = Once::new();
 
 /// Process-wide safety latch: if HTTP/2 `service_fn` <-> `Executor::execute` pairing ever
 /// breaks (e.g. due to an internal `hyper` scheduling change), per-stream HTTP/2 resets are
@@ -407,6 +406,7 @@ async fn serve_connection_bounded<I>(
     peer_addr: SocketAddr,
     is_tls: bool,
     client_cert: Option<Arc<ClientCertIdentity>>,
+    allow_l7_proxy_trust: bool,
     mode: ListenerMode,
     timeouts: ConnTimeouts,
     mut conn_shutdown: watch::Receiver<bool>,
@@ -427,7 +427,7 @@ async fn serve_connection_bounded<I>(
         async move {
             let resp = match mode {
                 ListenerMode::Public { serve_ops } => {
-                    match handle_request(
+                    match handle_request_with_proxy_trust(
                         &st,
                         req,
                         peer_addr,
@@ -435,6 +435,7 @@ async fn serve_connection_bounded<I>(
                         is_tls,
                         client_cert.as_deref(),
                         serve_ops,
+                        allow_l7_proxy_trust,
                     )
                     .await
                     {
@@ -617,112 +618,6 @@ async fn serve_connection_bounded<I>(
     }
 }
 
-pub fn build_tls_acceptor(tls: &TlsConfig) -> std::io::Result<TlsAcceptor> {
-    #[allow(deprecated)]
-    INIT_TLS_CRYPTO.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
-
-    let pem_to_io = |e: pem::Error| match e {
-        pem::Error::Io(io_err) => io_err,
-        other => std::io::Error::new(std::io::ErrorKind::InvalidData, other.to_string()),
-    };
-
-    let cert_file = File::open(&tls.cert_path)?;
-    let certs: Vec<_> = CertificateDer::pem_reader_iter(cert_file)
-        .collect::<Result<_, _>>()
-        .map_err(pem_to_io)?;
-    if certs.is_empty() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("no certificates found in '{}'", tls.cert_path),
-        ));
-    }
-
-    let key_file = File::open(&tls.key_path)?;
-    let key = PrivateKeyDer::from_pem_reader(key_file).map_err(|e| match e {
-        pem::Error::NoItemsFound => std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("no private key found in '{}'", tls.key_path),
-        ),
-        other => pem_to_io(other),
-    })?;
-
-    let mut server_cfg = match &tls.client_auth {
-        Some(ca) if ca.mode != ClientAuthMode::None => {
-            let ca_file = File::open(&ca.ca_file).map_err(|e| {
-                std::io::Error::new(
-                    e.kind(),
-                    format!("failed to open client_auth.ca_file '{}': {e}", ca.ca_file),
-                )
-            })?;
-            let mut root_store = rustls::RootCertStore::empty();
-            let mut added = 0usize;
-            for cert_res in CertificateDer::pem_reader_iter(ca_file) {
-                let cert = cert_res.map_err(pem_to_io)?;
-                root_store.add(cert).map_err(|e| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!("invalid CA cert in '{}': {e}", ca.ca_file),
-                    )
-                })?;
-                added += 1;
-            }
-            if added == 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("no CA certificates found in '{}'", ca.ca_file),
-                ));
-            }
-
-            let mut verifier_builder =
-                rustls::server::WebPkiClientVerifier::builder(Arc::new(root_store));
-
-            if let Some(crl_path) = &ca.crl_file {
-                let crl_file = File::open(crl_path).map_err(|e| {
-                    std::io::Error::new(
-                        e.kind(),
-                        format!("failed to open client_auth.crl_file '{crl_path}': {e}"),
-                    )
-                })?;
-                let crls: Vec<_> = CertificateRevocationListDer::pem_reader_iter(crl_file)
-                    .collect::<Result<_, _>>()
-                    .map_err(pem_to_io)?;
-                if crls.is_empty() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!("no CRLs found in '{crl_path}'"),
-                    ));
-                }
-                verifier_builder = verifier_builder.with_crls(crls);
-            }
-
-            if ca.mode == ClientAuthMode::Optional {
-                verifier_builder = verifier_builder.allow_unauthenticated();
-            }
-
-            let verifier = verifier_builder.build().map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("failed to build client certificate verifier: {e}"),
-                )
-            })?;
-
-            rustls::ServerConfig::builder()
-                .with_client_cert_verifier(verifier)
-                .with_single_cert(certs, key)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?
-        }
-        _ => rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?,
-    };
-
-    server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    Ok(TlsAcceptor::from(Arc::new(server_cfg)))
-}
-
 /// Shared atomic holder for the active TLS acceptor, allowing zero-downtime certificate rotation on SIGHUP.
 pub type TlsAcceptorHolder = Arc<ArcSwap<Option<TlsAcceptor>>>;
 
@@ -736,8 +631,14 @@ pub fn diff_restart_required_server_fields(
     if old.listen != new.listen {
         changed.push("server.listen");
     }
+    if old.http_listen != new.http_listen {
+        changed.push("server.http_listen");
+    }
     if old.admin_listen != new.admin_listen {
         changed.push("server.admin_listen");
+    }
+    if old.proxy_protocol != new.proxy_protocol {
+        changed.push("server.proxy_protocol");
     }
     if old.max_connections != new.max_connections {
         changed.push("server.max_connections");
@@ -821,6 +722,15 @@ pub fn reload_state_from_config_with_tls(
         restart_only.push("tracing");
     }
 
+    if current.config.server.proxy_protocol
+        && cfg.server.proxy_protocol_trusted_proxies.is_empty()
+        && cfg.server.trusted_proxies.is_empty()
+    {
+        return Err(crate::config::ConfigError::Validation(vec![
+            "cannot clear trusted_proxies/proxy_protocol_trusted_proxies while server.proxy_protocol is active on the running listener (restart required to disable proxy_protocol)".into(),
+        ]));
+    }
+
     // Reload TLS certificates before swapping gateway state so invalid certs abort the reload cleanly.
     let new_tls = if let (Some(_), Some(tls_cfg)) = (tls_holder, &cfg.server.tls) {
         if current.config.server.tls.is_some() {
@@ -845,10 +755,9 @@ pub fn reload_state_from_config_with_tls(
     if let (Some(th), Some(acceptor)) = (tls_holder, new_tls) {
         th.store(Arc::new(Some(acceptor)));
         if let Some(tls_cfg) = &cfg.server.tls {
-            info!(
-                cert_path = %tls_cfg.cert_path,
-                "TLS certificates reloaded for new connections"
-            );
+            let cert_count =
+                usize::from(!tls_cfg.cert_path.trim().is_empty()) + tls_cfg.certificates.len();
+            info!(cert_count, "TLS certificates reloaded for new connections");
         }
     }
 
@@ -895,6 +804,22 @@ pub async fn run_server_with_tls_holder(
 
     let listener = TcpListener::bind(listen_addr).await?;
 
+    let http_listener = match &snapshot.config.server.http_listen {
+        Some(http_str) => {
+            let http_addr: SocketAddr = http_str
+                .parse()
+                .expect("http_listen address already validated");
+            let l = TcpListener::bind(http_addr).await?;
+            info!(
+                http_listen = %http_addr,
+                https_redirect = snapshot.config.https_redirect.is_some(),
+                "axle plain-HTTP listener bound alongside TLS listener"
+            );
+            Some((l, http_addr))
+        }
+        None => None,
+    };
+
     let admin_listener = match &snapshot.config.server.admin_listen {
         Some(admin_str) => {
             let admin_addr: SocketAddr = admin_str
@@ -908,7 +833,12 @@ pub async fn run_server_with_tls_holder(
             Some(l)
         }
         None => {
-            if snapshot.config.server.metrics_enabled && !listen_addr.ip().is_loopback() {
+            let non_loopback_http = http_listener
+                .as_ref()
+                .is_some_and(|(_, a)| !a.ip().is_loopback());
+            if snapshot.config.server.metrics_enabled
+                && (!listen_addr.ip().is_loopback() || non_loopback_http)
+            {
                 warn!(
                     listen = %listen_addr,
                     "metrics endpoint /__metrics is exposed on a non-loopback address; set server.admin_listen to isolate operational endpoints"
@@ -918,34 +848,73 @@ pub async fn run_server_with_tls_holder(
         }
     };
 
+    let max_connections = snapshot.config.server.max_connections;
+    let mtls_required = snapshot
+        .config
+        .server
+        .tls
+        .as_ref()
+        .and_then(|t| t.client_auth.as_ref())
+        .is_some_and(|ca| ca.mode == ClientAuthMode::Required);
+
     info!(
         gateway = %snapshot.config.name,
         listen = %listen_addr,
         tls = tls_enabled,
-        max_connections = snapshot.config.server.max_connections,
+        proxy_protocol = snapshot.config.server.proxy_protocol,
+        max_connections,
         endpoints = snapshot.config.endpoints.len(),
         "axle gateway listening"
     );
     drop(snapshot);
 
-    if let Some(admin_listener) = admin_listener {
+    let serve_ops = admin_listener.is_none();
+    let shared_public_sem = Arc::new(Semaphore::new(max_connections));
+
+    if admin_listener.is_some() || http_listener.is_some() {
         let (stop_tx, stop_rx_pub) = watch::channel(false);
-        let mut stop_rx_admin = stop_rx_pub.clone();
         let mut stop_rx_pub = stop_rx_pub;
 
-        let admin_holder = Arc::clone(&state_holder);
-        let admin_task = tokio::spawn(async move {
-            let _ = serve_admin_with_listener(admin_listener, admin_holder, async move {
-                let _ = stop_rx_admin.changed().await;
+        let admin_task = admin_listener.map(|admin_l| {
+            let mut stop_rx_admin = stop_tx.subscribe();
+            let admin_holder = Arc::clone(&state_holder);
+            tokio::spawn(async move {
+                let _ = serve_admin_with_listener(admin_l, admin_holder, async move {
+                    let _ = stop_rx_admin.changed().await;
+                })
+                .await;
             })
-            .await;
+        });
+
+        let mut http_task = http_listener.map(|(http_l, _)| {
+            let mut stop_rx_http = stop_tx.subscribe();
+            let http_holder = Arc::clone(&state_holder);
+            let no_tls = Arc::new(ArcSwap::from_pointee(None));
+            let http_sem = Arc::clone(&shared_public_sem);
+            let http_serve_ops = serve_ops && !mtls_required;
+            tokio::spawn(async move {
+                serve_listener_inner(
+                    http_l,
+                    http_holder,
+                    no_tls,
+                    ListenerMode::Public {
+                        serve_ops: http_serve_ops,
+                    },
+                    http_sem,
+                    async move {
+                        let _ = stop_rx_http.changed().await;
+                    },
+                )
+                .await
+            })
         });
 
         let pub_task = serve_listener_inner(
             listener,
             state_holder,
             tls_holder,
-            ListenerMode::Public { serve_ops: false },
+            ListenerMode::Public { serve_ops },
+            shared_public_sem,
             async move {
                 let _ = stop_rx_pub.changed().await;
             },
@@ -954,24 +923,74 @@ pub async fn run_server_with_tls_holder(
         tokio::pin!(pub_task);
         tokio::pin!(shutdown);
 
-        let pub_res = tokio::select! {
-            res = &mut pub_task => {
-                let _ = stop_tx.send(true);
-                res
+        let mut http_err: Option<std::io::Error> = None;
+        let pub_res = if let Some(ref mut ht) = http_task {
+            tokio::select! {
+                res = &mut pub_task => {
+                    let _ = stop_tx.send(true);
+                    res
+                }
+                hres = ht => {
+                    let _ = stop_tx.send(true);
+                    http_task = None;
+                    match hres {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            error!(error = %e, "plain-HTTP listener exited with error");
+                            http_err = Some(e);
+                        }
+                        Err(e) => {
+                            error!(error = %e, "plain-HTTP listener task panicked");
+                            http_err = Some(std::io::Error::other(e.to_string()));
+                        }
+                    }
+                    pub_task.await
+                }
+                _ = &mut shutdown => {
+                    let _ = stop_tx.send(true);
+                    pub_task.await
+                }
             }
-            _ = &mut shutdown => {
-                let _ = stop_tx.send(true);
-                pub_task.await
+        } else {
+            tokio::select! {
+                res = &mut pub_task => {
+                    let _ = stop_tx.send(true);
+                    res
+                }
+                _ = &mut shutdown => {
+                    let _ = stop_tx.send(true);
+                    pub_task.await
+                }
             }
         };
-        let _ = admin_task.await;
-        pub_res
+        if let Some(task) = http_task {
+            match task.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    error!(error = %e, "plain-HTTP listener exited with error during shutdown");
+                    if http_err.is_none() {
+                        http_err = Some(e);
+                    }
+                }
+                Err(e) => {
+                    error!(error = %e, "plain-HTTP listener task failed during shutdown");
+                }
+            }
+        }
+        if let Some(task) = admin_task {
+            let _ = task.await;
+        }
+        pub_res.and(match http_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        })
     } else {
         serve_listener_inner(
             listener,
             state_holder,
             tls_holder,
             ListenerMode::Public { serve_ops: true },
+            shared_public_sem,
             shutdown,
         )
         .await
@@ -994,12 +1013,16 @@ pub async fn serve_with_listener_and_tls_holder(
     tls_holder: TlsAcceptorHolder,
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
-    let serve_ops = state_holder.load().config.server.admin_listen.is_none();
+    let snap = state_holder.load();
+    let serve_ops = snap.config.server.admin_listen.is_none();
+    let sem = Arc::new(Semaphore::new(snap.config.server.max_connections));
+    drop(snap);
     serve_listener_inner(
         listener,
         state_holder,
         tls_holder,
         ListenerMode::Public { serve_ops },
+        sem,
         shutdown,
     )
     .await
@@ -1012,11 +1035,15 @@ pub async fn serve_admin_with_listener(
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
     let no_tls = Arc::new(ArcSwap::from_pointee(None));
+    let sem = Arc::new(Semaphore::new(
+        state_holder.load().config.server.max_connections,
+    ));
     serve_listener_inner(
         listener,
         state_holder,
         no_tls,
         ListenerMode::Admin,
+        sem,
         shutdown,
     )
     .await
@@ -1032,11 +1059,85 @@ impl Drop for ActiveConnMetricGuard {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn serve_stream_with_optional_tls<S>(
+    stream: S,
+    holder: Arc<ArcSwap<GatewayState>>,
+    peer_addr: SocketAddr,
+    acceptor: Arc<Option<TlsAcceptor>>,
+    tls_handshake_timeout: Duration,
+    allow_l7_proxy_trust: bool,
+    mode: ListenerMode,
+    conn_timeouts: ConnTimeouts,
+    mut conn_shutdown: watch::Receiver<bool>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    if let Some(tls) = acceptor.as_ref() {
+        let tls_stream = tokio::select! {
+            _ = conn_shutdown.changed() => return,
+            res = tokio::time::timeout(tls_handshake_timeout, tls.accept(stream)) => match res {
+                Ok(Ok(s)) => s,
+                Ok(Err(err)) => {
+                    debug!(peer = %peer_addr, error = %err, "TLS handshake failed");
+                    return;
+                }
+                Err(_) => {
+                    debug!(peer = %peer_addr, "TLS handshake timed out");
+                    return;
+                }
+            }
+        };
+        let client_cert = tls_stream
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .and_then(|leaf| {
+                let parsed = ClientCertIdentity::from_der(leaf.as_ref());
+                if parsed.is_none() {
+                    warn!(
+                        peer = %peer_addr,
+                        "failed to parse verified client leaf certificate DER for mTLS identity"
+                    );
+                }
+                parsed
+            })
+            .map(Arc::new);
+        serve_connection_bounded(
+            tls_stream,
+            holder,
+            peer_addr,
+            true,
+            client_cert,
+            allow_l7_proxy_trust,
+            mode,
+            conn_timeouts,
+            conn_shutdown,
+        )
+        .await;
+    } else {
+        serve_connection_bounded(
+            stream,
+            holder,
+            peer_addr,
+            false,
+            None,
+            allow_l7_proxy_trust,
+            mode,
+            conn_timeouts,
+            conn_shutdown,
+        )
+        .await;
+    }
+}
+
 async fn serve_listener_inner(
     listener: TcpListener,
     state_holder: Arc<ArcSwap<GatewayState>>,
     tls_holder: TlsAcceptorHolder,
     mode: ListenerMode,
+    conn_semaphore: Arc<Semaphore>,
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1044,7 +1145,8 @@ async fn serve_listener_inner(
     let tcp_nodelay = initial.config.server.tcp_nodelay;
     let shutdown_timeout = initial.config.server.shutdown_timeout;
     let tls_handshake_timeout = initial.config.server.tls_handshake_timeout;
-    let max_connections = initial.config.server.max_connections;
+    let proxy_protocol =
+        initial.config.server.proxy_protocol && matches!(mode, ListenerMode::Public { .. });
     let conn_timeouts = ConnTimeouts {
         header_read: initial.config.server.header_read_timeout,
         http2_keep_alive_interval: initial.config.server.http2_keep_alive_interval,
@@ -1054,7 +1156,6 @@ async fn serve_listener_inner(
     };
     drop(initial);
 
-    let conn_semaphore = Arc::new(Semaphore::new(max_connections));
     let mut accept_backoff = ACCEPT_ERR_BACKOFF_INITIAL;
 
     tokio::pin!(shutdown);
@@ -1140,57 +1241,65 @@ async fn serve_listener_inner(
                 active_tasks.spawn(async move {
                     let _permit = permit;
                     let _conn_metric_guard = conn_metric_guard;
-                    if let Some(tls) = acceptor.as_ref() {
-                        let tls_stream = match tokio::time::timeout(
-                            tls_handshake_timeout,
-                            tls.accept(stream),
-                        )
-                        .await
+                    if proxy_protocol {
+                        let mut conn_shutdown = conn_shutdown;
+                        if !holder
+                            .load()
+                            .config
+                            .proxy_protocol_trusted_proxies
+                            .is_trusted(peer_addr.ip())
                         {
-                            Ok(Ok(s)) => s,
-                            Ok(Err(err)) => {
-                                debug!(peer = %peer_addr, error = %err, "TLS handshake failed");
-                                return;
-                            }
-                            Err(_) => {
-                                debug!(peer = %peer_addr, "TLS handshake timed out");
-                                return;
+                            warn!(
+                                peer = %peer_addr,
+                                "rejecting PROXY protocol connection from untrusted peer"
+                            );
+                            return;
+                        }
+                        let (hdr, prefixed) = tokio::select! {
+                            _ = conn_shutdown.changed() => return,
+                            res = tokio::time::timeout(
+                                conn_timeouts.header_read,
+                                read_proxy_header(stream),
+                            ) => match res {
+                                Ok(Ok(pair)) => pair,
+                                Ok(Err(err)) => {
+                                    debug!(
+                                        peer = %peer_addr,
+                                        error = %err,
+                                        "failed to parse PROXY protocol header"
+                                    );
+                                    return;
+                                }
+                                Err(_) => {
+                                    debug!(peer = %peer_addr, "PROXY protocol header timed out");
+                                    return;
+                                }
                             }
                         };
-                        let client_cert = tls_stream
-                            .get_ref()
-                            .1
-                            .peer_certificates()
-                            .and_then(|certs| certs.first())
-                            .and_then(|leaf| {
-                                let parsed = ClientCertIdentity::from_der(leaf.as_ref());
-                                if parsed.is_none() {
-                                    warn!(
-                                        peer = %peer_addr,
-                                        "failed to parse verified client leaf certificate DER for mTLS identity"
-                                    );
-                                }
-                                parsed
-                            })
-                            .map(Arc::new);
-                        serve_connection_bounded(
-                            tls_stream,
+                        let (effective_peer, allow_l7_proxy_trust) = match hdr {
+                            ProxyHeader::Proxied { src } => (src, true),
+                            ProxyHeader::Local => (peer_addr, false),
+                        };
+                        serve_stream_with_optional_tls(
+                            prefixed,
                             holder,
-                            peer_addr,
-                            true,
-                            client_cert,
+                            effective_peer,
+                            acceptor,
+                            tls_handshake_timeout,
+                            allow_l7_proxy_trust,
                             mode,
                             conn_timeouts,
                             conn_shutdown,
                         )
                         .await;
                     } else {
-                        serve_connection_bounded(
+                        serve_stream_with_optional_tls(
                             stream,
                             holder,
                             peer_addr,
-                            false,
-                            None,
+                            acceptor,
+                            tls_handshake_timeout,
+                            true,
                             mode,
                             conn_timeouts,
                             conn_shutdown,

@@ -151,7 +151,8 @@ All `duration` fields use human-readable `humantime` syntax:
 | `response_headers` | `map<string, string>` | No | `{}` | Static headers appended to every endpoint response (merged with `endpoints[].response_headers`). |
 | `set_response_headers` | `map<string, string>` | No | `{}` | Static headers set/overwritten on every endpoint response (replaces existing upstream values; merged with `endpoints[].set_response_headers`). |
 | `remove_response_headers` | `string[]` | No | `[]` | Upstream response headers stripped before returning to clients (merged with `endpoints[].remove_response_headers`). |
-| `endpoints` | `EndpointConfig[]` | **Yes** | — | List of endpoint definitions (at least 1 required). |
+| `endpoints` | `EndpointConfig[]` | Yes, unless `default_backend` is set | `[]` | List of endpoint definitions. |
+| `default_backend` | `BackendConfig` | No | `null` | Optional catch-all fallback backend (Kubernetes Ingress `defaultBackend` semantics) matched only when no configured endpoint matches `(host, method, path)`. Uses `output_encoding: no-op` and is recorded under the `"DEFAULT"` endpoint metric label. |
 
 ---
 
@@ -160,6 +161,10 @@ All `duration` fields use human-readable `humantime` syntax:
 | Field | Type | Default | Per-Endpoint Override? | Description |
 | --- | --- | --- | --- | --- |
 | `listen` | `string` (`ip:port`) | `"0.0.0.0:8080"` | No | Public TCP listener address (must be a valid `SocketAddr`). |
+| `http_listen` | `string` (`ip:port`) | `null` | No | Optional plain-HTTP listener address bound alongside a TLS `server.listen` (e.g. `":80"` + `":443"`). Requires `server.tls` to be configured and must not collide with `listen` or `admin_listen`. |
+| `https_redirect` | `HttpsRedirectConfig` | `null` | No | Optional automatic HTTP -> HTTPS redirect on plain-HTTP requests (`enabled`, `status_code`: `301\|302\|307\|308` default `308`, optional `port`, `exclude_paths` default `["/.well-known/acme-challenge/"]`). Requires `server.http_listen` and `server.tls`. Strictly validates incoming `Host` (`400` on missing/malformed). |
+| `proxy_protocol` | `bool` | `false` | No | Enables HAProxy PROXY protocol v1 & v2 parsing on public listeners (before TLS handshake / HTTP parsing) to preserve real client IPs behind L4 TCP load balancers (NLB/MetalLB/HAProxy). **Fail-closed**: requires non-empty `server.proxy_protocol_trusted_proxies` or `server.trusted_proxies` and immediately drops connections from untrusted peers. |
+| `proxy_protocol_trusted_proxies` | `string[]` | `[]` | No | Optional separate IP/CIDR allowlist for L4 PROXY protocol peers (falls back to `server.trusted_proxies` when empty). Setting this separately prevents L4 PROXY clients inside the LB subnet from being trusted for L7 `X-Forwarded-*` headers. |
 | `admin_listen` | `string` (`ip:port`) | `null` | No | Optional dedicated TCP listener exclusively for `/__health`, `/__ready`, and `/__metrics` (must be a valid `SocketAddr` and not identical to `listen` unless port is `0`). When set, operational endpoints are not served on `server.listen`. When unset and `metrics_enabled: true` on a non-loopback `listen`, Axle logs a startup warning. |
 | `timeout` | `duration` | `"3s"` | **Yes** (`endpoints[].timeout` & `backends[].timeout`) | Default request and backend timeout (and fallback for `connect_timeout` when unset). Must be `> 0`. |
 | `connect_timeout` | `duration` | `null` (`server.timeout`) | No (shared pool) | Optional separate TCP connect timeout for upstream connections so dead hosts fail fast without lowering slow endpoint timeouts. Must be `> 0` if set. |
@@ -191,11 +196,25 @@ All `duration` fields use human-readable `humantime` syntax:
 
 ### 4.1 `server.tls`
 
+Supports either a single legacy certificate (`cert_path` + `key_path`) or multi-certificate SNI selection (`certificates[]`) with exact hostname, RFC 6125 single-label wildcard (`*.example.com`), and default fallback matching (all rotated atomically on `SIGHUP`):
+
 ```yaml
 server:
   tls:
+    # Option A: single default certificate (backward compatible)
     cert_path: "/etc/axle/fullchain.pem"
     key_path: "/etc/axle/privkey.pem"
+    # Option B: multi-cert SNI (may also be combined with cert_path/key_path as default)
+    certificates:
+      - hosts: ["api.example.com"]
+        cert_path: "/etc/axle/api-fullchain.pem"
+        key_path: "/etc/axle/api-privkey.pem"
+      - hosts: ["*.tenant.example.com"]
+        cert_path: "/etc/axle/wildcard-fullchain.pem"
+        key_path: "/etc/axle/wildcard-privkey.pem"
+      - default: true
+        cert_path: "/etc/axle/default-fullchain.pem"
+        key_path: "/etc/axle/default-privkey.pem"
     client_auth:
       mode: "optional" # "none" | "optional" | "required"
       ca_file: "/etc/axle/client-ca.pem"
@@ -204,8 +223,9 @@ server:
 
 | Field | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
-| `cert_path` | `string` | **Yes** | — | Path to PEM certificate file (may include intermediate chain). Must be non-empty. |
-| `key_path` | `string` | **Yes** | — | Path to PEM private key file (PKCS#8 / PKCS#1 / SEC1). Must be non-empty. |
+| `cert_path` | `string` | Yes, unless `certificates` is non-empty | `""` | Path to default PEM certificate file (may include intermediate chain). Must be paired with `key_path`. |
+| `key_path` | `string` | Yes, unless `certificates` is non-empty | `""` | Path to default PEM private key file (PKCS#8 / PKCS#1 / SEC1). Must be paired with `cert_path`. |
+| `certificates` | `TlsCertConfig[]` | No | `[]` | Multi-certificate SNI entries (`hosts`: exact DNS names or `*.domain` wildcards, `cert_path`, `key_path`, optional `default: true`). At most one default certificate across `cert_path`/`key_path` and `certificates[]`. |
 | `client_auth` | `ClientAuthConfig` | No | `null` (`mode: none`) | Optional listener-side client certificate verification (mTLS). |
 
 #### `server.tls.client_auth`
@@ -502,7 +522,8 @@ Security & resilience notes:
 | --- | --- | --- | --- | --- |
 | `hosts` | `string[]` | No | `[]` (matches any host) | Optional host / subdomain matchers for virtual-host routing (e.g. `["api.example.com", "*.tenant.example.com"]`). Supports exact DNS hostnames, wildcard subdomains (`*.domain`), IPv4, and bracketed IPv6 (`[::1]`, canonicalized per RFC 5952). Configured values must not include URL schemes, ports, paths, or leading/trailing dots; incoming `Host` / `:authority` headers are strictly validated (`400 Bad Request` on malformed, duplicate, or mismatched `Host`/`:authority`) and normalized (case-insensitive, port and trailing `.` stripped). Built-in `/__health`, `/__ready`, and `/__metrics` endpoints are not host-scoped. Precedence: exact host > longest-suffix wildcard > default unscoped route (see [Section 9.3](#93-route-path--hostsubdomain-syntax)). |
 | `path` | `string` | **Yes** | — | Route URL pattern (must start with `'/'`). |
-| `method` | `string` | No | `"GET"` | HTTP method: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`, or `ANY`. Each `(host, method, path)` combination must be unique (same `(method, path)` is allowed across distinct `hosts`). `HEAD` requests automatically fall back to a matching `GET` route within the same host tier (preserving headers and suppressing body bytes), and `405 Method Not Allowed` responses include a host-scoped `Allow` header. |
+| `path_type` | `"template" \| "exact" \| "prefix"` | No | `"template"` | Matching mode: `"template"` uses `matchit` named/catch-all params (`{id}`, `{*rest}`); `"exact"` matches the exact path only; `"prefix"` uses Kubernetes Ingress / Gateway API segment-boundary longest-prefix matching (`/api` matches `/api`, `/api/`, `/api/v1`, never `/apiv2`). Within the same host tier, `Exact`/`Template` always take precedence over `Prefix`. |
+| `method` | `string` | No | `"GET"` | HTTP method: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`, or `ANY`. Each `(host, method, path)` combination must be unique (same `(method, path)` is allowed across distinct `hosts`, and an `exact`/`template` route may coexist with a `prefix` route on the same path). `HEAD` requests automatically fall back to a matching `GET` route within the same host tier (preserving headers and suppressing body bytes), and `405 Method Not Allowed` responses include a host-scoped `Allow` header. |
 | `timeout` | `duration` | No | Inherits `server.timeout` | End-to-end execution timeout for this endpoint (covering all fan-out backends). Must be `> 0` if set. |
 | `max_body_bytes` | `usize` | No | Inherits `server.max_body_bytes` | Maximum request body size and buffered upstream response size for this endpoint. Must be `> 0` if set. |
 | `access_log` | `bool` | No | Inherits `server.access_log` | Enables or disables structured access logging for this endpoint. |
@@ -522,7 +543,8 @@ Security & resilience notes:
 | `rate_limit` | `RateLimitConfig` | No | Inherits global `rate_limit` | Per-endpoint rate limit override (`disabled: true` disables global rate limiting). |
 | `auth` | `AuthConfig` | No | Inherits global `auth` | Per-endpoint auth override (`disabled: true` disables global auth). |
 | `authorization` | `AuthorizationConfig` | No | `null` | Per-endpoint scope/role claim checks applied on top of effective `jwt` (or `introspection`) auth, even when inheriting global `auth` (see [Section 9.1](#91-endpointsauthorization)). |
-| `backends` | `BackendConfig[]` | **Yes** | — | Upstream backend definitions (at least 1; `output_encoding: no-op` requires exactly 1 backend). |
+| `redirect` | `RedirectConfig` | No | `null` | Built-in HTTP redirect response (Gateway API `RequestRedirect` compatible): `status_code` (`301\|302\|307\|308`, default `302`), optional `scheme` (`"http"\|"https"`), `hostname`, `port`, `path` (full path replacement), or `replace_prefix` (requires `path_type: "prefix"`, mutually exclusive with `path`). Mutually exclusive with `backends`. |
+| `backends` | `BackendConfig[]` | Yes, unless `redirect` is set | `[]` | Upstream backend definitions (`output_encoding: no-op` requires exactly 1 backend). Mutually exclusive with `redirect`. |
 
 ### 9.1 `endpoints[].authorization`
 

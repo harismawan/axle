@@ -1,9 +1,9 @@
 use super::{
     normalize_route_host, AuthConfig, BackendConfig, BackendTlsConfig, CircuitBreakerConfig,
     CompressionConfig, ConfigError, DiscoveryConfig, EndpointConfig, ErrorStrategy, GatewayConfig,
-    HealthCheckConfig, IntrospectionAuthConfig, IntrospectionClientAuth, LbStrategy,
-    OutlierDetectionConfig, OutputEncoding, RateLimitConfig, RateLimitStrategy, RetryBudgetConfig,
-    ServerConfig, TracingConfig,
+    HealthCheckConfig, HttpsRedirectConfig, IntrospectionAuthConfig, IntrospectionClientAuth,
+    LbStrategy, OutlierDetectionConfig, OutputEncoding, PathType, RateLimitConfig,
+    RateLimitStrategy, RedirectConfig, RetryBudgetConfig, ServerConfig, TracingConfig,
 };
 use crate::cluster::{
     rate_limit as cluster_rate_limit, ClusterCache, ClusterHandle, ClusterIntrospectionCache,
@@ -183,6 +183,31 @@ pub fn validate_route_param(val: &str, is_catch_all: bool) -> Result<(), &'stati
     for seg in val.split('/') {
         if is_dot_segment(seg) {
             return Err("dot-segment traversal not permitted in route parameter");
+        }
+    }
+    Ok(())
+}
+
+/// Validate a full request path against path traversal, repeated slashes (`//`),
+/// backslash/encoded-slash smuggling, and control/NUL bytes.
+/// Used for `PathType::Prefix`, `PathType::Exact`, `default_backend`, and `https_redirect`
+/// exclude matching where `matchit` route parameters are not present.
+pub fn validate_request_path(path: &str) -> Result<(), &'static str> {
+    if !path.starts_with('/') {
+        return Err("request path must start with '/'");
+    }
+    if path.contains("//") {
+        return Err("repeated slashes not permitted in request path");
+    }
+    if path.bytes().any(|b| b == b'\\' || b < 0x20 || b == 0x7f) {
+        return Err("invalid characters in request path");
+    }
+    if has_encoded_byte(path, |b| b == b'\\' || b == b'/' || b < 0x20 || b == 0x7f) {
+        return Err("invalid percent-encoded characters in request path");
+    }
+    for seg in path.split('/') {
+        if !seg.is_empty() && is_dot_segment(seg) {
+            return Err("dot-segment traversal not permitted in request path");
         }
     }
     Ok(())
@@ -1232,11 +1257,252 @@ impl CompiledBackend {
 /// Canonical endpoint identity: `(sorted_normalized_hosts, uppercase_method, path)`.
 pub type EndpointId = (Vec<String>, String, String);
 
-fn endpoint_metrics_key(hosts: &[String], method: &str, path: &str) -> String {
-    if hosts.is_empty() {
-        format!("{method} {path}")
+fn endpoint_metrics_key(hosts: &[String], method: &str, path_type: PathType, path: &str) -> String {
+    let prefix_tag = if path_type == PathType::Prefix {
+        "prefix:"
     } else {
-        format!("{method} {}{path}", hosts.join(","))
+        ""
+    };
+    if hosts.is_empty() {
+        format!("{method} {prefix_tag}{path}")
+    } else {
+        format!("{method} {prefix_tag}{}{path}", hosts.join(","))
+    }
+}
+
+/// Pre-compiled per-endpoint HTTP redirect action (Gateway API `RequestRedirect` compatible).
+#[derive(Debug, Clone)]
+pub struct CompiledRedirect {
+    pub status: StatusCode,
+    pub scheme: Option<String>,
+    pub hostname: Option<String>,
+    pub port: Option<u16>,
+    pub path: Option<String>,
+    pub replace_prefix: Option<String>,
+    /// Normalized matched prefix (trailing `/` stripped unless `"/"`), used with `replace_prefix`.
+    pub matched_prefix: String,
+}
+
+impl CompiledRedirect {
+    fn compile(cfg: &RedirectConfig, route_path: &str) -> Result<Self, ConfigError> {
+        let status = StatusCode::from_u16(cfg.status_code).map_err(|_| {
+            ConfigError::Compile(format!("invalid redirect status_code {}", cfg.status_code))
+        })?;
+        let hostname = match &cfg.hostname {
+            Some(h) => Some(normalize_route_host(h).map_err(|msg| {
+                ConfigError::Compile(format!("invalid redirect hostname '{h}': {msg}"))
+            })?),
+            None => None,
+        };
+        let matched_prefix = normalize_k8s_prefix(route_path);
+        Ok(Self {
+            status,
+            scheme: cfg.scheme.clone(),
+            hostname,
+            port: cfg.port,
+            path: cfg.path.clone(),
+            replace_prefix: cfg.replace_prefix.clone(),
+            matched_prefix,
+        })
+    }
+
+    pub fn build_location(
+        &self,
+        incoming_scheme: &str,
+        incoming_host: Option<&str>,
+        req_path: &str,
+        req_query: Option<&str>,
+    ) -> Option<HeaderValue> {
+        if !req_path.starts_with('/') {
+            return None;
+        }
+        let validated_incoming = match incoming_host {
+            Some(h) if crate::router::is_valid_request_host(h) => Some(h),
+            Some(_) => return None,
+            None => None,
+        };
+
+        let scheme = self.scheme.as_deref().unwrap_or(incoming_scheme);
+
+        let raw_host = match self.hostname.as_deref() {
+            Some(h) => h,
+            None => strip_host_port(validated_incoming?)?,
+        };
+
+        let target_path_owned: String;
+        let target_path: &str = if let Some(full) = &self.path {
+            full.as_str()
+        } else if let Some(rp) = &self.replace_prefix {
+            target_path_owned = apply_replace_prefix(req_path, &self.matched_prefix, rp);
+            target_path_owned.as_str()
+        } else {
+            req_path
+        };
+
+        let mut loc = String::with_capacity(scheme.len() + raw_host.len() + target_path.len() + 16);
+        loc.push_str(scheme);
+        loc.push_str("://");
+        loc.push_str(raw_host);
+        let effective_port = self.port.or_else(|| {
+            if scheme == incoming_scheme {
+                validated_incoming.and_then(extract_host_port)
+            } else {
+                None
+            }
+        });
+        if let Some(p) = effective_port {
+            let is_default = (scheme == "https" && p == 443) || (scheme == "http" && p == 80);
+            if !is_default {
+                use std::fmt::Write as _;
+                let _ = write!(loc, ":{p}");
+            }
+        }
+        loc.push_str(target_path);
+        if let Some(q) = req_query {
+            loc.push('?');
+            loc.push_str(q);
+        }
+        HeaderValue::from_str(&loc).ok()
+    }
+}
+
+/// Pre-compiled server-wide HTTP -> HTTPS redirect policy.
+#[derive(Debug, Clone)]
+pub struct CompiledHttpsRedirect {
+    pub status: StatusCode,
+    pub port: Option<u16>,
+    pub exclude_paths: Vec<String>,
+}
+
+impl CompiledHttpsRedirect {
+    fn compile(cfg: &HttpsRedirectConfig) -> Result<Self, ConfigError> {
+        let status = StatusCode::from_u16(cfg.status_code).map_err(|_| {
+            ConfigError::Compile(format!(
+                "invalid server.https_redirect.status_code {}",
+                cfg.status_code
+            ))
+        })?;
+        Ok(Self {
+            status,
+            port: cfg.port,
+            exclude_paths: cfg.exclude_paths.clone(),
+        })
+    }
+
+    #[inline]
+    pub fn should_redirect(&self, path: &str) -> bool {
+        !self.exclude_paths.iter().any(|prefix| {
+            if prefix == "/" {
+                true
+            } else if prefix.ends_with('/') {
+                path.starts_with(prefix.as_str())
+            } else {
+                path == prefix.as_str()
+                    || (path.starts_with(prefix.as_str())
+                        && path.as_bytes().get(prefix.len()) == Some(&b'/'))
+            }
+        })
+    }
+
+    pub fn build_location(
+        &self,
+        incoming_host: &str,
+        req_path: &str,
+        req_query: Option<&str>,
+    ) -> Option<HeaderValue> {
+        if !req_path.starts_with('/') || !crate::router::is_valid_request_host(incoming_host) {
+            return None;
+        }
+        let host = strip_host_port(incoming_host)?;
+        let mut loc = String::with_capacity(host.len() + req_path.len() + 24);
+        loc.push_str("https://");
+        loc.push_str(host);
+        if let Some(p) = self.port {
+            if p != 443 {
+                use std::fmt::Write as _;
+                let _ = write!(loc, ":{p}");
+            }
+        }
+        loc.push_str(req_path);
+        if let Some(q) = req_query {
+            loc.push('?');
+            loc.push_str(q);
+        }
+        HeaderValue::from_str(&loc).ok()
+    }
+}
+
+pub(crate) fn normalize_k8s_prefix(raw: &str) -> String {
+    if raw.len() > 1 {
+        let trimmed = raw.trim_end_matches('/');
+        if trimmed.is_empty() {
+            "/".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        raw.to_string()
+    }
+}
+
+fn strip_host_port(raw: &str) -> Option<&str> {
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.starts_with('[') {
+        let close = raw.find(']')?;
+        return Some(&raw[..=close]);
+    }
+    let host = match raw.split_once(':') {
+        Some((h, _)) => h,
+        None => raw,
+    };
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.is_empty() {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+fn extract_host_port(raw: &str) -> Option<u16> {
+    if raw.starts_with('[') {
+        let close = raw.find(']')?;
+        let rest = &raw[close + 1..];
+        rest.strip_prefix(':')?.parse::<u16>().ok()
+    } else {
+        raw.split_once(':')?.1.parse::<u16>().ok()
+    }
+}
+
+fn apply_replace_prefix(req_path: &str, matched_prefix: &str, replacement: &str) -> String {
+    let suffix = if matched_prefix == "/" {
+        if req_path == "/" {
+            ""
+        } else {
+            req_path
+        }
+    } else {
+        req_path.strip_prefix(matched_prefix).unwrap_or("")
+    };
+    if suffix.is_empty() {
+        return if replacement.chars().all(|c| c == '/') {
+            "/".to_string()
+        } else {
+            replacement.to_string()
+        };
+    }
+    let rep_trimmed = normalize_k8s_prefix(replacement);
+    if rep_trimmed == "/" {
+        if suffix.starts_with('/') {
+            suffix.to_string()
+        } else {
+            format!("/{suffix}")
+        }
+    } else if suffix.starts_with('/') {
+        format!("{rep_trimmed}{suffix}")
+    } else {
+        format!("{rep_trimmed}/{suffix}")
     }
 }
 
@@ -1249,6 +1515,7 @@ pub struct CompiledEndpoint {
     /// Precomputed flag: true when any backend sets `preserve_host: true` (cache keys must vary by raw Host).
     pub has_preserve_host: bool,
     pub path: String,
+    pub path_type: PathType,
     pub method: String,
     /// Stable Prometheus label key (e.g. `"GET /v1/users"` or `"GET api.example.com/v1/users"`).
     pub metrics_key: String,
@@ -1269,6 +1536,7 @@ pub struct CompiledEndpoint {
     pub rate_limit: Option<EffectiveRateLimiter>,
     pub auth: Option<Arc<CompiledAuth>>,
     pub authorization: Option<CompiledAuthorization>,
+    pub redirect: Option<CompiledRedirect>,
     pub backends: Vec<CompiledBackend>,
     pub metrics: Arc<EndpointMetrics>,
     catch_all_params: HashSet<String>,
@@ -1589,6 +1857,7 @@ impl IntrospectionCacheKey {
 struct EndpointCacheFingerprint {
     hosts: Vec<String>,
     method: String,
+    path_type: PathType,
     path: String,
     output_encoding: OutputEncoding,
     cache_ttl: Duration,
@@ -1767,10 +2036,17 @@ impl EndpointCacheFingerprint {
             })
             .collect();
 
+        let fp_path = if cfg.path_type == PathType::Prefix {
+            normalize_k8s_prefix(&cfg.path)
+        } else {
+            cfg.path.clone()
+        };
+
         Self {
             hosts: hosts.to_vec(),
             method: method.to_string(),
-            path: cfg.path.clone(),
+            path_type: cfg.path_type,
+            path: fp_path,
             output_encoding: cfg.output_encoding,
             cache_ttl,
             cache_stale_while_revalidate,
@@ -1937,6 +2213,7 @@ impl CompiledEndpoint {
         prev_state: Option<&ReloadStateRegistry>,
         next_state: &mut ReloadStateRegistry,
         resets: &mut Vec<String>,
+        is_default_backend: bool,
     ) -> Result<Self, ConfigError> {
         let mut hosts: Vec<String> = Vec::with_capacity(cfg.hosts.len());
         for raw_host in &cfg.hosts {
@@ -1950,8 +2227,17 @@ impl CompiledEndpoint {
         let has_variable_host = hosts.len() > 1 || hosts.iter().any(|h| h.starts_with("*."));
 
         let method = cfg.method.to_uppercase();
-        let ep_id: EndpointId = (hosts.clone(), method.clone(), cfg.path.clone());
-        let metrics_key = endpoint_metrics_key(&hosts, &method, &cfg.path);
+        let (ep_id_path, metrics_key) = if is_default_backend {
+            ("__default_backend__".to_string(), "DEFAULT".to_string())
+        } else if cfg.path_type == PathType::Prefix {
+            let norm = normalize_k8s_prefix(&cfg.path);
+            let key = endpoint_metrics_key(&hosts, &method, PathType::Prefix, &norm);
+            (format!("prefix:{norm}"), key)
+        } else {
+            let key = endpoint_metrics_key(&hosts, &method, cfg.path_type, &cfg.path);
+            (cfg.path.clone(), key)
+        };
+        let ep_id: EndpointId = (hosts.clone(), method.clone(), ep_id_path);
         let ep_timeout = cfg.timeout.unwrap_or(defaults.timeout);
         let max_body_bytes = cfg.max_body_bytes.unwrap_or(defaults.max_body_bytes);
         let cache_max_bytes = cfg.cache_max_bytes.unwrap_or(defaults.cache_max_bytes);
@@ -1997,7 +2283,7 @@ impl CompiledEndpoint {
                     defaults.cluster,
                     &hosts,
                     &method,
-                    Some(&cfg.path),
+                    Some(ep_id.2.as_str()),
                     rl,
                 ))
             }
@@ -2230,8 +2516,17 @@ impl CompiledEndpoint {
             None => (None, None),
         };
 
+        let redirect = match &cfg.redirect {
+            Some(r) => Some(CompiledRedirect::compile(r, &cfg.path)?),
+            None => None,
+        };
+
         let metrics = registry.register_endpoint_key(&metrics_key);
-        let catch_all_params = extract_catch_all_params(&cfg.path);
+        let catch_all_params = if cfg.path_type == PathType::Template {
+            extract_catch_all_params(&cfg.path)
+        } else {
+            HashSet::new()
+        };
         let has_preserve_host = backends
             .iter()
             .any(|b| matches!(b.host_override, HostOverride::Preserve));
@@ -2242,6 +2537,7 @@ impl CompiledEndpoint {
             cache_varies_by_host,
             has_preserve_host,
             path: cfg.path.clone(),
+            path_type: cfg.path_type,
             method,
             metrics_key,
             timeout: ep_timeout,
@@ -2261,6 +2557,7 @@ impl CompiledEndpoint {
             rate_limit,
             auth,
             authorization,
+            redirect,
             backends,
             metrics,
             catch_all_params,
@@ -2367,11 +2664,14 @@ pub struct CompiledGateway {
     pub tracing_enabled: bool,
     pub trust_incoming_trace: bool,
     pub trusted_proxies: TrustedProxies,
+    pub proxy_protocol_trusted_proxies: TrustedProxies,
+    pub https_redirect: Option<CompiledHttpsRedirect>,
     pub compression: Option<CompiledCompression>,
     pub request_id_header: HeaderName,
     pub cors: Option<Arc<CompiledCors>>,
     pub global_rate_limit: Option<EffectiveRateLimiter>,
     pub global_cache_budget: Arc<GlobalCacheBudget>,
+    pub default_backend: Option<Arc<CompiledEndpoint>>,
     pub endpoints: Vec<Arc<CompiledEndpoint>>,
     pub reload_state: ReloadStateRegistry,
 }
@@ -2392,6 +2692,16 @@ impl CompiledGateway {
         let mut resets = Vec::new();
 
         let trusted_proxies = TrustedProxies::compile(&cfg.server.trusted_proxies)?;
+        let proxy_protocol_trusted_proxies = if cfg.server.proxy_protocol_trusted_proxies.is_empty()
+        {
+            trusted_proxies.clone()
+        } else {
+            TrustedProxies::compile(&cfg.server.proxy_protocol_trusted_proxies)?
+        };
+        let https_redirect = match &cfg.server.https_redirect {
+            Some(hr) if hr.enabled => Some(CompiledHttpsRedirect::compile(hr)?),
+            _ => None,
+        };
         let compression = cfg
             .server
             .compression
@@ -2517,8 +2827,51 @@ impl CompiledGateway {
                 prev_state,
                 &mut next_state,
                 &mut resets,
+                false,
             )?));
         }
+
+        let default_backend = match &cfg.default_backend {
+            Some(backend_cfg) => {
+                let synth_ep = EndpointConfig {
+                    hosts: Vec::new(),
+                    path: "/".to_string(),
+                    path_type: PathType::Prefix,
+                    method: "ANY".to_string(),
+                    timeout: None,
+                    max_body_bytes: None,
+                    access_log: None,
+                    compression: None,
+                    cors: None,
+                    output_encoding: OutputEncoding::NoOp,
+                    input_headers: None,
+                    input_query_strings: None,
+                    request_headers: HashMap::new(),
+                    remove_request_headers: Vec::new(),
+                    response_headers: HashMap::new(),
+                    set_response_headers: HashMap::new(),
+                    remove_response_headers: Vec::new(),
+                    cache_ttl: None,
+                    cache_max_bytes: None,
+                    cache_stale_while_revalidate: None,
+                    rate_limit: None,
+                    auth: None,
+                    authorization: None,
+                    redirect: None,
+                    backends: vec![backend_cfg.clone()],
+                };
+                Some(Arc::new(CompiledEndpoint::compile(
+                    &synth_ep,
+                    &defaults,
+                    metrics,
+                    prev_state,
+                    &mut next_state,
+                    &mut resets,
+                    true,
+                )?))
+            }
+            None => None,
+        };
 
         Ok((
             Self {
@@ -2529,16 +2882,24 @@ impl CompiledGateway {
                 trust_incoming_trace: cfg.tracing.trust_incoming_trace,
                 tracing: cfg.tracing.clone(),
                 trusted_proxies,
+                proxy_protocol_trusted_proxies,
+                https_redirect,
                 compression,
                 request_id_header,
                 cors,
                 global_rate_limit,
                 global_cache_budget,
+                default_backend,
                 endpoints,
                 reload_state: next_state,
             },
             resets,
         ))
+    }
+
+    /// Iterate over all configured endpoints plus the optional `default_backend`.
+    pub fn all_endpoints(&self) -> impl Iterator<Item = &Arc<CompiledEndpoint>> {
+        self.endpoints.iter().chain(self.default_backend.iter())
     }
 
     /// Commit cluster wiring for a compiled gateway after all fallible compilation and router
@@ -2570,7 +2931,7 @@ impl CompiledGateway {
             activate_rl(rl);
         }
 
-        for ep in &self.endpoints {
+        for ep in self.all_endpoints() {
             if let Some(rl) = &ep.rate_limit {
                 activate_rl(rl);
             }

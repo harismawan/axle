@@ -15,7 +15,7 @@ impl TrustedProxies {
             if let Ok(net) = raw.parse::<IpNet>() {
                 nets.push(net);
             } else if let Ok(ip) = raw.parse::<IpAddr>() {
-                nets.push(IpNet::from(ip));
+                nets.push(IpNet::from(ip.to_canonical()));
             } else {
                 return Err(ConfigError::Compile(format!(
                     "invalid trusted_proxies entry '{raw}'"
@@ -27,7 +27,8 @@ impl TrustedProxies {
 
     #[inline]
     pub fn is_trusted(&self, ip: IpAddr) -> bool {
-        self.nets.iter().any(|net| net.contains(&ip))
+        let canonical = ip.to_canonical();
+        self.nets.iter().any(|net| net.contains(&canonical))
     }
 
     /// Resolve the real client IP safely:

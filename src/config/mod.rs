@@ -97,6 +97,9 @@ pub struct GatewayConfig {
     /// Global default upstream response headers stripped before returning to clients (merged with endpoint `remove_response_headers`)
     #[serde(default)]
     pub remove_response_headers: Vec<String>,
+    /// Optional catch-all fallback backend (Kubernetes `defaultBackend` equivalent) invoked when no endpoint matches
+    #[serde(default)]
+    pub default_backend: Option<BackendConfig>,
     #[serde(default)]
     pub endpoints: Vec<EndpointConfig>,
 }
@@ -131,13 +134,58 @@ pub struct ClientAuthConfig {
     pub crl_file: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct TlsCertConfig {
+    /// Optional SNI hostname patterns (e.g. `["api.example.com", "*.tenant.example.com"]`).
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    /// Path to PEM certificate chain file.
+    pub cert_path: String,
+    /// Path to PEM private key file.
+    pub key_path: String,
+    /// Use this certificate as the default fallback when SNI does not match any configured host.
+    #[serde(default)]
+    pub default: bool,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct TlsConfig {
+    /// Default certificate chain PEM path (optional when `certificates` is populated).
+    #[serde(default)]
     pub cert_path: String,
+    /// Default private key PEM path (optional when `certificates` is populated).
+    #[serde(default)]
     pub key_path: String,
+    /// Optional multi-certificate SNI entries (exact host & wildcard `*.domain`).
+    #[serde(default)]
+    pub certificates: Vec<TlsCertConfig>,
     /// Optional client certificate verification (mTLS) on the public TLS listener
     #[serde(default)]
     pub client_auth: Option<ClientAuthConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct HttpsRedirectConfig {
+    /// Enable automatic HTTP -> HTTPS redirects on plain-HTTP connections (default: true when block is present).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Redirect HTTP status code: 301, 302, 307, or 308 (default: 308 Permanent Redirect).
+    #[serde(default = "default_https_redirect_status")]
+    pub status_code: u16,
+    /// Optional explicit HTTPS port included in `Location` (omitted when 443 or unset).
+    #[serde(default)]
+    pub port: Option<u16>,
+    /// Path prefixes exempted from HTTP -> HTTPS redirect (default: `["/.well-known/acme-challenge/"]`).
+    #[serde(default = "default_https_redirect_excludes")]
+    pub exclude_paths: Vec<String>,
+}
+
+fn default_https_redirect_status() -> u16 {
+    308
+}
+
+fn default_https_redirect_excludes() -> Vec<String> {
+    vec!["/.well-known/acme-challenge/".to_string()]
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -160,6 +208,9 @@ fn default_compression_min_bytes() -> usize {
 pub struct ServerConfig {
     #[serde(default = "default_listen")]
     pub listen: String,
+    /// Optional plain-HTTP listener address run alongside `server.listen` (e.g. `:80` when `listen` serves TLS on `:443`)
+    #[serde(default)]
+    pub http_listen: Option<String>,
     /// Optional separate listener address exclusively for operational endpoints (/__health, /__metrics)
     #[serde(default)]
     pub admin_listen: Option<String>,
@@ -200,9 +251,21 @@ pub struct ServerConfig {
     /// CIDR subnets or IPs trusted to supply X-Forwarded-For / X-Real-IP headers
     #[serde(default)]
     pub trusted_proxies: Vec<String>,
-    /// Optional TLS termination (HTTPS + HTTP/2 ALPN)
+    /// Optional TLS termination (HTTPS + HTTP/2 ALPN, single-cert or multi-cert SNI)
     #[serde(default)]
     pub tls: Option<TlsConfig>,
+    /// Optional automatic HTTP -> HTTPS redirect policy for plain-HTTP requests
+    #[serde(default)]
+    pub https_redirect: Option<HttpsRedirectConfig>,
+    /// Require and parse HAProxy PROXY protocol v1/v2 headers on public listener(s)
+    /// (requires `proxy_protocol_trusted_proxies` or `trusted_proxies`)
+    #[serde(default)]
+    pub proxy_protocol: bool,
+    /// Optional separate CIDR subnets/IPs authorized to send PROXY protocol headers (L4 LB peers).
+    /// When empty, falls back to `server.trusted_proxies`. Setting this separately prevents L4
+    /// PROXY-protocol clients inside the LB subnet from being trusted for L7 `X-Forwarded-*` headers.
+    #[serde(default)]
+    pub proxy_protocol_trusted_proxies: Vec<String>,
     /// Optional response compression (gzip / brotli)
     #[serde(default)]
     pub compression: Option<CompressionConfig>,
@@ -248,6 +311,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             listen: default_listen(),
+            http_listen: None,
             admin_listen: None,
             timeout: default_timeout(),
             connect_timeout: None,
@@ -263,6 +327,9 @@ impl Default for ServerConfig {
             shutdown_timeout: default_shutdown_timeout(),
             trusted_proxies: Vec::new(),
             tls: None,
+            https_redirect: None,
+            proxy_protocol: false,
+            proxy_protocol_trusted_proxies: Vec::new(),
             compression: None,
             access_log: false,
             request_id_header: default_request_id_header(),
@@ -1007,14 +1074,55 @@ fn default_scope_claim() -> String {
     "scope".to_string()
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PathType {
+    /// Default Axle `matchit` radix-tree template syntax (`/v1/users/{id}`, `/files/{*rest}`)
+    #[default]
+    Template,
+    /// Kubernetes `Exact` path matching (literal exact string only; takes precedence over `prefix`)
+    Exact,
+    /// Kubernetes `Prefix` segment-boundary matching (`/api` matches `/api`, `/api/`, `/api/v1`, not `/apiv2`; longest prefix wins)
+    Prefix,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct RedirectConfig {
+    /// Redirect HTTP status code: 301, 302, 307, or 308 (default: 301).
+    #[serde(default = "default_endpoint_redirect_status")]
+    pub status_code: u16,
+    /// Optional target scheme: `"http"` or `"https"` (default: preserve incoming request scheme).
+    #[serde(default)]
+    pub scheme: Option<String>,
+    /// Optional target hostname (bare DNS hostname or bracketed IPv6 literal; default: preserve incoming Host).
+    #[serde(default)]
+    pub hostname: Option<String>,
+    /// Optional target port (omitted from `Location` when matching default port for the scheme).
+    #[serde(default)]
+    pub port: Option<u16>,
+    /// Optional full path replacement (mutually exclusive with `replace_prefix`).
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Optional prefix replacement (Gateway API `ReplacePrefixMatch`; requires `path_type: prefix`, mutually exclusive with `path`).
+    #[serde(default)]
+    pub replace_prefix: Option<String>,
+}
+
+fn default_endpoint_redirect_status() -> u16 {
+    301
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct EndpointConfig {
     /// Optional host/subdomain matchers for virtual-host routing (e.g. `["api.example.com", "*.tenant.example.com"]`).
     /// When empty or omitted, the route matches any incoming `Host` / `:authority` as a fallback after host-scoped routes.
     #[serde(default)]
     pub hosts: Vec<String>,
-    /// Route path, e.g. "/v1/users/{id}" or "/v1/files/{*rest}"
+    /// Route path, e.g. "/v1/users/{id}", "/v1/files/{*rest}", or "/api" (with `path_type: prefix`)
     pub path: String,
+    /// Path matching semantics: `template` (default), `exact`, or `prefix` (Kubernetes Ingress / Gateway API)
+    #[serde(default)]
+    pub path_type: PathType,
     /// HTTP method: GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS, or ANY
     #[serde(default = "default_method")]
     pub method: String,
@@ -1075,7 +1183,11 @@ pub struct EndpointConfig {
     /// Per-endpoint claim-based authorization requirements (scopes/roles; works with inherited global auth)
     #[serde(default)]
     pub authorization: Option<AuthorizationConfig>,
-    /// Upstream backend definitions (executed concurrently on fan-out)
+    /// Optional built-in HTTP redirect action (mutually exclusive with `backends`; Gateway API `RequestRedirect` compatible)
+    #[serde(default)]
+    pub redirect: Option<RedirectConfig>,
+    /// Upstream backend definitions (executed concurrently on fan-out; omitted when `redirect` is configured)
+    #[serde(default)]
     pub backends: Vec<BackendConfig>,
 }
 
