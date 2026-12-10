@@ -3,57 +3,218 @@ use crate::config::ConfigError;
 use http::Method;
 use smallvec::SmallVec;
 use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::net::Ipv6Addr;
 use std::sync::Arc;
 
-/// Zero-allocation radix-tree router partitioned by HTTP method, with an `ANY` fallback tree.
-pub struct Router {
+#[inline]
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.len() <= 5
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+#[cold]
+#[inline(never)]
+fn with_canonical_ipv6<R>(inner: &str, f: impl FnOnce(&str) -> Option<R>) -> Option<R> {
+    let addr = inner.parse::<Ipv6Addr>().ok()?;
+    let mut buf = [0u8; 48];
+    struct BufWriter<'a> {
+        buf: &'a mut [u8],
+        len: usize,
+    }
+    impl std::fmt::Write for BufWriter<'_> {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            let b = s.as_bytes();
+            if self.len + b.len() > self.buf.len() {
+                return Err(std::fmt::Error);
+            }
+            self.buf[self.len..self.len + b.len()].copy_from_slice(b);
+            self.len += b.len();
+            Ok(())
+        }
+    }
+    let mut w = BufWriter {
+        buf: &mut buf,
+        len: 0,
+    };
+    write!(&mut w, "[{addr}]").ok()?;
+    let len = w.len;
+    let s = std::str::from_utf8(&buf[..len]).ok()?;
+    f(s)
+}
+
+#[cold]
+#[inline(never)]
+fn with_lowercased_host<R>(host: &str, f: impl FnOnce(&str) -> Option<R>) -> Option<R> {
+    let bytes = host.as_bytes();
+    if bytes.len() > 253 {
+        return None;
+    }
+    let mut buf = [0u8; 253];
+    for (dst, &src) in buf.iter_mut().zip(bytes.iter()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let lowered = std::str::from_utf8(&buf[..bytes.len()]).ok()?;
+    f(lowered)
+}
+
+enum ValidatedHost<'a> {
+    Ipv6(&'a str),
+    Dns { host: &'a str, has_upper: bool },
+}
+
+#[inline]
+fn validate_request_host_parts(raw: &str) -> Option<ValidatedHost<'_>> {
+    if raw.is_empty() {
+        return None;
+    }
+
+    if raw.starts_with('[') {
+        let close = raw.find(']')?;
+        let rest = &raw[close + 1..];
+        if !rest.is_empty() {
+            let port = rest.strip_prefix(':')?;
+            if !is_valid_port(port) {
+                return None;
+            }
+        }
+        return Some(ValidatedHost::Ipv6(&raw[1..close]));
+    }
+
+    let host_no_port = if let Some((h, port)) = raw.split_once(':') {
+        if !is_valid_port(port) {
+            return None;
+        }
+        h
+    } else {
+        raw
+    };
+
+    let host = host_no_port.strip_suffix('.').unwrap_or(host_no_port);
+    let bytes = host.as_bytes();
+    if bytes.is_empty() || bytes.len() > 253 {
+        return None;
+    }
+
+    // Single-pass RFC 1123 / IPv4 syntax validation + uppercase detection.
+    let mut has_upper = false;
+    let mut label_len = 0usize;
+    let mut prev = b'.';
+    for &b in bytes {
+        if b == b'.' {
+            if label_len == 0 || prev == b'-' {
+                return None;
+            }
+            label_len = 0;
+        } else if b.is_ascii_lowercase() || b.is_ascii_digit() {
+            label_len += 1;
+            if label_len > 63 {
+                return None;
+            }
+        } else if b.is_ascii_uppercase() {
+            has_upper = true;
+            label_len += 1;
+            if label_len > 63 {
+                return None;
+            }
+        } else if b == b'-' {
+            if label_len == 0 {
+                return None;
+            }
+            label_len += 1;
+            if label_len > 63 {
+                return None;
+            }
+        } else {
+            return None;
+        }
+        prev = b;
+    }
+    if label_len == 0 || prev == b'-' {
+        return None;
+    }
+
+    Some(ValidatedHost::Dns { host, has_upper })
+}
+
+/// Validate and normalize an incoming HTTP `Host` / `:authority` header and pass the normalized
+/// `&str` to `f` without heap allocation.
+///
+/// - Rejects empty, malformed, control/whitespace, or >253-byte hostnames.
+/// - Strips optional valid `:port` (1..=65535), including bracketed IPv6 `[::1]:8080` -> `[::1]`.
+/// - Canonicalizes bracketed IPv6 literals per RFC 5952.
+/// - Strips a single optional trailing FQDN dot (`api.example.com.` -> `api.example.com`).
+/// - Strictly validates RFC 1123 hostname / IPv4 label boundaries (no leading/consecutive dots,
+///   no leading/trailing `-`, labels 1..=63 bytes, ASCII `[a-zA-Z0-9.-]` only).
+/// - Borrows directly when already ASCII-lowercase; uses an outlined stack buffer only on uppercase.
+#[inline]
+pub(crate) fn with_normalized_host<R>(raw: &str, f: impl FnOnce(&str) -> Option<R>) -> Option<R> {
+    match validate_request_host_parts(raw)? {
+        ValidatedHost::Ipv6(inner) => with_canonical_ipv6(inner, f),
+        ValidatedHost::Dns { host, has_upper } => {
+            if !has_upper {
+                f(host)
+            } else {
+                with_lowercased_host(host, f)
+            }
+        }
+    }
+}
+
+/// Returns `true` if `raw` is a syntactically valid incoming `Host` / `:authority` value
+/// without copying/lowering uppercase hostnames or formatting IPv6 addresses.
+#[inline]
+pub(crate) fn is_valid_request_host(raw: &str) -> bool {
+    match validate_request_host_parts(raw) {
+        Some(ValidatedHost::Dns { .. }) => true,
+        Some(ValidatedHost::Ipv6(inner)) => inner.parse::<Ipv6Addr>().is_ok(),
+        None => false,
+    }
+}
+
+/// Radix-tree router partitioned by HTTP method, with an `ANY` fallback tree.
+#[derive(Default)]
+struct MethodRouter {
     by_method: HashMap<Method, matchit::Router<Arc<CompiledEndpoint>>>,
     any_method: Option<matchit::Router<Arc<CompiledEndpoint>>>,
 }
 
-pub struct RouteMatch<'a> {
-    pub endpoint: &'a Arc<CompiledEndpoint>,
-    pub params: SmallVec<[(&'a str, &'a str); 4]>,
-    /// True when an incoming `HEAD` request matched a `GET` route via fallback.
-    pub head_fallback_to_get: bool,
-}
+impl MethodRouter {
+    fn insert(
+        &mut self,
+        ep: &Arc<CompiledEndpoint>,
+        host_scope: Option<&str>,
+    ) -> Result<(), ConfigError> {
+        let format_scope = || match host_scope {
+            Some(h) => format!("{h}{}", ep.path),
+            None => ep.path.clone(),
+        };
 
-impl Router {
-    pub fn build(endpoints: &[Arc<CompiledEndpoint>]) -> Result<Self, ConfigError> {
-        let mut by_method: HashMap<Method, matchit::Router<Arc<CompiledEndpoint>>> = HashMap::new();
-        let mut any_method: Option<matchit::Router<Arc<CompiledEndpoint>>> = None;
-
-        for ep in endpoints {
-            if ep.method == "ANY" {
-                let router = any_method.get_or_insert_with(matchit::Router::new);
-                router.insert(&ep.path, Arc::clone(ep)).map_err(|e| {
-                    ConfigError::Compile(format!("route conflict on ANY {}: {e}", ep.path))
-                })?;
-            } else {
-                let method = Method::from_bytes(ep.method.as_bytes()).map_err(|e| {
-                    ConfigError::Compile(format!("invalid method '{}': {e}", ep.method))
-                })?;
-                let router = by_method.entry(method).or_default();
-                router.insert(&ep.path, Arc::clone(ep)).map_err(|e| {
-                    ConfigError::Compile(format!(
-                        "route conflict on {} {}: {e}",
-                        ep.method, ep.path
-                    ))
-                })?;
-            }
+        if ep.method == "ANY" {
+            let router = self.any_method.get_or_insert_with(matchit::Router::new);
+            router.insert(&ep.path, Arc::clone(ep)).map_err(|e| {
+                ConfigError::Compile(format!("route conflict on ANY {}: {e}", format_scope()))
+            })?;
+        } else {
+            let method = Method::from_bytes(ep.method.as_bytes()).map_err(|e| {
+                ConfigError::Compile(format!("invalid method '{}': {e}", ep.method))
+            })?;
+            let router = self.by_method.entry(method).or_default();
+            router.insert(&ep.path, Arc::clone(ep)).map_err(|e| {
+                ConfigError::Compile(format!(
+                    "route conflict on {} {}: {e}",
+                    ep.method,
+                    format_scope()
+                ))
+            })?;
         }
-
-        Ok(Self {
-            by_method,
-            any_method,
-        })
+        Ok(())
     }
 
-    /// Match an incoming request's method and path.
-    /// `HEAD` requests automatically fall back to a matching `GET` route when no explicit `HEAD` route exists.
-    /// Returns `Some(RouteMatch)` if found, or `None` if not matched.
     #[inline]
-    pub fn find<'a>(&'a self, method: &Method, path: &'a str) -> Option<RouteMatch<'a>> {
+    fn find<'a>(&'a self, method: &Method, path: &'a str) -> Option<RouteMatch<'a>> {
         if let Some(router) = self.by_method.get(method) {
             if let Ok(matched) = router.at(path) {
                 let params: SmallVec<[(&'a str, &'a str); 4]> = matched.params.iter().collect();
@@ -92,14 +253,206 @@ impl Router {
         None
     }
 
-    /// Return all HTTP methods valid for `path` (used to populate the `Allow` header on 405).
+    fn collect_allowed_methods(&self, path: &str, out: &mut Vec<Method>) {
+        for (m, r) in &self.by_method {
+            if r.at(path).is_ok() && !out.contains(m) {
+                out.push(m.clone());
+            }
+        }
+    }
+
+    fn find_endpoint(&self, method: &Method, path: &str) -> Option<&Arc<CompiledEndpoint>> {
+        if let Some(router) = self.by_method.get(method) {
+            if let Ok(matched) = router.at(path) {
+                return Some(matched.value);
+            }
+        }
+        if *method == Method::HEAD {
+            if let Some(router) = self.by_method.get(&Method::GET) {
+                if let Ok(matched) = router.at(path) {
+                    return Some(matched.value);
+                }
+            }
+        }
+        if let Some(router) = &self.any_method {
+            if let Ok(matched) = router.at(path) {
+                return Some(matched.value);
+            }
+        }
+        None
+    }
+
+    fn find_options(&self, path: &str) -> Option<&Arc<CompiledEndpoint>> {
+        self.by_method
+            .get(&Method::OPTIONS)
+            .and_then(|r| r.at(path).ok())
+            .map(|m| m.value)
+    }
+
+    fn find_any_method_entry(&self, path: &str) -> Option<&Arc<CompiledEndpoint>> {
+        for router in self.by_method.values() {
+            if let Ok(matched) = router.at(path) {
+                return Some(matched.value);
+            }
+        }
+        if let Some(router) = &self.any_method {
+            if let Ok(matched) = router.at(path) {
+                return Some(matched.value);
+            }
+        }
+        None
+    }
+}
+
+/// Zero-allocation radix-tree router supporting host/subdomain routing with method + path partitioning.
+///
+/// Precedence order:
+/// 1. Exact host match (e.g. `api.example.com`)
+/// 2. Wildcard subdomain match, longest suffix first (e.g. `*.tenant.example.com` before `*.example.com`)
+/// 3. Default routes with no `hosts` restriction
+pub struct Router {
+    exact_hosts: HashMap<String, MethodRouter>,
+    /// Keyed by lowercase suffix after `*.` (e.g. `"example.com"` for `"*.example.com"`).
+    wildcard_hosts: HashMap<String, MethodRouter>,
+    min_wildcard_suffix_len: usize,
+    max_wildcard_suffix_len: usize,
+    default_routes: MethodRouter,
+    has_host_routes: bool,
+}
+
+pub struct RouteMatch<'a> {
+    pub endpoint: &'a Arc<CompiledEndpoint>,
+    pub params: SmallVec<[(&'a str, &'a str); 4]>,
+    /// True when an incoming `HEAD` request matched a `GET` route via fallback.
+    pub head_fallback_to_get: bool,
+}
+
+impl Router {
+    pub fn build(endpoints: &[Arc<CompiledEndpoint>]) -> Result<Self, ConfigError> {
+        let mut exact_hosts: HashMap<String, MethodRouter> = HashMap::new();
+        let mut wildcard_hosts: HashMap<String, MethodRouter> = HashMap::new();
+        let mut default_routes = MethodRouter::default();
+
+        for ep in endpoints {
+            if ep.hosts.is_empty() {
+                default_routes.insert(ep, None)?;
+            } else {
+                for host in &ep.hosts {
+                    if let Some(suffix) = host.strip_prefix("*.") {
+                        wildcard_hosts
+                            .entry(suffix.to_string())
+                            .or_default()
+                            .insert(ep, Some(host.as_str()))?;
+                    } else {
+                        exact_hosts
+                            .entry(host.clone())
+                            .or_default()
+                            .insert(ep, Some(host.as_str()))?;
+                    }
+                }
+            }
+        }
+
+        let has_host_routes = !exact_hosts.is_empty() || !wildcard_hosts.is_empty();
+        let (min_wildcard_suffix_len, max_wildcard_suffix_len) = if wildcard_hosts.is_empty() {
+            (usize::MAX, 0)
+        } else {
+            let mut min_len = usize::MAX;
+            let mut max_len = 0usize;
+            for k in wildcard_hosts.keys() {
+                min_len = min_len.min(k.len());
+                max_len = max_len.max(k.len());
+            }
+            (min_len, max_len)
+        };
+
+        Ok(Self {
+            exact_hosts,
+            wildcard_hosts,
+            min_wildcard_suffix_len,
+            max_wildcard_suffix_len,
+            default_routes,
+            has_host_routes,
+        })
+    }
+
+    /// Returns `true` when at least one route has host/subdomain scoping configured.
+    #[inline]
+    pub fn has_host_routes(&self) -> bool {
+        self.has_host_routes
+    }
+
+    /// Iterate through matching `MethodRouter` tiers for `norm_host` in precedence order:
+    /// exact host -> longest-to-shortest wildcard suffixes -> default routes.
+    #[inline]
+    fn for_each_tier<'a, R>(
+        &'a self,
+        host: Option<&str>,
+        mut f: impl FnMut(&'a MethodRouter) -> Option<R>,
+    ) -> Option<R> {
+        if self.has_host_routes {
+            if let Some(raw_host) = host {
+                if let Some(res) = with_normalized_host(raw_host, |h| {
+                    if let Some(mr) = self.exact_hosts.get(h) {
+                        if let Some(res) = f(mr) {
+                            return Some(res);
+                        }
+                    }
+                    if !self.wildcard_hosts.is_empty() && !h.starts_with('[') {
+                        let mut rest = h;
+                        while let Some(dot_idx) = rest.find('.') {
+                            if dot_idx == 0 {
+                                break;
+                            }
+                            let suffix = &rest[dot_idx + 1..];
+                            if suffix.len() < self.min_wildcard_suffix_len {
+                                break;
+                            }
+                            if suffix.len() <= self.max_wildcard_suffix_len {
+                                if let Some(mr) = self.wildcard_hosts.get(suffix) {
+                                    if let Some(res) = f(mr) {
+                                        return Some(res);
+                                    }
+                                }
+                            }
+                            rest = suffix;
+                        }
+                    }
+                    None
+                }) {
+                    return Some(res);
+                }
+            }
+        }
+
+        f(&self.default_routes)
+    }
+
+    /// Match an incoming request's optional host, HTTP method, and path.
+    /// `HEAD` requests automatically fall back to a matching `GET` route within each host tier
+    /// when no explicit `HEAD` route exists.
+    /// Returns `Some(RouteMatch)` if found, or `None` if not matched.
+    #[inline]
+    pub fn find<'a>(
+        &'a self,
+        host: Option<&str>,
+        method: &Method,
+        path: &'a str,
+    ) -> Option<RouteMatch<'a>> {
+        if !self.has_host_routes {
+            return self.default_routes.find(method, path);
+        }
+        self.for_each_tier(host, |mr| mr.find(method, path))
+    }
+
+    /// Return all HTTP methods valid for `(host, path)` (used to populate the `Allow` header on 405).
     /// Includes `HEAD` automatically whenever `GET` is valid.
-    pub fn allowed_methods_for_path(&self, path: &str) -> Vec<Method> {
-        let mut methods: Vec<Method> = self
-            .by_method
-            .iter()
-            .filter_map(|(m, r)| r.at(path).ok().map(|_| m.clone()))
-            .collect();
+    pub fn allowed_methods_for_path(&self, host: Option<&str>, path: &str) -> Vec<Method> {
+        let mut methods: Vec<Method> = Vec::new();
+        let _: Option<()> = self.for_each_tier(host, |mr| {
+            mr.collect_allowed_methods(path, &mut methods);
+            None
+        });
         if methods.contains(&Method::GET) && !methods.contains(&Method::HEAD) {
             methods.push(Method::HEAD);
         }
@@ -122,35 +475,19 @@ impl Router {
     /// Resolve the target endpoint for an `OPTIONS` CORS preflight request.
     pub fn find_for_preflight(
         &self,
+        host: Option<&str>,
         path: &str,
         requested_method: Option<&Method>,
     ) -> Option<&Arc<CompiledEndpoint>> {
         if let Some(m) = requested_method {
-            if let Some(ep) = self.by_method.get(m).and_then(|r| r.at(path).ok()) {
-                return Some(ep.value);
-            }
-            if let Some(ep) = self.any_method.as_ref().and_then(|r| r.at(path).ok()) {
-                return Some(ep.value);
+            if let Some(ep) = self.for_each_tier(host, |mr| mr.find_endpoint(m, path)) {
+                return Some(ep);
             }
         }
-        if let Some(ep) = self
-            .by_method
-            .get(&Method::OPTIONS)
-            .and_then(|r| r.at(path).ok())
-        {
-            return Some(ep.value);
-        }
-        for router in self.by_method.values() {
-            if let Ok(matched) = router.at(path) {
-                return Some(matched.value);
-            }
-        }
-        if let Some(router) = &self.any_method {
-            if let Ok(matched) = router.at(path) {
-                return Some(matched.value);
-            }
-        }
-        None
+        self.for_each_tier(host, |mr| {
+            mr.find_options(path)
+                .or_else(|| mr.find_any_method_entry(path))
+        })
     }
 }
 
@@ -183,15 +520,260 @@ endpoints:
         let compiled = crate::config::compiled::CompiledGateway::compile(&cfg, &metrics).unwrap();
         let router = Router::build(&compiled.endpoints).unwrap();
 
-        let head_match = router.find(&Method::HEAD, "/items/42").unwrap();
+        assert!(!router.has_host_routes());
+
+        let head_match = router.find(None, &Method::HEAD, "/items/42").unwrap();
         assert!(head_match.head_fallback_to_get);
         assert_eq!(head_match.endpoint.method, "GET");
 
-        let get_match = router.find(&Method::GET, "/items/42").unwrap();
+        let get_match = router.find(None, &Method::GET, "/items/42").unwrap();
         assert!(!get_match.head_fallback_to_get);
 
-        assert!(router.find(&Method::DELETE, "/items/42").is_none());
-        let allowed = router.allowed_methods_for_path("/items/42");
+        assert!(router.find(None, &Method::DELETE, "/items/42").is_none());
+        let allowed = router.allowed_methods_for_path(None, "/items/42");
         assert_eq!(allowed, vec![Method::GET, Method::HEAD, Method::POST]);
+    }
+
+    #[test]
+    fn host_and_subdomain_precedence_and_isolation() {
+        let yaml = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - hosts: ["api.example.com"]
+    path: "/v1/data"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+  - hosts: ["admin.example.com"]
+    path: "/v1/data"
+    method: "POST"
+    backends:
+      - hosts: ["http://127.0.0.1:9002"]
+  - hosts: ["*.tenant.example.com"]
+    path: "/v1/data"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:9003"]
+  - hosts: ["*.example.com"]
+    path: "/v1/data"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:9004"]
+  - path: "/v1/data"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:9005"]
+  - path: "/shared"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:9006"]
+"#;
+        let cfg = GatewayConfig::from_yaml_str(yaml).unwrap();
+        let metrics = Arc::new(Metrics::new());
+        let compiled = crate::config::compiled::CompiledGateway::compile(&cfg, &metrics).unwrap();
+        let router = Router::build(&compiled.endpoints).unwrap();
+
+        assert!(router.has_host_routes());
+
+        // Exact host beats wildcard and default (case-insensitive, port-stripped, trailing dot stripped)
+        let m = router
+            .find(Some("API.Example.COM:8080"), &Method::GET, "/v1/data")
+            .unwrap();
+        assert_eq!(m.endpoint.backends[0].hosts[0], "http://127.0.0.1:9001");
+
+        let m_fqdn = router
+            .find(Some("api.example.com."), &Method::GET, "/v1/data")
+            .unwrap();
+        assert_eq!(
+            m_fqdn.endpoint.backends[0].hosts[0],
+            "http://127.0.0.1:9001"
+        );
+
+        // Longer wildcard suffix (*.tenant.example.com) beats shorter wildcard (*.example.com)
+        let m_nested = router
+            .find(Some("acme.tenant.example.com"), &Method::GET, "/v1/data")
+            .unwrap();
+        assert_eq!(
+            m_nested.endpoint.backends[0].hosts[0],
+            "http://127.0.0.1:9003"
+        );
+
+        // Multi-level subdomain under *.tenant.example.com also matches longest suffix
+        let m_deep = router
+            .find(Some("a.b.tenant.example.com"), &Method::GET, "/v1/data")
+            .unwrap();
+        assert_eq!(
+            m_deep.endpoint.backends[0].hosts[0],
+            "http://127.0.0.1:9003"
+        );
+
+        // Shorter wildcard (*.example.com) matches other subdomains
+        let m_wild = router
+            .find(Some("blog.example.com"), &Method::GET, "/v1/data")
+            .unwrap();
+        assert_eq!(
+            m_wild.endpoint.backends[0].hosts[0],
+            "http://127.0.0.1:9004"
+        );
+
+        // Apex domain does NOT match *.example.com; falls back to default route
+        let m_apex = router
+            .find(Some("example.com"), &Method::GET, "/v1/data")
+            .unwrap();
+        assert_eq!(
+            m_apex.endpoint.backends[0].hosts[0],
+            "http://127.0.0.1:9005"
+        );
+
+        // Unknown host falls back to default route
+        let m_other = router
+            .find(Some("other.org"), &Method::GET, "/v1/data")
+            .unwrap();
+        assert_eq!(
+            m_other.endpoint.backends[0].hosts[0],
+            "http://127.0.0.1:9005"
+        );
+
+        // Missing Host falls back to default route
+        let m_none = router.find(None, &Method::GET, "/v1/data").unwrap();
+        assert_eq!(
+            m_none.endpoint.backends[0].hosts[0],
+            "http://127.0.0.1:9005"
+        );
+
+        // Unmatched path on exact host falls through to default route
+        let m_shared = router
+            .find(Some("api.example.com"), &Method::GET, "/shared")
+            .unwrap();
+        assert_eq!(
+            m_shared.endpoint.backends[0].hosts[0],
+            "http://127.0.0.1:9006"
+        );
+
+        // Method isolation: POST /v1/data is only on admin.example.com, not api.example.com
+        assert!(router
+            .find(Some("api.example.com"), &Method::POST, "/v1/data")
+            .is_none());
+        let allowed_api = router.allowed_methods_for_path(Some("api.example.com"), "/v1/data");
+        assert_eq!(allowed_api, vec![Method::GET, Method::HEAD]);
+
+        let allowed_admin = router.allowed_methods_for_path(Some("admin.example.com"), "/v1/data");
+        assert_eq!(allowed_admin, vec![Method::GET, Method::HEAD, Method::POST]);
+    }
+
+    #[test]
+    fn normalize_request_host_handles_ports_ipv6_and_fqdn() {
+        let norm = |s: &str| with_normalized_host(s, |h| Some(h.to_string()));
+        assert_eq!(
+            norm("API.Example.COM:8080").as_deref(),
+            Some("api.example.com")
+        );
+        assert_eq!(norm("api.example.com.").as_deref(), Some("api.example.com"));
+        assert_eq!(norm("[::1]:8080").as_deref(), Some("[::1]"));
+        assert_eq!(norm("[0:0:0:0:0:0:0:1]:443").as_deref(), Some("[::1]"));
+        assert_eq!(norm("[2001:0DB8::1]").as_deref(), Some("[2001:db8::1]"));
+        assert!(norm("").is_none());
+        assert!(norm(":8080").is_none());
+        assert!(norm("api.example.com:0").is_none());
+        assert!(norm("api.example.com:+80").is_none());
+        assert!(norm("[::1]:+443").is_none());
+        assert!(norm("api.example.com:65536").is_none());
+        assert!(norm("api.example.com:9999999999999").is_none());
+        assert!(norm("api.example.com:abc").is_none());
+        assert!(norm("[::1").is_none());
+        assert!(norm("[::gggg]").is_none());
+        // Adversarial injection / malformed labels
+        assert!(norm(".example.com").is_none());
+        assert!(norm("..example.com").is_none());
+        assert!(norm("foo..example.com").is_none());
+        assert!(norm("api.example.com..").is_none());
+        assert!(norm("-bad.example.com").is_none());
+        assert!(norm("bad-.example.com").is_none());
+        assert!(norm("user@sub.example.com").is_none());
+        assert!(norm("evil.com/x.example.com").is_none());
+        assert!(norm("//evil.com/path?.example.com").is_none());
+        assert!(norm(" api.example.com").is_none());
+        // Length limits enforced even for all-lowercase hosts (anti-DoS)
+        let huge_lower = "a.".repeat(2000) + "example.com";
+        assert!(norm(&huge_lower).is_none());
+        let overlong_label = format!("{}.example.com", "a".repeat(64));
+        assert!(norm(&overlong_label).is_none());
+    }
+
+    #[test]
+    fn ipv6_canonical_matching_any_precedence_and_preflight_host_precedence() {
+        let yaml = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - hosts: ["[0:0:0:0:0:0:0:1]"]
+    path: "/v6"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+  - hosts: ["api.example.com"]
+    path: "/items"
+    method: "ANY"
+    cors:
+      disabled: true
+    backends:
+      - hosts: ["http://127.0.0.1:9002"]
+  - path: "/items"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:9003"]
+  - hosts: ["strict.example.com"]
+    path: "/preflight"
+    method: "GET"
+    cors:
+      disabled: true
+    backends:
+      - hosts: ["http://127.0.0.1:9004"]
+  - path: "/preflight"
+    method: "OPTIONS"
+    cors:
+      allow_origins: ["*"]
+    backends:
+      - hosts: ["http://127.0.0.1:9005"]
+"#;
+        let cfg = GatewayConfig::from_yaml_str(yaml).unwrap();
+        let metrics = Arc::new(Metrics::new());
+        let compiled = crate::config::compiled::CompiledGateway::compile(&cfg, &metrics).unwrap();
+        let router = Router::build(&compiled.endpoints).unwrap();
+
+        // Canonical IPv6 matches non-canonical config and vice versa
+        let m_v6 = router
+            .find(Some("[::1]:8080"), &Method::GET, "/v6")
+            .unwrap();
+        assert_eq!(m_v6.endpoint.backends[0].hosts[0], "http://127.0.0.1:9001");
+
+        // Exact host ANY beats default GET
+        let m_any = router
+            .find(Some("api.example.com"), &Method::GET, "/items")
+            .unwrap();
+        assert_eq!(m_any.endpoint.backends[0].hosts[0], "http://127.0.0.1:9002");
+
+        // Preflight fallback: exact host GET (cors disabled) beats default OPTIONS (cors *)
+        let pf = router
+            .find_for_preflight(
+                Some("strict.example.com"),
+                "/preflight",
+                Some(&Method::DELETE),
+            )
+            .unwrap();
+        assert!(
+            pf.cors.is_none(),
+            "exact host endpoint must win over lower-tier OPTIONS in find_for_preflight"
+        );
+        assert_eq!(pf.backends[0].hosts[0], "http://127.0.0.1:9004");
+
+        let pf_none = router
+            .find_for_preflight(Some("strict.example.com"), "/preflight", None)
+            .unwrap();
+        assert!(pf_none.cors.is_none());
+        assert_eq!(pf_none.backends[0].hosts[0], "http://127.0.0.1:9004");
     }
 }

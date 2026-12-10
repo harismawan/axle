@@ -987,6 +987,10 @@ fn default_scope_claim() -> String {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct EndpointConfig {
+    /// Optional host/subdomain matchers for virtual-host routing (e.g. `["api.example.com", "*.tenant.example.com"]`).
+    /// When empty or omitted, the route matches any incoming `Host` / `:authority` as a fallback after host-scoped routes.
+    #[serde(default)]
+    pub hosts: Vec<String>,
     /// Route path, e.g. "/v1/users/{id}" or "/v1/files/{*rest}"
     pub path: String,
     /// HTTP method: GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS, or ANY
@@ -1055,6 +1059,119 @@ pub struct EndpointConfig {
 
 fn default_method() -> String {
     "GET".to_string()
+}
+
+/// Validate and normalize a configured endpoint host/subdomain pattern.
+///
+/// Accepts:
+/// - Exact DNS hostnames (e.g. `"api.example.com"`, `"localhost"`)
+/// - Wildcard subdomains (e.g. `"*.example.com"`, `"*.tenant.example.com"`)
+/// - IPv4 addresses (e.g. `"127.0.0.1"`) and bracketed IPv6 literals (e.g. `"[::1]"`)
+///
+/// Rejects schemes, paths, ports, whitespace, trailing/leading dots, bare `"*"`,
+/// mid-label wildcards, and wildcards over IP literals.
+pub fn normalize_route_host(raw: &str) -> Result<String, &'static str> {
+    if raw.is_empty() {
+        return Err("host pattern must not be empty");
+    }
+    if raw.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("host pattern must not contain whitespace or control characters");
+    }
+    if raw.contains("://") {
+        return Err("host pattern must not include a URL scheme (e.g. http://)");
+    }
+    if raw.contains('/') || raw.contains('?') || raw.contains('#') || raw.contains('@') {
+        return Err("host pattern must be a bare hostname without path, query, or userinfo");
+    }
+
+    // Bracketed IPv6 literal (e.g. "[::1]")
+    if raw.starts_with('[') {
+        if raw.contains("]:") {
+            return Err(
+                "host pattern must not include a port (incoming Host ports are stripped automatically)",
+            );
+        }
+        if !raw.ends_with(']') {
+            return Err("invalid IPv6 host literal (missing closing ']')");
+        }
+        let inner = &raw[1..raw.len() - 1];
+        let addr = inner
+            .parse::<std::net::Ipv6Addr>()
+            .map_err(|_| "invalid IPv6 host literal")?;
+        return Ok(format!("[{addr}]"));
+    }
+
+    if raw.starts_with("*.[") {
+        return Err("wildcard host pattern cannot be used with an IP address");
+    }
+
+    if raw.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Err("IPv6 host literals must be enclosed in brackets (e.g. '[::1]')");
+    }
+
+    if raw.contains(':') {
+        return Err(
+            "host pattern must not include a port (incoming Host ports are stripped automatically)",
+        );
+    }
+
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains('*') {
+        let Some(suffix) = lower.strip_prefix("*.") else {
+            return Err("wildcard host pattern must use '*.domain' format (e.g. '*.example.com')");
+        };
+        if suffix.contains('*') {
+            return Err("wildcard host pattern may only contain a single leading '*.'");
+        }
+        if suffix.is_empty() || suffix.starts_with('.') || suffix.ends_with('.') {
+            return Err("wildcard host suffix must be a non-empty hostname without leading or trailing dots");
+        }
+        if suffix.parse::<std::net::Ipv4Addr>().is_ok() {
+            return Err("wildcard host pattern cannot be used with an IP address");
+        }
+        validate_dns_hostname(suffix)?;
+        return Ok(lower);
+    }
+
+    if lower.starts_with('.') || lower.ends_with('.') {
+        return Err("host pattern must not start or end with '.'");
+    }
+
+    if lower.parse::<std::net::Ipv4Addr>().is_ok() {
+        return Ok(lower);
+    }
+
+    validate_dns_hostname(&lower)?;
+    Ok(lower)
+}
+
+fn validate_dns_hostname(host: &str) -> Result<(), &'static str> {
+    if host.is_empty() || host.len() > 253 {
+        return Err("hostname length must be between 1 and 253 characters");
+    }
+    let mut last_label = "";
+    for label in host.split('.') {
+        last_label = label;
+        if label.is_empty() || label.len() > 63 {
+            return Err("hostname labels must be between 1 and 63 characters");
+        }
+        let bytes = label.as_bytes();
+        if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+            return Err("hostname labels must not start or end with '-'");
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        {
+            return Err("hostname contains invalid characters (allowed: a-z, 0-9, '-', '.')");
+        }
+    }
+    if last_label.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(
+            "hostname top-level label must not be all-numeric (use valid IPv4 or DNS name)",
+        );
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Deserialize, Serialize)]

@@ -10078,3 +10078,1036 @@ endpoints:
 
     let _ = tx.send(());
 }
+
+#[tokio::test]
+async fn test_host_and_subdomain_routing_precedence_cors_405_and_metrics() {
+    let api_up = spawn_mock_server(|_req| async move {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"service":"api"}"#)))
+            .unwrap()
+    })
+    .await;
+
+    let admin_up = spawn_mock_server(|_req| async move {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"service":"admin"}"#)))
+            .unwrap()
+    })
+    .await;
+
+    let tenant_up = spawn_mock_server(|req| async move {
+        let xfh = req
+            .headers()
+            .get("x-forwarded-host")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(format!(
+                r#"{{"service":"tenant","xfh":"{xfh}"}}"#
+            ))))
+            .unwrap()
+    })
+    .await;
+
+    let wild_up = spawn_mock_server(|_req| async move {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"service":"wildcard"}"#)))
+            .unwrap()
+    })
+    .await;
+
+    let default_up = spawn_mock_server(|_req| async move {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"service":"default"}"#)))
+            .unwrap()
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+version: 1
+name: "host-routing-test"
+server:
+  listen: "127.0.0.1:0"
+  metrics_enabled: true
+endpoints:
+  - hosts: ["api.example.com", "api-alt.example.com"]
+    path: "/v1/info"
+    method: "GET"
+    cors:
+      allow_origins: ["https://api-ui.example.com"]
+    backends:
+      - hosts: ["{api_up}"]
+        url_pattern: "/info"
+  - hosts: ["admin.example.com"]
+    path: "/v1/info"
+    method: "POST"
+    cors:
+      allow_origins: ["https://admin-ui.example.com"]
+    backends:
+      - hosts: ["{admin_up}"]
+        url_pattern: "/info"
+  - hosts: ["*.tenant.example.com"]
+    path: "/v1/info"
+    method: "GET"
+    backends:
+      - hosts: ["{tenant_up}"]
+        url_pattern: "/info"
+  - hosts: ["*.example.com"]
+    path: "/v1/info"
+    method: "GET"
+    backends:
+      - hosts: ["{wild_up}"]
+        url_pattern: "/info"
+  - path: "/v1/info"
+    method: "GET"
+    backends:
+      - hosts: ["{default_up}"]
+        url_pattern: "/info"
+  - hosts: ["only.example.com"]
+    path: "/v1/scoped-only"
+    method: "GET"
+    backends:
+      - hosts: ["{api_up}"]
+        url_pattern: "/scoped"
+"#
+    );
+
+    let (gw_url, tx) = start_gateway(&yaml).await;
+    let client = reqwest::Client::new();
+
+    // 1. Exact host match (case-insensitive + port stripped)
+    let r_api = client
+        .get(format!("{gw_url}/v1/info"))
+        .header("Host", "API.Example.COM:8443")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_api.status(), 200);
+    let body: serde_json::Value = r_api.json().await.unwrap();
+    assert_eq!(body["service"], "api");
+
+    // 2. Second host on the same multi-host endpoint (with FQDN trailing dot)
+    let r_alt = client
+        .get(format!("{gw_url}/v1/info"))
+        .header("Host", "api-alt.example.com.")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_alt.status(), 200);
+    let body: serde_json::Value = r_alt.json().await.unwrap();
+    assert_eq!(body["service"], "api");
+
+    // 3. Longest wildcard suffix (*.tenant.example.com) beats *.example.com
+    let r_tenant = client
+        .get(format!("{gw_url}/v1/info"))
+        .header("Host", "acme.tenant.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_tenant.status(), 200);
+    let body: serde_json::Value = r_tenant.json().await.unwrap();
+    assert_eq!(body["service"], "tenant");
+    assert_eq!(body["xfh"], "acme.tenant.example.com");
+
+    // 4. Shorter wildcard (*.example.com) matches other subdomains
+    let r_wild = client
+        .get(format!("{gw_url}/v1/info"))
+        .header("Host", "docs.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_wild.status(), 200);
+    let body: serde_json::Value = r_wild.json().await.unwrap();
+    assert_eq!(body["service"], "wildcard");
+
+    // 5. Apex domain example.com does NOT match *.example.com -> falls back to default
+    let r_apex = client
+        .get(format!("{gw_url}/v1/info"))
+        .header("Host", "example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_apex.status(), 200);
+    let body: serde_json::Value = r_apex.json().await.unwrap();
+    assert_eq!(body["service"], "default");
+
+    // 6. Scoped-only path returns 404 on unmatched host, 200 on matching host
+    let r_404 = client
+        .get(format!("{gw_url}/v1/scoped-only"))
+        .header("Host", "other.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_404.status(), 404);
+
+    let r_scoped = client
+        .get(format!("{gw_url}/v1/scoped-only"))
+        .header("Host", "only.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_scoped.status(), 200);
+
+    // 7. 405 Method Not Allowed isolation: POST is only on admin.example.com, NOT api.example.com
+    let r_405 = client
+        .post(format!("{gw_url}/v1/info"))
+        .header("Host", "api.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_405.status(), 405);
+    assert_eq!(
+        r_405.headers().get("allow").and_then(|v| v.to_str().ok()),
+        Some("GET, HEAD")
+    );
+
+    let r_admin_post = client
+        .post(format!("{gw_url}/v1/info"))
+        .header("Host", "admin.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_admin_post.status(), 200);
+    let body: serde_json::Value = r_admin_post.json().await.unwrap();
+    assert_eq!(body["service"], "admin");
+
+    // 8. CORS preflight resolves per-host endpoint policy
+    let preflight_api = client
+        .request(reqwest::Method::OPTIONS, format!("{gw_url}/v1/info"))
+        .header("Host", "api.example.com")
+        .header("Origin", "https://api-ui.example.com")
+        .header("Access-Control-Request-Method", "GET")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(preflight_api.status(), 204);
+    assert_eq!(
+        preflight_api
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("https://api-ui.example.com")
+    );
+
+    let preflight_admin = client
+        .request(reqwest::Method::OPTIONS, format!("{gw_url}/v1/info"))
+        .header("Host", "admin.example.com")
+        .header("Origin", "https://admin-ui.example.com")
+        .header("Access-Control-Request-Method", "POST")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(preflight_admin.status(), 204);
+    assert_eq!(
+        preflight_admin
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("https://admin-ui.example.com")
+    );
+
+    // 9. Per-host metrics have distinct endpoint labels
+    let metrics_text = client
+        .get(format!("{gw_url}/__metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        metrics_text.contains(r#"endpoint="GET api-alt.example.com,api.example.com/v1/info""#),
+        "expected host-scoped endpoint metric label:\n{metrics_text}"
+    );
+    assert!(
+        metrics_text.contains(r#"endpoint="POST admin.example.com/v1/info""#),
+        "expected admin endpoint metric label:\n{metrics_text}"
+    );
+    assert!(
+        metrics_text.contains(r#"endpoint="GET *.tenant.example.com/v1/info""#),
+        "expected wildcard endpoint metric label:\n{metrics_text}"
+    );
+    assert!(
+        metrics_text.contains(r#"endpoint="GET /v1/info""#),
+        "expected default endpoint metric label:\n{metrics_text}"
+    );
+
+    let _ = tx.send(());
+}
+
+#[tokio::test]
+async fn test_host_routing_cache_isolation_and_reload_carryover() {
+    let hits_a = Arc::new(AtomicUsize::new(0));
+    let hits_a_srv = Arc::clone(&hits_a);
+    let up_a = spawn_mock_server(move |_req| {
+        let hits = Arc::clone(&hits_a_srv);
+        async move {
+            let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(format!(r#"{{"v":"a","n":{n}}}"#))))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let hits_b = Arc::new(AtomicUsize::new(0));
+    let hits_b_srv = Arc::clone(&hits_b);
+    let up_b = spawn_mock_server(move |_req| {
+        let hits = Arc::clone(&hits_b_srv);
+        async move {
+            let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(format!(r#"{{"v":"b","n":{n}}}"#))))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let hits_wild = Arc::new(AtomicUsize::new(0));
+    let hits_wild_srv = Arc::clone(&hits_wild);
+    let up_wild = spawn_mock_server(move |req| {
+        let hits = Arc::clone(&hits_wild_srv);
+        async move {
+            let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+            let tenant = req
+                .headers()
+                .get("x-forwarded-host")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(format!(
+                    r#"{{"tenant":"{tenant}","n":{n}}}"#
+                ))))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let yaml1 = format!(
+        r#"
+version: 1
+name: "host-cache-reload"
+server:
+  listen: "{addr}"
+  metrics_enabled: true
+endpoints:
+  - hosts: ["v1.example.com"]
+    path: "/items"
+    method: "GET"
+    cache_ttl: "60s"
+    backends:
+      - hosts: ["{up_a}"]
+        url_pattern: "/items"
+  - hosts: ["v2.example.com"]
+    path: "/items"
+    method: "GET"
+    cache_ttl: "60s"
+    backends:
+      - hosts: ["{up_b}"]
+        url_pattern: "/items"
+  - hosts: ["*.tenant.example.com"]
+    path: "/profile"
+    method: "GET"
+    cache_ttl: "60s"
+    backends:
+      - hosts: ["{up_wild}"]
+        url_pattern: "/profile"
+"#
+    );
+
+    let cfg1 = GatewayConfig::from_yaml_str(&yaml1).unwrap();
+    let holder = Arc::new(ArcSwap::from_pointee(
+        GatewayState::from_config(&cfg1).unwrap(),
+    ));
+    let (tx, rx) = oneshot::channel::<()>();
+    let h_srv = Arc::clone(&holder);
+    tokio::spawn(async move {
+        let _ = serve_with_listener(listener, h_srv, None, async {
+            let _ = rx.await;
+        })
+        .await;
+    });
+
+    let client = reqwest::Client::new();
+    let gw_url = format!("http://{addr}");
+
+    // Same path on v1 vs v2 have isolated caches
+    let r1: serde_json::Value = client
+        .get(format!("{gw_url}/items"))
+        .header("Host", "v1.example.com")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let r2: serde_json::Value = client
+        .get(format!("{gw_url}/items"))
+        .header("Host", "v2.example.com")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r1["v"], "a");
+    assert_eq!(r2["v"], "b");
+
+    // Wildcard subdomain cache isolates tenant-a from tenant-b (no cross-tenant cache bleed)
+    let ta1: serde_json::Value = client
+        .get(format!("{gw_url}/profile"))
+        .header("Host", "alpha.tenant.example.com")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tb1: serde_json::Value = client
+        .get(format!("{gw_url}/profile"))
+        .header("Host", "beta.tenant.example.com")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ta2: serde_json::Value = client
+        .get(format!("{gw_url}/profile"))
+        .header("Host", "ALPHA.tenant.example.com")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ta1["tenant"], "alpha.tenant.example.com");
+    assert_eq!(tb1["tenant"], "beta.tenant.example.com");
+    assert_eq!(ta2["tenant"], "alpha.tenant.example.com");
+    assert_eq!(ta2["n"], ta1["n"], "second alpha request must hit cache");
+    assert_eq!(hits_wild.load(Ordering::SeqCst), 2);
+
+    // Reload removing v2.example.com while keeping v1.example.com unchanged:
+    // v1's cache must be carried over, and v2's metrics must be pruned.
+    let yaml2 = format!(
+        r#"
+version: 1
+name: "host-cache-reload"
+server:
+  listen: "{addr}"
+  metrics_enabled: true
+endpoints:
+  - hosts: ["v1.example.com"]
+    path: "/items"
+    method: "GET"
+    cache_ttl: "60s"
+    backends:
+      - hosts: ["{up_a}"]
+        url_pattern: "/items"
+"#
+    );
+    let cfg2 = GatewayConfig::from_yaml_str(&yaml2).unwrap();
+    axle::server::reload_state_from_config_with_tls(&holder, None, &cfg2).unwrap();
+
+    let r1_after: serde_json::Value = client
+        .get(format!("{gw_url}/items"))
+        .header("Host", "v1.example.com")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r1_after["n"], r1["n"], "v1 cache must survive reload");
+    assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+
+    let r2_after = client
+        .get(format!("{gw_url}/items"))
+        .header("Host", "v2.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2_after.status(), 404);
+
+    let metrics_text = client
+        .get(format!("{gw_url}/__metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(metrics_text.contains(r#"endpoint="GET v1.example.com/items""#));
+    assert!(
+        !metrics_text.contains(r#"endpoint="GET v2.example.com/items""#),
+        "removed host-scoped endpoint metrics must be pruned on reload"
+    );
+
+    let _ = tx.send(());
+}
+
+#[tokio::test]
+async fn test_host_routing_security_operational_metrics_cache_normalization_and_h2() {
+    let hits_wild = Arc::new(AtomicUsize::new(0));
+    let hits_wild_srv = Arc::clone(&hits_wild);
+    let up_a = spawn_mock_server(move |_req| {
+        let hits = Arc::clone(&hits_wild_srv);
+        async move {
+            let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(format!(r#"{{"up":"a","n":{n}}}"#))))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let up_b = spawn_mock_server(|_req| async move {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"up":"b"}"#)))
+            .unwrap()
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+version: 1
+name: "host-security-and-ops-metrics"
+server:
+  listen: "127.0.0.1:0"
+  metrics_enabled: true
+endpoints:
+  - hosts: ["v1.example.com"]
+    path: "/items"
+    method: "GET"
+    cache_ttl: "60s"
+    backends:
+      - hosts: ["{up_a}"]
+        url_pattern: "/items"
+        circuit_breaker:
+          max_errors: 5
+          timeout: "30s"
+        outlier_detection:
+          consecutive_failures: 3
+          base_ejection_time: "10s"
+          max_ejection_time: "60s"
+  - hosts: ["v2.example.com"]
+    path: "/items"
+    method: "GET"
+    cache_ttl: "60s"
+    backends:
+      - hosts: ["{up_b}"]
+        url_pattern: "/items"
+        circuit_breaker:
+          max_errors: 5
+          timeout: "30s"
+        outlier_detection:
+          consecutive_failures: 3
+          base_ejection_time: "10s"
+          max_ejection_time: "60s"
+  - hosts: ["*.tenant.example.com"]
+    path: "/cached"
+    method: "GET"
+    cache_ttl: "60s"
+    backends:
+      - hosts: ["{up_a}"]
+        url_pattern: "/cached"
+  - path: "/items"
+    method: "GET"
+    backends:
+      - hosts: ["{up_b}"]
+        url_pattern: "/items"
+"#
+    );
+
+    let (gw_url, tx) = start_gateway(&yaml).await;
+    let client = reqwest::Client::new();
+
+    // 1. Trigger both v1 and v2 host-scoped endpoints with cache + CB + outlier detection
+    let r_v1 = client
+        .get(format!("{gw_url}/items"))
+        .header("Host", "v1.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_v1.status(), 200);
+    let r_v2 = client
+        .get(format!("{gw_url}/items"))
+        .header("Host", "v2.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_v2.status(), 200);
+
+    // 2. Scrape /__metrics and verify NO duplicate metric series (cache, CB, host health)
+    let metrics_text = client
+        .get(format!("{gw_url}/__metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    let mut seen_series = std::collections::HashSet::new();
+    for line in metrics_text.lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let series_key = line
+            .rsplit_once(' ')
+            .map(|(k, _)| k)
+            .unwrap_or(line)
+            .to_string();
+        assert!(
+            seen_series.insert(series_key.clone()),
+            "duplicate Prometheus series emitted: {series_key}\n{metrics_text}"
+        );
+    }
+    assert!(metrics_text.contains(r#"axle_cache_bytes{endpoint="GET v1.example.com/items"}"#));
+    assert!(metrics_text.contains(r#"axle_cache_bytes{endpoint="GET v2.example.com/items"}"#));
+    assert!(metrics_text.contains(
+        r#"axle_circuit_breaker_state{endpoint="GET v1.example.com/items",backend="0"}"#
+    ));
+    assert!(metrics_text.contains(
+        r#"axle_circuit_breaker_state{endpoint="GET v2.example.com/items",backend="0"}"#
+    ));
+    assert!(
+        metrics_text.contains(r#"axle_backend_host_healthy{endpoint="GET v1.example.com/items""#)
+    );
+    assert!(
+        metrics_text.contains(r#"axle_backend_host_healthy{endpoint="GET v2.example.com/items""#)
+    );
+
+    // 3. Adversarial / malformed Host headers must be rejected with 400 (never match wildcard or fall through to default)
+    let gw_addr = gw_url.strip_prefix("http://").unwrap();
+    for bad_host in [
+        ".tenant.example.com",
+        "..tenant.example.com",
+        "foo..tenant.example.com",
+        "user@sub.tenant.example.com",
+        "evil.com/x.tenant.example.com",
+        "v1.example.com:badport",
+        "v1.example.com:0",
+    ] {
+        let mut stream = tokio::net::TcpStream::connect(gw_addr).await.unwrap();
+        let req_bytes =
+            format!("GET /items HTTP/1.1\r\nHost: {bad_host}\r\nConnection: close\r\n\r\n");
+        tokio::io::AsyncWriteExt::write_all(&mut stream, req_bytes.as_bytes())
+            .await
+            .unwrap();
+        let mut resp_buf = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut resp_buf)
+            .await
+            .unwrap();
+        let resp_str = String::from_utf8_lossy(&resp_buf);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 400"),
+            "malformed Host '{bad_host}' must return 400 Bad Request, got: {resp_str}"
+        );
+    }
+
+    // 4. Mismatched absolute-form authority vs Host header must return 400 Bad Request
+    {
+        let mut stream = tokio::net::TcpStream::connect(gw_addr).await.unwrap();
+        let req_bytes =
+            "GET http://v1.example.com/items HTTP/1.1\r\nHost: v2.example.com\r\nConnection: close\r\n\r\n";
+        tokio::io::AsyncWriteExt::write_all(&mut stream, req_bytes.as_bytes())
+            .await
+            .unwrap();
+        let mut resp_buf = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut resp_buf)
+            .await
+            .unwrap();
+        let resp_str = String::from_utf8_lossy(&resp_buf);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 400"),
+            "mismatched authority/Host must return 400, got: {resp_str}"
+        );
+    }
+
+    // 5. Wildcard cache key normalization: port / trailing-dot / case variants share one cache entry
+    let base_hits = hits_wild.load(Ordering::SeqCst);
+    let c1: serde_json::Value = client
+        .get(format!("{gw_url}/cached"))
+        .header("Host", "alpha.tenant.example.com")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let c2: serde_json::Value = client
+        .get(format!("{gw_url}/cached"))
+        .header("Host", "ALPHA.tenant.example.com:8443")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let c3: serde_json::Value = client
+        .get(format!("{gw_url}/cached"))
+        .header("Host", "alpha.tenant.example.com.")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        c1["n"], c2["n"],
+        "port/case variants must share cache entry"
+    );
+    assert_eq!(
+        c1["n"], c3["n"],
+        "FQDN trailing dot variant must share cache entry"
+    );
+    assert_eq!(
+        hits_wild.load(Ordering::SeqCst),
+        base_hits + 1,
+        "port/case/FQDN variants must not bust cache"
+    );
+
+    // 6. Real HTTP/2 (h2c prior-knowledge) :authority routing and :authority/Host mismatch rejection
+    {
+        use http_body_util::BodyExt as _;
+        let stream = tokio::net::TcpStream::connect(gw_addr).await.unwrap();
+        let io = TokioIo::new(stream);
+        let (mut sender, conn) =
+            hyper::client::conn::http2::handshake(hyper_util::rt::TokioExecutor::new(), io)
+                .await
+                .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let h2_req_v1 = Request::builder()
+            .method("GET")
+            .uri("http://v1.example.com/items")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let h2_resp_v1 = sender.send_request(h2_req_v1).await.unwrap();
+        assert_eq!(h2_resp_v1.status(), StatusCode::OK);
+        let h2_body_v1 = h2_resp_v1.into_body().collect().await.unwrap().to_bytes();
+        let v1_json: serde_json::Value = serde_json::from_slice(&h2_body_v1).unwrap();
+        assert_eq!(v1_json["up"], "a");
+
+        let h2_req_v2 = Request::builder()
+            .method("GET")
+            .uri("http://v2.example.com/items")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let h2_resp_v2 = sender.send_request(h2_req_v2).await.unwrap();
+        assert_eq!(h2_resp_v2.status(), StatusCode::OK);
+        let h2_body_v2 = h2_resp_v2.into_body().collect().await.unwrap().to_bytes();
+        let v2_json: serde_json::Value = serde_json::from_slice(&h2_body_v2).unwrap();
+        assert_eq!(v2_json["up"], "b");
+
+        let h2_mismatch = Request::builder()
+            .method("GET")
+            .uri("http://v1.example.com/items")
+            .header("host", "v2.example.com")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let h2_resp_bad = sender.send_request(h2_mismatch).await.unwrap();
+        assert_eq!(
+            h2_resp_bad.status(),
+            StatusCode::BAD_REQUEST,
+            "mismatched HTTP/2 :authority and host must return 400"
+        );
+    }
+
+    let _ = tx.send(());
+}
+
+#[tokio::test]
+async fn test_host_routing_per_host_rl_cb_reload_reorder_and_xfh_cache_isolation() {
+    let fail_v1 = Arc::new(AtomicUsize::new(1));
+    let fail_v1_srv = Arc::clone(&fail_v1);
+    let up_v1 = spawn_mock_server(move |_req| {
+        let f = Arc::clone(&fail_v1_srv);
+        async move {
+            if f.load(Ordering::SeqCst) == 1 {
+                Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .body(Full::new(Bytes::from_static(b"err")))
+                    .unwrap()
+            } else {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from_static(br#"{"v":"v1"}"#)))
+                    .unwrap()
+            }
+        }
+    })
+    .await;
+
+    let cache_hits = Arc::new(AtomicUsize::new(0));
+    let cache_hits_srv = Arc::clone(&cache_hits);
+    let up_v2 = spawn_mock_server(move |req| {
+        let hits = Arc::clone(&cache_hits_srv);
+        async move {
+            let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+            let xfh = req
+                .headers()
+                .get("x-forwarded-host")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(format!(
+                    r#"{{"v":"v2","xfh":"{xfh}","n":{n}}}"#
+                ))))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let yaml1 = format!(
+        r#"
+version: 1
+name: "host-rl-cb-reload-xfh"
+server:
+  listen: "{addr}"
+endpoints:
+  - hosts: ["v1.example.com"]
+    path: "/cb"
+    method: "GET"
+    backends:
+      - hosts: ["{up_v1}"]
+        url_pattern: "/cb"
+        circuit_breaker:
+          max_errors: 2
+          timeout: "30s"
+  - hosts: ["v2.example.com"]
+    path: "/cb"
+    method: "GET"
+    backends:
+      - hosts: ["{up_v2}"]
+        url_pattern: "/cb"
+        circuit_breaker:
+          max_errors: 2
+          timeout: "30s"
+  - hosts: ["rl1.example.com"]
+    path: "/rl"
+    method: "GET"
+    rate_limit:
+      per_second: 0.1
+      burst: 1
+      strategy: "global"
+    backends:
+      - hosts: ["{up_v2}"]
+        url_pattern: "/rl"
+  - hosts: ["rl2.example.com"]
+    path: "/rl"
+    method: "GET"
+    rate_limit:
+      per_second: 0.1
+      burst: 1
+      strategy: "global"
+    backends:
+      - hosts: ["{up_v2}"]
+        url_pattern: "/rl"
+  - hosts: ["b.example.com", "a.example.com"]
+    path: "/cached"
+    method: "GET"
+    cache_ttl: "60s"
+    backends:
+      - hosts: ["{up_v2}"]
+        url_pattern: "/cached"
+"#
+    );
+
+    let cfg1 = GatewayConfig::from_yaml_str(&yaml1).unwrap();
+    let holder = Arc::new(ArcSwap::from_pointee(
+        GatewayState::from_config(&cfg1).unwrap(),
+    ));
+    let (tx, rx) = oneshot::channel::<()>();
+    let h_srv = Arc::clone(&holder);
+    tokio::spawn(async move {
+        let _ = serve_with_listener(listener, h_srv, None, async {
+            let _ = rx.await;
+        })
+        .await;
+    });
+
+    let client = reqwest::Client::new();
+    let gw_url = format!("http://{addr}");
+
+    // 1. Per-host circuit breaker isolation: trip v1.example.com/cb (2 x 500 -> 3rd returns 503)
+    for _ in 0..2 {
+        let r = client
+            .get(format!("{gw_url}/cb"))
+            .header("Host", "v1.example.com")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 502);
+    }
+    let r_open = client
+        .get(format!("{gw_url}/cb"))
+        .header("Host", "v1.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_open.status(), 503, "v1 circuit breaker must be open");
+
+    let r_v2 = client
+        .get(format!("{gw_url}/cb"))
+        .header("Host", "v2.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_v2.status(), 200);
+
+    // 2. Per-host rate limiter isolation: exhaust rl1.example.com/rl (burst=1)
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/rl"))
+            .header("Host", "rl1.example.com")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/rl"))
+            .header("Host", "rl1.example.com")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        429
+    );
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/rl"))
+            .header("Host", "rl2.example.com")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // 3. Untrusted Host port on cached host-scoped route must forward normalized X-Forwarded-Host
+    let cached_1: serde_json::Value = client
+        .get(format!("{gw_url}/cached"))
+        .header("Host", "A.Example.COM:9999")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        cached_1["xfh"], "a.example.com",
+        "untrusted port must not leak into X-Forwarded-Host on cached host-scoped route"
+    );
+
+    // 4. Reload with reordered & uppercased hosts must preserve cache
+    let yaml2 = yaml1.replace(
+        r#"hosts: ["b.example.com", "a.example.com"]"#,
+        r#"hosts: ["A.EXAMPLE.COM", "B.EXAMPLE.COM"]"#,
+    );
+    let cfg2 = GatewayConfig::from_yaml_str(&yaml2).unwrap();
+    axle::server::reload_state_from_config_with_tls(&holder, None, &cfg2).unwrap();
+
+    let cached_after_reload: serde_json::Value = client
+        .get(format!("{gw_url}/cached"))
+        .header("Host", "a.example.com")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        cached_after_reload["n"], cached_1["n"],
+        "cache must survive reload when hosts order/casing changes"
+    );
+
+    // 5. Trusted proxy X-Forwarded-Host isolates cache entries across distinct forwarded hosts
+    let yaml_trusted = format!(
+        r#"
+version: 1
+name: "host-trusted-xfh-cache"
+server:
+  listen: "{addr}"
+  trusted_proxies: ["127.0.0.1/32"]
+endpoints:
+  - hosts: ["internal.gateway.local"]
+    path: "/cached"
+    method: "GET"
+    cache_ttl: "60s"
+    backends:
+      - hosts: ["{up_v2}"]
+        url_pattern: "/cached"
+"#
+    );
+    let cfg3 = GatewayConfig::from_yaml_str(&yaml_trusted).unwrap();
+    axle::server::reload_state_from_config_with_tls(&holder, None, &cfg3).unwrap();
+
+    let t1: serde_json::Value = client
+        .get(format!("{gw_url}/cached"))
+        .header("Host", "internal.gateway.local")
+        .header("X-Forwarded-Host", "tenant1.example.com")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let t2: serde_json::Value = client
+        .get(format!("{gw_url}/cached"))
+        .header("Host", "internal.gateway.local")
+        .header("X-Forwarded-Host", "tenant2.example.com")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(t1["xfh"], "tenant1.example.com");
+    assert_eq!(t2["xfh"], "tenant2.example.com");
+    assert_ne!(
+        t1["n"], t2["n"],
+        "distinct trusted X-Forwarded-Host must not share cache"
+    );
+
+    let _ = tx.send(());
+}

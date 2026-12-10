@@ -283,13 +283,13 @@ impl GatewayState {
             let active_endpoints: std::collections::HashSet<String> = compiled
                 .endpoints
                 .iter()
-                .map(|ep| format!("{} {}", ep.method, ep.path))
+                .map(|ep| ep.metrics_key.clone())
                 .collect();
             let active_backends: std::collections::HashSet<(String, usize)> = compiled
                 .endpoints
                 .iter()
                 .flat_map(|ep| {
-                    let key = format!("{} {}", ep.method, ep.path);
+                    let key = ep.metrics_key.clone();
                     (0..ep.backends.len()).map(move |idx| (key.clone(), idx))
                 })
                 .collect();
@@ -628,7 +628,7 @@ fn append_operational_metrics(state: &GatewayState, out: &mut String) {
     let mut cache_entries_lines = Vec::new();
 
     for ep in &state.config.endpoints {
-        let ep_label = escape_prom_label(&format!("{} {}", ep.method, ep.path));
+        let ep_label = escape_prom_label(&ep.metrics_key);
 
         if let Some(cache) = &ep.cache {
             cache_bytes_lines.push((ep_label.clone(), cache.current_bytes()));
@@ -658,7 +658,7 @@ fn append_operational_metrics(state: &GatewayState, out: &mut String) {
     }
 
     for ep in &state.config.endpoints {
-        let ep_label = escape_prom_label(&format!("{} {}", ep.method, ep.path));
+        let ep_label = escape_prom_label(&ep.metrics_key);
         for (b_idx, backend) in ep.backends.iter().enumerate() {
             let Some(cb) = &backend.circuit_breaker else {
                 continue;
@@ -777,19 +777,50 @@ pub async fn handle_request(
     let (parts, body) = req.into_parts();
     let path = parts.uri.path();
 
+    // When host/subdomain routing is active, validate Host / :authority upfront (RFC 9112 §3.2 /
+    // RFC 9113 §8.3.1) so duplicate, mismatched, or malformed hosts return 400 Bad Request
+    // instead of silently falling through to default routes or bypassing wildcard matchers.
+    if state.router.has_host_routes() {
+        if let Err(msg) = extract_validated_request_host(&parts) {
+            let mut resp = error_json(StatusCode::BAD_REQUEST, msg);
+            resp.headers_mut()
+                .insert(req_id_header.clone(), request_id_val.clone());
+            finish_request(
+                state,
+                resp.status().as_u16(),
+                start,
+                None,
+                client_ip,
+                &parts,
+                &request_id_val,
+            );
+            return Ok(resp);
+        }
+    }
+
     // Handle CORS preflight honoring per-endpoint CORS & rate_limit overrides (including `cors.disabled: true`).
     // Only intercept OPTIONS requests carrying an `Origin` header (and either `Access-Control-Request-Method`
     // or no explicit OPTIONS endpoint), so non-CORS OPTIONS requests route normally.
     if parts.method == Method::OPTIONS && parts.headers.contains_key(ORIGIN) {
+        let req_host = if state.router.has_host_routes() {
+            extract_request_host(&parts)
+        } else {
+            None
+        };
         let req_method = parts
             .headers
             .get(ACCESS_CONTROL_REQUEST_METHOD)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| Method::from_bytes(s.as_bytes()).ok());
-        let is_browser_preflight =
-            req_method.is_some() || state.router.find(&Method::OPTIONS, path).is_none();
+        let is_browser_preflight = req_method.is_some()
+            || state
+                .router
+                .find(req_host, &Method::OPTIONS, path)
+                .is_none();
         if is_browser_preflight {
-            let preflight_ep = state.router.find_for_preflight(path, req_method.as_ref());
+            let preflight_ep = state
+                .router
+                .find_for_preflight(req_host, path, req_method.as_ref());
             let effective_cors = match preflight_ep {
                 Some(ep) => ep.cors.as_ref(),
                 None => state.config.cors.as_ref(),
@@ -827,8 +858,7 @@ pub async fn handle_request(
                             start,
                             preflight_ep.map(Arc::as_ref),
                             client_ip,
-                            &parts.method,
-                            path,
+                            &parts,
                             &request_id_val,
                         );
                         return Ok(resp);
@@ -847,8 +877,7 @@ pub async fn handle_request(
                     start,
                     preflight_ep.map(Arc::as_ref),
                     client_ip,
-                    &parts.method,
-                    path,
+                    &parts,
                     &request_id_val,
                 );
                 return Ok(resp);
@@ -858,13 +887,23 @@ pub async fn handle_request(
 
     let (mut resp, matched_ep) = if state.config.tracing_enabled {
         // Resolve route once when tracing is enabled and pass into dispatch_request (no double lookup).
-        let pre_matched = state.router.find(&parts.method, path);
+        let req_host = if state.router.has_host_routes() {
+            extract_request_host(&parts)
+        } else {
+            None
+        };
+        let pre_matched = state.router.find(req_host, &parts.method, path);
         let parent_cx = crate::telemetry::extract_parent_context(
             &parts.headers,
             state.config.trust_incoming_trace,
         );
         let rid = request_id_val.to_str().unwrap_or("-");
         let client_ip_str = client_ip.to_string();
+        let server_addr_owned: Option<String> = extract_request_host(&parts).and_then(|raw| {
+            crate::router::with_normalized_host(raw, |h| Some(h.to_string()))
+                .or_else(|| Some(raw.to_string()))
+        });
+        let server_addr = server_addr_owned.as_deref().unwrap_or("");
         let route_template = pre_matched.as_ref().map(|m| m.endpoint.path.as_str());
         let span_name = match route_template {
             Some(route) => format!("{} {route}", parts.method),
@@ -877,6 +916,7 @@ pub async fn handle_request(
                 otel.kind = "server",
                 http.request.method = %parts.method,
                 http.route = route,
+                server.address = server_addr,
                 http.response.status_code = tracing::field::Empty,
                 client.address = %client_ip_str,
                 request.id = rid,
@@ -886,6 +926,7 @@ pub async fn handle_request(
                 otel.name = span_name.as_str(),
                 otel.kind = "server",
                 http.request.method = %parts.method,
+                server.address = server_addr,
                 http.response.status_code = tracing::field::Empty,
                 client.address = %client_ip_str,
                 request.id = rid,
@@ -935,10 +976,17 @@ pub async fn handle_request(
     }
     let effective_cors = match &matched_ep {
         Some(ep) => ep.cors.as_ref(),
-        None => match state.router.find_for_preflight(path, None) {
-            Some(ep) => ep.cors.as_ref(),
-            None => state.config.cors.as_ref(),
-        },
+        None => {
+            let req_host = if state.router.has_host_routes() {
+                extract_request_host(&parts)
+            } else {
+                None
+            };
+            match state.router.find_for_preflight(req_host, path, None) {
+                Some(ep) => ep.cors.as_ref(),
+                None => state.config.cors.as_ref(),
+            }
+        }
     };
     if let Some(cors) = effective_cors {
         cors.apply_headers(&parts.headers, resp.headers_mut(), false);
@@ -950,11 +998,55 @@ pub async fn handle_request(
         start,
         matched_ep.as_deref(),
         client_ip,
-        &parts.method,
-        path,
+        &parts,
         &request_id_val,
     );
     Ok(resp)
+}
+
+#[inline]
+fn extract_request_host(parts: &http::request::Parts) -> Option<&str> {
+    if let Some(hv) = parts.headers.get(HOST) {
+        hv.to_str().ok()
+    } else {
+        parts.uri.authority().map(|a| a.as_str())
+    }
+}
+
+#[inline]
+fn extract_validated_request_host(
+    parts: &http::request::Parts,
+) -> Result<Option<&str>, &'static str> {
+    let mut host_iter = parts.headers.get_all(HOST).iter();
+    let host_hdr = match host_iter.next() {
+        Some(hv) => {
+            if host_iter.next().is_some() {
+                return Err("multiple Host headers not permitted");
+            }
+            Some(hv.to_str().map_err(|_| "invalid Host header")?)
+        }
+        None => None,
+    };
+    let uri_auth = parts.uri.authority().map(|a| a.as_str());
+
+    let raw = match (host_hdr, uri_auth) {
+        (Some(h), Some(a)) => {
+            if !h.eq_ignore_ascii_case(a) {
+                return Err("mismatched Host header and request authority");
+            }
+            Some(h)
+        }
+        (Some(h), None) => Some(h),
+        (None, Some(a)) => Some(a),
+        (None, None) => None,
+    };
+
+    if let Some(r) = raw {
+        if !crate::router::is_valid_request_host(r) {
+            return Err("invalid Host header");
+        }
+    }
+    Ok(raw)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -965,8 +1057,7 @@ fn finish_request(
     start: Instant,
     endpoint: Option<&CompiledEndpoint>,
     client_ip: IpAddr,
-    method: &Method,
-    path: &str,
+    parts: &http::request::Parts,
     request_id: &HeaderValue,
 ) {
     let elapsed_us = start.elapsed().as_micros() as u64;
@@ -979,11 +1070,13 @@ fn finish_request(
         .unwrap_or(state.config.server.access_log);
     if log_enabled {
         let rid = request_id.to_str().unwrap_or("-");
+        let host_str = extract_request_host(parts).unwrap_or("-");
         info!(
             request_id = rid,
             client_ip = %client_ip,
-            method = %method,
-            path = path,
+            host = host_str,
+            method = %parts.method,
+            path = parts.uri.path(),
             status = status,
             latency_ms = (elapsed_us as f64) / 1000.0,
             "http_request"
@@ -1035,6 +1128,7 @@ pub fn ip_to_header_value(ip: IpAddr) -> HeaderValue {
 /// Build gateway-controlled forwarding headers (never forwarding spoofed client values).
 /// When `peer_ip` is in `trusted_proxies`, existing `X-Forwarded-For` chain is extended and
 /// valid `X-Forwarded-Proto` (`http`/`https`) and `X-Forwarded-Host` values are preserved.
+#[allow(clippy::too_many_arguments)]
 fn build_forwarding_headers(
     state: &GatewayState,
     parts: &http::request::Parts,
@@ -1042,6 +1136,7 @@ fn build_forwarding_headers(
     peer_ip_header: &HeaderValue,
     client_ip: IpAddr,
     is_tls: bool,
+    normalize_xf_host: bool,
 ) -> SmallVec<[(HeaderName, HeaderValue); 4]> {
     let mut hdrs = SmallVec::new();
     let is_trusted = state.config.trusted_proxies.is_trusted(peer_ip);
@@ -1108,6 +1203,16 @@ fn build_forwarding_headers(
 
     if let Some(xf_host) = trusted_xf_host {
         hdrs.push((HeaderName::from_static("x-forwarded-host"), xf_host));
+    } else if normalize_xf_host {
+        if let Some(raw_host) = extract_request_host(parts) {
+            let norm_hv = crate::router::with_normalized_host(raw_host, |norm| {
+                HeaderValue::from_str(norm).ok()
+            })
+            .or_else(|| HeaderValue::from_str(raw_host).ok());
+            if let Some(hv) = norm_hv {
+                hdrs.push((HeaderName::from_static("x-forwarded-host"), hv));
+            }
+        }
     } else if let Some(host) = parts.headers.get(HOST) {
         hdrs.push((HeaderName::from_static("x-forwarded-host"), host.clone()));
     } else if let Some(auth) = parts.uri.authority() {
@@ -1135,6 +1240,7 @@ fn build_cache_key(
     parts: &http::request::Parts,
     filtered_query: Option<&str>,
     req_id_header: &HeaderName,
+    is_trusted_proxy: bool,
 ) -> String {
     let path = parts.uri.path();
     let mut key = String::with_capacity(path.len() + 64);
@@ -1172,17 +1278,46 @@ fn build_cache_key(
         }
     }
 
-    if endpoint
-        .backends
-        .iter()
-        .any(|b| matches!(b.host_override, HostOverride::Preserve))
-    {
+    if endpoint.has_preserve_host {
         if let Some(hv) = parts.headers.get(HOST) {
             key.push_str("\nhost:");
-            key.push_str(&String::from_utf8_lossy(hv.as_bytes()));
+            for ch in String::from_utf8_lossy(hv.as_bytes()).chars() {
+                key.push(ch.to_ascii_lowercase());
+            }
         } else if let Some(auth) = parts.uri.authority() {
             key.push_str("\nhost:");
-            key.push_str(auth.as_str());
+            for ch in auth.as_str().chars() {
+                key.push(ch.to_ascii_lowercase());
+            }
+        }
+    } else if endpoint.cache_varies_by_host {
+        if let Some(raw_host) = extract_request_host(parts) {
+            let appended = crate::router::with_normalized_host(raw_host, |norm| {
+                key.push_str("\nhost:");
+                key.push_str(norm);
+                Some(())
+            });
+            if appended.is_none() {
+                key.push_str("\nhost:");
+                for ch in raw_host.chars() {
+                    key.push(ch.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+
+    if is_trusted_proxy {
+        if let Some(xfh) = parts
+            .headers
+            .get("x-forwarded-host")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            key.push_str("\nxfh:");
+            for ch in xfh.chars() {
+                key.push(ch.to_ascii_lowercase());
+            }
         }
     }
 
@@ -1246,7 +1381,14 @@ async fn dispatch_request<'a>(
     let path = parts.uri.path();
     let matched_opt = match pre_match {
         PreMatch::Resolved(m) => m,
-        PreMatch::Unresolved => state.router.find(&parts.method, path),
+        PreMatch::Unresolved => {
+            let req_host = if state.router.has_host_routes() {
+                extract_request_host(parts)
+            } else {
+                None
+            };
+            state.router.find(req_host, &parts.method, path)
+        }
     };
     let matched = match matched_opt {
         Some(m) => m,
@@ -1269,7 +1411,12 @@ async fn dispatch_request<'a>(
                     return (rate_limit_response(decision), None);
                 }
             }
-            let allowed = state.router.allowed_methods_for_path(path);
+            let req_host = if state.router.has_host_routes() {
+                extract_request_host(parts)
+            } else {
+                None
+            };
+            let allowed = state.router.allowed_methods_for_path(req_host, path);
             let resp = if !allowed.is_empty() {
                 let mut r = error_json(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
                 let allow_str = allowed
@@ -1483,6 +1630,7 @@ async fn dispatch_request<'a>(
             parts,
             filtered_query.as_deref(),
             req_id_header,
+            state.config.trusted_proxies.is_trusted(peer_ip),
         ))
     } else {
         None
@@ -1597,8 +1745,17 @@ async fn dispatch_request<'a>(
     };
 
     // 8. Build gateway-controlled forwarding headers (client-supplied ones are always stripped)
-    let forwarding_headers =
-        build_forwarding_headers(state, parts, peer_ip, peer_ip_header, client_ip, is_tls);
+    let normalize_xf_host =
+        is_cacheable && !endpoint.has_preserve_host && !endpoint.hosts.is_empty();
+    let forwarding_headers = build_forwarding_headers(
+        state,
+        parts,
+        peer_ip,
+        peer_ip_header,
+        client_ip,
+        is_tls,
+        normalize_xf_host,
+    );
 
     // 9. Execute backend proxy bounded by endpoint_deadline.
     // Inner backend attempts clamp strictly to `endpoint_deadline` so they fire first and
@@ -1860,6 +2017,7 @@ async fn resolve_cache_miss_or_stale(
                             peer_ip_header,
                             client_ip,
                             is_tls,
+                            !endpoint.has_preserve_host && !endpoint.hosts.is_empty(),
                         );
                         spawn_swr_background_refresh(
                             state,
