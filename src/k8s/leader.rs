@@ -1,0 +1,332 @@
+use crate::k8s::client::{percent_encode_component, KubeClient, KubeError};
+use crate::k8s::types::{Lease, LeaseSpec, ObjectMeta};
+use http::StatusCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::watch;
+use tracing::{debug, info, warn};
+
+const LEASE_DURATION_SECS: i32 = 15;
+const RENEW_INTERVAL: Duration = Duration::from_secs(5);
+const LEASE_RPC_TIMEOUT: Duration = Duration::from_secs(8);
+const RELEASE_RPC_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Run a Kubernetes `coordination.k8s.io/v1` `Lease` leader-election loop.
+///
+/// Uses strictly monotonic observation timers (immune to cross-node clock skew), bounds RPC
+/// latency below `LEASE_DURATION_SECS` to prevent split-brain status writes, notifies `leader_tx`
+/// immediately on leadership transitions, and releases the lease best-effort on graceful shutdown.
+pub async fn run_leader_election(
+    client: KubeClient,
+    namespace: String,
+    lease_name: String,
+    holder_identity: String,
+    is_leader: Arc<AtomicBool>,
+    leader_tx: watch::Sender<bool>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let enc_ns = percent_encode_component(&namespace);
+    let enc_name = percent_encode_component(&lease_name);
+    let collection_path = format!("/apis/coordination.k8s.io/v1/namespaces/{enc_ns}/leases");
+    let item_path = format!("{collection_path}/{enc_name}");
+
+    // Track `(holder, renew_time, transitions, monotonic_observed_at)` — purely monotonic (no clock-skew races)
+    let mut observed: Option<(String, String, i32, Instant)> = None;
+    let mut lease_deadline: Option<Instant> = None;
+
+    let set_leader = |val: bool| {
+        let prev = is_leader.swap(val, Ordering::AcqRel);
+        if prev != val {
+            let _ = leader_tx.send(val);
+            if val {
+                info!(
+                    lease = %format!("{namespace}/{lease_name}"),
+                    holder = %holder_identity,
+                    "acquired Kubernetes leader election lease"
+                );
+            } else {
+                warn!(
+                    lease = %format!("{namespace}/{lease_name}"),
+                    holder = %holder_identity,
+                    "stepped down from Kubernetes leader election lease"
+                );
+            }
+        }
+    };
+
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+
+        // If our monotonic lease deadline has already elapsed before renewing, step down immediately
+        if let Some(dl) = lease_deadline {
+            if Instant::now() >= dl {
+                lease_deadline = None;
+                set_leader(false);
+            }
+        }
+
+        let rpc_start = Instant::now();
+        let attempt = tokio::select! {
+            _ = shutdown.changed() => break,
+            res = try_acquire_or_renew(
+                &client,
+                &collection_path,
+                &item_path,
+                &namespace,
+                &lease_name,
+                &holder_identity,
+                &mut observed,
+            ) => res,
+        };
+
+        match attempt {
+            Ok(true) => {
+                // Deadline measured from rpc_start (conservative) minus safety margin
+                let dl = rpc_start + Duration::from_secs((LEASE_DURATION_SECS - 1).max(1) as u64);
+                if Instant::now() < dl {
+                    lease_deadline = Some(dl);
+                    set_leader(true);
+                } else {
+                    lease_deadline = None;
+                    set_leader(false);
+                }
+            }
+            Ok(false) => {
+                lease_deadline = None;
+                set_leader(false);
+            }
+            Err(err) => {
+                if lease_deadline.is_none_or(|dl| Instant::now() >= dl) {
+                    lease_deadline = None;
+                    set_leader(false);
+                }
+                debug!(
+                    lease = %format!("{namespace}/{lease_name}"),
+                    error = %err,
+                    "leader election attempt failed; retrying"
+                );
+            }
+        }
+
+        tokio::select! {
+            _ = shutdown.changed() => break,
+            _ = tokio::time::sleep(RENEW_INTERVAL) => {}
+        }
+    }
+
+    // Best-effort release of the Lease on graceful shutdown so standby takes over without waiting 15s
+    if is_leader.load(Ordering::Acquire) {
+        set_leader(false);
+        release_lease(&client, &item_path, &holder_identity).await;
+    }
+}
+
+async fn release_lease(client: &KubeClient, item_path: &str, holder_identity: &str) {
+    if let Ok(mut lease) = client
+        .get_json_with_timeout::<Lease>(item_path, RELEASE_RPC_TIMEOUT)
+        .await
+    {
+        if let Some(spec) = &mut lease.spec {
+            if spec.holder_identity.as_deref() == Some(holder_identity) {
+                spec.holder_identity = Some(String::new());
+                spec.lease_duration_seconds = Some(1);
+                spec.renew_time = Some(format_rfc3339_utc(SystemTime::now()));
+                let _ = client
+                    .put_json_with_timeout::<Lease, Lease>(item_path, &lease, RELEASE_RPC_TIMEOUT)
+                    .await;
+            }
+        }
+    }
+}
+
+async fn try_acquire_or_renew(
+    client: &KubeClient,
+    collection_path: &str,
+    item_path: &str,
+    namespace: &str,
+    lease_name: &str,
+    holder_identity: &str,
+    observed: &mut Option<(String, String, i32, Instant)>,
+) -> Result<bool, KubeError> {
+    let now_rfc3339 = format_rfc3339_utc(SystemTime::now());
+
+    match client
+        .get_json_with_timeout::<Lease>(item_path, LEASE_RPC_TIMEOUT)
+        .await
+    {
+        Ok(mut lease) => {
+            let spec = lease.spec.get_or_insert_with(LeaseSpec::default);
+            let cur_holder = spec.holder_identity.clone().unwrap_or_default();
+            let cur_renew = spec.renew_time.clone().unwrap_or_default();
+            let cur_transitions = spec.lease_transitions.unwrap_or(0);
+            let dur_secs = spec
+                .lease_duration_seconds
+                .unwrap_or(LEASE_DURATION_SECS)
+                .max(1) as u64;
+
+            if cur_holder == holder_identity {
+                spec.renew_time = Some(now_rfc3339.clone());
+                spec.lease_duration_seconds = Some(LEASE_DURATION_SECS);
+                match client
+                    .put_json_with_timeout::<Lease, Lease>(item_path, &lease, LEASE_RPC_TIMEOUT)
+                    .await
+                {
+                    Ok(_) => {
+                        *observed = Some((
+                            holder_identity.to_string(),
+                            now_rfc3339,
+                            cur_transitions,
+                            Instant::now(),
+                        ));
+                        Ok(true)
+                    }
+                    Err(KubeError::Api {
+                        status: StatusCode::CONFLICT,
+                        ..
+                    }) => Ok(false),
+                    Err(e) => Err(e),
+                }
+            } else {
+                // Strictly monotonic expiry detection (matches client-go leaderelection; immune to clock skew)
+                let expired = if cur_holder.is_empty() {
+                    true
+                } else {
+                    match observed {
+                        Some((obs_h, obs_r, obs_tr, obs_t))
+                            if *obs_h == cur_holder
+                                && *obs_r == cur_renew
+                                && *obs_tr == cur_transitions =>
+                        {
+                            obs_t.elapsed() >= Duration::from_secs(dur_secs)
+                        }
+                        _ => {
+                            *observed = Some((
+                                cur_holder.clone(),
+                                cur_renew.clone(),
+                                cur_transitions,
+                                Instant::now(),
+                            ));
+                            false
+                        }
+                    }
+                };
+
+                if !expired {
+                    return Ok(false);
+                }
+
+                let next_transitions = cur_transitions + 1;
+                spec.holder_identity = Some(holder_identity.to_string());
+                spec.lease_duration_seconds = Some(LEASE_DURATION_SECS);
+                spec.acquire_time = Some(now_rfc3339.clone());
+                spec.renew_time = Some(now_rfc3339.clone());
+                spec.lease_transitions = Some(next_transitions);
+                match client
+                    .put_json_with_timeout::<Lease, Lease>(item_path, &lease, LEASE_RPC_TIMEOUT)
+                    .await
+                {
+                    Ok(_) => {
+                        *observed = Some((
+                            holder_identity.to_string(),
+                            now_rfc3339,
+                            next_transitions,
+                            Instant::now(),
+                        ));
+                        Ok(true)
+                    }
+                    Err(KubeError::Api {
+                        status: StatusCode::CONFLICT,
+                        ..
+                    }) => Ok(false),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        Err(KubeError::Api {
+            status: StatusCode::NOT_FOUND,
+            ..
+        }) => {
+            let new_lease = Lease {
+                api_version: Some("coordination.k8s.io/v1".to_string()),
+                kind: Some("Lease".to_string()),
+                metadata: ObjectMeta {
+                    name: Some(lease_name.to_string()),
+                    namespace: Some(namespace.to_string()),
+                    ..Default::default()
+                },
+                spec: Some(LeaseSpec {
+                    holder_identity: Some(holder_identity.to_string()),
+                    lease_duration_seconds: Some(LEASE_DURATION_SECS),
+                    acquire_time: Some(now_rfc3339.clone()),
+                    renew_time: Some(now_rfc3339.clone()),
+                    lease_transitions: Some(0),
+                }),
+            };
+            match client
+                .post_json_with_timeout::<Lease, Lease>(
+                    collection_path,
+                    &new_lease,
+                    LEASE_RPC_TIMEOUT,
+                )
+                .await
+            {
+                Ok(_) => {
+                    *observed = Some((holder_identity.to_string(), now_rfc3339, 0, Instant::now()));
+                    Ok(true)
+                }
+                Err(KubeError::Api {
+                    status: StatusCode::CONFLICT,
+                    ..
+                }) => Ok(false),
+                Err(e) => Err(e),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Format a `SystemTime` as Kubernetes `MicroTime` (`YYYY-MM-DDTHH:MM:SS.ffffffZ`).
+pub(crate) fn format_rfc3339_utc(t: SystemTime) -> String {
+    let dur = t.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let total_secs = dur.as_secs();
+    let micros = dur.subsec_micros();
+
+    let days = (total_secs / 86_400) as i64;
+    let secs_of_day = total_secs % 86_400;
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+
+    // Howard Hinnant's civil_from_days algorithm (exact proleptic Gregorian calendar)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{micros:06}Z")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc3339_formats_unix_epoch_and_modern_dates() {
+        assert_eq!(
+            format_rfc3339_utc(UNIX_EPOCH),
+            "1970-01-01T00:00:00.000000Z"
+        );
+        let ts = UNIX_EPOCH + Duration::from_secs(1_765_432_100);
+        let s = format_rfc3339_utc(ts);
+        assert!(s.starts_with("2025-12-11T") && s.ends_with('Z'), "got: {s}");
+    }
+}

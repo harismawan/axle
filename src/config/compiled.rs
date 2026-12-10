@@ -2,8 +2,9 @@ use super::{
     normalize_route_host, AuthConfig, BackendConfig, BackendTlsConfig, CircuitBreakerConfig,
     CompressionConfig, ConfigError, DiscoveryConfig, EndpointConfig, ErrorStrategy, GatewayConfig,
     HealthCheckConfig, HttpsRedirectConfig, IntrospectionAuthConfig, IntrospectionClientAuth,
-    LbStrategy, OutlierDetectionConfig, OutputEncoding, PathType, RateLimitConfig,
-    RateLimitStrategy, RedirectConfig, RetryBudgetConfig, ServerConfig, TracingConfig,
+    LbStrategy, ListenerProtocol, OutlierDetectionConfig, OutputEncoding, PathType,
+    RateLimitConfig, RateLimitStrategy, RedirectConfig, RetryBudgetConfig, ServerConfig,
+    TracingConfig,
 };
 use crate::cluster::{
     rate_limit as cluster_rate_limit, ClusterCache, ClusterHandle, ClusterIntrospectionCache,
@@ -864,6 +865,38 @@ impl CompiledBackend {
                 .then_with(|| a.from.cmp(&b.from))
         });
 
+        // Defense-in-depth against SSRF / authority injection when CompiledBackend is built
+        // programmatically (e.g. Kubernetes controller) without running validate_config first.
+        if let Some(p) = &cfg.url_pattern {
+            if !p.starts_with('/') || p.contains('#') || p.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+                return Err(ConfigError::Compile(format!(
+                    "invalid backend url_pattern '{p}'"
+                )));
+            }
+        }
+        if let Some(sp) = &cfg.strip_prefix {
+            if !sp.starts_with('/')
+                || sp.contains('?')
+                || sp.contains('#')
+                || sp.bytes().any(|b| b <= 0x20 || b == 0x7f)
+            {
+                return Err(ConfigError::Compile(format!(
+                    "invalid backend strip_prefix '{sp}'"
+                )));
+            }
+        }
+        if let Some(ap) = &cfg.add_prefix {
+            if !ap.starts_with('/')
+                || ap.contains('?')
+                || ap.contains('#')
+                || ap.bytes().any(|b| b <= 0x20 || b == 0x7f)
+            {
+                return Err(ConfigError::Compile(format!(
+                    "invalid backend add_prefix '{ap}'"
+                )));
+            }
+        }
+
         let url_template = CompiledUrlTemplate::compile_with_rewrites(
             cfg.url_pattern.as_deref(),
             cfg.strip_prefix.as_deref(),
@@ -1516,6 +1549,7 @@ pub struct CompiledEndpoint {
     pub has_preserve_host: bool,
     pub path: String,
     pub path_type: PathType,
+    pub listener_protocol: Option<ListenerProtocol>,
     pub method: String,
     /// Stable Prometheus label key (e.g. `"GET /v1/users"` or `"GET api.example.com/v1/users"`).
     pub metrics_key: String,
@@ -1537,6 +1571,7 @@ pub struct CompiledEndpoint {
     pub auth: Option<Arc<CompiledAuth>>,
     pub authorization: Option<CompiledAuthorization>,
     pub redirect: Option<CompiledRedirect>,
+    pub static_status: Option<StatusCode>,
     pub backends: Vec<CompiledBackend>,
     pub metrics: Arc<EndpointMetrics>,
     catch_all_params: HashSet<String>,
@@ -2227,15 +2262,26 @@ impl CompiledEndpoint {
         let has_variable_host = hosts.len() > 1 || hosts.iter().any(|h| h.starts_with("*."));
 
         let method = cfg.method.to_uppercase();
+        let proto_prefix = match cfg.listener_protocol {
+            Some(ListenerProtocol::Http) => "http:",
+            Some(ListenerProtocol::Https) => "https:",
+            None => "",
+        };
         let (ep_id_path, metrics_key) = if is_default_backend {
             ("__default_backend__".to_string(), "DEFAULT".to_string())
         } else if cfg.path_type == PathType::Prefix {
             let norm = normalize_k8s_prefix(&cfg.path);
-            let key = endpoint_metrics_key(&hosts, &method, PathType::Prefix, &norm);
-            (format!("prefix:{norm}"), key)
+            let key = format!(
+                "{proto_prefix}{}",
+                endpoint_metrics_key(&hosts, &method, PathType::Prefix, &norm)
+            );
+            (format!("{proto_prefix}prefix:{norm}"), key)
         } else {
-            let key = endpoint_metrics_key(&hosts, &method, cfg.path_type, &cfg.path);
-            (cfg.path.clone(), key)
+            let key = format!(
+                "{proto_prefix}{}",
+                endpoint_metrics_key(&hosts, &method, cfg.path_type, &cfg.path)
+            );
+            (format!("{proto_prefix}{}", cfg.path), key)
         };
         let ep_id: EndpointId = (hosts.clone(), method.clone(), ep_id_path);
         let ep_timeout = cfg.timeout.unwrap_or(defaults.timeout);
@@ -2520,6 +2566,13 @@ impl CompiledEndpoint {
             Some(r) => Some(CompiledRedirect::compile(r, &cfg.path)?),
             None => None,
         };
+        let static_status = match cfg.static_status {
+            Some(code) => Some(
+                StatusCode::from_u16(code)
+                    .map_err(|_| ConfigError::Compile(format!("invalid static_status {code}")))?,
+            ),
+            None => None,
+        };
 
         let metrics = registry.register_endpoint_key(&metrics_key);
         let catch_all_params = if cfg.path_type == PathType::Template {
@@ -2538,6 +2591,7 @@ impl CompiledEndpoint {
             has_preserve_host,
             path: cfg.path.clone(),
             path_type: cfg.path_type,
+            listener_protocol: cfg.listener_protocol,
             method,
             metrics_key,
             timeout: ep_timeout,
@@ -2558,6 +2612,7 @@ impl CompiledEndpoint {
             auth,
             authorization,
             redirect,
+            static_status,
             backends,
             metrics,
             catch_all_params,
@@ -2837,6 +2892,7 @@ impl CompiledGateway {
                     hosts: Vec::new(),
                     path: "/".to_string(),
                     path_type: PathType::Prefix,
+                    listener_protocol: None,
                     method: "ANY".to_string(),
                     timeout: None,
                     max_body_bytes: None,
@@ -2858,6 +2914,7 @@ impl CompiledGateway {
                     auth: None,
                     authorization: None,
                     redirect: None,
+                    static_status: None,
                     backends: vec![backend_cfg.clone()],
                 };
                 Some(Arc::new(CompiledEndpoint::compile(

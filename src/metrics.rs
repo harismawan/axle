@@ -282,6 +282,7 @@ pub struct Metrics {
     pub config_reloads: AtomicU64,
     active_connections: AtomicUsize,
     draining: AtomicBool,
+    ready: AtomicBool,
     per_endpoint: ShardedMap<String, Arc<EndpointMetrics>>,
     per_backend: ShardedMap<(String, usize), Arc<BackendMetrics>>,
     cluster_redis_up: AtomicBool,
@@ -316,6 +317,7 @@ impl Metrics {
             config_reloads: AtomicU64::new(0),
             active_connections: AtomicUsize::new(0),
             draining: AtomicBool::new(false),
+            ready: AtomicBool::new(true),
             per_endpoint: ShardedMap::with_capacity(64),
             per_backend: ShardedMap::with_capacity(64),
             cluster_redis_up: AtomicBool::new(false),
@@ -478,6 +480,16 @@ impl Metrics {
     #[inline]
     pub fn is_draining(&self) -> bool {
         self.draining.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn set_ready(&self, ready: bool) {
+        self.ready.store(ready, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
     }
 
     /// Prune per-endpoint and per-backend metric series no longer present after SIGHUP reload.

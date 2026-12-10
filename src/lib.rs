@@ -1,5 +1,7 @@
 pub mod cluster;
 pub mod config;
+#[cfg(feature = "k8s")]
+pub mod k8s;
 pub mod metrics;
 pub mod middleware;
 pub mod proxy;

@@ -1,0 +1,13 @@
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: axle
+spec:
+  controllerName: axle.io/gateway-controller
+---
+apiVersion: networking.k8s.io/v1
+kind: IngressClass
+metadata:
+  name: axle
+spec:
+  controller: axle.io/ingress-controller

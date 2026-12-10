@@ -560,6 +560,20 @@ fn try_serve_operational(
                 is_head,
             ));
         }
+        if !state.metrics.is_ready() {
+            let payload = serde_json::json!({
+                "status": "not_ready",
+                "reason": "initializing",
+                "gateway": state.config.name,
+            });
+            let body = serde_json::to_vec(&payload)
+                .unwrap_or_else(|_| br#"{"status":"not_ready"}"#.to_vec());
+            return Some(json_or_head_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                body,
+                is_head,
+            ));
+        }
         let missing_discovery = state.config.all_endpoints().any(|ep| {
             ep.backends.iter().any(|b| {
                 b.discovery.is_some()
@@ -1001,12 +1015,15 @@ pub async fn handle_request_with_proxy_trust(
         let is_browser_preflight = req_method.is_some()
             || state
                 .router
-                .find(req_host, &Method::OPTIONS, path)
+                .find_for_protocol(is_tls, req_host, &Method::OPTIONS, path)
                 .is_none();
         if is_browser_preflight {
-            let preflight_ep = state
-                .router
-                .find_for_preflight(req_host, path, req_method.as_ref());
+            let preflight_ep = state.router.find_for_preflight_protocol(
+                is_tls,
+                req_host,
+                path,
+                req_method.as_ref(),
+            );
             let effective_cors = match preflight_ep {
                 Some(ep) => ep.cors.as_ref(),
                 None => state.config.cors.as_ref(),
@@ -1078,7 +1095,9 @@ pub async fn handle_request_with_proxy_trust(
         } else {
             None
         };
-        let pre_matched = state.router.find(req_host, &parts.method, path);
+        let pre_matched = state
+            .router
+            .find_for_protocol(is_tls, req_host, &parts.method, path);
         let parent_cx = crate::telemetry::extract_parent_context(
             &parts.headers,
             state.config.trust_incoming_trace,
@@ -1097,7 +1116,7 @@ pub async fn handle_request_with_proxy_trust(
                 if state.router.default_backend().is_some()
                     && state
                         .router
-                        .allowed_methods_for_path(req_host, path)
+                        .allowed_methods_for_path_protocol(is_tls, req_host, path)
                         .is_empty()
                 {
                     Some("DEFAULT")
@@ -1602,7 +1621,9 @@ async fn dispatch_request<'a>(
             } else {
                 None
             };
-            state.router.find(req_host, &parts.method, path)
+            state
+                .router
+                .find_for_protocol(is_tls, req_host, &parts.method, path)
         }
     };
     let matched = match matched_opt {
@@ -1613,7 +1634,9 @@ async fn dispatch_request<'a>(
             } else {
                 None
             };
-            let allowed = state.router.allowed_methods_for_path(req_host, path);
+            let allowed = state
+                .router
+                .allowed_methods_for_path_protocol(is_tls, req_host, path);
             if !allowed.is_empty() {
                 // Apply global rate limit before returning 405 Method Not Allowed
                 if let Some(rl) = &state.config.global_rate_limit {
@@ -1867,7 +1890,17 @@ async fn dispatch_request<'a>(
     // Always propagate correlation Request ID to backends
     propagated_headers.push((req_id_header.clone(), request_id_val.clone()));
 
-    // 4c. Per-endpoint built-in HTTP redirect (Gateway API `RequestRedirect` compatible)
+    // 4c. Synthetic static error response (e.g. Gateway API RefNotPermitted / BackendNotFound / 0 ready pods)
+    if let Some(status) = endpoint.static_status {
+        let mut resp = error_json(
+            status,
+            status.canonical_reason().unwrap_or("backend unavailable"),
+        );
+        endpoint.apply_response_headers(resp.headers_mut());
+        return (resp, matched_ep);
+    }
+
+    // 4d. Per-endpoint built-in HTTP redirect (Gateway API `RequestRedirect` compatible)
     if let Some(redirect) = &endpoint.redirect {
         let incoming_scheme = resolve_effective_scheme(parts, is_tls, is_l7_trusted);
         let need_incoming_host = redirect.hostname.is_none()

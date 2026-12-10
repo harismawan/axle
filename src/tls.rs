@@ -46,6 +46,18 @@ pub struct SniCertResolver {
 }
 
 impl SniCertResolver {
+    /// Construct an empty SNI resolver (rejects TLS handshakes until certificates are loaded).
+    /// Useful for starting an HTTPS listener in Kubernetes controller mode before the first
+    /// TLS `Secret` is synced without ever downgrading the HTTPS port to cleartext HTTP.
+    pub fn empty() -> Self {
+        ensure_ring_provider();
+        Self {
+            exact: HashMap::new(),
+            wildcards: HashMap::new(),
+            default_cert: None,
+        }
+    }
+
     /// Build a resolver from in-memory PEM certificate/key entries.
     pub fn from_pem_entries(entries: &[PemCertEntry]) -> io::Result<Self> {
         ensure_ring_provider();
