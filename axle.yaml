@@ -34,6 +34,33 @@ logging:
   level: "info"
   format: "pretty" # "pretty" | "json"
 
+# Opt-in Redis/Valkey cluster mode for sharing rate limits, L2 caches,
+# circuit breakers, and host health across replicas (disabled by default):
+# cluster:
+#   enabled: true
+#   redis:
+#     url: "${AXLE_REDIS_URL:-redis://127.0.0.1:6379}" # prefer rediss:// in production
+#     username: "${AXLE_REDIS_USER:-}"
+#     password: "${AXLE_REDIS_PASSWORD:-}"
+#     key_prefix: "axle:"
+#     timeout: "50ms"
+#     pool_size: 8
+#   rate_limit:
+#     enabled: true
+#     mode: "exact"          # "exact" (default) | "batched"
+#     max_batch: 16
+#     settle_interval: "50ms"
+#   cache:
+#     enabled: true
+#     max_entry_bytes: 1048576 # 1 MiB
+#   introspection:
+#     enabled: true
+#   circuit_breaker:
+#     enabled: true
+#   health:
+#     enabled: true
+#     max_remote_ejection_percent: 50
+
 cors:
   allow_origins: ["*"]
   allow_methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]

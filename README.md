@@ -10,7 +10,7 @@ High-performance, stateless, YAML-configured API Gateway built in Rust.
 
 ## Design Principles
 
-- **Stateless by default**: Single declarative YAML file (`axle.yaml`) with `${ENV_VAR:-default}` interpolation and zero-downtime `SIGHUP` hot-reload (`ArcSwap`). No database or control plane needed.
+- **Stateless by default**: Single declarative YAML file (`axle.yaml`) with `${ENV_VAR:-default}` interpolation and zero-downtime `SIGHUP` hot-reload (`ArcSwap`). No database or control plane needed; opt-in Redis/Valkey-backed `cluster` mode is available when multiple replicas need shared state, with zero overhead when disabled.
 - **Performance-first HTTP stack**: Built directly on `hyper 1.x` + `tokio` multi-threaded runtime + `matchit` zero-allocation radix-tree router.
 - **Pre-compiled hot path**: At startup, routes, URL templates, nested `allow`/`deny` prefix trees, `mapping` paths, header filters, CORS headers, JWT/JWKS validators, trusted proxy CIDRs, rate limiters, and circuit breakers are compiled into immutable in-memory structures.
 - **True zero-copy streaming pass-through (`output_encoding: no-op`)**: Streams both request and response frames chunk-by-chunk directly without buffering (enforcing `max_body_bytes` incrementally, preserving HTTP/2 trailers for gRPC, SSE streams, large uploads/downloads, and full-duplex WebSocket upgrades). Retries apply only when the request body is not streamed (e.g. `GET`/`HEAD` or empty body).
@@ -25,6 +25,7 @@ High-performance, stateless, YAML-configured API Gateway built in Rust.
   - Auto **`X-Request-Id`** correlation header & optional structured `access_log`
   - Optional in-memory **TTL Response Cache** (zero-copy `Bytes` clone, per-key singleflight stampede protection with `X-Axle-Cache: HIT | MISS | COALESCED | STALE`, and optional `cache_stale_while_revalidate` background refresh)
   - Built-in `/__health`, lock-free sharded Prometheus `/__metrics` (global, per-endpoint, and per-backend latency histograms with configurable `metrics.latency_buckets`), and optional OpenTelemetry **OTLP distributed tracing** (`grpc` / `http`, W3C `traceparent` propagation, parent-based ratio sampling)
+  - Opt-in Redis/Valkey **Cluster Mode** (`cluster`: exact or async-batched distributed rate limiting, shared L2 response and OAuth2 introspection caches, cross-pod circuit breaker and host health/outlier propagation, bounded timeouts with automatic local fallback)
   - Graceful shutdown with active connection draining (`SIGINT`/`SIGTERM`)
 
 ## Quick Start
@@ -47,7 +48,7 @@ cargo run --release -- run -c axle.yaml
 
 ### 3. Zero-Downtime Config Reload (Unix)
 
-Edit `axle.yaml` (or rotate TLS cert/key files on disk) and send `SIGHUP` — Axle validates the new YAML, reloads TLS certificates for new connections, and swaps routes atomically without dropping active connections. Unchanged stateful components (rate limiters, circuit breakers, JWKS caches, host health/outlier pools, response caches, and upstream connection pools) are preserved across reload while only changed components are reset (logged at `INFO`). Changes to listener/socket fields (`server.listen`, `server.admin_listen`, `server.max_connections`, connection timeouts, etc.) log a warning and require a restart:
+Edit `axle.yaml` (or rotate TLS cert/key files on disk) and send `SIGHUP` — Axle validates the new YAML, reloads TLS certificates for new connections, and swaps routes atomically without dropping active connections. Unchanged stateful components (rate limiters, circuit breakers, JWKS caches, host health/outlier pools, response caches, cluster handles, and upstream connection pools) are preserved across reload while only changed components are reset (logged at `INFO`). Changes to listener/socket fields (`server.listen`, `server.admin_listen`, `server.max_connections`, connection timeouts, etc.) log a warning and require a restart:
 
 ```bash
 kill -HUP $(pidof axle)
@@ -69,72 +70,23 @@ curl http://127.0.0.1:8080/v1/users/1/summary
 curl http://127.0.0.1:8080/v1/proxy/posts/1
 ```
 
-## YAML Configuration Reference
+## Configuration
 
-See [USAGE.md](./USAGE.md) for the complete reference of every configuration option, override rules, transformation pipeline, and examples, or [axle.yaml](./axle.yaml) for a ready-to-run config.
+Axle is configured with a single YAML file. [USAGE.md](./USAGE.md) is the complete reference: every option with its type, default, and override rules, plus full examples. [axle.yaml](./axle.yaml) is a ready-to-run config.
 
-| Section / Field | Description |
+| Section | What it configures |
 | --- | --- |
-| `server.listen` | Public TCP bind address (`ip:port`), default `0.0.0.0:8080` |
-| `server.admin_listen` | Optional dedicated bind address (`ip:port`) serving `/__health` and `/__metrics` exclusively |
-| `server.timeout` | Default request, backend, and upstream connect timeout (default `3s`) |
-| `server.max_body_bytes` | Max incoming request and buffered upstream response size in bytes (default `4 MiB`) |
-| `server.pool_max_idle_per_host` | Max idle keep-alive connections per upstream host (default `128`) |
-| `server.pool_idle_timeout` | Idle timeout before closing pooled upstream connections (default `90s`) |
-| `server.tcp_nodelay` | Enable `TCP_NODELAY` on server and upstream sockets (default `true`) |
-| `server.metrics_enabled` | Enable Prometheus `GET /__metrics` endpoint (default `true`) |
-| `server.health_enabled` | Enable `GET /__health` endpoint (default `true`) |
-| `server.shutdown_timeout` | Max connection draining duration on `SIGINT`/`SIGTERM` (default `10s`) |
-| `server.trusted_proxies` | Trusted proxy IPs/CIDRs allowed to supply `X-Forwarded-For` / `X-Real-IP` |
-| `server.tls` | Optional TLS termination (`cert_path`, `key_path`) with HTTP/2 ALPN |
-| `server.compression` | Response compression (`enabled`, `min_bytes`, `gzip`, `brotli`) |
-| `server.access_log` | Enable structured per-request access logs (default `false`) |
-| `server.request_id_header` | Correlation ID header name (default `X-Request-Id`) |
-| `server.header_read_timeout` | Timeout for reading HTTP/1.1 headers and pre-first-request idle sockets (default `10s`) |
-| `server.tls_handshake_timeout` | Timeout for incoming TLS handshakes (default `10s`) |
-| `server.http2_keep_alive_interval` | Interval for HTTP/2 PING keep-alive frames (default `30s`) |
-| `server.http2_keep_alive_timeout` | Timeout waiting for HTTP/2 PING ACK (default `10s`) |
-| `server.idle_timeout` | Idle timeout closing keep-alive HTTP/1.1 & HTTP/2 connections with no active streams (default `60s`) |
-| `server.write_timeout` | Timeout before closing a stalled HTTP/1.1 reader or resetting (`RST_STREAM`) a stalled HTTP/2 stream (default `60s`) |
-| `server.max_connections` | Max concurrent client TCP connections (default `10000`) |
-| `server.cache_max_bytes` | Default per-endpoint response cache byte budget (default `64 MiB`) |
-| `server.cache_total_max_bytes` | Gateway-wide total response cache byte budget shared across all cached endpoints (default `256 MiB`) |
-| `cors` | Global default CORS policy (overridable or `disabled: true` per endpoint) |
-| `rate_limit` | Global default rate limiter (`per_second`, `burst`, `strategy: global\|ip`, `overflow_multiplier`; overridable or `disabled: true` per endpoint) |
-| `auth` | Global default `api_key`/`jwt` auth (overridable or `disabled: true` per endpoint) |
-| `input_headers` / `input_query_strings` | Global default forwarded headers/query strings (overridable per endpoint) |
-| `response_headers` | Global default static response headers (merged with endpoint `response_headers`) |
-| `endpoints[].path` | Route pattern supporting `{param}` and `{*wildcard}` |
-| `endpoints[].method` | `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`, or `ANY` |
-| `endpoints[].timeout` / `max_body_bytes` / `access_log` | Per-endpoint overrides for global `server.*` defaults |
-| `endpoints[].compression` / `cors` | Per-endpoint overrides (supports `enabled: false` / `disabled: true`) |
-| `endpoints[].output_encoding` | `json` (fan-out/aggregate) or `no-op` (streaming/WS/gRPC passthrough) |
-| `endpoints[].cache_ttl` / `cache_max_bytes` | Optional stateless in-memory TTL cache for `GET`/`HEAD` and per-endpoint byte budget override |
-| `endpoints[].auth` / `rate_limit` | Per-endpoint overrides (supports `disabled: true` to bypass global defaults) |
-| `backends[].hosts` | Static upstream base URLs (`http://` or `https://`), round-robin load balanced (mutually exclusive with `discovery`) |
-| `backends[].discovery` | Background DNS A/AAAA host discovery (`dns`, `port`, `scheme`, `refresh_interval`; defaults TLS `server_name` to `dns` for `https`) |
-| `backends[].url_pattern` | Upstream path/query template with `{param}` substitution (all params validated against route `path`) |
-| `backends[].method` | Override HTTP method sent to this backend (defaults to incoming request method) |
-| `backends[].timeout` | Per-backend attempt timeout override (inherits `endpoints[].timeout`) |
-| `backends[].group` | Nest backend JSON under a top-level key |
-| `backends[].target` | Extract nested dot-separated field (e.g. `data.user`) |
-| `backends[].is_collection` | Wrap JSON array into `{"collection": [...]}` |
-| `backends[].allow` | Whitelist JSON fields with dot-notation support (mutually exclusive with `deny`) |
-| `backends[].deny` | Blacklist JSON fields with dot-notation support (mutually exclusive with `allow`) |
-| `backends[].mapping` | Rename/move JSON keys with dot-notation support (`email: contact.email`, `address.city: city`) |
-| `backends[].extra_headers` | Static headers always injected on requests to this backend (overrides client values) |
-| `backends[].on_error` | `fail` (default) or `ignore` (partial response degradation) |
-| `backends[].fallback` | Static JSON value returned when this backend fails (`json` mode) |
-| `backends[].retries` | Retry/failover count across hosts on connect/timeout/`5xx` (non-streamed bodies only in `no-op`) |
-| `backends[].retry_backoff` | Base exponential retry delay (default `50ms`; `0ms` for instant failover) |
-| `backends[].retry_non_idempotent` | Allow retrying `POST`/`PATCH` requests (default `false`) |
-| `backends[].circuit_breaker` | Per-backend lock-free circuit breaker (`max_errors`, `timeout`) |
-| `backends[].http2_only` | Enable prior-knowledge HTTP/2 (h2c on `http://` upstreams, HTTP/2-only on `https://`) for gRPC/HTTP/2 |
-| `backends[].tls` | Per-backend upstream TLS/mTLS (`ca_file`, `client_cert_file`, `client_key_file`, `server_name`, `insecure_skip_verify`) |
-| `backends[].host_header` | Send a fixed `Host` header to upstream (mutually exclusive with `preserve_host`) |
-| `backends[].preserve_host` | Forward the incoming client `Host` header to upstream (mutually exclusive with `host_header`) |
-| `backends[].health_check` | Concurrent background HTTP health probes (`path`, `interval`, `timeout`, `healthy_threshold`, `unhealthy_threshold`, `expected_status`) |
-| `backends[].outlier_detection` | Passive host ejection with exponential backoff and gradual decay (`consecutive_failures`, `base_ejection_time`, `max_ejection_time`, `ejection_decay`) |
+| [Root fields](./USAGE.md#3-global-config-structure-root) | Global defaults (`input_headers`, `input_query_strings`, `response_headers`), `metrics`, and the overall file layout |
+| [`server`](./USAGE.md#4-server) | Listeners, timeouts, connection limits, TLS and mTLS, compression, trusted proxies, cache budgets |
+| [`logging`](./USAGE.md#5-logging) / [`tracing`](./USAGE.md#51-tracing-opentelemetry) | Log level and format; OpenTelemetry OTLP tracing |
+| [`cors`](./USAGE.md#6-cors) | Global CORS policy, overridable per endpoint |
+| [`rate_limit`](./USAGE.md#7-rate_limit) | Global or per-IP token bucket, overridable per endpoint |
+| [`auth`](./USAGE.md#8-auth) | API key, JWT/JWKS, OAuth2 introspection, mTLS, overridable per endpoint |
+| [`endpoints[]`](./USAGE.md#9-endpoints) | Routes, output encoding, caching, authorization, per-endpoint overrides |
+| [`endpoints[].backends[]`](./USAGE.md#10-endpointsbackends) | Upstream hosts or DNS discovery, URL templates, JSON transforms, retries, circuit breakers, health checks |
+| [`cluster`](./USAGE.md#14-cluster) | Optional Redis-backed cluster mode that shares state across replicas |
+
+Values support `${ENV_VAR:-default}` interpolation ([details](./USAGE.md#2-environment-variable-interpolation)).
 
 ## Tests & Local Benchmark
 
@@ -147,7 +99,12 @@ cargo test --release --test integration_test bench_local_throughput -- --ignored
 
 # Run pinned CPU-time-per-request A/B harness (gateway cores 0-1, upstreams 2-3, oha 4-7)
 scripts/cpu_per_request.sh base=/path/to/axle-base cand=/path/to/axle-cand
+
+# Run throughput/latency scenarios (CLUSTER_MODE=off|exact|batched, REDIS_URL, AXLE_BIN)
+scripts/perf_test.sh
 ```
+
+See [PERFORMANCE.md](./PERFORMANCE.md) for benchmark results, including the cost of cluster mode.
 
 ## Container Image & Releasing
 

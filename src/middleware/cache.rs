@@ -423,6 +423,16 @@ impl ResponseCache {
     }
 
     #[inline]
+    pub fn ttl(&self) -> Duration {
+        self.ttl
+    }
+
+    #[inline]
+    pub fn stale_while_revalidate(&self) -> Duration {
+        self.stale_while_revalidate
+    }
+
+    #[inline]
     pub fn max_entry_bytes(&self) -> usize {
         self.max_entry_bytes
     }
@@ -564,9 +574,31 @@ impl ResponseCache {
         headers: HeaderMap,
         body: Bytes,
     ) -> Option<Arc<CachedResponse>> {
+        self.insert_with_deadlines(
+            key,
+            status,
+            headers,
+            body,
+            self.ttl,
+            self.stale_while_revalidate,
+        )
+    }
+
+    pub fn insert_with_deadlines(
+        &self,
+        key: String,
+        status: StatusCode,
+        headers: HeaderMap,
+        body: Bytes,
+        fresh_for: Duration,
+        stale_for: Duration,
+    ) -> Option<Arc<CachedResponse>> {
         if body.len() > self.max_entry_bytes {
             return None;
         }
+        let now = Instant::now();
+        let expires_at = now.checked_add(fresh_for)?;
+        let stale_until = expires_at.checked_add(stale_for)?;
         let base_bytes = estimate_entry_bytes(&key, &headers, &body);
         if base_bytes > self.budget.endpoint_max_bytes
             || base_bytes > self.budget.global.max_bytes()
@@ -597,9 +629,6 @@ impl ResponseCache {
             }
         }
 
-        let now = Instant::now();
-        let expires_at = now + self.ttl;
-        let stale_until = expires_at + self.stale_while_revalidate;
         let gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
         let new_entry = Arc::new(CachedResponse {
             status,

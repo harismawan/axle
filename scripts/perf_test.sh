@@ -10,14 +10,31 @@ GATEWAY_PORT="${GATEWAY_PORT:-18080}"
 UPSTREAM1_PORT="${UPSTREAM1_PORT:-19001}"
 UPSTREAM2_PORT="${UPSTREAM2_PORT:-19002}"
 JWT_SECRET="axle-bench-jwt-secret-2026-0123456789"
+# Cluster mode: off (default), exact, or batched. exact/batched need a reachable Redis at REDIS_URL
+# (point REDIS_URL at a closed port, e.g. redis://127.0.0.1:1, to measure the Redis-down fallback).
+CLUSTER_MODE="${CLUSTER_MODE:-off}"
+REDIS_URL="${REDIS_URL:-redis://127.0.0.1:6379}"
+# Optional prebuilt gateway binary (e.g. a build of another revision); skips building axle.
+AXLE_BIN="${AXLE_BIN:-}"
+
+case "$CLUSTER_MODE" in
+  off|exact|batched) ;;
+  *) echo "ERROR: CLUSTER_MODE must be off, exact, or batched (got '$CLUSTER_MODE')"; exit 1 ;;
+esac
 
 if ! command -v oha >/dev/null 2>&1; then
   echo "ERROR: 'oha' not found in PATH. Install via: brew install oha / cargo install oha"
   exit 1
 fi
 
-echo "==> Building release binaries (axle + mock_upstream)..."
-cargo build --release --bin axle --example mock_upstream --quiet
+if [[ -n "$AXLE_BIN" ]]; then
+  echo "==> Building release mock_upstream (using prebuilt gateway: $AXLE_BIN)..."
+  cargo build --release --example mock_upstream --quiet
+else
+  echo "==> Building release binaries (axle + mock_upstream)..."
+  cargo build --release --bin axle --example mock_upstream --quiet
+  AXLE_BIN="./target/release/axle"
+fi
 
 TMP_DIR="$(mktemp -d)"
 BENCH_CFG="$TMP_DIR/axle-bench.yaml"
@@ -137,17 +154,52 @@ endpoints:
     backends:
       - hosts: ["http://127.0.0.1:${UPSTREAM1_PORT}"]
         url_pattern: "/large"
+
+  # 7. Global rate limit only (isolates rate-limit cost; limit never reached)
+  - path: "/bench/ratelimited"
+    method: "GET"
+    output_encoding: "no-op"
+    rate_limit:
+      per_second: 1000000
+      burst: 1000000
+      strategy: "global"
+    backends:
+      - hosts: ["http://127.0.0.1:${UPSTREAM1_PORT}"]
+        url_pattern: "/ping"
+
+  # 8. Cached endpoint driven with unique query keys (every request is a cache miss)
+  - path: "/bench/cache-miss"
+    method: "GET"
+    output_encoding: "json"
+    cache_ttl: "60s"
+    input_query_strings: ["k"]
+    backends:
+      - hosts: ["http://127.0.0.1:${UPSTREAM1_PORT}"]
+        url_pattern: "/ping"
 EOF
 
+if [[ "$CLUSTER_MODE" != "off" ]]; then
+  cat >> "$BENCH_CFG" <<EOF
+
+cluster:
+  enabled: true
+  redis:
+    url: "${REDIS_URL}"
+    key_prefix: "axle-bench:$$:"
+  rate_limit:
+    mode: "${CLUSTER_MODE}"
+EOF
+fi
+
 echo "==> Validating benchmark config..."
-./target/release/axle check -c "$BENCH_CFG"
+"$AXLE_BIN" check -c "$BENCH_CFG"
 
 echo "==> Starting 2 mock upstream servers + Axle gateway..."
 ./target/release/examples/mock_upstream "127.0.0.1:${UPSTREAM1_PORT}" &
 UP1_PID=$!
 ./target/release/examples/mock_upstream "127.0.0.1:${UPSTREAM2_PORT}" &
 UP2_PID=$!
-./target/release/axle run -c "$BENCH_CFG" &
+"$AXLE_BIN" run -c "$BENCH_CFG" &
 AXLE_PID=$!
 
 # Wait for gateway readiness
@@ -181,7 +233,7 @@ curl -sf "http://127.0.0.1:${GATEWAY_PORT}/bench/cached" >/dev/null
 
 echo ""
 echo "=================================================================================================="
-echo " AXLE PERFORMANCE BENCHMARK  |  Duration: ${DURATION}  |  Concurrency: ${CONCURRENCY}  |  CPUs: $(nproc)"
+echo " AXLE PERFORMANCE BENCHMARK  |  Duration: ${DURATION}  |  Concurrency: ${CONCURRENCY}  |  CPUs: $(nproc)  |  Cluster: ${CLUSTER_MODE}"
 echo "=================================================================================================="
 printf "%-34s %11s %8s %8s %8s %8s %8s %9s\n" \
   "Scenario" "Req/s" "Avg(ms)" "p50(ms)" "p95(ms)" "p99(ms)" "OK(%)" "MB/s"
@@ -222,6 +274,9 @@ run_bench "6. Compressed JSON (~4KB gzip)" "http://127.0.0.1:${GATEWAY_PORT}/ben
   -H "Accept-Encoding: gzip"
 run_bench "7. Compressed JSON (~4KB br)"   "http://127.0.0.1:${GATEWAY_PORT}/bench/compressed" \
   -H "Accept-Encoding: br"
+run_bench "8. Global RateLimit Only"       "http://127.0.0.1:${GATEWAY_PORT}/bench/ratelimited"
+run_bench "9. Cache Miss (unique keys)"    "http://127.0.0.1:${GATEWAY_PORT}/bench/cache-miss\\?k=[a-z0-9]{16}" \
+  --rand-regex-url
 
 echo "=================================================================================================="
 
@@ -230,4 +285,4 @@ RSS_MB="$(python3 -c "print(f'{int(${RSS_KB:-0})/1024:.2f}')")"
 echo ""
 echo "==> Axle Process Memory (RSS): ${RSS_MB} MiB"
 echo "==> Axle /__metrics snapshot (key counters):"
-curl -sf "http://127.0.0.1:${GATEWAY_PORT}/__metrics" | grep -E "^axle_(http_requests_total|http_responses_total|backend_requests_total|backend_errors_total|cache_requests_total|endpoint_requests_total)"
+curl -sf "http://127.0.0.1:${GATEWAY_PORT}/__metrics" | grep -E "^axle_(http_requests_total|http_responses_total|backend_requests_total|backend_errors_total|cache_requests_total|endpoint_requests_total|cluster_redis_up|cluster_fallback_total|cache_l2_hits_total)" || true

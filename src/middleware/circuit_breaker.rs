@@ -1,6 +1,9 @@
+use crate::cluster::events::{ClusterEvent, EventBus};
 use crate::config::CircuitBreakerConfig;
+use arc_swap::ArcSwapOption;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 const STATE_CLOSED: u8 = 0;
 const STATE_OPEN: u8 = 1;
@@ -45,6 +48,31 @@ const fn next_gen(gen: u32) -> u32 {
     gen.wrapping_add(1) & GEN_MASK
 }
 
+struct ClusterSink {
+    id: String,
+    target: SinkTarget,
+}
+
+enum SinkTarget {
+    Bus(Weak<EventBus>),
+    #[cfg(test)]
+    Test(Arc<dyn Fn(ClusterEvent) + Send + Sync>),
+}
+
+impl ClusterSink {
+    fn emit(&self, ev: ClusterEvent) {
+        match &self.target {
+            SinkTarget::Bus(weak) => {
+                if let Some(bus) = weak.upgrade() {
+                    bus.emit(ev);
+                }
+            }
+            #[cfg(test)]
+            SinkTarget::Test(f) => f(ev),
+        }
+    }
+}
+
 /// Lock-free generation-aware atomic circuit breaker (Closed -> Open -> HalfOpen -> Closed).
 ///
 /// Packs the 2-bit state, 22-bit generation counter, and 40-bit payload (consecutive error count
@@ -58,6 +86,7 @@ pub struct CircuitBreaker {
     timeout_ms: u64,
     epoch: Instant,
     state_and_data: AtomicU64,
+    cluster_sink: ArcSwapOption<ClusterSink>,
 }
 
 /// RAII guard for an acquired circuit breaker slot.
@@ -118,17 +147,132 @@ impl Drop for CircuitPermit<'_> {
 
 impl CircuitBreaker {
     pub fn from_config(cfg: &CircuitBreakerConfig) -> Self {
+        let timeout_ms = u64::try_from(cfg.timeout.as_millis())
+            .unwrap_or(u64::MAX)
+            .clamp(1, PAYLOAD_MASK / 2);
         Self {
             max_errors: cfg.max_errors.max(1),
-            timeout_ms: cfg.timeout.as_millis().max(1) as u64,
+            timeout_ms,
             epoch: Instant::now(),
             state_and_data: AtomicU64::new(pack_state(STATE_CLOSED, 0, 0)),
+            cluster_sink: ArcSwapOption::empty(),
+        }
+    }
+
+    /// Attach (or re-attach) this breaker to the cluster event bus.
+    ///
+    /// Replaces any previously attached sink (e.g. across SIGHUP cluster reloads) and stores only
+    /// a `Weak` reference to `bus` so breakers held in old reload state never prevent
+    /// `ClusterHandle` shutdown.
+    pub fn attach_cluster(&self, bus: &Arc<EventBus>, id: String) {
+        self.cluster_sink.store(Some(Arc::new(ClusterSink {
+            id,
+            target: SinkTarget::Bus(Arc::downgrade(bus)),
+        })));
+    }
+
+    /// Detach this breaker from any previously attached cluster event bus.
+    pub fn detach_cluster(&self) {
+        self.cluster_sink.store(None);
+    }
+
+    /// Returns `true` if a cluster event sink is currently attached to this breaker.
+    pub fn has_cluster_sink(&self) -> bool {
+        self.cluster_sink.load().is_some()
+    }
+
+    #[cfg(test)]
+    fn attach_test_sink(&self, id: String, sink: impl Fn(ClusterEvent) + Send + Sync + 'static) {
+        self.cluster_sink.store(Some(Arc::new(ClusterSink {
+            id,
+            target: SinkTarget::Test(Arc::new(sink)),
+        })));
+    }
+
+    #[inline]
+    fn emit_open(&self) {
+        let guard = self.cluster_sink.load();
+        if let Some(sink) = guard.as_deref() {
+            sink.emit(ClusterEvent::CbOpen {
+                id: sink.id.clone(),
+                timeout_ms: self.timeout_ms,
+            });
         }
     }
 
     #[inline]
+    fn emit_close(&self) {
+        let guard = self.cluster_sink.load();
+        if let Some(sink) = guard.as_deref() {
+            sink.emit(ClusterEvent::CbClose {
+                id: sink.id.clone(),
+            });
+        }
+    }
+
+    /// Offset by `timeout_ms` so `now - (timeout_ms - remaining)` in `force_open_for`
+    /// never underflows even immediately after construction.
+    #[inline]
     fn now_ms(&self) -> u64 {
-        (self.epoch.elapsed().as_millis() as u64) & PAYLOAD_MASK
+        self.timeout_ms
+            .saturating_add(self.epoch.elapsed().as_millis() as u64)
+            & PAYLOAD_MASK
+    }
+
+    /// Force the breaker into `OPEN` so it expires after `remaining` (capped at `timeout_ms`),
+    /// advancing the generation. No-op if already `OPEN` with an equal or later expiry, or if
+    /// `remaining` is zero. Never emits a cluster event.
+    pub fn force_open_for(&self, remaining: Duration) {
+        if remaining.is_zero() {
+            return;
+        }
+        let rem_ms = u64::try_from(remaining.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1)
+            .min(self.timeout_ms);
+        let now = self.now_ms();
+        let new_opened_at = now.saturating_sub(self.timeout_ms - rem_ms);
+
+        let mut cur = self.state_and_data.load(Ordering::Acquire);
+        loop {
+            let state = unpack_state(cur);
+            if state == STATE_OPEN && unpack_payload(cur) >= new_opened_at {
+                return;
+            }
+            let gen = unpack_gen(cur);
+            let target = pack_state(STATE_OPEN, next_gen(gen), new_opened_at);
+            match self.state_and_data.compare_exchange_weak(
+                cur,
+                target,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Transition `OPEN` or `HALF_OPEN` to `CLOSED` with a new generation.
+    /// No-op if already `CLOSED`. Never emits a cluster event.
+    pub fn force_close_if_open(&self) {
+        let mut cur = self.state_and_data.load(Ordering::Acquire);
+        loop {
+            if unpack_state(cur) == STATE_CLOSED {
+                return;
+            }
+            let gen = unpack_gen(cur);
+            let target = pack_state(STATE_CLOSED, next_gen(gen), 0);
+            match self.state_and_data.compare_exchange_weak(
+                cur,
+                target,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     /// Acquire a permit to send a request to the upstream backend.
@@ -218,12 +362,13 @@ impl CircuitBreaker {
         if let Some(probe_ts) = half_open_probe_ts {
             let expected = pack_state(STATE_HALF_OPEN, permit_gen, probe_ts);
             let target = pack_state(STATE_CLOSED, next_gen(permit_gen), 0);
-            let _ = self.state_and_data.compare_exchange(
-                expected,
-                target,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
+            if self
+                .state_and_data
+                .compare_exchange(expected, target, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.emit_close();
+            }
             return;
         }
 
@@ -255,12 +400,13 @@ impl CircuitBreaker {
         if let Some(probe_ts) = half_open_probe_ts {
             let expected = pack_state(STATE_HALF_OPEN, permit_gen, probe_ts);
             let target = pack_state(STATE_OPEN, next_gen(permit_gen), self.now_ms());
-            let _ = self.state_and_data.compare_exchange(
-                expected,
-                target,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
+            if self
+                .state_and_data
+                .compare_exchange(expected, target, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.emit_open();
+            }
             return;
         }
 
@@ -271,7 +417,8 @@ impl CircuitBreaker {
                 return;
             }
             let errs = unpack_payload(cur).saturating_add(1);
-            let target = if errs >= self.max_errors as u64 {
+            let tripped = errs >= self.max_errors as u64;
+            let target = if tripped {
                 pack_state(STATE_OPEN, next_gen(permit_gen), self.now_ms())
             } else {
                 pack_state(STATE_CLOSED, permit_gen, errs)
@@ -282,7 +429,12 @@ impl CircuitBreaker {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return,
+                Ok(_) => {
+                    if tripped {
+                        self.emit_open();
+                    }
+                    return;
+                }
                 Err(actual) => cur = actual,
             }
         }
@@ -294,14 +446,14 @@ impl CircuitBreaker {
         loop {
             let state = unpack_state(cur);
             let gen = unpack_gen(cur);
-            let target = match state {
+            let (target, closed_from_half_open) = match state {
                 STATE_CLOSED => {
                     if unpack_payload(cur) == 0 {
                         return;
                     }
-                    pack_state(STATE_CLOSED, gen, 0)
+                    (pack_state(STATE_CLOSED, gen, 0), false)
                 }
-                STATE_HALF_OPEN => pack_state(STATE_CLOSED, next_gen(gen), 0),
+                STATE_HALF_OPEN => (pack_state(STATE_CLOSED, next_gen(gen), 0), true),
                 // Never close an OPEN breaker directly via record_success.
                 _ => return,
             };
@@ -311,7 +463,12 @@ impl CircuitBreaker {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return,
+                Ok(_) => {
+                    if closed_from_half_open {
+                        self.emit_close();
+                    }
+                    return;
+                }
                 Err(actual) => cur = actual,
             }
         }
@@ -323,16 +480,16 @@ impl CircuitBreaker {
         loop {
             let state = unpack_state(cur);
             let gen = unpack_gen(cur);
-            let target = match state {
+            let (target, opened) = match state {
                 STATE_CLOSED => {
                     let errs = unpack_payload(cur).saturating_add(1);
                     if errs >= self.max_errors as u64 {
-                        pack_state(STATE_OPEN, next_gen(gen), self.now_ms())
+                        (pack_state(STATE_OPEN, next_gen(gen), self.now_ms()), true)
                     } else {
-                        pack_state(STATE_CLOSED, gen, errs)
+                        (pack_state(STATE_CLOSED, gen, errs), false)
                     }
                 }
-                STATE_HALF_OPEN => pack_state(STATE_OPEN, next_gen(gen), self.now_ms()),
+                STATE_HALF_OPEN => (pack_state(STATE_OPEN, next_gen(gen), self.now_ms()), true),
                 // Already OPEN: never restart the open timer.
                 _ => return,
             };
@@ -342,7 +499,12 @@ impl CircuitBreaker {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return,
+                Ok(_) => {
+                    if opened {
+                        self.emit_open();
+                    }
+                    return;
+                }
                 Err(actual) => cur = actual,
             }
         }
@@ -602,5 +764,246 @@ mod tests {
             .expect("concurrent stale failures must not extend the OPEN timer");
         probe.record_success();
         assert!(!cb.is_open());
+    }
+
+    #[test]
+    fn force_open_for_rejects_until_remaining_elapses() {
+        let cb = breaker(3, 1000);
+        assert!(!cb.is_open());
+
+        cb.force_open_for(Duration::from_millis(200));
+        assert!(cb.is_open());
+        assert!(
+            cb.acquire().is_none(),
+            "breaker must reject immediately after force_open_for(200ms)"
+        );
+
+        // Calling force_open_for with a shorter remaining duration must be a no-op
+        cb.force_open_for(Duration::from_millis(20));
+        assert!(
+            cb.acquire().is_none(),
+            "shorter force_open_for must not shorten existing open expiry"
+        );
+
+        std::thread::sleep(Duration::from_millis(250));
+        let probe = cb
+            .acquire()
+            .expect("half-open probe must be granted after 250ms (> 200ms remaining)");
+        probe.record_success();
+        assert!(!cb.is_open());
+    }
+
+    #[test]
+    fn forced_transitions_do_not_emit() {
+        use crate::cluster::events::ClusterEvent;
+        use parking_lot::Mutex;
+
+        let cb = breaker(2, 500);
+        let events: Arc<Mutex<Vec<ClusterEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&events);
+        cb.attach_test_sink("cb-1".to_string(), move |ev| {
+            captured.lock().push(ev);
+        });
+
+        cb.force_open_for(Duration::from_millis(300));
+        assert!(cb.is_open());
+        assert!(
+            events.lock().is_empty(),
+            "force_open_for must not emit any cluster event"
+        );
+
+        cb.force_close_if_open();
+        assert!(!cb.is_open());
+        assert!(
+            events.lock().is_empty(),
+            "force_close_if_open must not emit any cluster event"
+        );
+
+        // Aborted half-open probe must also not emit
+        let cb2 = breaker(1, 30);
+        let events2: Arc<Mutex<Vec<ClusterEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured2 = Arc::clone(&events2);
+        cb2.attach_test_sink("cb-2".to_string(), move |ev| {
+            captured2.lock().push(ev);
+        });
+        cb2.acquire().unwrap().record_failure();
+        assert_eq!(events2.lock().len(), 1);
+        std::thread::sleep(Duration::from_millis(40));
+        let probe = cb2.acquire().expect("half-open probe");
+        drop(probe);
+        assert!(cb2.is_open());
+        assert_eq!(
+            events2.lock().len(),
+            1,
+            "reopen_from_aborted_probe must not emit any cluster event"
+        );
+    }
+
+    #[test]
+    fn own_failure_emits_once() {
+        use crate::cluster::events::ClusterEvent;
+        use parking_lot::Mutex;
+
+        let cb = breaker(5, 40);
+        let events: Arc<Mutex<Vec<ClusterEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&events);
+        cb.attach_test_sink("cb-own".to_string(), move |ev| {
+            captured.lock().push(ev);
+        });
+
+        for _ in 0..5 {
+            cb.acquire().unwrap().record_failure();
+        }
+        assert!(cb.is_open());
+        assert_eq!(
+            *events.lock(),
+            vec![ClusterEvent::CbOpen {
+                id: "cb-own".to_string(),
+                timeout_ms: 40,
+            }],
+            "5 failures at max_errors=5 must emit exactly one CbOpen"
+        );
+
+        // Subsequent failures while already OPEN must not emit again
+        cb.record_failure();
+        assert_eq!(events.lock().len(), 1);
+
+        // Half-open probe failure emits CbOpen again
+        std::thread::sleep(Duration::from_millis(50));
+        cb.acquire().expect("half-open probe 1").record_failure();
+        assert_eq!(events.lock().len(), 2);
+        assert_eq!(
+            events.lock()[1],
+            ClusterEvent::CbOpen {
+                id: "cb-own".to_string(),
+                timeout_ms: 40,
+            }
+        );
+
+        // Half-open probe success emits CbClose
+        std::thread::sleep(Duration::from_millis(50));
+        cb.acquire().expect("half-open probe 2").record_success();
+        assert!(!cb.is_open());
+        assert_eq!(events.lock().len(), 3);
+        assert_eq!(
+            events.lock()[2],
+            ClusterEvent::CbClose {
+                id: "cb-own".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn reattach_cluster_emits_to_new_bus_and_detach_stops_emission() {
+        use crate::cluster::RedisStore;
+        use crate::config::ClusterRedisConfig;
+        use crate::metrics::Metrics;
+        use tokio::sync::mpsc::error::TryRecvError;
+
+        let metrics = Arc::new(Metrics::new());
+        let store1 = RedisStore::new(
+            &ClusterRedisConfig {
+                url: "redis://127.0.0.1:6379".to_string(),
+                ..Default::default()
+            },
+            Arc::clone(&metrics),
+        )
+        .expect("dummy store 1");
+        let store2 = RedisStore::new(
+            &ClusterRedisConfig {
+                url: "redis://127.0.0.1:6379".to_string(),
+                ..Default::default()
+            },
+            Arc::clone(&metrics),
+        )
+        .expect("dummy store 2");
+        let (bus1, mut rx1) = EventBus::new(store1, Arc::clone(&metrics));
+        let (bus2, mut rx2) = EventBus::new(store2, metrics);
+
+        let cb = breaker(1, 500);
+
+        // Attach to bus1: emits to bus1 only.
+        cb.attach_cluster(&bus1, "cb-bus1".to_string());
+        cb.record_failure();
+        assert_eq!(
+            rx1.try_recv().expect("bus1 must receive CbOpen"),
+            ClusterEvent::CbOpen {
+                id: "cb-bus1".to_string(),
+                timeout_ms: 500,
+            }
+        );
+        assert_eq!(rx2.try_recv(), Err(TryRecvError::Empty));
+
+        // Reset without emitting, then re-attach to bus2: emits to bus2 and NOT bus1.
+        cb.force_close_if_open();
+        cb.attach_cluster(&bus2, "cb-bus2".to_string());
+        cb.record_failure();
+        assert_eq!(
+            rx2.try_recv()
+                .expect("bus2 must receive CbOpen after re-attach"),
+            ClusterEvent::CbOpen {
+                id: "cb-bus2".to_string(),
+                timeout_ms: 500,
+            }
+        );
+        assert_eq!(
+            rx1.try_recv(),
+            Err(TryRecvError::Empty),
+            "old bus1 must not receive events after re-attach"
+        );
+
+        // Reset without emitting, then detach: stops emitting to either bus.
+        cb.force_close_if_open();
+        cb.detach_cluster();
+        cb.record_failure();
+        assert_eq!(rx1.try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(rx2.try_recv(), Err(TryRecvError::Empty));
+    }
+
+    #[test]
+    fn extreme_timeout_clamps_without_u64_truncation() {
+        // 2^64 ms and 2^64 + 1 ms wrap to 0ms and 1ms if truncated via `as u64` before clamping.
+        let exact_u64_wrap = Duration::new(18_446_744_073_709_551, 616_000_000);
+        assert_eq!(exact_u64_wrap.as_millis(), 1u128 << 64);
+        let one_ms_wrap = Duration::new(18_446_744_073_709_551, 617_000_000);
+        assert_eq!(one_ms_wrap.as_millis(), (1u128 << 64) + 1);
+
+        for timeout in [
+            exact_u64_wrap,
+            one_ms_wrap,
+            Duration::from_secs(u64::MAX),
+            Duration::MAX,
+        ] {
+            let cb = CircuitBreaker::from_config(&CircuitBreakerConfig {
+                max_errors: 2,
+                timeout,
+            });
+            assert_eq!(
+                cb.timeout_ms,
+                PAYLOAD_MASK / 2,
+                "timeout {timeout:?} must clamp to PAYLOAD_MASK / 2 without truncation"
+            );
+
+            cb.acquire().expect("closed 1").record_failure();
+            assert!(
+                !cb.is_open(),
+                "1st failure must not open max_errors=2 breaker"
+            );
+            cb.acquire().expect("closed 2").record_failure();
+            assert!(
+                cb.is_open(),
+                "2nd failure must open breaker for {timeout:?}"
+            );
+            assert!(
+                cb.acquire().is_none(),
+                "breaker with extreme timeout {timeout:?} must reject immediately after opening"
+            );
+
+            std::thread::sleep(Duration::from_millis(10));
+            assert!(
+                cb.is_open() && cb.acquire().is_none(),
+                "breaker with extreme timeout {timeout:?} must remain open (not wrap to a tiny timeout)"
+            );
+        }
     }
 }

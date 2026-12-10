@@ -4,6 +4,10 @@ use super::{
     IntrospectionAuthConfig, IntrospectionClientAuth, OutlierDetectionConfig, OutputEncoding,
     RateLimitConfig, RateLimitStrategy, ServerConfig, TracingConfig,
 };
+use crate::cluster::{
+    rate_limit as cluster_rate_limit, ClusterCache, ClusterHandle, ClusterIntrospectionCache,
+    ClusterRateLimiter,
+};
 use crate::metrics::{BackendMetrics, EndpointMetrics, Metrics};
 use crate::middleware::auth::{CompiledAuth, CompiledAuthorization, IntrospectionCache, JwksCache};
 use crate::middleware::cache::{GlobalCacheBudget, ResponseCache};
@@ -11,7 +15,7 @@ use crate::middleware::circuit_breaker::CircuitBreaker;
 use crate::middleware::compression::CompiledCompression;
 use crate::middleware::cors::CompiledCors;
 use crate::middleware::health::{HostHealthPool, HostSlot};
-use crate::middleware::rate_limit::RateLimiter;
+use crate::middleware::rate_limit::{EffectiveRateLimiter, RateLimiter};
 use crate::middleware::trusted_proxy::TrustedProxies;
 use crate::proxy::client::{build_custom_upstream_client, UpstreamClient};
 use http::header::{HeaderName, HeaderValue};
@@ -450,6 +454,9 @@ pub struct CompiledBackend {
     pub health_pool: Option<Arc<HostHealthPool>>,
     /// Optional DNS discovery config (when set, `health_pool` is populated by background DNS refreshes).
     pub discovery: Option<DiscoveryConfig>,
+    /// Precomputed cluster IDs for deferred sink attachment / EventBus registration after reload commit.
+    cluster_health_pool_id: Option<String>,
+    cluster_cb_id: Option<String>,
     /// Per-endpoint+backend sharded upstream call latency histogram.
     pub metrics: Arc<BackendMetrics>,
 }
@@ -473,6 +480,7 @@ impl CompiledBackend {
         prev_state: Option<&ReloadStateRegistry>,
         next_state: &mut ReloadStateRegistry,
         resets: &mut Vec<String>,
+        cluster: Option<&Arc<ClusterHandle>>,
     ) -> Result<Self, ConfigError> {
         let hosts: Vec<String> = cfg
             .hosts
@@ -602,7 +610,7 @@ impl CompiledBackend {
             HostOverride::Default
         };
 
-        let health_pool = if cfg.health_check.is_some()
+        let (health_pool, cluster_health_pool_id) = if cfg.health_check.is_some()
             || cfg.outlier_detection.is_some()
             || cfg.discovery.is_some()
         {
@@ -635,37 +643,59 @@ impl CompiledBackend {
                     ))
                 }
             };
+            let cluster_pool_id = cluster.filter(|h| h.cfg.health.enabled).map(|_| {
+                cluster_health_pool_id(
+                    ep_method,
+                    ep_path,
+                    backend_idx,
+                    &hosts,
+                    cfg.discovery.as_ref(),
+                )
+            });
             next_state
                 .health_pools
                 .insert(pool_id, (fp, Arc::clone(&pool)));
-            Some(pool)
+            (Some(pool), cluster_pool_id)
         } else {
-            None
+            (None, None)
         };
 
-        let circuit_breaker = cfg.circuit_breaker.as_ref().map(|cb_cfg| {
-            let cb_id = (ep_method.to_string(), ep_path.to_string(), backend_idx);
-            let fp = CircuitBreakerFingerprint::from_backend(&hosts, cfg, cb_cfg);
-            let reused = prev_state
-                .and_then(|p| p.circuit_breakers.get(&cb_id))
-                .filter(|(prev_fp, _)| *prev_fp == fp)
-                .map(|(_, cb)| Arc::clone(cb));
-            let cb = match reused {
-                Some(cb) => cb,
-                None => {
-                    if prev_state.is_some() {
-                        resets.push(format!(
-                            "endpoint {ep_method} {ep_path} backend[{backend_idx}] circuit_breaker"
-                        ));
+        let (circuit_breaker, cluster_cb_id) = match cfg.circuit_breaker.as_ref() {
+            Some(cb_cfg) => {
+                let cb_id = (ep_method.to_string(), ep_path.to_string(), backend_idx);
+                let fp = CircuitBreakerFingerprint::from_backend(&hosts, cfg, cb_cfg);
+                let reused = prev_state
+                    .and_then(|p| p.circuit_breakers.get(&cb_id))
+                    .filter(|(prev_fp, _)| *prev_fp == fp)
+                    .map(|(_, cb)| Arc::clone(cb));
+                let cb = match reused {
+                    Some(cb) => cb,
+                    None => {
+                        if prev_state.is_some() {
+                            resets.push(format!(
+                                "endpoint {ep_method} {ep_path} backend[{backend_idx}] circuit_breaker"
+                            ));
+                        }
+                        Arc::new(CircuitBreaker::from_config(cb_cfg))
                     }
-                    Arc::new(CircuitBreaker::from_config(cb_cfg))
-                }
-            };
-            next_state
-                .circuit_breakers
-                .insert(cb_id, (fp, Arc::clone(&cb)));
-            cb
-        });
+                };
+                let cluster_cb_id = cluster.filter(|h| h.cfg.circuit_breaker.enabled).map(|_| {
+                    let idx_bytes = (backend_idx as u64).to_be_bytes();
+                    let fp_debug = format!("{fp:?}");
+                    crate::cluster::id_hash(&[
+                        ep_method.as_bytes(),
+                        ep_path.as_bytes(),
+                        &idx_bytes,
+                        fp_debug.as_bytes(),
+                    ])
+                });
+                next_state
+                    .circuit_breakers
+                    .insert(cb_id, (fp, Arc::clone(&cb)));
+                (Some(cb), cluster_cb_id)
+            }
+            None => (None, None),
+        };
 
         Ok(Self {
             hosts,
@@ -692,6 +722,8 @@ impl CompiledBackend {
             host_override,
             health_pool,
             discovery: cfg.discovery.clone(),
+            cluster_health_pool_id,
+            cluster_cb_id,
             metrics: registry.register_backend(ep_method, ep_path, backend_idx),
         })
     }
@@ -806,7 +838,8 @@ pub struct CompiledEndpoint {
     pub input_query_strings: QueryFilter,
     pub response_headers: Vec<(HeaderName, HeaderValue)>,
     pub cache: Option<Arc<ResponseCache>>,
-    pub rate_limit: Option<Arc<RateLimiter>>,
+    pub cluster_cache: Option<Arc<ClusterCache>>,
+    pub rate_limit: Option<EffectiveRateLimiter>,
     pub auth: Option<Arc<CompiledAuth>>,
     pub authorization: Option<CompiledAuthorization>,
     pub backends: Vec<CompiledBackend>,
@@ -861,12 +894,13 @@ struct GlobalDefaults<'a> {
     compression: Option<&'a CompiledCompression>,
     compression_cfg: Option<&'a CompressionConfig>,
     cors: Option<&'a Arc<CompiledCors>>,
-    rate_limit: Option<&'a Arc<RateLimiter>>,
+    rate_limit: Option<&'a EffectiveRateLimiter>,
     auth: Option<&'a Arc<CompiledAuth>>,
     auth_cfg: Option<&'a AuthConfig>,
     input_headers: &'a [String],
     input_query_strings: &'a [String],
     response_headers: &'a HashMap<String, String>,
+    cluster: Option<&'a Arc<ClusterHandle>>,
 }
 
 /// Canonical fingerprints for stateful components carried across SIGHUP reloads.
@@ -969,6 +1003,33 @@ impl CircuitBreakerFingerprint {
             timeout: cb.timeout,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct HealthPoolHostIdentity {
+    hosts: Vec<String>,
+    discovery: Option<DiscoveryFingerprint>,
+}
+
+fn cluster_health_pool_id(
+    ep_method: &str,
+    ep_path: &str,
+    backend_idx: usize,
+    hosts: &[String],
+    discovery: Option<&DiscoveryConfig>,
+) -> String {
+    let idx_bytes = (backend_idx as u64).to_be_bytes();
+    let identity = HealthPoolHostIdentity {
+        hosts: hosts.to_vec(),
+        discovery: discovery.map(DiscoveryFingerprint::from_cfg),
+    };
+    let identity_debug = format!("{identity:?}");
+    crate::cluster::id_hash(&[
+        ep_method.as_bytes(),
+        ep_path.as_bytes(),
+        &idx_bytes,
+        identity_debug.as_bytes(),
+    ])
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1351,7 +1412,13 @@ impl CompiledEndpoint {
                 next_state
                     .endpoint_rate_limits
                     .insert(ep_id.clone(), (fp, Arc::clone(&limiter)));
-                Some(limiter)
+                Some(wrap_rate_limit(
+                    limiter,
+                    defaults.cluster,
+                    &method,
+                    Some(&cfg.path),
+                    rl,
+                ))
             }
             None => defaults.rate_limit.cloned(),
         };
@@ -1373,7 +1440,16 @@ impl CompiledEndpoint {
                 let intro = a.introspection.as_ref().map(|ic| {
                     get_or_create_introspection_cache(ic, prev_state, next_state, resets)
                 });
-                Some(Arc::new(CompiledAuth::compile_with_caches(a, jwks, intro)?))
+                let cluster_intro = a
+                    .introspection
+                    .as_ref()
+                    .and_then(|ic| build_cluster_introspection(ic, defaults.cluster));
+                Some(Arc::new(CompiledAuth::compile_with_caches_and_cluster(
+                    a,
+                    jwks,
+                    intro,
+                    cluster_intro,
+                )?))
             }
             None => defaults.auth.cloned(),
         };
@@ -1427,49 +1503,65 @@ impl CompiledEndpoint {
                 prev_state,
                 next_state,
                 resets,
+                defaults.cluster,
             )?);
         }
 
-        let cache = cfg.cache_ttl.map(|ttl| {
-            let swr = cfg
-                .cache_stale_while_revalidate
-                .or(defaults.cache_stale_while_revalidate)
-                .unwrap_or(Duration::ZERO);
-            let fp = EndpointCacheFingerprint::from_effective(
-                &method,
-                cfg,
-                ttl,
-                swr,
-                cache_max_bytes,
-                defaults,
-            );
-            let reused = if defaults.cache_budget_reused {
-                prev_state
-                    .and_then(|p| p.response_caches.get(&ep_id))
-                    .filter(|(prev_fp, _)| *prev_fp == fp)
-                    .map(|(_, c)| Arc::clone(c))
-            } else {
-                None
-            };
-            let cache = match reused {
-                Some(c) => c,
-                None => {
-                    if prev_state.is_some() {
-                        resets.push(format!("endpoint {} {} response_cache", method, cfg.path));
+        let (cache, cluster_cache) = match cfg.cache_ttl {
+            Some(ttl) => {
+                let swr = cfg
+                    .cache_stale_while_revalidate
+                    .or(defaults.cache_stale_while_revalidate)
+                    .unwrap_or(Duration::ZERO);
+                let fp = EndpointCacheFingerprint::from_effective(
+                    &method,
+                    cfg,
+                    ttl,
+                    swr,
+                    cache_max_bytes,
+                    defaults,
+                );
+                let cluster_cache = defaults.cluster.and_then(|handle| {
+                    if handle.cfg.cache.enabled {
+                        let fp_debug = format!("{fp:?}");
+                        Some(ClusterCache::new(
+                            handle,
+                            &fp_debug,
+                            handle.cfg.cache.max_entry_bytes,
+                        ))
+                    } else {
+                        None
                     }
-                    ResponseCache::new_shared_with_swr(
-                        ttl,
-                        swr,
-                        cache_max_bytes,
-                        Arc::clone(defaults.global_cache_budget),
-                    )
-                }
-            };
-            next_state
-                .response_caches
-                .insert(ep_id, (fp, Arc::clone(&cache)));
-            cache
-        });
+                });
+                let reused = if defaults.cache_budget_reused {
+                    prev_state
+                        .and_then(|p| p.response_caches.get(&ep_id))
+                        .filter(|(prev_fp, _)| *prev_fp == fp)
+                        .map(|(_, c)| Arc::clone(c))
+                } else {
+                    None
+                };
+                let cache = match reused {
+                    Some(c) => c,
+                    None => {
+                        if prev_state.is_some() {
+                            resets.push(format!("endpoint {} {} response_cache", method, cfg.path));
+                        }
+                        ResponseCache::new_shared_with_swr(
+                            ttl,
+                            swr,
+                            cache_max_bytes,
+                            Arc::clone(defaults.global_cache_budget),
+                        )
+                    }
+                };
+                next_state
+                    .response_caches
+                    .insert(ep_id, (fp, Arc::clone(&cache)));
+                (Some(cache), cluster_cache)
+            }
+            None => (None, None),
+        };
 
         let metrics = registry.register_endpoint(&method, &cfg.path);
         let catch_all_params = extract_catch_all_params(&cfg.path);
@@ -1487,6 +1579,7 @@ impl CompiledEndpoint {
             input_query_strings,
             response_headers,
             cache,
+            cluster_cache,
             rate_limit,
             auth,
             authorization,
@@ -1551,6 +1644,42 @@ fn get_or_create_introspection_cache(
     cache
 }
 
+fn build_cluster_introspection(
+    cfg: &IntrospectionAuthConfig,
+    cluster: Option<&Arc<ClusterHandle>>,
+) -> Option<Arc<ClusterIntrospectionCache>> {
+    cluster.and_then(|handle| {
+        if handle.cfg.introspection.enabled {
+            Some(ClusterIntrospectionCache::new(
+                handle,
+                &cfg.url,
+                &cfg.client_id,
+            ))
+        } else {
+            None
+        }
+    })
+}
+
+fn wrap_rate_limit(
+    local: Arc<RateLimiter>,
+    cluster: Option<&Arc<ClusterHandle>>,
+    method: &str,
+    path: Option<&str>,
+    cfg: &RateLimitConfig,
+) -> EffectiveRateLimiter {
+    if let Some(handle) = cluster {
+        if handle.cfg.rate_limit.enabled {
+            let mode = cfg.cluster_mode.unwrap_or(handle.cfg.rate_limit.mode);
+            let scope_id = cluster_rate_limit::scope_id(method, path, cfg);
+            return EffectiveRateLimiter::Cluster(ClusterRateLimiter::new_unregistered(
+                local, handle, scope_id, cfg, mode,
+            ));
+        }
+    }
+    EffectiveRateLimiter::Local(local)
+}
+
 pub struct CompiledGateway {
     pub name: String,
     pub server: ServerConfig,
@@ -1562,14 +1691,14 @@ pub struct CompiledGateway {
     pub compression: Option<CompiledCompression>,
     pub request_id_header: HeaderName,
     pub cors: Option<Arc<CompiledCors>>,
-    pub global_rate_limit: Option<Arc<RateLimiter>>,
+    pub global_rate_limit: Option<EffectiveRateLimiter>,
     pub endpoints: Vec<Arc<CompiledEndpoint>>,
     pub reload_state: ReloadStateRegistry,
 }
 
 impl CompiledGateway {
     pub fn compile(cfg: &GatewayConfig, metrics: &Metrics) -> Result<Self, ConfigError> {
-        let (compiled, _) = Self::compile_with_carryover(cfg, metrics, None)?;
+        let (compiled, _) = Self::compile_with_carryover(cfg, metrics, None, None)?;
         Ok(compiled)
     }
 
@@ -1577,6 +1706,7 @@ impl CompiledGateway {
         cfg: &GatewayConfig,
         metrics: &Metrics,
         prev_state: Option<&ReloadStateRegistry>,
+        cluster: Option<&Arc<ClusterHandle>>,
     ) -> Result<(Self, Vec<String>), ConfigError> {
         let mut next_state = ReloadStateRegistry::default();
         let mut resets = Vec::new();
@@ -1612,7 +1742,7 @@ impl CompiledGateway {
                     }
                 };
                 next_state.global_rate_limit = Some((fp, Arc::clone(&limiter)));
-                Some(limiter)
+                Some(wrap_rate_limit(limiter, cluster, "", None, rl))
             }
             _ => None,
         };
@@ -1633,7 +1763,16 @@ impl CompiledGateway {
                 let intro = a.introspection.as_ref().map(|ic| {
                     get_or_create_introspection_cache(ic, prev_state, &mut next_state, &mut resets)
                 });
-                Some(Arc::new(CompiledAuth::compile_with_caches(a, jwks, intro)?))
+                let cluster_intro = a
+                    .introspection
+                    .as_ref()
+                    .and_then(|ic| build_cluster_introspection(ic, cluster));
+                Some(Arc::new(CompiledAuth::compile_with_caches_and_cluster(
+                    a,
+                    jwks,
+                    intro,
+                    cluster_intro,
+                )?))
             }
             _ => None,
         };
@@ -1679,6 +1818,7 @@ impl CompiledGateway {
             input_headers: &cfg.input_headers,
             input_query_strings: &cfg.input_query_strings,
             response_headers: &cfg.response_headers,
+            cluster,
         };
 
         let mut endpoints = Vec::with_capacity(cfg.endpoints.len());
@@ -1711,5 +1851,327 @@ impl CompiledGateway {
             },
             resets,
         ))
+    }
+
+    /// Commit cluster wiring for a compiled gateway after all fallible compilation and router
+    /// construction steps have succeeded.
+    ///
+    /// Attaches/detaches circuit-breaker and health-pool event sinks, updates `EventBus`
+    /// registrations, activates/registers batched rate limiters on the settle loop, and disables
+    /// batched tracking (clearing stale unreported/dirty counters) on carried-over limiters
+    /// switched to `Local` or `Exact` mode.
+    pub fn activate_cluster(&self, cluster: Option<&Arc<ClusterHandle>>) {
+        let activate_rl = |rl: &EffectiveRateLimiter| match rl {
+            EffectiveRateLimiter::Cluster(crl) => {
+                if crl.mode() == crate::config::ClusterRateLimitMode::Batched {
+                    if let Some(handle) = cluster {
+                        handle.register_batched(crl);
+                    } else {
+                        crl.local().set_batched_active(false);
+                    }
+                } else {
+                    crl.local().set_batched_active(false);
+                }
+            }
+            EffectiveRateLimiter::Local(local) => {
+                local.set_batched_active(false);
+            }
+        };
+
+        if let Some(rl) = &self.global_rate_limit {
+            activate_rl(rl);
+        }
+
+        for ep in &self.endpoints {
+            if let Some(rl) = &ep.rate_limit {
+                activate_rl(rl);
+            }
+            for backend in &ep.backends {
+                if let Some(pool) = &backend.health_pool {
+                    if let (Some(handle), Some(pool_id)) = (
+                        cluster.filter(|h| h.cfg.health.enabled),
+                        &backend.cluster_health_pool_id,
+                    ) {
+                        pool.attach_cluster(
+                            &handle.events,
+                            pool_id.clone(),
+                            handle.cfg.health.max_remote_ejection_percent,
+                        );
+                        handle.events.register_pool(pool_id.clone(), pool);
+                    } else {
+                        pool.detach_cluster();
+                    }
+                }
+                if let Some(cb) = &backend.circuit_breaker {
+                    if let (Some(handle), Some(cb_id)) = (
+                        cluster.filter(|h| h.cfg.circuit_breaker.enabled),
+                        &backend.cluster_cb_id,
+                    ) {
+                        cb.attach_cluster(&handle.events, cb_id.clone());
+                        handle.events.register_breaker(cb_id.clone(), cb);
+                    } else {
+                        cb.detach_cluster();
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cluster_health_pool_id_uses_host_identity_only() {
+        let hosts_a = vec!["http://10.0.0.1:8080".into(), "http://10.0.0.2:8080".into()];
+        let hosts_b = vec!["http://10.0.0.1:8080".into(), "http://10.0.0.3:8080".into()];
+
+        let id_no_disc_1 = cluster_health_pool_id("GET", "/v1/data", 0, &hosts_a, None);
+        let id_no_disc_2 = cluster_health_pool_id("GET", "/v1/data", 0, &hosts_a, None);
+        assert_eq!(
+            id_no_disc_1, id_no_disc_2,
+            "identical host identity must produce identical cluster pool id"
+        );
+
+        let id_diff_hosts = cluster_health_pool_id("GET", "/v1/data", 0, &hosts_b, None);
+        assert_ne!(
+            id_no_disc_1, id_diff_hosts,
+            "pools with different hosts must produce different cluster pool ids"
+        );
+
+        // Two full BackendConfigs with the same hosts but different health_check / outlier settings
+        // must yield the same cluster pool id (while their SIGHUP HealthPoolFingerprint differs).
+        let cfg_hc = GatewayConfig::from_yaml_str(
+            r#"
+version: 1
+name: id-test-hc
+endpoints:
+  - path: "/v1/data"
+    method: "GET"
+    backends:
+      - hosts: ["http://10.0.0.1:8080", "http://10.0.0.2:8080"]
+        url_pattern: "/data"
+        health_check:
+          path: "/health"
+          interval: "5s"
+          timeout: "1s"
+          healthy_threshold: 2
+          unhealthy_threshold: 3
+"#,
+        )
+        .expect("cfg_hc");
+        let cfg_od = GatewayConfig::from_yaml_str(
+            r#"
+version: 1
+name: id-test-od
+endpoints:
+  - path: "/v1/data"
+    method: "GET"
+    backends:
+      - hosts: ["http://10.0.0.1:8080", "http://10.0.0.2:8080"]
+        url_pattern: "/data"
+        outlier_detection:
+          consecutive_failures: 1000
+          base_ejection_time: "10s"
+          max_ejection_time: "30s"
+"#,
+        )
+        .expect("cfg_od");
+        let backend_hc = &cfg_hc.endpoints[0].backends[0];
+        let backend_od = &cfg_od.endpoints[0].backends[0];
+
+        assert_ne!(
+            HealthPoolFingerprint::from_backend(&hosts_a, backend_hc),
+            HealthPoolFingerprint::from_backend(&hosts_a, backend_od),
+            "SIGHUP HealthPoolFingerprint must still distinguish health_check vs outlier_detection"
+        );
+        assert_eq!(
+            cluster_health_pool_id(
+                "GET",
+                "/v1/data",
+                0,
+                &hosts_a,
+                backend_hc.discovery.as_ref()
+            ),
+            cluster_health_pool_id(
+                "GET",
+                "/v1/data",
+                0,
+                &hosts_a,
+                backend_od.discovery.as_ref()
+            ),
+            "pools with same hosts but different health_check settings must get the same cluster id"
+        );
+
+        // Different discovery configs must produce different cluster pool ids.
+        let disc1 = DiscoveryConfig {
+            dns: "svc-a.internal".into(),
+            port: 8080,
+            scheme: "http".into(),
+            refresh_interval: Duration::from_secs(10),
+        };
+        let disc2 = DiscoveryConfig {
+            dns: "svc-b.internal".into(),
+            port: 8080,
+            scheme: "http".into(),
+            refresh_interval: Duration::from_secs(10),
+        };
+        assert_ne!(
+            cluster_health_pool_id("GET", "/v1/data", 0, &[], Some(&disc1)),
+            cluster_health_pool_id("GET", "/v1/data", 0, &[], Some(&disc2)),
+            "pools with different discovery configs must get different cluster ids"
+        );
+    }
+
+    #[test]
+    fn compile_with_carryover_reattaches_and_detaches_cluster_sinks() {
+        use crate::config::{
+            ClusterConfig, ClusterHealthConfig, ClusterRedisConfig, ClusterToggle,
+        };
+
+        let redis_cfg = || ClusterRedisConfig {
+            url: "redis://127.0.0.1:6379".to_string(),
+            ..Default::default()
+        };
+
+        let cfg = GatewayConfig::from_yaml_str(
+            r#"
+version: 1
+name: reload-sink-test
+endpoints:
+  - path: "/v1/data"
+    method: "GET"
+    backends:
+      - hosts: ["http://10.0.0.1:8080", "http://10.0.0.2:8080"]
+        url_pattern: "/data"
+        outlier_detection:
+          consecutive_failures: 2
+          base_ejection_time: "5s"
+          max_ejection_time: "30s"
+        circuit_breaker:
+          max_errors: 3
+          timeout: "5s"
+"#,
+        )
+        .expect("cfg");
+
+        let metrics = Arc::new(Metrics::new());
+        let cluster_on = ClusterHandle::start(
+            &ClusterConfig {
+                enabled: true,
+                redis: redis_cfg(),
+                ..Default::default()
+            },
+            Arc::clone(&metrics),
+        )
+        .expect("cluster_on");
+
+        let (compiled1, _) =
+            CompiledGateway::compile_with_carryover(&cfg, &metrics, None, Some(&cluster_on))
+                .expect("compile 1");
+        let b1 = &compiled1.endpoints[0].backends[0];
+        let pool1 = b1.health_pool.as_ref().expect("pool1");
+        let cb1 = b1.circuit_breaker.as_ref().expect("cb1");
+        assert!(
+            !pool1.has_cluster_sink(),
+            "prepare phase must not attach pool sink before activation"
+        );
+        assert!(
+            !cb1.has_cluster_sink(),
+            "prepare phase must not attach breaker sink before activation"
+        );
+        compiled1.activate_cluster(Some(&cluster_on));
+        assert!(pool1.has_cluster_sink());
+        assert!(cb1.has_cluster_sink());
+
+        // Reload with health & circuit_breaker toggles disabled: reuses pool/cb and detaches sinks only on activate.
+        let cluster_toggles_off = ClusterHandle::start(
+            &ClusterConfig {
+                enabled: true,
+                redis: redis_cfg(),
+                health: ClusterHealthConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+                circuit_breaker: ClusterToggle { enabled: false },
+                ..Default::default()
+            },
+            Arc::clone(&metrics),
+        )
+        .expect("cluster_toggles_off");
+
+        let (compiled2, _) = CompiledGateway::compile_with_carryover(
+            &cfg,
+            &metrics,
+            Some(&compiled1.reload_state),
+            Some(&cluster_toggles_off),
+        )
+        .expect("compile 2");
+        let b2 = &compiled2.endpoints[0].backends[0];
+        let pool2 = b2.health_pool.as_ref().expect("pool2");
+        let cb2 = b2.circuit_breaker.as_ref().expect("cb2");
+        assert!(Arc::ptr_eq(pool1, pool2), "health pool must be reused");
+        assert!(Arc::ptr_eq(cb1, cb2), "circuit breaker must be reused");
+        assert!(
+            pool2.has_cluster_sink() && cb2.has_cluster_sink(),
+            "prepare phase must not detach live sinks before activation"
+        );
+        compiled2.activate_cluster(Some(&cluster_toggles_off));
+        assert!(
+            !pool2.has_cluster_sink(),
+            "reused pool must detach sink when cluster.health.enabled is false"
+        );
+        assert!(
+            !cb2.has_cluster_sink(),
+            "reused breaker must detach sink when cluster.circuit_breaker.enabled is false"
+        );
+
+        // Reload with cluster re-enabled on a fresh handle: reuses pool/cb and re-attaches sinks on activate.
+        let cluster_on_2 = ClusterHandle::start(
+            &ClusterConfig {
+                enabled: true,
+                redis: redis_cfg(),
+                ..Default::default()
+            },
+            Arc::clone(&metrics),
+        )
+        .expect("cluster_on_2");
+        let (compiled3, _) = CompiledGateway::compile_with_carryover(
+            &cfg,
+            &metrics,
+            Some(&compiled2.reload_state),
+            Some(&cluster_on_2),
+        )
+        .expect("compile 3");
+        let b3 = &compiled3.endpoints[0].backends[0];
+        let pool3 = b3.health_pool.as_ref().expect("pool3");
+        let cb3 = b3.circuit_breaker.as_ref().expect("cb3");
+        assert!(Arc::ptr_eq(pool1, pool3));
+        assert!(Arc::ptr_eq(cb1, cb3));
+        compiled3.activate_cluster(Some(&cluster_on_2));
+        assert!(pool3.has_cluster_sink());
+        assert!(cb3.has_cluster_sink());
+
+        // Reload with cluster removed (None): reuses pool/cb and detaches sinks on activate.
+        let (compiled4, _) = CompiledGateway::compile_with_carryover(
+            &cfg,
+            &metrics,
+            Some(&compiled3.reload_state),
+            None,
+        )
+        .expect("compile 4");
+        let b4 = &compiled4.endpoints[0].backends[0];
+        let pool4 = b4.health_pool.as_ref().expect("pool4");
+        let cb4 = b4.circuit_breaker.as_ref().expect("cb4");
+        assert!(Arc::ptr_eq(pool1, pool4));
+        assert!(Arc::ptr_eq(cb1, cb4));
+        assert!(
+            pool4.has_cluster_sink() && cb4.has_cluster_sink(),
+            "prepare phase must not detach live sinks before activation"
+        );
+        compiled4.activate_cluster(None);
+        assert!(!pool4.has_cluster_sink());
+        assert!(!cb4.has_cluster_sink());
     }
 }

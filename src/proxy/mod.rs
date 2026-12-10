@@ -2,6 +2,7 @@ pub mod aggregate;
 pub mod client;
 pub mod passthrough;
 
+use crate::cluster::ClusterHandle;
 use crate::config::compiled::{
     validate_route_param, CompiledEndpoint, CompiledGateway, HeaderFilter, HostOverride,
     PoolConfigFingerprint,
@@ -16,6 +17,7 @@ use crate::middleware::compression::{ensure_vary_accept_encoding, CompiledCompre
 use crate::middleware::health::{
     spawn_dns_discovery_task, spawn_health_check_task, BackgroundTaskGuard,
 };
+use crate::middleware::rate_limit::EffectiveRateLimiter;
 use crate::proxy::aggregate::execute_aggregate;
 use crate::proxy::client::{
     is_forwarding_header, is_hop_by_hop_header, parse_connection_headers, UpstreamClient,
@@ -155,6 +157,7 @@ pub struct GatewayState {
     pub client: UpstreamClient,
     pub h2_client: UpstreamClient,
     pub metrics: Arc<Metrics>,
+    pub cluster: Option<Arc<ClusterHandle>>,
     pool_fingerprint: PoolConfigFingerprint,
     pool_bg_tasks: std::collections::HashMap<PoolBgTaskKey, Arc<BackgroundTaskGuard>>,
     swr_lifecycle: SwrLifecycle,
@@ -198,12 +201,45 @@ impl GatewayState {
         prev: Option<&GatewayState>,
         spawn_bg: bool,
     ) -> Result<Self, ConfigError> {
+        let active_cluster_cfg = cfg.cluster.as_ref().filter(|c| c.active());
+        let (cluster, cluster_reset, is_new_cluster) = if spawn_bg {
+            match active_cluster_cfg {
+                Some(new_cluster_cfg) => match prev.and_then(|p| p.cluster.as_ref()) {
+                    Some(prev_cluster) if prev_cluster.cfg == *new_cluster_cfg => {
+                        (Some(Arc::clone(prev_cluster)), false, false)
+                    }
+                    _ => {
+                        let handle = ClusterHandle::prepare(new_cluster_cfg, Arc::clone(&metrics))?;
+                        (Some(handle), prev.is_some(), true)
+                    }
+                },
+                None => (None, prev.is_some_and(|p| p.cluster.is_some()), false),
+            }
+        } else {
+            (None, false, false)
+        };
+
         let (compiled, mut resets) = CompiledGateway::compile_with_carryover(
             cfg,
             &metrics,
             prev.map(|p| &p.config.reload_state),
+            cluster.as_ref(),
         )?;
+        if cluster_reset {
+            resets.push("cluster".to_string());
+        }
         let router = Router::build(&compiled.endpoints)?;
+
+        // Point of no return: all fallible config/router steps have succeeded.
+        // Activate any newly prepared ClusterHandle and commit cluster sinks / registrations.
+        if is_new_cluster {
+            if let Some(handle) = &cluster {
+                handle.activate();
+            }
+        }
+        if spawn_bg {
+            compiled.activate_cluster(cluster.as_ref());
+        }
 
         let pool_fingerprint = PoolConfigFingerprint::from_server(&compiled.server);
         let (client, h2_client, default_pools_reused) = match prev {
@@ -314,6 +350,7 @@ impl GatewayState {
             client,
             h2_client,
             metrics,
+            cluster,
             pool_fingerprint,
             pool_bg_tasks,
             swr_lifecycle: SwrLifecycle::new(),
@@ -397,6 +434,9 @@ fn try_serve_operational(
     if state.config.server.metrics_enabled && path == "/__metrics" {
         let mut text = state.metrics.render_prometheus();
         append_host_health_metrics(state, &mut text);
+        if state.cluster.is_some() {
+            state.metrics.append_cluster_prometheus(&mut text);
+        }
         let resp = Response::builder()
             .status(StatusCode::OK)
             .header(
@@ -891,7 +931,14 @@ async fn dispatch_request(
         None => {
             // Apply global rate limit on unmatched routes to protect against 404 floods
             if let Some(rl) = &state.config.global_rate_limit {
-                if !rl.check(client_ip) {
+                let allowed = match rl {
+                    EffectiveRateLimiter::Local(l) => l.check(client_ip),
+                    EffectiveRateLimiter::Cluster(c) => match c.try_check_sync(client_ip) {
+                        Some(allowed) => allowed,
+                        None => Box::pin(c.check_exact(client_ip)).await,
+                    },
+                };
+                if !allowed {
                     state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
                     return (
                         error_json(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded"),
@@ -939,7 +986,14 @@ async fn dispatch_request(
 
     // 3. Effective rate limit (endpoint override, inherited global, or None if disabled)
     if let Some(rl) = &endpoint.rate_limit {
-        if !rl.check(client_ip) {
+        let allowed = match rl {
+            EffectiveRateLimiter::Local(l) => l.check(client_ip),
+            EffectiveRateLimiter::Cluster(c) => match c.try_check_sync(client_ip) {
+                Some(allowed) => allowed,
+                None => Box::pin(c.check_exact(client_ip)).await,
+            },
+        };
+        if !allowed {
             state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
             return (
                 error_json(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded"),
@@ -1306,7 +1360,15 @@ async fn dispatch_request(
             let mut stored_entry = None;
             if let (Some(cache), Some(key)) = (&endpoint.cache, cache_key) {
                 if status.is_success() && upstream_cacheable && is_response_cacheable(&headers) {
-                    stored_entry = cache.insert(key, status, headers.clone(), body.clone());
+                    if let Some(cluster_cache) = &endpoint.cluster_cache {
+                        stored_entry =
+                            cache.insert(key.clone(), status, headers.clone(), body.clone());
+                        if let Some(entry) = &stored_entry {
+                            cluster_cache.put_detached(&key, entry);
+                        }
+                    } else {
+                        stored_entry = cache.insert(key, status, headers.clone(), body.clone());
+                    }
                 }
             }
             if let Some(leader) = coalesce_leader.take() {
@@ -1430,13 +1492,88 @@ async fn resolve_cache_miss_or_stale(
 
         match cache.begin_coalesce(key) {
             CoalesceRole::Leader(leader) => {
-                if let CacheLookup::Fresh(cached) = cache.lookup(key) {
-                    leader.complete_cached(Arc::clone(&cached));
-                    state.metrics.inc_cache_hit();
-                    let resp =
-                        build_cached_response(endpoint, &parts.headers, is_head, &cached, "HIT")
-                            .await;
-                    return CacheMissResolution::Serve(resp);
+                match cache.lookup(key) {
+                    CacheLookup::Fresh(cached) => {
+                        leader.complete_cached(Arc::clone(&cached));
+                        state.metrics.inc_cache_hit();
+                        let resp = build_cached_response(
+                            endpoint,
+                            &parts.headers,
+                            is_head,
+                            &cached,
+                            "HIT",
+                        )
+                        .await;
+                        return CacheMissResolution::Serve(resp);
+                    }
+                    CacheLookup::Stale(stale) => {
+                        drop(leader);
+                        lookup = CacheLookup::Stale(stale);
+                        continue;
+                    }
+                    CacheLookup::Miss => {}
+                }
+                if let Some(cluster_cache) = &endpoint.cluster_cache {
+                    if let Some(l2) =
+                        tokio::time::timeout_at(endpoint_deadline, cluster_cache.get(key))
+                            .await
+                            .ok()
+                            .flatten()
+                    {
+                        let fresh_for = l2.fresh_for.min(cache.ttl());
+                        let stale_for = l2.stale_for.min(cache.stale_while_revalidate());
+                        if !fresh_for.is_zero() {
+                            let inserted = cache.insert_with_deadlines(
+                                key.to_string(),
+                                l2.status,
+                                l2.headers.clone(),
+                                l2.body.clone(),
+                                fresh_for,
+                                stale_for,
+                            );
+                            state.metrics.inc_cache_hit_l2();
+                            state.metrics.inc_cache_hit();
+                            let resp = if let Some(cached) = inserted {
+                                leader.complete_cached(Arc::clone(&cached));
+                                build_cached_response(
+                                    endpoint,
+                                    &parts.headers,
+                                    is_head,
+                                    &cached,
+                                    "HIT",
+                                )
+                                .await
+                            } else {
+                                leader.complete_uncacheable();
+                                build_l2_response(
+                                    endpoint,
+                                    &parts.headers,
+                                    is_head,
+                                    l2.status,
+                                    l2.headers,
+                                    l2.body,
+                                    "HIT",
+                                )
+                                .await
+                            };
+                            return CacheMissResolution::Serve(resp);
+                        } else if !stale_for.is_zero()
+                            && cache
+                                .insert_with_deadlines(
+                                    key.to_string(),
+                                    l2.status,
+                                    l2.headers,
+                                    l2.body,
+                                    Duration::ZERO,
+                                    stale_for,
+                                )
+                                .is_some()
+                        {
+                            drop(leader);
+                            lookup = cache.lookup(key);
+                            continue;
+                        }
+                    }
                 }
                 return CacheMissResolution::FetchAsLeader(leader);
             }
@@ -1607,7 +1744,13 @@ fn spawn_swr_background_refresh(
                 headers.append(k.clone(), v.clone());
             }
             if status.is_success() && upstream_cacheable && is_response_cacheable(&headers) {
-                if let Some(entry) = cache.insert(cache_key, status, headers, body) {
+                if let Some(cluster_cache) = &endpoint.cluster_cache {
+                    if let Some(entry) = cache.insert(cache_key.clone(), status, headers, body) {
+                        cluster_cache.put_detached(&cache_key, &entry);
+                        leader.complete_cached(entry);
+                        return;
+                    }
+                } else if let Some(entry) = cache.insert(cache_key, status, headers, body) {
                     leader.complete_cached(entry);
                     return;
                 }
@@ -1663,6 +1806,38 @@ async fn build_cached_response(
     };
     let mut resp = Response::new(resp_body);
     *resp.status_mut() = cached.status;
+    *resp.headers_mut() = resp_headers;
+    resp
+}
+
+async fn build_l2_response(
+    endpoint: &CompiledEndpoint,
+    req_headers: &HeaderMap,
+    is_head: bool,
+    status: StatusCode,
+    mut resp_headers: HeaderMap,
+    body: Bytes,
+    cache_status: &'static str,
+) -> Response<ProxyBody> {
+    resp_headers.insert(
+        HeaderName::from_static("x-axle-cache"),
+        HeaderValue::from_static(cache_status),
+    );
+    let out_bytes = maybe_compress_async(
+        endpoint.compression.as_ref(),
+        req_headers,
+        &mut resp_headers,
+        body,
+    )
+    .await;
+    let resp_body = if is_head {
+        resp_headers.insert(CONTENT_LENGTH, HeaderValue::from(out_bytes.len()));
+        full_body(Bytes::new())
+    } else {
+        full_body(out_bytes)
+    };
+    let mut resp = Response::new(resp_body);
+    *resp.status_mut() = status;
     *resp.headers_mut() = resp_headers;
     resp
 }
