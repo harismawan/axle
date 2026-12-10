@@ -2,11 +2,7 @@
 all-features = false
 
 [advisories]
-ignore = [
-    { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml unmaintained notice via serde_yaml; used only for local YAML config parsing at startup and SIGHUP reload" },
-    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile unmaintained notice; used only at startup and SIGHUP to read local PEM cert/key files" },
-    { id = "RUSTSEC-2026-0542", reason = "humantime unmaintained notice via humantime-serde; used only for config duration parsing" },
-]
+ignore = []
 
 [licenses]
 confidence-threshold = 0.8

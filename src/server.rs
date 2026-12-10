@@ -7,6 +7,8 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use parking_lot::Mutex;
+use rustls::pki_types::pem::{self, PemObject};
+use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer};
 use std::cell::Cell;
 use std::fs::File;
 use std::future::Future;
@@ -622,9 +624,16 @@ pub fn build_tls_acceptor(tls: &TlsConfig) -> std::io::Result<TlsAcceptor> {
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 
+    let pem_to_io = |e: pem::Error| match e {
+        pem::Error::Io(io_err) => io_err,
+        other => std::io::Error::new(std::io::ErrorKind::InvalidData, other.to_string()),
+    };
+
     let cert_file = File::open(&tls.cert_path)?;
     let mut cert_reader = BufReader::new(cert_file);
-    let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader).collect::<Result<_, _>>()?;
+    let certs: Vec<_> = CertificateDer::pem_reader_iter(&mut cert_reader)
+        .collect::<Result<_, _>>()
+        .map_err(pem_to_io)?;
     if certs.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -634,11 +643,12 @@ pub fn build_tls_acceptor(tls: &TlsConfig) -> std::io::Result<TlsAcceptor> {
 
     let key_file = File::open(&tls.key_path)?;
     let mut key_reader = BufReader::new(key_file);
-    let key = rustls_pemfile::private_key(&mut key_reader)?.ok_or_else(|| {
-        std::io::Error::new(
+    let key = PrivateKeyDer::from_pem_reader(&mut key_reader).map_err(|e| match e {
+        pem::Error::NoItemsFound => std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("no private key found in '{}'", tls.key_path),
-        )
+        ),
+        other => pem_to_io(other),
     })?;
 
     let mut server_cfg = match &tls.client_auth {
@@ -652,8 +662,8 @@ pub fn build_tls_acceptor(tls: &TlsConfig) -> std::io::Result<TlsAcceptor> {
             let mut ca_reader = BufReader::new(ca_file);
             let mut root_store = rustls::RootCertStore::empty();
             let mut added = 0usize;
-            for cert_res in rustls_pemfile::certs(&mut ca_reader) {
-                let cert = cert_res?;
+            for cert_res in CertificateDer::pem_reader_iter(&mut ca_reader) {
+                let cert = cert_res.map_err(pem_to_io)?;
                 root_store.add(cert).map_err(|e| {
                     std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
@@ -680,8 +690,9 @@ pub fn build_tls_acceptor(tls: &TlsConfig) -> std::io::Result<TlsAcceptor> {
                     )
                 })?;
                 let mut crl_reader = BufReader::new(crl_file);
-                let crls: Vec<_> =
-                    rustls_pemfile::crls(&mut crl_reader).collect::<Result<_, _>>()?;
+                let crls: Vec<_> = CertificateRevocationListDer::pem_reader_iter(&mut crl_reader)
+                    .collect::<Result<_, _>>()
+                    .map_err(pem_to_io)?;
                 if crls.is_empty() {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
