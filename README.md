@@ -28,6 +28,32 @@ High-performance, stateless, YAML-configured API Gateway built in Rust.
   - Opt-in Redis/Valkey **Cluster Mode** (`cluster`: exact or async-batched distributed rate limiting, shared L2 response and OAuth2 introspection caches, cross-pod circuit breaker and host health/outlier propagation, bounded timeouts with automatic local fallback)
   - Graceful shutdown with active connection draining (`SIGINT`/`SIGTERM`)
 
+## Installation
+
+### Prebuilt Binary (Linux & macOS)
+
+Install the latest release (automatically detects OS/arch and verifies SHA-256 checksums):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/harismawan/axle/main/install.sh | sh
+```
+
+Pin a specific version or install system-wide:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/harismawan/axle/v0.1.0/install.sh | sh -s -- --version v0.1.0
+# Or system-wide into /usr/local/bin:
+curl -fsSL https://raw.githubusercontent.com/harismawan/axle/v0.1.0/install.sh | sudo sh -s -- --version v0.1.0 --dir /usr/local/bin
+```
+
+Supported prebuilt targets: `x86_64-unknown-linux-musl` (static), `aarch64-unknown-linux-musl` (static), `aarch64-apple-darwin`, and `x86_64-apple-darwin`.
+
+### From Source
+
+```bash
+cargo build --release
+```
+
 ## Quick Start
 
 ### 1. Validate Configuration (`axle check`)
@@ -136,7 +162,7 @@ Releases are triggered automatically by pushing a semver tag (`vX.Y.Z` or `vX.Y.
    git push origin vX.Y.Z
    ```
 
-The `Release` workflow verifies the tag matches `Cargo.toml` and `CHANGELOG.md`, runs the full CI suite, builds native `linux/amd64` and `linux/arm64` images with provenance and SBOM attestations, publishes the merged manifest list (`X.Y.Z`, `X.Y`, `X`, `sha-<short>`, plus `latest` for non-prereleases) to `ghcr.io/harismawan/axle`, signs the index digest keyless with Cosign, and creates a GitHub Release using the matching `CHANGELOG.md` section.
+The `Release` workflow verifies the tag matches `Cargo.toml` and `CHANGELOG.md`, runs the full CI suite, builds prebuilt release binaries (`linux/x86_64` static musl, `linux/arm64` static musl, `macos/arm64`, `macos/x86_64`) with `checksums.txt`, builds native `linux/amd64` and `linux/arm64` container images with provenance and SBOM attestations, publishes the merged manifest list (`X.Y.Z`, `X.Y`, `X`, `sha-<short>`, plus `latest` for non-prereleases) to `ghcr.io/harismawan/axle`, signs the index digest keyless with Cosign, and creates a GitHub Release with the attached binaries and matching `CHANGELOG.md` section.
 
 > Note: When pushing the very first release to GHCR, GitHub may create the `ghcr.io/harismawan/axle` package with **private** visibility by default. Switch it to **public** once under Package Settings on GitHub so unauthenticated pulls work.
 
