@@ -34,14 +34,33 @@ impl<V> Deref for Ref<'_, V> {
 
 /// Lock-sharded concurrent hash map backed by `parking_lot::RwLock<HashMap<K, V>>`.
 ///
-/// Uses power-of-two cache-line-padded shards and an `AtomicUsize` length counter so
-/// `len()` / `is_empty()` are O(1) lock-free and hot-path reads acquire only a single
-/// shard's shared read lock.
+/// Uses power-of-two cache-line-padded shards and a cache-line-padded `AtomicUsize` length
+/// counter so `len()` / `is_empty()` are O(1) lock-free and hot-path reads acquire only a single
+/// shard's shared read lock without false sharing against writes to `len`.
 pub struct ShardedMap<K, V> {
     shards: Box<[Shard<K, V>]>,
     shift: u32,
     hasher: RandomState,
-    len: AtomicUsize,
+    len: CachePadded<AtomicUsize>,
+}
+
+/// Ensures `ShardedMap::len` stays synchronized with a shard's `HashMap::len` even if a user
+/// closure panics after mutating the shard (`parking_lot::RwLock` does not poison on panic).
+struct LenSyncGuard<'a, K, V> {
+    len: &'a AtomicUsize,
+    shard: parking_lot::RwLockWriteGuard<'a, HashMap<K, V>>,
+    before: usize,
+}
+
+impl<K, V> Drop for LenSyncGuard<'_, K, V> {
+    fn drop(&mut self) {
+        let after = self.shard.len();
+        if after > self.before {
+            self.len.fetch_add(after - self.before, Ordering::Relaxed);
+        } else if self.before > after {
+            self.len.fetch_sub(self.before - after, Ordering::Relaxed);
+        }
+    }
 }
 
 fn default_shard_count() -> usize {
@@ -83,7 +102,7 @@ where
             shards,
             shift,
             hasher: RandomState::new(),
-            len: AtomicUsize::new(0),
+            len: CachePadded(AtomicUsize::new(0)),
         }
     }
 
@@ -101,7 +120,7 @@ where
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.len.load(Ordering::Relaxed)
+        self.len.0.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -134,7 +153,7 @@ where
         let mut shard = self.shard_for(&key).write();
         let prev = shard.insert(key, value);
         if prev.is_none() {
-            self.len.fetch_add(1, Ordering::Relaxed);
+            self.len.0.fetch_add(1, Ordering::Relaxed);
         }
         prev
     }
@@ -147,7 +166,7 @@ where
         let mut shard = self.shard_for(key).write();
         let removed = shard.remove_entry(key);
         if removed.is_some() {
-            self.len.fetch_sub(1, Ordering::Relaxed);
+            self.len.0.fetch_sub(1, Ordering::Relaxed);
         }
         removed
     }
@@ -162,7 +181,7 @@ where
         if should_remove {
             let removed = shard.remove_entry(key);
             if removed.is_some() {
-                self.len.fetch_sub(1, Ordering::Relaxed);
+                self.len.0.fetch_sub(1, Ordering::Relaxed);
             }
             removed
         } else {
@@ -172,16 +191,14 @@ where
 
     /// Run `f` with an atomic mutable [`Entry`] for `key` while holding only that key's shard lock.
     pub fn with_entry<R>(&self, key: K, f: impl FnOnce(Entry<'_, K, V>) -> R) -> R {
-        let mut shard = self.shard_for(&key).write();
+        let shard = self.shard_for(&key).write();
         let before = shard.len();
-        let out = f(shard.entry(key));
-        let after = shard.len();
-        if after > before {
-            self.len.fetch_add(after - before, Ordering::Relaxed);
-        } else if before > after {
-            self.len.fetch_sub(before - after, Ordering::Relaxed);
-        }
-        out
+        let mut sync = LenSyncGuard {
+            len: &self.len.0,
+            shard,
+            before,
+        };
+        f(sync.shard.entry(key))
     }
 
     /// Insert `default()` if `key` is absent, then run `f` on `&V` while holding the shard lock.
@@ -200,13 +217,14 @@ where
     /// Retain only entries matching `f`, locking one shard at a time.
     pub fn retain(&self, mut f: impl FnMut(&K, &mut V) -> bool) {
         for shard in &self.shards {
-            let mut guard = shard.0.write();
+            let guard = shard.0.write();
             let before = guard.len();
-            guard.retain(|k, v| f(k, v));
-            let removed = before - guard.len();
-            if removed > 0 {
-                self.len.fetch_sub(removed, Ordering::Relaxed);
-            }
+            let mut sync = LenSyncGuard {
+                len: &self.len.0,
+                shard: guard,
+                before,
+            };
+            sync.shard.retain(|k, v| f(k, v));
         }
     }
 
@@ -267,5 +285,21 @@ mod tests {
             }
         });
         assert_eq!(map.len(), 49);
+    }
+
+    #[test]
+    fn len_stays_exact_when_with_entry_closure_panics() {
+        let map: ShardedMap<u32, u32> = ShardedMap::new();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            map.with_entry(7, |entry| {
+                entry.or_insert(42);
+                panic!("simulated panic after insert");
+            });
+        }));
+        assert!(res.is_err());
+        assert_eq!(map.len(), 1);
+        assert_eq!(*map.get(&7).unwrap(), 42);
+        assert_eq!(map.remove(&7), Some((7, 42)));
+        assert_eq!(map.len(), 0);
     }
 }

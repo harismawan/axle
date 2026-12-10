@@ -14,7 +14,6 @@ use rustls::{DigitallySignedStruct, SignatureScheme};
 use smallvec::SmallVec;
 use std::fmt;
 use std::fs::File;
-use std::io::BufReader;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Once};
@@ -296,8 +295,7 @@ pub fn build_custom_upstream_client(
                 "failed to open backend tls.ca_file '{ca_path}': {e}"
             ))
         })?;
-        let mut reader = BufReader::new(f);
-        let certs: Vec<_> = CertificateDer::pem_reader_iter(&mut reader)
+        let certs: Vec<_> = CertificateDer::pem_reader_iter(f)
             .collect::<Result<_, _>>()
             .map_err(|e| {
                 ConfigError::Compile(format!(
@@ -328,8 +326,7 @@ pub fn build_custom_upstream_client(
                     "failed to open backend tls.client_cert_file '{cert_path}': {e}"
                 ))
             })?;
-            let mut cert_reader = BufReader::new(cf);
-            let certs: Vec<_> = CertificateDer::pem_reader_iter(&mut cert_reader)
+            let certs: Vec<_> = CertificateDer::pem_reader_iter(cf)
                 .collect::<Result<_, _>>()
                 .map_err(|e| {
                     ConfigError::Compile(format!(
@@ -347,8 +344,7 @@ pub fn build_custom_upstream_client(
                     "failed to open backend tls.client_key_file '{key_path}': {e}"
                 ))
             })?;
-            let mut key_reader = BufReader::new(kf);
-            let key = PrivateKeyDer::from_pem_reader(&mut key_reader).map_err(|e| match e {
+            let key = PrivateKeyDer::from_pem_reader(kf).map_err(|e| match e {
                 pem::Error::NoItemsFound => ConfigError::Compile(format!(
                     "no private key found in backend tls.client_key_file '{key_path}'"
                 )),

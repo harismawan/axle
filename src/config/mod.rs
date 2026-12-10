@@ -1513,8 +1513,69 @@ impl GatewayConfig {
 
     pub fn from_yaml_str(raw: &str) -> Result<Self, ConfigError> {
         let interpolated = interpolate_env(raw);
-        let cfg: GatewayConfig = serde_saphyr::from_str(&interpolated)?;
+        let mut opts = serde_saphyr::Options::default();
+        // Never embed source snippets from the interpolated YAML into parse errors,
+        // as nearby lines may contain expanded secrets (${JWT_SECRET}, ${REDIS_PASSWORD}, etc.).
+        opts.with_snippet = false;
+        // Match YAML 1.2 (serde_yaml 0.9) so unquoted yes/no/on/off stay strings in Value fields.
+        opts.strict_booleans = true;
+        let cfg: GatewayConfig = serde_saphyr::from_str_with_options(&interpolated, opts)?;
         validate::validate_config(&cfg)?;
         Ok(cfg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn yaml_parse_error_does_not_leak_adjacent_secret() {
+        let secret = "super-secret-jwt-token-do-not-leak-9876543210";
+        let yaml = format!(
+            r#"
+version: 1
+endpoints:
+  - path: "/secure"
+    method: "GET"
+    auth:
+      jwt:
+        secret: "{secret}"
+        algorithm: "HS256"
+    timeout: "not-a-duration"
+    backends:
+      - hosts: ["http://127.0.0.1:8080"]
+        url_pattern: "/ok"
+"#
+        );
+        let err = GatewayConfig::from_yaml_str(&yaml).unwrap_err().to_string();
+        assert!(
+            !err.contains(secret),
+            "YAML parse error leaked adjacent secret: {err}"
+        );
+    }
+
+    #[test]
+    fn yaml_1_2_strict_booleans_preserve_yes_no_on_off_strings() {
+        let yaml = r#"
+version: 1
+endpoints:
+  - path: "/fallback"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:8080"]
+        url_pattern: "/ok"
+        fallback:
+          country: NO
+          status: on
+          confirm: yes
+          enabled: true
+"#;
+        let cfg = GatewayConfig::from_yaml_str(yaml).unwrap();
+        let fb = cfg.endpoints[0].backends[0].fallback.as_ref().unwrap();
+        assert_eq!(fb["country"], serde_json::json!("NO"));
+        assert_eq!(fb["status"], serde_json::json!("on"));
+        assert_eq!(fb["confirm"], serde_json::json!("yes"));
+        assert_eq!(fb["enabled"], serde_json::json!(true));
     }
 }

@@ -12,7 +12,6 @@ use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKey
 use std::cell::Cell;
 use std::fs::File;
 use std::future::Future;
-use std::io::BufReader;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
@@ -630,8 +629,7 @@ pub fn build_tls_acceptor(tls: &TlsConfig) -> std::io::Result<TlsAcceptor> {
     };
 
     let cert_file = File::open(&tls.cert_path)?;
-    let mut cert_reader = BufReader::new(cert_file);
-    let certs: Vec<_> = CertificateDer::pem_reader_iter(&mut cert_reader)
+    let certs: Vec<_> = CertificateDer::pem_reader_iter(cert_file)
         .collect::<Result<_, _>>()
         .map_err(pem_to_io)?;
     if certs.is_empty() {
@@ -642,8 +640,7 @@ pub fn build_tls_acceptor(tls: &TlsConfig) -> std::io::Result<TlsAcceptor> {
     }
 
     let key_file = File::open(&tls.key_path)?;
-    let mut key_reader = BufReader::new(key_file);
-    let key = PrivateKeyDer::from_pem_reader(&mut key_reader).map_err(|e| match e {
+    let key = PrivateKeyDer::from_pem_reader(key_file).map_err(|e| match e {
         pem::Error::NoItemsFound => std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("no private key found in '{}'", tls.key_path),
@@ -659,10 +656,9 @@ pub fn build_tls_acceptor(tls: &TlsConfig) -> std::io::Result<TlsAcceptor> {
                     format!("failed to open client_auth.ca_file '{}': {e}", ca.ca_file),
                 )
             })?;
-            let mut ca_reader = BufReader::new(ca_file);
             let mut root_store = rustls::RootCertStore::empty();
             let mut added = 0usize;
-            for cert_res in CertificateDer::pem_reader_iter(&mut ca_reader) {
+            for cert_res in CertificateDer::pem_reader_iter(ca_file) {
                 let cert = cert_res.map_err(pem_to_io)?;
                 root_store.add(cert).map_err(|e| {
                     std::io::Error::new(
@@ -689,8 +685,7 @@ pub fn build_tls_acceptor(tls: &TlsConfig) -> std::io::Result<TlsAcceptor> {
                         format!("failed to open client_auth.crl_file '{crl_path}': {e}"),
                     )
                 })?;
-                let mut crl_reader = BufReader::new(crl_file);
-                let crls: Vec<_> = CertificateRevocationListDer::pem_reader_iter(&mut crl_reader)
+                let crls: Vec<_> = CertificateRevocationListDer::pem_reader_iter(crl_file)
                     .collect::<Result<_, _>>()
                     .map_err(pem_to_io)?;
                 if crls.is_empty() {
@@ -1167,7 +1162,16 @@ async fn serve_listener_inner(
                             .1
                             .peer_certificates()
                             .and_then(|certs| certs.first())
-                            .and_then(|leaf| ClientCertIdentity::from_der(leaf.as_ref()))
+                            .and_then(|leaf| {
+                                let parsed = ClientCertIdentity::from_der(leaf.as_ref());
+                                if parsed.is_none() {
+                                    warn!(
+                                        peer = %peer_addr,
+                                        "failed to parse verified client leaf certificate DER for mTLS identity"
+                                    );
+                                }
+                                parsed
+                            })
                             .map(Arc::new);
                         serve_connection_bounded(
                             tls_stream,

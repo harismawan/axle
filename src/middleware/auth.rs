@@ -239,6 +239,27 @@ pub struct ClientCertIdentity {
 }
 
 impl ClientCertIdentity {
+    /// Format an X.509 `Name` (`RdnSequence`) in forward DER order with `", "` between RDNs
+    /// and `" + "` between multi-valued AVAs (preserving `x509-parser` output compatibility
+    /// for `auth.mtls.allowed_subjects` and `X-Client-Cert-Subject`).
+    fn format_subject_forward(name: &x509_cert::name::Name) -> String {
+        use std::fmt::Write as _;
+
+        let mut out = String::new();
+        for (i, rdn) in name.as_ref().iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            for (j, atv) in rdn.as_ref().iter().enumerate() {
+                if j > 0 {
+                    out.push_str(" + ");
+                }
+                let _ = write!(out, "{atv}");
+            }
+        }
+        out
+    }
+
     /// Parse a verified DER-encoded leaf X.509 certificate into a `ClientCertIdentity`.
     pub fn from_der(der: &[u8]) -> Option<Self> {
         use x509_cert::der::Decode;
@@ -246,7 +267,7 @@ impl ClientCertIdentity {
         use x509_cert::ext::pkix::SubjectAltName;
 
         let cert = x509_cert::Certificate::from_der(der).ok()?;
-        let subject = cert.tbs_certificate().subject().to_string();
+        let subject = Self::format_subject_forward(cert.tbs_certificate().subject());
         let mut sans = Vec::new();
         if let Ok(Some((_, san_ext))) = cert.tbs_certificate().get_extension::<SubjectAltName>() {
             for gn in &san_ext.0 {
@@ -1882,5 +1903,24 @@ mod tests {
             entry.expires_at >= before + cache_ttl && entry.expires_at <= after + cache_ttl,
             "entry expires_at must match configured cache_ttl ({cache_ttl:?})"
         );
+    }
+
+    #[test]
+    fn client_cert_identity_formats_multi_rdn_subject_in_forward_order() {
+        use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
+
+        let mut params = CertificateParams::new(vec!["svc-a.internal".to_string()]).unwrap();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CountryName, "US");
+        dn.push(DnType::OrganizationName, "Acme");
+        dn.push(DnType::CommonName, "svc-a");
+        params.distinguished_name = dn;
+        let key = KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+
+        let id = ClientCertIdentity::from_der(cert.der().as_ref()).expect("valid leaf cert");
+        // Forward DER order with ", " separator (compatible with x509-parser format)
+        assert_eq!(id.subject, "C=US, O=Acme, CN=svc-a");
+        assert_eq!(id.sans, vec!["svc-a.internal".to_string()]);
     }
 }

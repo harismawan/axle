@@ -19,7 +19,6 @@ pub fn parse_duration(input: &str) -> Result<Duration, String> {
     }
 
     let mut total = Duration::ZERO;
-    let mut parsed_any = false;
 
     while !s.is_empty() {
         let num_end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
@@ -43,20 +42,22 @@ pub fn parse_duration(input: &str) -> Result<Duration, String> {
         s = s[unit_end..].trim_start();
 
         let part = match unit {
-            "ns" | "nsec" | "nanosecond" | "nanoseconds" => Duration::from_nanos(value),
+            "ns" | "nsec" | "nanos" | "nanosecond" | "nanoseconds" => Duration::from_nanos(value),
             "us" | "usec" | "µs" | "μs" | "microsecond" | "microseconds" => {
                 Duration::from_micros(value)
             }
-            "ms" | "msec" | "millisecond" | "milliseconds" => Duration::from_millis(value),
+            "ms" | "msec" | "millis" | "millisecond" | "milliseconds" => {
+                Duration::from_millis(value)
+            }
             "s" | "sec" | "secs" | "second" | "seconds" => Duration::from_secs(value),
             "m" | "min" | "mins" | "minute" | "minutes" => {
                 checked_secs(value, SECS_PER_MINUTE, input)?
             }
             "h" | "hr" | "hrs" | "hour" | "hours" => checked_secs(value, SECS_PER_HOUR, input)?,
             "d" | "day" | "days" => checked_secs(value, SECS_PER_DAY, input)?,
-            "w" | "week" | "weeks" => checked_secs(value, SECS_PER_WEEK, input)?,
+            "w" | "wk" | "wks" | "week" | "weeks" => checked_secs(value, SECS_PER_WEEK, input)?,
             "M" | "month" | "months" => checked_secs(value, SECS_PER_MONTH, input)?,
-            "y" | "year" | "years" => checked_secs(value, SECS_PER_YEAR, input)?,
+            "y" | "yr" | "yrs" | "year" | "years" => checked_secs(value, SECS_PER_YEAR, input)?,
             _ => {
                 return Err(format!("invalid duration '{input}': unknown unit '{unit}'"));
             }
@@ -65,12 +66,8 @@ pub fn parse_duration(input: &str) -> Result<Duration, String> {
         total = total
             .checked_add(part)
             .ok_or_else(|| format!("invalid duration '{input}': duration overflow"))?;
-        parsed_any = true;
     }
 
-    if !parsed_any {
-        return Err(format!("invalid duration '{input}'"));
-    }
     Ok(total)
 }
 
