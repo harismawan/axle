@@ -6,7 +6,7 @@ use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper_rustls::{ConfigBuilderExt, FixedServerNameResolver, HttpsConnector};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
-use hyper_util::rt::TokioExecutor;
+use hyper_util::rt::{TokioExecutor, TokioTimer};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
@@ -176,6 +176,38 @@ pub fn build_upstream_client_h2c(cfg: &ServerConfig) -> UpstreamClient {
     build_upstream_client_inner(cfg, true)
 }
 
+fn apply_upstream_client_options(
+    cfg: &ServerConfig,
+    http: &mut HttpConnector,
+    builder: &mut hyper_util::client::legacy::Builder,
+    http2_only: bool,
+) {
+    http.set_nodelay(cfg.tcp_nodelay);
+    http.enforce_http(false);
+    http.set_connect_timeout(Some(cfg.connect_timeout.unwrap_or(cfg.timeout)));
+    if let Some(ka) = cfg.upstream_tcp_keepalive.filter(|d| !d.is_zero()) {
+        http.set_keepalive(Some(ka));
+    }
+
+    builder
+        .timer(TokioTimer::new())
+        .pool_timer(TokioTimer::new())
+        .pool_max_idle_per_host(cfg.pool_max_idle_per_host)
+        .pool_idle_timeout(cfg.pool_idle_timeout);
+    if let Some(h2_ka) = cfg
+        .upstream_http2_keep_alive_interval
+        .filter(|d| !d.is_zero())
+    {
+        builder
+            .http2_keep_alive_interval(h2_ka)
+            .http2_keep_alive_timeout(cfg.upstream_http2_keep_alive_timeout)
+            .http2_keep_alive_while_idle(true);
+    }
+    if http2_only {
+        builder.http2_only(true);
+    }
+}
+
 fn build_upstream_client_inner(cfg: &ServerConfig, http2_only: bool) -> UpstreamClient {
     #[allow(deprecated)]
     INIT_CRYPTO.call_once(|| {
@@ -183,9 +215,8 @@ fn build_upstream_client_inner(cfg: &ServerConfig, http2_only: bool) -> Upstream
     });
 
     let mut http = HttpConnector::new();
-    http.set_nodelay(cfg.tcp_nodelay);
-    http.enforce_http(false);
-    http.set_connect_timeout(Some(cfg.timeout));
+    let mut builder = Client::builder(TokioExecutor::new());
+    apply_upstream_client_options(cfg, &mut http, &mut builder, http2_only);
 
     let https = hyper_rustls::HttpsConnectorBuilder::new()
         .with_webpki_roots()
@@ -194,13 +225,6 @@ fn build_upstream_client_inner(cfg: &ServerConfig, http2_only: bool) -> Upstream
         .enable_http2()
         .wrap_connector(http);
 
-    let mut builder = Client::builder(TokioExecutor::new());
-    builder
-        .pool_max_idle_per_host(cfg.pool_max_idle_per_host)
-        .pool_idle_timeout(cfg.pool_idle_timeout);
-    if http2_only {
-        builder.http2_only(true);
-    }
     builder.build(https)
 }
 
@@ -343,9 +367,8 @@ pub fn build_custom_upstream_client(
     };
 
     let mut http = HttpConnector::new();
-    http.set_nodelay(cfg.tcp_nodelay);
-    http.enforce_http(false);
-    http.set_connect_timeout(Some(cfg.timeout));
+    let mut builder = Client::builder(TokioExecutor::new());
+    apply_upstream_client_options(cfg, &mut http, &mut builder, http2_only);
 
     let connector_builder = hyper_rustls::HttpsConnectorBuilder::new()
         .with_tls_config(client_tls_cfg)
@@ -364,13 +387,6 @@ pub fn build_custom_upstream_client(
         .enable_http2()
         .wrap_connector(http);
 
-    let mut builder = Client::builder(TokioExecutor::new());
-    builder
-        .pool_max_idle_per_host(cfg.pool_max_idle_per_host)
-        .pool_idle_timeout(cfg.pool_idle_timeout);
-    if http2_only {
-        builder.http2_only(true);
-    }
     Ok(builder.build(https))
 }
 

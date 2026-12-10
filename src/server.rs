@@ -1016,6 +1016,16 @@ pub async fn serve_admin_with_listener(
     .await
 }
 
+/// RAII guard decrementing `axle_active_connections` when a public TCP connection closes.
+struct ActiveConnMetricGuard(Arc<crate::metrics::Metrics>);
+
+impl Drop for ActiveConnMetricGuard {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.dec_active_connection();
+    }
+}
+
 async fn serve_listener_inner(
     listener: TcpListener,
     state_holder: Arc<ArcSwap<GatewayState>>,
@@ -1052,6 +1062,9 @@ async fn serve_listener_inner(
         // Enforce server.max_connections before accepting new sockets
         let permit = tokio::select! {
             _ = &mut shutdown => {
+                if matches!(mode, ListenerMode::Public { .. }) {
+                    state_holder.load().metrics.set_draining();
+                }
                 info!("shutdown signal received, draining connections...");
                 let _ = shutdown_tx.send(true);
                 break;
@@ -1067,6 +1080,9 @@ async fn serve_listener_inner(
         tokio::select! {
             _ = &mut shutdown => {
                 drop(permit);
+                if matches!(mode, ListenerMode::Public { .. }) {
+                    state_holder.load().metrics.set_draining();
+                }
                 info!("shutdown signal received, draining connections...");
                 let _ = shutdown_tx.send(true);
                 break;
@@ -1086,6 +1102,9 @@ async fn serve_listener_inner(
                         );
                         tokio::select! {
                             _ = &mut shutdown => {
+                                if matches!(mode, ListenerMode::Public { .. }) {
+                                    state_holder.load().metrics.set_draining();
+                                }
                                 info!("shutdown signal received during accept backoff, draining...");
                                 let _ = shutdown_tx.send(true);
                                 break;
@@ -1104,9 +1123,17 @@ async fn serve_listener_inner(
                 let holder = Arc::clone(&state_holder);
                 let conn_shutdown = shutdown_rx.clone();
                 let acceptor = tls_holder.load_full();
+                let conn_metric_guard = if matches!(mode, ListenerMode::Public { .. }) {
+                    let m = Arc::clone(&holder.load().metrics);
+                    m.inc_active_connection();
+                    Some(ActiveConnMetricGuard(m))
+                } else {
+                    None
+                };
 
                 active_tasks.spawn(async move {
                     let _permit = permit;
+                    let _conn_metric_guard = conn_metric_guard;
                     if let Some(tls) = acceptor.as_ref() {
                         let tls_stream = match tokio::time::timeout(
                             tls_handshake_timeout,

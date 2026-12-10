@@ -110,7 +110,7 @@ spec:
             failureThreshold: 10
           readinessProbe:
             httpGet:
-              path: /__health
+              path: /__ready
               port: admin
             periodSeconds: 5
             timeoutSeconds: 2

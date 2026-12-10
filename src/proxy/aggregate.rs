@@ -58,6 +58,7 @@ pub async fn execute_aggregate(
     metrics: &Metrics,
     endpoint: &CompiledEndpoint,
     req_method: &Method,
+    req_path: &str,
     req_headers: &HeaderMap,
     req_authority: Option<&http::uri::Authority>,
     forwarding_headers: &[(HeaderName, HeaderValue)],
@@ -86,6 +87,7 @@ pub async fn execute_aggregate(
                 endpoint,
                 backend,
                 req_method,
+                req_path,
                 req_headers,
                 req_authority,
                 forwarding_headers,
@@ -136,6 +138,7 @@ pub async fn execute_aggregate(
             endpoint,
             backend,
             req_method,
+            req_path,
             req_headers,
             req_authority,
             forwarding_headers,
@@ -201,6 +204,7 @@ pub async fn execute_aggregate(
             endpoint,
             b0,
             req_method,
+            req_path,
             req_headers,
             req_authority,
             forwarding_headers,
@@ -218,6 +222,7 @@ pub async fn execute_aggregate(
             endpoint,
             b1,
             req_method,
+            req_path,
             req_headers,
             req_authority,
             forwarding_headers,
@@ -307,6 +312,7 @@ pub async fn execute_aggregate(
                 endpoint,
                 backend,
                 req_method,
+                req_path,
                 req_headers,
                 req_authority,
                 forwarding_headers,
@@ -412,6 +418,7 @@ async fn call_and_transform_backend(
     endpoint: &CompiledEndpoint,
     backend: &CompiledBackend,
     req_method: &Method,
+    req_path: &str,
     req_headers: &HeaderMap,
     req_authority: Option<&http::uri::Authority>,
     forwarding_headers: &[(HeaderName, HeaderValue)],
@@ -429,6 +436,7 @@ async fn call_and_transform_backend(
         endpoint,
         backend,
         req_method,
+        req_path,
         req_headers,
         req_authority,
         forwarding_headers,
@@ -463,6 +471,7 @@ async fn call_backend_raw(
     endpoint: &CompiledEndpoint,
     backend: &CompiledBackend,
     req_method: &Method,
+    req_path: &str,
     req_headers: &HeaderMap,
     req_authority: Option<&http::uri::Authority>,
     forwarding_headers: &[(HeaderName, HeaderValue)],
@@ -527,33 +536,23 @@ async fn call_backend_raw(
     let claim_headers = endpoint.claim_header_names();
 
     let mut last_err = None;
+    let mut prev_host_slot = None;
+    if backend.retries > 0 {
+        if let Some(rb) = &backend.retry_budget {
+            rb.record_request();
+        }
+    }
 
     for attempt in 0..max_attempts {
-        if attempt > 0 {
-            let now = tokio::time::Instant::now();
-            if now >= endpoint_deadline {
-                break;
-            }
-            if !backend.retry_backoff.is_zero() {
-                let shift = (attempt - 1).min(5);
-                let delay = backend.retry_backoff.saturating_mul(1u32 << shift);
-                if now + delay >= endpoint_deadline {
-                    break;
-                }
-                metrics.backend_retries.fetch_add(1, Ordering::Relaxed);
-                tokio::time::sleep(delay).await;
-            } else {
-                metrics.backend_retries.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-
         let attempt_deadline = if need_inner_timeout {
             let attempt_start = tokio::time::Instant::now();
             if attempt_start >= endpoint_deadline {
-                last_err = Some(BackendCallError {
-                    status: StatusCode::GATEWAY_TIMEOUT,
-                    message: "upstream request timed out".into(),
-                });
+                if last_err.is_none() {
+                    last_err = Some(BackendCallError {
+                        status: StatusCode::GATEWAY_TIMEOUT,
+                        message: "upstream request timed out".into(),
+                    });
+                }
                 break;
             }
             (attempt_start + backend.timeout).min(endpoint_deadline)
@@ -561,8 +560,15 @@ async fn call_backend_raw(
             endpoint_deadline
         };
 
-        let (target_uri, host_slot) = backend
-            .resolve_uri_with_slot(start_host_idx, attempt, params, filtered_query)
+        let (target_uri, host_slot, host_in_flight) = backend
+            .resolve_uri_with_slot(
+                start_host_idx,
+                attempt,
+                req_path,
+                params,
+                filtered_query,
+                prev_host_slot.as_deref(),
+            )
             .map_err(|e| match e {
                 ResolveUriError::NoAvailableHosts => BackendCallError {
                     status: StatusCode::SERVICE_UNAVAILABLE,
@@ -592,6 +598,7 @@ async fn call_backend_raw(
                     && lower != "accept-encoding"
                     && !conn_nominated.iter().any(|h| h == name)
                     && endpoint.input_headers.allows(name)
+                    && !backend.removes_request_header(name)
                 {
                     out_hdrs.append(name.clone(), value.clone());
                 }
@@ -708,7 +715,31 @@ async fn call_backend_raw(
                 metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
                 backend.record_passive_outcome(host_slot.as_deref(), true);
                 last_err = Some(BackendCallError { status, message });
-                continue;
+                drop(host_in_flight);
+                if attempt + 1 < max_attempts {
+                    if let Some(delay) = crate::proxy::retry_delay_within_deadline(
+                        backend.retry_backoff,
+                        attempt + 1,
+                        endpoint_deadline,
+                    ) {
+                        if backend
+                            .retry_budget
+                            .as_ref()
+                            .is_none_or(|rb| rb.try_acquire_retry())
+                        {
+                            prev_host_slot = host_slot;
+                            metrics.backend_retries.fetch_add(1, Ordering::Relaxed);
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+                            continue;
+                        }
+                        metrics
+                            .retry_budget_exhausted
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                break;
             }
         };
 
@@ -717,7 +748,73 @@ async fn call_backend_raw(
             span.record("http.response.status_code", status.as_u16() as i64);
         }
 
+        if backend.should_retry_status(status) {
+            if let Some(span) = &attempt_span {
+                span.record(
+                    "outcome",
+                    if status.is_server_error() {
+                        "server_error"
+                    } else {
+                        "client_error"
+                    },
+                );
+            }
+            backend
+                .metrics
+                .record(call_start.elapsed().as_micros() as u64);
+            if status.is_server_error() {
+                metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+                backend.record_passive_outcome(host_slot.as_deref(), true);
+            } else {
+                backend.record_passive_outcome(host_slot.as_deref(), false);
+            }
+            let err_status = if status.is_server_error() {
+                StatusCode::BAD_GATEWAY
+            } else {
+                status
+            };
+            let call_err = BackendCallError {
+                status: err_status,
+                message: format!("upstream returned status {}", status.as_u16()),
+            };
+            if attempt + 1 < max_attempts {
+                if let Some(delay) = crate::proxy::retry_delay_within_deadline(
+                    backend.retry_backoff,
+                    attempt + 1,
+                    endpoint_deadline,
+                ) {
+                    if backend
+                        .retry_budget
+                        .as_ref()
+                        .is_none_or(|rb| rb.try_acquire_retry())
+                    {
+                        last_err = Some(call_err);
+                        drop(host_in_flight);
+                        drop(resp);
+                        prev_host_slot = host_slot;
+                        metrics.backend_retries.fetch_add(1, Ordering::Relaxed);
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        continue;
+                    }
+                    metrics
+                        .retry_budget_exhausted
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            if !status.is_server_error() {
+                if let Some(permit) = cb_permit.take() {
+                    permit.record_success();
+                }
+                return Err(call_err);
+            }
+            last_err = Some(call_err);
+            break;
+        }
+
         if status.is_server_error() {
+            // Non-retryable 5xx (e.g. 501 Not Implemented / 505 or excluded by retry_on_status)
             if let Some(span) = &attempt_span {
                 span.record("outcome", "server_error");
             }
@@ -726,14 +823,14 @@ async fn call_backend_raw(
                 .record(call_start.elapsed().as_micros() as u64);
             metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
             backend.record_passive_outcome(host_slot.as_deref(), true);
-            last_err = Some(BackendCallError {
+            if let Some(permit) = cb_permit.take() {
+                permit.record_failure();
+            }
+            return Err(BackendCallError {
                 status: StatusCode::BAD_GATEWAY,
                 message: format!("upstream returned status {}", status.as_u16()),
             });
-            continue;
         }
-
-        backend.record_passive_outcome(host_slot.as_deref(), false);
 
         if !status.is_success() {
             if let Some(span) = &attempt_span {
@@ -742,6 +839,7 @@ async fn call_backend_raw(
             backend
                 .metrics
                 .record(call_start.elapsed().as_micros() as u64);
+            backend.record_passive_outcome(host_slot.as_deref(), false);
             if let Some(permit) = cb_permit.take() {
                 permit.record_success();
             }
@@ -769,6 +867,7 @@ async fn call_backend_raw(
             Ok(Ok(b)) => Ok(b),
             Ok(Err(BodyReadError::TooLarge)) => {
                 // Local max_body_bytes limit is not an upstream outage: do not retry or trip breaker.
+                backend.record_passive_outcome(host_slot.as_deref(), false);
                 if let Some(permit) = cb_permit.take() {
                     permit.disarm_non_failure();
                 }
@@ -806,11 +905,37 @@ async fn call_backend_raw(
                     .metrics
                     .record(call_start.elapsed().as_micros() as u64);
                 metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+                backend.record_passive_outcome(host_slot.as_deref(), true);
                 last_err = Some(err);
-                continue;
+                drop(host_in_flight);
+                if attempt + 1 < max_attempts {
+                    if let Some(delay) = crate::proxy::retry_delay_within_deadline(
+                        backend.retry_backoff,
+                        attempt + 1,
+                        endpoint_deadline,
+                    ) {
+                        if backend
+                            .retry_budget
+                            .as_ref()
+                            .is_none_or(|rb| rb.try_acquire_retry())
+                        {
+                            prev_host_slot = host_slot;
+                            metrics.backend_retries.fetch_add(1, Ordering::Relaxed);
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+                            continue;
+                        }
+                        metrics
+                            .retry_budget_exhausted
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                break;
             }
         };
 
+        backend.record_passive_outcome(host_slot.as_deref(), false);
         if let Some(permit) = cb_permit.take() {
             permit.record_success();
         }
@@ -818,7 +943,14 @@ async fn call_backend_raw(
     }
 
     if let Some(permit) = cb_permit.take() {
-        permit.record_failure();
+        if last_err
+            .as_ref()
+            .is_some_and(|e| !e.status.is_server_error())
+        {
+            permit.record_success();
+        } else {
+            permit.record_failure();
+        }
     }
 
     Err(last_err.unwrap_or_else(|| BackendCallError {

@@ -1,6 +1,6 @@
 use super::{
     AuthConfig, ClientAuthMode, ClusterConfig, ConfigError, CorsConfig, GatewayConfig,
-    OutputEncoding, RateLimitConfig,
+    OutputEncoding, RateLimitConfig, RateLimitStrategy,
 };
 use http::header::{HeaderName, HeaderValue};
 use http::{Method, Uri};
@@ -52,6 +52,16 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
 
     if cfg.server.timeout.is_zero() {
         errors.push("server.timeout must be greater than 0".into());
+    }
+
+    if let Some(ct) = cfg.server.connect_timeout {
+        if ct.is_zero() {
+            errors.push("server.connect_timeout must be greater than 0".into());
+        }
+    }
+
+    if cfg.server.upstream_http2_keep_alive_timeout.is_zero() {
+        errors.push("server.upstream_http2_keep_alive_timeout must be greater than 0".into());
     }
 
     if cfg.server.max_body_bytes == 0 {
@@ -217,12 +227,48 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         }
     }
 
+    for (k, v) in &cfg.request_headers {
+        if HeaderName::from_bytes(k.as_bytes()).is_err() {
+            errors.push(format!("request_headers: invalid header name '{k}'"));
+        }
+        if HeaderValue::from_str(v).is_err() {
+            errors.push(format!("request_headers: invalid header value for '{k}'"));
+        }
+    }
+
+    for hdr in &cfg.remove_request_headers {
+        if HeaderName::from_bytes(hdr.as_bytes()).is_err() {
+            errors.push(format!(
+                "remove_request_headers: invalid header name '{hdr}'"
+            ));
+        }
+    }
+
     for (k, v) in &cfg.response_headers {
         if HeaderName::from_bytes(k.as_bytes()).is_err() {
             errors.push(format!("response_headers: invalid header name '{k}'"));
         }
         if HeaderValue::from_str(v).is_err() {
             errors.push(format!("response_headers: invalid header value for '{k}'"));
+        }
+    }
+
+    for (k, v) in &cfg.set_response_headers {
+        if HeaderName::from_bytes(k.as_bytes()).is_err() {
+            errors.push(format!("set_response_headers: invalid header name '{k}'"));
+        }
+        if HeaderValue::from_str(v).is_err() {
+            errors.push(format!(
+                "set_response_headers: invalid header value for '{k}'"
+            ));
+        }
+    }
+
+    for hdr in &cfg.remove_response_headers {
+        if HeaderName::from_bytes(hdr.as_bytes()).is_err() {
+            errors.push(format!(
+                "remove_response_headers: invalid header name '{hdr}'"
+            ));
         }
     }
 
@@ -301,6 +347,40 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
             validate_rate_limit(&format!("{prefix}.rate_limit"), rl, &mut errors);
         }
 
+        // Validate effective rate_limit identity strategy against effective auth
+        {
+            let effective_rl = match &ep.rate_limit {
+                Some(rl) if rl.disabled => None,
+                Some(rl) => Some(rl),
+                None => cfg.rate_limit.as_ref().filter(|rl| !rl.disabled),
+            };
+            let effective_auth = match &ep.auth {
+                Some(a) if a.disabled => None,
+                Some(a) => Some(a),
+                None => cfg.auth.as_ref().filter(|a| !a.disabled),
+            };
+            if let Some(rl) = effective_rl {
+                match rl.strategy {
+                    RateLimitStrategy::ApiKey
+                        if effective_auth.is_none_or(|a| a.api_key.is_none()) =>
+                    {
+                        errors.push(format!(
+                            "{prefix}: rate_limit strategy 'api_key' requires effective 'api_key' authentication (endpoint or global)"
+                        ));
+                    }
+                    RateLimitStrategy::JwtClaim
+                        if effective_auth
+                            .is_none_or(|a| a.jwt.is_none() && a.introspection.is_none()) =>
+                    {
+                        errors.push(format!(
+                            "{prefix}: rate_limit strategy 'jwt_claim' requires effective 'jwt' or 'introspection' authentication (endpoint or global)"
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         if let Some(auth) = &ep.auth {
             validate_auth(
                 &format!("{prefix}.auth"),
@@ -360,6 +440,27 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
             }
         }
 
+        for (k, v) in &ep.request_headers {
+            if HeaderName::from_bytes(k.as_bytes()).is_err() {
+                errors.push(format!(
+                    "{prefix}.request_headers: invalid header name '{k}'"
+                ));
+            }
+            if HeaderValue::from_str(v).is_err() {
+                errors.push(format!(
+                    "{prefix}.request_headers: invalid header value for '{k}'"
+                ));
+            }
+        }
+
+        for hdr in &ep.remove_request_headers {
+            if HeaderName::from_bytes(hdr.as_bytes()).is_err() {
+                errors.push(format!(
+                    "{prefix}.remove_request_headers: invalid header name '{hdr}'"
+                ));
+            }
+        }
+
         for (k, v) in &ep.response_headers {
             if HeaderName::from_bytes(k.as_bytes()).is_err() {
                 errors.push(format!(
@@ -369,6 +470,27 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
             if HeaderValue::from_str(v).is_err() {
                 errors.push(format!(
                     "{prefix}.response_headers: invalid header value for '{k}'"
+                ));
+            }
+        }
+
+        for (k, v) in &ep.set_response_headers {
+            if HeaderName::from_bytes(k.as_bytes()).is_err() {
+                errors.push(format!(
+                    "{prefix}.set_response_headers: invalid header name '{k}'"
+                ));
+            }
+            if HeaderValue::from_str(v).is_err() {
+                errors.push(format!(
+                    "{prefix}.set_response_headers: invalid header value for '{k}'"
+                ));
+            }
+        }
+
+        for hdr in &ep.remove_response_headers {
+            if HeaderName::from_bytes(hdr.as_bytes()).is_err() {
+                errors.push(format!(
+                    "{prefix}.remove_response_headers: invalid header name '{hdr}'"
                 ));
             }
         }
@@ -439,7 +561,8 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
                 }
             }
 
-            for host in &backend.hosts {
+            for (h_idx, entry) in backend.hosts.iter().enumerate() {
+                let host = entry.url();
                 if !host.starts_with("http://") && !host.starts_with("https://") {
                     errors.push(format!(
                         "{b_prefix}: host '{host}' must start with http:// or https://"
@@ -447,20 +570,40 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
                 } else if host.parse::<Uri>().is_err() {
                     errors.push(format!("{b_prefix}: host '{host}' is not a valid URI"));
                 }
+                if entry.weight() == 0 {
+                    errors.push(format!("{b_prefix}.hosts[{h_idx}].weight must be >= 1"));
+                }
             }
 
-            if !backend.url_pattern.starts_with('/') {
-                errors.push(format!(
-                    "{b_prefix}: url_pattern '{}' must start with '/'",
-                    backend.url_pattern
-                ));
-            }
-
-            for param in extract_url_pattern_params(&backend.url_pattern) {
-                if param.is_empty() || !route_params.contains(&param) {
+            if let Some(url_pattern) = &backend.url_pattern {
+                if !url_pattern.starts_with('/') {
                     errors.push(format!(
-                        "{b_prefix}: url_pattern '{}' references undeclared route parameter '{{{param}}}' (not in route '{}')",
-                        backend.url_pattern, ep.path
+                        "{b_prefix}: url_pattern '{url_pattern}' must start with '/'"
+                    ));
+                }
+
+                for param in extract_url_pattern_params(url_pattern) {
+                    if param.is_empty() || !route_params.contains(&param) {
+                        errors.push(format!(
+                            "{b_prefix}: url_pattern '{url_pattern}' references undeclared route parameter '{{{param}}}' (not in route '{}')",
+                            ep.path
+                        ));
+                    }
+                }
+            }
+
+            if let Some(sp) = &backend.strip_prefix {
+                if !is_valid_path_prefix(sp) {
+                    errors.push(format!(
+                        "{b_prefix}.strip_prefix '{sp}' must start with '/' and must not contain '?', '#', or whitespace"
+                    ));
+                }
+            }
+
+            if let Some(ap) = &backend.add_prefix {
+                if !is_valid_path_prefix(ap) {
+                    errors.push(format!(
+                        "{b_prefix}.add_prefix '{ap}' must start with '/' and must not contain '?', '#', or whitespace"
                     ));
                 }
             }
@@ -527,6 +670,14 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
                 }
             }
 
+            for hdr in &backend.remove_request_headers {
+                if HeaderName::from_bytes(hdr.as_bytes()).is_err() {
+                    errors.push(format!(
+                        "{b_prefix}.remove_request_headers: invalid header name '{hdr}'"
+                    ));
+                }
+            }
+
             if let Some(cb) = &backend.circuit_breaker {
                 if cb.max_errors == 0 {
                     errors.push(format!(
@@ -535,6 +686,22 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
                 }
                 if cb.timeout.is_zero() {
                     errors.push(format!("{b_prefix}.circuit_breaker.timeout must be > 0"));
+                }
+            }
+
+            for (i, &code) in backend.retry_on_status.iter().enumerate() {
+                if !(100..=599).contains(&code) {
+                    errors.push(format!(
+                        "{b_prefix}.retry_on_status[{i}] ({code}) must be between 100 and 599"
+                    ));
+                }
+            }
+
+            if let Some(rb) = &backend.retry_budget {
+                if !rb.ratio.is_finite() || rb.ratio <= 0.0 || rb.ratio > 1.0 {
+                    errors.push(format!(
+                        "{b_prefix}.retry_budget.ratio must be a finite number in (0.0, 1.0]"
+                    ));
                 }
             }
 
@@ -655,6 +822,13 @@ fn is_valid_field_path(path: &str) -> bool {
     !path.is_empty() && path.split('.').all(|seg| !seg.is_empty())
 }
 
+fn is_valid_path_prefix(prefix: &str) -> bool {
+    prefix.starts_with('/')
+        && !prefix.contains('?')
+        && !prefix.contains('#')
+        && !prefix.bytes().any(|b| b <= 0x20 || b == 0x7f)
+}
+
 /// Extract declared parameter names from a route path (supports `{name}` and `{*wildcard}`).
 fn extract_route_params(path: &str) -> HashSet<String> {
     let mut params = HashSet::new();
@@ -771,6 +945,36 @@ fn validate_rate_limit(prefix: &str, rl: &RateLimitConfig, errors: &mut Vec<Stri
     }
     if rl.overflow_multiplier == 0 {
         errors.push(format!("{prefix}.overflow_multiplier must be >= 1"));
+    }
+    match rl.strategy {
+        RateLimitStrategy::Header => match rl.header.as_deref().map(str::trim) {
+            Some(h) if !h.is_empty() => {
+                if HeaderName::from_bytes(h.as_bytes()).is_err() {
+                    errors.push(format!(
+                        "{prefix}.header '{h}' is not a valid HTTP header name"
+                    ));
+                }
+            }
+            _ => {
+                errors.push(format!(
+                    "{prefix}.header must be set when strategy is 'header'"
+                ));
+            }
+        },
+        RateLimitStrategy::JwtClaim => match rl.claim.as_deref().map(str::trim) {
+            Some(c) if is_valid_field_path(c) => {}
+            Some(c) => {
+                errors.push(format!(
+                    "{prefix}.claim '{c}' is not a valid dot-separated claim path"
+                ));
+            }
+            None => {
+                errors.push(format!(
+                    "{prefix}.claim must be set when strategy is 'jwt_claim'"
+                ));
+            }
+        },
+        _ => {}
     }
 }
 
@@ -1088,6 +1292,211 @@ endpoints:
             .unwrap_err()
             .to_string();
         assert!(err.contains("identical to server.listen"), "got: {err}");
+    }
+
+    #[test]
+    fn debug_formatting_redacts_secrets_and_validates_retry_and_connect_timeout() {
+        let yaml = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+  connect_timeout: "1s"
+  upstream_tcp_keepalive: "30s"
+  upstream_http2_keep_alive_interval: "15s"
+  upstream_http2_keep_alive_timeout: "5s"
+tracing:
+  enabled: false
+  headers:
+    Authorization: "Bearer super-secret-otlp-token"
+auth:
+  api_key:
+    keys: ["super-secret-api-key-1"]
+  jwt:
+    secret: "super-secret-jwt-hmac-key-0123456789"
+    algorithm: "HS256"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+        retry_on_status: [429, 502, 503, 504]
+        retry_budget:
+          ratio: 0.25
+          min_retries_per_sec: 5
+"#;
+        let cfg = GatewayConfig::from_yaml_str(yaml).unwrap();
+        let dbg = format!("{cfg:?}");
+        assert!(
+            !dbg.contains("super-secret-api-key-1"),
+            "leaked api_key: {dbg}"
+        );
+        assert!(
+            !dbg.contains("super-secret-jwt-hmac-key"),
+            "leaked jwt secret: {dbg}"
+        );
+        assert!(
+            !dbg.contains("super-secret-otlp-token"),
+            "leaked tracing header: {dbg}"
+        );
+
+        let bad_yaml = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+  connect_timeout: "0s"
+endpoints:
+  - path: "/a"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        url_pattern: "/a"
+        retry_on_status: [999]
+        retry_budget:
+          ratio: 1.5
+"#;
+        let err = GatewayConfig::from_yaml_str(bad_yaml)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("server.connect_timeout"), "got: {err}");
+        assert!(err.contains("retry_on_status"), "got: {err}");
+        assert!(err.contains("retry_budget.ratio"), "got: {err}");
+    }
+
+    #[test]
+    fn validates_path_and_header_manipulation_fields() {
+        let ok_yaml = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+request_headers:
+  X-Gateway-Env: "prod"
+remove_request_headers: ["Cookie"]
+set_response_headers:
+  X-Frame-Options: "DENY"
+remove_response_headers: ["Server", "X-Powered-By"]
+endpoints:
+  - path: "/api/v1/{*rest}"
+    method: "ANY"
+    output_encoding: "no-op"
+    input_headers: ["*"]
+    request_headers:
+      X-Service: "users"
+    remove_request_headers: ["X-Debug"]
+    set_response_headers:
+      Cache-Control: "no-store"
+    remove_response_headers: ["X-Internal"]
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        strip_prefix: "/api/v1"
+        add_prefix: "/internal/v2"
+        remove_request_headers: ["X-Secret"]
+"#;
+        assert!(GatewayConfig::from_yaml_str(ok_yaml).is_ok());
+
+        let bad_yaml = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+remove_request_headers: ["bad header"]
+remove_response_headers: ["bad resp"]
+endpoints:
+  - path: "/api/{*rest}"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        strip_prefix: "no-leading-slash"
+        add_prefix: "/has?query"
+"#;
+        let err = GatewayConfig::from_yaml_str(bad_yaml)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("remove_request_headers"), "got: {err}");
+        assert!(err.contains("remove_response_headers"), "got: {err}");
+        assert!(err.contains("strip_prefix"), "got: {err}");
+        assert!(err.contains("add_prefix"), "got: {err}");
+    }
+
+    #[test]
+    fn validates_identity_rate_limit_and_weighted_hosts() {
+        let ok_yaml = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - path: "/by-header"
+    rate_limit:
+      per_second: 10
+      strategy: "header"
+      header: "X-Tenant-Id"
+    backends:
+      - lb_strategy: "least_connections"
+        hosts:
+          - url: "http://127.0.0.1:9001"
+            weight: 90
+          - url: "http://127.0.0.1:9002"
+            weight: 10
+  - path: "/by-key"
+    auth:
+      api_key:
+        keys: ["k1"]
+    rate_limit:
+      per_second: 10
+      strategy: "api_key"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+  - path: "/by-claim"
+    auth:
+      jwt:
+        secret: "0123456789abcdef0123456789abcdef"
+        algorithm: "HS256"
+    rate_limit:
+      per_second: 10
+      strategy: "jwt_claim"
+      claim: "tenant.id"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+"#;
+        assert!(GatewayConfig::from_yaml_str(ok_yaml).is_ok());
+
+        let bad_yaml = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - path: "/bad-header"
+    rate_limit:
+      per_second: 10
+      strategy: "header"
+    backends:
+      - hosts:
+          - url: "http://127.0.0.1:9001"
+            weight: 0
+  - path: "/bad-key"
+    rate_limit:
+      per_second: 10
+      strategy: "api_key"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+  - path: "/bad-claim"
+    rate_limit:
+      per_second: 10
+      strategy: "jwt_claim"
+      claim: "bad..claim"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+"#;
+        let err = GatewayConfig::from_yaml_str(bad_yaml)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("header must be set"), "got: {err}");
+        assert!(err.contains("weight must be >= 1"), "got: {err}");
+        assert!(err.contains("requires effective 'api_key'"), "got: {err}");
+        assert!(
+            err.contains("not a valid dot-separated claim path"),
+            "got: {err}"
+        );
+        assert!(
+            err.contains("requires effective 'jwt' or 'introspection'"),
+            "got: {err}"
+        );
     }
 
     #[test]

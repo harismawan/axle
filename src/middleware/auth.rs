@@ -4,6 +4,7 @@ use crate::config::{
     IntrospectionAuthConfig, IntrospectionClientAuth, JwtAuthConfig, MtlsAuthConfig,
 };
 use crate::middleware::circuit_breaker::CircuitBreaker;
+use crate::middleware::rate_limit::IdentityBucketKey;
 use crate::proxy::aggregate::{read_limited_body, BodyReadError};
 use crate::proxy::client::{UpstreamBody, UpstreamClient};
 use arc_swap::ArcSwap;
@@ -173,6 +174,31 @@ fn lookup_claim_path<'a>(
         curr = curr.as_object()?.get(seg)?;
     }
     Some(curr)
+}
+
+#[inline]
+fn extract_identity_from_claims(
+    claims: &serde_json::Map<String, Value>,
+    path: &[String],
+) -> Option<IdentityBucketKey> {
+    let val = lookup_claim_path(claims, path)?;
+    match val {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty())
+                .then(|| IdentityBucketKey::from_identity_bytes(trimmed.as_bytes()))
+        }
+        Value::Number(n) => {
+            let s = n.to_string();
+            Some(IdentityBucketKey::from_identity_bytes(s.as_bytes()))
+        }
+        Value::Bool(b) => Some(IdentityBucketKey::from_identity_bytes(if *b {
+            b"true"
+        } else {
+            b"false"
+        })),
+        _ => None,
+    }
 }
 
 fn collect_claim_tokens<'a>(val: &'a Value, split_ws: bool, out: &mut HashSet<&'a str>) {
@@ -704,7 +730,8 @@ impl CompiledIntrospection {
             return IntrospectionOutcome::Unavailable("token introspection request build failed");
         };
 
-        let resp = match tokio::time::timeout(self.timeout, client.request(req)).await {
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        let resp = match tokio::time::timeout_at(deadline, client.request(req)).await {
             Ok(Ok(r)) => r,
             Ok(Err(_)) => {
                 permit.record_failure();
@@ -736,8 +763,8 @@ impl CompiledIntrospection {
             return IntrospectionOutcome::Unavailable("token introspection service unavailable");
         }
 
-        let body = match tokio::time::timeout(
-            self.timeout,
+        let body = match tokio::time::timeout_at(
+            deadline,
             read_limited_body(resp.into_body(), MAX_INTROSPECTION_BODY_BYTES),
         )
         .await
@@ -816,9 +843,61 @@ pub struct CompiledAuth {
     propagated_header_names: Vec<HeaderName>,
 }
 
+/// Constant-time 32-byte digest comparison (defeats timing side channels on API keys).
+#[inline(never)]
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> u8 {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    std::hint::black_box(diff == 0) as u8
+}
+
+/// SHA-256 hashed API key store: linear constant-time scan for typical key counts (<= 64),
+/// HashSet of uniform SHA-256 digests for very large key lists.
+enum ApiKeyStore {
+    Linear(Vec<[u8; 32]>),
+    HashedSet(HashSet<[u8; 32]>),
+}
+
+impl ApiKeyStore {
+    fn from_keys(keys: &[String]) -> Self {
+        if keys.len() <= 64 {
+            let hashes = keys
+                .iter()
+                .map(|k| Sha256::digest(k.as_bytes()).into())
+                .collect();
+            Self::Linear(hashes)
+        } else {
+            let set = keys
+                .iter()
+                .map(|k| Sha256::digest(k.as_bytes()).into())
+                .collect();
+            Self::HashedSet(set)
+        }
+    }
+
+    #[inline]
+    fn matches(&self, candidate: &str) -> bool {
+        let digest: [u8; 32] = Sha256::digest(candidate.as_bytes()).into();
+        match self {
+            Self::Linear(list) => {
+                // Always scan every stored digest without early return so neither key length
+                // nor matching index leaks through response timing.
+                let mut found = 0u8;
+                for stored in list {
+                    found |= ct_eq_32(&digest, stored);
+                }
+                found != 0
+            }
+            Self::HashedSet(set) => set.contains(&digest),
+        }
+    }
+}
+
 struct CompiledApiKey {
     header: HeaderName,
-    keys: HashSet<String>,
+    keys: ApiKeyStore,
 }
 
 enum JwtKeySource {
@@ -1169,6 +1248,18 @@ impl CompiledAuth {
         &self.propagated_header_names
     }
 
+    /// Returns `true` if authentication may perform async network I/O (JWKS refresh or OAuth2
+    /// introspection), so the caller can clamp it to `endpoint_deadline` without adding timer
+    /// wheel overhead to purely synchronous static JWT / API key checks.
+    #[inline]
+    pub fn has_async_io(&self) -> bool {
+        self.introspection.is_some()
+            || matches!(
+                self.jwt.as_ref().map(|j| &j.key_source),
+                Some(JwtKeySource::Jwks(_))
+            )
+    }
+
     /// Validates incoming request headers. On success, returns any extra headers
     /// propagated from validated JWT claims.
     pub async fn authenticate(
@@ -1185,6 +1276,12 @@ impl CompiledAuth {
             })
     }
 
+    /// Returns the configured API key header name when `api_key` auth is enabled.
+    #[inline]
+    pub fn api_key_header(&self) -> Option<&HeaderName> {
+        self.api_key.as_ref().map(|ak| &ak.header)
+    }
+
     /// Validates incoming request headers and enforces optional per-route claim authorization.
     /// Decodes JWT claims ONLY when `propagate_claims` or `authz` requires them, preserving
     /// the zero-allocation `EmptyClaims` fast path otherwise.
@@ -1194,17 +1291,38 @@ impl CompiledAuth {
         client: &UpstreamClient,
         authz: Option<&CompiledAuthorization>,
     ) -> Result<smallvec::SmallVec<[(HeaderName, HeaderValue); 4]>, AuthError> {
+        self.authenticate_with_authz_and_rl_claim(headers, client, authz, None)
+            .await
+            .map(|(hdrs, _)| hdrs)
+    }
+
+    /// Full authentication & authorization path that also extracts an optional hashed
+    /// `IdentityBucketKey` from a verified JWT/introspection claim when `rl_claim_path` is `Some`.
+    pub async fn authenticate_with_authz_and_rl_claim(
+        &self,
+        headers: &HeaderMap,
+        client: &UpstreamClient,
+        authz: Option<&CompiledAuthorization>,
+        rl_claim_path: Option<&[String]>,
+    ) -> Result<
+        (
+            smallvec::SmallVec<[(HeaderName, HeaderValue); 4]>,
+            Option<IdentityBucketKey>,
+        ),
+        AuthError,
+    > {
         if let Some(ak) = &self.api_key {
             let val = headers
                 .get(&ak.header)
                 .and_then(|v| v.to_str().ok())
                 .ok_or(AuthError::Unauthorized("missing API key"))?;
-            if !ak.keys.contains(val) {
+            if !ak.keys.matches(val) {
                 return Err(AuthError::Unauthorized("invalid API key"));
             }
         }
 
         let mut propagated = smallvec::SmallVec::new();
+        let mut rl_identity = None;
         if let Some(jwt) = &self.jwt {
             let raw = headers
                 .get(&jwt.header)
@@ -1235,7 +1353,8 @@ impl CompiledAuth {
                 }
             };
 
-            let need_claims = !jwt.propagate_claims.is_empty() || authz.is_some();
+            let need_claims =
+                !jwt.propagate_claims.is_empty() || authz.is_some() || rl_claim_path.is_some();
             if !need_claims {
                 // Zero-allocation fast path: skip deserializing claims into Map<String, Value>
                 jsonwebtoken::decode::<EmptyClaims>(token, decoding_key, &jwt.validation)
@@ -1250,6 +1369,10 @@ impl CompiledAuth {
 
                 if let Some(policy) = authz {
                     policy.evaluate(&token_data.claims)?;
+                }
+
+                if let Some(path) = rl_claim_path {
+                    rl_identity = extract_identity_from_claims(&token_data.claims, path);
                 }
 
                 for (claim_key, target_header) in &jwt.propagate_claims {
@@ -1288,6 +1411,10 @@ impl CompiledAuth {
                 policy.evaluate(&claims)?;
             }
 
+            if let Some(path) = rl_claim_path {
+                rl_identity = extract_identity_from_claims(&claims, path);
+            }
+
             for (claim_key, target_header) in &intro.propagate_claims {
                 if let Some(claim_val) = claims.get(claim_key) {
                     let hv_res = match claim_val {
@@ -1301,7 +1428,7 @@ impl CompiledAuth {
             }
         }
 
-        Ok(propagated)
+        Ok((propagated, rl_identity))
     }
 }
 
@@ -1309,7 +1436,7 @@ impl CompiledApiKey {
     fn compile(cfg: &ApiKeyAuthConfig) -> Result<Self, ConfigError> {
         let header = HeaderName::from_bytes(cfg.header.as_bytes())
             .map_err(|e| ConfigError::Compile(format!("invalid api_key header: {e}")))?;
-        let keys = cfg.keys.iter().cloned().collect();
+        let keys = ApiKeyStore::from_keys(&cfg.keys);
         Ok(Self { header, keys })
     }
 }

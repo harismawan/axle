@@ -16,6 +16,22 @@ pub struct CompiledCors {
     max_age: HeaderValue,
 }
 
+/// Append `Vary: Origin` if `Vary` does not already list `*` or `Origin`.
+#[inline]
+fn ensure_vary_origin(resp_headers: &mut HeaderMap) {
+    for val in resp_headers.get_all(VARY) {
+        if let Ok(s) = val.to_str() {
+            for token in s.split(',') {
+                let t = token.trim();
+                if t == "*" || t.eq_ignore_ascii_case("origin") {
+                    return;
+                }
+            }
+        }
+    }
+    resp_headers.append(VARY, HeaderValue::from_static("Origin"));
+}
+
 impl CompiledCors {
     pub fn compile(cfg: &CorsConfig) -> Result<Self, ConfigError> {
         let allow_any_origin = cfg.allow_origins.iter().any(|o| o == "*");
@@ -55,6 +71,14 @@ impl CompiledCors {
         is_preflight: bool,
     ) {
         let origin = req_headers.get(ORIGIN).and_then(|v| v.to_str().ok());
+        let varies_by_origin = !self.allow_any_origin || self.allow_credentials;
+
+        // Always advertise `Vary: Origin` whenever ACAO varies by request Origin, even on
+        // unmatched/absent Origin, so shared caches/CDNs never serve a non-CORS response to
+        // a subsequent allowed-Origin browser request.
+        if varies_by_origin {
+            ensure_vary_origin(resp_headers);
+        }
 
         let allowed_origin_val = if self.allow_any_origin && !self.allow_credentials {
             Some(HeaderValue::from_static("*"))
@@ -68,12 +92,11 @@ impl CompiledCors {
             None
         };
 
-        if let Some(val) = allowed_origin_val {
-            resp_headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, val);
-            if !self.allow_any_origin || self.allow_credentials {
-                resp_headers.append(VARY, HeaderValue::from_static("Origin"));
-            }
-        }
+        let Some(val) = allowed_origin_val else {
+            return;
+        };
+
+        resp_headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, val);
 
         if self.allow_credentials {
             resp_headers.insert(
@@ -91,5 +114,64 @@ impl CompiledCors {
             resp_headers.insert(ACCESS_CONTROL_ALLOW_HEADERS, self.allow_headers.clone());
             resp_headers.insert(ACCESS_CONTROL_MAX_AGE, self.max_age.clone());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn strict_cors() -> CompiledCors {
+        CompiledCors::compile(&CorsConfig {
+            disabled: false,
+            allow_origins: vec!["https://allowed.example.com".to_string()],
+            allow_methods: vec!["GET".to_string(), "POST".to_string()],
+            allow_headers: vec!["Authorization".to_string()],
+            expose_headers: vec!["X-Request-Id".to_string()],
+            allow_credentials: true,
+            max_age: Duration::from_secs(600),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn vary_origin_always_sent_and_deduplicated_and_creds_omitted_for_disallowed_origin() {
+        let cors = strict_cors();
+
+        // 1. Disallowed origin: Vary: Origin still emitted for shared caches, but ACAO/ACAC/Expose omitted
+        let mut req_bad = HeaderMap::new();
+        req_bad.insert(ORIGIN, HeaderValue::from_static("https://evil.example.com"));
+        let mut resp_bad = HeaderMap::new();
+        cors.apply_headers(&req_bad, &mut resp_bad, true);
+        assert!(resp_bad.get(ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+        assert!(resp_bad.get(ACCESS_CONTROL_ALLOW_CREDENTIALS).is_none());
+        assert!(resp_bad.get(ACCESS_CONTROL_EXPOSE_HEADERS).is_none());
+        assert!(resp_bad.get(ACCESS_CONTROL_ALLOW_METHODS).is_none());
+        assert_eq!(resp_bad.get_all(VARY).iter().count(), 1);
+        assert_eq!(resp_bad.get(VARY).unwrap(), "Origin");
+
+        // 2. Allowed origin when upstream already set Vary: Origin -> deduplicated
+        let mut req_ok = HeaderMap::new();
+        req_ok.insert(
+            ORIGIN,
+            HeaderValue::from_static("https://allowed.example.com"),
+        );
+        let mut resp_ok = HeaderMap::new();
+        resp_ok.insert(VARY, HeaderValue::from_static("Accept-Encoding, Origin"));
+        cors.apply_headers(&req_ok, &mut resp_ok, false);
+        assert_eq!(
+            resp_ok.get(ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
+            "https://allowed.example.com"
+        );
+        assert_eq!(
+            resp_ok.get(ACCESS_CONTROL_ALLOW_CREDENTIALS).unwrap(),
+            "true"
+        );
+        assert_eq!(
+            resp_ok.get(ACCESS_CONTROL_EXPOSE_HEADERS).unwrap(),
+            "X-Request-Id"
+        );
+        assert_eq!(resp_ok.get_all(VARY).iter().count(), 1);
     }
 }

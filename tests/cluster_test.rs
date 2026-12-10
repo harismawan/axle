@@ -1059,6 +1059,8 @@ async fn batched_never_rejects_while_quota_remains() {
         per_second: 10.0,
         burst: Some(10),
         strategy: axle::config::RateLimitStrategy::Global,
+        header: None,
+        claim: None,
         overflow_multiplier: 10,
         cluster_mode: Some(axle::config::ClusterRateLimitMode::Batched),
     };
@@ -1121,6 +1123,8 @@ async fn batched_idle_key_settle_does_not_reject_at_steady_state() {
             per_second: 10.0, // 100ms interval
             burst: Some(1),
             strategy,
+            header: None,
+            claim: None,
             overflow_multiplier: 10,
             cluster_mode: Some(axle::config::ClusterRateLimitMode::Batched),
         };
@@ -1176,6 +1180,8 @@ async fn batched_per_ip_settles_over_256_keys_in_chunks() {
         per_second: 10.0,
         burst: Some(5),
         strategy: axle::config::RateLimitStrategy::Ip,
+        header: None,
+        claim: None,
         overflow_multiplier: 10,
         cluster_mode: Some(axle::config::ClusterRateLimitMode::Batched),
     };
@@ -1582,6 +1588,8 @@ async fn batched_over_admission_is_bounded() {
         per_second: 10.0,
         burst: Some(10),
         strategy: axle::config::RateLimitStrategy::Global,
+        header: None,
+        claim: None,
         overflow_multiplier: 10,
         cluster_mode: Some(axle::config::ClusterRateLimitMode::Batched),
     };

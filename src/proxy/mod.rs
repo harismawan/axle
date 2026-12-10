@@ -15,9 +15,9 @@ use crate::middleware::cache::{
 };
 use crate::middleware::compression::{ensure_vary_accept_encoding, CompiledCompression};
 use crate::middleware::health::{
-    spawn_dns_discovery_task, spawn_health_check_task, BackgroundTaskGuard,
+    spawn_dns_discovery_task, spawn_health_check_task, BackgroundTaskGuard, HostInFlightGuard,
 };
-use crate::middleware::rate_limit::EffectiveRateLimiter;
+use crate::middleware::rate_limit::{EffectiveRateLimiter, IdentityBucketKey, RateLimitDecision};
 use crate::proxy::aggregate::execute_aggregate;
 use crate::proxy::client::{
     is_forwarding_header, is_hop_by_hop_header, parse_connection_headers, UpstreamClient,
@@ -25,11 +25,12 @@ use crate::proxy::client::{
 use crate::proxy::passthrough::{
     execute_passthrough, is_websocket_upgrade, PassthroughBody, PassthroughReqBody,
 };
-use crate::router::Router;
+use crate::router::{RouteMatch, Router};
 use bytes::Bytes;
 use http::header::{
     HeaderMap, HeaderName, HeaderValue, ACCESS_CONTROL_REQUEST_METHOD, ALLOW, CACHE_CONTROL,
-    CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST, SET_COOKIE, WWW_AUTHENTICATE,
+    CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST, ORIGIN, RETRY_AFTER, SET_COOKIE,
+    WWW_AUTHENTICATE,
 };
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -48,10 +49,24 @@ use tracing::{info, Instrument};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use uuid::Uuid;
 
+/// Out-of-line helpers keeping `ProxyBody::StreamTracked` off the hot `Stream`/`Full` icache lines.
+#[cold]
+#[inline(never)]
+fn poll_tracked_stream(
+    tracked: &mut (Incoming, HostInFlightGuard),
+    cx: &mut Context<'_>,
+) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+    Pin::new(&mut tracked.0).poll_frame(cx)
+}
+
 /// Zero-allocation response body (avoids `BoxBody` heap allocation & vtable dispatch).
+/// `StreamTracked` boxes its inner pair so `size_of::<ProxyBody>()` remains identical to the
+/// 2-variant baseline for default `round_robin` streaming.
 pub enum ProxyBody {
     Full(Full<Bytes>),
     Stream(Incoming),
+    /// Streaming upstream body holding an RAII `HostInFlightGuard` for `least_connections` LB.
+    StreamTracked(Box<(Incoming, HostInFlightGuard)>),
 }
 
 impl Body for ProxyBody {
@@ -71,6 +86,7 @@ impl Body for ProxyBody {
                 Poll::Pending => Poll::Pending,
             },
             Self::Stream(incoming) => Pin::new(incoming).poll_frame(cx),
+            Self::StreamTracked(tracked) => poll_tracked_stream(tracked, cx),
         }
     }
 
@@ -79,6 +95,7 @@ impl Body for ProxyBody {
         match self {
             Self::Full(full) => full.is_end_stream(),
             Self::Stream(incoming) => incoming.is_end_stream(),
+            Self::StreamTracked(tracked) => tracked.0.is_end_stream(),
         }
     }
 
@@ -87,6 +104,7 @@ impl Body for ProxyBody {
         match self {
             Self::Full(full) => full.size_hint(),
             Self::Stream(incoming) => incoming.size_hint(),
+            Self::StreamTracked(tracked) => tracked.0.size_hint(),
         }
     }
 }
@@ -262,6 +280,21 @@ impl GatewayState {
         };
 
         if prev.is_some() {
+            let active_endpoints: std::collections::HashSet<String> = compiled
+                .endpoints
+                .iter()
+                .map(|ep| format!("{} {}", ep.method, ep.path))
+                .collect();
+            let active_backends: std::collections::HashSet<(String, usize)> = compiled
+                .endpoints
+                .iter()
+                .flat_map(|ep| {
+                    let key = format!("{} {}", ep.method, ep.path);
+                    (0..ep.backends.len()).map(move |idx| (key.clone(), idx))
+                })
+                .collect();
+            metrics.prune_unused(&active_endpoints, &active_backends);
+
             if resets.is_empty() {
                 info!("configuration reload preserved all stateful components and upstream pools");
             } else {
@@ -412,13 +445,88 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
+thread_local! {
+    static THREAD_RNG: Cell<u64> = {
+        let seed = Uuid::new_v4().as_u128() as u64;
+        Cell::new(if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed })
+    };
+}
+
+/// Zero-alloc, zero-syscall thread-local xorshift64 PRNG for retry backoff jitter.
+#[inline]
+fn fast_rand_u64() -> u64 {
+    THREAD_RNG.with(|cell| {
+        let mut x = cell.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        cell.set(x);
+        x
+    })
+}
+
+/// Exponential backoff with equal jitter in `[exp / 2, exp]` to prevent synchronized retry storms.
+#[inline]
+pub(crate) fn jittered_retry_delay(base: Duration, attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(5);
+    let exp = base.saturating_mul(1u32 << shift);
+    let exp_us = exp.as_micros().min(u64::MAX as u128) as u64;
+    if exp_us <= 1 {
+        return exp;
+    }
+    let half = exp_us / 2;
+    let span = (exp_us - half) + 1;
+    let jittered_us = half + (fast_rand_u64() % span);
+    Duration::from_micros(jittered_us)
+}
+
+/// Return `Some(delay)` if a retry for `next_attempt` fits before `endpoint_deadline`,
+/// or `None` if the deadline is already reached or cannot accommodate the backoff delay.
+#[inline]
+pub(crate) fn retry_delay_within_deadline(
+    retry_backoff: Duration,
+    next_attempt: u32,
+    endpoint_deadline: tokio::time::Instant,
+) -> Option<Duration> {
+    let now = tokio::time::Instant::now();
+    if now >= endpoint_deadline {
+        return None;
+    }
+    if retry_backoff.is_zero() {
+        Some(Duration::ZERO)
+    } else {
+        let delay = jittered_retry_delay(retry_backoff, next_attempt);
+        if now + delay >= endpoint_deadline {
+            None
+        } else {
+            Some(delay)
+        }
+    }
+}
+
+#[inline]
+fn json_or_head_response(status: StatusCode, body: Vec<u8>, is_head: bool) -> Response<ProxyBody> {
+    if is_head {
+        let len = body.len();
+        Response::builder()
+            .status(status)
+            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+            .header(CONTENT_LENGTH, HeaderValue::from(len))
+            .body(full_body(Bytes::new()))
+            .unwrap()
+    } else {
+        json_response(status, Bytes::from(body))
+    }
+}
+
 #[inline]
 fn try_serve_operational(
     state: &GatewayState,
     method: &Method,
     path: &str,
 ) -> Option<Response<ProxyBody>> {
-    if *method != Method::GET {
+    let is_head = *method == Method::HEAD;
+    if *method != Method::GET && !is_head {
         return None;
     }
     if state.config.server.health_enabled && path == "/__health" {
@@ -429,11 +537,58 @@ fn try_serve_operational(
             "in_flight": state.metrics.in_flight_count(),
         });
         let body = serde_json::to_vec(&payload).unwrap_or_else(|_| br#"{"status":"ok"}"#.to_vec());
-        return Some(json_response(StatusCode::OK, Bytes::from(body)));
+        return Some(json_or_head_response(StatusCode::OK, body, is_head));
     }
-    if state.config.server.metrics_enabled && path == "/__metrics" {
+    if state.config.server.health_enabled && path == "/__ready" {
+        if state.metrics.is_draining() {
+            let payload = serde_json::json!({
+                "status": "draining",
+                "gateway": state.config.name,
+                "in_flight": state.metrics.in_flight_count(),
+            });
+            let body = serde_json::to_vec(&payload)
+                .unwrap_or_else(|_| br#"{"status":"draining"}"#.to_vec());
+            return Some(json_or_head_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                body,
+                is_head,
+            ));
+        }
+        let missing_discovery = state.config.endpoints.iter().any(|ep| {
+            ep.backends.iter().any(|b| {
+                b.discovery.is_some()
+                    && b.health_pool
+                        .as_ref()
+                        .is_some_and(|pool| pool.hosts.load().is_empty())
+            })
+        });
+        if missing_discovery {
+            let payload = serde_json::json!({
+                "status": "not_ready",
+                "reason": "no discovered upstream hosts",
+                "gateway": state.config.name,
+            });
+            let body = serde_json::to_vec(&payload)
+                .unwrap_or_else(|_| br#"{"status":"not_ready"}"#.to_vec());
+            return Some(json_or_head_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                body,
+                is_head,
+            ));
+        }
+        let payload = serde_json::json!({
+            "status": "ready",
+            "gateway": state.config.name,
+            "uptime_seconds": state.metrics.uptime_secs(),
+            "in_flight": state.metrics.in_flight_count(),
+        });
+        let body =
+            serde_json::to_vec(&payload).unwrap_or_else(|_| br#"{"status":"ready"}"#.to_vec());
+        return Some(json_or_head_response(StatusCode::OK, body, is_head));
+    }
+    if !is_head && state.config.server.metrics_enabled && path == "/__metrics" {
         let mut text = state.metrics.render_prometheus();
-        append_host_health_metrics(state, &mut text);
+        append_operational_metrics(state, &mut text);
         if state.cluster.is_some() {
             state.metrics.append_cluster_prometheus(&mut text);
         }
@@ -456,37 +611,112 @@ fn escape_prom_label(s: &str) -> String {
         .replace('\n', "\\n")
 }
 
-fn append_host_health_metrics(state: &GatewayState, out: &mut String) {
-    let mut header_written = false;
+fn append_operational_metrics(state: &GatewayState, out: &mut String) {
+    out.push_str(
+        "# HELP axle_max_connections Configured maximum concurrent client TCP connections.\n",
+    );
+    out.push_str("# TYPE axle_max_connections gauge\n");
+    let _ = writeln!(
+        out,
+        "axle_max_connections {}",
+        state.config.server.max_connections
+    );
+
+    let mut host_header_written = false;
+    let mut cb_header_written = false;
+    let mut cache_bytes_lines = Vec::new();
+    let mut cache_entries_lines = Vec::new();
+
     for ep in &state.config.endpoints {
         let ep_label = escape_prom_label(&format!("{} {}", ep.method, ep.path));
+
+        if let Some(cache) = &ep.cache {
+            cache_bytes_lines.push((ep_label.clone(), cache.current_bytes()));
+            cache_entries_lines.push((ep_label.clone(), cache.len()));
+        }
+
         for (b_idx, backend) in ep.backends.iter().enumerate() {
-            let Some(pool) = &backend.health_pool else {
-                continue;
-            };
-            let snap = pool.metrics_snapshot();
-            if snap.is_empty() {
-                continue;
-            }
-            if !header_written {
-                out.push_str("# HELP axle_backend_host_healthy Whether a backend upstream host is currently healthy and not ejected (1=healthy, 0=unhealthy/ejected).\n");
-                out.push_str("# TYPE axle_backend_host_healthy gauge\n");
-                header_written = true;
-            }
-            for (host, healthy) in snap {
-                let h_label = escape_prom_label(&host);
-                let val = if healthy { 1 } else { 0 };
-                let _ = writeln!(
-                    out,
-                    "axle_backend_host_healthy{{endpoint=\"{ep_label}\",backend=\"{b_idx}\",host=\"{h_label}\"}} {val}"
-                );
+            if let Some(pool) = &backend.health_pool {
+                let snap = pool.metrics_snapshot();
+                if !snap.is_empty() {
+                    if !host_header_written {
+                        out.push_str("# HELP axle_backend_host_healthy Whether a backend upstream host is currently healthy and not ejected (1=healthy, 0=unhealthy/ejected).\n");
+                        out.push_str("# TYPE axle_backend_host_healthy gauge\n");
+                        host_header_written = true;
+                    }
+                    for (host, healthy) in snap {
+                        let h_label = escape_prom_label(&host);
+                        let val = if healthy { 1 } else { 0 };
+                        let _ = writeln!(
+                            out,
+                            "axle_backend_host_healthy{{endpoint=\"{ep_label}\",backend=\"{b_idx}\",host=\"{h_label}\"}} {val}"
+                        );
+                    }
+                }
             }
         }
     }
+
+    for ep in &state.config.endpoints {
+        let ep_label = escape_prom_label(&format!("{} {}", ep.method, ep.path));
+        for (b_idx, backend) in ep.backends.iter().enumerate() {
+            let Some(cb) = &backend.circuit_breaker else {
+                continue;
+            };
+            if !cb_header_written {
+                out.push_str("# HELP axle_circuit_breaker_state Current backend circuit breaker state (0=closed, 1=open, 2=half_open).\n");
+                out.push_str("# TYPE axle_circuit_breaker_state gauge\n");
+                cb_header_written = true;
+            }
+            let _ = writeln!(
+                out,
+                "axle_circuit_breaker_state{{endpoint=\"{ep_label}\",backend=\"{b_idx}\"}} {}",
+                cb.state_code()
+            );
+        }
+    }
+
+    if !cache_bytes_lines.is_empty() {
+        out.push_str(
+            "# HELP axle_cache_bytes Current in-memory response cache bytes per endpoint.\n",
+        );
+        out.push_str("# TYPE axle_cache_bytes gauge\n");
+        for (ep_label, bytes) in cache_bytes_lines {
+            let _ = writeln!(out, "axle_cache_bytes{{endpoint=\"{ep_label}\"}} {bytes}");
+        }
+    }
+
+    if !cache_entries_lines.is_empty() {
+        out.push_str("# HELP axle_cache_entries Current in-memory response cache entry count per endpoint.\n");
+        out.push_str("# TYPE axle_cache_entries gauge\n");
+        for (ep_label, count) in cache_entries_lines {
+            let _ = writeln!(out, "axle_cache_entries{{endpoint=\"{ep_label}\"}} {count}");
+        }
+    }
+
+    out.push_str(
+        "# HELP axle_cache_total_bytes Current gateway-wide in-memory response cache bytes.\n",
+    );
+    out.push_str("# TYPE axle_cache_total_bytes gauge\n");
+    let _ = writeln!(
+        out,
+        "axle_cache_total_bytes {}",
+        state.config.global_cache_budget.current_bytes()
+    );
+
+    out.push_str(
+        "# HELP axle_cache_total_max_bytes Configured gateway-wide response cache byte budget.\n",
+    );
+    out.push_str("# TYPE axle_cache_total_max_bytes gauge\n");
+    let _ = writeln!(
+        out,
+        "axle_cache_total_max_bytes {}",
+        state.config.global_cache_budget.max_bytes()
+    );
 }
 
 /// Request handler for the dedicated admin listener (`server.admin_listen`).
-/// Only serves built-in operational endpoints (`/__health`, `/__metrics`).
+/// Only serves built-in operational endpoints (`/__health`, `/__ready`, `/__metrics`).
 pub async fn handle_admin_request(
     state: &GatewayState,
     req: Request<Incoming>,
@@ -547,50 +777,95 @@ pub async fn handle_request(
     let (parts, body) = req.into_parts();
     let path = parts.uri.path();
 
-    // Handle CORS preflight honoring per-endpoint CORS overrides (including `cors.disabled: true`)
-    if parts.method == Method::OPTIONS {
+    // Handle CORS preflight honoring per-endpoint CORS & rate_limit overrides (including `cors.disabled: true`).
+    // Only intercept OPTIONS requests carrying an `Origin` header (and either `Access-Control-Request-Method`
+    // or no explicit OPTIONS endpoint), so non-CORS OPTIONS requests route normally.
+    if parts.method == Method::OPTIONS && parts.headers.contains_key(ORIGIN) {
         let req_method = parts
             .headers
             .get(ACCESS_CONTROL_REQUEST_METHOD)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| Method::from_bytes(s.as_bytes()).ok());
-        let preflight_ep = state.router.find_for_preflight(path, req_method.as_ref());
-        let effective_cors = match preflight_ep {
-            Some(ep) => ep.cors.as_ref(),
-            None => state.config.cors.as_ref(),
-        };
-        if let Some(cors) = effective_cors {
-            let mut resp = Response::builder()
-                .status(StatusCode::NO_CONTENT)
-                .header(req_id_header, request_id_val.clone())
-                .body(full_body(Bytes::new()))
-                .unwrap();
-            cors.apply_headers(&parts.headers, resp.headers_mut(), true);
-            finish_request(
-                state,
-                resp.status().as_u16(),
-                start,
-                preflight_ep.map(Arc::as_ref),
-                client_ip,
-                &parts.method,
-                path,
-                &request_id_val,
-            );
-            return Ok(resp);
+        let is_browser_preflight =
+            req_method.is_some() || state.router.find(&Method::OPTIONS, path).is_none();
+        if is_browser_preflight {
+            let preflight_ep = state.router.find_for_preflight(path, req_method.as_ref());
+            let effective_cors = match preflight_ep {
+                Some(ep) => ep.cors.as_ref(),
+                None => state.config.cors.as_ref(),
+            };
+            if let Some(cors) = effective_cors {
+                // Enforce effective rate limit on preflight requests to prevent unthrottled OPTIONS floods
+                let effective_rl = match preflight_ep {
+                    Some(ep) => ep.rate_limit.as_ref(),
+                    None => state.config.global_rate_limit.as_ref(),
+                };
+                if let Some(rl) = effective_rl {
+                    let decision = match rl {
+                        EffectiveRateLimiter::Local(l) => {
+                            l.check_pre_auth(client_ip, &parts.headers)
+                        }
+                        EffectiveRateLimiter::Cluster(c) => {
+                            match c.try_check_pre_auth_sync(client_ip, &parts.headers) {
+                                Some(d) => d,
+                                None => {
+                                    Box::pin(c.check_exact_pre_auth(client_ip, &parts.headers))
+                                        .await
+                                }
+                            }
+                        }
+                    };
+                    if !decision.allowed {
+                        state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
+                        let mut resp = rate_limit_response(decision);
+                        resp.headers_mut()
+                            .insert(req_id_header.clone(), request_id_val.clone());
+                        cors.apply_headers(&parts.headers, resp.headers_mut(), false);
+                        finish_request(
+                            state,
+                            resp.status().as_u16(),
+                            start,
+                            preflight_ep.map(Arc::as_ref),
+                            client_ip,
+                            &parts.method,
+                            path,
+                            &request_id_val,
+                        );
+                        return Ok(resp);
+                    }
+                }
+
+                let mut resp = Response::builder()
+                    .status(StatusCode::NO_CONTENT)
+                    .header(req_id_header, request_id_val.clone())
+                    .body(full_body(Bytes::new()))
+                    .unwrap();
+                cors.apply_headers(&parts.headers, resp.headers_mut(), true);
+                finish_request(
+                    state,
+                    resp.status().as_u16(),
+                    start,
+                    preflight_ep.map(Arc::as_ref),
+                    client_ip,
+                    &parts.method,
+                    path,
+                    &request_id_val,
+                );
+                return Ok(resp);
+            }
         }
     }
 
     let (mut resp, matched_ep) = if state.config.tracing_enabled {
+        // Resolve route once when tracing is enabled and pass into dispatch_request (no double lookup).
+        let pre_matched = state.router.find(&parts.method, path);
         let parent_cx = crate::telemetry::extract_parent_context(
             &parts.headers,
             state.config.trust_incoming_trace,
         );
         let rid = request_id_val.to_str().unwrap_or("-");
         let client_ip_str = client_ip.to_string();
-        let route_template = state
-            .router
-            .find(&parts.method, path)
-            .map(|m| m.endpoint.path.as_str());
+        let route_template = pre_matched.as_ref().map(|m| m.endpoint.path.as_str());
         let span_name = match route_template {
             Some(route) => format!("{} {route}", parts.method),
             None => parts.method.to_string(),
@@ -619,6 +894,7 @@ pub async fn handle_request(
         let _ = server_span.set_parent(parent_cx);
         let (resp, matched_ep) = dispatch_request(
             state,
+            PreMatch::Resolved(pre_matched),
             &parts,
             body,
             peer_ip,
@@ -637,6 +913,7 @@ pub async fn handle_request(
     } else {
         dispatch_request(
             state,
+            PreMatch::Unresolved,
             &parts,
             body,
             peer_ip,
@@ -881,6 +1158,8 @@ fn build_cache_key(
                 || is_forwarding_header(lower)
                 || (is_json && lower == "accept-encoding")
                 || conn_nominated.iter().any(|h| h == name)
+                || (!endpoint.remove_request_headers.is_empty()
+                    && endpoint.remove_request_headers.iter().any(|h| h == name))
             {
                 continue;
             }
@@ -910,10 +1189,49 @@ fn build_cache_key(
     key
 }
 
+enum PreMatch<'a> {
+    Unresolved,
+    Resolved(Option<RouteMatch<'a>>),
+}
+
+/// Out-of-line boxed helper for async-IO auth (JWKS/introspection) or `jwt_claim` rate limiting
+/// so `dispatch_request` keeps a minimal Future frame for static JWT, API key, and unauthenticated routes.
+#[inline(never)]
+async fn authenticate_out_of_line(
+    auth: &crate::middleware::auth::CompiledAuth,
+    headers: &HeaderMap,
+    client: &UpstreamClient,
+    authz: Option<&crate::middleware::auth::CompiledAuthorization>,
+    rl_claim_path: Option<&[String]>,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<
+    Result<
+        (
+            SmallVec<[(HeaderName, HeaderValue); 4]>,
+            Option<IdentityBucketKey>,
+        ),
+        AuthError,
+    >,
+    tokio::time::error::Elapsed,
+> {
+    if let Some(dl) = deadline {
+        tokio::time::timeout_at(
+            dl,
+            auth.authenticate_with_authz_and_rl_claim(headers, client, authz, rl_claim_path),
+        )
+        .await
+    } else {
+        Ok(auth
+            .authenticate_with_authz_and_rl_claim(headers, client, authz, rl_claim_path)
+            .await)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn dispatch_request(
-    state: &GatewayState,
-    parts: &http::request::Parts,
+async fn dispatch_request<'a>(
+    state: &'a GatewayState,
+    pre_match: PreMatch<'a>,
+    parts: &'a http::request::Parts,
     incoming_body: Incoming,
     peer_ip: IpAddr,
     peer_ip_header: &HeaderValue,
@@ -924,26 +1242,31 @@ async fn dispatch_request(
     req_id_header: &HeaderName,
     request_id_val: &HeaderValue,
 ) -> (Response<ProxyBody>, Option<Arc<CompiledEndpoint>>) {
-    // 1. Route matching (resolved first so per-endpoint rate_limit / auth / cors overrides apply cleanly)
+    // 1. Route matching (reuses pre-resolved match when tracing is enabled; zero extra state when disabled)
     let path = parts.uri.path();
-    let matched = match state.router.find(&parts.method, path) {
+    let matched_opt = match pre_match {
+        PreMatch::Resolved(m) => m,
+        PreMatch::Unresolved => state.router.find(&parts.method, path),
+    };
+    let matched = match matched_opt {
         Some(m) => m,
         None => {
             // Apply global rate limit on unmatched routes to protect against 404 floods
             if let Some(rl) = &state.config.global_rate_limit {
-                let allowed = match rl {
-                    EffectiveRateLimiter::Local(l) => l.check(client_ip),
-                    EffectiveRateLimiter::Cluster(c) => match c.try_check_sync(client_ip) {
-                        Some(allowed) => allowed,
-                        None => Box::pin(c.check_exact(client_ip)).await,
-                    },
+                let decision = match rl {
+                    EffectiveRateLimiter::Local(l) => l.check_pre_auth(client_ip, &parts.headers),
+                    EffectiveRateLimiter::Cluster(c) => {
+                        match c.try_check_pre_auth_sync(client_ip, &parts.headers) {
+                            Some(d) => d,
+                            None => {
+                                Box::pin(c.check_exact_pre_auth(client_ip, &parts.headers)).await
+                            }
+                        }
+                    }
                 };
-                if !allowed {
+                if !decision.allowed {
                     state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
-                    return (
-                        error_json(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded"),
-                        None,
-                    );
+                    return (rate_limit_response(decision), None);
                 }
             }
             let allowed = state.router.allowed_methods_for_path(path);
@@ -984,63 +1307,143 @@ async fn dispatch_request(
         }
     }
 
-    // 3. Effective rate limit (endpoint override, inherited global, or None if disabled)
+    // 3. Pre-auth rate limit (`global`, `ip`, `header`) — rejects floods before auth crypto/IO
     if let Some(rl) = &endpoint.rate_limit {
-        let allowed = match rl {
-            EffectiveRateLimiter::Local(l) => l.check(client_ip),
-            EffectiveRateLimiter::Cluster(c) => match c.try_check_sync(client_ip) {
-                Some(allowed) => allowed,
-                None => Box::pin(c.check_exact(client_ip)).await,
-            },
-        };
-        if !allowed {
-            state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
-            return (
-                error_json(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded"),
-                matched_ep,
-            );
+        if !rl.local().is_post_auth() {
+            let decision = match rl {
+                EffectiveRateLimiter::Local(l) => l.check_pre_auth(client_ip, &parts.headers),
+                EffectiveRateLimiter::Cluster(c) => {
+                    match c.try_check_pre_auth_sync(client_ip, &parts.headers) {
+                        Some(d) => d,
+                        None => Box::pin(c.check_exact_pre_auth(client_ip, &parts.headers)).await,
+                    }
+                }
+            };
+            if !decision.allowed {
+                state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
+                return (rate_limit_response(decision), matched_ep);
+            }
         }
     }
 
-    // 4. Effective authentication & per-route authorization (endpoint override, inherited global, or None if disabled)
+    // 4. Effective authentication & per-route authorization + post-auth identity rate limit (`api_key` / `jwt_claim`).
+    //    `rl_claim_identity` stays scoped inside this block so it never bloats `dispatch_request` across upstream `.await`.
     let mut propagated_headers: SmallVec<[(HeaderName, HeaderValue); 4]> =
         if let Some(auth) = &endpoint.auth {
             if let Err(reason) = auth.check_mtls(client_cert) {
                 state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
                 return (error_json(StatusCode::FORBIDDEN, reason), matched_ep);
             }
-            match auth
-                .authenticate_with_authz(
+            let rl_claim_path = endpoint
+                .rate_limit
+                .as_ref()
+                .and_then(|rl| rl.local().claim_path());
+            let (hdrs, rl_claim_identity) = if auth.has_async_io() || rl_claim_path.is_some() {
+                let dl = auth.has_async_io().then_some(endpoint_deadline);
+                match Box::pin(authenticate_out_of_line(
+                    auth,
                     &parts.headers,
                     &state.client,
                     endpoint.authorization.as_ref(),
-                )
+                    rl_claim_path,
+                    dl,
+                ))
                 .await
-            {
-                Ok(hdrs) => hdrs,
-                Err(AuthError::Unauthorized(reason)) => {
-                    state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
-                    return (error_json(StatusCode::UNAUTHORIZED, reason), matched_ep);
-                }
-                Err(AuthError::Forbidden {
-                    message,
-                    www_authenticate,
-                }) => {
-                    state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
-                    let mut resp = error_json(StatusCode::FORBIDDEN, message);
-                    if let Some(hdr) = www_authenticate {
-                        resp.headers_mut().insert(WWW_AUTHENTICATE, hdr);
+                {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(AuthError::Unauthorized(reason))) => {
+                        state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+                        return (error_json(StatusCode::UNAUTHORIZED, reason), matched_ep);
                     }
-                    return (resp, matched_ep);
+                    Ok(Err(AuthError::Forbidden {
+                        message,
+                        www_authenticate,
+                    })) => {
+                        state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+                        let mut resp = error_json(StatusCode::FORBIDDEN, message);
+                        if let Some(hdr) = www_authenticate {
+                            resp.headers_mut().insert(WWW_AUTHENTICATE, hdr);
+                        }
+                        return (resp, matched_ep);
+                    }
+                    Ok(Err(AuthError::ServiceUnavailable(reason))) => {
+                        state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+                        return (
+                            error_json(StatusCode::SERVICE_UNAVAILABLE, reason),
+                            matched_ep,
+                        );
+                    }
+                    Err(_) => {
+                        return (
+                            error_json(StatusCode::GATEWAY_TIMEOUT, "endpoint timeout exceeded"),
+                            matched_ep,
+                        );
+                    }
                 }
-                Err(AuthError::ServiceUnavailable(reason)) => {
-                    state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
-                    return (
-                        error_json(StatusCode::SERVICE_UNAVAILABLE, reason),
-                        matched_ep,
-                    );
+            } else {
+                match auth
+                    .authenticate_with_authz(
+                        &parts.headers,
+                        &state.client,
+                        endpoint.authorization.as_ref(),
+                    )
+                    .await
+                {
+                    Ok(hdrs) => (hdrs, None),
+                    Err(AuthError::Unauthorized(reason)) => {
+                        state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+                        return (error_json(StatusCode::UNAUTHORIZED, reason), matched_ep);
+                    }
+                    Err(AuthError::Forbidden {
+                        message,
+                        www_authenticate,
+                    }) => {
+                        state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+                        let mut resp = error_json(StatusCode::FORBIDDEN, message);
+                        if let Some(hdr) = www_authenticate {
+                            resp.headers_mut().insert(WWW_AUTHENTICATE, hdr);
+                        }
+                        return (resp, matched_ep);
+                    }
+                    Err(AuthError::ServiceUnavailable(reason)) => {
+                        state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+                        return (
+                            error_json(StatusCode::SERVICE_UNAVAILABLE, reason),
+                            matched_ep,
+                        );
+                    }
+                }
+            };
+
+            // 4b. Post-auth identity rate limit (`api_key`, `jwt_claim`) — only verified callers enter the table
+            if let Some(rl) = &endpoint.rate_limit {
+                if rl.local().is_post_auth() {
+                    let key = match rl.local().strategy() {
+                        crate::config::RateLimitStrategy::ApiKey => auth
+                            .api_key_header()
+                            .and_then(|hn| parts.headers.get(hn))
+                            .map(|v| v.as_bytes().trim_ascii())
+                            .filter(|b| !b.is_empty())
+                            .map(IdentityBucketKey::from_identity_bytes)
+                            .unwrap_or_else(|| IdentityBucketKey::from_ip(client_ip)),
+                        crate::config::RateLimitStrategy::JwtClaim => rl_claim_identity
+                            .unwrap_or_else(|| IdentityBucketKey::from_ip(client_ip)),
+                        _ => IdentityBucketKey::from_ip(client_ip),
+                    };
+                    let decision = match rl {
+                        EffectiveRateLimiter::Local(l) => l.check_with_identity(key),
+                        EffectiveRateLimiter::Cluster(c) => match c.try_check_identity_sync(key) {
+                            Some(d) => d,
+                            None => Box::pin(c.check_exact_identity(key)).await,
+                        },
+                    };
+                    if !decision.allowed {
+                        state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
+                        return (rate_limit_response(decision), matched_ep);
+                    }
                 }
             }
+            hdrs
         } else {
             SmallVec::new()
         };
@@ -1234,6 +1637,7 @@ async fn dispatch_request(
                     &state.metrics,
                     endpoint,
                     upstream_method,
+                    path,
                     &parts.headers,
                     parts.uri.authority(),
                     &forwarding_headers,
@@ -1273,6 +1677,7 @@ async fn dispatch_request(
                     &state.metrics,
                     endpoint,
                     upstream_method,
+                    path,
                     &parts.headers,
                     parts.uri.authority(),
                     &forwarding_headers,
@@ -1285,7 +1690,9 @@ async fn dispatch_request(
                     state.config.tracing_enabled,
                 )
                 .await?;
-                let mut headers = HeaderMap::with_capacity(endpoint.response_headers.len() + 3);
+                let mut headers = HeaderMap::with_capacity(
+                    endpoint.response_headers.len() + endpoint.set_response_headers.len() + 3,
+                );
                 headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
                 Ok(ExecOutput::Buffered {
                     status: res.status,
@@ -1331,9 +1738,7 @@ async fn dispatch_request(
             if let Some(leader) = coalesce_leader.take() {
                 leader.complete_uncacheable();
             }
-            for (k, v) in &endpoint.response_headers {
-                headers.append(k.clone(), v.clone());
-            }
+            endpoint.apply_response_headers(&mut headers);
             let resp_body = if is_head {
                 drop(body);
                 full_body(Bytes::new())
@@ -1351,9 +1756,7 @@ async fn dispatch_request(
             body,
             upstream_cacheable,
         } => {
-            for (k, v) in &endpoint.response_headers {
-                headers.append(k.clone(), v.clone());
-            }
+            endpoint.apply_response_headers(&mut headers);
 
             // Store uncompressed response in cache only when status is 2xx and neither upstream
             // nor endpoint response headers forbid caching (Set-Cookie, Cache-Control: no-store/private).
@@ -1465,6 +1868,7 @@ async fn resolve_cache_miss_or_stale(
                             key.to_string(),
                             leader,
                             upstream_method.clone(),
+                            parts.uri.path().to_string(),
                             parts.headers.clone(),
                             parts.uri.authority().cloned(),
                             forwarding_headers,
@@ -1629,6 +2033,7 @@ fn spawn_swr_background_refresh(
     cache_key: String,
     leader: InFlightLeader,
     upstream_method: Method,
+    req_path: String,
     req_headers: HeaderMap,
     req_authority: Option<http::uri::Authority>,
     forwarding_headers: SmallVec<[(HeaderName, HeaderValue); 4]>,
@@ -1676,6 +2081,7 @@ fn spawn_swr_background_refresh(
                         &metrics,
                         &endpoint,
                         &upstream_method,
+                        &req_path,
                         &req_headers,
                         req_authority.as_ref(),
                         &forwarding_headers,
@@ -1708,6 +2114,7 @@ fn spawn_swr_background_refresh(
                         &metrics,
                         &endpoint,
                         &upstream_method,
+                        &req_path,
                         &req_headers,
                         req_authority.as_ref(),
                         &forwarding_headers,
@@ -1721,7 +2128,9 @@ fn spawn_swr_background_refresh(
                     )
                     .await
                     .ok()?;
-                    let mut headers = HeaderMap::with_capacity(endpoint.response_headers.len() + 3);
+                    let mut headers = HeaderMap::with_capacity(
+                        endpoint.response_headers.len() + endpoint.set_response_headers.len() + 3,
+                    );
                     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
                     Some((res.status, headers, res.body, res.upstream_cacheable))
                 }
@@ -1740,9 +2149,7 @@ fn spawn_swr_background_refresh(
         };
 
         if let Ok(Some((status, mut headers, body, upstream_cacheable))) = result {
-            for (k, v) in &endpoint.response_headers {
-                headers.append(k.clone(), v.clone());
-            }
+            endpoint.apply_response_headers(&mut headers);
             if status.is_success() && upstream_cacheable && is_response_cacheable(&headers) {
                 if let Some(cluster_cache) = &endpoint.cluster_cache {
                     if let Some(entry) = cache.insert(cache_key.clone(), status, headers, body) {
@@ -1799,7 +2206,9 @@ async fn build_cached_response(
     };
 
     let resp_body = if is_head {
-        resp_headers.insert(CONTENT_LENGTH, HeaderValue::from(out_bytes.len()));
+        if !out_bytes.is_empty() || !resp_headers.contains_key(CONTENT_LENGTH) {
+            resp_headers.insert(CONTENT_LENGTH, HeaderValue::from(out_bytes.len()));
+        }
         full_body(Bytes::new())
     } else {
         full_body(out_bytes)
@@ -1918,4 +2327,26 @@ fn error_json(status: StatusCode, msg: &str) -> Response<ProxyBody> {
     let bytes =
         serde_json::to_vec(&payload).unwrap_or_else(|_| b"{\"error\":\"internal error\"}".to_vec());
     json_response(status, Bytes::from(bytes))
+}
+
+/// Build a `429 Too Many Requests` response with standard `Retry-After` and `RateLimit-*` headers.
+#[inline]
+fn rate_limit_response(decision: RateLimitDecision) -> Response<ProxyBody> {
+    let retry_secs = decision.retry_after_ms.div_ceil(1000).max(1);
+    let mut resp = error_json(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
+    let hdrs = resp.headers_mut();
+    hdrs.insert(RETRY_AFTER, HeaderValue::from(retry_secs));
+    hdrs.insert(
+        HeaderName::from_static("ratelimit-limit"),
+        HeaderValue::from(decision.limit),
+    );
+    hdrs.insert(
+        HeaderName::from_static("ratelimit-remaining"),
+        HeaderValue::from_static("0"),
+    );
+    hdrs.insert(
+        HeaderName::from_static("ratelimit-reset"),
+        HeaderValue::from(retry_secs),
+    );
+    resp
 }

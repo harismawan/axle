@@ -1,11 +1,12 @@
 use crate::cluster::events::{ClusterEvent, EventBus};
 use crate::config::compiled::{CompiledUrlTemplate, HostOverride};
-use crate::config::{DiscoveryConfig, HealthCheckConfig, OutlierDetectionConfig};
+use crate::config::{DiscoveryConfig, HealthCheckConfig, LbStrategy, OutlierDetectionConfig};
 use crate::proxy::client::{UpstreamBody, UpstreamClient};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use futures_util::stream::{self, StreamExt};
 use http::header::HOST;
 use http::{Method, Request, Uri};
+use http_body_util::BodyExt;
 use parking_lot::Mutex;
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
@@ -92,10 +93,116 @@ impl Drop for BackgroundTaskGuard {
     }
 }
 
-/// Per-host health and passive outlier state.
+/// Maximum pre-expanded Nginx Smooth Weighted Round-Robin table length (O(1) array lookup).
+const MAX_PREEXPANDED_SWRR_SLOTS: u64 = 4096;
+
+#[inline]
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a.max(1)
+}
+
+/// Lock-free weighted host selection schedule pre-computed at compile time.
+/// - `Uniform`: all weights equal -> single modulo (`0` extra overhead).
+/// - `SmoothTable`: exact Nginx Smooth Weighted Round-Robin sequence (`O(1)` lookup, zero locks).
+/// - `Cumulative`: fallback for huge coprime weights (`sum > 4096`) using coprime-stride binary search.
+#[derive(Debug, Clone)]
+pub enum WeightedSchedule {
+    Uniform,
+    SmoothTable(Vec<u16>),
+    Cumulative { prefix: Vec<u64>, total: u64 },
+}
+
+impl WeightedSchedule {
+    pub fn from_weights(weights: &[u32]) -> Self {
+        if weights.len() <= 1 {
+            return Self::Uniform;
+        }
+        let first = weights[0].max(1);
+        if weights.iter().all(|&w| w.max(1) == first) {
+            return Self::Uniform;
+        }
+
+        let mut g = weights[0].max(1) as u64;
+        for &w in &weights[1..] {
+            g = gcd_u64(g, w.max(1) as u64);
+        }
+        let reduced: Vec<u64> = weights.iter().map(|&w| (w.max(1) as u64) / g).collect();
+        let sum: u64 = reduced.iter().copied().fold(0u64, u64::saturating_add);
+
+        if sum <= MAX_PREEXPANDED_SWRR_SLOTS && weights.len() <= u16::MAX as usize {
+            // Exact Nginx Smooth Weighted Round-Robin pre-expanded once at compile time
+            let mut current = vec![0i64; reduced.len()];
+            let total_i = sum as i64;
+            let mut slots = Vec::with_capacity(sum as usize);
+            for _ in 0..sum {
+                let mut best_idx = 0usize;
+                let mut best_val = i64::MIN;
+                for i in 0..reduced.len() {
+                    current[i] += reduced[i] as i64;
+                    if current[i] > best_val {
+                        best_val = current[i];
+                        best_idx = i;
+                    }
+                }
+                current[best_idx] -= total_i;
+                slots.push(best_idx as u16);
+            }
+            return Self::SmoothTable(slots);
+        }
+
+        let mut prefix = Vec::with_capacity(reduced.len());
+        let mut acc = 0u64;
+        for r in reduced {
+            acc = acc.saturating_add(r);
+            prefix.push(acc);
+        }
+        Self::Cumulative {
+            prefix,
+            total: acc.max(1),
+        }
+    }
+
+    /// Pick the primary host index for `cursor` (`attempt == 0`) in O(1) (or O(log N) for huge coprime weights).
+    #[inline]
+    pub fn pick(&self, cursor: usize, host_len: usize) -> usize {
+        if host_len <= 1 {
+            return 0;
+        }
+        match self {
+            Self::Uniform => cursor % host_len,
+            Self::SmoothTable(slots) => (slots[cursor % slots.len()] as usize) % host_len,
+            Self::Cumulative { prefix, total } => {
+                // Weyl/golden-ratio coprime stride spreads consecutive requests smoothly across weights
+                let target = (cursor as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) % *total;
+                let idx = prefix.partition_point(|&c| c <= target);
+                idx.min(host_len - 1)
+            }
+        }
+    }
+}
+
+/// RAII guard tracking an active upstream request on a `HostSlot` for `least_connections` LB.
+/// Only created when `lb_strategy: least_connections` is active (zero cost for `round_robin`).
+pub struct HostInFlightGuard(Arc<HostSlot>);
+
+impl Drop for HostInFlightGuard {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Per-host health, weight, active in-flight load, and passive outlier state.
 pub struct HostSlot {
     pub host: String,
     pub static_uri: Option<Uri>,
+    pub weight: u32,
+    in_flight: AtomicUsize,
     active_healthy: AtomicBool,
     active_successes: AtomicU32,
     active_failures: AtomicU32,
@@ -111,9 +218,15 @@ pub struct HostSlot {
 
 impl HostSlot {
     pub fn new(host: String, static_uri: Option<Uri>) -> Self {
+        Self::with_weight(host, static_uri, 1)
+    }
+
+    pub fn with_weight(host: String, static_uri: Option<Uri>, weight: u32) -> Self {
         Self {
             host,
             static_uri,
+            weight: weight.max(1),
+            in_flight: AtomicUsize::new(0),
             active_healthy: AtomicBool::new(true),
             active_successes: AtomicU32::new(0),
             active_failures: AtomicU32::new(0),
@@ -123,6 +236,17 @@ impl HostSlot {
             remote_ejected_until_ms: AtomicU64::new(0),
             decay_after_ms: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    pub fn in_flight_count(&self) -> usize {
+        self.in_flight.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn acquire_in_flight(self: &Arc<Self>) -> HostInFlightGuard {
+        self.in_flight.fetch_add(1, Ordering::Relaxed);
+        HostInFlightGuard(Arc::clone(self))
     }
 
     /// Returns `true` when this host is actively healthy AND not currently ejected locally or remotely.
@@ -260,16 +384,27 @@ impl HostSlot {
 }
 
 /// Lock-free host pool supporting active health checks, passive outlier detection,
-/// fail-open round-robin selection, and atomic host list replacement (for DNS discovery).
+/// weighted smooth round-robin / least-connections selection, fail-open fallback,
+/// and atomic host list replacement (for DNS discovery).
 pub struct HostHealthPool {
     pub hosts: ArcSwap<Vec<Arc<HostSlot>>>,
+    schedule: ArcSwap<WeightedSchedule>,
+    pub lb_strategy: LbStrategy,
     epoch: Instant,
     pub health_check: Option<HealthCheckConfig>,
     pub outlier_detection: Option<OutlierDetectionConfig>,
     rr_counter: AtomicUsize,
+    fallback_counter: AtomicUsize,
     cluster_sink: ArcSwapOption<ClusterSink>,
     max_remote_ejection_percent: AtomicU8,
     remote_eject_lock: Mutex<()>,
+}
+
+#[inline]
+fn less_weighted_load(a: &HostSlot, b: &HostSlot) -> bool {
+    let load_a = (a.in_flight_count() as u64).saturating_mul(b.weight as u64);
+    let load_b = (b.in_flight_count() as u64).saturating_mul(a.weight as u64);
+    load_a < load_b
 }
 
 impl HostHealthPool {
@@ -278,12 +413,31 @@ impl HostHealthPool {
         health_check: Option<HealthCheckConfig>,
         outlier_detection: Option<OutlierDetectionConfig>,
     ) -> Self {
+        Self::with_strategy(
+            initial_slots,
+            LbStrategy::RoundRobin,
+            health_check,
+            outlier_detection,
+        )
+    }
+
+    pub fn with_strategy(
+        initial_slots: Vec<Arc<HostSlot>>,
+        lb_strategy: LbStrategy,
+        health_check: Option<HealthCheckConfig>,
+        outlier_detection: Option<OutlierDetectionConfig>,
+    ) -> Self {
+        let weights: Vec<u32> = initial_slots.iter().map(|s| s.weight).collect();
+        let schedule = WeightedSchedule::from_weights(&weights);
         Self {
             hosts: ArcSwap::from_pointee(initial_slots),
+            schedule: ArcSwap::from_pointee(schedule),
+            lb_strategy,
             epoch: Instant::now(),
             health_check,
             outlier_detection,
             rr_counter: AtomicUsize::new(0),
+            fallback_counter: AtomicUsize::new(0),
             cluster_sink: ArcSwapOption::empty(),
             max_remote_ejection_percent: AtomicU8::new(DEFAULT_MAX_REMOTE_EJECTION_PERCENT),
             remote_eject_lock: Mutex::new(()),
@@ -425,6 +579,11 @@ impl HostHealthPool {
     }
 
     #[inline]
+    pub fn tracks_in_flight(&self) -> bool {
+        self.lb_strategy == LbStrategy::LeastConnections
+    }
+
+    #[inline]
     pub fn now_ms(&self) -> u64 {
         // +1 so valid ejection deadlines are always non-zero (0 means not ejected)
         (self.epoch.elapsed().as_millis() as u64).saturating_add(1)
@@ -437,29 +596,157 @@ impl HostHealthPool {
     }
 
     /// Select a host for `(start_cursor, attempt)`:
-    /// - Skips unhealthy or currently ejected hosts.
-    /// - If ALL hosts are unhealthy/ejected, fails open and returns the round-robin host anyway.
+    /// - Honors `lb_strategy` (`RoundRobin` with smooth weights, or `LeastConnections` weighted).
+    /// - Skips unhealthy or currently ejected hosts (preserving proportional weights when a host is down).
+    /// - Retries (`attempt > 0`) step to other hosts to avoid retrying the same failing host.
+    /// - If ALL hosts are unhealthy/ejected, fails open.
     /// - Returns `None` only when the host list is empty (e.g. unresolved DNS discovery).
     pub fn select_host(&self, start_cursor: usize, attempt: u32) -> Option<Arc<HostSlot>> {
+        self.select_host_avoiding(start_cursor, attempt, None)
+    }
+
+    /// Select a host for `(start_cursor, attempt)`, avoiding `avoid` on retries (`attempt > 0`)
+    /// whenever another healthy host is available (critical for `least_connections` failover when
+    /// a fast-failing host immediately drops back to 0 in-flight).
+    pub fn select_host_avoiding(
+        &self,
+        start_cursor: usize,
+        attempt: u32,
+        avoid: Option<&HostSlot>,
+    ) -> Option<Arc<HostSlot>> {
         let list = self.hosts.load();
         let len = list.len();
         if len == 0 {
             return None;
         }
-        let now_ms = self.now_ms();
-        let base = (start_cursor.wrapping_add(attempt as usize)) % len;
         if len == 1 {
             return Some(Arc::clone(&list[0]));
         }
-        for offset in 0..len {
-            let idx = (base + offset) % len;
-            let slot = &list[idx];
-            if slot.is_available(now_ms) {
-                return Some(Arc::clone(slot));
+        let now_ms = self.now_ms();
+
+        match self.lb_strategy {
+            LbStrategy::RoundRobin => {
+                let sched = self.schedule.load();
+                let primary = sched.pick(start_cursor, len);
+
+                if attempt == 0 {
+                    if list[primary].is_available(now_ms) {
+                        return Some(Arc::clone(&list[primary]));
+                    }
+                    // Primary host is unhealthy/ejected: redistribute proportionally across remaining
+                    // healthy hosts using a dedicated fallback counter and GCD-reduced weights so
+                    // distribution is independent of which slots the unhealthy host occupied.
+                    let mut g = 0u64;
+                    for slot in list.iter() {
+                        if slot.is_available(now_ms) {
+                            let w = slot.weight as u64;
+                            g = if g == 0 { w } else { gcd_u64(g, w) };
+                        }
+                    }
+                    if let Some(g) = std::num::NonZeroU64::new(g) {
+                        let avail_reduced: u64 = list
+                            .iter()
+                            .filter(|s| s.is_available(now_ms))
+                            .map(|s| (s.weight as u64) / g)
+                            .sum();
+                        if avail_reduced > 0 {
+                            let fb = self.fallback_counter.fetch_add(1, Ordering::Relaxed) as u64;
+                            let mut target = fb % avail_reduced;
+                            for slot in list.iter() {
+                                if !slot.is_available(now_ms) {
+                                    continue;
+                                }
+                                let w = (slot.weight as u64) / g;
+                                if target < w {
+                                    return Some(Arc::clone(slot));
+                                }
+                                target -= w;
+                            }
+                        }
+                    }
+                    // Fail open: all hosts are unhealthy/ejected
+                    Some(Arc::clone(&list[primary]))
+                } else {
+                    // Retry failover: step away from primary host
+                    let base = (primary + attempt as usize) % len;
+                    for offset in 0..len {
+                        let idx = (base + offset) % len;
+                        let slot = &list[idx];
+                        if slot.is_available(now_ms) {
+                            return Some(Arc::clone(slot));
+                        }
+                    }
+                    Some(Arc::clone(&list[base]))
+                }
+            }
+            LbStrategy::LeastConnections => {
+                // Seed starting slot via weighted schedule so idle/equal-load pools honor host weights.
+                let primary = self.schedule.load().pick(start_cursor, len);
+                let start = if attempt == 0 {
+                    primary
+                } else {
+                    (primary + attempt as usize) % len
+                };
+                if len > 8 && attempt == 0 {
+                    // Power-of-Two-Choices (P2C) for large pools (> 8 hosts)
+                    let idx_a = start;
+                    let step = ((start_cursor.wrapping_mul(0x9e37_79b9) ^ (start_cursor >> 7))
+                        % (len - 1))
+                        + 1;
+                    let idx_b = (idx_a + step) % len;
+                    let a = &list[idx_a];
+                    let b = &list[idx_b];
+                    match (a.is_available(now_ms), b.is_available(now_ms)) {
+                        (true, true) => {
+                            return Some(if less_weighted_load(b, a) {
+                                Arc::clone(b)
+                            } else {
+                                Arc::clone(a)
+                            });
+                        }
+                        (true, false) => return Some(Arc::clone(a)),
+                        (false, true) => return Some(Arc::clone(b)),
+                        (false, false) => {}
+                    }
+                }
+
+                // Exact scan across available hosts, rotating tie-break by `start` and avoiding the
+                // just-failed host on retries whenever another healthy host exists.
+                let mut best: Option<&Arc<HostSlot>> = None;
+                let mut avoided_avail: Option<&Arc<HostSlot>> = None;
+                for offset in 0..len {
+                    let slot = &list[(start + offset) % len];
+                    if !slot.is_available(now_ms) {
+                        continue;
+                    }
+                    if attempt > 0 && avoid.is_some_and(|a| std::ptr::eq(a, Arc::as_ptr(slot))) {
+                        avoided_avail = Some(slot);
+                        continue;
+                    }
+                    if best.is_none_or(|cur| less_weighted_load(slot, cur)) {
+                        best = Some(slot);
+                    }
+                }
+                if let Some(chosen) = best.or(avoided_avail) {
+                    return Some(Arc::clone(chosen));
+                }
+
+                // Fail open: pick least-loaded host even though all are unhealthy/ejected
+                let mut fallback: Option<&Arc<HostSlot>> = None;
+                let mut avoided_fb: Option<&Arc<HostSlot>> = None;
+                for offset in 0..len {
+                    let slot = &list[(start + offset) % len];
+                    if attempt > 0 && avoid.is_some_and(|a| std::ptr::eq(a, Arc::as_ptr(slot))) {
+                        avoided_fb = Some(slot);
+                        continue;
+                    }
+                    if fallback.is_none_or(|cur| less_weighted_load(slot, cur)) {
+                        fallback = Some(slot);
+                    }
+                }
+                Some(Arc::clone(fallback.or(avoided_fb).unwrap_or(&list[start])))
             }
         }
-        // Fail open: all hosts are marked unhealthy/ejected, try them round-robin anyway
-        Some(Arc::clone(&list[base]))
     }
 
     /// Replace the active host list atomically (used by DNS discovery), preserving existing
@@ -480,6 +767,9 @@ impl HostHealthPool {
                 next.push(Arc::new(HostSlot::new(host, static_uri)));
             }
         }
+        let weights: Vec<u32> = next.iter().map(|s| s.weight).collect();
+        self.schedule
+            .store(Arc::new(WeightedSchedule::from_weights(&weights)));
         self.hosts.store(Arc::new(next));
     }
 
@@ -551,6 +841,10 @@ pub fn spawn_health_check_task(
     })
 }
 
+/// Maximum response bytes drained from an active health probe so HTTP/1.1 keep-alive
+/// connections can be returned to the upstream pool without unbounded memory reads.
+const MAX_HEALTH_PROBE_DRAIN_BYTES: usize = 64 * 1024;
+
 async fn probe_single_host(
     client: &UpstreamClient,
     probe_url: &str,
@@ -565,7 +859,8 @@ async fn probe_single_host(
         return false;
     };
 
-    match tokio::time::timeout(hc.timeout, client.request(req)).await {
+    let deadline = tokio::time::Instant::now() + hc.timeout;
+    match tokio::time::timeout_at(deadline, client.request(req)).await {
         Ok(Ok(resp)) => {
             let status = resp.status().as_u16();
             let ok = status == hc.expected_status;
@@ -576,6 +871,19 @@ async fn probe_single_host(
                     expected = hc.expected_status,
                     "active health probe returned unexpected status"
                 );
+            }
+            // Drain small probe bodies to EOF so hyper returns the HTTP/1.1 connection to the pool.
+            let mut body = resp.into_body();
+            let mut drained = 0usize;
+            while drained < MAX_HEALTH_PROBE_DRAIN_BYTES {
+                match tokio::time::timeout_at(deadline, body.frame()).await {
+                    Ok(Some(Ok(frame))) => {
+                        if let Some(data) = frame.data_ref() {
+                            drained = drained.saturating_add(data.len());
+                        }
+                    }
+                    _ => break,
+                }
             }
             ok
         }
@@ -1256,5 +1564,117 @@ mod tests {
         pool.record_passive_outcome(&s3, true);
         assert_eq!(rx1.try_recv(), Err(TryRecvError::Empty));
         assert_eq!(rx2.try_recv(), Err(TryRecvError::Empty));
+    }
+
+    #[test]
+    fn weighted_swrr_smooth_canary_redistribution_and_least_connections() {
+        // 1. Smooth weighted round-robin: [90, 10] reduces to period 10 with exact 9:1 split
+        let sched = WeightedSchedule::from_weights(&[90, 10]);
+        let mut counts = [0usize; 2];
+        for c in 0..20 {
+            counts[sched.pick(c, 2)] += 1;
+        }
+        assert_eq!(counts, [18, 2]);
+
+        // 2. When heavy host (80) is unhealthy, remaining [15, 5] keep exact 3:1 ratio
+        let hc = HealthCheckConfig {
+            path: "/h".into(),
+            interval: Duration::from_secs(1),
+            timeout: Duration::from_secs(1),
+            healthy_threshold: 1,
+            unhealthy_threshold: 1,
+            expected_status: 200,
+        };
+        let s0 = Arc::new(HostSlot::with_weight("http://h0".into(), None, 80));
+        let s1 = Arc::new(HostSlot::with_weight("http://h1".into(), None, 15));
+        let s2 = Arc::new(HostSlot::with_weight("http://h2".into(), None, 5));
+        s0.record_active_result(false, &hc);
+        let pool =
+            HostHealthPool::with_strategy(vec![s0, s1, s2], LbStrategy::RoundRobin, Some(hc), None);
+        let mut h1 = 0usize;
+        let mut h2 = 0usize;
+        for c in 0..40 {
+            let picked = pool.select_host(c, 0).unwrap();
+            if picked.host == "http://h1" {
+                h1 += 1;
+            } else if picked.host == "http://h2" {
+                h2 += 1;
+            } else {
+                panic!("unhealthy host h0 must be skipped");
+            }
+        }
+        assert_eq!(h1, 30);
+        assert_eq!(h2, 10);
+
+        // 3. Weighted least-connections: picks host with lowest (in_flight / weight)
+        let lc0 = Arc::new(HostSlot::with_weight("http://a".into(), None, 2));
+        let lc1 = Arc::new(HostSlot::with_weight("http://b".into(), None, 1));
+        let lc_pool = HostHealthPool::with_strategy(
+            vec![Arc::clone(&lc0), Arc::clone(&lc1)],
+            LbStrategy::LeastConnections,
+            None,
+            None,
+        );
+        // Load lc0 with 1 in-flight (1/2 = 0.5), lc1 has 0 in-flight (0/1 = 0.0) -> must pick lc1
+        let _g0 = lc0.acquire_in_flight();
+        assert_eq!(lc_pool.select_host(0, 0).unwrap().host, "http://b");
+
+        // Load lc1 with 1 in-flight (1/1 = 1.0) while lc0 has 1/2 = 0.5 -> must pick lc0!
+        let _g1 = lc1.acquire_in_flight();
+        assert_eq!(lc_pool.select_host(1, 0).unwrap().host, "http://a");
+    }
+
+    #[test]
+    fn fallback_redistribution_uncorrelated_and_least_connections_idle_weights_and_retry_avoid() {
+        let hc = HealthCheckConfig {
+            path: "/h".into(),
+            interval: Duration::from_secs(1),
+            timeout: Duration::from_secs(1),
+            healthy_threshold: 1,
+            unhealthy_threshold: 1,
+            expected_status: 200,
+        };
+        // 1. [4, 1, 1] with host 0 down must split exact 50/50 between equal-weight h1 and h2
+        let f0 = Arc::new(HostSlot::with_weight("http://h0".into(), None, 4));
+        let f1 = Arc::new(HostSlot::with_weight("http://h1".into(), None, 1));
+        let f2 = Arc::new(HostSlot::with_weight("http://h2".into(), None, 1));
+        f0.record_active_result(false, &hc);
+        let fb_pool =
+            HostHealthPool::with_strategy(vec![f0, f1, f2], LbStrategy::RoundRobin, Some(hc), None);
+        let (mut c1, mut c2) = (0usize, 0usize);
+        for c in 0..60 {
+            match fb_pool.select_host(c, 0).unwrap().host.as_str() {
+                "http://h1" => c1 += 1,
+                "http://h2" => c2 += 1,
+                other => panic!("unexpected host {other}"),
+            }
+        }
+        assert_eq!((c1, c2), (30, 30));
+
+        // 2. LeastConnections idle pool with [90, 10] weights honors exact 9:1 split
+        let w0 = Arc::new(HostSlot::with_weight("http://stable".into(), None, 90));
+        let w1 = Arc::new(HostSlot::with_weight("http://canary".into(), None, 10));
+        let lc_weighted = HostHealthPool::with_strategy(
+            vec![Arc::clone(&w0), Arc::clone(&w1)],
+            LbStrategy::LeastConnections,
+            None,
+            None,
+        );
+        let (mut ws, mut wc) = (0usize, 0usize);
+        for c in 0..20 {
+            if lc_weighted.select_host(c, 0).unwrap().host == "http://stable" {
+                ws += 1;
+            } else {
+                wc += 1;
+            }
+        }
+        assert_eq!((ws, wc), (18, 2));
+
+        // 3. LeastConnections retry (attempt > 0) avoids fast-failing host (0 in-flight) even if peer is busy
+        let _busy_canary = w1.acquire_in_flight();
+        let retried = lc_weighted
+            .select_host_avoiding(0, 1, Some(w0.as_ref()))
+            .unwrap();
+        assert_eq!(retried.host, "http://canary");
     }
 }
