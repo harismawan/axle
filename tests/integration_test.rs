@@ -8742,3 +8742,1339 @@ endpoints:
 
     let _ = tx.send(());
 }
+
+#[tokio::test]
+async fn test_health_probe_drains_body_and_reuses_keepalive_connection() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = listener.local_addr().unwrap();
+    let tcp_accepts = Arc::new(AtomicUsize::new(0));
+    let probe_requests = Arc::new(AtomicUsize::new(0));
+
+    let accepts_c = Arc::clone(&tcp_accepts);
+    let reqs_c = Arc::clone(&probe_requests);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            accepts_c.fetch_add(1, Ordering::SeqCst);
+            let reqs_inner = Arc::clone(&reqs_c);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                while let Ok(n) = stream.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    reqs_inner.fetch_add(1, Ordering::SeqCst);
+                    let body = br#"{"status":"healthy","details":"non-empty-payload"}"#;
+                    let mut resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                        body.len()
+                    )
+                    .into_bytes();
+                    resp.extend_from_slice(body);
+                    if stream.write_all(&resp).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  timeout: "2s"
+endpoints:
+  - path: "/hc"
+    method: "GET"
+    backends:
+      - hosts: ["http://{up_addr}"]
+        url_pattern: "/health"
+        health_check:
+          path: "/health"
+          interval: "30ms"
+          timeout: "500ms"
+          healthy_threshold: 1
+          unhealthy_threshold: 2
+"#
+    );
+
+    let (_gw_url, tx) = start_gateway(&yaml).await;
+    tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+
+    let probes = probe_requests.load(Ordering::SeqCst);
+    let accepts = tcp_accepts.load(Ordering::SeqCst);
+    assert!(
+        probes >= 3,
+        "expected >= 3 active health probes, got {probes}"
+    );
+    assert_eq!(
+        accepts, 1,
+        "active health probes must drain body and reuse 1 keep-alive TCP connection (got {accepts} accepts for {probes} probes)"
+    );
+
+    let _ = tx.send(());
+}
+
+#[tokio::test]
+async fn test_aggregate_body_error_triggers_passive_outlier_ejection() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Broken host: sends valid HTTP 200 headers with Content-Length: 100 then drops TCP mid-body
+    let broken_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let broken_addr = broken_listener.local_addr().unwrap();
+    let broken_hits = Arc::new(AtomicUsize::new(0));
+    let broken_hits_c = Arc::clone(&broken_hits);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = broken_listener.accept().await else {
+                break;
+            };
+            let hits = Arc::clone(&broken_hits_c);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                if stream.read(&mut buf).await.is_ok() {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"partial\":",
+                        )
+                        .await;
+                    // Abruptly close socket mid-body -> triggers BodyReadError::Io
+                }
+            });
+        }
+    });
+
+    // Healthy host
+    let good_hits = Arc::new(AtomicUsize::new(0));
+    let good_hits_c = Arc::clone(&good_hits);
+    let good_url = spawn_mock_server(move |_req| {
+        let hits = Arc::clone(&good_hits_c);
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  timeout: "2s"
+endpoints:
+  - path: "/agg-outlier"
+    method: "GET"
+    output_encoding: "json"
+    backends:
+      - hosts: ["http://{broken_addr}", "{good_url}"]
+        url_pattern: "/data"
+        retries: 0
+        outlier_detection:
+          consecutive_failures: 1
+          base_ejection_time: "5s"
+          max_ejection_time: "10s"
+"#
+    );
+
+    let (gw_url, tx) = start_gateway(&yaml).await;
+    let client = reqwest::Client::new();
+
+    // First request hits broken_addr (idx 0) -> 502 due to mid-body EOF -> must eject broken_addr!
+    let r1 = client
+        .get(format!("{gw_url}/agg-outlier"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 502);
+    assert_eq!(broken_hits.load(Ordering::SeqCst), 1);
+
+    // Subsequent 4 requests must all skip ejected broken_addr and succeed via good_url!
+    for _ in 0..4 {
+        let r = client
+            .get(format!("{gw_url}/agg-outlier"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+    }
+    assert_eq!(
+        broken_hits.load(Ordering::SeqCst),
+        1,
+        "broken host must remain ejected after mid-body read failure"
+    );
+    assert_eq!(good_hits.load(Ordering::SeqCst), 4);
+
+    let _ = tx.send(());
+}
+
+#[tokio::test]
+async fn test_cors_preflight_rate_limited_non_cors_options_routed_and_cached_head_preserves_cl() {
+    let options_hits = Arc::new(AtomicUsize::new(0));
+    let head_hits = Arc::new(AtomicUsize::new(0));
+
+    let opt_c = Arc::clone(&options_hits);
+    let head_c = Arc::clone(&head_hits);
+    let upstream_url = spawn_mock_server(move |req| {
+        let opt_c = Arc::clone(&opt_c);
+        let head_c = Arc::clone(&head_c);
+        async move {
+            if req.method() == http::Method::OPTIONS {
+                opt_c.fetch_add(1, Ordering::SeqCst);
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header("X-Custom-Options", "from-upstream")
+                    .body(Full::new(Bytes::from_static(b"options-ok")))
+                    .unwrap();
+            }
+            if req.method() == http::Method::HEAD {
+                head_c.fetch_add(1, Ordering::SeqCst);
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header(http::header::CONTENT_LENGTH, "12345")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap();
+            }
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  timeout: "2s"
+cors:
+  allow_origins: ["https://allowed.example.com"]
+  allow_methods: ["GET", "OPTIONS"]
+  allow_credentials: true
+endpoints:
+  - path: "/custom-opt"
+    method: "OPTIONS"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/custom-opt"
+
+  - path: "/limited"
+    method: "GET"
+    output_encoding: "no-op"
+    rate_limit:
+      per_second: 1
+      burst: 1
+      strategy: "ip"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/limited"
+
+  - path: "/cached-head"
+    method: "HEAD"
+    output_encoding: "no-op"
+    cache_ttl: "60s"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/cached-head"
+"#
+    );
+
+    let (gw_url, tx) = start_gateway(&yaml).await;
+    let client = reqwest::Client::new();
+
+    // 1. Non-CORS OPTIONS (no Origin header) routes to explicit OPTIONS endpoint
+    let non_cors = client
+        .request(reqwest::Method::OPTIONS, format!("{gw_url}/custom-opt"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(non_cors.status(), 200);
+    assert_eq!(
+        non_cors.headers().get("x-custom-options").unwrap(),
+        "from-upstream"
+    );
+    assert_eq!(options_hits.load(Ordering::SeqCst), 1);
+
+    // 2. CORS preflight on /limited consumes rate limit and returns 429 with Retry-After + RateLimit-*
+    let pre1 = client
+        .request(reqwest::Method::OPTIONS, format!("{gw_url}/limited"))
+        .header("Origin", "https://allowed.example.com")
+        .header("Access-Control-Request-Method", "GET")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pre1.status(), 204);
+
+    let pre2 = client
+        .request(reqwest::Method::OPTIONS, format!("{gw_url}/limited"))
+        .header("Origin", "https://allowed.example.com")
+        .header("Access-Control-Request-Method", "GET")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pre2.status(), 429);
+    assert!(pre2.headers().get("retry-after").is_some());
+    assert_eq!(pre2.headers().get("ratelimit-limit").unwrap(), "1");
+    assert_eq!(pre2.headers().get("ratelimit-remaining").unwrap(), "0");
+    assert!(pre2.headers().get("ratelimit-reset").is_some());
+
+    // 3. Explicit HEAD route with cache_ttl preserves Content-Length: 12345 on both MISS and HIT
+    let h1 = client
+        .head(format!("{gw_url}/cached-head"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(h1.status(), 200);
+    assert_eq!(h1.headers().get("x-axle-cache").unwrap(), "MISS");
+    assert_eq!(
+        h1.headers().get(http::header::CONTENT_LENGTH).unwrap(),
+        "12345"
+    );
+
+    let h2 = client
+        .head(format!("{gw_url}/cached-head"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(h2.status(), 200);
+    assert_eq!(h2.headers().get("x-axle-cache").unwrap(), "HIT");
+    assert_eq!(
+        h2.headers().get(http::header::CONTENT_LENGTH).unwrap(),
+        "12345",
+        "cached explicit HEAD route must preserve upstream Content-Length instead of overwriting with 0"
+    );
+    assert_eq!(head_hits.load(Ordering::SeqCst), 1);
+
+    let _ = tx.send(());
+}
+
+#[tokio::test]
+async fn test_retry_status_filter_budget_metrics_pruning_and_readiness_probe() {
+    let calls_501 = Arc::new(AtomicUsize::new(0));
+    let calls_429 = Arc::new(AtomicUsize::new(0));
+    let calls_budget = Arc::new(AtomicUsize::new(0));
+
+    let c501 = Arc::clone(&calls_501);
+    let c429 = Arc::clone(&calls_429);
+    let cbud = Arc::clone(&calls_budget);
+    let upstream_url = spawn_mock_server(move |req| {
+        let c501 = Arc::clone(&c501);
+        let c429 = Arc::clone(&c429);
+        let cbud = Arc::clone(&cbud);
+        async move {
+            match req.uri().path() {
+                "/not-impl" => {
+                    c501.fetch_add(1, Ordering::SeqCst);
+                    Response::builder()
+                        .status(StatusCode::NOT_IMPLEMENTED)
+                        .body(Full::new(Bytes::from_static(b"not impl")))
+                        .unwrap()
+                }
+                "/retry-429" => {
+                    let n = c429.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        Response::builder()
+                            .status(StatusCode::TOO_MANY_REQUESTS)
+                            .body(Full::new(Bytes::from_static(b"slow down")))
+                            .unwrap()
+                    } else {
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(CONTENT_TYPE, "application/json")
+                            .body(Full::new(Bytes::from_static(br#"{"retried":true}"#)))
+                            .unwrap()
+                    }
+                }
+                "/always-503" => {
+                    cbud.fetch_add(1, Ordering::SeqCst);
+                    Response::builder()
+                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                        .body(Full::new(Bytes::from_static(b"down")))
+                        .unwrap()
+                }
+                _ => Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+                    .unwrap(),
+            }
+        }
+    })
+    .await;
+
+    let yaml_v1 = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  timeout: "2s"
+  connect_timeout: "1s"
+endpoints:
+  - path: "/ep-501"
+    method: "GET"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/not-impl"
+        retries: 3
+        retry_backoff: "1ms"
+
+  - path: "/ep-429"
+    method: "GET"
+    output_encoding: "json"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/retry-429"
+        retries: 2
+        retry_backoff: "1ms"
+        retry_on_status: [429, 503]
+
+  - path: "/ep-budget"
+    method: "GET"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/always-503"
+        retries: 3
+        retry_backoff: "1ms"
+        retry_budget:
+          ratio: 0.1
+          min_retries_per_sec: 0
+        circuit_breaker:
+          max_errors: 10
+          timeout: "30s"
+
+  - path: "/ep-cached"
+    method: "GET"
+    output_encoding: "json"
+    cache_ttl: "60s"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/ok"
+
+  - path: "/ep-removed-on-reload"
+    method: "GET"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/ok"
+"#
+    );
+
+    let (gw_url, holder, tx) = start_gateway_with_holder(&yaml_v1).await;
+    let client = reqwest::Client::new();
+
+    // 1. HEAD /__health and GET/HEAD /__ready return 200 OK
+    let head_health = client
+        .head(format!("{gw_url}/__health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head_health.status(), 200);
+    assert!(head_health
+        .headers()
+        .get(http::header::CONTENT_LENGTH)
+        .is_some());
+
+    let ready_get = client
+        .get(format!("{gw_url}/__ready"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ready_get.status(), 200);
+    let ready_json: Value = ready_get.json().await.unwrap();
+    assert_eq!(ready_json["status"], "ready");
+
+    let ready_head = client
+        .head(format!("{gw_url}/__ready"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ready_head.status(), 200);
+
+    // 2. 501 Not Implemented is NOT retried by default
+    let r501 = client.get(format!("{gw_url}/ep-501")).send().await.unwrap();
+    assert_eq!(r501.status(), 501);
+    assert_eq!(
+        calls_501.load(Ordering::SeqCst),
+        1,
+        "501 Not Implemented must not be retried"
+    );
+
+    // 3. Explicit retry_on_status: [429, 503] retries 429 and succeeds on attempt 2
+    let r429 = client.get(format!("{gw_url}/ep-429")).send().await.unwrap();
+    assert_eq!(r429.status(), 200);
+    assert_eq!(calls_429.load(Ordering::SeqCst), 2);
+
+    // 4. Retry budget (ratio=0.1, min_retries_per_sec=0) blocks retry on first failing request
+    let rbud = client
+        .get(format!("{gw_url}/ep-budget"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rbud.status(), 503);
+    assert_eq!(
+        calls_budget.load(Ordering::SeqCst),
+        1,
+        "exhausted retry budget must skip retry attempts"
+    );
+
+    // 5. Prime cache & removed endpoint, then check new operational metrics
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/ep-cached"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/ep-removed-on-reload"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    let m1 = client
+        .get(format!("{gw_url}/__metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(m1.contains("axle_active_connections "));
+    assert!(m1.contains("axle_max_connections "));
+    assert!(m1.contains("axle_retry_budget_exhausted_total 1"));
+    assert!(m1.contains("axle_circuit_breaker_state{endpoint=\"GET /ep-budget\",backend=\"0\"} 0"));
+    assert!(m1.contains("axle_cache_bytes{endpoint=\"GET /ep-cached\"}"));
+    assert!(m1.contains("axle_cache_entries{endpoint=\"GET /ep-cached\"} 1"));
+    assert!(m1.contains("axle_cache_total_bytes "));
+    assert!(m1.contains("axle_rate_limit_overflow_total 0"));
+    assert!(m1.contains("/ep-removed-on-reload"));
+
+    // 6. SIGHUP reload removing /ep-removed-on-reload prunes stale metric series
+    let yaml_v2 = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  timeout: "2s"
+  connect_timeout: "1s"
+endpoints:
+  - path: "/ep-cached"
+    method: "GET"
+    output_encoding: "json"
+    cache_ttl: "60s"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/ok"
+"#
+    );
+    let cfg_v2 = GatewayConfig::from_yaml_str(&yaml_v2).unwrap();
+    reload_state_from_config(&holder, &cfg_v2).unwrap();
+
+    let m2 = client
+        .get(format!("{gw_url}/__metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !m2.contains("/ep-removed-on-reload"),
+        "removed endpoint metrics must be pruned on SIGHUP reload:\n{m2}"
+    );
+    assert!(m2.contains("/ep-cached"));
+
+    // 7. Draining flag causes /__ready to return 503 while /__health stays 200
+    holder.load().metrics.set_draining();
+    let r_draining = client
+        .get(format!("{gw_url}/__ready"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_draining.status(), 503);
+    let r_live = client
+        .get(format!("{gw_url}/__health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_live.status(), 200);
+
+    let _ = tx.send(());
+}
+
+#[tokio::test]
+async fn test_auth_async_io_clamped_to_endpoint_deadline() {
+    // Slow introspection IdP that sleeps 500ms before responding
+    let slow_idp = spawn_mock_server(|_req| async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"active":true}"#)))
+            .unwrap()
+    })
+    .await;
+
+    let upstream_url = spawn_mock_server(|_req| async {
+        Response::builder()
+            .status(StatusCode::OK)
+            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+            .unwrap()
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  timeout: "5s"
+endpoints:
+  - path: "/short-deadline"
+    method: "GET"
+    timeout: "120ms"
+    auth:
+      introspection:
+        url: "{slow_idp}/introspect"
+        client_id: "gw"
+        client_secret: "secret"
+        timeout: "3s"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/ok"
+"#
+    );
+
+    let (gw_url, tx) = start_gateway(&yaml).await;
+    let client = reqwest::Client::new();
+
+    let t0 = std::time::Instant::now();
+    let resp = client
+        .get(format!("{gw_url}/short-deadline"))
+        .header("Authorization", "Bearer tok-123")
+        .send()
+        .await
+        .unwrap();
+    let elapsed = t0.elapsed();
+
+    assert_eq!(resp.status(), 504);
+    assert!(
+        elapsed < std::time::Duration::from_millis(350),
+        "auth introspection must be clamped to 120ms endpoint_deadline, took {elapsed:?}"
+    );
+
+    let _ = tx.send(());
+}
+
+#[tokio::test]
+async fn test_path_and_header_manipulation_strip_add_prefix_and_request_response_headers() {
+    let upstream_url = spawn_mock_server(|req| async move {
+        let uri = req.uri().to_string();
+        let mut echo_hdrs = serde_json::Map::new();
+        for (k, v) in req.headers() {
+            if let Ok(s) = v.to_str() {
+                echo_hdrs.insert(k.as_str().to_string(), Value::String(s.to_string()));
+            }
+        }
+        let body = serde_json::json!({
+            "upstream_uri": uri,
+            "headers": echo_hdrs,
+        });
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .header("Server", "nginx/1.25-internal")
+            .header("X-Powered-By", "secret-framework")
+            .header("X-Upstream-Only", "strip-me")
+            .header("Cache-Control", "public, max-age=999")
+            .header("X-Appended", "from-upstream")
+            .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+            .unwrap()
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  timeout: "2s"
+request_headers:
+  X-Layer: "global"
+  X-Global-Only: "yes"
+remove_request_headers:
+  - "X-Strip-Global"
+set_response_headers:
+  Cache-Control: "public, max-age=60"
+  X-Frame-Options: "DENY"
+remove_response_headers:
+  - "Server"
+  - "X-Powered-By"
+response_headers:
+  X-Appended: "from-gateway"
+endpoints:
+  # 1. Omitted url_pattern + strip_prefix + add_prefix + full header manipulation in no-op mode
+  - path: "/api/v1/{{*rest}}"
+    method: "GET"
+    output_encoding: "no-op"
+    input_headers: ["*"]
+    input_query_strings: ["*"]
+    request_headers:
+      X-Layer: "endpoint"
+      X-Ep-Only: "yes"
+    remove_request_headers:
+      - "X-Strip-Endpoint"
+    set_response_headers:
+      Cache-Control: "private, max-age=10"
+    remove_response_headers:
+      - "X-Upstream-Only"
+    backends:
+      - hosts: ["{upstream_url}"]
+        strip_prefix: "/api/v1"
+        add_prefix: "/internal/v2"
+        extra_headers:
+          X-Layer: "backend"
+        remove_request_headers:
+          - "X-Strip-Backend"
+
+  # 2. Segment boundary test: /api/v10/... must NOT have /api/v1 stripped
+  - path: "/api/v10/{{*rest}}"
+    method: "GET"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["{upstream_url}"]
+        strip_prefix: "/api/v1"
+        add_prefix: "/internal/v2"
+
+  # 3. Exact prefix match with strip_prefix only -> "/"
+  - path: "/legacy"
+    method: "GET"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["{upstream_url}"]
+        strip_prefix: "/legacy"
+
+  # 4. Parameterized url_pattern with static query + strip_prefix + add_prefix in json mode
+  - path: "/items/{{id}}"
+    method: "GET"
+    output_encoding: "json"
+    input_headers: ["*"]
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/v1/catalog/{{id}}?fmt=full"
+        strip_prefix: "/v1"
+        add_prefix: "/v3"
+        remove_request_headers: ["X-Strip-Backend"]
+"#
+    );
+
+    let (gw_url, tx) = start_gateway(&yaml).await;
+    let client = reqwest::Client::new();
+
+    // 1. Omitted url_pattern + strip_prefix + add_prefix + header rules
+    let r1 = client
+        .get(format!("{gw_url}/api/v1/users/42?lang=id"))
+        .header("X-Keep-Me", "kept")
+        .header("X-Strip-Global", "bad1")
+        .header("X-Strip-Endpoint", "bad2")
+        .header("X-Strip-Backend", "bad3")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+    // Response headers: removed upstream headers are gone
+    assert!(r1.headers().get("server").is_none());
+    assert!(r1.headers().get("x-powered-by").is_none());
+    assert!(r1.headers().get("x-upstream-only").is_none());
+    // set_response_headers replaced upstream Cache-Control (strictly 1 value, endpoint won over global)
+    let cc_vals: Vec<&str> = r1
+        .headers()
+        .get_all("cache-control")
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .collect();
+    assert_eq!(cc_vals, vec!["private, max-age=10"]);
+    assert_eq!(r1.headers().get("x-frame-options").unwrap(), "DENY");
+    // response_headers preserved backwards-compatible append behavior
+    let app_vals: Vec<&str> = r1
+        .headers()
+        .get_all("x-appended")
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .collect();
+    assert_eq!(app_vals, vec!["from-upstream", "from-gateway"]);
+
+    let j1: Value = r1.json().await.unwrap();
+    assert_eq!(j1["upstream_uri"], "/internal/v2/users/42?lang=id");
+    assert_eq!(j1["headers"]["x-keep-me"], "kept");
+    assert!(j1["headers"].get("x-strip-global").is_none());
+    assert!(j1["headers"].get("x-strip-endpoint").is_none());
+    assert!(j1["headers"].get("x-strip-backend").is_none());
+    // Request header override precedence: global < endpoint < backend extra_headers
+    assert_eq!(j1["headers"]["x-layer"], "backend");
+    assert_eq!(j1["headers"]["x-global-only"], "yes");
+    assert_eq!(j1["headers"]["x-ep-only"], "yes");
+
+    // 2. Segment boundary safety: /api/v10/users must NOT strip /api/v1
+    let j2: Value = client
+        .get(format!("{gw_url}/api/v10/users"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(j2["upstream_uri"], "/internal/v2/api/v10/users");
+
+    // 3. Exact match with strip_prefix only -> "/"
+    let j3: Value = client
+        .get(format!("{gw_url}/legacy"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(j3["upstream_uri"], "/");
+
+    // 4. Parameterized url_pattern with static query + strip_prefix + add_prefix in json mode
+    let j4: Value = client
+        .get(format!("{gw_url}/items/99"))
+        .header("X-Strip-Backend", "gone")
+        .header("X-Keep-Json", "ok")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(j4["upstream_uri"], "/v3/catalog/99?fmt=full");
+    assert!(j4["headers"].get("x-strip-backend").is_none());
+    assert_eq!(j4["headers"]["x-keep-json"], "ok");
+    assert_eq!(j4["headers"]["x-layer"], "global");
+
+    let _ = tx.send(());
+}
+
+#[tokio::test]
+async fn test_rate_limit_by_identity_header_api_key_and_jwt_claim() {
+    use jsonwebtoken::{Algorithm, EncodingKey, Header};
+
+    let upstream_url = spawn_mock_server(|_req| async {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+            .unwrap()
+    })
+    .await;
+
+    let jwt_secret = "identity-rl-jwt-secret-0123456789abcdef";
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  timeout: "2s"
+endpoints:
+  - path: "/rl-header"
+    method: "GET"
+    output_encoding: "no-op"
+    rate_limit:
+      per_second: 0.5
+      burst: 1
+      strategy: "header"
+      header: "X-Tenant-Id"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/ok"
+
+  - path: "/rl-apikey"
+    method: "GET"
+    output_encoding: "no-op"
+    auth:
+      api_key:
+        header: "X-API-Key"
+        keys: ["key-alpha", "key-beta"]
+    rate_limit:
+      per_second: 0.5
+      burst: 1
+      strategy: "api_key"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/ok"
+
+  - path: "/rl-jwt"
+    method: "GET"
+    output_encoding: "no-op"
+    auth:
+      jwt:
+        secret: "{jwt_secret}"
+        algorithm: "HS256"
+    rate_limit:
+      per_second: 0.5
+      burst: 1
+      strategy: "jwt_claim"
+      claim: "tenant.id"
+    backends:
+      - hosts: ["{upstream_url}"]
+        url_pattern: "/ok"
+"#
+    );
+
+    let (gw_url, tx) = start_gateway(&yaml).await;
+    let client = reqwest::Client::new();
+
+    // 1. strategy: header (independent buckets per X-Tenant-Id from the same IP; missing falls back to IP)
+    let h_a1 = client
+        .get(format!("{gw_url}/rl-header"))
+        .header("X-Tenant-Id", "tenant-a")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(h_a1.status(), 200);
+    let h_a2 = client
+        .get(format!("{gw_url}/rl-header"))
+        .header("X-Tenant-Id", "tenant-a")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(h_a2.status(), 429);
+    assert!(h_a2.headers().get("retry-after").is_some());
+
+    // Different tenant from same IP is NOT blocked
+    let h_b1 = client
+        .get(format!("{gw_url}/rl-header"))
+        .header("X-Tenant-Id", "tenant-b")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(h_b1.status(), 200);
+
+    // Missing header falls back to IP bucket
+    let h_no1 = client
+        .get(format!("{gw_url}/rl-header"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(h_no1.status(), 200);
+    let h_no2 = client
+        .get(format!("{gw_url}/rl-header"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(h_no2.status(), 429);
+
+    // 2. strategy: api_key (runs post-auth: invalid keys get 401; valid keys get isolated buckets)
+    let k_bad = client
+        .get(format!("{gw_url}/rl-apikey"))
+        .header("X-API-Key", "bogus-key")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(k_bad.status(), 401);
+
+    let k_a1 = client
+        .get(format!("{gw_url}/rl-apikey"))
+        .header("X-API-Key", "key-alpha")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(k_a1.status(), 200);
+    let k_a2 = client
+        .get(format!("{gw_url}/rl-apikey"))
+        .header("X-API-Key", "key-alpha")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(k_a2.status(), 429);
+
+    let k_b1 = client
+        .get(format!("{gw_url}/rl-apikey"))
+        .header("X-API-Key", "key-beta")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(k_b1.status(), 200);
+
+    // 3. strategy: jwt_claim (nested dot-path `tenant.id`; missing claim falls back to IP)
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    let make_tok = |claims: Value| {
+        jsonwebtoken::encode(
+            &Header::new(Algorithm::HS256),
+            &claims,
+            &EncodingKey::from_secret(jwt_secret.as_bytes()),
+        )
+        .unwrap()
+    };
+    let tok_t1 = make_tok(serde_json::json!({ "exp": exp, "tenant": { "id": "org-1" } }));
+    let tok_t2 = make_tok(serde_json::json!({ "exp": exp, "tenant": { "id": "org-2" } }));
+    let tok_no_claim = make_tok(serde_json::json!({ "exp": exp, "sub": "anon" }));
+
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/rl-jwt"))
+            .header("Authorization", format!("Bearer {tok_t1}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/rl-jwt"))
+            .header("Authorization", format!("Bearer {tok_t1}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        429
+    );
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/rl-jwt"))
+            .header("Authorization", format!("Bearer {tok_t2}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    // Missing claim falls back to IP bucket
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/rl-jwt"))
+            .header("Authorization", format!("Bearer {tok_no_claim}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .get(format!("{gw_url}/rl-jwt"))
+            .header("Authorization", format!("Bearer {tok_no_claim}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        429
+    );
+
+    let _ = tx.send(());
+}
+
+#[tokio::test]
+async fn test_weighted_canary_lb_failover_and_least_connections() {
+    let stable_hits = Arc::new(AtomicUsize::new(0));
+    let canary_hits = Arc::new(AtomicUsize::new(0));
+    let fail_stable = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let sh_c = Arc::clone(&stable_hits);
+    let fs_c = Arc::clone(&fail_stable);
+    let stable_url = spawn_mock_server(move |_req| {
+        let sh = Arc::clone(&sh_c);
+        let fs = Arc::clone(&fs_c);
+        async move {
+            sh.fetch_add(1, Ordering::SeqCst);
+            if fs.load(Ordering::SeqCst) {
+                return Response::builder()
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .body(Full::new(Bytes::from_static(b"down")))
+                    .unwrap();
+            }
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(br#"{"variant":"stable"}"#)))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let ch_c = Arc::clone(&canary_hits);
+    let canary_url = spawn_mock_server(move |_req| {
+        let ch = Arc::clone(&ch_c);
+        async move {
+            ch.fetch_add(1, Ordering::SeqCst);
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(br#"{"variant":"canary"}"#)))
+                .unwrap()
+        }
+    })
+    .await;
+
+    // Slow host (holds /slow open for 200ms) vs fast host for least_connections test
+    let slow_started = Arc::new(tokio::sync::Notify::new());
+    let slow_hits = Arc::new(AtomicUsize::new(0));
+    let fast_hits = Arc::new(AtomicUsize::new(0));
+
+    let ss_c = Arc::clone(&slow_started);
+    let slh_c = Arc::clone(&slow_hits);
+    let slow_url = spawn_mock_server(move |_req| {
+        let ss = Arc::clone(&ss_c);
+        let slh = Arc::clone(&slh_c);
+        async move {
+            slh.fetch_add(1, Ordering::SeqCst);
+            ss.notify_one();
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(Full::new(Bytes::from_static(b"slow")))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let fh_c = Arc::clone(&fast_hits);
+    let fast_url = spawn_mock_server(move |_req| {
+        let fh = Arc::clone(&fh_c);
+        async move {
+            fh.fetch_add(1, Ordering::SeqCst);
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(Full::new(Bytes::from_static(b"fast")))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  timeout: "2s"
+endpoints:
+  - path: "/canary"
+    method: "GET"
+    output_encoding: "no-op"
+    backends:
+      - hosts:
+          - url: "{stable_url}"
+            weight: 90
+          - url: "{canary_url}"
+            weight: 10
+        url_pattern: "/ok"
+        retries: 1
+        retry_backoff: "1ms"
+
+  - path: "/lc"
+    method: "GET"
+    output_encoding: "no-op"
+    backends:
+      - lb_strategy: "least_connections"
+        hosts: ["{slow_url}", "{fast_url}"]
+        url_pattern: "/work"
+"#
+    );
+
+    let (gw_url, tx) = start_gateway(&yaml).await;
+    let client = reqwest::Client::new();
+
+    // 1. 20 requests to /canary -> exact smooth 90/10 split (18 stable, 2 canary)
+    for _ in 0..20 {
+        let r = client.get(format!("{gw_url}/canary")).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        let _ = r.bytes().await.unwrap();
+    }
+    assert_eq!(stable_hits.load(Ordering::SeqCst), 18);
+    assert_eq!(canary_hits.load(Ordering::SeqCst), 2);
+
+    // 2. Retry failover: when stable (weight 90) returns 503, retry steps to canary and succeeds
+    fail_stable.store(true, Ordering::SeqCst);
+    let r_failover = client.get(format!("{gw_url}/canary")).send().await.unwrap();
+    assert_eq!(r_failover.status(), 200);
+    assert_eq!(r_failover.text().await.unwrap(), r#"{"variant":"canary"}"#);
+
+    // 3. Least-connections: hold 1 slow request on slow_url (idx 0), then send 5 fast requests;
+    //    all 5 must route to idle fast_url (0 in-flight < 1 in-flight)!
+    let c_bg = client.clone();
+    let gw_bg = gw_url.clone();
+    let slow_task = tokio::spawn(async move {
+        let r = c_bg.get(format!("{gw_bg}/lc")).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        r.text().await.unwrap()
+    });
+    slow_started.notified().await;
+
+    for _ in 0..5 {
+        let r = client.get(format!("{gw_url}/lc")).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.text().await.unwrap(), "fast");
+    }
+    assert_eq!(slow_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(fast_hits.load(Ordering::SeqCst), 5);
+    assert_eq!(slow_task.await.unwrap(), "slow");
+
+    let _ = tx.send(());
+}
+
+#[tokio::test]
+async fn test_prometheus_metrics_non_interleaved_and_429_deadline_does_not_trip_breaker() {
+    let up_429_hits = Arc::new(AtomicUsize::new(0));
+    let hits_c = Arc::clone(&up_429_hits);
+    let up_url = spawn_mock_server(move |req| {
+        let hits = Arc::clone(&hits_c);
+        async move {
+            if req.uri().path() == "/limited" {
+                hits.fetch_add(1, Ordering::SeqCst);
+                // Sleep 40ms so remaining endpoint_timeout (< 80ms) cannot fit retry_backoff (200ms)
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                return Response::builder()
+                    .status(StatusCode::TOO_MANY_REQUESTS)
+                    .header("retry-after", "7")
+                    .body(Full::new(Bytes::from_static(b"upstream-429-body")))
+                    .unwrap();
+            }
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  timeout: "2s"
+endpoints:
+  - path: "/cached-a"
+    method: "GET"
+    cache_ttl: "30s"
+    backends:
+      - lb_strategy: "least_connections"
+        hosts: ["{up_url}"]
+        url_pattern: "/ok"
+  - path: "/cached-b"
+    method: "GET"
+    cache_ttl: "30s"
+    backends:
+      - lb_strategy: "least_connections"
+        hosts: ["{up_url}"]
+        url_pattern: "/ok"
+  - path: "/retry-429"
+    method: "GET"
+    output_encoding: "no-op"
+    timeout: "100ms"
+    backends:
+      - hosts: ["{up_url}"]
+        url_pattern: "/limited"
+        retries: 2
+        retry_backoff: "200ms"
+        retry_on_status: [429]
+        circuit_breaker:
+          max_errors: 1
+          timeout: "30s"
+"#
+    );
+
+    let (gw_url, tx) = start_gateway(&yaml).await;
+    let client = reqwest::Client::new();
+
+    // 1. Trigger 429 where retry_backoff (200ms) exceeds remaining endpoint_deadline (~60ms):
+    //    must preserve upstream 429 body + Retry-After header and NOT trip circuit breaker!
+    let r1 = client
+        .get(format!("{gw_url}/retry-429"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 429);
+    assert_eq!(
+        r1.headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok()),
+        Some("7")
+    );
+    assert_eq!(r1.text().await.unwrap(), "upstream-429-body");
+
+    // Second request must still reach upstream (breaker stays closed, not 503)
+    let r2 = client
+        .get(format!("{gw_url}/retry-429"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 429);
+    assert_eq!(up_429_hits.load(Ordering::SeqCst), 2);
+
+    // 2. Scrape /__metrics and verify every Prometheus metric family is emitted contiguously (no interleaving)
+    let _ = client
+        .get(format!("{gw_url}/cached-a"))
+        .send()
+        .await
+        .unwrap();
+    let _ = client
+        .get(format!("{gw_url}/cached-b"))
+        .send()
+        .await
+        .unwrap();
+    let metrics_text = client
+        .get(format!("{gw_url}/__metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    let mut seen_families = std::collections::HashSet::new();
+    let mut current_family: Option<String> = None;
+    for line in metrics_text.lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let raw_name = line.split(&['{', ' '][..]).next().unwrap();
+        let family = raw_name
+            .strip_suffix("_bucket")
+            .or_else(|| raw_name.strip_suffix("_sum"))
+            .or_else(|| raw_name.strip_suffix("_count"))
+            .unwrap_or(raw_name)
+            .to_string();
+        if current_family.as_deref() != Some(family.as_str()) {
+            assert!(
+                seen_families.insert(family.clone()),
+                "Prometheus metric family '{family}' was interleaved across non-contiguous blocks:\n{metrics_text}"
+            );
+            current_family = Some(family);
+        }
+    }
+    assert!(seen_families.contains("axle_cache_bytes"));
+    assert!(seen_families.contains("axle_backend_host_healthy"));
+    assert!(seen_families.contains("axle_rate_limit_overflow_total"));
+
+    let _ = tx.send(());
+}

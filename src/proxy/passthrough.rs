@@ -98,6 +98,7 @@ pub async fn execute_passthrough(
     metrics: &Metrics,
     endpoint: &CompiledEndpoint,
     req_method: &Method,
+    req_path: &str,
     req_headers: &HeaderMap,
     req_authority: Option<&http::uri::Authority>,
     forwarding_headers: &[(HeaderName, HeaderValue)],
@@ -176,33 +177,23 @@ pub async fn execute_passthrough(
     let claim_headers = endpoint.claim_header_names();
 
     let mut last_err = None;
+    let mut prev_host_slot = None;
+    if backend.retries > 0 {
+        if let Some(rb) = &backend.retry_budget {
+            rb.record_request();
+        }
+    }
 
     for attempt in 0..max_attempts {
-        if attempt > 0 {
-            let now = tokio::time::Instant::now();
-            if now >= endpoint_deadline {
-                break;
-            }
-            if !backend.retry_backoff.is_zero() {
-                let shift = (attempt - 1).min(5);
-                let delay = backend.retry_backoff.saturating_mul(1u32 << shift);
-                if now + delay >= endpoint_deadline {
-                    break;
-                }
-                metrics.backend_retries.fetch_add(1, Ordering::Relaxed);
-                tokio::time::sleep(delay).await;
-            } else {
-                metrics.backend_retries.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-
         let attempt_deadline = if need_inner_timeout {
             let attempt_start = tokio::time::Instant::now();
             if attempt_start >= endpoint_deadline {
-                last_err = Some(BackendCallError {
-                    status: StatusCode::GATEWAY_TIMEOUT,
-                    message: "upstream request timed out".into(),
-                });
+                if last_err.is_none() {
+                    last_err = Some(BackendCallError {
+                        status: StatusCode::GATEWAY_TIMEOUT,
+                        message: "upstream request timed out".into(),
+                    });
+                }
                 break;
             }
             (attempt_start + backend.timeout).min(endpoint_deadline)
@@ -210,8 +201,15 @@ pub async fn execute_passthrough(
             endpoint_deadline
         };
 
-        let (target_uri, host_slot) = backend
-            .resolve_uri_with_slot(start_host_idx, attempt, params, filtered_query)
+        let (target_uri, host_slot, host_in_flight) = backend
+            .resolve_uri_with_slot(
+                start_host_idx,
+                attempt,
+                req_path,
+                params,
+                filtered_query,
+                prev_host_slot.as_deref(),
+            )
             .map_err(|e| match e {
                 ResolveUriError::NoAvailableHosts => BackendCallError {
                     status: StatusCode::SERVICE_UNAVAILABLE,
@@ -254,6 +252,7 @@ pub async fn execute_passthrough(
                     && !is_forwarding_header(lower)
                     && !conn_nominated.iter().any(|h| h == name)
                     && endpoint.input_headers.allows(name)
+                    && !backend.removes_request_header(name)
                 {
                     out_hdrs.append(name.clone(), value.clone());
                 }
@@ -411,7 +410,31 @@ pub async fn execute_passthrough(
                     .record(call_start.elapsed().as_micros() as u64);
                 backend.record_passive_outcome(host_slot.as_deref(), true);
                 last_err = Some(BackendCallError { status, message });
-                continue;
+                drop(host_in_flight);
+                if attempt + 1 < max_attempts {
+                    if let Some(delay) = crate::proxy::retry_delay_within_deadline(
+                        backend.retry_backoff,
+                        attempt + 1,
+                        endpoint_deadline,
+                    ) {
+                        if backend
+                            .retry_budget
+                            .as_ref()
+                            .is_none_or(|rb| rb.try_acquire_retry())
+                        {
+                            prev_host_slot = host_slot;
+                            metrics.backend_retries.fetch_add(1, Ordering::Relaxed);
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+                            continue;
+                        }
+                        metrics
+                            .retry_budget_exhausted
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                break;
             }
         };
 
@@ -460,14 +483,40 @@ pub async fn execute_passthrough(
             .metrics
             .record(call_start.elapsed().as_micros() as u64);
 
-        if status.is_server_error() && attempt + 1 < max_attempts {
-            metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
-            backend.record_passive_outcome(host_slot.as_deref(), true);
-            last_err = Some(BackendCallError {
-                status,
-                message: format!("upstream returned status {}", status.as_u16()),
-            });
-            continue;
+        if backend.should_retry_status(status) && attempt + 1 < max_attempts {
+            if let Some(delay) = crate::proxy::retry_delay_within_deadline(
+                backend.retry_backoff,
+                attempt + 1,
+                endpoint_deadline,
+            ) {
+                if backend
+                    .retry_budget
+                    .as_ref()
+                    .is_none_or(|rb| rb.try_acquire_retry())
+                {
+                    if status.is_server_error() {
+                        metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+                        backend.record_passive_outcome(host_slot.as_deref(), true);
+                    } else {
+                        backend.record_passive_outcome(host_slot.as_deref(), false);
+                    }
+                    last_err = Some(BackendCallError {
+                        status,
+                        message: format!("upstream returned status {}", status.as_u16()),
+                    });
+                    drop(host_in_flight);
+                    drop(resp);
+                    prev_host_slot = host_slot;
+                    metrics.backend_retries.fetch_add(1, Ordering::Relaxed);
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    continue;
+                }
+                metrics
+                    .retry_budget_exhausted
+                    .fetch_add(1, Ordering::Relaxed);
+            }
         }
 
         if status.is_server_error() {
@@ -491,6 +540,7 @@ pub async fn execute_passthrough(
 
             if let Some(client_upg) = client_upgrade {
                 tokio::spawn(async move {
+                    let _host_in_flight = host_in_flight;
                     match tokio::try_join!(client_upg, upstream_upgrade) {
                         Ok((client_upgraded, upstream_upgraded)) => {
                             let mut client_io = TokioIo::new(client_upgraded);
@@ -548,16 +598,28 @@ pub async fn execute_passthrough(
             });
         }
 
-        // True zero-copy, zero-Box streaming (DATA + HTTP/2 TRAILERS passed straight through)
+        // True zero-copy, zero-Box streaming (DATA + HTTP/2 TRAILERS passed straight through).
+        // When `least_connections` is enabled, keep `host_in_flight` alive until the stream ends.
+        let stream_body = match host_in_flight {
+            Some(guard) => ProxyBody::StreamTracked(Box::new((resp_body, guard))),
+            None => ProxyBody::Stream(resp_body),
+        };
         return Ok(PassthroughResponse {
             status,
             headers: resp_parts.headers,
-            body: PassthroughBody::Stream(ProxyBody::Stream(resp_body)),
+            body: PassthroughBody::Stream(stream_body),
         });
     }
 
     if let Some(permit) = cb_permit.take() {
-        permit.record_failure();
+        if last_err
+            .as_ref()
+            .is_some_and(|e| !e.status.is_server_error())
+        {
+            permit.record_success();
+        } else {
+            permit.record_failure();
+        }
     }
 
     Err(last_err.unwrap_or_else(|| BackendCallError {

@@ -1,7 +1,10 @@
-use crate::cluster::{id_hash, ClusterHandle, GcraRequest, RedisStore};
+use crate::cluster::{id_hash, ClusterHandle, GcraReply, GcraRequest, RedisStore};
 use crate::config::{ClusterRateLimitMode, RateLimitConfig, RateLimitStrategy};
 use crate::metrics::Metrics;
-use crate::middleware::rate_limit::{effective_burst, IpBucketKey, RateLimiter};
+use crate::middleware::rate_limit::{
+    effective_burst, IdentityBucketKey, IpBucketKey, RateLimitDecision, RateLimiter,
+};
+use http::header::HeaderMap;
 use parking_lot::Mutex;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Weak};
@@ -22,13 +25,24 @@ pub fn scope_id(method: &str, path: Option<&str>, cfg: &RateLimitConfig) -> Stri
     let strategy_bytes: &[u8] = match cfg.strategy {
         RateLimitStrategy::Global => b"global",
         RateLimitStrategy::Ip => b"ip",
+        RateLimitStrategy::Header => b"header",
+        RateLimitStrategy::ApiKey => b"api_key",
+        RateLimitStrategy::JwtClaim => b"jwt_claim",
     };
+    let header_norm = cfg
+        .header
+        .as_deref()
+        .map(|h| h.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let claim_norm = cfg.claim.as_deref().map(str::trim).unwrap_or("");
     id_hash(&[
         method.as_bytes(),
         path_part.as_bytes(),
         &rate_bits,
         &burst_bytes,
         strategy_bytes,
+        header_norm.as_bytes(),
+        claim_norm.as_bytes(),
     ])
 }
 
@@ -41,6 +55,7 @@ pub struct ClusterRateLimiter {
     global_key: String,
     overflow_key: String,
     strategy: RateLimitStrategy,
+    limit_u32: u32,
     interval: Duration,
     tolerance: Duration,
     overflow_interval: Duration,
@@ -88,6 +103,7 @@ impl ClusterRateLimiter {
             global_key,
             overflow_key,
             strategy: cfg.strategy,
+            limit_u32: burst.min(u32::MAX as u64) as u32,
             interval,
             tolerance,
             overflow_interval,
@@ -134,15 +150,48 @@ impl ClusterRateLimiter {
         self.store.key("rl", &self.scope_id, &suffix)
     }
 
+    fn key_for_identity(&self, key: IdentityBucketKey) -> String {
+        let suffix = key.redis_suffix();
+        self.store.key("rl", &self.scope_id, &suffix)
+    }
+
+    #[inline]
+    fn decision_from_reply(&self, reply: GcraReply) -> RateLimitDecision {
+        if reply.allowed {
+            RateLimitDecision {
+                allowed: true,
+                limit: self.limit_u32,
+                retry_after_ms: 0,
+            }
+        } else {
+            let wait = reply
+                .debt
+                .saturating_add(self.interval)
+                .saturating_sub(self.tolerance);
+            let retry_after_ms = wait.as_nanos().div_ceil(1_000_000).max(1) as u64;
+            RateLimitDecision {
+                allowed: false,
+                limit: self.limit_u32,
+                retry_after_ms,
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn settle_params(&self, ip: Option<IpAddr>) -> (String, Duration, Duration) {
-        match (self.strategy, ip) {
+        self.settle_params_identity(ip.map(IdentityBucketKey::from_ip))
+    }
+
+    fn settle_params_identity(
+        &self,
+        key: Option<IdentityBucketKey>,
+    ) -> (String, Duration, Duration) {
+        match (self.strategy, key) {
             (RateLimitStrategy::Global, _) => {
                 (self.global_key.clone(), self.interval, self.tolerance)
             }
-            (RateLimitStrategy::Ip, Some(addr)) => {
-                (self.key_for_ip(addr), self.interval, self.tolerance)
-            }
-            (RateLimitStrategy::Ip, None) => (
+            (_, Some(id_key)) => (self.key_for_identity(id_key), self.interval, self.tolerance),
+            (_, None) => (
                 self.overflow_key.clone(),
                 self.overflow_interval,
                 self.overflow_tolerance,
@@ -156,6 +205,44 @@ impl ClusterRateLimiter {
     pub fn try_check_sync(&self, client_ip: IpAddr) -> Option<bool> {
         match self.mode {
             ClusterRateLimitMode::Batched => Some(self.check_batched(client_ip)),
+            ClusterRateLimitMode::Exact => None,
+        }
+    }
+
+    /// Synchronous pre-auth fast path for `Batched` mode (`global`, `ip`, `header`).
+    #[inline]
+    pub fn try_check_pre_auth_sync(
+        &self,
+        client_ip: IpAddr,
+        headers: &HeaderMap,
+    ) -> Option<RateLimitDecision> {
+        match self.mode {
+            ClusterRateLimitMode::Batched => {
+                let (decision, flush_now) =
+                    self.local
+                        .check_pre_auth_and_count(client_ip, headers, self.max_batch);
+                if flush_now {
+                    self.settle_notify.notify_one();
+                }
+                Some(decision)
+            }
+            ClusterRateLimitMode::Exact => None,
+        }
+    }
+
+    /// Synchronous post-auth identity fast path for `Batched` mode (`api_key`, `jwt_claim`).
+    #[inline]
+    pub fn try_check_identity_sync(&self, key: IdentityBucketKey) -> Option<RateLimitDecision> {
+        match self.mode {
+            ClusterRateLimitMode::Batched => {
+                let (decision, flush_now) = self
+                    .local
+                    .check_with_identity_and_count(key, self.max_batch);
+                if flush_now {
+                    self.settle_notify.notify_one();
+                }
+                Some(decision)
+            }
             ClusterRateLimitMode::Exact => None,
         }
     }
@@ -178,17 +265,33 @@ impl ClusterRateLimiter {
 
     /// Execute the exact-mode Redis GCRA check (falling back to the local limiter on Redis error).
     pub async fn check_exact(&self, client_ip: IpAddr) -> bool {
+        self.check_exact_identity(IdentityBucketKey::from_ip(client_ip))
+            .await
+            .allowed
+    }
+
+    /// Execute exact-mode Redis GCRA check for pre-auth strategies (`global`, `ip`, `header`).
+    pub async fn check_exact_pre_auth(
+        &self,
+        client_ip: IpAddr,
+        headers: &HeaderMap,
+    ) -> RateLimitDecision {
         if !self.store.is_available() {
             self.metrics.inc_cluster_fallback("rate_limit");
-            return self.local.check(client_ip);
+            return self.local.check_pre_auth(client_ip, headers);
         }
 
-        let ip_key;
+        let dyn_key;
         let key: &str = match self.strategy {
             RateLimitStrategy::Global => &self.global_key,
             RateLimitStrategy::Ip => {
-                ip_key = self.key_for_ip(client_ip);
-                &ip_key
+                dyn_key = self.key_for_ip(client_ip);
+                &dyn_key
+            }
+            RateLimitStrategy::Header | RateLimitStrategy::ApiKey | RateLimitStrategy::JwtClaim => {
+                let id_key = self.local.pre_auth_identity_key(client_ip, headers);
+                dyn_key = self.key_for_identity(id_key);
+                &dyn_key
             }
         };
 
@@ -197,10 +300,39 @@ impl ClusterRateLimiter {
             .gcra(key, self.interval, self.tolerance, 1, false)
             .await
         {
-            Ok(reply) => reply.allowed,
+            Ok(reply) => self.decision_from_reply(reply),
             Err(_) => {
                 self.metrics.inc_cluster_fallback("rate_limit");
-                self.local.check(client_ip)
+                self.local.check_pre_auth(client_ip, headers)
+            }
+        }
+    }
+
+    /// Execute exact-mode Redis GCRA check for a resolved `IdentityBucketKey` (`api_key`, `jwt_claim`, or IP).
+    pub async fn check_exact_identity(&self, id_key: IdentityBucketKey) -> RateLimitDecision {
+        if !self.store.is_available() {
+            self.metrics.inc_cluster_fallback("rate_limit");
+            return self.local.check_with_identity(id_key);
+        }
+
+        let dyn_key;
+        let key: &str = match self.strategy {
+            RateLimitStrategy::Global => &self.global_key,
+            _ => {
+                dyn_key = self.key_for_identity(id_key);
+                &dyn_key
+            }
+        };
+
+        match self
+            .store
+            .gcra(key, self.interval, self.tolerance, 1, false)
+            .await
+        {
+            Ok(reply) => self.decision_from_reply(reply),
+            Err(_) => {
+                self.metrics.inc_cluster_fallback("rate_limit");
+                self.local.check_with_identity(id_key)
             }
         }
     }
@@ -253,7 +385,7 @@ async fn settle_once(
 
     struct PendingItem {
         limiter_idx: usize,
-        ip: Option<IpAddr>,
+        key: Option<IdentityBucketKey>,
         count: u32,
         earliest_at: Instant,
     }
@@ -263,13 +395,13 @@ async fn settle_once(
     for (idx, limiter) in live.iter().enumerate() {
         limiter
             .local
-            .drain_unreported_with_earliest(&mut |ip, count, earliest_at| {
+            .drain_unreported_identities_with_earliest(&mut |key, count, earliest_at| {
                 if count == 0 {
                     return;
                 }
                 pending.push(PendingItem {
                     limiter_idx: idx,
-                    ip,
+                    key,
                     count,
                     earliest_at,
                 });
@@ -290,7 +422,7 @@ async fn settle_once(
         requests.clear();
         for item in chunk {
             let limiter = &live[item.limiter_idx];
-            let (key, interval, tolerance) = limiter.settle_params(item.ip);
+            let (key, interval, tolerance) = limiter.settle_params_identity(item.key);
             requests.push(GcraRequest {
                 key,
                 interval,
@@ -306,7 +438,7 @@ async fn settle_once(
                 for (item, reply) in chunk.iter().zip(replies) {
                     live[item.limiter_idx]
                         .local
-                        .apply_shared_debt_at(item.ip, reply.debt, chunk_send);
+                        .apply_shared_debt_identity_at(item.key, reply.debt, chunk_send);
                 }
             }
             Err(_) => {
@@ -329,6 +461,8 @@ mod tests {
             per_second,
             burst,
             strategy,
+            header: None,
+            claim: None,
             overflow_multiplier: 10,
             cluster_mode: None,
         }

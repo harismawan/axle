@@ -1,4 +1,5 @@
 use dashmap::DashMap;
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -272,11 +273,15 @@ pub struct Metrics {
     bounds_us: Arc<[u64]>,
     shards: [HotMetricsShard; NUM_SHARDS],
     pub rate_limited: AtomicU64,
+    rate_limit_overflow: Arc<AtomicU64>,
     pub auth_rejected: AtomicU64,
     pub circuit_open_rejections: AtomicU64,
     pub backend_retries: AtomicU64,
+    pub retry_budget_exhausted: AtomicU64,
     pub backend_errors: AtomicU64,
     pub config_reloads: AtomicU64,
+    active_connections: AtomicUsize,
+    draining: AtomicBool,
     per_endpoint: DashMap<String, Arc<EndpointMetrics>>,
     per_backend: DashMap<(String, usize), Arc<BackendMetrics>>,
     cluster_redis_up: AtomicBool,
@@ -302,11 +307,15 @@ impl Metrics {
             bounds_us,
             shards: std::array::from_fn(|_| HotMetricsShard::new(num_buckets)),
             rate_limited: AtomicU64::new(0),
+            rate_limit_overflow: Arc::new(AtomicU64::new(0)),
             auth_rejected: AtomicU64::new(0),
             circuit_open_rejections: AtomicU64::new(0),
             backend_retries: AtomicU64::new(0),
+            retry_budget_exhausted: AtomicU64::new(0),
             backend_errors: AtomicU64::new(0),
             config_reloads: AtomicU64::new(0),
+            active_connections: AtomicUsize::new(0),
+            draining: AtomicBool::new(false),
             per_endpoint: DashMap::with_capacity(64),
             per_backend: DashMap::with_capacity(64),
             cluster_redis_up: AtomicBool::new(false),
@@ -428,6 +437,47 @@ impl Metrics {
         if let Some(em) = endpoint_metrics {
             em.record_with_bucket(shard_idx, status, elapsed_us, idx);
         }
+    }
+
+    #[inline]
+    pub fn rate_limit_overflow_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.rate_limit_overflow)
+    }
+
+    #[inline]
+    pub fn inc_active_connection(&self) {
+        self.active_connections.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn dec_active_connection(&self) {
+        self.active_connections.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn active_connections(&self) -> usize {
+        self.active_connections.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn set_draining(&self) {
+        self.draining.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+
+    /// Prune per-endpoint and per-backend metric series no longer present after SIGHUP reload.
+    pub fn prune_unused(
+        &self,
+        active_endpoints: &HashSet<String>,
+        active_backends: &HashSet<(String, usize)>,
+    ) {
+        self.per_endpoint
+            .retain(|k, _| active_endpoints.contains(k));
+        self.per_backend.retain(|k, _| active_backends.contains(k));
     }
 
     pub fn uptime_secs(&self) -> u64 {
@@ -605,11 +655,14 @@ impl Metrics {
         }
 
         let rl = self.rate_limited.load(Ordering::Relaxed);
+        let rl_ov = self.rate_limit_overflow.load(Ordering::Relaxed);
         let auth = self.auth_rejected.load(Ordering::Relaxed);
         let cb = self.circuit_open_rejections.load(Ordering::Relaxed);
         let bretry = self.backend_retries.load(Ordering::Relaxed);
+        let rbudget = self.retry_budget_exhausted.load(Ordering::Relaxed);
         let berr = self.backend_errors.load(Ordering::Relaxed);
         let reloads = self.config_reloads.load(Ordering::Relaxed);
+        let active_conns = self.active_connections.load(Ordering::Relaxed);
         let sum_sec = lat_sum_us as f64 / 1_000_000.0;
 
         out.push_str("# HELP axle_uptime_seconds Gateway process uptime in seconds.\n");
@@ -628,6 +681,10 @@ impl Metrics {
         out.push_str("# TYPE axle_http_in_flight_requests gauge\n");
         let _ = writeln!(out, "axle_http_in_flight_requests {in_flight}");
 
+        out.push_str("# HELP axle_active_connections Current active client TCP connections.\n");
+        out.push_str("# TYPE axle_active_connections gauge\n");
+        let _ = writeln!(out, "axle_active_connections {active_conns}");
+
         out.push_str("# HELP axle_http_responses_total HTTP responses grouped by status class.\n");
         out.push_str("# TYPE axle_http_responses_total counter\n");
         let _ = writeln!(out, "axle_http_responses_total{{class=\"2xx\"}} {s2}");
@@ -638,6 +695,10 @@ impl Metrics {
         out.push_str("# HELP axle_rate_limited_total Requests rejected by rate limiter.\n");
         out.push_str("# TYPE axle_rate_limited_total counter\n");
         let _ = writeln!(out, "axle_rate_limited_total {rl}");
+
+        out.push_str("# HELP axle_rate_limit_overflow_total Partitioned rate-limit requests routed to the shared overflow bucket due to table saturation.\n");
+        out.push_str("# TYPE axle_rate_limit_overflow_total counter\n");
+        let _ = writeln!(out, "axle_rate_limit_overflow_total {rl_ov}");
 
         out.push_str("# HELP axle_auth_rejected_total Requests rejected by auth middleware.\n");
         out.push_str("# TYPE axle_auth_rejected_total counter\n");
@@ -666,6 +727,12 @@ impl Metrics {
         out.push_str("# HELP axle_backend_retries_total Total upstream retry attempts.\n");
         out.push_str("# TYPE axle_backend_retries_total counter\n");
         let _ = writeln!(out, "axle_backend_retries_total {bretry}");
+
+        out.push_str(
+            "# HELP axle_retry_budget_exhausted_total Upstream retries skipped due to exhausted retry budget.\n",
+        );
+        out.push_str("# TYPE axle_retry_budget_exhausted_total counter\n");
+        let _ = writeln!(out, "axle_retry_budget_exhausted_total {rbudget}");
 
         out.push_str("# HELP axle_backend_errors_total Total upstream backend errors.\n");
         out.push_str("# TYPE axle_backend_errors_total counter\n");

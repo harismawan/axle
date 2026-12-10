@@ -1,8 +1,9 @@
 use super::{
     AuthConfig, BackendConfig, BackendTlsConfig, CircuitBreakerConfig, CompressionConfig,
     ConfigError, DiscoveryConfig, EndpointConfig, ErrorStrategy, GatewayConfig, HealthCheckConfig,
-    IntrospectionAuthConfig, IntrospectionClientAuth, OutlierDetectionConfig, OutputEncoding,
-    RateLimitConfig, RateLimitStrategy, ServerConfig, TracingConfig,
+    IntrospectionAuthConfig, IntrospectionClientAuth, LbStrategy, OutlierDetectionConfig,
+    OutputEncoding, RateLimitConfig, RateLimitStrategy, RetryBudgetConfig, ServerConfig,
+    TracingConfig,
 };
 use crate::cluster::{
     rate_limit as cluster_rate_limit, ClusterCache, ClusterHandle, ClusterIntrospectionCache,
@@ -14,16 +15,16 @@ use crate::middleware::cache::{GlobalCacheBudget, ResponseCache};
 use crate::middleware::circuit_breaker::CircuitBreaker;
 use crate::middleware::compression::CompiledCompression;
 use crate::middleware::cors::CompiledCors;
-use crate::middleware::health::{HostHealthPool, HostSlot};
+use crate::middleware::health::{HostHealthPool, HostInFlightGuard, HostSlot, WeightedSchedule};
 use crate::middleware::rate_limit::{EffectiveRateLimiter, RateLimiter};
 use crate::middleware::trusted_proxy::TrustedProxies;
 use crate::proxy::client::{build_custom_upstream_client, UpstreamClient};
 use http::header::{HeaderName, HeaderValue};
-use http::{Method, Uri};
+use http::{Method, StatusCode, Uri};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Pre-compiled prefix tree for dot-separated nested field paths (`allow` / `deny`).
 #[derive(Debug, Default, Clone)]
@@ -83,8 +84,13 @@ pub enum TemplateSegment {
 
 #[derive(Debug, Clone)]
 pub struct CompiledUrlTemplate {
-    segments: Vec<TemplateSegment>,
+    /// `None` when `url_pattern` is omitted (forward incoming request path verbatim).
+    segments: Option<Vec<TemplateSegment>>,
     has_query: bool,
+    /// Normalized leading prefix stripped at a segment boundary (never trailing `'/'`).
+    strip_prefix: Option<String>,
+    /// Normalized prefix prepended after `strip_prefix` (never trailing `'/'`).
+    add_prefix: Option<String>,
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -236,8 +242,88 @@ fn append_encoded_path_param(out: &mut String, val: &str) {
     }
 }
 
+fn normalize_prefix(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim_end_matches('/');
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Apply segment-boundary `strip_prefix` and `add_prefix` to `path_and_query`, appending into `out`.
+fn apply_path_prefix_rewrites(
+    path_and_query: &str,
+    strip_prefix: Option<&str>,
+    add_prefix: Option<&str>,
+    out: &mut String,
+) {
+    if strip_prefix.is_none() && add_prefix.is_none() {
+        out.push_str(path_and_query);
+        return;
+    }
+
+    let (path_only, query_suffix) = match path_and_query.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path_and_query, None),
+    };
+
+    let after_strip = if let Some(sp) = strip_prefix {
+        if let Some(rest) = path_only.strip_prefix(sp) {
+            if rest.is_empty() || rest.starts_with('/') {
+                rest
+            } else {
+                path_only
+            }
+        } else {
+            path_only
+        }
+    } else {
+        path_only
+    };
+
+    if let Some(ap) = add_prefix {
+        out.push_str(ap);
+        if !after_strip.is_empty() {
+            if !after_strip.starts_with('/') {
+                out.push('/');
+            }
+            out.push_str(after_strip);
+        }
+    } else if after_strip.is_empty() {
+        out.push('/');
+    } else {
+        out.push_str(after_strip);
+    }
+
+    if let Some(q) = query_suffix {
+        out.push('?');
+        out.push_str(q);
+    }
+}
+
 impl CompiledUrlTemplate {
     pub fn compile(pattern: &str) -> Self {
+        Self::compile_with_rewrites(Some(pattern), None, None)
+    }
+
+    pub fn compile_with_rewrites(
+        pattern: Option<&str>,
+        strip_prefix: Option<&str>,
+        add_prefix: Option<&str>,
+    ) -> Self {
+        let strip_prefix = normalize_prefix(strip_prefix);
+        let add_prefix = normalize_prefix(add_prefix);
+
+        let Some(pattern) = pattern else {
+            return Self {
+                segments: None,
+                has_query: false,
+                strip_prefix,
+                add_prefix,
+            };
+        };
+
         let mut segments = Vec::new();
         let mut cursor = 0;
         let bytes = pattern.as_bytes();
@@ -276,15 +362,20 @@ impl CompiledUrlTemplate {
 
         Self {
             has_query: pattern.contains('?'),
-            segments,
+            segments: Some(segments),
+            strip_prefix,
+            add_prefix,
         }
     }
 
     #[inline]
     pub fn has_params(&self) -> bool {
-        self.segments
-            .iter()
-            .any(|s| matches!(s, TemplateSegment::Param { .. }))
+        match &self.segments {
+            None => true,
+            Some(segs) => segs
+                .iter()
+                .any(|s| matches!(s, TemplateSegment::Param { .. })),
+        }
     }
 
     pub fn render(
@@ -293,19 +384,76 @@ impl CompiledUrlTemplate {
         params: &[(&str, &str)],
         extra_query: Option<&str>,
     ) -> String {
-        let mut out = String::with_capacity(base_host.len() + 64);
+        self.render_with_path(base_host, "/", params, extra_query)
+    }
+
+    pub fn render_with_path(
+        &self,
+        base_host: &str,
+        incoming_path: &str,
+        params: &[(&str, &str)],
+        extra_query: Option<&str>,
+    ) -> String {
+        let mut out = String::with_capacity(base_host.len() + incoming_path.len().max(64));
         out.push_str(base_host);
 
-        for seg in &self.segments {
-            match seg {
-                TemplateSegment::Literal(lit) => out.push_str(lit),
-                TemplateSegment::Param { name, position } => {
-                    if let Some((_, val)) = params.iter().find(|(k, _)| *k == name.as_str()) {
-                        match position {
-                            ParamPosition::Path => append_encoded_path_param(&mut out, val),
-                            ParamPosition::Query => append_encoded_query_param(&mut out, val),
+        match &self.segments {
+            None => {
+                apply_path_prefix_rewrites(
+                    incoming_path,
+                    self.strip_prefix.as_deref(),
+                    self.add_prefix.as_deref(),
+                    &mut out,
+                );
+            }
+            Some(segs) => {
+                if self.strip_prefix.is_none() && self.add_prefix.is_none() {
+                    for seg in segs {
+                        match seg {
+                            TemplateSegment::Literal(lit) => out.push_str(lit),
+                            TemplateSegment::Param { name, position } => {
+                                if let Some((_, val)) =
+                                    params.iter().find(|(k, _)| *k == name.as_str())
+                                {
+                                    match position {
+                                        ParamPosition::Path => {
+                                            append_encoded_path_param(&mut out, val)
+                                        }
+                                        ParamPosition::Query => {
+                                            append_encoded_query_param(&mut out, val)
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
+                } else {
+                    let mut rendered_path = String::with_capacity(64);
+                    for seg in segs {
+                        match seg {
+                            TemplateSegment::Literal(lit) => rendered_path.push_str(lit),
+                            TemplateSegment::Param { name, position } => {
+                                if let Some((_, val)) =
+                                    params.iter().find(|(k, _)| *k == name.as_str())
+                                {
+                                    match position {
+                                        ParamPosition::Path => {
+                                            append_encoded_path_param(&mut rendered_path, val)
+                                        }
+                                        ParamPosition::Query => {
+                                            append_encoded_query_param(&mut rendered_path, val)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    apply_path_prefix_rewrites(
+                        &rendered_path,
+                        self.strip_prefix.as_deref(),
+                        self.add_prefix.as_deref(),
+                        &mut out,
+                    );
                 }
             }
         }
@@ -424,8 +572,142 @@ pub enum HostOverride {
     Preserve,
 }
 
+/// Lock-free retry budget capping retry amplification during partial upstream outages.
+///
+/// Primary requests deposit `ratio * 1000` millitokens (capped at `max_balance`), while
+/// each retry attempt withdraws `1000` millitokens. If the ratio balance is depleted, a
+/// lock-free GCRA floor of `min_retries_per_sec` still permits low-traffic retries.
+pub struct RetryBudget {
+    deposit_milli: i64,
+    max_balance_milli: i64,
+    balance_milli: AtomicI64,
+    floor_epoch: Instant,
+    floor_interval_ns: u64,
+    floor_burst_window_ns: u64,
+    floor_tat_ns: AtomicU64,
+}
+
+impl RetryBudget {
+    pub fn from_config(cfg: &RetryBudgetConfig) -> Self {
+        let deposit_milli = (cfg.ratio * 1000.0).round().clamp(1.0, 1000.0) as i64;
+        let max_retries_burst = (cfg.min_retries_per_sec.max(10) as i64).saturating_mul(1000);
+        let (floor_interval_ns, floor_burst_window_ns) = if cfg.min_retries_per_sec > 0 {
+            let interval = (1_000_000_000u64 / cfg.min_retries_per_sec as u64).max(1);
+            let burst_win = interval.saturating_mul(cfg.min_retries_per_sec as u64);
+            (interval, burst_win)
+        } else {
+            (0, 0)
+        };
+        Self {
+            deposit_milli,
+            max_balance_milli: max_retries_burst,
+            balance_milli: AtomicI64::new(0),
+            floor_epoch: Instant::now(),
+            floor_interval_ns,
+            floor_burst_window_ns,
+            floor_tat_ns: AtomicU64::new(0),
+        }
+    }
+
+    /// Credit one primary request toward the retry budget (lock-free, bounded).
+    #[inline]
+    pub fn record_request(&self) {
+        let mut cur = self.balance_milli.load(Ordering::Relaxed);
+        loop {
+            if cur >= self.max_balance_milli {
+                return;
+            }
+            let next = cur
+                .saturating_add(self.deposit_milli)
+                .min(self.max_balance_milli);
+            match self.balance_milli.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Try to acquire budget for one retry attempt. Returns `false` if both the ratio balance
+    /// and the `min_retries_per_sec` floor are exhausted.
+    ///
+    /// When a retry is funded by `balance_milli`, `floor_tat_ns` is also advanced (clamped to
+    /// `now + burst_window`) so the effective cap is `max(ratio * RPS, min_retries_per_sec)`
+    /// rather than additive `ratio * RPS + min_retries_per_sec`.
+    #[inline]
+    pub fn try_acquire_retry(&self) -> bool {
+        let mut cur = self.balance_milli.load(Ordering::Relaxed);
+        while cur >= 1000 {
+            match self.balance_milli.compare_exchange_weak(
+                cur,
+                cur - 1000,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    if self.floor_interval_ns > 0 {
+                        let now_ns =
+                            self.floor_epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                        let limit_ns = now_ns.saturating_add(self.floor_burst_window_ns);
+                        let mut tat = self.floor_tat_ns.load(Ordering::Relaxed);
+                        loop {
+                            let new_tat = tat
+                                .max(now_ns)
+                                .saturating_add(self.floor_interval_ns)
+                                .min(limit_ns);
+                            if new_tat <= tat {
+                                break;
+                            }
+                            match self.floor_tat_ns.compare_exchange_weak(
+                                tat,
+                                new_tat,
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                            ) {
+                                Ok(_) => break,
+                                Err(actual) => tat = actual,
+                            }
+                        }
+                    }
+                    return true;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+
+        if self.floor_interval_ns == 0 {
+            return false;
+        }
+        let now_ns = self.floor_epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        let limit_ns = now_ns.saturating_add(self.floor_burst_window_ns);
+        let mut tat = self.floor_tat_ns.load(Ordering::Relaxed);
+        loop {
+            let base = tat.max(now_ns);
+            let new_tat = base.saturating_add(self.floor_interval_ns);
+            if new_tat > limit_ns {
+                return false;
+            }
+            match self.floor_tat_ns.compare_exchange_weak(
+                tat,
+                new_tat,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => tat = actual,
+            }
+        }
+    }
+}
+
 pub struct CompiledBackend {
     pub hosts: Vec<String>,
+    /// Pre-computed lock-free smooth weighted schedule (`None` when all host weights are equal).
+    weighted_schedule: Option<Box<WeightedSchedule>>,
     /// Pre-parsed URIs per host when `url_template` has no `{param}` segments (zero-alloc hot path).
     static_uris: Option<Vec<Uri>>,
     rr_counter: AtomicUsize,
@@ -439,11 +721,14 @@ pub struct CompiledBackend {
     pub deny: Option<FieldTree>,
     pub mapping: Vec<CompiledMapping>,
     pub extra_headers: Vec<(HeaderName, HeaderValue)>,
+    pub remove_request_headers: Vec<HeaderName>,
     pub on_error: ErrorStrategy,
     pub fallback: Option<serde_json::Value>,
     pub retries: u32,
     pub retry_backoff: Duration,
     pub retry_non_idempotent: bool,
+    pub retry_on_status: Vec<u16>,
+    pub retry_budget: Option<Arc<RetryBudget>>,
     pub circuit_breaker: Option<Arc<CircuitBreaker>>,
     pub http2_only: bool,
     /// Optional per-backend custom TLS client (deduplicated at compile time across identical TLS configs).
@@ -467,6 +752,8 @@ pub enum ResolveUriError {
     InvalidUri(http::uri::InvalidUri),
 }
 
+pub type ResolvedTarget = (Uri, Option<Arc<HostSlot>>, Option<HostInFlightGuard>);
+
 impl CompiledBackend {
     #[allow(clippy::too_many_arguments)]
     pub fn compile(
@@ -476,6 +763,8 @@ impl CompiledBackend {
         ep_method: &str,
         ep_path: &str,
         backend_idx: usize,
+        merged_ep_req_headers: &HashMap<HeaderName, HeaderValue>,
+        ep_remove_req_headers: &[HeaderName],
         registry: &Metrics,
         prev_state: Option<&ReloadStateRegistry>,
         next_state: &mut ReloadStateRegistry,
@@ -485,8 +774,13 @@ impl CompiledBackend {
         let hosts: Vec<String> = cfg
             .hosts
             .iter()
-            .map(|h| h.trim_end_matches('/').to_string())
+            .map(|h| h.url().trim_end_matches('/').to_string())
             .collect();
+        let weights: Vec<u32> = cfg.hosts.iter().map(|h| h.weight().max(1)).collect();
+        let weighted_schedule = match WeightedSchedule::from_weights(&weights) {
+            WeightedSchedule::Uniform => None,
+            non_uniform => Some(Box::new(non_uniform)),
+        };
 
         let method_override = match &cfg.method {
             Some(m) => Some(
@@ -496,13 +790,26 @@ impl CompiledBackend {
             None => None,
         };
 
-        let mut extra_headers = Vec::with_capacity(cfg.extra_headers.len());
+        // Pre-merge global -> endpoint `request_headers` -> backend `extra_headers` (backend wins)
+        let mut merged_req = merged_ep_req_headers.clone();
         for (k, v) in &cfg.extra_headers {
             let hn = HeaderName::from_bytes(k.as_bytes())
                 .map_err(|e| ConfigError::Compile(format!("invalid extra header '{k}': {e}")))?;
             let hv = HeaderValue::from_str(v)
                 .map_err(|e| ConfigError::Compile(format!("invalid extra header value: {e}")))?;
-            extra_headers.push((hn, hv));
+            merged_req.insert(hn, hv);
+        }
+        let extra_headers: Vec<(HeaderName, HeaderValue)> = merged_req.into_iter().collect();
+
+        // Pre-merge global + endpoint + backend `remove_request_headers` (deduplicated)
+        let mut remove_request_headers: Vec<HeaderName> = ep_remove_req_headers.to_vec();
+        for raw in &cfg.remove_request_headers {
+            let hn = HeaderName::from_bytes(raw.as_bytes()).map_err(|e| {
+                ConfigError::Compile(format!("invalid remove_request_headers entry '{raw}': {e}"))
+            })?;
+            if !remove_request_headers.contains(&hn) {
+                remove_request_headers.push(hn);
+            }
         }
 
         let target_path = cfg
@@ -532,7 +839,11 @@ impl CompiledBackend {
                 .then_with(|| a.from.cmp(&b.from))
         });
 
-        let url_template = CompiledUrlTemplate::compile(&cfg.url_pattern);
+        let url_template = CompiledUrlTemplate::compile_with_rewrites(
+            cfg.url_pattern.as_deref(),
+            cfg.strip_prefix.as_deref(),
+            cfg.add_prefix.as_deref(),
+        );
         let static_uris = if !url_template.has_params() {
             let mut uris = Vec::with_capacity(hosts.len());
             for h in &hosts {
@@ -613,9 +924,10 @@ impl CompiledBackend {
         let (health_pool, cluster_health_pool_id) = if cfg.health_check.is_some()
             || cfg.outlier_detection.is_some()
             || cfg.discovery.is_some()
+            || cfg.lb_strategy == LbStrategy::LeastConnections
         {
             let pool_id = (ep_method.to_string(), ep_path.to_string(), backend_idx);
-            let fp = HealthPoolFingerprint::from_backend(&hosts, cfg);
+            let fp = HealthPoolFingerprint::from_backend(&hosts, &weights, cfg);
             let reused = prev_state
                 .and_then(|p| p.health_pools.get(&pool_id))
                 .filter(|(prev_fp, _)| *prev_fp == fp)
@@ -633,11 +945,13 @@ impl CompiledBackend {
                         .enumerate()
                         .map(|(i, h)| {
                             let uri = static_uris.as_ref().and_then(|u| u.get(i).cloned());
-                            Arc::new(HostSlot::new(h.clone(), uri))
+                            let w = weights.get(i).copied().unwrap_or(1);
+                            Arc::new(HostSlot::with_weight(h.clone(), uri, w))
                         })
                         .collect();
-                    Arc::new(HostHealthPool::new(
+                    Arc::new(HostHealthPool::with_strategy(
                         slots,
+                        cfg.lb_strategy,
                         cfg.health_check.clone(),
                         cfg.outlier_detection.clone(),
                     ))
@@ -697,8 +1011,14 @@ impl CompiledBackend {
             None => (None, None),
         };
 
+        let retry_budget = cfg
+            .retry_budget
+            .as_ref()
+            .map(|rb| Arc::new(RetryBudget::from_config(rb)));
+
         Ok(Self {
             hosts,
+            weighted_schedule,
             static_uris,
             rr_counter: AtomicUsize::new(0),
             url_template,
@@ -711,11 +1031,14 @@ impl CompiledBackend {
             deny: FieldTree::compile(&cfg.deny),
             mapping,
             extra_headers,
+            remove_request_headers,
             on_error: cfg.on_error,
             fallback: cfg.fallback.clone(),
             retries: cfg.retries,
             retry_backoff: cfg.retry_backoff,
             retry_non_idempotent: cfg.retry_non_idempotent,
+            retry_on_status: cfg.retry_on_status.clone(),
+            retry_budget,
             circuit_breaker,
             http2_only: cfg.http2_only,
             client,
@@ -728,28 +1051,40 @@ impl CompiledBackend {
         })
     }
 
-    /// Lock-free round-robin starting host index.
+    /// Lock-free round-robin / weighted starting cursor.
     #[inline]
     pub fn next_host_index(&self) -> usize {
         if let Some(pool) = &self.health_pool {
             return pool.next_cursor();
         }
-        if self.hosts.len() == 1 {
+        if self.hosts.len() <= 1 {
             return 0;
         }
-        self.rr_counter.fetch_add(1, Ordering::Relaxed) % self.hosts.len()
+        self.rr_counter.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Pick host at `(start_idx + attempt) % hosts.len()` so retries fail over to other hosts.
+    /// Pick host index for `(start_cursor, attempt)`:
+    /// - `attempt == 0`: O(1) uniform modulo when weights are equal, or smooth weighted lookup.
+    /// - `attempt > 0`: steps round-robin away from the failed primary host for failover.
     #[inline]
-    pub fn host_index_for_attempt(&self, start_idx: usize, attempt: u32) -> usize {
-        if self.hosts.len() == 1 {
+    pub fn host_index_for_attempt(&self, start_cursor: usize, attempt: u32) -> usize {
+        let len = self.hosts.len();
+        if len <= 1 {
             return 0;
         }
-        (start_idx + attempt as usize) % self.hosts.len()
+        let primary = match &self.weighted_schedule {
+            None => start_cursor % len,
+            Some(sched) => sched.pick(start_cursor, len),
+        };
+        if attempt == 0 {
+            primary
+        } else {
+            (primary + attempt as usize) % len
+        }
     }
 
-    /// Resolve the upstream `http::Uri` and optional `HostSlot` (when health/outlier/discovery is active).
+    /// Resolve the upstream `http::Uri`, optional `HostSlot` (when health/outlier/discovery/least_connections
+    /// is active), and optional `HostInFlightGuard` (only allocated when `lb_strategy == LeastConnections`).
     /// Uses pre-parsed `Uri` clone (zero String alloc / parse) when `url_pattern` has no path params
     /// and no extra query string is attached.
     #[inline]
@@ -757,38 +1092,78 @@ impl CompiledBackend {
         &self,
         start_idx: usize,
         attempt: u32,
+        incoming_path: &str,
         params: &[(&str, &str)],
         extra_query: Option<&str>,
-    ) -> Result<(Uri, Option<Arc<HostSlot>>), ResolveUriError> {
-        if let Some(pool) = &self.health_pool {
-            let Some(slot) = pool.select_host(start_idx, attempt) else {
-                return Err(ResolveUriError::NoAvailableHosts);
-            };
+        avoid_slot: Option<&HostSlot>,
+    ) -> Result<ResolvedTarget, ResolveUriError> {
+        if self.health_pool.is_none() {
+            let idx = self.host_index_for_attempt(start_idx, attempt);
             if extra_query.is_none() {
-                if let Some(uri) = &slot.static_uri {
-                    return Ok((uri.clone(), Some(slot)));
+                if let Some(uris) = &self.static_uris {
+                    return Ok((uris[idx].clone(), None, None));
                 }
             }
-            let rendered = self.url_template.render(&slot.host, params, extra_query);
+            let rendered = self.url_template.render_with_path(
+                &self.hosts[idx],
+                incoming_path,
+                params,
+                extra_query,
+            );
             let uri = rendered
                 .parse::<Uri>()
                 .map_err(ResolveUriError::InvalidUri)?;
-            return Ok((uri, Some(slot)));
+            return Ok((uri, None, None));
         }
 
-        let idx = self.host_index_for_attempt(start_idx, attempt);
+        self.resolve_uri_from_pool(
+            start_idx,
+            attempt,
+            incoming_path,
+            params,
+            extra_query,
+            avoid_slot,
+        )
+    }
+
+    #[inline(never)]
+    fn resolve_uri_from_pool(
+        &self,
+        start_idx: usize,
+        attempt: u32,
+        incoming_path: &str,
+        params: &[(&str, &str)],
+        extra_query: Option<&str>,
+        avoid_slot: Option<&HostSlot>,
+    ) -> Result<ResolvedTarget, ResolveUriError> {
+        let pool = self.health_pool.as_ref().unwrap();
+        let Some(slot) = pool.select_host_avoiding(start_idx, attempt, avoid_slot) else {
+            return Err(ResolveUriError::NoAvailableHosts);
+        };
+        let guard = if pool.tracks_in_flight() {
+            Some(slot.acquire_in_flight())
+        } else {
+            None
+        };
         if extra_query.is_none() {
-            if let Some(uris) = &self.static_uris {
-                return Ok((uris[idx].clone(), None));
+            if let Some(uri) = &slot.static_uri {
+                return Ok((uri.clone(), Some(slot), guard));
             }
         }
-        let rendered = self
-            .url_template
-            .render(&self.hosts[idx], params, extra_query);
+        let rendered =
+            self.url_template
+                .render_with_path(&slot.host, incoming_path, params, extra_query);
         let uri = rendered
             .parse::<Uri>()
             .map_err(ResolveUriError::InvalidUri)?;
-        Ok((uri, None))
+        Ok((uri, Some(slot), guard))
+    }
+
+    /// Returns `true` if `name` is configured to be stripped from incoming client headers for this backend.
+    #[inline]
+    pub fn removes_request_header(&self, name: &HeaderName) -> bool {
+        !self.remove_request_headers.is_empty()
+            && self.remove_request_headers.iter().any(|h| h == name)
     }
 
     #[inline]
@@ -823,6 +1198,19 @@ impl CompiledBackend {
             Method::GET | Method::HEAD | Method::PUT | Method::DELETE | Method::OPTIONS
         )
     }
+
+    /// Whether an upstream HTTP status code is eligible for retry on this backend.
+    /// Defaults to 5xx excluding non-transient `501 Not Implemented` and `505 HTTP Version Not Supported`.
+    #[inline]
+    pub fn should_retry_status(&self, status: StatusCode) -> bool {
+        if self.retry_on_status.is_empty() {
+            status.is_server_error()
+                && status != StatusCode::NOT_IMPLEMENTED
+                && status != StatusCode::HTTP_VERSION_NOT_SUPPORTED
+        } else {
+            self.retry_on_status.contains(&status.as_u16())
+        }
+    }
 }
 
 pub struct CompiledEndpoint {
@@ -836,7 +1224,10 @@ pub struct CompiledEndpoint {
     pub output_encoding: OutputEncoding,
     pub input_headers: HeaderFilter,
     pub input_query_strings: QueryFilter,
+    pub remove_request_headers: Vec<HeaderName>,
     pub response_headers: Vec<(HeaderName, HeaderValue)>,
+    pub set_response_headers: Vec<(HeaderName, HeaderValue)>,
+    pub remove_response_headers: Vec<HeaderName>,
     pub cache: Option<Arc<ResponseCache>>,
     pub cluster_cache: Option<Arc<ClusterCache>>,
     pub rate_limit: Option<EffectiveRateLimiter>,
@@ -880,6 +1271,29 @@ impl CompiledEndpoint {
             None => &[],
         }
     }
+
+    /// Apply configured response header manipulations in deterministic order:
+    /// 1. `remove_response_headers` (strip unwanted upstream headers)
+    /// 2. `set_response_headers` (set/overwrite headers)
+    /// 3. `response_headers` (append static headers)
+    #[inline]
+    pub fn apply_response_headers(&self, headers: &mut http::HeaderMap) {
+        if !self.remove_response_headers.is_empty() {
+            for k in &self.remove_response_headers {
+                headers.remove(k);
+            }
+        }
+        if !self.set_response_headers.is_empty() {
+            for (k, v) in &self.set_response_headers {
+                headers.insert(k.clone(), v.clone());
+            }
+        }
+        if !self.response_headers.is_empty() {
+            for (k, v) in &self.response_headers {
+                headers.append(k.clone(), v.clone());
+            }
+        }
+    }
 }
 
 struct GlobalDefaults<'a> {
@@ -899,7 +1313,11 @@ struct GlobalDefaults<'a> {
     auth_cfg: Option<&'a AuthConfig>,
     input_headers: &'a [String],
     input_query_strings: &'a [String],
+    request_headers: &'a HashMap<String, String>,
+    remove_request_headers: &'a [String],
     response_headers: &'a HashMap<String, String>,
+    set_response_headers: &'a HashMap<String, String>,
+    remove_response_headers: &'a [String],
     cluster: Option<&'a Arc<ClusterHandle>>,
 }
 
@@ -909,6 +1327,8 @@ struct RateLimitFingerprint {
     per_second_bits: u64,
     burst: Option<u32>,
     strategy: RateLimitStrategy,
+    header: Option<String>,
+    claim: Option<String>,
     overflow_multiplier: u32,
 }
 
@@ -918,6 +1338,8 @@ impl RateLimitFingerprint {
             per_second_bits: cfg.per_second.to_bits(),
             burst: cfg.burst,
             strategy: cfg.strategy,
+            header: cfg.header.as_deref().map(|h| h.trim().to_ascii_lowercase()),
+            claim: cfg.claim.as_deref().map(|c| c.trim().to_string()),
             overflow_multiplier: cfg.overflow_multiplier,
         }
     }
@@ -988,7 +1410,9 @@ impl OutlierFingerprint {
 struct CircuitBreakerFingerprint {
     hosts: Vec<String>,
     discovery: Option<DiscoveryFingerprint>,
-    url_pattern: String,
+    url_pattern: Option<String>,
+    strip_prefix: Option<String>,
+    add_prefix: Option<String>,
     max_errors: u32,
     timeout: Duration,
 }
@@ -999,6 +1423,8 @@ impl CircuitBreakerFingerprint {
             hosts: hosts.to_vec(),
             discovery: cfg.discovery.as_ref().map(DiscoveryFingerprint::from_cfg),
             url_pattern: cfg.url_pattern.clone(),
+            strip_prefix: cfg.strip_prefix.clone(),
+            add_prefix: cfg.add_prefix.clone(),
             max_errors: cb.max_errors,
             timeout: cb.timeout,
         }
@@ -1035,17 +1461,25 @@ fn cluster_health_pool_id(
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct HealthPoolFingerprint {
     hosts: Vec<String>,
-    url_pattern: String,
+    weights: Vec<u32>,
+    lb_strategy: LbStrategy,
+    url_pattern: Option<String>,
+    strip_prefix: Option<String>,
+    add_prefix: Option<String>,
     discovery: Option<DiscoveryFingerprint>,
     health_check: Option<HealthCheckFingerprint>,
     outlier_detection: Option<OutlierFingerprint>,
 }
 
 impl HealthPoolFingerprint {
-    fn from_backend(hosts: &[String], cfg: &BackendConfig) -> Self {
+    fn from_backend(hosts: &[String], weights: &[u32], cfg: &BackendConfig) -> Self {
         Self {
             hosts: hosts.to_vec(),
+            weights: weights.to_vec(),
+            lb_strategy: cfg.lb_strategy,
             url_pattern: cfg.url_pattern.clone(),
+            strip_prefix: cfg.strip_prefix.clone(),
+            add_prefix: cfg.add_prefix.clone(),
             discovery: cfg.discovery.as_ref().map(DiscoveryFingerprint::from_cfg),
             health_check: cfg
                 .health_check
@@ -1109,7 +1543,11 @@ struct EndpointCacheFingerprint {
     cache_max_bytes: usize,
     input_headers: Vec<String>,
     input_query_strings: Vec<String>,
+    request_headers: BTreeMap<String, String>,
+    remove_request_headers: Vec<String>,
     response_headers: BTreeMap<String, String>,
+    set_response_headers: BTreeMap<String, String>,
+    remove_response_headers: Vec<String>,
     compression: Option<(usize, bool, bool)>,
     auth_canonical: String,
     backends: Vec<BackendCacheFingerprint>,
@@ -1117,9 +1555,12 @@ struct EndpointCacheFingerprint {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BackendCacheFingerprint {
-    hosts: Vec<String>,
+    hosts: Vec<(String, u32)>,
+    lb_strategy: LbStrategy,
     discovery: Option<DiscoveryFingerprint>,
-    url_pattern: String,
+    url_pattern: Option<String>,
+    strip_prefix: Option<String>,
+    add_prefix: Option<String>,
     method: Option<String>,
     group: Option<String>,
     target: Option<String>,
@@ -1128,6 +1569,7 @@ struct BackendCacheFingerprint {
     deny: Vec<String>,
     mapping: BTreeMap<String, String>,
     extra_headers: BTreeMap<String, String>,
+    remove_request_headers: Vec<String>,
     on_error: ErrorStrategy,
     fallback_json: Option<String>,
     http2_only: bool,
@@ -1161,6 +1603,23 @@ impl EndpointCacheFingerprint {
             .to_vec();
         input_query_strings.sort();
 
+        let mut request_headers = BTreeMap::new();
+        for (k, v) in defaults.request_headers {
+            request_headers.insert(k.to_ascii_lowercase(), v.clone());
+        }
+        for (k, v) in &cfg.request_headers {
+            request_headers.insert(k.to_ascii_lowercase(), v.clone());
+        }
+
+        let mut remove_request_headers: Vec<String> = defaults
+            .remove_request_headers
+            .iter()
+            .chain(cfg.remove_request_headers.iter())
+            .map(|h| h.to_ascii_lowercase())
+            .collect();
+        remove_request_headers.sort();
+        remove_request_headers.dedup();
+
         let mut response_headers = BTreeMap::new();
         for (k, v) in defaults.response_headers {
             response_headers.insert(k.to_ascii_lowercase(), v.clone());
@@ -1168,6 +1627,23 @@ impl EndpointCacheFingerprint {
         for (k, v) in &cfg.response_headers {
             response_headers.insert(k.to_ascii_lowercase(), v.clone());
         }
+
+        let mut set_response_headers = BTreeMap::new();
+        for (k, v) in defaults.set_response_headers {
+            set_response_headers.insert(k.to_ascii_lowercase(), v.clone());
+        }
+        for (k, v) in &cfg.set_response_headers {
+            set_response_headers.insert(k.to_ascii_lowercase(), v.clone());
+        }
+
+        let mut remove_response_headers: Vec<String> = defaults
+            .remove_response_headers
+            .iter()
+            .chain(cfg.remove_response_headers.iter())
+            .map(|h| h.to_ascii_lowercase())
+            .collect();
+        remove_response_headers.sort();
+        remove_response_headers.dedup();
 
         let effective_comp = match &cfg.compression {
             Some(c) if c.enabled => Some((c.min_bytes, c.gzip, c.brotli)),
@@ -1188,39 +1664,52 @@ impl EndpointCacheFingerprint {
         let backends = cfg
             .backends
             .iter()
-            .map(|b| BackendCacheFingerprint {
-                hosts: b
-                    .hosts
+            .map(|b| {
+                let mut b_rem: Vec<String> = b
+                    .remove_request_headers
                     .iter()
-                    .map(|h| h.trim_end_matches('/').to_string())
-                    .collect(),
-                discovery: b.discovery.as_ref().map(DiscoveryFingerprint::from_cfg),
-                url_pattern: b.url_pattern.clone(),
-                method: b.method.as_ref().map(|m| m.to_uppercase()),
-                group: b.group.clone(),
-                target: b.target.clone(),
-                is_collection: b.is_collection,
-                allow: b.allow.clone(),
-                deny: b.deny.clone(),
-                mapping: b
-                    .mapping
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-                extra_headers: b
-                    .extra_headers
-                    .iter()
-                    .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
-                    .collect(),
-                on_error: b.on_error,
-                fallback_json: b
-                    .fallback
-                    .as_ref()
-                    .and_then(|v| serde_json::to_string(v).ok()),
-                http2_only: b.http2_only,
-                tls: b.tls.clone(),
-                host_header: b.host_header.clone(),
-                preserve_host: b.preserve_host,
+                    .map(|h| h.to_ascii_lowercase())
+                    .collect();
+                b_rem.sort();
+                b_rem.dedup();
+                BackendCacheFingerprint {
+                    hosts: b
+                        .hosts
+                        .iter()
+                        .map(|h| (h.url().trim_end_matches('/').to_string(), h.weight()))
+                        .collect(),
+                    lb_strategy: b.lb_strategy,
+                    discovery: b.discovery.as_ref().map(DiscoveryFingerprint::from_cfg),
+                    url_pattern: b.url_pattern.clone(),
+                    strip_prefix: b.strip_prefix.clone(),
+                    add_prefix: b.add_prefix.clone(),
+                    method: b.method.as_ref().map(|m| m.to_uppercase()),
+                    group: b.group.clone(),
+                    target: b.target.clone(),
+                    is_collection: b.is_collection,
+                    allow: b.allow.clone(),
+                    deny: b.deny.clone(),
+                    mapping: b
+                        .mapping
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                    extra_headers: b
+                        .extra_headers
+                        .iter()
+                        .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+                        .collect(),
+                    remove_request_headers: b_rem,
+                    on_error: b.on_error,
+                    fallback_json: b
+                        .fallback
+                        .as_ref()
+                        .and_then(|v| serde_json::to_string(v).ok()),
+                    http2_only: b.http2_only,
+                    tls: b.tls.clone(),
+                    host_header: b.host_header.clone(),
+                    preserve_host: b.preserve_host,
+                }
             })
             .collect();
 
@@ -1233,7 +1722,11 @@ impl EndpointCacheFingerprint {
             cache_max_bytes,
             input_headers,
             input_query_strings,
+            request_headers,
+            remove_request_headers,
             response_headers,
+            set_response_headers,
+            remove_response_headers,
             compression: effective_comp,
             auth_canonical,
             backends,
@@ -1242,24 +1735,34 @@ impl EndpointCacheFingerprint {
 }
 
 fn canonical_auth_fingerprint(auth: Option<&AuthConfig>) -> String {
+    use sha2::{Digest, Sha256};
+
     let Some(a) = auth else {
         return String::new();
     };
     let mut parts = Vec::new();
     if let Some(ak) = &a.api_key {
-        let mut keys = ak.keys.clone();
-        keys.sort();
+        let mut key_hashes: Vec<[u8; 32]> = ak
+            .keys
+            .iter()
+            .map(|k| Sha256::digest(k.as_bytes()).into())
+            .collect();
+        key_hashes.sort();
         parts.push(format!(
-            "ak:{}:{}",
+            "ak:{}:{:x?}",
             ak.header.to_ascii_lowercase(),
-            keys.join(",")
+            key_hashes
         ));
     }
     if let Some(j) = &a.jwt {
         let claims: BTreeMap<&String, &String> = j.propagate_claims.iter().collect();
+        let secret_hash: Option<[u8; 32]> = j
+            .secret
+            .as_deref()
+            .map(|s| Sha256::digest(s.as_bytes()).into());
         parts.push(format!(
-            "jwt:{:?}:{:?}:{}:{}:{:?}:{:?}:{:?}:{:?}",
-            j.secret,
+            "jwt:{:x?}:{:?}:{}:{}:{:?}:{:?}:{:?}:{:?}",
+            secret_hash,
             j.jwks_url,
             j.jwks_refresh_interval.as_nanos(),
             j.algorithm.to_uppercase(),
@@ -1270,7 +1773,6 @@ fn canonical_auth_fingerprint(auth: Option<&AuthConfig>) -> String {
         ));
     }
     if let Some(intro) = &a.introspection {
-        use sha2::{Digest, Sha256};
         let claims: BTreeMap<&String, &String> = intro.propagate_claims.iter().collect();
         let secret_hash: [u8; 32] = Sha256::digest(intro.client_secret.as_bytes()).into();
         parts.push(format!(
@@ -1299,6 +1801,9 @@ pub struct PoolConfigFingerprint {
     pub pool_idle_timeout: Duration,
     pub tcp_nodelay: bool,
     pub connect_timeout: Duration,
+    pub upstream_tcp_keepalive: Option<Duration>,
+    pub upstream_http2_keep_alive_interval: Option<Duration>,
+    pub upstream_http2_keep_alive_timeout: Duration,
 }
 
 impl PoolConfigFingerprint {
@@ -1307,7 +1812,12 @@ impl PoolConfigFingerprint {
             pool_max_idle_per_host: cfg.pool_max_idle_per_host,
             pool_idle_timeout: cfg.pool_idle_timeout,
             tcp_nodelay: cfg.tcp_nodelay,
-            connect_timeout: cfg.timeout,
+            connect_timeout: cfg.connect_timeout.unwrap_or(cfg.timeout),
+            upstream_tcp_keepalive: cfg.upstream_tcp_keepalive.filter(|d| !d.is_zero()),
+            upstream_http2_keep_alive_interval: cfg
+                .upstream_http2_keep_alive_interval
+                .filter(|d| !d.is_zero()),
+            upstream_http2_keep_alive_timeout: cfg.upstream_http2_keep_alive_timeout,
         }
     }
 }
@@ -1406,7 +1916,10 @@ impl CompiledEndpoint {
                         if prev_state.is_some() {
                             resets.push(format!("endpoint {} {} rate_limit", method, cfg.path));
                         }
-                        Arc::new(RateLimiter::from_config(rl))
+                        Arc::new(RateLimiter::from_config_with_overflow_counter(
+                            rl,
+                            registry.rate_limit_overflow_counter(),
+                        ))
                     }
                 };
                 next_state
@@ -1469,6 +1982,45 @@ impl CompiledEndpoint {
             None => QueryFilter::compile(defaults.input_query_strings),
         };
 
+        // Merge global request_headers with endpoint request_headers (endpoint wins on same key, case-insensitive)
+        let mut merged_req_hdrs: HashMap<HeaderName, HeaderValue> =
+            HashMap::with_capacity(defaults.request_headers.len() + cfg.request_headers.len());
+        for (k, v) in defaults.request_headers {
+            let hn = HeaderName::from_bytes(k.as_bytes()).map_err(|e| {
+                ConfigError::Compile(format!("invalid global request header '{k}': {e}"))
+            })?;
+            let hv = HeaderValue::from_str(v).map_err(|e| {
+                ConfigError::Compile(format!("invalid global request header value: {e}"))
+            })?;
+            merged_req_hdrs.insert(hn, hv);
+        }
+        for (k, v) in &cfg.request_headers {
+            let hn = HeaderName::from_bytes(k.as_bytes()).map_err(|e| {
+                ConfigError::Compile(format!("invalid endpoint request header '{k}': {e}"))
+            })?;
+            let hv = HeaderValue::from_str(v).map_err(|e| {
+                ConfigError::Compile(format!("invalid endpoint request header value: {e}"))
+            })?;
+            merged_req_hdrs.insert(hn, hv);
+        }
+
+        // Merge global + endpoint remove_request_headers (deduplicated)
+        let mut remove_request_headers: Vec<HeaderName> = Vec::with_capacity(
+            defaults.remove_request_headers.len() + cfg.remove_request_headers.len(),
+        );
+        for raw in defaults
+            .remove_request_headers
+            .iter()
+            .chain(cfg.remove_request_headers.iter())
+        {
+            let hn = HeaderName::from_bytes(raw.as_bytes()).map_err(|e| {
+                ConfigError::Compile(format!("invalid remove_request_headers entry '{raw}': {e}"))
+            })?;
+            if !remove_request_headers.contains(&hn) {
+                remove_request_headers.push(hn);
+            }
+        }
+
         // Merge global response_headers with endpoint response_headers (endpoint wins on same key, case-insensitive)
         let mut merged_hdrs: HashMap<HeaderName, HeaderValue> =
             HashMap::with_capacity(defaults.response_headers.len() + cfg.response_headers.len());
@@ -1490,6 +2042,50 @@ impl CompiledEndpoint {
         }
         let response_headers: Vec<(HeaderName, HeaderValue)> = merged_hdrs.into_iter().collect();
 
+        // Merge global set_response_headers with endpoint set_response_headers (endpoint wins)
+        let mut merged_set_resp: HashMap<HeaderName, HeaderValue> = HashMap::with_capacity(
+            defaults.set_response_headers.len() + cfg.set_response_headers.len(),
+        );
+        for (k, v) in defaults.set_response_headers {
+            let hn = HeaderName::from_bytes(k.as_bytes()).map_err(|e| {
+                ConfigError::Compile(format!("invalid global set_response_headers '{k}': {e}"))
+            })?;
+            let hv = HeaderValue::from_str(v).map_err(|e| {
+                ConfigError::Compile(format!("invalid global set_response_headers value: {e}"))
+            })?;
+            merged_set_resp.insert(hn, hv);
+        }
+        for (k, v) in &cfg.set_response_headers {
+            let hn = HeaderName::from_bytes(k.as_bytes()).map_err(|e| {
+                ConfigError::Compile(format!("invalid set_response_headers '{k}': {e}"))
+            })?;
+            let hv = HeaderValue::from_str(v).map_err(|e| {
+                ConfigError::Compile(format!("invalid set_response_headers value: {e}"))
+            })?;
+            merged_set_resp.insert(hn, hv);
+        }
+        let set_response_headers: Vec<(HeaderName, HeaderValue)> =
+            merged_set_resp.into_iter().collect();
+
+        // Merge global + endpoint remove_response_headers (deduplicated)
+        let mut remove_response_headers: Vec<HeaderName> = Vec::with_capacity(
+            defaults.remove_response_headers.len() + cfg.remove_response_headers.len(),
+        );
+        for raw in defaults
+            .remove_response_headers
+            .iter()
+            .chain(cfg.remove_response_headers.iter())
+        {
+            let hn = HeaderName::from_bytes(raw.as_bytes()).map_err(|e| {
+                ConfigError::Compile(format!(
+                    "invalid remove_response_headers entry '{raw}': {e}"
+                ))
+            })?;
+            if !remove_response_headers.contains(&hn) {
+                remove_response_headers.push(hn);
+            }
+        }
+
         let mut backends = Vec::with_capacity(cfg.backends.len());
         for (b_idx, b) in cfg.backends.iter().enumerate() {
             backends.push(CompiledBackend::compile(
@@ -1499,6 +2095,8 @@ impl CompiledEndpoint {
                 &method,
                 &cfg.path,
                 b_idx,
+                &merged_req_hdrs,
+                &remove_request_headers,
                 registry,
                 prev_state,
                 next_state,
@@ -1577,7 +2175,10 @@ impl CompiledEndpoint {
             output_encoding: cfg.output_encoding,
             input_headers,
             input_query_strings,
+            remove_request_headers,
             response_headers,
+            set_response_headers,
+            remove_response_headers,
             cache,
             cluster_cache,
             rate_limit,
@@ -1692,6 +2293,7 @@ pub struct CompiledGateway {
     pub request_id_header: HeaderName,
     pub cors: Option<Arc<CompiledCors>>,
     pub global_rate_limit: Option<EffectiveRateLimiter>,
+    pub global_cache_budget: Arc<GlobalCacheBudget>,
     pub endpoints: Vec<Arc<CompiledEndpoint>>,
     pub reload_state: ReloadStateRegistry,
 }
@@ -1738,7 +2340,10 @@ impl CompiledGateway {
                         if prev_state.is_some() {
                             resets.push("global rate_limit".to_string());
                         }
-                        Arc::new(RateLimiter::from_config(rl))
+                        Arc::new(RateLimiter::from_config_with_overflow_counter(
+                            rl,
+                            metrics.rate_limit_overflow_counter(),
+                        ))
                     }
                 };
                 next_state.global_rate_limit = Some((fp, Arc::clone(&limiter)));
@@ -1817,7 +2422,11 @@ impl CompiledGateway {
             auth_cfg: cfg.auth.as_ref(),
             input_headers: &cfg.input_headers,
             input_query_strings: &cfg.input_query_strings,
+            request_headers: &cfg.request_headers,
+            remove_request_headers: &cfg.remove_request_headers,
             response_headers: &cfg.response_headers,
+            set_response_headers: &cfg.set_response_headers,
+            remove_response_headers: &cfg.remove_response_headers,
             cluster,
         };
 
@@ -1846,6 +2455,7 @@ impl CompiledGateway {
                 request_id_header,
                 cors,
                 global_rate_limit,
+                global_cache_budget,
                 endpoints,
                 reload_state: next_state,
             },
@@ -1981,9 +2591,10 @@ endpoints:
         let backend_hc = &cfg_hc.endpoints[0].backends[0];
         let backend_od = &cfg_od.endpoints[0].backends[0];
 
+        let weights_a = vec![1u32; hosts_a.len()];
         assert_ne!(
-            HealthPoolFingerprint::from_backend(&hosts_a, backend_hc),
-            HealthPoolFingerprint::from_backend(&hosts_a, backend_od),
+            HealthPoolFingerprint::from_backend(&hosts_a, &weights_a, backend_hc),
+            HealthPoolFingerprint::from_backend(&hosts_a, &weights_a, backend_od),
             "SIGHUP HealthPoolFingerprint must still distinguish health_check vs outlier_detection"
         );
         assert_eq!(
@@ -2173,5 +2784,33 @@ endpoints:
         compiled4.activate_cluster(None);
         assert!(!pool4.has_cluster_sink());
         assert!(!cb4.has_cluster_sink());
+    }
+}
+
+#[cfg(test)]
+mod retry_budget_tests {
+    use super::*;
+
+    #[test]
+    fn retry_budget_ratio_advances_floor_not_additive() {
+        let rb = RetryBudget::from_config(&RetryBudgetConfig {
+            ratio: 0.2,
+            min_retries_per_sec: 10,
+        });
+        // 50 primary requests deposit 50 * 200 = 10_000 millitokens (= 10 retries).
+        // Because ratio withdrawals also advance the 10/s GCRA floor, effective cap is max(10, 10) = 10, not 20.
+        for _ in 0..50 {
+            rb.record_request();
+        }
+        let mut allowed = 0;
+        for _ in 0..25 {
+            if rb.try_acquire_retry() {
+                allowed += 1;
+            }
+        }
+        assert_eq!(
+            allowed, 10,
+            "expected max(ratio*N, min_retries_per_sec) = 10, got {allowed}"
+        );
     }
 }

@@ -57,9 +57,21 @@ pub struct GatewayConfig {
     /// Global default whitelisted incoming query strings forwarded to backends
     #[serde(default)]
     pub input_query_strings: Vec<String>,
-    /// Global default static headers added to responses (merged with endpoint response_headers)
+    /// Global default static headers set on outbound upstream requests (merged with endpoint `request_headers` and backend `extra_headers`)
+    #[serde(default)]
+    pub request_headers: HashMap<String, String>,
+    /// Global default incoming client headers stripped before forwarding upstream (merged with endpoint and backend `remove_request_headers`)
+    #[serde(default)]
+    pub remove_request_headers: Vec<String>,
+    /// Global default static headers appended to responses (merged with endpoint `response_headers`)
     #[serde(default)]
     pub response_headers: HashMap<String, String>,
+    /// Global default static headers set/overwritten on responses (merged with endpoint `set_response_headers`)
+    #[serde(default)]
+    pub set_response_headers: HashMap<String, String>,
+    /// Global default upstream response headers stripped before returning to clients (merged with endpoint `remove_response_headers`)
+    #[serde(default)]
+    pub remove_response_headers: Vec<String>,
     #[serde(default)]
     pub endpoints: Vec<EndpointConfig>,
 }
@@ -128,6 +140,24 @@ pub struct ServerConfig {
     pub admin_listen: Option<String>,
     #[serde(default = "default_timeout", with = "humantime_serde")]
     pub timeout: Duration,
+    /// Optional separate TCP connect timeout for upstream connections (defaults to `server.timeout`)
+    #[serde(default, with = "humantime_serde")]
+    pub connect_timeout: Option<Duration>,
+    /// Optional TCP keepalive probe interval for upstream sockets (default: 60s; "0s" disables)
+    #[serde(default = "default_upstream_tcp_keepalive", with = "humantime_serde")]
+    pub upstream_tcp_keepalive: Option<Duration>,
+    /// Optional HTTP/2 PING keep-alive interval for upstream connections (default: 30s; "0s" disables)
+    #[serde(
+        default = "default_upstream_h2_keep_alive_interval",
+        with = "humantime_serde"
+    )]
+    pub upstream_http2_keep_alive_interval: Option<Duration>,
+    /// Timeout waiting for upstream HTTP/2 PING keep-alive acknowledgement (default: 10s)
+    #[serde(
+        default = "default_upstream_h2_keep_alive_timeout",
+        with = "humantime_serde"
+    )]
+    pub upstream_http2_keep_alive_timeout: Duration,
     #[serde(default = "default_max_body_bytes")]
     pub max_body_bytes: usize,
     #[serde(default = "default_pool_max_idle_per_host")]
@@ -198,6 +228,10 @@ impl Default for ServerConfig {
             listen: default_listen(),
             admin_listen: None,
             timeout: default_timeout(),
+            connect_timeout: None,
+            upstream_tcp_keepalive: default_upstream_tcp_keepalive(),
+            upstream_http2_keep_alive_interval: default_upstream_h2_keep_alive_interval(),
+            upstream_http2_keep_alive_timeout: default_upstream_h2_keep_alive_timeout(),
             max_body_bytes: default_max_body_bytes(),
             pool_max_idle_per_host: default_pool_max_idle_per_host(),
             pool_idle_timeout: default_pool_idle_timeout(),
@@ -261,6 +295,15 @@ fn default_listen() -> String {
 fn default_timeout() -> Duration {
     Duration::from_secs(3)
 }
+fn default_upstream_tcp_keepalive() -> Option<Duration> {
+    Some(Duration::from_secs(60))
+}
+fn default_upstream_h2_keep_alive_interval() -> Option<Duration> {
+    Some(Duration::from_secs(30))
+}
+fn default_upstream_h2_keep_alive_timeout() -> Duration {
+    Duration::from_secs(10)
+}
 fn default_max_body_bytes() -> usize {
     4 * 1024 * 1024 // 4 MiB
 }
@@ -292,7 +335,7 @@ pub enum OtlpProtocol {
     Http,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
 pub struct TracingConfig {
     /// Enable OpenTelemetry span creation, W3C trace propagation, and OTLP export.
     #[serde(default)]
@@ -311,13 +354,28 @@ pub struct TracingConfig {
     /// Head-based sampling ratio in [0.0, 1.0] inside a ParentBased sampler (default: 1.0).
     #[serde(default = "default_sample_ratio")]
     pub sample_ratio: f64,
-    /// Extra HTTP headers / gRPC metadata sent with OTLP exports (supports ${ENV} interpolation).
+    /// Extra HTTP headers / gRPC metadata sent with OTLP exports (supports ${ENV} interpolation; values redacted in Debug).
     #[serde(default)]
     pub headers: HashMap<String, String>,
     /// Trust and extract incoming W3C `traceparent`/`tracestate` headers as parent context.
     /// Defaults to false so untrusted external clients cannot force trace sampling.
     #[serde(default)]
     pub trust_incoming_trace: bool,
+}
+
+impl std::fmt::Debug for TracingConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_headers: Vec<&str> = self.headers.keys().map(String::as_str).collect();
+        f.debug_struct("TracingConfig")
+            .field("enabled", &self.enabled)
+            .field("otlp_endpoint", &self.otlp_endpoint)
+            .field("protocol", &self.protocol)
+            .field("service_name", &self.service_name)
+            .field("sample_ratio", &self.sample_ratio)
+            .field("header_keys", &redacted_headers)
+            .field("trust_incoming_trace", &self.trust_incoming_trace)
+            .finish()
+    }
 }
 
 impl Default for TracingConfig {
@@ -649,11 +707,17 @@ pub struct RateLimitConfig {
     /// Burst capacity (defaults to max(1, ceil(per_second)))
     #[serde(default)]
     pub burst: Option<u32>,
-    /// "global" (shared across all callers) or "ip" (per client IP)
+    /// Partitioning strategy: "global", "ip", "header", "api_key", or "jwt_claim"
     #[serde(default)]
     pub strategy: RateLimitStrategy,
-    /// Multiplier applied to per_second and burst for the shared per-IP overflow bucket
-    /// when the per-IP table is saturated (default: 10, must be >= 1)
+    /// Header name used when `strategy: "header"` (e.g. "X-Tenant-Id")
+    #[serde(default)]
+    pub header: Option<String>,
+    /// Dot-separated JWT/introspection claim path used when `strategy: "jwt_claim"` (e.g. "sub" or "tenant.id")
+    #[serde(default)]
+    pub claim: Option<String>,
+    /// Multiplier applied to per_second and burst for the shared per-key overflow bucket
+    /// when the bucket table is saturated (default: 10, must be >= 1)
     #[serde(default = "default_overflow_multiplier")]
     pub overflow_multiplier: u32,
     /// Optional cluster rate-limit mode override ("exact" or "batched") on global `rate_limit` or `endpoints[].rate_limit`
@@ -666,11 +730,14 @@ fn default_overflow_multiplier() -> u32 {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum RateLimitStrategy {
     #[default]
     Global,
     Ip,
+    Header,
+    ApiKey,
+    JwtClaim,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -785,18 +852,27 @@ fn default_introspection_negative_cache_ttl() -> Duration {
     Duration::from_secs(5)
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct ApiKeyAuthConfig {
     #[serde(default = "default_api_key_header")]
     pub header: String,
     pub keys: Vec<String>,
 }
 
+impl std::fmt::Debug for ApiKeyAuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiKeyAuthConfig")
+            .field("header", &self.header)
+            .field("keys", &format!("<redacted: {} keys>", self.keys.len()))
+            .finish()
+    }
+}
+
 fn default_api_key_header() -> String {
     "X-API-Key".to_string()
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct JwtAuthConfig {
     /// Static HMAC secret (HS256..512) or PEM public key (RS256..512 / ES256..384)
     #[serde(default)]
@@ -818,6 +894,21 @@ pub struct JwtAuthConfig {
     /// Map of JWT claim name -> upstream HTTP header name
     #[serde(default)]
     pub propagate_claims: HashMap<String, String>,
+}
+
+impl std::fmt::Debug for JwtAuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JwtAuthConfig")
+            .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
+            .field("jwks_url", &self.jwks_url)
+            .field("jwks_refresh_interval", &self.jwks_refresh_interval)
+            .field("algorithm", &self.algorithm)
+            .field("header", &self.header)
+            .field("issuer", &self.issuer)
+            .field("audience", &self.audience)
+            .field("propagate_claims", &self.propagate_claims)
+            .finish()
+    }
 }
 
 fn default_jwks_refresh() -> Duration {
@@ -925,9 +1016,21 @@ pub struct EndpointConfig {
     /// Override global whitelisted incoming query params forwarded to backends ("*" forwards all)
     #[serde(default)]
     pub input_query_strings: Option<Vec<String>>,
-    /// Static headers added to every response from this endpoint (merged over global response_headers)
+    /// Static headers set on outbound upstream requests for this endpoint (merged over global `request_headers`)
+    #[serde(default)]
+    pub request_headers: HashMap<String, String>,
+    /// Incoming client headers stripped before forwarding upstream for this endpoint (merged with global `remove_request_headers`)
+    #[serde(default)]
+    pub remove_request_headers: Vec<String>,
+    /// Static headers appended to every response from this endpoint (merged over global `response_headers`)
     #[serde(default)]
     pub response_headers: HashMap<String, String>,
+    /// Static headers set/overwritten on every response from this endpoint (merged over global `set_response_headers`)
+    #[serde(default)]
+    pub set_response_headers: HashMap<String, String>,
+    /// Upstream response headers stripped before returning to clients (merged with global `remove_response_headers`)
+    #[serde(default)]
+    pub remove_response_headers: Vec<String>,
     /// Optional stateless in-memory TTL cache (GET/HEAD only)
     #[serde(default, with = "humantime_serde")]
     pub cache_ttl: Option<Duration>,
@@ -1061,15 +1164,90 @@ fn default_discovery_refresh_interval() -> Duration {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct RetryBudgetConfig {
+    /// Maximum fraction of primary requests that may trigger retries, in (0.0, 1.0] (default: 0.2)
+    #[serde(default = "default_retry_budget_ratio")]
+    pub ratio: f64,
+    /// Minimum retries per second always allowed even at low traffic (default: 10)
+    #[serde(default = "default_retry_budget_min_per_sec")]
+    pub min_retries_per_sec: u32,
+}
+
+fn default_retry_budget_ratio() -> f64 {
+    0.2
+}
+
+fn default_retry_budget_min_per_sec() -> u32 {
+    10
+}
+
+/// Upstream host entry supporting both plain URL strings (`"http://host:8080"`, weight = 1)
+/// and weighted objects (`{ url: "http://canary:8080", weight: 10 }`) for canary traffic splitting.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum HostEntry {
+    Url(String),
+    Weighted {
+        url: String,
+        #[serde(default = "default_host_weight")]
+        weight: u32,
+    },
+}
+
+fn default_host_weight() -> u32 {
+    1
+}
+
+impl HostEntry {
+    #[inline]
+    pub fn url(&self) -> &str {
+        match self {
+            Self::Url(u) => u.as_str(),
+            Self::Weighted { url, .. } => url.as_str(),
+        }
+    }
+
+    #[inline]
+    pub fn weight(&self) -> u32 {
+        match self {
+            Self::Url(_) => 1,
+            Self::Weighted { weight, .. } => *weight,
+        }
+    }
+}
+
+/// Load balancing algorithm across backend upstream hosts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LbStrategy {
+    /// Lock-free smooth weighted round-robin (O(1) pre-expanded schedule)
+    #[default]
+    RoundRobin,
+    /// Lock-free weighted least-connections (exact scan for <= 8 hosts, P2C for > 8 hosts)
+    LeastConnections,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct BackendConfig {
-    /// List of upstream base URLs, load-balanced via lock-free round-robin (mutually exclusive with `discovery`)
+    /// List of upstream base URLs (plain strings or `{ url, weight }` objects; mutually exclusive with `discovery`)
     #[serde(default)]
-    pub hosts: Vec<String>,
+    pub hosts: Vec<HostEntry>,
+    /// Load balancing algorithm across hosts: "round_robin" (default) or "least_connections"
+    #[serde(default)]
+    pub lb_strategy: LbStrategy,
     /// DNS-based dynamic host discovery (mutually exclusive with `hosts`)
     #[serde(default)]
     pub discovery: Option<DiscoveryConfig>,
-    /// Upstream URL path/query template supporting `{param}` substitution
-    pub url_pattern: String,
+    /// Upstream URL path/query template supporting `{param}` substitution.
+    /// When omitted, forwards the incoming request path verbatim (with optional `strip_prefix` / `add_prefix`).
+    #[serde(default)]
+    pub url_pattern: Option<String>,
+    /// Optional leading path prefix stripped at a segment boundary from the upstream path (must start with '/')
+    #[serde(default)]
+    pub strip_prefix: Option<String>,
+    /// Optional path prefix prepended to the upstream path after `strip_prefix` (must start with '/')
+    #[serde(default)]
+    pub add_prefix: Option<String>,
     /// Optional HTTP method override (defaults to incoming request method)
     #[serde(default)]
     pub method: Option<String>,
@@ -1094,9 +1272,12 @@ pub struct BackendConfig {
     /// Rename keys in this backend's JSON object (`old_name: new_name`)
     #[serde(default)]
     pub mapping: HashMap<String, String>,
-    /// Static headers injected on requests to this backend
+    /// Static headers injected on requests to this backend (overrides global/endpoint `request_headers`)
     #[serde(default)]
     pub extra_headers: HashMap<String, String>,
+    /// Incoming client headers stripped before forwarding to this backend (merged with global/endpoint `remove_request_headers`)
+    #[serde(default)]
+    pub remove_request_headers: Vec<String>,
     /// Behavior when this backend fails: "fail" (default) or "ignore" (partial response)
     #[serde(default)]
     pub on_error: ErrorStrategy,
@@ -1112,6 +1293,12 @@ pub struct BackendConfig {
     /// Allow retrying non-idempotent methods (POST/PATCH). Default false (only GET/HEAD/PUT/DELETE/OPTIONS).
     #[serde(default)]
     pub retry_non_idempotent: bool,
+    /// Optional explicit HTTP status codes eligible for retry (empty defaults to 5xx excluding 501/505)
+    #[serde(default)]
+    pub retry_on_status: Vec<u16>,
+    /// Optional retry budget capping retry amplification during partial upstream outages
+    #[serde(default)]
+    pub retry_budget: Option<RetryBudgetConfig>,
     /// Optional per-backend circuit breaker
     #[serde(default)]
     pub circuit_breaker: Option<CircuitBreakerConfig>,

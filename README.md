@@ -76,14 +76,14 @@ Axle is configured with a single YAML file. [USAGE.md](./USAGE.md) is the comple
 
 | Section | What it configures |
 | --- | --- |
-| [Root fields](./USAGE.md#3-global-config-structure-root) | Global defaults (`input_headers`, `input_query_strings`, `response_headers`), `metrics`, and the overall file layout |
-| [`server`](./USAGE.md#4-server) | Listeners, timeouts, connection limits, TLS and mTLS, compression, trusted proxies, cache budgets |
+| [Root fields](./USAGE.md#3-global-config-structure-root) | Global defaults (`input_headers`, `input_query_strings`, `request_headers`, `remove_request_headers`, `response_headers`, `set_response_headers`, `remove_response_headers`), `metrics`, and the overall file layout |
+| [`server`](./USAGE.md#4-server) | Listeners (`listen`, `admin_listen`), timeouts (`timeout`, `connect_timeout`), upstream TCP/HTTP2 keepalive, connection limits, TLS/mTLS, compression, trusted proxies, cache budgets, `/__health` & `/__ready` |
 | [`logging`](./USAGE.md#5-logging) / [`tracing`](./USAGE.md#51-tracing-opentelemetry) | Log level and format; OpenTelemetry OTLP tracing |
 | [`cors`](./USAGE.md#6-cors) | Global CORS policy, overridable per endpoint |
-| [`rate_limit`](./USAGE.md#7-rate_limit) | Global or per-IP token bucket, overridable per endpoint |
+| [`rate_limit`](./USAGE.md#7-rate_limit) | Lock-free GCRA rate limiter (`global`, `ip`, `header`, `api_key`, `jwt_claim`), overridable per endpoint |
 | [`auth`](./USAGE.md#8-auth) | API key, JWT/JWKS, OAuth2 introspection, mTLS, overridable per endpoint |
-| [`endpoints[]`](./USAGE.md#9-endpoints) | Routes, output encoding, caching, authorization, per-endpoint overrides |
-| [`endpoints[].backends[]`](./USAGE.md#10-endpointsbackends) | Upstream hosts or DNS discovery, URL templates, JSON transforms, retries, circuit breakers, health checks |
+| [`endpoints[]`](./USAGE.md#9-endpoints) | Routes, output encoding, header manipulation, caching, authorization, per-endpoint overrides |
+| [`endpoints[].backends[]`](./USAGE.md#10-endpointsbackends) | Static/weighted hosts, `round_robin`/`least_connections` LB, DNS discovery, optional `url_pattern` & `strip_prefix`/`add_prefix`, JSON transforms, retries (`retry_on_status`, `retry_budget`), circuit breakers, health checks |
 | [`cluster`](./USAGE.md#14-cluster) | Optional Redis-backed cluster mode that shares state across replicas |
 
 Values support `${ENV_VAR:-default}` interpolation ([details](./USAGE.md#2-environment-variable-interpolation)).
@@ -161,7 +161,7 @@ kubectl apply -k deploy/k8s
 ```
 
 Key design notes:
-- **Admin isolation**: `server.admin_listen: 0.0.0.0:9090` serves `/__health` (startup/readiness/liveness probes) and `/__metrics` (Prometheus scrape annotations). The public `Service` exposes only port `80 -> 8080`, and `NetworkPolicy` restricts port `9090` to the `monitoring` namespace.
+- **Admin isolation**: `server.admin_listen: 0.0.0.0:9090` serves `/__health` (startup/liveness probes), `/__ready` (readiness probe returning `503` when draining or awaiting DNS discovery), and `/__metrics` (Prometheus scrape annotations). The public `Service` exposes only port `80 -> 8080`, and `NetworkPolicy` restricts port `9090` to the `monitoring` namespace.
 - **Hardened runtime**: non-root UID `65532`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, `RuntimeDefault` seccomp, topology spread across hosts and zones, HPA (2-10 replicas at 70% CPU), and PDB (`minAvailable: 1`).
 - **Config updates**: Editing `axle-config` does not automatically reload running pods. Prefer a Kustomize overlay using `configMapGenerator` (hashed ConfigMap name triggers automatic zero-downtime rolling updates), or run `kubectl rollout restart deployment/axle`.
 

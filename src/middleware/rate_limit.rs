@@ -1,9 +1,11 @@
 use crate::cluster::ClusterRateLimiter;
 use crate::config::{RateLimitConfig, RateLimitStrategy};
 use dashmap::DashMap;
+use http::header::{HeaderMap, HeaderName};
 use parking_lot::Mutex;
+use sha2::{Digest, Sha256};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,6 +13,17 @@ const MAX_IP_BUCKETS: usize = 100_000;
 const SWEEP_INTERVAL_MS: u64 = 1_000;
 const STALE_BUCKET_SECS: u64 = 60;
 const OVERFLOW_WARN_INTERVAL_MS: u64 = 10_000;
+
+/// Decision returned by `RateLimiter::check_detailed`.
+/// On the allowed hot path, `retry_after_ms` is always 0 with zero extra arithmetic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateLimitDecision {
+    pub allowed: bool,
+    /// Configured burst limit (`RateLimit-Limit`).
+    pub limit: u32,
+    /// Milliseconds until the next request can be admitted (`0` when `allowed == true`).
+    pub retry_after_ms: u64,
+}
 
 /// Bucket key for per-IP rate limiting.
 /// IPv6 clients are grouped by their /64 network prefix (IPv4-mapped IPv6 normalizes to IPv4).
@@ -44,43 +57,176 @@ impl IpBucketKey {
     }
 }
 
-#[derive(Debug, Clone)]
-struct BucketState {
-    tat_ns: u64,
-    last_active: Instant,
+/// Bucket key for identity-based rate limiting (`header`, `api_key`, `jwt_claim`).
+/// Fixed-size `Copy` enum: hashes identity values with SHA-256 (128-bit prefix) so lookups
+/// never heap-allocate a `String` and raw API keys/claims are never stored in memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IdentityBucketKey {
+    Ip(IpBucketKey),
+    KeyHash([u8; 16]),
+}
+
+impl IdentityBucketKey {
+    #[inline]
+    pub fn from_ip(ip: IpAddr) -> Self {
+        Self::Ip(IpBucketKey::from_ip(ip))
+    }
+
+    #[inline]
+    pub fn from_identity_bytes(bytes: &[u8]) -> Self {
+        let digest = Sha256::digest(bytes);
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&digest[..16]);
+        Self::KeyHash(out)
+    }
+
+    /// Format Redis key suffix (IPv4, IPv6/64, or hex-encoded 128-bit SHA-256 hash).
+    pub fn redis_suffix(&self) -> String {
+        match self {
+            Self::Ip(IpBucketKey::V4(v4)) => format!(":{v4}"),
+            Self::Ip(IpBucketKey::V6Prefix(prefix)) => {
+                format!(":{}/64", Ipv6Addr::from(u128::from(*prefix) << 64))
+            }
+            Self::KeyHash(bytes) => {
+                let mut out = String::with_capacity(35);
+                out.push_str(":k:");
+                for b in bytes {
+                    use std::fmt::Write as _;
+                    let _ = write!(out, "{b:02x}");
+                }
+                out
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct BucketBatch {
     unreported: u32,
     earliest_unreported: Option<Instant>,
     in_dirty: bool,
 }
 
-impl BucketState {
-    fn new(now: Instant) -> Self {
+/// Lock-free per-key GCRA bucket allowing concurrent requests from the same key or shard
+/// to take only a shared `DashMap::get` read lock instead of an exclusive `get_mut` write lock.
+struct AtomicIpBucket {
+    tat_ns: AtomicU64,
+    /// Coarse last-activity timestamp in milliseconds (updated at most once per second in production
+    /// to avoid division and cache-line bouncing).
+    last_seen_ms: AtomicU32,
+    /// Cluster batched-mode unreported count & dirty flag (never touched on local/exact paths).
+    batch: Mutex<BucketBatch>,
+}
+
+impl AtomicIpBucket {
+    #[inline]
+    fn new(now_ms: u32) -> Self {
         Self {
-            tat_ns: 0,
-            last_active: now,
-            unreported: 0,
-            earliest_unreported: None,
-            in_dirty: false,
+            tat_ns: AtomicU64::new(0),
+            last_seen_ms: AtomicU32::new(now_ms),
+            batch: Mutex::new(BucketBatch::default()),
         }
     }
 
     #[inline]
     fn try_acquire(
-        &mut self,
-        now: Instant,
+        &self,
         now_ns: u64,
+        now_coarse_ms: u32,
         interval_ns: u64,
         burst_window_ns: u64,
-    ) -> bool {
-        self.last_active = now;
-        let base = self.tat_ns.max(now_ns);
-        let new_tat = base.saturating_add(interval_ns);
-        let limit = now_ns.saturating_add(burst_window_ns);
-        if new_tat > limit {
-            return false;
+        limit_u32: u32,
+    ) -> RateLimitDecision {
+        if self.last_seen_ms.load(Ordering::Relaxed) != now_coarse_ms {
+            self.last_seen_ms.store(now_coarse_ms, Ordering::Relaxed);
         }
-        self.tat_ns = new_tat;
-        true
+        gcra_try_acquire(
+            &self.tat_ns,
+            now_ns,
+            interval_ns,
+            burst_window_ns,
+            limit_u32,
+        )
+    }
+
+    #[inline]
+    fn record_batched(&self, now: Instant, max_batch: u32) -> (bool, bool) {
+        let mut batch = self.batch.lock();
+        batch.earliest_unreported = Some(match batch.earliest_unreported {
+            Some(prev) if prev <= now => prev,
+            _ => now,
+        });
+        batch.unreported = batch.unreported.saturating_add(1);
+        let flush_now = batch.unreported >= max_batch.max(1);
+        let needs_queue = !batch.in_dirty;
+        if needs_queue {
+            batch.in_dirty = true;
+        }
+        (flush_now, needs_queue)
+    }
+
+    #[inline]
+    fn apply_shared_debt(&self, target_tat: u64, now_coarse_ms: u32) {
+        if self.tat_ns.fetch_max(target_tat, Ordering::AcqRel) < target_tat {
+            self.last_seen_ms.store(now_coarse_ms, Ordering::Relaxed);
+        }
+    }
+}
+
+#[inline]
+fn duration_to_ns_and_coarse_ms(elapsed: Duration, coarse_1s: bool) -> (u64, u32) {
+    let secs = elapsed.as_secs();
+    let now_ns = secs
+        .saturating_mul(1_000_000_000)
+        .saturating_add(elapsed.subsec_nanos() as u64);
+    let now_ms = if coarse_1s {
+        (secs as u32).wrapping_mul(1000)
+    } else {
+        (secs as u32)
+            .wrapping_mul(1000)
+            .wrapping_add(elapsed.subsec_millis())
+    };
+    (now_ns, now_ms)
+}
+
+/// Signed wrap-safe freshness check: concurrent writers may advance `last_seen_ms`
+/// past `now_ms` during a background sweep, yielding a negative delta that must be kept.
+#[inline]
+fn is_bucket_fresh(now_ms: u32, last_seen_ms: u32, stale_after_ms: u32) -> bool {
+    (now_ms.wrapping_sub(last_seen_ms) as i32) < (stale_after_ms as i32)
+}
+
+#[inline]
+fn gcra_try_acquire(
+    tat_atomic: &AtomicU64,
+    now_ns: u64,
+    interval_ns: u64,
+    burst_window_ns: u64,
+    limit_u32: u32,
+) -> RateLimitDecision {
+    let limit_ns = now_ns.saturating_add(burst_window_ns);
+    let mut tat = tat_atomic.load(Ordering::Relaxed);
+    loop {
+        let base = tat.max(now_ns);
+        let new_tat = base.saturating_add(interval_ns);
+        if new_tat > limit_ns {
+            let wait_ns = new_tat.saturating_sub(limit_ns);
+            return RateLimitDecision {
+                allowed: false,
+                limit: limit_u32,
+                retry_after_ms: wait_ns.div_ceil(1_000_000).max(1),
+            };
+        }
+        match tat_atomic.compare_exchange_weak(tat, new_tat, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => {
+                return RateLimitDecision {
+                    allowed: true,
+                    limit: limit_u32,
+                    retry_after_ms: 0,
+                };
+            }
+            Err(actual) => tat = actual,
+        }
     }
 }
 
@@ -100,6 +246,7 @@ struct AtomicGcraBucket {
     epoch: Instant,
     interval_ns: u64,
     burst_window_ns: u64,
+    limit_u32: u32,
     tat_ns: AlignedAtomicU64,
     /// Batched-mode unreported count + earliest admission timestamp (never touched on local/exact paths).
     unreported: Mutex<UnreportedBatch>,
@@ -108,46 +255,39 @@ struct AtomicGcraBucket {
 impl AtomicGcraBucket {
     fn new(rate: f64, burst: u64, epoch: Instant) -> Self {
         let interval_ns = (1_000_000_000.0 / rate).round().clamp(1.0, u64::MAX as f64) as u64;
-        let burst_window_ns = interval_ns.saturating_mul(burst.max(1));
+        let burst_clamped = burst.max(1);
+        let burst_window_ns = interval_ns.saturating_mul(burst_clamped);
         Self {
             epoch,
             interval_ns,
             burst_window_ns,
+            limit_u32: burst_clamped.min(u32::MAX as u64) as u32,
             tat_ns: AlignedAtomicU64(AtomicU64::new(0)),
             unreported: Mutex::new(UnreportedBatch::default()),
         }
     }
 
     #[inline]
-    fn try_acquire(&self, now: Instant) -> bool {
-        let now_ns = now
-            .saturating_duration_since(self.epoch)
-            .as_nanos()
-            .min(u64::MAX as u128) as u64;
-        let limit = now_ns.saturating_add(self.burst_window_ns);
-        let mut tat = self.tat_ns.0.load(Ordering::Relaxed);
-        loop {
-            let base = tat.max(now_ns);
-            let new_tat = base.saturating_add(self.interval_ns);
-            if new_tat > limit {
-                return false;
-            }
-            match self.tat_ns.0.compare_exchange_weak(
-                tat,
-                new_tat,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return true,
-                Err(actual) => tat = actual,
-            }
-        }
+    fn try_acquire(&self, now: Instant) -> RateLimitDecision {
+        let elapsed = now.saturating_duration_since(self.epoch);
+        let now_ns = elapsed
+            .as_secs()
+            .saturating_mul(1_000_000_000)
+            .saturating_add(elapsed.subsec_nanos() as u64);
+        gcra_try_acquire(
+            &self.tat_ns.0,
+            now_ns,
+            self.interval_ns,
+            self.burst_window_ns,
+            self.limit_u32,
+        )
     }
 
     #[inline]
-    fn try_acquire_and_count(&self, now: Instant, max_batch: u32) -> (bool, bool) {
-        if !self.try_acquire(now) {
-            return (false, false);
+    fn try_acquire_and_count(&self, now: Instant, max_batch: u32) -> (RateLimitDecision, bool) {
+        let decision = self.try_acquire(now);
+        if !decision.allowed {
+            return (decision, false);
         }
         let mut batch = self.unreported.lock();
         batch.earliest = Some(match batch.earliest {
@@ -156,7 +296,7 @@ impl AtomicGcraBucket {
         });
         batch.count = batch.count.saturating_add(1);
         let flush_now = batch.count >= max_batch.max(1);
-        (true, flush_now)
+        (decision, flush_now)
     }
 
     #[inline]
@@ -179,9 +319,371 @@ impl AtomicGcraBucket {
     }
 }
 
+struct SweepGuard(Arc<AtomicBool>);
+
+impl Drop for SweepGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+type KeySweepVisitHook<K> = Box<dyn FnMut(K, &AtomicBool) + Send>;
+
+struct BoundedKeyTable<K: Eq + std::hash::Hash + Send + Sync + 'static> {
+    interval_ns: u64,
+    burst_window_ns: u64,
+    limit_u32: u32,
+    max_buckets: usize,
+    sweep_interval_ms: u64,
+    stale_after_ms: u32,
+    coarse_last_seen: bool,
+    epoch: Instant,
+    last_sweep_ms: AtomicU64,
+    sweeping: Arc<AtomicBool>,
+    overflow_multiplier: u32,
+    overflow_warn_interval_ms: u64,
+    last_overflow_warn_ms: AtomicU64,
+    overflow_events: Arc<AtomicU64>,
+    #[cfg(test)]
+    overflow_warn_count: AtomicU64,
+    #[cfg(test)]
+    on_sweep_visit: Mutex<Option<KeySweepVisitHook<K>>>,
+    buckets: Arc<DashMap<K, AtomicIpBucket>>,
+    dirty: Mutex<Vec<K>>,
+    overflow: AtomicGcraBucket,
+}
+
+impl<K: Eq + std::hash::Hash + Copy + Send + Sync + 'static> BoundedKeyTable<K> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        rate: f64,
+        burst: u64,
+        overflow_multiplier: u32,
+        max_buckets: usize,
+        sweep_interval_ms: u64,
+        stale_after: Duration,
+        overflow_warn_interval_ms: u64,
+        overflow_events: Arc<AtomicU64>,
+        now: Instant,
+    ) -> Self {
+        let interval_ns = (1_000_000_000.0 / rate).round().clamp(1.0, u64::MAX as f64) as u64;
+        let burst_window_ns = interval_ns.saturating_mul(burst);
+        let limit_u32 = burst.min(u32::MAX as u64) as u32;
+        let stale_after_ms = stale_after.as_millis().clamp(1, i32::MAX as u128) as u32;
+        let coarse_last_seen = stale_after >= Duration::from_secs(2);
+        Self {
+            interval_ns,
+            burst_window_ns,
+            limit_u32,
+            max_buckets: max_buckets.max(1),
+            sweep_interval_ms,
+            stale_after_ms,
+            coarse_last_seen,
+            epoch: now,
+            last_sweep_ms: AtomicU64::new(0),
+            sweeping: Arc::new(AtomicBool::new(false)),
+            overflow_multiplier,
+            overflow_warn_interval_ms: overflow_warn_interval_ms.max(1),
+            last_overflow_warn_ms: AtomicU64::new(0),
+            overflow_events,
+            #[cfg(test)]
+            overflow_warn_count: AtomicU64::new(0),
+            #[cfg(test)]
+            on_sweep_visit: Mutex::new(None),
+            buckets: Arc::new(DashMap::with_capacity(max_buckets.min(1024))),
+            dirty: Mutex::new(Vec::new()),
+            overflow: AtomicGcraBucket::new(
+                rate * overflow_multiplier as f64,
+                burst.saturating_mul(overflow_multiplier as u64),
+                now,
+            ),
+        }
+    }
+
+    #[inline]
+    fn check(
+        &self,
+        key: K,
+        now: Instant,
+        count_batch: Option<u32>,
+        batched_active: &Arc<AtomicBool>,
+    ) -> (RateLimitDecision, bool) {
+        let elapsed = now.saturating_duration_since(self.epoch);
+        let (now_ns, now_coarse_ms) = duration_to_ns_and_coarse_ms(elapsed, self.coarse_last_seen);
+
+        // Fast path: existing bucket via shared read lock + lock-free atomic GCRA
+        if let Some(entry) = self.buckets.get(&key) {
+            let decision = entry.try_acquire(
+                now_ns,
+                now_coarse_ms,
+                self.interval_ns,
+                self.burst_window_ns,
+                self.limit_u32,
+            );
+            if !decision.allowed {
+                return (decision, false);
+            }
+            if let Some(mb) = count_batch {
+                let (flush_now, needs_queue) = entry.record_batched(now, mb);
+                drop(entry);
+                if needs_queue {
+                    self.dirty.lock().push(key);
+                }
+                return (decision, flush_now);
+            }
+            return (decision, false);
+        }
+
+        // Hard memory cap: offload stale sweep to spawn_blocking when inside Tokio (unless a test hook is attached)
+        if self.buckets.len() >= self.max_buckets {
+            let now_ms_u64 = elapsed
+                .as_secs()
+                .saturating_mul(1000)
+                .saturating_add(elapsed.subsec_millis() as u64);
+            let last = self.last_sweep_ms.load(Ordering::Acquire);
+            if now_ms_u64.saturating_sub(last) >= self.sweep_interval_ms
+                && self
+                    .last_sweep_ms
+                    .compare_exchange(last, now_ms_u64, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                && !self.sweeping.swap(true, Ordering::AcqRel)
+            {
+                let stale_ms = self.stale_after_ms;
+                #[cfg(test)]
+                let has_hook = self.on_sweep_visit.lock().is_some();
+                #[cfg(not(test))]
+                let has_hook = false;
+
+                if !has_hook {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        let buckets_bg = Arc::clone(&self.buckets);
+                        let sweeping_bg = Arc::clone(&self.sweeping);
+                        let batched_bg = Arc::clone(batched_active);
+                        let epoch = self.epoch;
+                        let coarse_last_seen = self.coarse_last_seen;
+                        handle.spawn_blocking(move || {
+                            let _guard = SweepGuard(sweeping_bg);
+                            let (_, sweep_now_ms) = duration_to_ns_and_coarse_ms(
+                                Instant::now().saturating_duration_since(epoch),
+                                coarse_last_seen,
+                            );
+                            buckets_bg.retain(|_, v| {
+                                if !batched_bg.load(Ordering::Acquire) {
+                                    let mut b = v.batch.lock();
+                                    b.unreported = 0;
+                                    b.earliest_unreported = None;
+                                    b.in_dirty = false;
+                                    drop(b);
+                                    return is_bucket_fresh(
+                                        sweep_now_ms,
+                                        v.last_seen_ms.load(Ordering::Relaxed),
+                                        stale_ms,
+                                    );
+                                }
+                                let pinned = {
+                                    let b = v.batch.lock();
+                                    b.unreported > 0 || b.in_dirty
+                                };
+                                pinned
+                                    || is_bucket_fresh(
+                                        sweep_now_ms,
+                                        v.last_seen_ms.load(Ordering::Relaxed),
+                                        stale_ms,
+                                    )
+                            });
+                        });
+                    } else {
+                        let _guard = SweepGuard(Arc::clone(&self.sweeping));
+                        self.buckets.retain(|_, v| {
+                            if !batched_active.load(Ordering::Acquire) {
+                                let mut b = v.batch.lock();
+                                b.unreported = 0;
+                                b.earliest_unreported = None;
+                                b.in_dirty = false;
+                                drop(b);
+                                return is_bucket_fresh(
+                                    now_coarse_ms,
+                                    v.last_seen_ms.load(Ordering::Relaxed),
+                                    stale_ms,
+                                );
+                            }
+                            let pinned = {
+                                let b = v.batch.lock();
+                                b.unreported > 0 || b.in_dirty
+                            };
+                            pinned
+                                || is_bucket_fresh(
+                                    now_coarse_ms,
+                                    v.last_seen_ms.load(Ordering::Relaxed),
+                                    stale_ms,
+                                )
+                        });
+                    }
+                } else {
+                    let _guard = SweepGuard(Arc::clone(&self.sweeping));
+                    self.buckets.retain(|k, v| {
+                        #[cfg(test)]
+                        if let Some(hook) = self.on_sweep_visit.lock().as_mut() {
+                            hook(*k, batched_active);
+                        }
+                        #[cfg(not(test))]
+                        let _ = k;
+                        if !batched_active.load(Ordering::Acquire) {
+                            let mut b = v.batch.lock();
+                            b.unreported = 0;
+                            b.earliest_unreported = None;
+                            b.in_dirty = false;
+                            drop(b);
+                            return is_bucket_fresh(
+                                now_coarse_ms,
+                                v.last_seen_ms.load(Ordering::Relaxed),
+                                stale_ms,
+                            );
+                        }
+                        let pinned = {
+                            let b = v.batch.lock();
+                            b.unreported > 0 || b.in_dirty
+                        };
+                        pinned
+                            || is_bucket_fresh(
+                                now_coarse_ms,
+                                v.last_seen_ms.load(Ordering::Relaxed),
+                                stale_ms,
+                            )
+                    });
+                }
+            }
+
+            if self.buckets.len() >= self.max_buckets {
+                self.overflow_events.fetch_add(1, Ordering::Relaxed);
+                let warn_ts = now_ms_u64.saturating_add(1);
+                let last_warn = self.last_overflow_warn_ms.load(Ordering::Acquire);
+                if (last_warn == 0
+                    || warn_ts.saturating_sub(last_warn) >= self.overflow_warn_interval_ms)
+                    && self
+                        .last_overflow_warn_ms
+                        .compare_exchange(last_warn, warn_ts, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    #[cfg(test)]
+                    self.overflow_warn_count.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(
+                        max_buckets = self.max_buckets,
+                        overflow_multiplier = self.overflow_multiplier,
+                        "rate limiter table saturated; routing unknown keys to shared overflow bucket"
+                    );
+                }
+                return match count_batch {
+                    Some(max_batch) => self.overflow.try_acquire_and_count(now, max_batch),
+                    None => (self.overflow.try_acquire(now), false),
+                };
+            }
+        }
+
+        let (decision, flush_now, needs_queue) = {
+            let entry = self
+                .buckets
+                .entry(key)
+                .or_insert_with(|| AtomicIpBucket::new(now_coarse_ms));
+            let decision = entry.try_acquire(
+                now_ns,
+                now_coarse_ms,
+                self.interval_ns,
+                self.burst_window_ns,
+                self.limit_u32,
+            );
+            if decision.allowed {
+                if let Some(mb) = count_batch {
+                    let (flush_now, needs_queue) = entry.record_batched(now, mb);
+                    (decision, flush_now, needs_queue)
+                } else {
+                    (decision, false, false)
+                }
+            } else {
+                (decision, false, false)
+            }
+        };
+        if needs_queue {
+            self.dirty.lock().push(key);
+        }
+        (decision, flush_now)
+    }
+
+    fn drain_unreported_with_earliest(&self, f: &mut dyn FnMut(Option<K>, u32, Instant)) {
+        let keys = {
+            let mut guard = self.dirty.lock();
+            std::mem::take(&mut *guard)
+        };
+        for key in keys {
+            let (count, earliest) = if let Some(entry) = self.buckets.get(&key) {
+                let mut b = entry.batch.lock();
+                if !b.in_dirty && b.unreported == 0 {
+                    (0, None)
+                } else {
+                    b.in_dirty = false;
+                    let count = std::mem::replace(&mut b.unreported, 0);
+                    let earliest = b.earliest_unreported.take();
+                    (count, earliest)
+                }
+            } else {
+                (0, None)
+            };
+            if count > 0 {
+                f(Some(key), count, earliest.unwrap_or_else(Instant::now));
+            }
+        }
+        let (overflow_count, overflow_earliest) = self.overflow.drain_unreported();
+        if overflow_count > 0 {
+            f(
+                None,
+                overflow_count,
+                overflow_earliest.unwrap_or_else(Instant::now),
+            );
+        }
+    }
+
+    fn apply_shared_debt_at(&self, key: Option<K>, debt: Duration, reference: Instant) {
+        match key {
+            Some(k) => {
+                let now = Instant::now();
+                let (_, now_coarse_ms) = duration_to_ns_and_coarse_ms(
+                    now.saturating_duration_since(self.epoch),
+                    self.coarse_last_seen,
+                );
+                let ref_ns = reference
+                    .saturating_duration_since(self.epoch)
+                    .as_nanos()
+                    .min(u64::MAX as u128) as u64;
+                let debt_ns = debt.as_nanos().min(u64::MAX as u128) as u64;
+                let target_tat = ref_ns.saturating_add(debt_ns);
+                if let Some(entry) = self.buckets.get(&k) {
+                    entry.apply_shared_debt(target_tat, now_coarse_ms);
+                } else if self.buckets.len() < self.max_buckets {
+                    let entry = self
+                        .buckets
+                        .entry(k)
+                        .or_insert_with(|| AtomicIpBucket::new(now_coarse_ms));
+                    entry.apply_shared_debt(target_tat, now_coarse_ms);
+                }
+            }
+            None => {
+                self.overflow.apply_shared_debt(debt, reference);
+            }
+        }
+    }
+}
+
+struct PerKeyLimiter {
+    strategy: RateLimitStrategy,
+    header: Option<HeaderName>,
+    claim_path: Vec<String>,
+    table: BoundedKeyTable<IdentityBucketKey>,
+}
+
 pub struct RateLimiter {
     inner: RateLimiterInner,
-    batched_active: AtomicBool,
+    batched_active: Arc<AtomicBool>,
 }
 
 /// Active rate limiter for a route or global scope.
@@ -210,6 +712,30 @@ impl EffectiveRateLimiter {
             Self::Cluster(c) => c.try_check_sync(client_ip),
         }
     }
+
+    /// Synchronous pre-auth check supporting `global`, `ip`, and `header` strategies.
+    /// Returns `None` only for `Cluster(Exact)`, which must await `ClusterRateLimiter::check_exact_pre_auth`.
+    #[inline]
+    pub fn try_check_pre_auth_sync(
+        &self,
+        client_ip: IpAddr,
+        headers: &HeaderMap,
+    ) -> Option<RateLimitDecision> {
+        match self {
+            Self::Local(l) => Some(l.check_pre_auth(client_ip, headers)),
+            Self::Cluster(c) => c.try_check_pre_auth_sync(client_ip, headers),
+        }
+    }
+
+    /// Synchronous post-auth identity check (`api_key`, `jwt_claim`).
+    /// Returns `None` only for `Cluster(Exact)`, which must await `ClusterRateLimiter::check_exact_identity`.
+    #[inline]
+    pub fn try_check_identity_sync(&self, key: IdentityBucketKey) -> Option<RateLimitDecision> {
+        match self {
+            Self::Local(l) => Some(l.check_with_identity(key)),
+            Self::Cluster(c) => c.try_check_identity_sync(key),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -217,28 +743,8 @@ type SweepVisitHook = Box<dyn FnMut(IpBucketKey, &AtomicBool) + Send>;
 
 enum RateLimiterInner {
     Global(AtomicGcraBucket),
-    PerIp {
-        interval_ns: u64,
-        burst_window_ns: u64,
-        max_buckets: usize,
-        sweep_interval_ms: u64,
-        stale_after: Duration,
-        epoch: Instant,
-        last_sweep_ms: AtomicU64,
-        overflow_multiplier: u32,
-        overflow_warn_interval_ms: u64,
-        last_overflow_warn_ms: AtomicU64,
-        #[cfg(test)]
-        overflow_warn_count: AtomicU64,
-        #[cfg(test)]
-        on_sweep_visit: Mutex<Option<SweepVisitHook>>,
-        buckets: DashMap<IpBucketKey, BucketState>,
-        dirty: Mutex<Vec<IpBucketKey>>,
-        /// Lock-free shared overflow bucket used when `buckets` is saturated at `max_buckets`,
-        /// scaled by `overflow_multiplier` to preserve headroom for legitimate new callers while
-        /// keeping memory strictly bounded.
-        overflow: AtomicGcraBucket,
-    },
+    PerIp(BoundedKeyTable<IpBucketKey>),
+    PerKey(Box<PerKeyLimiter>),
 }
 
 /// Effective burst capacity for a rate-limit rule.
@@ -251,21 +757,48 @@ pub(crate) fn effective_burst(cfg: &RateLimitConfig) -> u64 {
 
 impl RateLimiter {
     pub fn from_config(cfg: &RateLimitConfig) -> Self {
-        Self::from_config_with_limits(
+        Self::from_config_with_overflow_counter(cfg, Arc::new(AtomicU64::new(0)))
+    }
+
+    pub fn from_config_with_overflow_counter(
+        cfg: &RateLimitConfig,
+        overflow_events: Arc<AtomicU64>,
+    ) -> Self {
+        Self::from_config_with_limits_and_counter(
             cfg,
             MAX_IP_BUCKETS,
             SWEEP_INTERVAL_MS,
             Duration::from_secs(STALE_BUCKET_SECS),
             OVERFLOW_WARN_INTERVAL_MS,
+            overflow_events,
         )
     }
 
+    #[cfg(test)]
     fn from_config_with_limits(
         cfg: &RateLimitConfig,
         max_buckets: usize,
         sweep_interval_ms: u64,
         stale_after: Duration,
         overflow_warn_interval_ms: u64,
+    ) -> Self {
+        Self::from_config_with_limits_and_counter(
+            cfg,
+            max_buckets,
+            sweep_interval_ms,
+            stale_after,
+            overflow_warn_interval_ms,
+            Arc::new(AtomicU64::new(0)),
+        )
+    }
+
+    fn from_config_with_limits_and_counter(
+        cfg: &RateLimitConfig,
+        max_buckets: usize,
+        sweep_interval_ms: u64,
+        stale_after: Duration,
+        overflow_warn_interval_ms: u64,
+        overflow_events: Arc<AtomicU64>,
     ) -> Self {
         let rate = cfg.per_second;
         let burst = effective_burst(cfg);
@@ -276,38 +809,55 @@ impl RateLimiter {
             RateLimitStrategy::Global => {
                 RateLimiterInner::Global(AtomicGcraBucket::new(rate, burst, now))
             }
-            RateLimitStrategy::Ip => {
-                let interval_ns =
-                    (1_000_000_000.0 / rate).round().clamp(1.0, u64::MAX as f64) as u64;
-                let burst_window_ns = interval_ns.saturating_mul(burst.max(1));
-                RateLimiterInner::PerIp {
-                    interval_ns,
-                    burst_window_ns,
-                    max_buckets: max_buckets.max(1),
-                    sweep_interval_ms,
-                    stale_after,
-                    epoch: now,
-                    last_sweep_ms: AtomicU64::new(0),
-                    overflow_multiplier,
-                    overflow_warn_interval_ms: overflow_warn_interval_ms.max(1),
-                    last_overflow_warn_ms: AtomicU64::new(0),
-                    #[cfg(test)]
-                    overflow_warn_count: AtomicU64::new(0),
-                    #[cfg(test)]
-                    on_sweep_visit: Mutex::new(None),
-                    buckets: DashMap::with_capacity(max_buckets.min(1024)),
-                    dirty: Mutex::new(Vec::new()),
-                    overflow: AtomicGcraBucket::new(
-                        rate * overflow_multiplier as f64,
-                        burst.saturating_mul(overflow_multiplier as u64),
+            RateLimitStrategy::Ip => RateLimiterInner::PerIp(BoundedKeyTable::new(
+                rate,
+                burst,
+                overflow_multiplier,
+                max_buckets,
+                sweep_interval_ms,
+                stale_after,
+                overflow_warn_interval_ms,
+                overflow_events,
+                now,
+            )),
+            strategy @ (RateLimitStrategy::Header
+            | RateLimitStrategy::ApiKey
+            | RateLimitStrategy::JwtClaim) => {
+                let header = cfg
+                    .header
+                    .as_deref()
+                    .and_then(|h| HeaderName::from_bytes(h.trim().as_bytes()).ok());
+                let claim_path = cfg
+                    .claim
+                    .as_deref()
+                    .map(|c| {
+                        c.split('.')
+                            .filter(|s| !s.is_empty())
+                            .map(String::from)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                RateLimiterInner::PerKey(Box::new(PerKeyLimiter {
+                    strategy,
+                    header,
+                    claim_path,
+                    table: BoundedKeyTable::new(
+                        rate,
+                        burst,
+                        overflow_multiplier,
+                        max_buckets,
+                        sweep_interval_ms,
+                        stale_after,
+                        overflow_warn_interval_ms,
+                        overflow_events,
                         now,
                     ),
-                }
+                }))
             }
         };
         Self {
             inner,
-            batched_active: AtomicBool::new(false),
+            batched_active: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -339,14 +889,72 @@ impl RateLimiter {
         self.batched_active.load(Ordering::Acquire)
     }
 
+    #[inline]
+    pub fn strategy(&self) -> RateLimitStrategy {
+        match &self.inner {
+            RateLimiterInner::Global(_) => RateLimitStrategy::Global,
+            RateLimiterInner::PerIp(_) => RateLimitStrategy::Ip,
+            RateLimiterInner::PerKey(pk) => pk.strategy,
+        }
+    }
+
+    /// Returns `true` when this limiter partitions by authenticated identity (`api_key` or `jwt_claim`)
+    /// and must therefore run immediately after authentication succeeds.
+    #[inline]
+    pub fn is_post_auth(&self) -> bool {
+        matches!(
+            self.strategy(),
+            RateLimitStrategy::ApiKey | RateLimitStrategy::JwtClaim
+        )
+    }
+
+    /// Dot-separated JWT/introspection claim path when `strategy == JwtClaim`.
+    #[inline]
+    pub fn claim_path(&self) -> Option<&[String]> {
+        match &self.inner {
+            RateLimiterInner::PerKey(pk)
+                if pk.strategy == RateLimitStrategy::JwtClaim && !pk.claim_path.is_empty() =>
+            {
+                Some(pk.claim_path.as_slice())
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolve the pre-auth identity bucket key for `strategy == Header` (falls back to `client_ip`
+    /// when the header is absent/empty or for non-header strategies).
+    #[inline]
+    pub fn pre_auth_identity_key(
+        &self,
+        client_ip: IpAddr,
+        headers: &HeaderMap,
+    ) -> IdentityBucketKey {
+        if let RateLimiterInner::PerKey(pk) = &self.inner {
+            if pk.strategy == RateLimitStrategy::Header {
+                return pk
+                    .header
+                    .as_ref()
+                    .and_then(|hn| headers.get(hn))
+                    .map(|v| v.as_bytes().trim_ascii())
+                    .filter(|b| !b.is_empty())
+                    .map(IdentityBucketKey::from_identity_bytes)
+                    .unwrap_or_else(|| IdentityBucketKey::from_ip(client_ip));
+            }
+        }
+        IdentityBucketKey::from_ip(client_ip)
+    }
+
     /// Check whether a request from `client_ip` is permitted.
-    /// Global mode uses a lock-free GCRA atomic CAS bucket.
-    /// When the per-IP table reaches its hard `max_buckets` cap, stale buckets are swept
-    /// at most once per `sweep_interval_ms`; if still full, unknown IPs are routed through a
-    /// lock-free shared overflow bucket in O(1) without allocating unbounded entries.
     #[inline]
     pub fn check(&self, client_ip: IpAddr) -> bool {
-        self.check_inner(client_ip, None).0
+        self.check_detailed(client_ip).allowed
+    }
+
+    /// Check whether a request from `client_ip` is permitted and return exact `Retry-After`
+    /// metadata on rejection with zero extra overhead on allowed requests.
+    #[inline]
+    pub fn check_detailed(&self, client_ip: IpAddr) -> RateLimitDecision {
+        self.check_ip_inner(client_ip, None).0
     }
 
     /// Admit exactly like `check`; when allowed and batched mode is active, increment the
@@ -355,151 +963,150 @@ impl RateLimiter {
     /// unreported counters or dirty-bucket pins.
     #[inline]
     pub fn check_and_count(&self, ip: IpAddr, max_batch: u32) -> (bool, bool) {
-        let count_batch = if self.batched_active.load(Ordering::Acquire) {
-            Some(max_batch)
-        } else {
-            None
-        };
-        self.check_inner(ip, count_batch)
+        let (decision, flush_now) = self.check_ip_inner(ip, self.active_batch_cap(max_batch));
+        (decision.allowed, flush_now)
     }
 
     #[inline]
-    fn check_inner(&self, client_ip: IpAddr, count_batch: Option<u32>) -> (bool, bool) {
+    fn active_batch_cap(&self, max_batch: u32) -> Option<u32> {
+        if self.batched_active.load(Ordering::Acquire) {
+            Some(max_batch)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn check_ip_inner(
+        &self,
+        client_ip: IpAddr,
+        count_batch: Option<u32>,
+    ) -> (RateLimitDecision, bool) {
         let now = Instant::now();
         match &self.inner {
             RateLimiterInner::Global(bucket) => match count_batch {
                 Some(max_batch) => bucket.try_acquire_and_count(now, max_batch),
                 None => (bucket.try_acquire(now), false),
             },
-            RateLimiterInner::PerIp {
-                interval_ns,
-                burst_window_ns,
-                max_buckets,
-                sweep_interval_ms,
-                stale_after,
-                epoch,
-                last_sweep_ms,
-                overflow_multiplier,
-                overflow_warn_interval_ms,
-                last_overflow_warn_ms,
-                #[cfg(test)]
-                overflow_warn_count,
-                #[cfg(test)]
-                on_sweep_visit,
-                buckets,
-                dirty,
-                overflow,
-            } => {
-                let key = IpBucketKey::from_ip(client_ip);
-                let now_ns = now
-                    .saturating_duration_since(*epoch)
-                    .as_nanos()
-                    .min(u64::MAX as u128) as u64;
+            RateLimiterInner::PerIp(table) => table.check(
+                IpBucketKey::from_ip(client_ip),
+                now,
+                count_batch,
+                &self.batched_active,
+            ),
+            RateLimiterInner::PerKey(pk) => pk.table.check(
+                IdentityBucketKey::from_ip(client_ip),
+                now,
+                count_batch,
+                &self.batched_active,
+            ),
+        }
+    }
 
-                let admit = |entry: &mut BucketState| -> (bool, bool, bool) {
-                    if !entry.try_acquire(now, now_ns, *interval_ns, *burst_window_ns) {
-                        return (false, false, false);
-                    }
-                    if let Some(mb) = count_batch {
-                        entry.earliest_unreported = Some(match entry.earliest_unreported {
-                            Some(prev) if prev <= now => prev,
-                            _ => now,
-                        });
-                        entry.unreported = entry.unreported.saturating_add(1);
-                        let flush_now = entry.unreported >= mb.max(1);
-                        let needs_queue = !entry.in_dirty;
-                        if needs_queue {
-                            entry.in_dirty = true;
-                        }
-                        (true, flush_now, needs_queue)
-                    } else {
-                        (true, false, false)
-                    }
+    /// Pre-auth rate-limit check supporting `global`, `ip`, and `header` strategies.
+    /// When `strategy == Header` and the header is absent/empty, safely falls back to `client_ip`.
+    #[inline]
+    pub fn check_pre_auth(&self, client_ip: IpAddr, headers: &HeaderMap) -> RateLimitDecision {
+        self.check_pre_auth_inner(client_ip, headers, None).0
+    }
+
+    /// Pre-auth rate-limit check with batched unreported counting for cluster batched mode.
+    #[inline]
+    pub fn check_pre_auth_and_count(
+        &self,
+        client_ip: IpAddr,
+        headers: &HeaderMap,
+        max_batch: u32,
+    ) -> (RateLimitDecision, bool) {
+        self.check_pre_auth_inner(client_ip, headers, self.active_batch_cap(max_batch))
+    }
+
+    #[inline]
+    fn check_pre_auth_inner(
+        &self,
+        client_ip: IpAddr,
+        headers: &HeaderMap,
+        count_batch: Option<u32>,
+    ) -> (RateLimitDecision, bool) {
+        let now = Instant::now();
+        match &self.inner {
+            RateLimiterInner::Global(bucket) => match count_batch {
+                Some(max_batch) => bucket.try_acquire_and_count(now, max_batch),
+                None => (bucket.try_acquire(now), false),
+            },
+            RateLimiterInner::PerIp(table) => table.check(
+                IpBucketKey::from_ip(client_ip),
+                now,
+                count_batch,
+                &self.batched_active,
+            ),
+            RateLimiterInner::PerKey(pk) => {
+                let key = if pk.strategy == RateLimitStrategy::Header {
+                    pk.header
+                        .as_ref()
+                        .and_then(|hn| headers.get(hn))
+                        .map(|v| v.as_bytes().trim_ascii())
+                        .filter(|b| !b.is_empty())
+                        .map(IdentityBucketKey::from_identity_bytes)
+                        .unwrap_or_else(|| IdentityBucketKey::from_ip(client_ip))
+                } else {
+                    IdentityBucketKey::from_ip(client_ip)
                 };
-
-                // Fast path: existing bucket
-                if let Some(mut entry) = buckets.get_mut(&key) {
-                    let (allowed, flush_now, needs_queue) = admit(&mut entry);
-                    drop(entry);
-                    if needs_queue {
-                        dirty.lock().push(key);
-                    }
-                    return (allowed, flush_now);
-                }
-
-                // Hard memory cap: sweep at most once per sweep_interval_ms; route overflow IPs to shared bucket
-                if buckets.len() >= *max_buckets {
-                    let now_ms = epoch.elapsed().as_millis() as u64;
-                    let last = last_sweep_ms.load(Ordering::Acquire);
-                    if now_ms.saturating_sub(last) >= *sweep_interval_ms
-                        && last_sweep_ms
-                            .compare_exchange(last, now_ms, Ordering::AcqRel, Ordering::Acquire)
-                            .is_ok()
-                    {
-                        let stale_limit = *stale_after;
-                        // Load `batched_active` per visited bucket so a SIGHUP reload flipping
-                        // false -> true mid-sweep is observed on subsequent shards rather than
-                        // clearing post-reload batched admissions. `dirty` is intentionally not
-                        // locked here to preserve lock ordering; any residual keys left in `dirty`
-                        // when `in_dirty` is cleared are drained by `set_batched_active(true)`
-                        // (`clear_unreported`) and tolerated by `drain_unreported_with_earliest`.
-                        buckets.retain(|key, v| {
-                            #[cfg(test)]
-                            if let Some(hook) = on_sweep_visit.lock().as_mut() {
-                                hook(*key, &self.batched_active);
-                            }
-                            #[cfg(not(test))]
-                            let _ = key;
-                            if !self.batched_active.load(Ordering::Acquire) {
-                                v.unreported = 0;
-                                v.earliest_unreported = None;
-                                v.in_dirty = false;
-                                return now.saturating_duration_since(v.last_active) < stale_limit;
-                            }
-                            v.unreported > 0
-                                || v.in_dirty
-                                || now.saturating_duration_since(v.last_active) < stale_limit
-                        });
-                    }
-
-                    if buckets.len() >= *max_buckets {
-                        let warn_ts = now_ms.saturating_add(1);
-                        let last_warn = last_overflow_warn_ms.load(Ordering::Acquire);
-                        if (last_warn == 0
-                            || warn_ts.saturating_sub(last_warn) >= *overflow_warn_interval_ms)
-                            && last_overflow_warn_ms
-                                .compare_exchange(
-                                    last_warn,
-                                    warn_ts,
-                                    Ordering::AcqRel,
-                                    Ordering::Acquire,
-                                )
-                                .is_ok()
-                        {
-                            #[cfg(test)]
-                            overflow_warn_count.fetch_add(1, Ordering::Relaxed);
-                            tracing::warn!(
-                                max_buckets = *max_buckets,
-                                overflow_multiplier = *overflow_multiplier,
-                                "per-IP rate limiter table saturated; routing unknown IPs to shared overflow bucket"
-                            );
-                        }
-                        return match count_batch {
-                            Some(max_batch) => overflow.try_acquire_and_count(now, max_batch),
-                            None => (overflow.try_acquire(now), false),
-                        };
-                    }
-                }
-
-                let (allowed, flush_now, needs_queue) = {
-                    let mut entry = buckets.entry(key).or_insert_with(|| BucketState::new(now));
-                    admit(&mut entry)
-                };
-                if needs_queue {
-                    dirty.lock().push(key);
-                }
-                (allowed, flush_now)
+                pk.table.check(key, now, count_batch, &self.batched_active)
             }
+        }
+    }
+
+    /// Post-auth identity check using a pre-hashed `IdentityBucketKey` (for `api_key` or `jwt_claim`).
+    #[inline]
+    pub fn check_with_identity(&self, key: IdentityBucketKey) -> RateLimitDecision {
+        self.check_with_identity_inner(key, None).0
+    }
+
+    /// Post-auth identity check with batched unreported counting for cluster batched mode.
+    #[inline]
+    pub fn check_with_identity_and_count(
+        &self,
+        key: IdentityBucketKey,
+        max_batch: u32,
+    ) -> (RateLimitDecision, bool) {
+        self.check_with_identity_inner(key, self.active_batch_cap(max_batch))
+    }
+
+    #[inline]
+    fn check_with_identity_inner(
+        &self,
+        key: IdentityBucketKey,
+        count_batch: Option<u32>,
+    ) -> (RateLimitDecision, bool) {
+        let now = Instant::now();
+        match &self.inner {
+            RateLimiterInner::Global(bucket) => match count_batch {
+                Some(max_batch) => bucket.try_acquire_and_count(now, max_batch),
+                None => (bucket.try_acquire(now), false),
+            },
+            RateLimiterInner::PerKey(pk) => {
+                pk.table.check(key, now, count_batch, &self.batched_active)
+            }
+            RateLimiterInner::PerIp(table) => {
+                let ip_key = match key {
+                    IdentityBucketKey::Ip(ip) => ip,
+                    IdentityBucketKey::KeyHash(h) => {
+                        IpBucketKey::V6Prefix(u64::from_ne_bytes(h[..8].try_into().unwrap()))
+                    }
+                };
+                table.check(ip_key, now, count_batch, &self.batched_active)
+            }
+        }
+    }
+
+    /// Total number of requests routed through the shared overflow bucket.
+    #[inline]
+    pub fn overflow_events(&self) -> u64 {
+        match &self.inner {
+            RateLimiterInner::Global(_) => 0,
+            RateLimiterInner::PerIp(table) => table.overflow_events.load(Ordering::Relaxed),
+            RateLimiterInner::PerKey(pk) => pk.table.overflow_events.load(Ordering::Relaxed),
         }
     }
 
@@ -511,8 +1118,22 @@ impl RateLimiter {
 
     /// Swap unreported admission counters and earliest-admission timestamps to 0/None and invoke
     /// `f(ip, count, earliest_at)` for each bucket with `count > 0`.
-    /// In per-IP mode, visits only dirty buckets (O(dirty) rather than O(all buckets)).
     pub fn drain_unreported_with_earliest(&self, f: &mut dyn FnMut(Option<IpAddr>, u32, Instant)) {
+        self.drain_unreported_identities_with_earliest(&mut |key, count, earliest| {
+            let ip = key.and_then(|k| match k {
+                IdentityBucketKey::Ip(ipk) => Some(ipk.to_ip()),
+                IdentityBucketKey::KeyHash(_) => None,
+            });
+            f(ip, count, earliest);
+        });
+    }
+
+    /// Swap unreported admission counters and earliest-admission timestamps to 0/None for all
+    /// strategies (including identity strategies `header`, `api_key`, `jwt_claim`).
+    pub fn drain_unreported_identities_with_earliest(
+        &self,
+        f: &mut dyn FnMut(Option<IdentityBucketKey>, u32, Instant),
+    ) {
         match &self.inner {
             RateLimiterInner::Global(bucket) => {
                 let (count, earliest) = bucket.drain_unreported();
@@ -520,54 +1141,22 @@ impl RateLimiter {
                     f(None, count, earliest.unwrap_or_else(Instant::now));
                 }
             }
-            RateLimiterInner::PerIp {
-                buckets,
-                dirty,
-                overflow,
-                ..
-            } => {
-                let keys = {
-                    let mut guard = dirty.lock();
-                    std::mem::take(&mut *guard)
-                };
-                for key in keys {
-                    let (count, earliest) = if let Some(mut entry) = buckets.get_mut(&key) {
-                        if !entry.in_dirty && entry.unreported == 0 {
-                            (0, None)
-                        } else {
-                            entry.in_dirty = false;
-                            let count = std::mem::replace(&mut entry.unreported, 0);
-                            let earliest = entry.earliest_unreported.take();
-                            (count, earliest)
-                        }
-                    } else {
-                        (0, None)
-                    };
-                    if count > 0 {
-                        f(
-                            Some(key.to_ip()),
-                            count,
-                            earliest.unwrap_or_else(Instant::now),
-                        );
-                    }
-                }
-                let (overflow_count, overflow_earliest) = overflow.drain_unreported();
-                if overflow_count > 0 {
-                    f(
-                        None,
-                        overflow_count,
-                        overflow_earliest.unwrap_or_else(Instant::now),
-                    );
-                }
+            RateLimiterInner::PerIp(table) => {
+                table.drain_unreported_with_earliest(&mut |key, count, earliest| {
+                    f(key.map(IdentityBucketKey::Ip), count, earliest);
+                });
+            }
+            RateLimiterInner::PerKey(pk) => {
+                pk.table.drain_unreported_with_earliest(f);
             }
         }
     }
 
     /// Clear any unreported batched admission counts and dirty-bucket pins.
     /// Called when a carried-over limiter transitions out of `batched` mode on SIGHUP reload
-    /// so stale per-IP buckets are no longer pinned from eviction.
+    /// so stale buckets are no longer pinned from eviction.
     pub fn clear_unreported(&self) {
-        self.drain_unreported(&mut |_, _| {});
+        self.drain_unreported_identities_with_earliest(&mut |_, _, _| {});
     }
 
     /// Advance the local bucket TAT forward only: `tat = max(tat, now + debt)`.
@@ -577,49 +1166,36 @@ impl RateLimiter {
 
     /// Advance the local bucket TAT forward only relative to `reference`:
     /// `tat = max(tat, reference + debt)`.
-    /// Batched settling passes the settle send timestamp so network RTT never shifts local TAT
-    /// forward past the true admission deadline.
     pub fn apply_shared_debt_at(&self, ip: Option<IpAddr>, debt: Duration, reference: Instant) {
+        self.apply_shared_debt_identity_at(ip.map(IdentityBucketKey::from_ip), debt, reference);
+    }
+
+    /// Advance the local bucket TAT forward only for any strategy key relative to `reference`.
+    pub fn apply_shared_debt_identity_at(
+        &self,
+        key: Option<IdentityBucketKey>,
+        debt: Duration,
+        reference: Instant,
+    ) {
         if debt.is_zero() {
             return;
         }
-        let now = Instant::now();
         match &self.inner {
             RateLimiterInner::Global(bucket) => {
                 bucket.apply_shared_debt(debt, reference);
             }
-            RateLimiterInner::PerIp {
-                epoch,
-                buckets,
-                overflow,
-                max_buckets,
-                ..
-            } => match ip {
-                Some(addr) => {
-                    let key = IpBucketKey::from_ip(addr);
-                    let ref_ns = reference
-                        .saturating_duration_since(*epoch)
-                        .as_nanos()
-                        .min(u64::MAX as u128) as u64;
-                    let debt_ns = debt.as_nanos().min(u64::MAX as u128) as u64;
-                    let target_tat = ref_ns.saturating_add(debt_ns);
-                    if let Some(mut entry) = buckets.get_mut(&key) {
-                        if target_tat > entry.tat_ns {
-                            entry.tat_ns = target_tat;
-                            entry.last_active = now;
-                        }
-                    } else if buckets.len() < *max_buckets {
-                        let mut entry = buckets.entry(key).or_insert_with(|| BucketState::new(now));
-                        if target_tat > entry.tat_ns {
-                            entry.tat_ns = target_tat;
-                            entry.last_active = now;
-                        }
+            RateLimiterInner::PerIp(table) => {
+                let ip_key = key.map(|k| match k {
+                    IdentityBucketKey::Ip(ip) => ip,
+                    IdentityBucketKey::KeyHash(h) => {
+                        IpBucketKey::V6Prefix(u64::from_ne_bytes(h[..8].try_into().unwrap()))
                     }
-                }
-                None => {
-                    overflow.apply_shared_debt(debt, reference);
-                }
-            },
+                });
+                table.apply_shared_debt_at(ip_key, debt, reference);
+            }
+            RateLimiterInner::PerKey(pk) => {
+                pk.table.apply_shared_debt_at(key, debt, reference);
+            }
         }
     }
 
@@ -627,7 +1203,8 @@ impl RateLimiter {
     fn bucket_count(&self) -> usize {
         match &self.inner {
             RateLimiterInner::Global(_) => 1,
-            RateLimiterInner::PerIp { buckets, .. } => buckets.len(),
+            RateLimiterInner::PerIp(table) => table.buckets.len(),
+            RateLimiterInner::PerKey(pk) => pk.table.buckets.len(),
         }
     }
 
@@ -635,17 +1212,15 @@ impl RateLimiter {
     fn overflow_warn_count(&self) -> u64 {
         match &self.inner {
             RateLimiterInner::Global(_) => 0,
-            RateLimiterInner::PerIp {
-                overflow_warn_count,
-                ..
-            } => overflow_warn_count.load(Ordering::Relaxed),
+            RateLimiterInner::PerIp(table) => table.overflow_warn_count.load(Ordering::Relaxed),
+            RateLimiterInner::PerKey(pk) => pk.table.overflow_warn_count.load(Ordering::Relaxed),
         }
     }
 
     #[cfg(test)]
     fn set_sweep_visit_hook(&self, hook: Option<SweepVisitHook>) {
-        if let RateLimiterInner::PerIp { on_sweep_visit, .. } = &self.inner {
-            *on_sweep_visit.lock() = hook;
+        if let RateLimiterInner::PerIp(table) = &self.inner {
+            *table.on_sweep_visit.lock() = hook;
         }
     }
 }
@@ -661,6 +1236,8 @@ mod tests {
             per_second,
             burst: Some(burst),
             strategy: RateLimitStrategy::Ip,
+            header: None,
+            claim: None,
             overflow_multiplier: 1,
             cluster_mode: None,
         }
@@ -741,6 +1318,8 @@ mod tests {
             per_second: 10.0,
             burst: Some(2),
             strategy: RateLimitStrategy::Ip,
+            header: None,
+            claim: None,
             overflow_multiplier: 5,
             cluster_mode: None,
         };
@@ -781,6 +1360,8 @@ mod tests {
             per_second: 50.0, // 20ms per token
             burst: Some(4),
             strategy: RateLimitStrategy::Global,
+            header: None,
+            claim: None,
             overflow_multiplier: 10,
             cluster_mode: None,
         };
@@ -819,6 +1400,8 @@ mod tests {
             per_second: rate,
             burst: Some(burst),
             strategy: RateLimitStrategy::Global,
+            header: None,
+            claim: None,
             overflow_multiplier: 10,
             cluster_mode: None,
         };
@@ -869,6 +1452,8 @@ mod tests {
                 per_second: 10.0, // 100ms per token
                 burst: Some(4),   // 400ms tolerance
                 strategy,
+                header: None,
+                claim: None,
                 overflow_multiplier: 1,
                 cluster_mode: None,
             };
@@ -876,7 +1461,7 @@ mod tests {
             let ip: IpAddr = "198.51.100.42".parse().unwrap();
             let debt_ip = match strategy {
                 RateLimitStrategy::Global => None,
-                RateLimitStrategy::Ip => Some(ip),
+                _ => Some(ip),
             };
 
             // Consume 3 of 4 burst tokens -> local debt ~300ms (1 token remaining)
@@ -902,6 +1487,8 @@ mod tests {
                 per_second: 20.0, // 50ms per token
                 burst: Some(2),   // 100ms tolerance
                 strategy,
+                header: None,
+                claim: None,
                 overflow_multiplier: 1,
                 cluster_mode: None,
             };
@@ -936,6 +1523,8 @@ mod tests {
                 per_second: 1.0,
                 burst: Some(5),
                 strategy,
+                header: None,
+                claim: None,
                 overflow_multiplier: 1,
                 cluster_mode: None,
             };
@@ -969,7 +1558,7 @@ mod tests {
 
             let expected_ip = match strategy {
                 RateLimitStrategy::Global => None,
-                RateLimitStrategy::Ip => Some(ip),
+                _ => Some(ip),
             };
             assert_eq!(
                 drained,
@@ -1092,14 +1681,15 @@ mod tests {
         // must ignore and clear those fields and evict the stale bucket.
         assert!(rl.check(ip_d));
         assert_eq!(rl.bucket_count(), 2);
-        if let RateLimiterInner::PerIp { buckets, dirty, .. } = &rl.inner {
+        if let RateLimiterInner::PerIp(table) = &rl.inner {
             let key_c = IpBucketKey::from_ip(ip_c);
-            if let Some(mut entry) = buckets.get_mut(&key_c) {
-                entry.unreported = 1;
-                entry.earliest_unreported = Some(Instant::now());
-                entry.in_dirty = true;
+            if let Some(entry) = table.buckets.get(&key_c) {
+                let mut b = entry.batch.lock();
+                b.unreported = 1;
+                b.earliest_unreported = Some(Instant::now());
+                b.in_dirty = true;
             }
-            dirty.lock().push(key_c);
+            table.dirty.lock().push(key_c);
         }
         std::thread::sleep(Duration::from_millis(40));
         assert!(rl.check(ip_a));
@@ -1119,6 +1709,8 @@ mod tests {
                 per_second: 10.0,
                 burst: Some(10),
                 strategy,
+                header: None,
+                claim: None,
                 overflow_multiplier: 1,
                 cluster_mode: None,
             };
@@ -1145,15 +1737,17 @@ mod tests {
                     batch.count = 1;
                     batch.earliest = Some(Instant::now());
                 }
-                RateLimiterInner::PerIp { buckets, dirty, .. } => {
+                RateLimiterInner::PerIp(table) => {
                     let key = IpBucketKey::from_ip(ip);
-                    if let Some(mut entry) = buckets.get_mut(&key) {
-                        entry.unreported = 1;
-                        entry.earliest_unreported = Some(Instant::now());
-                        entry.in_dirty = true;
+                    if let Some(entry) = table.buckets.get(&key) {
+                        let mut b = entry.batch.lock();
+                        b.unreported = 1;
+                        b.earliest_unreported = Some(Instant::now());
+                        b.in_dirty = true;
                     }
-                    dirty.lock().push(key);
+                    table.dirty.lock().push(key);
                 }
+                RateLimiterInner::PerKey(_) => {}
             }
 
             // Re-enable batched mode: clears any residual counts before enabling recording
@@ -1177,7 +1771,7 @@ mod tests {
             });
             let expected_ip = match strategy {
                 RateLimitStrategy::Global => None,
-                RateLimitStrategy::Ip => Some(ip),
+                _ => Some(ip),
             };
             assert_eq!(
                 drained_fresh,
@@ -1195,6 +1789,8 @@ mod tests {
                 per_second: 100.0,
                 burst: Some(10),
                 strategy,
+                header: None,
+                claim: None,
                 overflow_multiplier: 1,
                 cluster_mode: None,
             };
@@ -1260,14 +1856,15 @@ mod tests {
 
         // Seed both buckets with unreported counts and dirty pins (simulating a pre-flip stale
         // bucket on the first visited shard and a post-flip batched admission on a later shard)
-        if let RateLimiterInner::PerIp { buckets, dirty, .. } = &rl.inner {
+        if let RateLimiterInner::PerIp(table) = &rl.inner {
             for key in [key_a, key_b] {
-                if let Some(mut entry) = buckets.get_mut(&key) {
-                    entry.unreported = 1;
-                    entry.earliest_unreported = Some(Instant::now());
-                    entry.in_dirty = true;
+                if let Some(entry) = table.buckets.get(&key) {
+                    let mut b = entry.batch.lock();
+                    b.unreported = 1;
+                    b.earliest_unreported = Some(Instant::now());
+                    b.in_dirty = true;
                 }
-                dirty.lock().push(key);
+                table.dirty.lock().push(key);
             }
         }
 
@@ -1298,17 +1895,19 @@ mod tests {
         // First bucket (visited while batched_active == false) was cleared and evicted;
         // second bucket (visited after flip to true) stayed pinned, and ip_c took the freed slot.
         assert_eq!(rl.bucket_count(), 2);
-        if let RateLimiterInner::PerIp { buckets, .. } = &rl.inner {
+        if let RateLimiterInner::PerIp(table) = &rl.inner {
             assert!(
-                buckets.get(&first_key).is_none(),
+                table.buckets.get(&first_key).is_none(),
                 "bucket visited before batched flip must be evicted"
             );
-            let second_entry = buckets
+            let second_entry = table
+                .buckets
                 .get(&second_key)
                 .expect("bucket visited after batched flip must remain pinned");
-            assert_eq!(second_entry.unreported, 1);
-            assert!(second_entry.earliest_unreported.is_some());
-            assert!(second_entry.in_dirty);
+            let b = second_entry.batch.lock();
+            assert_eq!(b.unreported, 1);
+            assert!(b.earliest_unreported.is_some());
+            assert!(b.in_dirty);
         }
 
         // Drain must tolerate the evicted first_key still sitting in dirty and report only second_key once
@@ -1346,28 +1945,32 @@ mod tests {
         assert_eq!(rl.bucket_count(), 2);
 
         // Simulate residual dirty state on fresh bucket ip_b while batched_active == false
-        if let RateLimiterInner::PerIp { buckets, dirty, .. } = &rl.inner {
-            if let Some(mut entry) = buckets.get_mut(&key_b) {
-                entry.unreported = 1;
-                entry.earliest_unreported = Some(Instant::now());
-                entry.in_dirty = true;
+        if let RateLimiterInner::PerIp(table) = &rl.inner {
+            if let Some(entry) = table.buckets.get(&key_b) {
+                let mut b = entry.batch.lock();
+                b.unreported = 1;
+                b.earliest_unreported = Some(Instant::now());
+                b.in_dirty = true;
             }
-            dirty.lock().push(key_b);
+            table.dirty.lock().push(key_b);
         }
 
         // Sweep while inactive: ip_a is evicted; ip_b is retained (fresh) with in_dirty cleared,
         // while key_b remains in the dirty list.
         assert!(rl.check(ip_c));
         assert_eq!(rl.bucket_count(), 2);
-        if let RateLimiterInner::PerIp { buckets, dirty, .. } = &rl.inner {
-            let entry_b = buckets
+        if let RateLimiterInner::PerIp(table) = &rl.inner {
+            let entry_b = table
+                .buckets
                 .get(&key_b)
                 .expect("fresh bucket ip_b must be retained");
-            assert!(!entry_b.in_dirty);
-            assert_eq!(entry_b.unreported, 0);
-            assert!(entry_b.earliest_unreported.is_none());
+            let b = entry_b.batch.lock();
+            assert!(!b.in_dirty);
+            assert_eq!(b.unreported, 0);
+            assert!(b.earliest_unreported.is_none());
+            drop(b);
             assert_eq!(
-                dirty.lock().as_slice(),
+                table.dirty.lock().as_slice(),
                 &[key_b],
                 "dirty list still contains key_b prior to drain/clear"
             );
@@ -1384,8 +1987,8 @@ mod tests {
         // Case 2: even if a residual key_b remained in dirty across a batched re-enable race
         // and a subsequent batched admission re-queues key_b (creating a duplicate in dirty),
         // drain must report the fresh admission exactly once without double-reporting.
-        if let RateLimiterInner::PerIp { dirty, .. } = &rl.inner {
-            dirty.lock().push(key_b);
+        if let RateLimiterInner::PerIp(table) = &rl.inner {
+            table.dirty.lock().push(key_b);
         }
         rl.batched_active.store(true, Ordering::Release);
         assert!(rl.check_and_count(ip_b, 10).0);
@@ -1401,5 +2004,57 @@ mod tests {
         let mut drained_second = Vec::new();
         rl.drain_unreported(&mut |ip, count| drained_second.push((ip, count)));
         assert!(drained_second.is_empty());
+    }
+
+    #[test]
+    fn check_detailed_returns_accurate_retry_after_and_overflow_count() {
+        let rl = RateLimiter::from_config_with_limits(
+            &ip_cfg(2.0, 1), // 500ms per token, burst 1
+            1,
+            10_000,
+            Duration::from_secs(60),
+            10_000,
+        );
+        let ip1: IpAddr = "10.0.0.1".parse().unwrap();
+        let ip2: IpAddr = "10.0.0.2".parse().unwrap();
+
+        let d1 = rl.check_detailed(ip1);
+        assert!(d1.allowed);
+        assert_eq!(d1.limit, 1);
+        assert_eq!(d1.retry_after_ms, 0);
+
+        let d2 = rl.check_detailed(ip1);
+        assert!(!d2.allowed);
+        assert_eq!(d2.limit, 1);
+        assert!(
+            d2.retry_after_ms >= 400 && d2.retry_after_ms <= 550,
+            "expected ~500ms retry_after, got {}ms",
+            d2.retry_after_ms
+        );
+
+        // Table cap = 1 -> ip2 routes to overflow and increments overflow_events
+        assert_eq!(rl.overflow_events(), 0);
+        let d_ov = rl.check_detailed(ip2);
+        assert!(d_ov.allowed);
+        assert_eq!(rl.overflow_events(), 1);
+    }
+
+    #[test]
+    fn bucket_freshness_keeps_concurrent_newer_timestamps_and_handles_u32_wrap() {
+        let stale_ms = 60_000;
+        // Normal fresh & stale checks
+        assert!(is_bucket_fresh(10_000, 10_000, stale_ms));
+        assert!(is_bucket_fresh(69_999, 10_000, stale_ms));
+        assert!(!is_bucket_fresh(70_000, 10_000, stale_ms));
+
+        // Concurrent writer advanced `last_seen_ms` past sweep snapshot `now_ms`: must NEVER evict!
+        assert!(is_bucket_fresh(10_000, 11_000, stale_ms));
+        assert!(is_bucket_fresh(10_000, 12_000, stale_ms));
+
+        // Wraparound across u32::MAX (49.7 days uptime)
+        let near_max = u32::MAX - 500;
+        let wrapped = 500u32;
+        assert!(is_bucket_fresh(wrapped, near_max, stale_ms));
+        assert!(is_bucket_fresh(near_max, wrapped, stale_ms));
     }
 }

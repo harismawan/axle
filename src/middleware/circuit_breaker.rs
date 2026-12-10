@@ -514,6 +514,13 @@ impl CircuitBreaker {
     pub fn is_open(&self) -> bool {
         unpack_state(self.state_and_data.load(Ordering::Acquire)) == STATE_OPEN
     }
+
+    /// Return current breaker state code for Prometheus exposition:
+    /// `0` = closed, `1` = open, `2` = half-open.
+    #[inline]
+    pub fn state_code(&self) -> u8 {
+        unpack_state(self.state_and_data.load(Ordering::Relaxed))
+    }
 }
 
 #[cfg(test)]

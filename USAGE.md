@@ -145,7 +145,11 @@ All `duration` fields use human-readable `humantime` syntax:
 | `auth` | `AuthConfig` | No | `null` (disabled) | Global default authentication (overridable or disableable per endpoint; shares compiled validator/JWKS cache). |
 | `input_headers` | `string[]` | No | `[]` | Global default incoming header allowlist forwarded to backends (`["*"]` forwards all non-hop-by-hop headers). Overridable per endpoint. |
 | `input_query_strings` | `string[]` | No | `[]` | Global default incoming query parameter allowlist forwarded to backends (`["*"]` forwards all). Overridable per endpoint. |
-| `response_headers` | `map<string, string>` | No | `{}` | Static headers added to every endpoint response (merged with `endpoints[].response_headers`). |
+| `request_headers` | `map<string, string>` | No | `{}` | Static headers set on outbound upstream requests (merged with `endpoints[].request_headers` and `backends[].extra_headers`). |
+| `remove_request_headers` | `string[]` | No | `[]` | Incoming client request headers stripped before forwarding upstream (merged with endpoint and backend `remove_request_headers`). |
+| `response_headers` | `map<string, string>` | No | `{}` | Static headers appended to every endpoint response (merged with `endpoints[].response_headers`). |
+| `set_response_headers` | `map<string, string>` | No | `{}` | Static headers set/overwritten on every endpoint response (replaces existing upstream values; merged with `endpoints[].set_response_headers`). |
+| `remove_response_headers` | `string[]` | No | `[]` | Upstream response headers stripped before returning to clients (merged with `endpoints[].remove_response_headers`). |
 | `endpoints` | `EndpointConfig[]` | **Yes** | — | List of endpoint definitions (at least 1 required). |
 
 ---
@@ -155,14 +159,18 @@ All `duration` fields use human-readable `humantime` syntax:
 | Field | Type | Default | Per-Endpoint Override? | Description |
 | --- | --- | --- | --- | --- |
 | `listen` | `string` (`ip:port`) | `"0.0.0.0:8080"` | No | Public TCP listener address (must be a valid `SocketAddr`). |
-| `admin_listen` | `string` (`ip:port`) | `null` | No | Optional dedicated TCP listener exclusively for `/__health` and `/__metrics` (must be a valid `SocketAddr` and not identical to `listen` unless port is `0`). When set, operational endpoints are not served on `server.listen`. When unset and `metrics_enabled: true` on a non-loopback `listen`, Axle logs a startup warning. |
-| `timeout` | `duration` | `"3s"` | **Yes** (`endpoints[].timeout` & `backends[].timeout`) | Default request timeout, backend timeout, and upstream TCP connect timeout. Must be `> 0`. |
+| `admin_listen` | `string` (`ip:port`) | `null` | No | Optional dedicated TCP listener exclusively for `/__health`, `/__ready`, and `/__metrics` (must be a valid `SocketAddr` and not identical to `listen` unless port is `0`). When set, operational endpoints are not served on `server.listen`. When unset and `metrics_enabled: true` on a non-loopback `listen`, Axle logs a startup warning. |
+| `timeout` | `duration` | `"3s"` | **Yes** (`endpoints[].timeout` & `backends[].timeout`) | Default request and backend timeout (and fallback for `connect_timeout` when unset). Must be `> 0`. |
+| `connect_timeout` | `duration` | `null` (`server.timeout`) | No (shared pool) | Optional separate TCP connect timeout for upstream connections so dead hosts fail fast without lowering slow endpoint timeouts. Must be `> 0` if set. |
+| `upstream_tcp_keepalive` | `duration` | `"60s"` | No (shared pool) | Optional TCP keepalive probe interval on upstream sockets to prevent silent L4/NAT idle drops. Set `"0s"` to disable. |
+| `upstream_http2_keep_alive_interval` | `duration` | `"30s"` | No (shared pool) | Optional HTTP/2 PING keep-alive interval on upstream pools (including idle connections). Set `"0s"` to disable. |
+| `upstream_http2_keep_alive_timeout` | `duration` | `"10s"` | No (shared pool) | Timeout waiting for an upstream HTTP/2 PING acknowledgement before closing the pooled connection. Must be `> 0`. |
 | `max_body_bytes` | `usize` | `4194304` (4 MiB) | **Yes** (`endpoints[].max_body_bytes`) | Maximum incoming request body size (`413` if exceeded) and buffered upstream response size (`502` if exceeded). Must be `> 0`. |
 | `pool_max_idle_per_host` | `usize` | `128` | No (shared pool) | Maximum idle keep-alive connections per upstream host. |
 | `pool_idle_timeout` | `duration` | `"90s"` | No (shared pool) | Idle duration before closing connections in the upstream pool. |
 | `tcp_nodelay` | `bool` | `true` | No | Enables `TCP_NODELAY` (disables Nagle's algorithm) on server and upstream sockets for lower latency. |
 | `metrics_enabled` | `bool` | `true` | No | Enables `GET /__metrics` (Prometheus text exposition format). |
-| `health_enabled` | `bool` | `true` | No | Enables `GET /__health`. |
+| `health_enabled` | `bool` | `true` | No | Enables `GET`/`HEAD /__health` (liveness) and `GET`/`HEAD /__ready` (readiness). |
 | `shutdown_timeout` | `duration` | `"10s"` | No | Maximum time to drain active connections during graceful shutdown. |
 | `trusted_proxies` | `string[]` | `[]` | No | Trusted proxy IPs or CIDRs (e.g. `"127.0.0.1/32"`, `"10.0.0.0/8"`). When the peer socket IP matches, Axle extracts the real client IP from `X-Forwarded-For` (right-to-left, first untrusted hop) or `X-Real-IP`. |
 | `tls` | `TlsConfig` | `null` | No | Enables HTTPS termination with HTTP/2 ALPN when set. |
@@ -312,13 +320,15 @@ cors:
 
 ## 7. `rate_limit`
 
-Stateless in-memory rate limiter. `strategy: global` uses a lock-free atomic GCRA (Generic Cell Rate Algorithm) bucket with the same sustained `per_second` and `burst` semantics as a token bucket. For `strategy: ip`, buckets are stored in a sharded `DashMap` with a hard cap of `100,000` buckets: IPv6 clients are keyed by their `/64` prefix (IPv4-mapped IPv6 addresses normalize to IPv4), stale buckets (>60s idle) are swept at most once per second, and when all buckets are active and full, unknown IPs are routed through a lock-free shared overflow bucket scaled by `overflow_multiplier` (`per_second * overflow_multiplier`, `burst * overflow_multiplier`) while emitting a rate-limited `WARN` log (at most once every 10 seconds). Trade-off: a higher `overflow_multiplier` preserves headroom for legitimate new callers during an IP/prefix spray without growing memory, while granting a proportionally larger shared cap to overflow traffic.
+Stateless in-memory lock-free GCRA (Generic Cell Rate Algorithm) rate limiter with the same sustained `per_second` and `burst` semantics as a token bucket. For partitioned strategies (`ip`, `header`, `api_key`, `jwt_claim`), buckets are stored in a sharded `DashMap` with shared read-lock lookups (`AtomicIpBucket`), a hard cap of `100,000` buckets, background `spawn_blocking` stale sweeps (>60s idle, at most once per second), and a lock-free shared overflow bucket scaled by `overflow_multiplier` (tracked via `axle_rate_limit_overflow_total`). For `api_key` and `jwt_claim`, identity values are hashed to a 128-bit SHA-256 key (raw secrets/claims are never stored in memory) and evaluated **post-auth** so unauthenticated bogus keys/tokens never enter the bucket table; if an optional header or claim is absent, requests safely fall back to client IP.
 
 ```yaml
 rate_limit:
   per_second: 100
   burst: 200
-  strategy: "ip"
+  strategy: "jwt_claim"   # "global" | "ip" | "header" | "api_key" | "jwt_claim"
+  claim: "tenant.id"      # required for "jwt_claim" (dot-notation supported)
+  # header: "X-Tenant-Id" # required for "header"
   overflow_multiplier: 10
 ```
 
@@ -327,11 +337,13 @@ rate_limit:
 | `disabled` | `bool` | `false` | Set `true` at the endpoint level to disable global rate limiting for that endpoint. |
 | `per_second` | `f64` | Required (unless `disabled: true`) | Token refill rate per second (must be finite and `> 0`). |
 | `burst` | `u32` | `max(1, ceil(per_second))` | Maximum burst capacity. Must be `>= 1` if set. |
-| `strategy` | `"global" \| "ip"` | `"global"` | `"global"` = one shared lock-free GCRA bucket across all callers; `"ip"` = one bucket per client IP (honoring `server.trusted_proxies`). |
-| `overflow_multiplier` | `u32` | `10` | Scales `per_second` and `burst` for the shared per-IP overflow bucket when the `100,000`-entry IP table is saturated. Must be `>= 1`. |
+| `strategy` | `"global" \| "ip" \| "header" \| "api_key" \| "jwt_claim"` | `"global"` | `"global"` = single shared bucket; `"ip"` = per client IP (IPv6 `/64` prefix, honoring `trusted_proxies`); `"header"` = per value of `header`; `"api_key"` = per verified API key (requires effective `auth.api_key`, evaluated post-auth); `"jwt_claim"` = per verified JWT/introspection claim at `claim` (requires effective `jwt`/`introspection`, evaluated post-auth). |
+| `header` | `string` | `null` | HTTP header name to partition by when `strategy: "header"`. Falls back to client IP when absent/empty. |
+| `claim` | `string` | `null` | Dot-separated JWT/introspection claim path to partition by when `strategy: "jwt_claim"` (e.g. `"sub"`, `"tenant.id"`). Falls back to client IP when absent. |
+| `overflow_multiplier` | `u32` | `10` | Scales `per_second` and `burst` for the shared overflow bucket when the `100,000`-entry table is saturated. Must be `>= 1`. |
 | `cluster_mode` | `"exact" \| "batched"` | Inherits `cluster.rate_limit.mode` (`"exact"`) | Optional override for cluster rate-limit synchronization mode on either the global `rate_limit` block or `endpoints[].rate_limit` when `cluster.enabled: true` and `cluster.rate_limit.enabled: true` (see [Section 14.2](#142-shared-components--semantics)). Ignored when cluster mode is disabled. |
 
-Rate-limited requests receive `429 Too Many Requests` and increment `axle_rate_limited_total`.
+Rate-limited requests receive `429 Too Many Requests` with `Retry-After`, `RateLimit-Limit`, `RateLimit-Remaining: 0`, and `RateLimit-Reset` headers and increment `axle_rate_limited_total`.
 
 ---
 
@@ -497,7 +509,11 @@ Security & resilience notes:
 | `output_encoding` | `"json" \| "no-op"` | No | `"json"` | Response processing mode (see [Section 9.3](#93-output_encoding-modes-json-vs-no-op)). |
 | `input_headers` | `string[]` | No | Inherits global `input_headers` | Incoming request header allowlist forwarded to backends (`["*"]` = all non-hop-by-hop headers, `[]` = none). |
 | `input_query_strings` | `string[]` | No | Inherits global `input_query_strings` | Incoming query parameter allowlist forwarded to backends (`["*"]` = all, `[]` = none). |
-| `response_headers` | `map<string, string>` | No | Merged with global `response_headers` | Static headers added to responses. On case-insensitive key conflict, the endpoint value wins. |
+| `request_headers` | `map<string, string>` | No | Merged with global `request_headers` | Static headers set on outbound upstream requests for this endpoint (endpoint wins over global; backend `extra_headers` wins over endpoint). |
+| `remove_request_headers` | `string[]` | No | Merged with global `remove_request_headers` | Incoming client headers stripped before forwarding upstream (unioned with global and backend `remove_request_headers`). |
+| `response_headers` | `map<string, string>` | No | Merged with global `response_headers` | Static headers appended to responses. On case-insensitive key conflict, the endpoint value wins. |
+| `set_response_headers` | `map<string, string>` | No | Merged with global `set_response_headers` | Static headers set/overwritten on responses (replaces upstream values instead of appending). Applied after `remove_response_headers`. |
+| `remove_response_headers` | `string[]` | No | Merged with global `remove_response_headers` | Upstream response headers stripped before applying `set_response_headers` / `response_headers` and before caching (e.g. `Server`, `X-Powered-By`). |
 | `cache_ttl` | `duration` | No | `null` (disabled) | Stateless in-memory TTL response cache (`GET`/`HEAD` only, bypassed when `auth` or a client cert is active or `input_headers` is `["*"]`, `2xx` responses without `Set-Cookie`/`no-store`/`private`, up to 10,000 entries and `cache_max_bytes` / `cache_total_max_bytes`). Concurrent misses per key are coalesced via per-cache singleflight (bounded to 10,000 distinct in-flight keys; non-cacheable leader responses fall back uncoalesced). Sets `X-Axle-Cache: HIT \| MISS \| COALESCED \| STALE`. Must be `> 0` if set. |
 | `cache_max_bytes` | `usize` | No | Inherits `server.cache_max_bytes` | Per-endpoint response cache byte budget override. Must be `> 0` if set. |
 | `cache_stale_while_revalidate` | `duration` | No | Inherits `server.cache_stale_while_revalidate` (`null` / disabled) | Window after `cache_ttl` expiry during which Axle serves the expired entry immediately (`X-Axle-Cache: STALE`) while running at most one background refresh bounded by `endpoint.timeout` (cancelled if `GatewayState` drops on reload). Set `"0s"` to disable a server-level default on an endpoint. Requires `cache_ttl` to be set when `> 0`. |
@@ -594,9 +610,12 @@ Powered by the `matchit` radix-tree router:
 
 | Field | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
-| `hosts` | `string[]` | Yes, unless `discovery` is set | `[]` | Static upstream base URLs (`http://` or `https://`), round-robin load balanced. Mutually exclusive with `discovery`. |
+| `hosts` | `(string \| { url, weight })[]` | Yes, unless `discovery` is set | `[]` | Static upstream base URLs (`http://` or `https://`) as plain strings (weight = `1`) or weighted objects `{ url: "...", weight: 90 }` (`weight >= 1`) for canary traffic splitting. Mutually exclusive with `discovery`. |
+| `lb_strategy` | `"round_robin" \| "least_connections"` | No | `"round_robin"` | `"round_robin"` uses pre-expanded O(1) lock-free smooth weighted round-robin (with proportional redistribution if a host is unhealthy); `"least_connections"` picks the healthy host with lowest weighted active load (`in_flight / weight`, exact scan for `<= 8` hosts, Power-of-Two-Choices for `> 8` hosts). |
 | `discovery` | `DiscoveryConfig` | Yes, unless `hosts` is set | `null` | Dynamic background DNS A/AAAA host discovery (mutually exclusive with `hosts`). See [Section 10.2](#102-backendsdiscovery). |
-| `url_pattern` | `string` | **Yes** | — | Upstream path/query template (must start with `'/'`). Every `{param}` placeholder must be declared in the endpoint's route `path`. |
+| `url_pattern` | `string` | No | Incoming request path | Optional upstream path/query template (must start with `'/'`). Every `{param}` placeholder must be declared in the endpoint's route `path`. When omitted, the incoming matched request path is forwarded verbatim. |
+| `strip_prefix` | `string` | No | `null` | Optional leading path prefix stripped at a segment boundary from the upstream path (must start with `'/'`, e.g. `"/api/v1"` turns `"/api/v1/users"` into `"/users"`, `"/api/v1"` into `"/"`, and leaves `"/api/v10/users"` untouched). |
+| `add_prefix` | `string` | No | `null` | Optional path prefix prepended to the upstream path after `strip_prefix` (must start with `'/'`, e.g. `"/internal/v2"`). |
 | `method` | `string` | No | Incoming method | Overrides the HTTP method sent to this backend (e.g. client sends `POST`, backend receives `GET`). |
 | `timeout` | `duration` | No | Inherits `endpoints[].timeout` | Per-backend attempt timeout override. Must be `> 0` if set. |
 | `group` | `string` | No | `null` | Nests this backend's JSON result under the given top-level key (e.g. `group: "profile"` -> `{"profile": {...}}`). |
@@ -605,12 +624,15 @@ Powered by the `matchit` radix-tree router:
 | `allow` | `string[]` | No | `[]` | JSON field allowlist (supports dot-notation and arrays of objects). Mutually exclusive with `deny`. |
 | `deny` | `string[]` | No | `[]` | JSON field denylist (supports dot-notation and arrays of objects). Mutually exclusive with `allow`. |
 | `mapping` | `map<string, string>` | No | `{}` | Renames or moves JSON fields (`source_path: target_path`, full dot-notation support). |
-| `extra_headers` | `map<string, string>` | No | `{}` | Static headers always injected on requests to this backend (overrides client headers). |
+| `extra_headers` | `map<string, string>` | No | `{}` | Static headers always set on requests to this backend (overrides global/endpoint `request_headers` and client values). |
+| `remove_request_headers` | `string[]` | No | `[]` | Incoming client headers stripped before forwarding to this backend (merged with global and endpoint `remove_request_headers`; ideal alongside `input_headers: ["*"]`). |
 | `on_error` | `"fail" \| "ignore"` | No | `"fail"` | `"fail"` fails the endpoint on backend error; `"ignore"` omits this backend from the merged JSON response (graceful degradation). |
 | `fallback` | `any (JSON)` | No | `null` | Static JSON value returned if this backend fails (`json` mode only; wrapped in `group` if set; takes precedence over `on_error: ignore`). |
-| `retries` | `u32` | No | `0` | Retry/failover count on connect error, timeout, or `5xx` across hosts. In `no-op` mode, retries apply only when the request body is not streamed. |
-| `retry_backoff` | `duration` | No | `"50ms"` | Base exponential retry delay (`retry_backoff * 2^(attempt-1)`, capped at `2^5`). Set `"0ms"` for immediate failover. |
+| `retries` | `u32` | No | `0` | Retry/failover count on connect error, timeout, or retryable status across hosts. In `no-op` mode, retries apply only when the request body is not streamed. |
+| `retry_backoff` | `duration` | No | `"50ms"` | Base exponential retry delay with equal jitter in `[exp / 2, exp]` (`exp = retry_backoff * 2^(attempt-1)`, capped at `2^5`). Set `"0ms"` for immediate failover. |
 | `retry_non_idempotent` | `bool` | No | `false` | By default only idempotent methods (`GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`) retry. Set `true` to allow retrying `POST`/`PATCH`. |
+| `retry_on_status` | `u16[]` | No | `[]` (`5xx` except `501`/`505`) | Optional explicit list of HTTP status codes (`100..=599`) eligible for retry (e.g. `[429, 502, 503, 504]`). When empty, retries all `5xx` except non-transient `501` and `505`. |
+| `retry_budget` | `RetryBudgetConfig` | No | `null` | Optional lock-free retry budget (`ratio` in `(0.0, 1.0]`, default `0.2`; `min_retries_per_sec`, default `10`) capping retry amplification during partial outages. Skipped retries increment `axle_retry_budget_exhausted_total`. |
 | `circuit_breaker` | `CircuitBreakerConfig` | No | `null` | Per-backend lock-free circuit breaker. See [Section 10.5](#105-backendscircuit_breaker). |
 | `http2_only` | `bool` | No | `false` | Uses a prior-knowledge HTTP/2 client (supports h2c to `http://` upstreams and HTTP/2-only to `https://`; suited for gRPC). Automatically forwards `TE: trailers` while stripping other `TE` values. |
 | `tls` | `BackendTlsConfig` | No | `null` | Per-backend upstream TLS/mTLS configuration (compiled once per unique TLS config). See [Section 10.1](#101-backendstls). |
@@ -716,7 +738,7 @@ All dot-notation paths are validated during `axle check` (must not be empty, sta
 Backend execution order:
 1. If `circuit_breaker` is **Open**, the call fails immediately (`503`) without contacting upstream (falling back to `fallback` / `on_error: ignore` in `json` mode).
 2. Host selection uses lock-free round-robin; when `health_check`, `outlier_detection`, or `discovery` is configured, unhealthy/ejected hosts are skipped (failing open round-robin if all hosts are unhealthy).
-3. If `retries > 0` and the request is retry-eligible (idempotent method or `retry_non_idempotent: true`, and not a streamed `no-op` request body), connect errors, timeouts, and `5xx` responses retry on the next host. `4xx` responses and client-aborted/oversized uploads (`400`/`413`) do not retry and do not count against `circuit_breaker`, `outlier_detection`, or `axle_backend_errors_total`.
+3. If `retries > 0` and the request is retry-eligible (idempotent method or `retry_non_idempotent: true`, and not a streamed `no-op` request body), connect errors, timeouts, and retryable responses (default: `5xx` excluding `501`/`505`, or explicit `retry_on_status`) retry on the next host with jittered exponential backoff subject to optional `retry_budget`. Non-retryable `4xx` responses and client-aborted/oversized uploads (`400`/`413`) do not retry and do not count against `circuit_breaker`, `outlier_detection`, or `axle_backend_errors_total`.
 4. If all attempts fail, `circuit_breaker` records 1 failure.
 5. In `json` mode: if `fallback` is set -> return fallback JSON (`200 OK`); else if `on_error: ignore` -> omit this backend from the merged response; else -> short-circuit sibling fan-out backends immediately and return the error status (`502` / `503` / `504`).
 
@@ -726,9 +748,9 @@ Backend execution order:
 
 Operational endpoints bypass auth and rate limiting and do not pollute business HTTP request metrics. When `server.admin_listen` is configured, they are served exclusively on the admin listener.
 
-### `GET /__health`
+### `GET` / `HEAD /__health`
 
-Enabled when `server.health_enabled: true`:
+Enabled when `server.health_enabled: true` (liveness probe; `HEAD` returns the same status, `Content-Type`, and `Content-Length` with an empty body):
 
 ```json
 {
@@ -739,9 +761,16 @@ Enabled when `server.health_enabled: true`:
 }
 ```
 
+### `GET` / `HEAD /__ready`
+
+Enabled when `server.health_enabled: true` (readiness probe):
+- Returns `200 OK` (`{"status": "ready", ...}`) when serving traffic normally.
+- Returns `503 Service Unavailable` (`{"status": "draining", ...}`) as soon as graceful shutdown (`SIGINT`/`SIGTERM`) begins.
+- Returns `503 Service Unavailable` (`{"status": "not_ready", "reason": "no discovered upstream hosts", ...}`) if any backend using `discovery` currently has zero resolved hosts.
+
 ### `GET /__metrics`
 
-Enabled when `server.metrics_enabled: true`, returning **Prometheus 0.0.4** text format:
+Enabled when `server.metrics_enabled: true`, returning **Prometheus 0.0.4** text format (stale per-endpoint and per-backend series removed by `SIGHUP` reload are automatically pruned):
 
 | Metric | Type | Description |
 | --- | --- | --- |
@@ -749,14 +778,23 @@ Enabled when `server.metrics_enabled: true`, returning **Prometheus 0.0.4** text
 | `axle_config_reloads_total` | counter | Total successful `SIGHUP` hot config reloads. |
 | `axle_http_requests_total` | counter | Total incoming HTTP requests processed. |
 | `axle_http_in_flight_requests` | gauge | Current in-flight HTTP requests. |
+| `axle_active_connections` | gauge | Current active public client TCP connections. |
+| `axle_max_connections` | gauge | Configured `server.max_connections` limit. |
 | `axle_http_responses_total{class="2xx\|3xx\|4xx\|5xx"}` | counter | Total responses grouped by HTTP status class. |
-| `axle_rate_limited_total` | counter | Total requests rejected by rate limiting (`429`). |
-| `axle_auth_rejected_total` | counter | Total requests rejected by authentication (`401`). |
+| `axle_rate_limited_total` | counter | Total requests rejected by rate limiting (`429`, returned with `Retry-After` and `RateLimit-*` headers). |
+| `axle_rate_limit_overflow_total` | counter | Partitioned rate-limit requests routed to the shared overflow bucket due to table saturation. |
+| `axle_auth_rejected_total` | counter | Total requests rejected by authentication/authorization (`401`/`403`/`503`). |
 | `axle_circuit_open_total` | counter | Total backend calls short-circuited by an open circuit breaker (`503`). |
+| `axle_circuit_breaker_state{endpoint="...",backend="..."}` | gauge | Current circuit breaker state (`0` = closed, `1` = open, `2` = half-open). |
 | `axle_cache_requests_total{result="hit\|miss\|stale"}` | counter | In-memory response cache fresh hit, miss, and stale-while-revalidate serve counts. |
 | `axle_cache_coalesced_total` | counter | Cache miss requests coalesced via singleflight and served from an in-flight leader (`X-Axle-Cache: COALESCED`). |
+| `axle_cache_bytes{endpoint="..."}` | gauge | Current in-memory response cache bytes per cached endpoint. |
+| `axle_cache_entries{endpoint="..."}` | gauge | Current in-memory response cache entry count per cached endpoint. |
+| `axle_cache_total_bytes` | gauge | Current gateway-wide in-memory response cache bytes. |
+| `axle_cache_total_max_bytes` | gauge | Configured gateway-wide response cache byte budget. |
 | `axle_backend_requests_total` | counter | Total outbound upstream backend requests. |
 | `axle_backend_retries_total` | counter | Total upstream retry attempts. |
+| `axle_retry_budget_exhausted_total` | counter | Upstream retries skipped because `retry_budget` was exhausted. |
 | `axle_backend_errors_total` | counter | Total upstream connect errors, timeouts, and `5xx` responses. |
 | `axle_request_duration_seconds` | histogram | End-to-end gateway request latency histogram (configurable via `metrics.latency_buckets`; defaults to 1ms through 1000ms + `+Inf`). |
 | `axle_endpoint_requests_total{endpoint="...",class="..."}` | counter | Per-endpoint request breakdown by status class. |
