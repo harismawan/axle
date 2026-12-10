@@ -1,9 +1,9 @@
 use super::{
-    AuthConfig, BackendConfig, BackendTlsConfig, CircuitBreakerConfig, CompressionConfig,
-    ConfigError, DiscoveryConfig, EndpointConfig, ErrorStrategy, GatewayConfig, HealthCheckConfig,
-    IntrospectionAuthConfig, IntrospectionClientAuth, LbStrategy, OutlierDetectionConfig,
-    OutputEncoding, RateLimitConfig, RateLimitStrategy, RetryBudgetConfig, ServerConfig,
-    TracingConfig,
+    normalize_route_host, AuthConfig, BackendConfig, BackendTlsConfig, CircuitBreakerConfig,
+    CompressionConfig, ConfigError, DiscoveryConfig, EndpointConfig, ErrorStrategy, GatewayConfig,
+    HealthCheckConfig, IntrospectionAuthConfig, IntrospectionClientAuth, LbStrategy,
+    OutlierDetectionConfig, OutputEncoding, RateLimitConfig, RateLimitStrategy, RetryBudgetConfig,
+    ServerConfig, TracingConfig,
 };
 use crate::cluster::{
     rate_limit as cluster_rate_limit, ClusterCache, ClusterHandle, ClusterIntrospectionCache,
@@ -760,8 +760,8 @@ impl CompiledBackend {
         cfg: &BackendConfig,
         default_timeout: Duration,
         server_cfg: &ServerConfig,
-        ep_method: &str,
-        ep_path: &str,
+        ep_id: &EndpointId,
+        ep_metrics_key: &str,
         backend_idx: usize,
         merged_ep_req_headers: &HashMap<HeaderName, HeaderValue>,
         ep_remove_req_headers: &[HeaderName],
@@ -893,7 +893,7 @@ impl CompiledBackend {
             } else {
                 if prev_state.is_some() {
                     resets.push(format!(
-                        "endpoint {ep_method} {ep_path} backend[{backend_idx}] upstream_tls_client"
+                        "endpoint {ep_metrics_key} backend[{backend_idx}] upstream_tls_client"
                     ));
                 }
                 let built = Arc::new(build_custom_upstream_client(
@@ -926,7 +926,7 @@ impl CompiledBackend {
             || cfg.discovery.is_some()
             || cfg.lb_strategy == LbStrategy::LeastConnections
         {
-            let pool_id = (ep_method.to_string(), ep_path.to_string(), backend_idx);
+            let pool_id = (ep_id.clone(), backend_idx);
             let fp = HealthPoolFingerprint::from_backend(&hosts, &weights, cfg);
             let reused = prev_state
                 .and_then(|p| p.health_pools.get(&pool_id))
@@ -937,7 +937,7 @@ impl CompiledBackend {
                 None => {
                     if prev_state.is_some() {
                         resets.push(format!(
-                            "endpoint {ep_method} {ep_path} backend[{backend_idx}] health_pool"
+                            "endpoint {ep_metrics_key} backend[{backend_idx}] health_pool"
                         ));
                     }
                     let slots: Vec<Arc<HostSlot>> = hosts
@@ -959,8 +959,9 @@ impl CompiledBackend {
             };
             let cluster_pool_id = cluster.filter(|h| h.cfg.health.enabled).map(|_| {
                 cluster_health_pool_id(
-                    ep_method,
-                    ep_path,
+                    &ep_id.0,
+                    &ep_id.1,
+                    &ep_id.2,
                     backend_idx,
                     &hosts,
                     cfg.discovery.as_ref(),
@@ -976,7 +977,7 @@ impl CompiledBackend {
 
         let (circuit_breaker, cluster_cb_id) = match cfg.circuit_breaker.as_ref() {
             Some(cb_cfg) => {
-                let cb_id = (ep_method.to_string(), ep_path.to_string(), backend_idx);
+                let cb_id = (ep_id.clone(), backend_idx);
                 let fp = CircuitBreakerFingerprint::from_backend(&hosts, cfg, cb_cfg);
                 let reused = prev_state
                     .and_then(|p| p.circuit_breakers.get(&cb_id))
@@ -987,7 +988,7 @@ impl CompiledBackend {
                     None => {
                         if prev_state.is_some() {
                             resets.push(format!(
-                                "endpoint {ep_method} {ep_path} backend[{backend_idx}] circuit_breaker"
+                                "endpoint {ep_metrics_key} backend[{backend_idx}] circuit_breaker"
                             ));
                         }
                         Arc::new(CircuitBreaker::from_config(cb_cfg))
@@ -996,12 +997,27 @@ impl CompiledBackend {
                 let cluster_cb_id = cluster.filter(|h| h.cfg.circuit_breaker.enabled).map(|_| {
                     let idx_bytes = (backend_idx as u64).to_be_bytes();
                     let fp_debug = format!("{fp:?}");
-                    crate::cluster::id_hash(&[
-                        ep_method.as_bytes(),
-                        ep_path.as_bytes(),
-                        &idx_bytes,
-                        fp_debug.as_bytes(),
-                    ])
+                    if ep_id.0.is_empty() {
+                        crate::cluster::id_hash(&[
+                            ep_id.1.as_bytes(),
+                            ep_id.2.as_bytes(),
+                            &idx_bytes,
+                            fp_debug.as_bytes(),
+                        ])
+                    } else {
+                        let host_count_bytes = (ep_id.0.len() as u64).to_be_bytes();
+                        let mut parts: Vec<&[u8]> = Vec::with_capacity(6 + ep_id.0.len());
+                        parts.push(b"hosts");
+                        parts.push(&host_count_bytes);
+                        for h in &ep_id.0 {
+                            parts.push(h.as_bytes());
+                        }
+                        parts.push(ep_id.1.as_bytes());
+                        parts.push(ep_id.2.as_bytes());
+                        parts.push(&idx_bytes);
+                        parts.push(fp_debug.as_bytes());
+                        crate::cluster::id_hash(&parts)
+                    }
                 });
                 next_state
                     .circuit_breakers
@@ -1047,7 +1063,7 @@ impl CompiledBackend {
             discovery: cfg.discovery.clone(),
             cluster_health_pool_id,
             cluster_cb_id,
-            metrics: registry.register_backend(ep_method, ep_path, backend_idx),
+            metrics: registry.register_backend_key(ep_metrics_key, backend_idx),
         })
     }
 
@@ -1213,9 +1229,29 @@ impl CompiledBackend {
     }
 }
 
+/// Canonical endpoint identity: `(sorted_normalized_hosts, uppercase_method, path)`.
+pub type EndpointId = (Vec<String>, String, String);
+
+fn endpoint_metrics_key(hosts: &[String], method: &str, path: &str) -> String {
+    if hosts.is_empty() {
+        format!("{method} {path}")
+    } else {
+        format!("{method} {}{path}", hosts.join(","))
+    }
+}
+
 pub struct CompiledEndpoint {
+    /// Canonical sorted lowercase host/subdomain patterns (`[]` matches any host as default fallback).
+    pub hosts: Vec<String>,
+    /// Precomputed flag: true when response cache keys must vary by normalized incoming host
+    /// (wildcard subdomain or multiple `hosts` entries).
+    pub cache_varies_by_host: bool,
+    /// Precomputed flag: true when any backend sets `preserve_host: true` (cache keys must vary by raw Host).
+    pub has_preserve_host: bool,
     pub path: String,
     pub method: String,
+    /// Stable Prometheus label key (e.g. `"GET /v1/users"` or `"GET api.example.com/v1/users"`).
+    pub metrics_key: String,
     pub timeout: Duration,
     pub max_body_bytes: usize,
     pub access_log: bool,
@@ -1438,6 +1474,7 @@ struct HealthPoolHostIdentity {
 }
 
 fn cluster_health_pool_id(
+    ep_hosts: &[String],
     ep_method: &str,
     ep_path: &str,
     backend_idx: usize,
@@ -1450,12 +1487,27 @@ fn cluster_health_pool_id(
         discovery: discovery.map(DiscoveryFingerprint::from_cfg),
     };
     let identity_debug = format!("{identity:?}");
-    crate::cluster::id_hash(&[
-        ep_method.as_bytes(),
-        ep_path.as_bytes(),
-        &idx_bytes,
-        identity_debug.as_bytes(),
-    ])
+    if ep_hosts.is_empty() {
+        crate::cluster::id_hash(&[
+            ep_method.as_bytes(),
+            ep_path.as_bytes(),
+            &idx_bytes,
+            identity_debug.as_bytes(),
+        ])
+    } else {
+        let host_count_bytes = (ep_hosts.len() as u64).to_be_bytes();
+        let mut parts: Vec<&[u8]> = Vec::with_capacity(6 + ep_hosts.len());
+        parts.push(b"hosts");
+        parts.push(&host_count_bytes);
+        for h in ep_hosts {
+            parts.push(h.as_bytes());
+        }
+        parts.push(ep_method.as_bytes());
+        parts.push(ep_path.as_bytes());
+        parts.push(&idx_bytes);
+        parts.push(identity_debug.as_bytes());
+        crate::cluster::id_hash(&parts)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1535,6 +1587,7 @@ impl IntrospectionCacheKey {
 /// response can never be served under a changed backend, transform, filter, auth, or budget.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct EndpointCacheFingerprint {
+    hosts: Vec<String>,
     method: String,
     path: String,
     output_encoding: OutputEncoding,
@@ -1580,6 +1633,7 @@ struct BackendCacheFingerprint {
 
 impl EndpointCacheFingerprint {
     fn from_effective(
+        hosts: &[String],
         method: &str,
         cfg: &EndpointConfig,
         cache_ttl: Duration,
@@ -1714,6 +1768,7 @@ impl EndpointCacheFingerprint {
             .collect();
 
         Self {
+            hosts: hosts.to_vec(),
             method: method.to_string(),
             path: cfg.path.clone(),
             output_encoding: cfg.output_encoding,
@@ -1862,14 +1917,14 @@ impl CustomTlsClientKey {
 #[derive(Default)]
 pub struct ReloadStateRegistry {
     global_rate_limit: Option<(RateLimitFingerprint, Arc<RateLimiter>)>,
-    endpoint_rate_limits: HashMap<(String, String), (RateLimitFingerprint, Arc<RateLimiter>)>,
+    endpoint_rate_limits: HashMap<EndpointId, (RateLimitFingerprint, Arc<RateLimiter>)>,
     circuit_breakers:
-        HashMap<(String, String, usize), (CircuitBreakerFingerprint, Arc<CircuitBreaker>)>,
+        HashMap<(EndpointId, usize), (CircuitBreakerFingerprint, Arc<CircuitBreaker>)>,
     jwks_caches: HashMap<JwksCacheKey, Arc<JwksCache>>,
     introspection_caches: HashMap<IntrospectionCacheKey, Arc<IntrospectionCache>>,
-    health_pools: HashMap<(String, String, usize), (HealthPoolFingerprint, Arc<HostHealthPool>)>,
+    health_pools: HashMap<(EndpointId, usize), (HealthPoolFingerprint, Arc<HostHealthPool>)>,
     global_cache_budget: Option<(usize, Arc<GlobalCacheBudget>)>,
-    response_caches: HashMap<(String, String), (EndpointCacheFingerprint, Arc<ResponseCache>)>,
+    response_caches: HashMap<EndpointId, (EndpointCacheFingerprint, Arc<ResponseCache>)>,
     custom_tls_clients: HashMap<CustomTlsClientKey, Arc<UpstreamClient>>,
 }
 
@@ -1883,8 +1938,20 @@ impl CompiledEndpoint {
         next_state: &mut ReloadStateRegistry,
         resets: &mut Vec<String>,
     ) -> Result<Self, ConfigError> {
+        let mut hosts: Vec<String> = Vec::with_capacity(cfg.hosts.len());
+        for raw_host in &cfg.hosts {
+            let norm = normalize_route_host(raw_host).map_err(|msg| {
+                ConfigError::Compile(format!("invalid endpoint host '{raw_host}': {msg}"))
+            })?;
+            hosts.push(norm);
+        }
+        hosts.sort();
+        hosts.dedup();
+        let has_variable_host = hosts.len() > 1 || hosts.iter().any(|h| h.starts_with("*."));
+
         let method = cfg.method.to_uppercase();
-        let ep_id = (method.clone(), cfg.path.clone());
+        let ep_id: EndpointId = (hosts.clone(), method.clone(), cfg.path.clone());
+        let metrics_key = endpoint_metrics_key(&hosts, &method, &cfg.path);
         let ep_timeout = cfg.timeout.unwrap_or(defaults.timeout);
         let max_body_bytes = cfg.max_body_bytes.unwrap_or(defaults.max_body_bytes);
         let cache_max_bytes = cfg.cache_max_bytes.unwrap_or(defaults.cache_max_bytes);
@@ -1914,7 +1981,7 @@ impl CompiledEndpoint {
                     Some(l) => l,
                     None => {
                         if prev_state.is_some() {
-                            resets.push(format!("endpoint {} {} rate_limit", method, cfg.path));
+                            resets.push(format!("endpoint {metrics_key} rate_limit"));
                         }
                         Arc::new(RateLimiter::from_config_with_overflow_counter(
                             rl,
@@ -1928,6 +1995,7 @@ impl CompiledEndpoint {
                 Some(wrap_rate_limit(
                     limiter,
                     defaults.cluster,
+                    &hosts,
                     &method,
                     Some(&cfg.path),
                     rl,
@@ -2092,8 +2160,8 @@ impl CompiledEndpoint {
                 b,
                 ep_timeout,
                 defaults.server,
-                &method,
-                &cfg.path,
+                &ep_id,
+                &metrics_key,
                 b_idx,
                 &merged_req_hdrs,
                 &remove_request_headers,
@@ -2112,6 +2180,7 @@ impl CompiledEndpoint {
                     .or(defaults.cache_stale_while_revalidate)
                     .unwrap_or(Duration::ZERO);
                 let fp = EndpointCacheFingerprint::from_effective(
+                    &hosts,
                     &method,
                     cfg,
                     ttl,
@@ -2143,7 +2212,7 @@ impl CompiledEndpoint {
                     Some(c) => c,
                     None => {
                         if prev_state.is_some() {
-                            resets.push(format!("endpoint {} {} response_cache", method, cfg.path));
+                            resets.push(format!("endpoint {metrics_key} response_cache"));
                         }
                         ResponseCache::new_shared_with_swr(
                             ttl,
@@ -2161,12 +2230,20 @@ impl CompiledEndpoint {
             None => (None, None),
         };
 
-        let metrics = registry.register_endpoint(&method, &cfg.path);
+        let metrics = registry.register_endpoint_key(&metrics_key);
         let catch_all_params = extract_catch_all_params(&cfg.path);
+        let has_preserve_host = backends
+            .iter()
+            .any(|b| matches!(b.host_override, HostOverride::Preserve));
+        let cache_varies_by_host = has_variable_host || has_preserve_host;
 
         Ok(Self {
+            hosts,
+            cache_varies_by_host,
+            has_preserve_host,
             path: cfg.path.clone(),
             method,
+            metrics_key,
             timeout: ep_timeout,
             max_body_bytes,
             access_log,
@@ -2265,6 +2342,7 @@ fn build_cluster_introspection(
 fn wrap_rate_limit(
     local: Arc<RateLimiter>,
     cluster: Option<&Arc<ClusterHandle>>,
+    hosts: &[String],
     method: &str,
     path: Option<&str>,
     cfg: &RateLimitConfig,
@@ -2272,7 +2350,7 @@ fn wrap_rate_limit(
     if let Some(handle) = cluster {
         if handle.cfg.rate_limit.enabled {
             let mode = cfg.cluster_mode.unwrap_or(handle.cfg.rate_limit.mode);
-            let scope_id = cluster_rate_limit::scope_id(method, path, cfg);
+            let scope_id = cluster_rate_limit::scope_id_with_hosts(hosts, method, path, cfg);
             return EffectiveRateLimiter::Cluster(ClusterRateLimiter::new_unregistered(
                 local, handle, scope_id, cfg, mode,
             ));
@@ -2347,7 +2425,7 @@ impl CompiledGateway {
                     }
                 };
                 next_state.global_rate_limit = Some((fp, Arc::clone(&limiter)));
-                Some(wrap_rate_limit(limiter, cluster, "", None, rl))
+                Some(wrap_rate_limit(limiter, cluster, &[], "", None, rl))
             }
             _ => None,
         };
@@ -2537,17 +2615,25 @@ mod tests {
         let hosts_a = vec!["http://10.0.0.1:8080".into(), "http://10.0.0.2:8080".into()];
         let hosts_b = vec!["http://10.0.0.1:8080".into(), "http://10.0.0.3:8080".into()];
 
-        let id_no_disc_1 = cluster_health_pool_id("GET", "/v1/data", 0, &hosts_a, None);
-        let id_no_disc_2 = cluster_health_pool_id("GET", "/v1/data", 0, &hosts_a, None);
+        let id_no_disc_1 = cluster_health_pool_id(&[], "GET", "/v1/data", 0, &hosts_a, None);
+        let id_no_disc_2 = cluster_health_pool_id(&[], "GET", "/v1/data", 0, &hosts_a, None);
         assert_eq!(
             id_no_disc_1, id_no_disc_2,
             "identical host identity must produce identical cluster pool id"
         );
 
-        let id_diff_hosts = cluster_health_pool_id("GET", "/v1/data", 0, &hosts_b, None);
+        let id_diff_hosts = cluster_health_pool_id(&[], "GET", "/v1/data", 0, &hosts_b, None);
         assert_ne!(
             id_no_disc_1, id_diff_hosts,
             "pools with different hosts must produce different cluster pool ids"
+        );
+
+        let ep_hosts_a = vec!["api.example.com".to_string()];
+        let ep_hosts_b = vec!["admin.example.com".to_string()];
+        assert_ne!(
+            cluster_health_pool_id(&ep_hosts_a, "GET", "/v1/data", 0, &hosts_a, None),
+            cluster_health_pool_id(&ep_hosts_b, "GET", "/v1/data", 0, &hosts_a, None),
+            "same method/path on different endpoint hosts must get distinct cluster pool ids"
         );
 
         // Two full BackendConfigs with the same hosts but different health_check / outlier settings
@@ -2599,6 +2685,7 @@ endpoints:
         );
         assert_eq!(
             cluster_health_pool_id(
+                &[],
                 "GET",
                 "/v1/data",
                 0,
@@ -2606,6 +2693,7 @@ endpoints:
                 backend_hc.discovery.as_ref()
             ),
             cluster_health_pool_id(
+                &[],
                 "GET",
                 "/v1/data",
                 0,
@@ -2629,8 +2717,8 @@ endpoints:
             refresh_interval: Duration::from_secs(10),
         };
         assert_ne!(
-            cluster_health_pool_id("GET", "/v1/data", 0, &[], Some(&disc1)),
-            cluster_health_pool_id("GET", "/v1/data", 0, &[], Some(&disc2)),
+            cluster_health_pool_id(&[], "GET", "/v1/data", 0, &[], Some(&disc1)),
+            cluster_health_pool_id(&[], "GET", "/v1/data", 0, &[], Some(&disc2)),
             "pools with different discovery configs must get different cluster ids"
         );
     }

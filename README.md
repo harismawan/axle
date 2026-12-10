@@ -82,7 +82,7 @@ Axle is configured with a single YAML file. [USAGE.md](./USAGE.md) is the comple
 | [`cors`](./USAGE.md#6-cors) | Global CORS policy, overridable per endpoint |
 | [`rate_limit`](./USAGE.md#7-rate_limit) | Lock-free GCRA rate limiter (`global`, `ip`, `header`, `api_key`, `jwt_claim`), overridable per endpoint |
 | [`auth`](./USAGE.md#8-auth) | API key, JWT/JWKS, OAuth2 introspection, mTLS, overridable per endpoint |
-| [`endpoints[]`](./USAGE.md#9-endpoints) | Routes, output encoding, header manipulation, caching, authorization, per-endpoint overrides |
+| [`endpoints[]`](./USAGE.md#9-endpoints) | Routes (path & host/subdomain routing), output encoding, header manipulation, caching, authorization, per-endpoint overrides |
 | [`endpoints[].backends[]`](./USAGE.md#10-endpointsbackends) | Static/weighted hosts, `round_robin`/`least_connections` LB, DNS discovery, optional `url_pattern` & `strip_prefix`/`add_prefix`, JSON transforms, retries (`retry_on_status`, `retry_budget`), circuit breakers, health checks |
 | [`cluster`](./USAGE.md#14-cluster) | Optional Redis-backed cluster mode that shares state across replicas |
 

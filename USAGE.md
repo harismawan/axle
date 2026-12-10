@@ -19,10 +19,11 @@ Complete guide for running **Axle API Gateway**, covering every YAML configurati
    - [`auth.api_key`](#81-authapi_key)
    - [`auth.jwt`](#82-authjwt)
 9. [`endpoints[]`](#9-endpoints)
-   - [Global-to-Endpoint Inheritance & Override Rules](#91-global-to-endpoint-inheritance--override-rules)
-   - [Route Path Syntax](#92-route-path-syntax)
-   - [`output_encoding` Modes (`json` vs `no-op`)](#93-output_encoding-modes-json-vs-no-op)
-   - [Cache Security, Forwarding Headers, & Route Param Validation](#94-cache-security-forwarding-headers--route-param-validation)
+   - [`endpoints[].authorization`](#91-endpointsauthorization)
+   - [Global-to-Endpoint Inheritance & Override Rules](#92-global-to-endpoint-inheritance--override-rules)
+   - [Route Path & Host/Subdomain Syntax](#93-route-path--hostsubdomain-syntax)
+   - [`output_encoding` Modes (`json` vs `no-op`)](#94-output_encoding-modes-json-vs-no-op)
+   - [Cache Security, Forwarding Headers, & Route Param Validation](#95-cache-security-forwarding-headers--route-param-validation)
 10. [`endpoints[].backends[]`](#10-endpointsbackends)
     - [`backends[].tls`](#101-backendstls)
     - [`backends[].discovery`](#102-backendsdiscovery)
@@ -499,14 +500,15 @@ Security & resilience notes:
 
 | Field | Type | Required | Default / Inheritance | Description |
 | --- | --- | --- | --- | --- |
+| `hosts` | `string[]` | No | `[]` (matches any host) | Optional host / subdomain matchers for virtual-host routing (e.g. `["api.example.com", "*.tenant.example.com"]`). Supports exact DNS hostnames, wildcard subdomains (`*.domain`), IPv4, and bracketed IPv6 (`[::1]`, canonicalized per RFC 5952). Configured values must not include URL schemes, ports, paths, or leading/trailing dots; incoming `Host` / `:authority` headers are strictly validated (`400 Bad Request` on malformed, duplicate, or mismatched `Host`/`:authority`) and normalized (case-insensitive, port and trailing `.` stripped). Built-in `/__health`, `/__ready`, and `/__metrics` endpoints are not host-scoped. Precedence: exact host > longest-suffix wildcard > default unscoped route (see [Section 9.3](#93-route-path--hostsubdomain-syntax)). |
 | `path` | `string` | **Yes** | — | Route URL pattern (must start with `'/'`). |
-| `method` | `string` | No | `"GET"` | HTTP method: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`, or `ANY`. Each `(method, path)` pair must be unique. `HEAD` requests automatically fall back to a matching `GET` route (preserving headers and suppressing body bytes), and `405 Method Not Allowed` responses include an `Allow` header. |
+| `method` | `string` | No | `"GET"` | HTTP method: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`, or `ANY`. Each `(host, method, path)` combination must be unique (same `(method, path)` is allowed across distinct `hosts`). `HEAD` requests automatically fall back to a matching `GET` route within the same host tier (preserving headers and suppressing body bytes), and `405 Method Not Allowed` responses include a host-scoped `Allow` header. |
 | `timeout` | `duration` | No | Inherits `server.timeout` | End-to-end execution timeout for this endpoint (covering all fan-out backends). Must be `> 0` if set. |
 | `max_body_bytes` | `usize` | No | Inherits `server.max_body_bytes` | Maximum request body size and buffered upstream response size for this endpoint. Must be `> 0` if set. |
 | `access_log` | `bool` | No | Inherits `server.access_log` | Enables or disables structured access logging for this endpoint. |
 | `compression` | `CompressionConfig` | No | Inherits `server.compression` | Per-endpoint compression override (`enabled: false` disables global compression). |
 | `cors` | `CorsConfig` | No | Inherits global `cors` | Per-endpoint CORS override (`disabled: true` disables global CORS). |
-| `output_encoding` | `"json" \| "no-op"` | No | `"json"` | Response processing mode (see [Section 9.3](#93-output_encoding-modes-json-vs-no-op)). |
+| `output_encoding` | `"json" \| "no-op"` | No | `"json"` | Response processing mode (see [Section 9.4](#94-output_encoding-modes-json-vs-no-op)). |
 | `input_headers` | `string[]` | No | Inherits global `input_headers` | Incoming request header allowlist forwarded to backends (`["*"]` = all non-hop-by-hop headers, `[]` = none). |
 | `input_query_strings` | `string[]` | No | Inherits global `input_query_strings` | Incoming query parameter allowlist forwarded to backends (`["*"]` = all, `[]` = none). |
 | `request_headers` | `map<string, string>` | No | Merged with global `request_headers` | Static headers set on outbound upstream requests for this endpoint (endpoint wins over global; backend `extra_headers` wins over endpoint). |
@@ -565,13 +567,37 @@ Behavior notes:
   - `access_log: false`
   - `input_headers: []` / `input_query_strings: []`
 
-### 9.2 Route Path Syntax
+### 9.3 Route Path & Host/Subdomain Syntax
 
-Powered by the `matchit` radix-tree router:
+Powered by the `matchit` radix-tree router with zero-allocation host/subdomain partitioning:
 - **Named parameter**: `/v1/users/{id}/orders/{order_id}` -> `{id}` and `{order_id}` can be substituted in `backends[].url_pattern`.
 - **Catch-all wildcard**: `/v1/proxy/{*rest}` -> captures the remaining path (including `/`), referenced in `url_pattern` as `/{rest}`.
+- **Host / Subdomain routing (`endpoints[].hosts`)**:
+  - **Omitted / `[]`**: matches any incoming `Host` / `:authority` as a fallback after host-scoped routes (zero overhead when no endpoint configures `hosts`).
+  - **Exact host**: `["api.example.com", "localhost"]` — case-insensitive; incoming `:port` and trailing FQDN `.` are stripped automatically.
+  - **Wildcard subdomain**: `["*.example.com"]`, `["*.tenant.example.com"]` — matches any non-empty subdomain prefix (single or multi-level), never matches the bare apex domain (`example.com`).
+  - **Precedence**: exact host > longest-suffix wildcard (`*.tenant.example.com` before `*.example.com`) > default unscoped route. CORS preflights, `405 Allow` headers, Prometheus `endpoint` labels (`GET api.example.com/v1/users`), caches, rate limiters, circuit breakers, and cluster IDs are all isolated per host-scoped endpoint.
 
-### 9.3 `output_encoding` Modes (`json` vs `no-op`)
+```yaml
+endpoints:
+  - hosts: ["api.example.com"]
+    path: "/v1/users"
+    method: "GET"
+    backends:
+      - hosts: ["http://users-api:8080"]
+  - hosts: ["*.tenant.example.com"]
+    path: "/v1/users"
+    method: "GET"
+    backends:
+      - hosts: ["http://tenant-service:8080"]
+        preserve_host: true
+  - path: "/v1/users"
+    method: "GET"
+    backends:
+      - hosts: ["http://default-service:8080"]
+```
+
+### 9.4 `output_encoding` Modes (`json` vs `no-op`)
 
 - **`json` (default)**:
   - Buffers the incoming request body (since fan-out may send it to multiple backends), executes all `backends[]` concurrently, applies JSON transforms (`target`, `is_collection`, `allow`/`deny`, `mapping`), and merges the results into a single JSON response.
@@ -584,13 +610,13 @@ Powered by the `matchit` radix-tree router:
   - Retries in `no-op` mode apply only when the request body is not streamed (e.g. `GET`/`HEAD` or empty body).
   - When `cache_ttl` is enabled on a `no-op` endpoint, responses are buffered for caching.
 
-### 9.4 Cache Security, Forwarding Headers, & Route Param Validation
+### 9.5 Cache Security, Forwarding Headers, & Route Param Validation
 
 - **Response Cache Rules (`cache_ttl`)**:
   - Endpoints with active `auth` (global or per-endpoint) **always bypass the cache** (both read and write) to prevent cross-user leaks.
   - Endpoints with wildcard `input_headers: ["*"]` **always bypass the cache** (both read and write) to prevent unbounded cache cardinality from headers like `User-Agent` or `Cookie`.
   - Responses containing `Set-Cookie` or `Cache-Control` with `no-store` or `private` are **never cached**.
-  - Cache keys include `method`, `path`, filtered query string, allowlisted forwarded request headers (excluding `server.request_id_header`, `Connection`-nominated hop-by-hop headers, and `Accept-Encoding` in `json` mode since `json` never forwards `Accept-Encoding` upstream), plus the incoming `Host` header whenever any backend sets `preserve_host: true`.
+  - Cache keys include `method`, `path`, filtered query string, allowlisted forwarded request headers (excluding `server.request_id_header`, `Connection`-nominated hop-by-hop headers, and `Accept-Encoding` in `json` mode since `json` never forwards `Accept-Encoding` upstream), plus the incoming `Host` header (raw lowercased when `preserve_host: true`, or normalized with `:port` and trailing `.` stripped for wildcard/multi-host routes without `preserve_host`) and lowercased `X-Forwarded-Host` when the peer matches `trusted_proxies`.
 - **Header Anti-Spoofing & Hop-by-Hop Stripping**:
   - All `auth.jwt.propagate_claims` target headers are stripped from client headers (even if the claim is absent from the JWT) before gateway values are inserted.
   - `backends[].extra_headers` always overwrite client headers with the same name.
@@ -598,7 +624,7 @@ Powered by the `matchit` radix-tree router:
   - Client-supplied proxy forwarding headers (`X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Real-IP`, `Forwarded`) are never forwarded verbatim, even with `input_headers: ["*"]`. Axle always sets canonical values:
     - `X-Forwarded-For`: extends the incoming chain only when the peer IP matches `trusted_proxies`, then appends the peer IP.
     - `X-Forwarded-Proto`: preserves valid `http`/`https` from a trusted proxy; otherwise derives it from gateway TLS state.
-    - `X-Forwarded-Host`: preserves non-empty `X-Forwarded-Host` from a trusted proxy; otherwise uses incoming `Host` / `:authority`.
+    - `X-Forwarded-Host`: preserves non-empty `X-Forwarded-Host` from a trusted proxy; otherwise uses incoming `Host` / `:authority` (normalized without `:port` or trailing `.` on cached host-scoped routes without `preserve_host` to prevent cache poisoning).
     - `X-Real-IP`: resolved client IP.
 - **Path Traversal & Query Injection Protection**:
   - Route parameters containing `.` or `..` segments - including percent-encoded forms (`%2e`, `%2E`, mixed) and matrix-parameter forms (`..;`, `.;`, `..;x`, `%2e%2e;`, `..%3b`) - as well as encoded slashes/backslashes (`%2f`, `%5c`) are rejected with `400 Bad Request`. Catch-all `{*rest}` allows literal `/` while still rejecting dot segments and `%2f`/`%5c`.

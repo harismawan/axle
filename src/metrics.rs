@@ -385,9 +385,13 @@ impl Metrics {
 
     pub fn register_endpoint(&self, method: &str, path: &str) -> Arc<EndpointMetrics> {
         let key = format!("{method} {path}");
+        self.register_endpoint_key(&key)
+    }
+
+    pub fn register_endpoint_key(&self, key: &str) -> Arc<EndpointMetrics> {
         let num_bounds = self.bounds_us.len();
         self.per_endpoint
-            .entry(key)
+            .entry(key.to_string())
             .or_insert_with(|| Arc::new(EndpointMetrics::new_with_buckets(num_bounds)))
             .clone()
     }
@@ -398,7 +402,12 @@ impl Metrics {
         path: &str,
         backend_idx: usize,
     ) -> Arc<BackendMetrics> {
-        let key = (format!("{method} {path}"), backend_idx);
+        let key = format!("{method} {path}");
+        self.register_backend_key(&key, backend_idx)
+    }
+
+    pub fn register_backend_key(&self, ep_key: &str, backend_idx: usize) -> Arc<BackendMetrics> {
+        let key = (ep_key.to_string(), backend_idx);
         let bounds_us = Arc::clone(&self.bounds_us);
         self.per_backend
             .entry(key)

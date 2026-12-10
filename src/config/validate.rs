@@ -1,6 +1,6 @@
 use super::{
-    AuthConfig, ClientAuthMode, ClusterConfig, ConfigError, CorsConfig, GatewayConfig,
-    OutputEncoding, RateLimitConfig, RateLimitStrategy,
+    normalize_route_host, AuthConfig, ClientAuthMode, ClusterConfig, ConfigError, CorsConfig,
+    GatewayConfig, OutputEncoding, RateLimitConfig, RateLimitStrategy,
 };
 use http::header::{HeaderName, HeaderValue};
 use http::{Method, Uri};
@@ -276,7 +276,7 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         errors.push("endpoints must contain at least one endpoint definition".into());
     }
 
-    let mut seen_routes: HashSet<(String, String)> = HashSet::new();
+    let mut seen_routes: HashSet<(Option<String>, String, String)> = HashSet::new();
 
     for (ep_idx, ep) in cfg.endpoints.iter().enumerate() {
         let prefix = format!("endpoints[{ep_idx}] ({})", ep.path);
@@ -290,11 +290,38 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
             errors.push(format!("{prefix}: invalid HTTP method '{}'", ep.method));
         }
 
-        if !seen_routes.insert((method_upper.clone(), ep.path.clone())) {
-            errors.push(format!(
-                "{prefix}: duplicate route for {} {}",
-                method_upper, ep.path
-            ));
+        if ep.hosts.is_empty() {
+            if !seen_routes.insert((None, method_upper.clone(), ep.path.clone())) {
+                errors.push(format!(
+                    "{prefix}: duplicate route for {} {}",
+                    method_upper, ep.path
+                ));
+            }
+        } else {
+            let mut ep_seen_hosts: HashSet<String> = HashSet::with_capacity(ep.hosts.len());
+            for (h_idx, raw_host) in ep.hosts.iter().enumerate() {
+                match normalize_route_host(raw_host) {
+                    Ok(norm) => {
+                        if !ep_seen_hosts.insert(norm.clone()) {
+                            errors.push(format!(
+                                "{prefix}.hosts[{h_idx}]: duplicate host '{raw_host}' on the same endpoint"
+                            ));
+                        } else if !seen_routes.insert((
+                            Some(norm.clone()),
+                            method_upper.clone(),
+                            ep.path.clone(),
+                        )) {
+                            errors.push(format!(
+                                "{prefix}: duplicate route for {} {norm}{}",
+                                method_upper, ep.path
+                            ));
+                        }
+                    }
+                    Err(msg) => {
+                        errors.push(format!("{prefix}.hosts[{h_idx}] ('{raw_host}'): {msg}"));
+                    }
+                }
+            }
         }
 
         if let Some(t) = ep.timeout {
@@ -2658,6 +2685,145 @@ endpoints:
             assert!(
                 err.contains("[REDACTED]"),
                 "validation error should redact userinfo: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn endpoint_hosts_validation_accepts_valid_and_distinct_routes() {
+        let yaml = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - hosts: ["API.Example.com", "localhost", "127.0.0.1", "[::1]"]
+    path: "/v1/items"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+  - hosts: ["admin.example.com", "*.tenant.example.com"]
+    path: "/v1/items"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:9002"]
+  - hosts: ["*.example.com"]
+    path: "/v1/items"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:9003"]
+  - path: "/v1/items"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:9004"]
+"#;
+        GatewayConfig::from_yaml_str(yaml).expect("valid host-scoped routes must pass validation");
+    }
+
+    #[test]
+    fn endpoint_hosts_validation_rejects_duplicates_and_invalid_patterns() {
+        let dup_across = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - hosts: ["api.example.com"]
+    path: "/v1/items"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+  - hosts: ["API.EXAMPLE.COM"]
+    path: "/v1/items"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:9002"]
+"#;
+        let err = GatewayConfig::from_yaml_str(dup_across)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("duplicate route"), "got: {err}");
+
+        let dup_same = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - hosts: ["api.example.com", "API.example.com"]
+    path: "/v1/items"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+"#;
+        let err = GatewayConfig::from_yaml_str(dup_same)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("duplicate host"), "got: {err}");
+
+        let dup_ipv6 = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - hosts: ["[::1]"]
+    path: "/v1/items"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+  - hosts: ["[0:0:0:0:0:0:0:1]"]
+    path: "/v1/items"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:9002"]
+"#;
+        let err = GatewayConfig::from_yaml_str(dup_ipv6)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("duplicate route"), "got: {err}");
+
+        let overlong_label = format!("{}.example.com", "a".repeat(64));
+        let overlong_host = format!("{}.com", "a.".repeat(126));
+        for bad in [
+            "",
+            " api.example.com",
+            "https://api.example.com",
+            "api.example.com:8080",
+            "[::1]:8080",
+            "::1",
+            "*.[::1]",
+            "[::gggg]",
+            "999.999.999.999",
+            "*.999.999.999.999",
+            "12345",
+            "*.12345",
+            "api.example.com/v1",
+            "*",
+            "*api.example.com",
+            "a.*.example.com",
+            "*.127.0.0.1",
+            ".example.com",
+            "example.com.",
+            "a..b.example.com",
+            "-bad.example.com",
+            "bad-.example.com",
+            "bad_char!.example.com",
+            overlong_label.as_str(),
+            overlong_host.as_str(),
+        ] {
+            let yaml = format!(
+                r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - hosts: [{bad:?}]
+    path: "/v1/items"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+"#
+            );
+            assert!(
+                GatewayConfig::from_yaml_str(&yaml).is_err(),
+                "invalid host pattern {bad:?} must be rejected"
             );
         }
     }

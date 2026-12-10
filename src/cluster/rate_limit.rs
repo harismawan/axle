@@ -19,6 +19,18 @@ const SETTLE_CHUNK_SIZE: usize = 256;
 
 /// Stable cross-pod scope identifier for a rate-limit rule.
 pub fn scope_id(method: &str, path: Option<&str>, cfg: &RateLimitConfig) -> String {
+    scope_id_with_hosts(&[], method, path, cfg)
+}
+
+/// Stable cross-pod scope identifier for a rate-limit rule, distinguishing host-scoped routes.
+/// Callers must pass canonical sorted lowercase `hosts` (as produced by `CompiledEndpoint`).
+/// When `hosts` is empty, produces the exact same identifier as [`scope_id`].
+pub fn scope_id_with_hosts(
+    hosts: &[String],
+    method: &str,
+    path: Option<&str>,
+    cfg: &RateLimitConfig,
+) -> String {
     let path_part = path.unwrap_or("__global__");
     let rate_bits = cfg.per_second.to_bits().to_be_bytes();
     let burst_bytes = effective_burst(cfg).to_be_bytes();
@@ -35,15 +47,33 @@ pub fn scope_id(method: &str, path: Option<&str>, cfg: &RateLimitConfig) -> Stri
         .map(|h| h.trim().to_ascii_lowercase())
         .unwrap_or_default();
     let claim_norm = cfg.claim.as_deref().map(str::trim).unwrap_or("");
-    id_hash(&[
-        method.as_bytes(),
-        path_part.as_bytes(),
-        &rate_bits,
-        &burst_bytes,
-        strategy_bytes,
-        header_norm.as_bytes(),
-        claim_norm.as_bytes(),
-    ])
+    if hosts.is_empty() {
+        id_hash(&[
+            method.as_bytes(),
+            path_part.as_bytes(),
+            &rate_bits,
+            &burst_bytes,
+            strategy_bytes,
+            header_norm.as_bytes(),
+            claim_norm.as_bytes(),
+        ])
+    } else {
+        let host_count_bytes = (hosts.len() as u64).to_be_bytes();
+        let mut parts: Vec<&[u8]> = Vec::with_capacity(9 + hosts.len());
+        parts.push(b"hosts");
+        parts.push(&host_count_bytes);
+        for h in hosts {
+            parts.push(h.as_bytes());
+        }
+        parts.push(method.as_bytes());
+        parts.push(path_part.as_bytes());
+        parts.push(&rate_bits);
+        parts.push(&burst_bytes);
+        parts.push(strategy_bytes);
+        parts.push(header_norm.as_bytes());
+        parts.push(claim_norm.as_bytes());
+        id_hash(&parts)
+    }
 }
 
 /// Redis-backed distributed rate limiter wrapping a local `RateLimiter` for fallback.
@@ -490,6 +520,22 @@ mod tests {
             Some("/v1/a"),
             &rl_cfg(10.0, Some(5), RateLimitStrategy::Ip),
         );
+
+        let host_a = scope_id_with_hosts(
+            &["api.example.com".to_string()],
+            "GET",
+            Some("/v1/a"),
+            &base,
+        );
+        let host_b = scope_id_with_hosts(
+            &["admin.example.com".to_string()],
+            "GET",
+            Some("/v1/a"),
+            &base,
+        );
+        assert_eq!(ep_id, scope_id_with_hosts(&[], "GET", Some("/v1/a"), &base));
+        assert_ne!(ep_id, host_a);
+        assert_ne!(host_a, host_b);
 
         assert_eq!(ep_id, scope_id("GET", Some("/v1/a"), &base));
         assert_ne!(global_id, ep_id);
