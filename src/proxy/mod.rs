@@ -4,8 +4,8 @@ pub mod passthrough;
 
 use crate::cluster::ClusterHandle;
 use crate::config::compiled::{
-    validate_request_path, validate_route_param, CompiledEndpoint, CompiledGateway, HeaderFilter,
-    HostOverride, PoolConfigFingerprint,
+    validate_request_path, validate_route_param, CompiledEndpoint, CompiledGateway, CompiledMirror,
+    HeaderFilter, HostOverride, PoolConfigFingerprint,
 };
 use crate::config::{ClientAuthMode, ConfigError, GatewayConfig, OutputEncoding, PathType};
 use crate::metrics::Metrics;
@@ -20,7 +20,8 @@ use crate::middleware::health::{
 use crate::middleware::rate_limit::{EffectiveRateLimiter, IdentityBucketKey, RateLimitDecision};
 use crate::proxy::aggregate::execute_aggregate;
 use crate::proxy::client::{
-    is_forwarding_header, is_hop_by_hop_header, parse_connection_headers, UpstreamClient,
+    is_forwarding_header, is_hop_by_hop_header, parse_connection_headers, UpstreamBody,
+    UpstreamClient,
 };
 use crate::proxy::passthrough::{
     execute_passthrough, is_websocket_upgrade, PassthroughBody, PassthroughReqBody,
@@ -30,7 +31,7 @@ use bytes::Bytes;
 use http::header::{
     HeaderMap, HeaderName, HeaderValue, ACCESS_CONTROL_REQUEST_METHOD, ALLOW, CACHE_CONTROL,
     CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION, ORIGIN, RETRY_AFTER,
-    SET_COOKIE, WWW_AUTHENTICATE,
+    SET_COOKIE, TE, WWW_AUTHENTICATE,
 };
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -170,6 +171,13 @@ impl Drop for SwrLifecycle {
     }
 }
 
+const MAX_INFLIGHT_MIRROR_REQUESTS: usize = 256;
+/// Hard per-request cap for mirroring request bodies so large uploads stream straight to the
+/// primary backend without RAM amplification across concurrent background shadow tasks.
+const MAX_MIRROR_BODY_BYTES: usize = 1024 * 1024; // 1 MiB
+/// Max mirror response bytes drained to keep HTTP/1.1 keep-alive connections reusable.
+const MAX_MIRROR_DRAIN_BYTES: usize = 64 * 1024; // 64 KiB
+
 pub struct GatewayState {
     pub config: CompiledGateway,
     pub router: Router,
@@ -177,6 +185,7 @@ pub struct GatewayState {
     pub h2_client: UpstreamClient,
     pub metrics: Arc<Metrics>,
     pub cluster: Option<Arc<ClusterHandle>>,
+    mirror_semaphore: Arc<tokio::sync::Semaphore>,
     pool_fingerprint: PoolConfigFingerprint,
     pool_bg_tasks: std::collections::HashMap<PoolBgTaskKey, Arc<BackgroundTaskGuard>>,
     swr_lifecycle: SwrLifecycle,
@@ -313,7 +322,8 @@ impl GatewayState {
 
         if spawn_bg && tokio::runtime::Handle::try_current().is_ok() {
             for ep in compiled.all_endpoints() {
-                for backend in &ep.backends {
+                let mirror_backend = ep.mirror.as_ref().map(|m| m.backend.as_ref());
+                for backend in ep.backends.iter().chain(mirror_backend) {
                     if let Some(pool) = &backend.health_pool {
                         let (host_override_bytes, preserve_host) = match &backend.host_override {
                             HostOverride::Default => (None, false),
@@ -386,6 +396,7 @@ impl GatewayState {
             h2_client,
             metrics,
             cluster,
+            mirror_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_MIRROR_REQUESTS)),
             pool_fingerprint,
             pool_bg_tasks,
             swr_lifecycle: SwrLifecycle::new(),
@@ -1015,7 +1026,14 @@ pub async fn handle_request_with_proxy_trust(
         let is_browser_preflight = req_method.is_some()
             || state
                 .router
-                .find_for_protocol(is_tls, req_host, &Method::OPTIONS, path)
+                .find_for_request(
+                    is_tls,
+                    req_host,
+                    &Method::OPTIONS,
+                    path,
+                    &parts.headers,
+                    parts.uri.query(),
+                )
                 .is_none();
         if is_browser_preflight {
             let preflight_ep = state.router.find_for_preflight_protocol(
@@ -1095,9 +1113,14 @@ pub async fn handle_request_with_proxy_trust(
         } else {
             None
         };
-        let pre_matched = state
-            .router
-            .find_for_protocol(is_tls, req_host, &parts.method, path);
+        let pre_matched = state.router.find_for_request(
+            is_tls,
+            req_host,
+            &parts.method,
+            path,
+            &parts.headers,
+            parts.uri.query(),
+        );
         let parent_cx = crate::telemetry::extract_parent_context(
             &parts.headers,
             state.config.trust_incoming_trace,
@@ -1116,7 +1139,13 @@ pub async fn handle_request_with_proxy_trust(
                 if state.router.default_backend().is_some()
                     && state
                         .router
-                        .allowed_methods_for_path_protocol(is_tls, req_host, path)
+                        .allowed_methods_for_request(
+                            is_tls,
+                            req_host,
+                            path,
+                            &parts.headers,
+                            parts.uri.query(),
+                        )
                         .is_empty()
                 {
                     Some("DEFAULT")
@@ -1205,7 +1234,10 @@ pub async fn handle_request_with_proxy_trust(
             } else {
                 None
             };
-            match state.router.find_for_preflight(req_host, path, None) {
+            match state
+                .router
+                .find_for_preflight_protocol(is_tls, req_host, path, None)
+            {
                 Some(ep) => ep.cors.as_ref(),
                 None => state.config.cors.as_ref(),
             }
@@ -1621,9 +1653,14 @@ async fn dispatch_request<'a>(
             } else {
                 None
             };
-            state
-                .router
-                .find_for_protocol(is_tls, req_host, &parts.method, path)
+            state.router.find_for_request(
+                is_tls,
+                req_host,
+                &parts.method,
+                path,
+                &parts.headers,
+                parts.uri.query(),
+            )
         }
     };
     let matched = match matched_opt {
@@ -1634,9 +1671,13 @@ async fn dispatch_request<'a>(
             } else {
                 None
             };
-            let allowed = state
-                .router
-                .allowed_methods_for_path_protocol(is_tls, req_host, path);
+            let allowed = state.router.allowed_methods_for_request(
+                is_tls,
+                req_host,
+                path,
+                &parts.headers,
+                parts.uri.query(),
+            );
             if !allowed.is_empty() {
                 // Apply global rate limit before returning 405 Method Not Allowed
                 if let Some(rl) = &state.config.global_rate_limit {
@@ -2017,35 +2058,97 @@ async fn dispatch_request<'a>(
     // 7. Prepare incoming request body:
     // - `no-op` mode streams request bodies directly to upstream without buffering (checking
     //   Content-Length up front for fast 413 and enforcing max_body_bytes incrementally while streaming).
-    // - `json` mode buffers the incoming body because fan-out may send it to multiple backends.
+    // - `json` mode (or an eligible traffic mirror sample) buffers the incoming body so it can be shared.
     let max_body = endpoint.max_body_bytes;
+    let parsed_content_length = parts
+        .headers
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok());
+
+    // Always enforce fast pre-flight 413 BEFORE deciding whether to buffer for mirroring
+    if let Some(cl) = parsed_content_length {
+        if cl > max_body {
+            return (
+                error_json(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body too large or unreadable",
+                ),
+                matched_ep,
+            );
+        }
+    }
+
+    // Never pre-buffer streaming gRPC requests without Content-Length (prevents bidi stream deadlock)
+    // or request bodies larger than MAX_MIRROR_BODY_BYTES (prevents mirror RAM amplification).
+    let is_unbounded_grpc_stream = parsed_content_length.is_none()
+        && !incoming_body.is_end_stream()
+        && parts
+            .headers
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| {
+                ct.trim_start()
+                    .to_ascii_lowercase()
+                    .starts_with("application/grpc")
+            });
+    let mirror_body_too_large = parsed_content_length.is_some_and(|cl| cl > MAX_MIRROR_BODY_BYTES);
+
+    let mirror_target = if client_upgrade.is_none()
+        && !is_unbounded_grpc_stream
+        && !mirror_body_too_large
+        && state.mirror_semaphore.available_permits() > 0
+    {
+        endpoint
+            .mirror
+            .as_ref()
+            .filter(|m| m.should_mirror())
+            .cloned()
+    } else {
+        None
+    };
+
     enum PreparedReqBody {
         Buffered(Bytes),
         Passthrough(PassthroughReqBody),
     }
 
+    let mut mirror_body: Option<Bytes> = None;
     let prepared_body = match endpoint.output_encoding {
         OutputEncoding::NoOp => {
             if client_upgrade.is_some() || incoming_body.is_end_stream() {
+                if mirror_target.is_some() {
+                    mirror_body = Some(Bytes::new());
+                }
                 PreparedReqBody::Passthrough(PassthroughReqBody::Empty)
-            } else {
-                // Fast pre-flight 413 if Content-Length header already exceeds max_body_bytes
-                if let Some(cl) = parts
-                    .headers
-                    .get(CONTENT_LENGTH)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.trim().parse::<usize>().ok())
+            } else if mirror_target.is_some()
+                && (max_body <= MAX_MIRROR_BODY_BYTES || parsed_content_length.is_some())
+            {
+                let req_body = match tokio::time::timeout_at(
+                    endpoint_deadline,
+                    read_incoming_body(incoming_body, max_body),
+                )
+                .await
                 {
-                    if cl > max_body {
+                    Ok(Ok(b)) => b,
+                    Ok(Err(status)) => {
                         return (
-                            error_json(
-                                StatusCode::PAYLOAD_TOO_LARGE,
-                                "request body too large or unreadable",
-                            ),
+                            error_json(status, "request body too large or unreadable"),
                             matched_ep,
                         );
                     }
+                    Err(_) => {
+                        return (
+                            error_json(StatusCode::REQUEST_TIMEOUT, "request body read timed out"),
+                            matched_ep,
+                        );
+                    }
+                };
+                if req_body.len() <= MAX_MIRROR_BODY_BYTES {
+                    mirror_body = Some(req_body.clone());
                 }
+                PreparedReqBody::Passthrough(PassthroughReqBody::Buffered(req_body))
+            } else {
                 PreparedReqBody::Passthrough(PassthroughReqBody::Stream(incoming_body))
             }
         }
@@ -2074,6 +2177,9 @@ async fn dispatch_request<'a>(
                     }
                 }
             };
+            if mirror_target.is_some() && req_body.len() <= MAX_MIRROR_BODY_BYTES {
+                mirror_body = Some(req_body.clone());
+            }
             PreparedReqBody::Buffered(req_body)
         }
     };
@@ -2090,6 +2196,27 @@ async fn dispatch_request<'a>(
         is_tls,
         normalize_xf_host,
     );
+
+    // 8b. Acquire bounded permit AFTER body readiness (prevents slow-loris permit starvation) and spawn mirror
+    if let (Some(mirror), Some(m_body)) = (mirror_target, mirror_body) {
+        if let Ok(permit) = state.mirror_semaphore.clone().try_acquire_owned() {
+            spawn_mirror_request(
+                state,
+                endpoint,
+                mirror,
+                permit,
+                upstream_method,
+                path,
+                &parts.headers,
+                parts.uri.authority(),
+                &forwarding_headers,
+                &propagated_headers,
+                &matched.params,
+                filtered_query.as_deref(),
+                m_body,
+            );
+        }
+    }
 
     // 9. Execute backend proxy bounded by endpoint_deadline.
     // Inner backend attempts clamp strictly to `endpoint_deadline` so they fire first and
@@ -2842,4 +2969,164 @@ fn rate_limit_response(decision: RateLimitDecision) -> Response<ProxyBody> {
         HeaderValue::from(retry_secs),
     );
     resp
+}
+
+/// Fire-and-forget bounded shadow request for traffic mirroring (Gateway API `RequestMirror`).
+/// Errors and responses are discarded; primary request latency and status are never affected.
+#[allow(clippy::too_many_arguments)]
+fn spawn_mirror_request(
+    state: &GatewayState,
+    endpoint: &CompiledEndpoint,
+    mirror: Arc<CompiledMirror>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    req_method: &Method,
+    req_path: &str,
+    req_headers: &HeaderMap,
+    req_authority: Option<&http::uri::Authority>,
+    forwarding_headers: &[(HeaderName, HeaderValue)],
+    propagated_headers: &[(HeaderName, HeaderValue)],
+    params: &[(&str, &str)],
+    filtered_query: Option<&str>,
+    req_body: Bytes,
+) {
+    let backend = &mirror.backend;
+    let start_idx = backend.next_host_index();
+    let Ok((target_uri, host_slot, host_in_flight)) =
+        backend.resolve_uri_with_slot(start_idx, 0, req_path, params, filtered_query, None)
+    else {
+        drop(permit);
+        return;
+    };
+
+    let has_body = !req_body.is_empty();
+    let method = backend
+        .method_override
+        .as_ref()
+        .unwrap_or(req_method)
+        .clone();
+    let out_body = if has_body {
+        UpstreamBody::full(req_body)
+    } else {
+        UpstreamBody::empty()
+    };
+    let mut upstream_req = Request::new(out_body);
+    *upstream_req.method_mut() = method;
+    *upstream_req.uri_mut() = target_uri;
+
+    let out_hdrs = upstream_req.headers_mut();
+    if !endpoint.input_headers.is_none() {
+        let conn_nominated = parse_connection_headers(req_headers);
+        for (name, value) in req_headers {
+            let lower = name.as_str();
+            if !is_hop_by_hop_header(lower)
+                && !is_forwarding_header(lower)
+                && !conn_nominated.iter().any(|h| h == name)
+                && endpoint.input_headers.allows(name)
+                && !backend.removes_request_header(name)
+            {
+                out_hdrs.append(name.clone(), value.clone());
+            }
+        }
+    }
+    if has_body {
+        if let Some(ct) = req_headers.get(CONTENT_TYPE) {
+            out_hdrs.insert(CONTENT_TYPE, ct.clone());
+        }
+    }
+    // RFC 9113 §8.2.2 / gRPC: preserve `TE: trailers` when every TE value is "trailers"
+    if (backend.http2_only || endpoint.input_headers.allows(&TE)) && req_headers.contains_key(TE) {
+        let only_trailers = req_headers.get_all(TE).iter().all(|v| {
+            v.to_str()
+                .is_ok_and(|s| s.trim().eq_ignore_ascii_case("trailers"))
+        });
+        if only_trailers {
+            out_hdrs.insert(TE, HeaderValue::from_static("trailers"));
+        }
+    }
+    // Always strip every configured JWT/introspection claim header before inserting verified values
+    if !out_hdrs.is_empty() {
+        for hdr_name in endpoint.claim_header_names() {
+            out_hdrs.remove(hdr_name);
+        }
+    }
+    for (k, v) in forwarding_headers {
+        out_hdrs.insert(k.clone(), v.clone());
+    }
+    for (k, v) in propagated_headers {
+        out_hdrs.insert(k.clone(), v.clone());
+    }
+    for (k, v) in &backend.extra_headers {
+        out_hdrs.insert(k.clone(), v.clone());
+    }
+    match &backend.host_override {
+        HostOverride::Fixed(hv) => {
+            out_hdrs.insert(HOST, hv.clone());
+        }
+        HostOverride::Preserve => {
+            if let Some(hv) = req_headers.get(HOST) {
+                out_hdrs.insert(HOST, hv.clone());
+            } else if let Some(auth) = req_authority {
+                if let Ok(hv) = HeaderValue::from_str(auth.as_str()) {
+                    out_hdrs.insert(HOST, hv);
+                }
+            }
+        }
+        HostOverride::Default => {}
+    }
+
+    let client = backend
+        .client
+        .as_deref()
+        .unwrap_or(if backend.http2_only {
+            &state.h2_client
+        } else {
+            &state.client
+        })
+        .clone();
+    let timeout = backend.timeout;
+    let mirror_backend = Arc::clone(&mirror.backend);
+
+    tokio::spawn(async move {
+        let _permit = permit;
+        let _in_flight = host_in_flight;
+        let cb_permit = if let Some(cb) = &mirror_backend.circuit_breaker {
+            match cb.acquire() {
+                Some(p) => Some(p),
+                None => return,
+            }
+        } else {
+            None
+        };
+        let res = tokio::time::timeout(timeout, async move {
+            let mut resp = client.request(upstream_req).await?;
+            let status = resp.status();
+            // Drain up to MAX_MIRROR_DRAIN_BYTES so HTTP/1.1 keep-alive connections are reused
+            let mut drained = 0usize;
+            while let Some(frame_res) = resp.body_mut().frame().await {
+                let Ok(frame) = frame_res else { break };
+                if let Some(data) = frame.data_ref() {
+                    drained = drained.saturating_add(data.len());
+                    if drained >= MAX_MIRROR_DRAIN_BYTES {
+                        break;
+                    }
+                }
+            }
+            Ok::<StatusCode, hyper_util::client::legacy::Error>(status)
+        })
+        .await;
+
+        let ok = matches!(res, Ok(Ok(st)) if !st.is_server_error());
+        if let Some(slot) = host_slot.as_deref() {
+            if let Some(pool) = &mirror_backend.health_pool {
+                pool.record_passive_outcome(slot, !ok);
+            }
+        }
+        if let Some(p) = cb_permit {
+            if ok {
+                p.record_success();
+            } else {
+                p.record_failure();
+            }
+        }
+    });
 }

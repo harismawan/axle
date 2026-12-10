@@ -20,6 +20,7 @@ use tracing::debug;
 
 pub enum PassthroughReqBody {
     Empty,
+    Buffered(Bytes),
     Stream(Incoming),
 }
 
@@ -146,9 +147,10 @@ pub async fn execute_passthrough(
     let is_ws = client_upgrade.is_some() && is_websocket_upgrade(req_headers);
     let method = backend.method_override.as_ref().unwrap_or(req_method);
 
-    let mut streamed_body = match req_body {
-        PassthroughReqBody::Empty => None,
-        PassthroughReqBody::Stream(incoming) => Some(incoming),
+    let (mut streamed_body, buffered_body) = match req_body {
+        PassthroughReqBody::Empty => (None, None),
+        PassthroughReqBody::Buffered(b) => (None, Some(b)),
+        PassthroughReqBody::Stream(incoming) => (Some(incoming), None),
     };
     let is_streamed = streamed_body.is_some();
     let body_err_kind = if is_streamed {
@@ -227,7 +229,10 @@ pub async fn execute_passthrough(
                 max_body_bytes,
                 Arc::clone(body_err_kind.as_ref().unwrap()),
             ),
-            None => UpstreamBody::empty(),
+            None => match &buffered_body {
+                Some(b) if !b.is_empty() => UpstreamBody::full(b.clone()),
+                _ => UpstreamBody::empty(),
+            },
         };
         let mut upstream_req = Request::new(out_body);
         *upstream_req.method_mut() = method.clone();
@@ -259,7 +264,7 @@ pub async fn execute_passthrough(
             }
         }
 
-        if is_streamed {
+        if is_streamed || buffered_body.as_ref().is_some_and(|b| !b.is_empty()) {
             if let Some(ct) = req_headers.get(CONTENT_TYPE) {
                 out_hdrs.insert(CONTENT_TYPE, ct.clone());
             }

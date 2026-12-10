@@ -86,7 +86,7 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build and push ${{ matrix.platform }} image by digest
+      - name: Build and push ${{ matrix.platform }} image (full) by digest
         id: build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
@@ -96,20 +96,45 @@ jobs:
           provenance: mode=max
           sbom: true
           build-args: |
+            ENABLE_K8S=true
             VERSION=${{ needs.verify-tag.outputs.version }}
             REVISION=${{ github.sha }}
             CREATED=${{ needs.verify-tag.outputs.created }}
           cache-from: type=gha,scope=release-${{ matrix.platform_id }}
           cache-to: type=gha,mode=max,scope=release-${{ matrix.platform_id }}
-      - name: Export digest
+      - name: Build and push ${{ matrix.platform }} image (standalone, no-k8s) by digest
+        id: build_standalone
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+          provenance: mode=max
+          sbom: true
+          build-args: |
+            ENABLE_K8S=false
+            VERSION=${{ needs.verify-tag.outputs.version }}
+            REVISION=${{ github.sha }}
+            CREATED=${{ needs.verify-tag.outputs.created }}
+          cache-from: type=gha,scope=release-${{ matrix.platform_id }}-standalone
+          cache-to: type=gha,mode=max,scope=release-${{ matrix.platform_id }}-standalone
+      - name: Export digests
         run: |
-          mkdir -p /tmp/digests
+          mkdir -p /tmp/digests-full /tmp/digests-standalone
           digest="${{ steps.build.outputs.digest }}"
-          touch "/tmp/digests/${digest#sha256:}"
+          touch "/tmp/digests-full/${digest#sha256:}"
+          digest_sa="${{ steps.build_standalone.outputs.digest }}"
+          touch "/tmp/digests-standalone/${digest_sa#sha256:}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: digests-${{ matrix.platform_id }}
-          path: /tmp/digests/*
+          name: digests-full-${{ matrix.platform_id }}
+          path: /tmp/digests-full/*
+          if-no-files-found: error
+          retention-days: 1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: digests-standalone-${{ matrix.platform_id }}
+          path: /tmp/digests-standalone/*
           if-no-files-found: error
           retention-days: 1
 
@@ -122,11 +147,17 @@ jobs:
       id-token: write
     outputs:
       image_digest: ${{ steps.merge.outputs.digest }}
+      standalone_image_digest: ${{ steps.merge_standalone.outputs.digest }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          path: /tmp/digests
-          pattern: digests-*
+          path: /tmp/digests-full
+          pattern: digests-full-*
+          merge-multiple: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: /tmp/digests-standalone
+          pattern: digests-standalone-*
           merge-multiple: true
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
@@ -134,7 +165,7 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Generate OCI tags
+      - name: Generate OCI tags (full)
         id: meta
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         with:
@@ -145,7 +176,18 @@ jobs:
             type=semver,pattern={{major}}
             type=sha,prefix=sha-
             type=raw,value=latest,enable=${{ needs.verify-tag.outputs.is_prerelease == 'false' }}
-      - name: Create and push multi-arch manifest list
+      - name: Generate OCI tags (standalone, no-k8s)
+        id: meta_standalone
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          tags: |
+            type=semver,pattern={{version}}-standalone
+            type=semver,pattern={{major}}.{{minor}}-standalone
+            type=semver,pattern={{major}}-standalone
+            type=sha,prefix=sha-,suffix=-standalone
+            type=raw,value=latest-standalone,enable=${{ needs.verify-tag.outputs.is_prerelease == 'false' }}
+      - name: Create and push multi-arch manifest list (full)
         id: merge
         env:
           TAGS_JSON: ${{ steps.meta.outputs.json }}
@@ -157,18 +199,39 @@ jobs:
           done < <(jq -r '.tags[]' <<< "$TAGS_JSON")
 
           digest_refs=()
-          for f in /tmp/digests/*; do
+          for f in /tmp/digests-full/*; do
             digest_refs+=("${IMAGE_NAME}@sha256:$(basename "$f")")
           done
 
           docker buildx imagetools create "${tag_args[@]}" "${digest_refs[@]}"
           index_digest="$(docker buildx imagetools inspect "${IMAGE_NAME}:${{ needs.verify-tag.outputs.version }}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
           echo "digest=${index_digest}" >> "$GITHUB_OUTPUT"
-          echo "Published multi-arch index: ${IMAGE_NAME}@${index_digest}"
+          echo "Published multi-arch index (full): ${IMAGE_NAME}@${index_digest}"
+      - name: Create and push multi-arch manifest list (standalone, no-k8s)
+        id: merge_standalone
+        env:
+          TAGS_JSON: ${{ steps.meta_standalone.outputs.json }}
+        run: |
+          set -euo pipefail
+          tag_args=()
+          while IFS= read -r tag; do
+            tag_args+=(-t "$tag")
+          done < <(jq -r '.tags[]' <<< "$TAGS_JSON")
+
+          digest_refs=()
+          for f in /tmp/digests-standalone/*; do
+            digest_refs+=("${IMAGE_NAME}@sha256:$(basename "$f")")
+          done
+
+          docker buildx imagetools create "${tag_args[@]}" "${digest_refs[@]}"
+          index_digest="$(docker buildx imagetools inspect "${IMAGE_NAME}:${{ needs.verify-tag.outputs.version }}-standalone" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          echo "digest=${index_digest}" >> "$GITHUB_OUTPUT"
+          echo "Published multi-arch index (standalone): ${IMAGE_NAME}@${index_digest}"
       - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
-      - name: Sign multi-arch image digest with Cosign (keyless)
+      - name: Sign multi-arch image digests with Cosign (keyless)
         run: |
           cosign sign --yes "${IMAGE_NAME}@${{ steps.merge.outputs.digest }}"
+          cosign sign --yes "${IMAGE_NAME}@${{ steps.merge_standalone.outputs.digest }}"
 
   build-binaries:
     needs: [verify-tag, ci]
@@ -220,7 +283,9 @@ jobs:
               apk add --no-cache musl-dev gcc linux-headers
               cargo build --release --locked --bin axle --target '$TARGET'
               cp '/target/$TARGET/release/axle' /dist/axle
-              chown $(id -u):$(id -g) /dist/axle
+              cargo build --release --locked --no-default-features --bin axle --target '$TARGET'
+              cp '/target/$TARGET/release/axle' /dist/axle-standalone
+              chown $(id -u):$(id -g) /dist/axle /dist/axle-standalone
             "
       - name: Install Rust toolchain (macOS)
         if: matrix.build_mode == 'native'
@@ -233,63 +298,82 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-bin-${{ matrix.target }}
-      - name: Build macOS release binary
+      - name: Build macOS release binaries (full & standalone)
         if: matrix.build_mode == 'native'
         env:
           TARGET: ${{ matrix.target }}
           MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
           set -euo pipefail
-          cargo build --release --locked --bin axle --target "$TARGET"
           mkdir -p dist
+          cargo build --release --locked --bin axle --target "$TARGET"
           cp "target/${TARGET}/release/axle" dist/axle
-      - name: Verify binary
+          cargo build --release --locked --no-default-features --bin axle --target "$TARGET"
+          cp "target/${TARGET}/release/axle" dist/axle-standalone
+      - name: Verify binaries (full & standalone)
         env:
           TARGET: ${{ matrix.target }}
           BUILD_MODE: ${{ matrix.build_mode }}
           CAN_RUN: ${{ matrix.can_run }}
         run: |
           set -euo pipefail
-          chmod 0755 dist/axle
+          chmod 0755 dist/axle dist/axle-standalone
           if [ "$CAN_RUN" = "true" ]; then
             ./dist/axle --version
-          fi
-          if [ "$BUILD_MODE" = "alpine-docker" ]; then
-            phdrs="$(readelf -l dist/axle)"
-            dyn="$(readelf -d dist/axle 2>&1 || true)"
-            if printf '%s\n' "$phdrs" | grep -q 'INTERP'; then
-              echo "ERROR: expected static musl binary without PT_INTERP:"
-              printf '%s\n' "$phdrs"
-              exit 1
-            fi
-            if printf '%s\n' "$dyn" | grep -q '(NEEDED)'; then
-              echo "ERROR: expected static musl binary without DT_NEEDED:"
-              printf '%s\n' "$dyn"
-              exit 1
-            fi
-          elif [ "$BUILD_MODE" = "native" ]; then
-            expected_arch="${TARGET%%-*}"
-            [ "$expected_arch" = "aarch64" ] && expected_arch="arm64"
-            actual_arch="$(lipo -archs dist/axle)"
-            if [ "$actual_arch" != "$expected_arch" ]; then
-              echo "ERROR: expected macOS arch '$expected_arch', got '$actual_arch'"
+            ./dist/axle help kube >/dev/null
+            ./dist/axle-standalone --version
+            if ./dist/axle-standalone help kube >/dev/null 2>&1; then
+              echo "ERROR: standalone binary unexpectedly exposed 'kube' subcommand"
               exit 1
             fi
           fi
-      - name: Package release archive
+          for bin in dist/axle dist/axle-standalone; do
+            if [ "$BUILD_MODE" = "alpine-docker" ]; then
+              phdrs="$(readelf -l "$bin")"
+              dyn="$(readelf -d "$bin" 2>&1 || true)"
+              if printf '%s\n' "$phdrs" | grep -q 'INTERP'; then
+                echo "ERROR: expected static musl binary ($bin) without PT_INTERP:"
+                printf '%s\n' "$phdrs"
+                exit 1
+              fi
+              if printf '%s\n' "$dyn" | grep -q '(NEEDED)'; then
+                echo "ERROR: expected static musl binary ($bin) without DT_NEEDED:"
+                printf '%s\n' "$dyn"
+                exit 1
+              fi
+            elif [ "$BUILD_MODE" = "native" ]; then
+              expected_arch="${TARGET%%-*}"
+              [ "$expected_arch" = "aarch64" ] && expected_arch="arm64"
+              actual_arch="$(lipo -archs "$bin")"
+              if [ "$actual_arch" != "$expected_arch" ]; then
+                echo "ERROR: expected macOS arch '$expected_arch' for $bin, got '$actual_arch'"
+                exit 1
+              fi
+            fi
+          done
+      - name: Package release archives (full & standalone)
         env:
           TAG: ${{ github.ref_name }}
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          STAGE="$(mktemp -d)"
-          trap 'rm -rf "$STAGE"' EXIT
-          cp dist/axle "$STAGE/axle"
-          cp LICENSE README.md "$STAGE/"
-          chmod 0755 "$STAGE/axle"
-          ARCHIVE="dist/axle-${TAG}-${TARGET}.tar.gz"
-          COPYFILE_DISABLE=1 tar -C "$STAGE" -czf "$ARCHIVE" axle LICENSE README.md
-          ls -lh "$ARCHIVE"
+          STAGE_FULL="$(mktemp -d)"
+          STAGE_SA="$(mktemp -d)"
+          trap 'rm -rf "$STAGE_FULL" "$STAGE_SA"' EXIT
+
+          cp dist/axle "$STAGE_FULL/axle"
+          cp LICENSE README.md "$STAGE_FULL/"
+          chmod 0755 "$STAGE_FULL/axle"
+          ARCHIVE_FULL="dist/axle-${TAG}-${TARGET}.tar.gz"
+          COPYFILE_DISABLE=1 tar -C "$STAGE_FULL" -czf "$ARCHIVE_FULL" axle LICENSE README.md
+
+          cp dist/axle-standalone "$STAGE_SA/axle"
+          cp LICENSE README.md "$STAGE_SA/"
+          chmod 0755 "$STAGE_SA/axle"
+          ARCHIVE_SA="dist/axle-${TAG}-${TARGET}-standalone.tar.gz"
+          COPYFILE_DISABLE=1 tar -C "$STAGE_SA" -czf "$ARCHIVE_SA" axle LICENSE README.md
+
+          ls -lh "$ARCHIVE_FULL" "$ARCHIVE_SA"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-binary-${{ matrix.target }}
@@ -321,6 +405,7 @@ jobs:
           VERSION: ${{ needs.verify-tag.outputs.version }}
           TAG: ${{ github.ref_name }}
           IMAGE_DIGEST: ${{ needs.merge-and-sign.outputs.image_digest }}
+          STANDALONE_IMAGE_DIGEST: ${{ needs.merge-and-sign.outputs.standalone_image_digest }}
         run: |
           python3 - <<'PY'
           import os, re, sys
@@ -329,6 +414,7 @@ jobs:
           tag = os.environ["TAG"]
           image = os.environ["IMAGE_NAME"]
           digest = os.environ["IMAGE_DIGEST"]
+          standalone_digest = os.environ["STANDALONE_IMAGE_DIGEST"]
           text = open("CHANGELOG.md", encoding="utf-8").read()
 
           m = re.search(
@@ -344,12 +430,16 @@ jobs:
               f"{notes}\n\n"
               f"### Quick Install\n\n"
               f"```sh\n"
-              f"curl -fsSL https://raw.githubusercontent.com/harismawan/axle/{tag}/install.sh | sh -s -- --version {tag}\n"
+              f"# Full binary (default, includes Kubernetes Ingress & Gateway API controller)\n"
+              f"curl -fsSL https://raw.githubusercontent.com/harismawan/axle/{tag}/install.sh | sh -s -- --version {tag}\n\n"
+              f"# Standalone binary (opt-out K8s control plane; smaller YAML-only gateway)\n"
+              f"curl -fsSL https://raw.githubusercontent.com/harismawan/axle/{tag}/install.sh | sh -s -- --version {tag} --no-k8s\n"
               f"```\n\n"
-              f"Prebuilt binaries (`linux/x86_64` static musl, `linux/arm64` static musl, `macos/arm64`, `macos/x86_64`) and `checksums.txt` are attached below.\n\n"
-              f"### Container Image\n\n"
-              f"- `{image}:{version}`\n"
-              f"- `{image}@{digest}` (multi-arch `linux/amd64`, `linux/arm64`; Cosign keyless signed, provenance & SBOM attested)\n"
+              f"Prebuilt binaries (`linux/x86_64` static musl, `linux/arm64` static musl, `macos/arm64`, `macos/x86_64` — both full and `-standalone` flavors) and `checksums.txt` are attached below.\n\n"
+              f"### Container Images\n\n"
+              f"- Full (with `axle kube`): `{image}:{version}` (`{image}@{digest}`)\n"
+              f"- Standalone (no-k8s): `{image}:{version}-standalone` (`{image}@{standalone_digest}`)\n"
+              f"- Multi-arch `linux/amd64`, `linux/arm64`; Cosign keyless signed, provenance & SBOM attested.\n"
           )
           with open("/tmp/release-notes.md", "w", encoding="utf-8") as f:
               f.write(body)

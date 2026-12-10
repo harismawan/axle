@@ -218,12 +218,17 @@ fn build_upstream_client_inner(cfg: &ServerConfig, http2_only: bool) -> Upstream
     let mut builder = Client::builder(TokioExecutor::new());
     apply_upstream_client_options(cfg, &mut http, &mut builder, http2_only);
 
-    let https = hyper_rustls::HttpsConnectorBuilder::new()
+    let https_builder = hyper_rustls::HttpsConnectorBuilder::new()
         .with_webpki_roots()
-        .https_or_http()
-        .enable_http1()
-        .enable_http2()
-        .wrap_connector(http);
+        .https_or_http();
+    let https = if http2_only {
+        https_builder.enable_http2().wrap_connector(http)
+    } else {
+        https_builder
+            .enable_http1()
+            .enable_http2()
+            .wrap_connector(http)
+    };
 
     builder.build(https)
 }
@@ -376,10 +381,14 @@ pub fn build_custom_upstream_client(
         connector_builder
     };
 
-    let https = connector_builder
-        .enable_http1()
-        .enable_http2()
-        .wrap_connector(http);
+    let https = if http2_only {
+        connector_builder.enable_http2().wrap_connector(http)
+    } else {
+        connector_builder
+            .enable_http1()
+            .enable_http2()
+            .wrap_connector(http)
+    };
 
     Ok(builder.build(https))
 }

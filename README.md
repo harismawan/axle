@@ -44,14 +44,21 @@ Pin a specific version or install system-wide:
 curl -fsSL https://raw.githubusercontent.com/harismawan/axle/v0.1.0/install.sh | sh -s -- --version v0.1.0
 # Or system-wide into /usr/local/bin:
 curl -fsSL https://raw.githubusercontent.com/harismawan/axle/v0.1.0/install.sh | sudo sh -s -- --version v0.1.0 --dir /usr/local/bin
+
+# Standalone opt-out flavor (smaller binary compiled without `axle kube` / K8s controller):
+curl -fsSL https://raw.githubusercontent.com/harismawan/axle/main/install.sh | sh -s -- --no-k8s
 ```
 
-Supported prebuilt targets: `x86_64-unknown-linux-musl` (static), `aarch64-unknown-linux-musl` (static), `aarch64-apple-darwin`, and `x86_64-apple-darwin`.
+Supported prebuilt targets (both full and `-standalone` flavors): `x86_64-unknown-linux-musl` (static), `aarch64-unknown-linux-musl` (static), `aarch64-apple-darwin`, and `x86_64-apple-darwin`. Container images are published to `ghcr.io/harismawan/axle:<version>` (full, with `axle kube`) and `ghcr.io/harismawan/axle:<version>-standalone` (no-k8s).
 
 ### From Source
 
 ```bash
+# Default (includes Kubernetes Ingress & Gateway API controller `axle kube`)
 cargo build --release
+
+# Standalone opt-out (YAML API gateway only, excludes `src/k8s/*`)
+cargo build --release --no-default-features
 ```
 
 ## Quick Start

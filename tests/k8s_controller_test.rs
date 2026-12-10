@@ -1166,7 +1166,7 @@ async fn k8s_gateway_dual_http_https_isolation_poison_pill_zero_ready_and_readin
                         {
                             "matches": [{
                                 "path": { "type": "PathPrefix", "value": "/hdr" },
-                                "headers": [{ "name": "X-Env", "value": "canary" }]
+                                "headers": [{ "type": "RegularExpression", "name": "X-Env", "value": "can.*" }]
                             }],
                             "backendRefs": [{ "name": "app-svc", "port": 80 }]
                         }
@@ -1314,4 +1314,453 @@ async fn k8s_gateway_dual_http_https_isolation_poison_pill_zero_ready_and_readin
     let _ = stop_tx.send(true);
     let _ = http_tx.send(());
     let _ = tls_tx.send(());
+}
+
+/// Lightweight mock HTTP/2 (h2c) upstream gRPC pod returning response body + HTTP/2 `grpc-status` trailer.
+async fn spawn_h2c_grpc_pod<F, Fut>(handler: F) -> SocketAddr
+where
+    F: Fn(Request<Incoming>) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = (Bytes, &'static str)> + Send + 'static,
+{
+    use futures_util::stream;
+    use http::header::{HeaderName, HeaderValue};
+    use hyper::server::conn::http2;
+    use hyper_util::rt::TokioExecutor;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handler = Arc::new(handler);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let h = Arc::clone(&handler);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req| {
+                    let h = Arc::clone(&h);
+                    async move {
+                        let (payload, grpc_status) = h(req).await;
+                        let mut trailers = http::HeaderMap::new();
+                        trailers.insert(
+                            HeaderName::from_static("grpc-status"),
+                            HeaderValue::from_static(grpc_status),
+                        );
+                        let frames: Vec<Result<Frame<Bytes>, Infallible>> =
+                            vec![Ok(Frame::data(payload)), Ok(Frame::trailers(trailers))];
+                        let body = StreamBody::new(stream::iter(frames));
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .body(body)
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn k8s_gateway_fase3_header_query_matching_request_mirror_and_grpcroute() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let pod_stable = spawn_pod(|req| async move {
+        let body_bytes = req.into_body().collect().await.unwrap().to_bytes();
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        Response::builder()
+            .status(200)
+            .body(Full::new(Bytes::from(format!("stable:{body_str}"))))
+            .unwrap()
+    })
+    .await;
+    let pod_canary_hdr = spawn_pod(|_req| async move {
+        Response::builder()
+            .status(200)
+            .body(Full::new(Bytes::from("canary-header")))
+            .unwrap()
+    })
+    .await;
+    let pod_canary_hq = spawn_pod(|_req| async move {
+        Response::builder()
+            .status(200)
+            .body(Full::new(Bytes::from("canary-header-and-query")))
+            .unwrap()
+    })
+    .await;
+
+    let mirror_hits = Arc::new(AtomicUsize::new(0));
+    let mirror_last_body = Arc::new(Mutex::new(String::new()));
+    let mh = Arc::clone(&mirror_hits);
+    let mb = Arc::clone(&mirror_last_body);
+    let pod_mirror = spawn_pod(move |req| {
+        let mh = Arc::clone(&mh);
+        let mb = Arc::clone(&mb);
+        async move {
+            let b = req.into_body().collect().await.unwrap().to_bytes();
+            *mb.lock() = String::from_utf8_lossy(&b).into_owned();
+            mh.fetch_add(1, Ordering::SeqCst);
+            // Mirror returns 500 to prove mirror failures NEVER affect primary 200 response!
+            Response::builder()
+                .status(500)
+                .body(Full::new(Bytes::from("mirror-error")))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let denied_mirror_hits = Arc::new(AtomicUsize::new(0));
+    let dmh = Arc::clone(&denied_mirror_hits);
+    let pod_denied_mirror = spawn_pod(move |_req| {
+        let dmh = Arc::clone(&dmh);
+        async move {
+            dmh.fetch_add(1, Ordering::SeqCst);
+            Response::builder()
+                .status(200)
+                .body(Full::new(Bytes::from("denied")))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let grpc_pod_exact = spawn_h2c_grpc_pod(|req| async move {
+        let p = req.uri().path().to_string();
+        (Bytes::from(format!("grpc-exact:{p}")), "0")
+    })
+    .await;
+    let grpc_pod_prefix = spawn_h2c_grpc_pod(|req| async move {
+        let p = req.uri().path().to_string();
+        (Bytes::from(format!("grpc-prefix:{p}")), "0")
+    })
+    .await;
+
+    let api = MockKubeApi::new();
+    api.set_list(
+        "/apis/gateway.networking.k8s.io/v1/gatewayclasses",
+        vec![json!({
+            "metadata": { "name": "axle", "generation": 1 },
+            "spec": { "controllerName": "axle.io/gateway-controller" }
+        })],
+        "1",
+    );
+    api.set_list(
+        "/apis/gateway.networking.k8s.io/v1/gateways",
+        vec![json!({
+            "metadata": { "name": "edge-gw", "namespace": "infra", "generation": 1 },
+            "spec": {
+                "gatewayClassName": "axle",
+                "listeners": [{
+                    "name": "http",
+                    "hostname": "*.example.com",
+                    "port": 8080,
+                    "protocol": "HTTP",
+                    "allowedRoutes": { "namespaces": { "from": "All" } }
+                }]
+            }
+        })],
+        "1",
+    );
+    api.set_list("/api/v1/secrets", vec![], "1");
+    api.set_list(
+        "/apis/gateway.networking.k8s.io/v1/referencegrants",
+        vec![],
+        "1",
+    );
+    api.set_list(
+        "/api/v1/services",
+        vec![
+            json!({ "metadata": { "name": "svc-stable", "namespace": "app" }, "spec": { "ports": [{ "port": 80 }] } }),
+            json!({ "metadata": { "name": "svc-canary-hdr", "namespace": "app" }, "spec": { "ports": [{ "port": 80 }] } }),
+            json!({ "metadata": { "name": "svc-canary-hq", "namespace": "app" }, "spec": { "ports": [{ "port": 80 }] } }),
+            json!({ "metadata": { "name": "svc-mirror", "namespace": "app" }, "spec": { "ports": [{ "port": 80 }] } }),
+            json!({ "metadata": { "name": "svc-mirror-denied", "namespace": "restricted" }, "spec": { "ports": [{ "port": 80 }] } }),
+            json!({ "metadata": { "name": "grpc-users", "namespace": "app" }, "spec": { "ports": [{ "port": 50051 }] } }),
+            json!({ "metadata": { "name": "grpc-orders", "namespace": "app" }, "spec": { "ports": [{ "port": 50051 }] } }),
+        ],
+        "1",
+    );
+    api.set_list(
+        "/apis/discovery.k8s.io/v1/endpointslices",
+        vec![
+            json!({ "metadata": { "name": "es-st", "namespace": "app", "labels": { "kubernetes.io/service-name": "svc-stable" } }, "endpoints": [{ "addresses": ["127.0.0.1"], "conditions": { "ready": true } }], "ports": [{ "port": pod_stable.port() }] }),
+            json!({ "metadata": { "name": "es-ch", "namespace": "app", "labels": { "kubernetes.io/service-name": "svc-canary-hdr" } }, "endpoints": [{ "addresses": ["127.0.0.1"], "conditions": { "ready": true } }], "ports": [{ "port": pod_canary_hdr.port() }] }),
+            json!({ "metadata": { "name": "es-hq", "namespace": "app", "labels": { "kubernetes.io/service-name": "svc-canary-hq" } }, "endpoints": [{ "addresses": ["127.0.0.1"], "conditions": { "ready": true } }], "ports": [{ "port": pod_canary_hq.port() }] }),
+            json!({ "metadata": { "name": "es-mi", "namespace": "app", "labels": { "kubernetes.io/service-name": "svc-mirror" } }, "endpoints": [{ "addresses": ["127.0.0.1"], "conditions": { "ready": true } }], "ports": [{ "port": pod_mirror.port() }] }),
+            json!({ "metadata": { "name": "es-md", "namespace": "restricted", "labels": { "kubernetes.io/service-name": "svc-mirror-denied" } }, "endpoints": [{ "addresses": ["127.0.0.1"], "conditions": { "ready": true } }], "ports": [{ "port": pod_denied_mirror.port() }] }),
+            json!({ "metadata": { "name": "es-gu", "namespace": "app", "labels": { "kubernetes.io/service-name": "grpc-users" } }, "endpoints": [{ "addresses": ["127.0.0.1"], "conditions": { "ready": true } }], "ports": [{ "port": grpc_pod_exact.port() }] }),
+            json!({ "metadata": { "name": "es-go", "namespace": "app", "labels": { "kubernetes.io/service-name": "grpc-orders" } }, "endpoints": [{ "addresses": ["127.0.0.1"], "conditions": { "ready": true } }], "ports": [{ "port": grpc_pod_prefix.port() }] }),
+        ],
+        "1",
+    );
+    api.set_list(
+        "/apis/gateway.networking.k8s.io/v1/httproutes",
+        vec![json!({
+            "metadata": { "name": "advanced-http", "namespace": "app", "generation": 1 },
+            "spec": {
+                "parentRefs": [{ "name": "edge-gw", "namespace": "infra", "sectionName": "http" }],
+                "hostnames": ["api.example.com"],
+                "rules": [
+                    // Default /items with 50% RequestMirror to svc-mirror
+                    {
+                        "matches": [{ "path": { "type": "PathPrefix", "value": "/items" } }],
+                        "filters": [{
+                            "type": "RequestMirror",
+                            "requestMirror": {
+                                "backendRef": { "name": "svc-mirror", "port": 80 },
+                                "percent": 50
+                            }
+                        }],
+                        "backendRefs": [{ "name": "svc-stable", "port": 80 }]
+                    },
+                    // Header-only canary match on SAME /items
+                    {
+                        "matches": [{
+                            "path": { "type": "PathPrefix", "value": "/items" },
+                            "headers": [{ "name": "X-Env", "value": "canary" }]
+                        }],
+                        "backendRefs": [{ "name": "svc-canary-hdr", "port": 80 }]
+                    },
+                    // Header + Query match on SAME /items (highest precedence!)
+                    {
+                        "matches": [{
+                            "path": { "type": "PathPrefix", "value": "/items" },
+                            "headers": [{ "name": "X-Env", "value": "canary" }],
+                            "queryParams": [{ "name": "version", "value": "v2" }]
+                        }],
+                        "backendRefs": [{ "name": "svc-canary-hq", "port": 80 }]
+                    },
+                    // Cross-namespace RequestMirror without ReferenceGrant must NOT leak traffic
+                    {
+                        "matches": [{ "path": { "type": "PathPrefix", "value": "/no-leak" } }],
+                        "filters": [{
+                            "type": "RequestMirror",
+                            "requestMirror": {
+                                "backendRef": { "name": "svc-mirror-denied", "namespace": "restricted", "port": 80 },
+                                "percent": 100
+                            }
+                        }],
+                        "backendRefs": [{ "name": "svc-stable", "port": 80 }]
+                    }
+                ]
+            }
+        })],
+        "1",
+    );
+    api.set_list(
+        "/apis/gateway.networking.k8s.io/v1/grpcroutes",
+        vec![json!({
+            "metadata": { "name": "app-grpc", "namespace": "app", "generation": 1 },
+            "spec": {
+                "parentRefs": [{ "name": "edge-gw", "namespace": "infra", "sectionName": "http" }],
+                "hostnames": ["grpc.example.com"],
+                "rules": [
+                    {
+                        "matches": [{
+                            "method": { "service": "pkg.Users", "method": "GetUser" }
+                        }],
+                        "backendRefs": [{ "name": "grpc-users", "port": 50051 }]
+                    },
+                    {
+                        "matches": [{
+                            "method": { "service": "pkg.Orders" }
+                        }],
+                        "backendRefs": [{ "name": "grpc-orders", "port": 50051 }]
+                    }
+                ]
+            }
+        })],
+        "1",
+    );
+
+    let api_url = Arc::clone(&api).start().await;
+    let kube_client = KubeClient::from_config(KubeClientConfig {
+        base_url: api_url,
+        ca_pem: None,
+        client_cert_pem: None,
+        client_key_pem: None,
+        insecure_skip_tls_verify: false,
+        bearer_token: None,
+        bearer_token_file: None,
+    })
+    .unwrap();
+
+    let cfg = KubeControllerConfig {
+        mode: KubeMode::Gateway,
+        leader_election: false,
+        reconcile_debounce: Duration::from_millis(20),
+        ..Default::default()
+    };
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let handles = spawn_kube_reconciler(kube_client, cfg, stop_rx);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = listener.local_addr().unwrap();
+    let (srv_tx, srv_rx) = oneshot::channel::<()>();
+    let sh = Arc::clone(&handles.state_holder);
+    tokio::spawn(async move {
+        let _ = serve_with_listener(listener, sh, None, async move {
+            let _ = srv_rx.await;
+        })
+        .await;
+    });
+
+    for _ in 0..80 {
+        if handles.state_holder.load().config.endpoints.len() >= 6
+            && api.status_patches().len() >= 4
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        handles.state_holder.load().config.endpoints.len() >= 6,
+        "expected HTTPRoute + GRPCRoute endpoints to reconcile"
+    );
+
+    let client = reqwest::Client::new();
+
+    // 1. Header + query precedence on /items
+    let r_hq = client
+        .get(format!("http://{gw_addr}/items/42?version=v2"))
+        .header("Host", "api.example.com")
+        .header("X-Env", "canary")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_hq.status(), 200);
+    assert_eq!(r_hq.text().await.unwrap(), "canary-header-and-query");
+
+    let r_h = client
+        .get(format!("http://{gw_addr}/items/42?version=v1"))
+        .header("Host", "api.example.com")
+        .header("X-Env", "canary")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_h.status(), 200);
+    assert_eq!(r_h.text().await.unwrap(), "canary-header");
+
+    // 2. RequestMirror (50% Bresenham sampling across 6 POST requests -> exactly 3 shadow hits + body mirrored, primary stays 200)
+    for i in 0..6 {
+        let resp = client
+            .post(format!("http://{gw_addr}/items"))
+            .header("Host", "api.example.com")
+            .body(format!("payload-{i}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.text().await.unwrap(), format!("stable:payload-{i}"));
+    }
+    for _ in 0..40 {
+        if mirror_hits.load(Ordering::SeqCst) >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        mirror_hits.load(Ordering::SeqCst),
+        3,
+        "50% RequestMirror over 6 requests must mirror exactly 3 times"
+    );
+    assert!(
+        mirror_last_body.lock().starts_with("payload-"),
+        "mirrored POST body must be forwarded to shadow pod"
+    );
+
+    // 3. Cross-namespace RequestMirror without ReferenceGrant must NOT send shadow traffic
+    let r_noleak = client
+        .get(format!("http://{gw_addr}/no-leak"))
+        .header("Host", "api.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_noleak.status(), 200);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        denied_mirror_hits.load(Ordering::SeqCst),
+        0,
+        "unpermitted cross-namespace mirror MUST NOT receive traffic"
+    );
+
+    // 4. GRPCRoute over real HTTP/2 (h2c) preserving HTTP/2 trailers (`grpc-status: 0`)
+    let tcp = TcpStream::connect(gw_addr).await.unwrap();
+    let (mut h2_sender, h2_conn) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        TokioIo::new(tcp),
+    )
+    .await
+    .unwrap();
+    tokio::spawn(async move {
+        let _ = h2_conn.await;
+    });
+
+    let grpc_req1 = Request::builder()
+        .method(Method::POST)
+        .uri("http://grpc.example.com/pkg.Users/GetUser")
+        .header("content-type", "application/grpc")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let grpc_resp1 = h2_sender.send_request(grpc_req1).await.unwrap();
+    assert_eq!(grpc_resp1.status(), 200);
+    let collected1 = grpc_resp1.into_body().collect().await.unwrap();
+    assert_eq!(
+        collected1.trailers().and_then(|t| t.get("grpc-status")),
+        Some(&http::HeaderValue::from_static("0"))
+    );
+    assert_eq!(
+        collected1.to_bytes(),
+        Bytes::from("grpc-exact:/pkg.Users/GetUser")
+    );
+
+    let grpc_req2 = Request::builder()
+        .method(Method::POST)
+        .uri("http://grpc.example.com/pkg.Orders/CreateOrder")
+        .header("content-type", "application/grpc")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let grpc_resp2 = h2_sender.send_request(grpc_req2).await.unwrap();
+    assert_eq!(grpc_resp2.status(), 200);
+    let collected2 = grpc_resp2.into_body().collect().await.unwrap();
+    assert_eq!(
+        collected2.trailers().and_then(|t| t.get("grpc-status")),
+        Some(&http::HeaderValue::from_static("0"))
+    );
+    assert_eq!(
+        collected2.to_bytes(),
+        Bytes::from("grpc-prefix:/pkg.Orders/CreateOrder")
+    );
+
+    // 5. Verify GRPCRoute.status & Gateway attachedRoutes == 2 (1 HTTPRoute + 1 GRPCRoute)
+    let patches = api.status_patches();
+    assert!(
+        patches.iter().any(|(p, b)| {
+            p == "/apis/gateway.networking.k8s.io/v1/namespaces/app/grpcroutes/app-grpc/status"
+                && b["status"]["parents"][0]["conditions"]
+                    .as_array()
+                    .is_some_and(|cs| {
+                        cs.iter()
+                            .any(|c| c["type"] == "Accepted" && c["status"] == "True")
+                    })
+        }),
+        "expected GRPCRoute Accepted status patch, got: {patches:?}"
+    );
+    assert!(
+        patches.iter().any(|(p, b)| {
+            p == "/apis/gateway.networking.k8s.io/v1/namespaces/infra/gateways/edge-gw/status"
+                && b["status"]["listeners"][0]["attachedRoutes"] == 2
+        }),
+        "expected Gateway attachedRoutes == 2 (HTTPRoute + GRPCRoute), got: {patches:?}"
+    );
+
+    let _ = stop_tx.send(true);
+    let _ = srv_tx.send(());
 }

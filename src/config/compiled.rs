@@ -1539,6 +1539,45 @@ fn apply_replace_prefix(req_path: &str, matched_prefix: &str, replacement: &str)
     }
 }
 
+/// Pre-compiled exact HTTP header matcher for route selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledHeaderMatch {
+    pub name: HeaderName,
+    pub value: HeaderValue,
+}
+
+/// Pre-compiled exact URL query parameter matcher for route selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledQueryParamMatch {
+    pub name: String,
+    pub value: String,
+}
+
+/// Pre-compiled fire-and-forget traffic mirroring target with deterministic fractional sampling.
+pub struct CompiledMirror {
+    pub backend: Arc<CompiledBackend>,
+    /// Fixed-point sampling rate in parts-per-million (`0..=1_000_000`, where `1_000_000` == `100%`).
+    ppm: u32,
+    counter: AtomicU64,
+}
+
+impl CompiledMirror {
+    /// Deterministic evenly-spaced Bresenham sampler: for `10%` (`100_000` ppm), mirrors
+    /// exactly 1 of every 10 requests with zero RNG overhead and full Gateway API Fraction precision.
+    #[inline]
+    pub fn should_mirror(&self) -> bool {
+        match self.ppm {
+            0 => false,
+            1_000_000 => true,
+            ppm => {
+                let n = self.counter.fetch_add(1, Ordering::Relaxed) as u128;
+                let ppm = ppm as u128;
+                ((n + 1) * ppm) / 1_000_000 > (n * ppm) / 1_000_000
+            }
+        }
+    }
+}
+
 pub struct CompiledEndpoint {
     /// Canonical sorted lowercase host/subdomain patterns (`[]` matches any host as default fallback).
     pub hosts: Vec<String>,
@@ -1551,6 +1590,10 @@ pub struct CompiledEndpoint {
     pub path_type: PathType,
     pub listener_protocol: Option<ListenerProtocol>,
     pub method: String,
+    /// Exact HTTP header matchers (sorted by header name for deterministic equality checks).
+    pub match_headers: Vec<CompiledHeaderMatch>,
+    /// Exact URL query parameter matchers (sorted by parameter name for deterministic equality checks).
+    pub match_query_params: Vec<CompiledQueryParamMatch>,
     /// Stable Prometheus label key (e.g. `"GET /v1/users"` or `"GET api.example.com/v1/users"`).
     pub metrics_key: String,
     pub timeout: Duration,
@@ -1572,6 +1615,7 @@ pub struct CompiledEndpoint {
     pub authorization: Option<CompiledAuthorization>,
     pub redirect: Option<CompiledRedirect>,
     pub static_status: Option<StatusCode>,
+    pub mirror: Option<Arc<CompiledMirror>>,
     pub backends: Vec<CompiledBackend>,
     pub metrics: Arc<EndpointMetrics>,
     catch_all_params: HashSet<String>,
@@ -2261,6 +2305,73 @@ impl CompiledEndpoint {
         hosts.dedup();
         let has_variable_host = hosts.len() > 1 || hosts.iter().any(|h| h.starts_with("*."));
 
+        let mut match_headers: Vec<CompiledHeaderMatch> =
+            Vec::with_capacity(cfg.match_headers.len());
+        for hm in &cfg.match_headers {
+            let name = HeaderName::from_bytes(hm.name.as_bytes()).map_err(|e| {
+                ConfigError::Compile(format!("invalid match_headers name '{}': {e}", hm.name))
+            })?;
+            let value = HeaderValue::from_str(&hm.value).map_err(|e| {
+                ConfigError::Compile(format!(
+                    "invalid match_headers value for '{}': {e}",
+                    hm.name
+                ))
+            })?;
+            match_headers.push(CompiledHeaderMatch { name, value });
+        }
+        match_headers.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+
+        let mut match_query_params: Vec<CompiledQueryParamMatch> =
+            Vec::with_capacity(cfg.match_query_params.len());
+        for qm in &cfg.match_query_params {
+            if qm.name.is_empty() {
+                return Err(ConfigError::Compile(
+                    "match_query_params name must not be empty".into(),
+                ));
+            }
+            match_query_params.push(CompiledQueryParamMatch {
+                name: qm.name.clone(),
+                value: qm.value.clone(),
+            });
+        }
+        match_query_params.sort_by(|a, b| a.name.cmp(&b.name));
+
+        // Hash predicate names/values into a collision-resistant 16-hex tag so sensitive header
+        // match values are never exposed on `/__metrics` and cannot collide on delimiter chars.
+        let pred_suffix = if match_headers.is_empty() && match_query_params.is_empty() {
+            String::new()
+        } else {
+            use sha2::{Digest, Sha256};
+            let mut hasher = Sha256::new();
+            hasher.update(b"H:");
+            hasher.update((match_headers.len() as u64).to_be_bytes());
+            for h in &match_headers {
+                let k = h.name.as_str().as_bytes();
+                let v = h.value.as_bytes();
+                hasher.update((k.len() as u64).to_be_bytes());
+                hasher.update(k);
+                hasher.update((v.len() as u64).to_be_bytes());
+                hasher.update(v);
+            }
+            hasher.update(b"Q:");
+            hasher.update((match_query_params.len() as u64).to_be_bytes());
+            for q in &match_query_params {
+                hasher.update((q.name.len() as u64).to_be_bytes());
+                hasher.update(q.name.as_bytes());
+                hasher.update((q.value.len() as u64).to_be_bytes());
+                hasher.update(q.value.as_bytes());
+            }
+            let digest = hasher.finalize();
+            let mut hex = String::with_capacity(24);
+            hex.push_str(" [pred:");
+            for b in &digest[..8] {
+                use std::fmt::Write as _;
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            hex.push(']');
+            hex
+        };
+
         let method = cfg.method.to_uppercase();
         let proto_prefix = match cfg.listener_protocol {
             Some(ListenerProtocol::Http) => "http:",
@@ -2272,16 +2383,16 @@ impl CompiledEndpoint {
         } else if cfg.path_type == PathType::Prefix {
             let norm = normalize_k8s_prefix(&cfg.path);
             let key = format!(
-                "{proto_prefix}{}",
+                "{proto_prefix}{}{pred_suffix}",
                 endpoint_metrics_key(&hosts, &method, PathType::Prefix, &norm)
             );
-            (format!("{proto_prefix}prefix:{norm}"), key)
+            (format!("{proto_prefix}prefix:{norm}{pred_suffix}"), key)
         } else {
             let key = format!(
-                "{proto_prefix}{}",
+                "{proto_prefix}{}{pred_suffix}",
                 endpoint_metrics_key(&hosts, &method, cfg.path_type, &cfg.path)
             );
-            (format!("{proto_prefix}{}", cfg.path), key)
+            (format!("{proto_prefix}{}{pred_suffix}", cfg.path), key)
         };
         let ep_id: EndpointId = (hosts.clone(), method.clone(), ep_id_path);
         let ep_timeout = cfg.timeout.unwrap_or(defaults.timeout);
@@ -2505,6 +2616,39 @@ impl CompiledEndpoint {
             )?);
         }
 
+        let mirror = match &cfg.mirror {
+            Some(m) => {
+                if !m.percentage.is_finite() || !(0.0..=100.0).contains(&m.percentage) {
+                    return Err(ConfigError::Compile(format!(
+                        "invalid mirror percentage {}",
+                        m.percentage
+                    )));
+                }
+                let ppm = ((m.percentage * 10_000.0).round() as i64).clamp(0, 1_000_000) as u32;
+                let backend = CompiledBackend::compile(
+                    &m.backend,
+                    ep_timeout,
+                    defaults.server,
+                    &ep_id,
+                    &metrics_key,
+                    usize::MAX,
+                    &merged_req_hdrs,
+                    &remove_request_headers,
+                    registry,
+                    prev_state,
+                    next_state,
+                    resets,
+                    defaults.cluster,
+                )?;
+                Some(Arc::new(CompiledMirror {
+                    backend: Arc::new(backend),
+                    ppm,
+                    counter: AtomicU64::new(0),
+                }))
+            }
+            None => None,
+        };
+
         let (cache, cluster_cache) = match cfg.cache_ttl {
             Some(ttl) => {
                 let swr = cfg
@@ -2593,6 +2737,8 @@ impl CompiledEndpoint {
             path_type: cfg.path_type,
             listener_protocol: cfg.listener_protocol,
             method,
+            match_headers,
+            match_query_params,
             metrics_key,
             timeout: ep_timeout,
             max_body_bytes,
@@ -2613,6 +2759,7 @@ impl CompiledEndpoint {
             authorization,
             redirect,
             static_status,
+            mirror,
             backends,
             metrics,
             catch_all_params,
@@ -2894,6 +3041,8 @@ impl CompiledGateway {
                     path_type: PathType::Prefix,
                     listener_protocol: None,
                     method: "ANY".to_string(),
+                    match_headers: Vec::new(),
+                    match_query_params: Vec::new(),
                     timeout: None,
                     max_body_bytes: None,
                     access_log: None,
@@ -2915,6 +3064,7 @@ impl CompiledGateway {
                     authorization: None,
                     redirect: None,
                     static_status: None,
+                    mirror: None,
                     backends: vec![backend_cfg.clone()],
                 };
                 Some(Arc::new(CompiledEndpoint::compile(

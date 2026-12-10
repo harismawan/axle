@@ -3,10 +3,13 @@
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/harismawan/axle/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/harismawan/axle/main/install.sh | sh -s -- --no-k8s
 #   curl -fsSL https://raw.githubusercontent.com/harismawan/axle/main/install.sh | sudo sh -s -- --version v0.1.0 --dir /usr/local/bin
 #
 # Environment variables:
 #   AXLE_VERSION      Version tag to install (default: latest; accepts 0.1.0 or v0.1.0)
+#   AXLE_FLAVOR       Binary flavor: 'full' (default, includes `axle kube`) or 'standalone' (opt-out K8s)
+#   AXLE_NO_K8S       Set to '1' or 'true' to install the standalone binary (shorthand for AXLE_FLAVOR=standalone)
 #   AXLE_INSTALL_DIR  Target directory (default: /usr/local/bin for root, else $XDG_BIN_HOME or $HOME/.local/bin)
 #   AXLE_REPO         GitHub repository (default: harismawan/axle)
 #   AXLE_BASE_URL     Override release base URL (default: https://github.com/$AXLE_REPO)
@@ -15,6 +18,9 @@ set -eu
 
 REPO="${AXLE_REPO:-harismawan/axle}"
 VERSION="${AXLE_VERSION:-latest}"
+FLAVOR="${AXLE_FLAVOR:-}"
+FLAVOR_CLI="0"
+NO_K8S="${AXLE_NO_K8S:-}"
 INSTALL_DIR="${AXLE_INSTALL_DIR:-}"
 BASE_URL="${AXLE_BASE_URL:-}"
 TMP_DIR=""
@@ -30,11 +36,14 @@ Usage:
 Options:
   -v, --version <VERSION>  Version to install (default: latest; e.g. v0.1.0 or 0.1.0)
   -d, --dir <DIR>          Installation directory (default: ~/.local/bin, or /usr/local/bin as root)
+      --no-k8s             Install standalone binary compiled without Kubernetes controller (`--no-default-features`)
+      --standalone         Alias for --no-k8s
+      --flavor <FLAVOR>    Binary flavor: 'full' (default) or 'standalone'
       --repo <OWNER/REPO>  GitHub repository (default: harismawan/axle)
   -h, --help               Print this help message
 
 Environment variables:
-  AXLE_VERSION, AXLE_INSTALL_DIR, AXLE_REPO, AXLE_BASE_URL
+  AXLE_VERSION, AXLE_FLAVOR, AXLE_NO_K8S, AXLE_INSTALL_DIR, AXLE_REPO, AXLE_BASE_URL
 EOF
 }
 
@@ -105,11 +114,59 @@ while [ "$#" -gt 0 ]; do
             [ -n "$REPO" ] || err "empty value for --repo"
             shift
             ;;
+        --no-k8s|--standalone)
+            FLAVOR="standalone"
+            FLAVOR_CLI="1"
+            shift
+            ;;
+        --flavor)
+            [ "$#" -ge 2 ] || err "missing value for $1"
+            [ -n "$2" ] || err "empty value for $1"
+            FLAVOR="$2"
+            FLAVOR_CLI="1"
+            shift 2
+            ;;
+        --flavor=*)
+            FLAVOR="${1#--flavor=}"
+            [ -n "$FLAVOR" ] || err "empty value for --flavor"
+            FLAVOR_CLI="1"
+            shift
+            ;;
         *)
             err "unknown option: $1 (try --help)"
             ;;
     esac
 done
+
+# Resolve and validate binary flavor (`full` default, or `standalone` opt-out without K8s)
+if [ "$FLAVOR_CLI" = "0" ] && [ -n "$NO_K8S" ]; then
+    case "$NO_K8S" in
+        1|true|TRUE|yes|YES)
+            no_k8s_flavor="standalone"
+            ;;
+        0|false|FALSE|no|NO)
+            no_k8s_flavor="full"
+            ;;
+        *)
+            err "invalid AXLE_NO_K8S value: '$NO_K8S' (expected 1/0 or true/false)"
+            ;;
+    esac
+    if [ -n "$FLAVOR" ] && [ "$FLAVOR" != "$no_k8s_flavor" ]; then
+        err "conflicting AXLE_FLAVOR='$FLAVOR' and AXLE_NO_K8S='$NO_K8S' environment variables"
+    fi
+    FLAVOR="$no_k8s_flavor"
+fi
+if [ -z "$FLAVOR" ]; then
+    FLAVOR="full"
+fi
+
+case "$FLAVOR" in
+    full|standalone)
+        ;;
+    *)
+        err "invalid flavor: '$FLAVOR' (supported: full, standalone)"
+        ;;
+esac
 
 # Validate repository name (must be owner/name with no traversal or extra slashes)
 case "$REPO" in
@@ -176,9 +233,11 @@ if command -v curl >/dev/null 2>&1; then
     DOWNLOADER="curl"
 elif command -v wget >/dev/null 2>&1; then
     DOWNLOADER="wget"
-    if wget --help 2>&1 | grep -q -- '--https-only'; then
-        WGET_IS_GNU="1"
-    fi
+    case "$(wget --help 2>&1 || true)" in
+        *--https-only*)
+            WGET_IS_GNU="1"
+            ;;
+    esac
 else
     err "either 'curl' or 'wget' is required to download Axle"
 fi
@@ -375,7 +434,13 @@ if [ ! -w "$INSTALL_DIR" ]; then
 fi
 
 TARGET="$(detect_target)"
-ARCHIVE="axle-${TAG}-${TARGET}.tar.gz"
+if [ "$FLAVOR" = "standalone" ]; then
+    ARCHIVE="axle-${TAG}-${TARGET}-standalone.tar.gz"
+    FLAVOR_DESC="standalone, no-k8s"
+else
+    ARCHIVE="axle-${TAG}-${TARGET}.tar.gz"
+    FLAVOR_DESC="full"
+fi
 DOWNLOAD_BASE="${BASE_URL}/releases/download/${TAG}"
 ARCHIVE_URL="${DOWNLOAD_BASE}/${ARCHIVE}"
 CHECKSUMS_URL="${DOWNLOAD_BASE}/checksums.txt"
@@ -383,7 +448,7 @@ CHECKSUMS_URL="${DOWNLOAD_BASE}/checksums.txt"
 tmp_base="${TMPDIR:-/tmp}"
 TMP_DIR="$(mktemp -d "${tmp_base%/}/axle.XXXXXXXXXX")"
 
-say "==> Downloading ${ARCHIVE} (${TAG} / ${TARGET})..."
+say "==> Downloading ${ARCHIVE} (${TAG} / ${TARGET} / ${FLAVOR_DESC})..."
 download_file "$ARCHIVE_URL" "${TMP_DIR}/${ARCHIVE}" \
     || err "failed to download ${ARCHIVE_URL}"
 
