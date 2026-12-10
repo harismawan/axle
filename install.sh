@@ -3,7 +3,7 @@
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/harismawan/axle/main/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/harismawan/axle/main/install.sh | sh -s -- --version v0.1.0 --dir /usr/local/bin
+#   curl -fsSL https://raw.githubusercontent.com/harismawan/axle/main/install.sh | sudo sh -s -- --version v0.1.0 --dir /usr/local/bin
 #
 # Environment variables:
 #   AXLE_VERSION      Version tag to install (default: latest; accepts 0.1.0 or v0.1.0)
@@ -48,14 +48,16 @@ err() {
 }
 
 cleanup() {
-    if [ -n "$TMP_BIN" ] && [ -e "$TMP_BIN" ]; then
-        rm -f "$TMP_BIN" 2>/dev/null || true
+    if [ -n "$TMP_BIN" ]; then
+        rm -f -- "$TMP_BIN" 2>/dev/null || true
     fi
     if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
-        rm -rf "$TMP_DIR" 2>/dev/null || true
+        rm -rf -- "$TMP_DIR" 2>/dev/null || true
     fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 need_cmd() {
     if ! command -v "$1" >/dev/null 2>&1; then
@@ -72,29 +74,35 @@ while [ "$#" -gt 0 ]; do
             ;;
         -v|--version)
             [ "$#" -ge 2 ] || err "missing value for $1"
+            [ -n "$2" ] || err "empty value for $1"
             VERSION="$2"
             shift 2
             ;;
         --version=*)
             VERSION="${1#--version=}"
+            [ -n "$VERSION" ] || err "empty value for --version"
             shift
             ;;
         -d|--dir)
             [ "$#" -ge 2 ] || err "missing value for $1"
+            [ -n "$2" ] || err "empty value for $1"
             INSTALL_DIR="$2"
             shift 2
             ;;
         --dir=*)
             INSTALL_DIR="${1#--dir=}"
+            [ -n "$INSTALL_DIR" ] || err "empty value for --dir"
             shift
             ;;
         --repo)
             [ "$#" -ge 2 ] || err "missing value for $1"
+            [ -n "$2" ] || err "empty value for $1"
             REPO="$2"
             shift 2
             ;;
         --repo=*)
             REPO="${1#--repo=}"
+            [ -n "$REPO" ] || err "empty value for --repo"
             shift
             ;;
         *)
@@ -103,10 +111,26 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-# Validate repository name
+# Validate repository name (must be owner/name with no traversal or extra slashes)
 case "$REPO" in
     *[!A-Za-z0-9._/-]*|"")
         err "invalid repository name: '$REPO'"
+        ;;
+    */*/*|/*|*/)
+        err "invalid repository name: '$REPO' (expected owner/repo)"
+        ;;
+    */*)
+        repo_owner="${REPO%%/*}"
+        repo_name="${REPO#*/}"
+        case "$repo_owner" in
+            ""|"."|"..") err "invalid repository owner in '$REPO'" ;;
+        esac
+        case "$repo_name" in
+            ""|"."|"..") err "invalid repository name in '$REPO'" ;;
+        esac
+        ;;
+    *)
+        err "invalid repository name: '$REPO' (expected owner/repo)"
         ;;
 esac
 
@@ -114,6 +138,19 @@ if [ -z "$BASE_URL" ]; then
     BASE_URL="https://github.com/${REPO}"
 fi
 BASE_URL="${BASE_URL%/}"
+
+case "$BASE_URL" in
+    https://*|http://*)
+        case "$BASE_URL" in
+            *[[:space:]]*)
+                err "invalid AXLE_BASE_URL: must not contain whitespace"
+                ;;
+        esac
+        ;;
+    *)
+        err "invalid AXLE_BASE_URL: '$BASE_URL' (must start with https:// or http://)"
+        ;;
+esac
 
 if [ -z "$INSTALL_DIR" ]; then
     if [ "$(id -u)" -eq 0 ]; then
@@ -127,12 +164,21 @@ if [ -z "$INSTALL_DIR" ]; then
     fi
 fi
 
+# Strip trailing slash unless installing to root "/"
+if [ "$INSTALL_DIR" != "/" ]; then
+    INSTALL_DIR="${INSTALL_DIR%/}"
+fi
+
 # Detect downloader (curl preferred, wget fallback)
 DOWNLOADER=""
+WGET_IS_GNU="0"
 if command -v curl >/dev/null 2>&1; then
     DOWNLOADER="curl"
 elif command -v wget >/dev/null 2>&1; then
     DOWNLOADER="wget"
+    if wget --help 2>&1 | grep -q -- '--https-only'; then
+        WGET_IS_GNU="1"
+    fi
 else
     err "either 'curl' or 'wget' is required to download Axle"
 fi
@@ -140,6 +186,8 @@ fi
 need_cmd tar
 need_cmd mktemp
 need_cmd uname
+need_cmd awk
+need_cmd tr
 
 download_file() {
     url="$1"
@@ -147,14 +195,24 @@ download_file() {
     if [ "$DOWNLOADER" = "curl" ]; then
         case "$url" in
             https://*)
-                curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 1 -o "$dest" "$url"
+                curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 --retry 3 --retry-delay 1 -o "$dest" -- "$url"
                 ;;
             *)
-                curl -fsSL --retry 3 --retry-delay 1 -o "$dest" "$url"
+                curl -fsSL --proto '=http,https' --connect-timeout 15 --max-time 300 --retry 3 --retry-delay 1 -o "$dest" -- "$url"
+                ;;
+        esac
+    elif [ "$WGET_IS_GNU" = "1" ]; then
+        case "$url" in
+            https://*)
+                wget -q --https-only --secure-protocol=TLSv1_2 --timeout=30 --tries=3 -O "$dest" -- "$url"
+                ;;
+            *)
+                wget -q --timeout=30 --tries=3 -O "$dest" -- "$url"
                 ;;
         esac
     else
-        wget -qO "$dest" "$url"
+        # BusyBox wget fallback (SHA-256 verification below protects archive integrity)
+        wget -q -T 30 -O "$dest" "$url"
     fi
 }
 
@@ -163,19 +221,49 @@ resolve_latest_tag() {
     if [ "$DOWNLOADER" = "curl" ]; then
         case "$latest_url" in
             https://*)
-                eff_url="$(curl -fsSLI --proto '=https' --tlsv1.2 -o /dev/null -w '%{url_effective}' "$latest_url")"
+                eff_url="$(curl -fsSLI --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 30 --retry 3 --retry-delay 1 -o /dev/null -w '%{url_effective}' -- "$latest_url")" \
+                    || err "failed to resolve latest release from ${latest_url}"
                 ;;
             *)
-                eff_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$latest_url")"
+                eff_url="$(curl -fsSLI --proto '=http,https' --connect-timeout 15 --max-time 30 --retry 3 --retry-delay 1 -o /dev/null -w '%{url_effective}' -- "$latest_url")" \
+                    || err "failed to resolve latest release from ${latest_url}"
                 ;;
         esac
     else
-        eff_url="$(wget --spider --max-redirect=5 -S "$latest_url" 2>&1 | awk '/^[[:space:]]*[Ll]ocation:/ {loc=$2} END {print loc}' | tr -d '\r')"
+        if [ "$WGET_IS_GNU" = "1" ]; then
+            case "$latest_url" in
+                https://*)
+                    wget_out="$(wget --spider --https-only --secure-protocol=TLSv1_2 --timeout=30 --tries=3 --max-redirect=5 -S -- "$latest_url" 2>&1)" \
+                        || err "failed to resolve latest release from ${latest_url}"
+                    ;;
+                *)
+                    wget_out="$(wget --spider --timeout=30 --tries=3 --max-redirect=5 -S -- "$latest_url" 2>&1)" \
+                        || err "failed to resolve latest release from ${latest_url}"
+                    ;;
+            esac
+        else
+            wget_out="$(wget --spider -T 30 -S "$latest_url" 2>&1)" \
+                || err "failed to resolve latest release from ${latest_url}"
+        fi
+        eff_url="$(printf '%s\n' "$wget_out" | awk '
+            {
+                sub(/\r$/, "")
+                if (tolower($1) == "location:") {
+                    loc = $2
+                }
+            }
+            END { print loc }
+        ')"
     fi
 
-    tag="${eff_url##*/}"
+    # Strip query string, fragment, and trailing slash
+    eff_url="${eff_url%%\?*}"
+    eff_url="${eff_url%%#*}"
+    eff_url="${eff_url%/}"
+
     case "$eff_url" in
         */releases/tag/*)
+            tag="${eff_url##*/releases/tag/}"
             ;;
         *)
             err "no published GitHub release found at ${latest_url} (specify a tag with --version if using a prerelease)"
@@ -204,9 +292,17 @@ detect_target() {
             ;;
         Darwin)
             # Prefer native Apple Silicon binary when running under Rosetta 2
-            if [ "$arch" = "x86_64" ] && command -v sysctl >/dev/null 2>&1; then
-                if [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || printf '0')" = "1" ]; then
-                    arch="arm64"
+            if [ "$arch" = "x86_64" ]; then
+                sysctl_bin=""
+                if command -v sysctl >/dev/null 2>&1; then
+                    sysctl_bin="sysctl"
+                elif [ -x /usr/sbin/sysctl ]; then
+                    sysctl_bin="/usr/sbin/sysctl"
+                fi
+                if [ -n "$sysctl_bin" ]; then
+                    if [ "$("$sysctl_bin" -n sysctl.proc_translated 2>/dev/null || printf '0')" = "1" ]; then
+                        arch="arm64"
+                    fi
                 fi
             fi
             case "$arch" in
@@ -240,6 +336,15 @@ sha256_file() {
     fi
 }
 
+is_sha256_hex() {
+    val="$1"
+    [ "${#val}" -eq 64 ] || return 1
+    case "$val" in
+        *[!0-9a-f]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
 # Resolve and validate version tag
 if [ "$VERSION" = "latest" ]; then
     say "==> Resolving latest Axle release from ${BASE_URL}..."
@@ -252,10 +357,22 @@ else
 fi
 
 case "$TAG" in
-    *[!A-Za-z0-9._-]*|"v"|"")
+    *[!A-Za-z0-9._-]*|*..*|""|"v")
         err "invalid release tag: '$TAG'"
         ;;
+    v[0-9]*)
+        ;;
+    *)
+        err "invalid release tag: '$TAG' (expected semver tag like v0.1.0)"
+        ;;
 esac
+
+# Validate install directory before downloading
+mkdir -p -- "$INSTALL_DIR" 2>/dev/null \
+    || err "cannot create install directory '${INSTALL_DIR}' (re-run with sudo or specify --dir ~/.local/bin)"
+if [ ! -w "$INSTALL_DIR" ]; then
+    err "install directory '${INSTALL_DIR}' is not writable (re-run with sudo or specify --dir ~/.local/bin)"
+fi
 
 TARGET="$(detect_target)"
 ARCHIVE="axle-${TAG}-${TARGET}.tar.gz"
@@ -263,7 +380,8 @@ DOWNLOAD_BASE="${BASE_URL}/releases/download/${TAG}"
 ARCHIVE_URL="${DOWNLOAD_BASE}/${ARCHIVE}"
 CHECKSUMS_URL="${DOWNLOAD_BASE}/checksums.txt"
 
-TMP_DIR="$(mktemp -d)"
+tmp_base="${TMPDIR:-/tmp}"
+TMP_DIR="$(mktemp -d "${tmp_base%/}/axle.XXXXXXXXXX")"
 
 say "==> Downloading ${ARCHIVE} (${TAG} / ${TARGET})..."
 download_file "$ARCHIVE_URL" "${TMP_DIR}/${ARCHIVE}" \
@@ -273,39 +391,54 @@ say "==> Downloading and verifying SHA-256 checksum..."
 download_file "$CHECKSUMS_URL" "${TMP_DIR}/checksums.txt" \
     || err "failed to download ${CHECKSUMS_URL}"
 
-EXPECTED_SHA="$(awk -v file="$ARCHIVE" '
+CHECKSUM_RES="$(awk -v file="$ARCHIVE" '
     {
+        sub(/\r$/, "")
+        if (NF != 2) next
         name = $2
         sub(/^\*/, "", name)
         if (name == file) {
-            print tolower($1)
-            exit
+            count++
+            hash = tolower($1)
+        }
+    }
+    END {
+        if (count == 1) {
+            print hash
+        } else if (count > 1) {
+            print "DUPLICATE"
         }
     }
 ' "${TMP_DIR}/checksums.txt")"
 
-if [ -z "$EXPECTED_SHA" ]; then
-    err "checksum entry for '${ARCHIVE}' not found in checksums.txt"
+if [ "$CHECKSUM_RES" = "DUPLICATE" ]; then
+    err "multiple conflicting checksum entries for '${ARCHIVE}' in checksums.txt"
 fi
+if [ -z "$CHECKSUM_RES" ] || ! is_sha256_hex "$CHECKSUM_RES"; then
+    err "valid SHA-256 checksum entry for '${ARCHIVE}' not found in checksums.txt"
+fi
+EXPECTED_SHA="$CHECKSUM_RES"
 
 ACTUAL_SHA="$(sha256_file "${TMP_DIR}/${ARCHIVE}" | tr '[:upper:]' '[:lower:]')"
+if ! is_sha256_hex "$ACTUAL_SHA"; then
+    err "failed to compute valid SHA-256 checksum for ${ARCHIVE}"
+fi
 if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
     err "SHA-256 mismatch for ${ARCHIVE}: expected ${EXPECTED_SHA}, got ${ACTUAL_SHA}"
 fi
 say "    Checksum verified (${ACTUAL_SHA})"
 
-mkdir -p "${TMP_DIR}/extract"
-tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}/extract"
+mkdir -p -- "${TMP_DIR}/extract"
+tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}/extract" axle
 
-if [ ! -f "${TMP_DIR}/extract/axle" ]; then
-    err "archive ${ARCHIVE} did not contain expected 'axle' binary"
+if [ -L "${TMP_DIR}/extract/axle" ] || [ ! -f "${TMP_DIR}/extract/axle" ]; then
+    err "archive ${ARCHIVE} did not contain expected regular 'axle' binary"
 fi
 
-mkdir -p "$INSTALL_DIR"
-TMP_BIN="${INSTALL_DIR}/.axle.tmp.$$"
-cp "${TMP_DIR}/extract/axle" "$TMP_BIN"
-chmod 0755 "$TMP_BIN"
-mv -f "$TMP_BIN" "${INSTALL_DIR}/axle"
+TMP_BIN="$(mktemp "${INSTALL_DIR}/.axle.tmp.XXXXXXXXXX")"
+cat < "${TMP_DIR}/extract/axle" > "$TMP_BIN"
+chmod 0755 -- "$TMP_BIN"
+mv -f -- "$TMP_BIN" "${INSTALL_DIR}/axle"
 TMP_BIN=""
 
 INSTALLED_VER="$("${INSTALL_DIR}/axle" --version 2>/dev/null || true)"

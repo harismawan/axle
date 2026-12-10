@@ -41,42 +41,91 @@ jobs:
         run: |
           set -euo pipefail
           sh -n install.sh
+          shellcheck -s sh install.sh
           ./install.sh --help >/dev/null
           TMP_TEST="$(mktemp -d)"
-          trap 'rm -rf "$TMP_TEST"' EXIT
-          mkdir -p "$TMP_TEST/srv/releases/download/v0.1.0" "$TMP_TEST/bin" "$TMP_TEST/stage"
+          SRV_PID=""
+          cleanup() {
+            if [ -n "$SRV_PID" ]; then
+              kill "$SRV_PID" 2>/dev/null || true
+              wait "$SRV_PID" 2>/dev/null || true
+            fi
+            rm -rf "$TMP_TEST"
+          }
+          trap cleanup EXIT
+          mkdir -p "$TMP_TEST/srv/releases/download/v0.1.0" "$TMP_TEST/bin-curl" "$TMP_TEST/bin-wget" "$TMP_TEST/stage"
           cp target/release/axle "$TMP_TEST/stage/axle"
           cp LICENSE README.md "$TMP_TEST/stage/"
           ARCHIVE="axle-v0.1.0-x86_64-unknown-linux-musl.tar.gz"
           tar -C "$TMP_TEST/stage" -czf "$TMP_TEST/srv/releases/download/v0.1.0/$ARCHIVE" axle LICENSE README.md
           (cd "$TMP_TEST/srv/releases/download/v0.1.0" && sha256sum "$ARCHIVE" > checksums.txt)
-          python3 - "$TMP_TEST/srv" <<'PY' &
+          python3 - "$TMP_TEST/srv" "$TMP_TEST/port" <<'PY' &
           import http.server, os, socketserver, sys
           os.chdir(sys.argv[1])
+          port_file = sys.argv[2]
           class H(http.server.SimpleHTTPRequestHandler):
-              def do_HEAD(self):
+              def _handle_release_redirect(self):
                   if self.path == "/releases/latest":
                       self.send_response(302)
                       self.send_header("Location", "/releases/tag/v0.1.0")
                       self.end_headers()
-                  elif self.path == "/releases/tag/v0.1.0":
+                      return True
+                  if self.path == "/releases/tag/v0.1.0":
                       self.send_response(200)
                       self.end_headers()
-                  else:
+                      return True
+                  return False
+              def do_HEAD(self):
+                  if not self._handle_release_redirect():
                       super().do_HEAD()
+              def do_GET(self):
+                  if not self._handle_release_redirect():
+                      super().do_GET()
               def log_message(self, *args): pass
           socketserver.TCPServer.allow_reuse_address = True
-          with socketserver.TCPServer(("127.0.0.1", 18765), H) as httpd:
+          with socketserver.TCPServer(("127.0.0.1", 0), H) as httpd:
+              with open(port_file, "w", encoding="utf-8") as f:
+                  f.write(str(httpd.server_address[1]))
               httpd.serve_forever()
           PY
           SRV_PID=$!
-          trap 'kill "$SRV_PID" 2>/dev/null || true; rm -rf "$TMP_TEST"' EXIT
-          for _ in $(seq 1 30); do
-            curl -sfI http://127.0.0.1:18765/releases/latest >/dev/null 2>&1 && break
+          READY=0
+          for _ in $(seq 1 50); do
+            if ! kill -0 "$SRV_PID" 2>/dev/null; then
+              echo "ERROR: mock release server exited unexpectedly"
+              exit 1
+            fi
+            if [ -s "$TMP_TEST/port" ]; then
+              PORT="$(cat "$TMP_TEST/port")"
+              if curl -sfI "http://127.0.0.1:${PORT}/releases/latest" >/dev/null 2>&1; then
+                READY=1
+                break
+              fi
+            fi
             sleep 0.1
           done
-          AXLE_BASE_URL="http://127.0.0.1:18765" ./install.sh --dir "$TMP_TEST/bin"
-          "$TMP_TEST/bin/axle" --version
+          if [ "$READY" -ne 1 ]; then
+            echo "ERROR: mock release server did not become ready"
+            exit 1
+          fi
+          # 1. Test curl path (latest + explicit version)
+          AXLE_BASE_URL="http://127.0.0.1:${PORT}" ./install.sh --dir "$TMP_TEST/bin-curl"
+          "$TMP_TEST/bin-curl/axle" --version
+          # 2. Test wget fallback path (hide curl from PATH)
+          NO_CURL_BIN="$TMP_TEST/no-curl-bin"
+          mkdir -p "$NO_CURL_BIN"
+          for tool in sh awk tr tar gzip mktemp uname id mkdir cp cat chmod mv rm grep wget sha256sum; do
+            tool_path="$(command -v "$tool")"
+            ln -s "$tool_path" "$NO_CURL_BIN/$tool"
+          done
+          PATH="$NO_CURL_BIN" AXLE_BASE_URL="http://127.0.0.1:${PORT}" ./install.sh --dir "$TMP_TEST/bin-wget"
+          "$TMP_TEST/bin-wget/axle" --version
+          # 3. Verify corrupted checksum is rejected
+          echo "0000000000000000000000000000000000000000000000000000000000000000  $ARCHIVE" > "$TMP_TEST/srv/releases/download/v0.1.0/checksums.txt"
+          if AXLE_BASE_URL="http://127.0.0.1:${PORT}" ./install.sh --version v0.1.0 --dir "$TMP_TEST/bin-curl" 2>&1; then
+            echo "ERROR: install.sh accepted a corrupted checksum"
+            exit 1
+          fi
       - name: Validate Kubernetes manifests with kubeconform
         run: |
           KUBECONFORM_VERSION="v0.8.0"

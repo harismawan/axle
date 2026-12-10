@@ -38,10 +38,12 @@ Install the latest release (automatically detects OS/arch and verifies SHA-256 c
 curl -fsSL https://raw.githubusercontent.com/harismawan/axle/main/install.sh | sh
 ```
 
-Pin a specific version or custom directory:
+Pin a specific version or install system-wide:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/harismawan/axle/main/install.sh | sh -s -- --version v0.1.0 --dir /usr/local/bin
+curl -fsSL https://raw.githubusercontent.com/harismawan/axle/v0.1.0/install.sh | sh -s -- --version v0.1.0
+# Or system-wide into /usr/local/bin:
+curl -fsSL https://raw.githubusercontent.com/harismawan/axle/v0.1.0/install.sh | sudo sh -s -- --version v0.1.0 --dir /usr/local/bin
 ```
 
 Supported prebuilt targets: `x86_64-unknown-linux-musl` (static), `aarch64-unknown-linux-musl` (static), `aarch64-apple-darwin`, and `x86_64-apple-darwin`.

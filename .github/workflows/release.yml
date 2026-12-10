@@ -214,7 +214,7 @@ jobs:
             -w /src \
             -e CARGO_TARGET_DIR=/target \
             -e "CARGO_TARGET_${UPPER_TARGET}_RUSTFLAGS=-C target-feature=+crt-static" \
-            -e "CFLAGS_${LOWER_TARGET}=-DMI_LIBC_MUSL=1" \
+            -e "CPPFLAGS_${LOWER_TARGET}=-DMI_LIBC_MUSL=1" \
             "$RUST_ALPINE_IMAGE" \
             sh -eu -c "
               apk add --no-cache musl-dev gcc linux-headers
@@ -226,6 +226,7 @@ jobs:
         if: matrix.build_mode == 'native'
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: "1.100"
           targets: ${{ matrix.target }}
       - name: Cache Cargo artifacts (macOS)
         if: matrix.build_mode == 'native'
@@ -234,21 +235,44 @@ jobs:
           key: release-bin-${{ matrix.target }}
       - name: Build macOS release binary
         if: matrix.build_mode == 'native'
+        env:
+          TARGET: ${{ matrix.target }}
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
           set -euo pipefail
-          cargo build --release --locked --bin axle --target ${{ matrix.target }}
+          cargo build --release --locked --bin axle --target "$TARGET"
           mkdir -p dist
-          cp "target/${{ matrix.target }}/release/axle" dist/axle
-      - name: Smoke test binary
-        if: matrix.can_run
+          cp "target/${TARGET}/release/axle" dist/axle
+      - name: Verify binary
+        env:
+          TARGET: ${{ matrix.target }}
+          BUILD_MODE: ${{ matrix.build_mode }}
+          CAN_RUN: ${{ matrix.can_run }}
         run: |
           set -euo pipefail
           chmod 0755 dist/axle
-          ./dist/axle --version
-          if [ "${{ matrix.build_mode }}" = "alpine-docker" ]; then
-            if ldd dist/axle 2>&1 | grep -q '=>'; then
-              echo "ERROR: expected static musl binary, got dynamic dependencies:"
-              ldd dist/axle
+          if [ "$CAN_RUN" = "true" ]; then
+            ./dist/axle --version
+          fi
+          if [ "$BUILD_MODE" = "alpine-docker" ]; then
+            phdrs="$(readelf -l dist/axle)"
+            dyn="$(readelf -d dist/axle 2>&1 || true)"
+            if printf '%s\n' "$phdrs" | grep -q 'INTERP'; then
+              echo "ERROR: expected static musl binary without PT_INTERP:"
+              printf '%s\n' "$phdrs"
+              exit 1
+            fi
+            if printf '%s\n' "$dyn" | grep -q '(NEEDED)'; then
+              echo "ERROR: expected static musl binary without DT_NEEDED:"
+              printf '%s\n' "$dyn"
+              exit 1
+            fi
+          elif [ "$BUILD_MODE" = "native" ]; then
+            expected_arch="${TARGET%%-*}"
+            [ "$expected_arch" = "aarch64" ] && expected_arch="arm64"
+            actual_arch="$(lipo -archs dist/axle)"
+            if [ "$actual_arch" != "$expected_arch" ]; then
+              echo "ERROR: expected macOS arch '$expected_arch', got '$actual_arch'"
               exit 1
             fi
           fi
@@ -264,7 +288,7 @@ jobs:
           cp LICENSE README.md "$STAGE/"
           chmod 0755 "$STAGE/axle"
           ARCHIVE="dist/axle-${TAG}-${TARGET}.tar.gz"
-          tar -C "$STAGE" -czf "$ARCHIVE" axle LICENSE README.md
+          COPYFILE_DISABLE=1 tar -C "$STAGE" -czf "$ARCHIVE" axle LICENSE README.md
           ls -lh "$ARCHIVE"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -288,8 +312,9 @@ jobs:
       - name: Generate SHA-256 checksums
         run: |
           set -euo pipefail
+          export LC_ALL=C
           cd /tmp/release-assets
-          LC_ALL=C sha256sum axle-*.tar.gz | sort -k2 > checksums.txt
+          sha256sum axle-*.tar.gz | sort -k2 > checksums.txt
           cat checksums.txt
       - name: Extract changelog notes
         env:
@@ -335,6 +360,7 @@ jobs:
           name: ${{ github.ref_name }}
           body_path: /tmp/release-notes.md
           prerelease: ${{ needs.verify-tag.outputs.is_prerelease == 'true' }}
+          fail_on_unmatched_files: true
           files: |
             /tmp/release-assets/axle-*.tar.gz
             /tmp/release-assets/checksums.txt
