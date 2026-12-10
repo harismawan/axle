@@ -6,24 +6,46 @@ use duration as duration_serde;
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fmt;
 use std::path::Path;
 use std::time::Duration;
-use thiserror::Error;
 
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum ConfigError {
-    #[error("failed to read config file '{path}': {source}")]
     Io {
         path: String,
-        #[source]
         source: std::io::Error,
     },
-    #[error("failed to parse YAML config: {0}")]
-    Yaml(#[from] serde_saphyr::Error),
-    #[error("config validation failed:\n{}", .0.join("\n"))]
+    Yaml(serde_saphyr::Error),
     Validation(Vec<String>),
-    #[error("config compilation failed: {0}")]
     Compile(String),
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, source } => write!(f, "failed to read config file '{path}': {source}"),
+            Self::Yaml(err) => write!(f, "failed to parse YAML config: {err}"),
+            Self::Validation(errs) => write!(f, "config validation failed:\n{}", errs.join("\n")),
+            Self::Compile(msg) => write!(f, "config compilation failed: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            Self::Yaml(err) => Some(err),
+            Self::Validation(_) | Self::Compile(_) => None,
+        }
+    }
+}
+
+impl From<serde_saphyr::Error> for ConfigError {
+    fn from(err: serde_saphyr::Error) -> Self {
+        Self::Yaml(err)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

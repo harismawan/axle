@@ -6,8 +6,8 @@ use axle::server::{
     TlsAcceptorHolder,
 };
 use axle::telemetry::init_logging_and_tracing;
-use clap::{Parser, Subcommand};
 use mimalloc::MiMalloc;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -16,31 +16,105 @@ use tracing::{error, info};
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
-#[derive(Parser)]
-#[command(
-    name = "axle",
-    version,
-    about = "High-performance stateless YAML-configured API Gateway"
-)]
-struct Cli {
-    #[command(subcommand)]
-    command: Commands,
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+enum Commands {
+    Run { config: PathBuf },
+    Check { config: PathBuf },
 }
 
-#[derive(Subcommand)]
-enum Commands {
-    /// Start the API gateway server (supports SIGHUP zero-downtime config reload)
-    Run {
-        /// Path to the YAML configuration file
-        #[arg(short, long, default_value = "axle.yaml")]
-        config: PathBuf,
-    },
-    /// Validate configuration syntax, routes, and backend definitions (dry run)
-    Check {
-        /// Path to the YAML configuration file
-        #[arg(short, long, default_value = "axle.yaml")]
-        config: PathBuf,
-    },
+fn print_usage() {
+    println!(
+        "\
+High-performance stateless YAML-configured API Gateway
+
+Usage: axle <COMMAND>
+
+Commands:
+  run    Start the API gateway server (supports SIGHUP zero-downtime config reload)
+  check  Validate configuration syntax, routes, and backend definitions (dry run)
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version"
+    );
+}
+
+fn print_subcommand_usage(subcmd: &str) {
+    let about = match subcmd {
+        "run" => "Start the API gateway server (supports SIGHUP zero-downtime config reload)",
+        _ => "Validate configuration syntax, routes, and backend definitions (dry run)",
+    };
+    println!(
+        "\
+{about}
+
+Usage: axle {subcmd} [OPTIONS]
+
+Options:
+  -c, --config <CONFIG>  Path to the YAML configuration file [default: axle.yaml]
+  -h, --help             Print help"
+    );
+}
+
+fn parse_config_flag(
+    subcmd: &str,
+    mut args: impl Iterator<Item = OsString>,
+) -> Result<PathBuf, i32> {
+    let mut config = PathBuf::from("axle.yaml");
+    while let Some(arg) = args.next() {
+        let s = arg.to_string_lossy();
+        match s.as_ref() {
+            "-h" | "--help" => {
+                print_subcommand_usage(subcmd);
+                return Err(0);
+            }
+            "-c" | "--config" => {
+                let Some(val) = args.next() else {
+                    eprintln!(
+                        "error: a value is required for '{s} <CONFIG>' but none was supplied"
+                    );
+                    return Err(2);
+                };
+                config = PathBuf::from(val);
+            }
+            _ => {
+                if let Some(rest) = s.strip_prefix("--config=") {
+                    config = PathBuf::from(rest);
+                } else {
+                    eprintln!("error: unexpected argument '{s}'");
+                    return Err(2);
+                }
+            }
+        }
+    }
+    Ok(config)
+}
+
+fn parse_cli() -> Result<Commands, i32> {
+    let mut args = std::env::args_os().skip(1);
+    let Some(first) = args.next() else {
+        print_usage();
+        return Err(2);
+    };
+    match first.to_string_lossy().as_ref() {
+        "-h" | "--help" => {
+            print_usage();
+            Err(0)
+        }
+        "-V" | "--version" => {
+            println!("axle {VERSION}");
+            Err(0)
+        }
+        "run" => parse_config_flag("run", args).map(|config| Commands::Run { config }),
+        "check" => parse_config_flag("check", args).map(|config| Commands::Check { config }),
+        other => {
+            eprintln!(
+                "error: unrecognized subcommand '{other}'\n\nFor more information, try '--help'."
+            );
+            Err(2)
+        }
+    }
 }
 
 async fn shutdown_signal() {
@@ -101,9 +175,13 @@ fn spawn_sighup_reloader(
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let command = match parse_cli() {
+        Ok(cmd) => cmd,
+        Err(0) => return ExitCode::SUCCESS,
+        Err(code) => return ExitCode::from(code as u8),
+    };
 
-    match cli.command {
+    match command {
         Commands::Check { config } => match GatewayConfig::from_file(&config) {
             Ok(cfg) => match GatewayState::from_config_for_check(&cfg) {
                 Ok(_) => {

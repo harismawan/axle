@@ -38,7 +38,9 @@ use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::upgrade::OnUpgrade;
 use smallvec::SmallVec;
 use std::cell::Cell;
+use std::collections::hash_map::RandomState;
 use std::fmt::Write as _;
+use std::hash::BuildHasher;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
@@ -47,7 +49,6 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tracing::{info, Instrument};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
-use uuid::Uuid;
 
 /// Out-of-line helpers keeping `ProxyBody::StreamTracked` off the hot `Stream`/`Full` icache lines.
 #[cold]
@@ -399,9 +400,13 @@ struct ThreadReqIdState {
     counter: Cell<u64>,
 }
 
+fn os_random_u64() -> u64 {
+    RandomState::new().hash_one(0u8)
+}
+
 thread_local! {
     static THREAD_REQ_ID: ThreadReqIdState = {
-        let raw = Uuid::new_v4().as_u128() as u64;
+        let raw = os_random_u64();
         let mut prefix = [0u8; 16];
         for (i, chunk) in prefix.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             let byte = ((raw >> (56 - i * 8)) & 0xff) as usize;
@@ -447,7 +452,7 @@ impl Drop for InFlightGuard<'_> {
 
 thread_local! {
     static THREAD_RNG: Cell<u64> = {
-        let seed = Uuid::new_v4().as_u128() as u64;
+        let seed = os_random_u64();
         Cell::new(if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed })
     };
 }

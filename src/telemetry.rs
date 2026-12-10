@@ -1,5 +1,4 @@
 use crate::config::{ConfigError, LogFormat, LoggingConfig, OtlpProtocol, TracingConfig};
-use async_trait::async_trait;
 use bytes::Bytes;
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 use http::{Request, Response};
@@ -17,6 +16,8 @@ use opentelemetry_otlp::{SpanExporter, WithExportConfig, WithHttpConfig, WithTon
 use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::resource::Resource;
 use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
@@ -121,40 +122,49 @@ impl HyperOtlpClient {
     }
 }
 
-#[async_trait]
 impl HttpClient for HyperOtlpClient {
-    async fn send_bytes(&self, request: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
-        let client = self.client.clone();
-        let timeout = self.timeout;
-        let (parts, body) = request.into_parts();
-        let hyper_req = Request::from_parts(parts, Full::new(body));
+    fn send_bytes<'life0, 'async_trait>(
+        &'life0 self,
+        request: Request<Bytes>,
+    ) -> Pin<Box<dyn Future<Output = Result<Response<Bytes>, HttpError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let client = self.client.clone();
+            let timeout = self.timeout;
+            let (parts, body) = request.into_parts();
+            let hyper_req = Request::from_parts(parts, Full::new(body));
 
-        let task = self.handle.spawn(async move {
-            let resp = tokio::time::timeout(timeout, client.request(hyper_req))
-                .await
-                .map_err(|_| -> HttpError { "OTLP HTTP export timed out".into() })?
-                .map_err(|e| -> HttpError { Box::new(e) })?;
+            let task = self.handle.spawn(async move {
+                let resp = tokio::time::timeout(timeout, client.request(hyper_req))
+                    .await
+                    .map_err(|_| -> HttpError { "OTLP HTTP export timed out".into() })?
+                    .map_err(|e| -> HttpError { Box::new(e) })?;
 
-            let (resp_parts, mut resp_body) = resp.into_parts();
-            let mut buf = Vec::new();
-            while let Some(frame_res) = tokio::time::timeout(timeout, resp_body.frame())
-                .await
-                .map_err(|_| -> HttpError { "OTLP HTTP response read timed out".into() })?
-            {
-                let frame = frame_res.map_err(|e| -> HttpError { Box::new(e) })?;
-                if let Ok(data) = frame.into_data() {
-                    if buf.len().saturating_add(data.len()) > MAX_OTLP_RESPONSE_BYTES {
-                        return Err("OTLP HTTP response body exceeded 4 MiB limit".into());
+                let (resp_parts, mut resp_body) = resp.into_parts();
+                let mut buf = Vec::new();
+                while let Some(frame_res) =
+                    tokio::time::timeout(timeout, resp_body.frame())
+                        .await
+                        .map_err(|_| -> HttpError { "OTLP HTTP response read timed out".into() })?
+                {
+                    let frame = frame_res.map_err(|e| -> HttpError { Box::new(e) })?;
+                    if let Ok(data) = frame.into_data() {
+                        if buf.len().saturating_add(data.len()) > MAX_OTLP_RESPONSE_BYTES {
+                            return Err("OTLP HTTP response body exceeded 4 MiB limit".into());
+                        }
+                        buf.extend_from_slice(&data);
                     }
-                    buf.extend_from_slice(&data);
                 }
-            }
 
-            Ok::<Response<Bytes>, HttpError>(Response::from_parts(resp_parts, Bytes::from(buf)))
-        });
+                Ok::<Response<Bytes>, HttpError>(Response::from_parts(resp_parts, Bytes::from(buf)))
+            });
 
-        task.await
-            .map_err(|e| -> HttpError { format!("OTLP HTTP export task failed: {e}").into() })?
+            task.await
+                .map_err(|e| -> HttpError { format!("OTLP HTTP export task failed: {e}").into() })?
+        })
     }
 }
 

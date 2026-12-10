@@ -1,0 +1,271 @@
+use parking_lot::{MappedRwLockReadGuard, RwLock, RwLockReadGuard};
+use std::borrow::Borrow;
+use std::collections::hash_map::{Entry, RandomState};
+use std::collections::HashMap;
+use std::hash::{BuildHasher, Hash};
+use std::ops::Deref;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+type Shard<K, V> = CachePadded<RwLock<HashMap<K, V>>>;
+
+/// Read guard over a value inside a [`ShardedMap`], holding only its shard's shared read lock.
+pub struct Ref<'a, V> {
+    guard: MappedRwLockReadGuard<'a, V>,
+}
+
+impl<V> Ref<'_, V> {
+    #[inline]
+    pub fn value(&self) -> &V {
+        &self.guard
+    }
+}
+
+impl<V> Deref for Ref<'_, V> {
+    type Target = V;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+/// Lock-sharded concurrent hash map backed by `parking_lot::RwLock<HashMap<K, V>>`.
+///
+/// Uses power-of-two cache-line-padded shards and an `AtomicUsize` length counter so
+/// `len()` / `is_empty()` are O(1) lock-free and hot-path reads acquire only a single
+/// shard's shared read lock.
+pub struct ShardedMap<K, V> {
+    shards: Box<[Shard<K, V>]>,
+    shift: u32,
+    hasher: RandomState,
+    len: AtomicUsize,
+}
+
+fn default_shard_count() -> usize {
+    let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+    cpus.saturating_mul(4).next_power_of_two().clamp(16, 64)
+}
+
+impl<K, V> Default for ShardedMap<K, V>
+where
+    K: Eq + Hash,
+{
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K, V> ShardedMap<K, V>
+where
+    K: Eq + Hash,
+{
+    pub fn new() -> Self {
+        Self::with_capacity(0)
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self {
+        let shard_count = default_shard_count();
+        debug_assert!(shard_count.is_power_of_two());
+        let per_shard = if capacity == 0 {
+            0
+        } else {
+            capacity.div_ceil(shard_count)
+        };
+        let shards = (0..shard_count)
+            .map(|_| CachePadded(RwLock::new(HashMap::with_capacity(per_shard))))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let shift = u64::BITS - shard_count.trailing_zeros();
+        Self {
+            shards,
+            shift,
+            hasher: RandomState::new(),
+            len: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn shard_for<Q>(&self, key: &Q) -> &RwLock<HashMap<K, V>>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let h = self.hasher.hash_one(key);
+        // Mix high bits for shard selection so shard bits stay decorrelated from inner HashMap buckets.
+        let idx = (h.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> self.shift) as usize;
+        &self.shards[idx].0
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn get<Q>(&self, key: &Q) -> Option<Ref<'_, V>>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let guard = self.shard_for(key).read();
+        RwLockReadGuard::try_map(guard, |map| map.get(key))
+            .ok()
+            .map(|guard| Ref { guard })
+    }
+
+    #[inline]
+    pub fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.shard_for(key).read().contains_key(key)
+    }
+
+    pub fn insert(&self, key: K, value: V) -> Option<V> {
+        let mut shard = self.shard_for(&key).write();
+        let prev = shard.insert(key, value);
+        if prev.is_none() {
+            self.len.fetch_add(1, Ordering::Relaxed);
+        }
+        prev
+    }
+
+    pub fn remove<Q>(&self, key: &Q) -> Option<(K, V)>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let mut shard = self.shard_for(key).write();
+        let removed = shard.remove_entry(key);
+        if removed.is_some() {
+            self.len.fetch_sub(1, Ordering::Relaxed);
+        }
+        removed
+    }
+
+    pub fn remove_if<Q>(&self, key: &Q, pred: impl FnOnce(&K, &V) -> bool) -> Option<(K, V)>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let mut shard = self.shard_for(key).write();
+        let should_remove = shard.get_key_value(key).is_some_and(|(k, v)| pred(k, v));
+        if should_remove {
+            let removed = shard.remove_entry(key);
+            if removed.is_some() {
+                self.len.fetch_sub(1, Ordering::Relaxed);
+            }
+            removed
+        } else {
+            None
+        }
+    }
+
+    /// Run `f` with an atomic mutable [`Entry`] for `key` while holding only that key's shard lock.
+    pub fn with_entry<R>(&self, key: K, f: impl FnOnce(Entry<'_, K, V>) -> R) -> R {
+        let mut shard = self.shard_for(&key).write();
+        let before = shard.len();
+        let out = f(shard.entry(key));
+        let after = shard.len();
+        if after > before {
+            self.len.fetch_add(after - before, Ordering::Relaxed);
+        } else if before > after {
+            self.len.fetch_sub(before - after, Ordering::Relaxed);
+        }
+        out
+    }
+
+    /// Insert `default()` if `key` is absent, then run `f` on `&V` while holding the shard lock.
+    pub fn or_insert_with_and<R>(
+        &self,
+        key: K,
+        default: impl FnOnce() -> V,
+        f: impl FnOnce(&V) -> R,
+    ) -> R {
+        self.with_entry(key, |entry| {
+            let val = entry.or_insert_with(default);
+            f(val)
+        })
+    }
+
+    /// Retain only entries matching `f`, locking one shard at a time.
+    pub fn retain(&self, mut f: impl FnMut(&K, &mut V) -> bool) {
+        for shard in &self.shards {
+            let mut guard = shard.0.write();
+            let before = guard.len();
+            guard.retain(|k, v| f(k, v));
+            let removed = before - guard.len();
+            if removed > 0 {
+                self.len.fetch_sub(removed, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Visit every `(key, value)` pair across all shards, locking one shard at a time.
+    pub fn for_each(&self, mut f: impl FnMut(&K, &V)) {
+        for shard in &self.shards {
+            let guard = shard.0.read();
+            for (k, v) in guard.iter() {
+                f(k, v);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn basic_crud_and_len_accounting() {
+        let map: ShardedMap<String, u64> = ShardedMap::with_capacity(32);
+        assert!(map.is_empty());
+        assert_eq!(map.len(), 0);
+
+        assert_eq!(map.insert("a".into(), 1), None);
+        assert_eq!(map.insert("a".into(), 2), Some(1));
+        assert_eq!(map.len(), 1);
+        assert_eq!(*map.get("a").unwrap(), 2);
+        assert!(map.contains_key("a"));
+
+        assert!(map.remove_if("a", |_, &v| v == 99).is_none());
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.remove_if("a", |_, &v| v == 2), Some(("a".into(), 2)));
+        assert!(map.is_empty());
+    }
+
+    #[test]
+    fn with_entry_and_retain_track_length() {
+        let map: ShardedMap<u32, u32> = ShardedMap::new();
+        for i in 0..100 {
+            map.or_insert_with_and(i, || i * 10, |v| assert_eq!(*v, i * 10));
+        }
+        assert_eq!(map.len(), 100);
+
+        map.retain(|k, _| k % 2 == 0);
+        assert_eq!(map.len(), 50);
+
+        let mut sum = 0u32;
+        map.for_each(|_, v| sum += *v);
+        assert_eq!(
+            sum,
+            (0..100).filter(|k| k % 2 == 0).map(|k| k * 10).sum::<u32>()
+        );
+
+        map.with_entry(0, |entry| {
+            if let Entry::Occupied(occ) = entry {
+                occ.remove();
+            }
+        });
+        assert_eq!(map.len(), 49);
+    }
+}

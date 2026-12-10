@@ -1,6 +1,6 @@
 use crate::cluster::ClusterRateLimiter;
 use crate::config::{RateLimitConfig, RateLimitStrategy};
-use dashmap::DashMap;
+use crate::sharded_map::ShardedMap;
 use http::header::{HeaderMap, HeaderName};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
@@ -108,7 +108,7 @@ struct BucketBatch {
 }
 
 /// Lock-free per-key GCRA bucket allowing concurrent requests from the same key or shard
-/// to take only a shared `DashMap::get` read lock instead of an exclusive `get_mut` write lock.
+/// to take only a shared `ShardedMap::get` read lock instead of an exclusive write lock.
 struct AtomicIpBucket {
     tat_ns: AtomicU64,
     /// Coarse last-activity timestamp in milliseconds (updated at most once per second in production
@@ -349,7 +349,7 @@ struct BoundedKeyTable<K: Eq + std::hash::Hash + Send + Sync + 'static> {
     overflow_warn_count: AtomicU64,
     #[cfg(test)]
     on_sweep_visit: Mutex<Option<KeySweepVisitHook<K>>>,
-    buckets: Arc<DashMap<K, AtomicIpBucket>>,
+    buckets: Arc<ShardedMap<K, AtomicIpBucket>>,
     dirty: Mutex<Vec<K>>,
     overflow: AtomicGcraBucket,
 }
@@ -391,7 +391,7 @@ impl<K: Eq + std::hash::Hash + Copy + Send + Sync + 'static> BoundedKeyTable<K> 
             overflow_warn_count: AtomicU64::new(0),
             #[cfg(test)]
             on_sweep_visit: Mutex::new(None),
-            buckets: Arc::new(DashMap::with_capacity(max_buckets.min(1024))),
+            buckets: Arc::new(ShardedMap::with_capacity(max_buckets.min(1024))),
             dirty: Mutex::new(Vec::new()),
             overflow: AtomicGcraBucket::new(
                 rate * overflow_multiplier as f64,
@@ -581,29 +581,29 @@ impl<K: Eq + std::hash::Hash + Copy + Send + Sync + 'static> BoundedKeyTable<K> 
             }
         }
 
-        let (decision, flush_now, needs_queue) = {
-            let entry = self
-                .buckets
-                .entry(key)
-                .or_insert_with(|| AtomicIpBucket::new(now_coarse_ms));
-            let decision = entry.try_acquire(
-                now_ns,
-                now_coarse_ms,
-                self.interval_ns,
-                self.burst_window_ns,
-                self.limit_u32,
-            );
-            if decision.allowed {
-                if let Some(mb) = count_batch {
-                    let (flush_now, needs_queue) = entry.record_batched(now, mb);
-                    (decision, flush_now, needs_queue)
+        let (decision, flush_now, needs_queue) = self.buckets.or_insert_with_and(
+            key,
+            || AtomicIpBucket::new(now_coarse_ms),
+            |entry| {
+                let decision = entry.try_acquire(
+                    now_ns,
+                    now_coarse_ms,
+                    self.interval_ns,
+                    self.burst_window_ns,
+                    self.limit_u32,
+                );
+                if decision.allowed {
+                    if let Some(mb) = count_batch {
+                        let (flush_now, needs_queue) = entry.record_batched(now, mb);
+                        (decision, flush_now, needs_queue)
+                    } else {
+                        (decision, false, false)
+                    }
                 } else {
                     (decision, false, false)
                 }
-            } else {
-                (decision, false, false)
-            }
-        };
+            },
+        );
         if needs_queue {
             self.dirty.lock().push(key);
         }
@@ -660,11 +660,11 @@ impl<K: Eq + std::hash::Hash + Copy + Send + Sync + 'static> BoundedKeyTable<K> 
                 if let Some(entry) = self.buckets.get(&k) {
                     entry.apply_shared_debt(target_tat, now_coarse_ms);
                 } else if self.buckets.len() < self.max_buckets {
-                    let entry = self
-                        .buckets
-                        .entry(k)
-                        .or_insert_with(|| AtomicIpBucket::new(now_coarse_ms));
-                    entry.apply_shared_debt(target_tat, now_coarse_ms);
+                    self.buckets.or_insert_with_and(
+                        k,
+                        || AtomicIpBucket::new(now_coarse_ms),
+                        |entry| entry.apply_shared_debt(target_tat, now_coarse_ms),
+                    );
                 }
             }
             None => {
