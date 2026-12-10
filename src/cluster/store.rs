@@ -325,22 +325,24 @@ impl RedisStore {
             let _ = rustls::crypto::ring::default_provider().install_default();
         });
 
-        let mut conn_info = cfg.url.as_str().into_connection_info().map_err(|_| {
+        let conn_info = cfg.url.as_str().into_connection_info().map_err(|_| {
             ConfigError::Compile(format!(
                 "invalid cluster.redis.url '{}'",
                 redact_url_userinfo(&cfg.url)
             ))
         })?;
 
+        let mut redis_settings = conn_info.redis_settings().clone();
         if let Some(username) = &cfg.username {
-            conn_info.redis.username = Some(username.clone());
+            redis_settings = redis_settings.set_username(username);
         }
         if let Some(password) = &cfg.password {
-            conn_info.redis.password = Some(password.clone());
+            redis_settings = redis_settings.set_password(password);
         }
+        let conn_info = conn_info.set_redis_settings(redis_settings);
 
-        let startup_warning = match conn_info.addr {
-            ConnectionAddr::Tcp(ref host, _) if !is_loopback_host(host) => Some(
+        let startup_warning = match conn_info.addr() {
+            ConnectionAddr::Tcp(host, _) if !is_loopback_host(host) => Some(
                 StartupWarning::PlaintextNonLoopback(redact_url_userinfo(&cfg.url).into_owned()),
             ),
             ConnectionAddr::TcpTls { insecure: true, .. } => Some(StartupWarning::InsecureTls(
@@ -363,8 +365,8 @@ impl RedisStore {
             .into_boxed_slice();
 
         let conn_config = AsyncConnectionConfig::new()
-            .set_connection_timeout(cfg.timeout)
-            .set_response_timeout(cfg.timeout);
+            .set_connection_timeout(Some(cfg.timeout))
+            .set_response_timeout(Some(cfg.timeout));
 
         let events_channel = format!("{}events", cfg.key_prefix);
         let tracker = AvailabilityTracker::new(Arc::clone(&metrics));
@@ -643,7 +645,10 @@ impl RedisStore {
             .run_op("gcra", |mut conn| async move {
                 match pipe.query_async(&mut conn).await {
                     Ok(vals) => Ok(vals),
-                    Err(err) if err.kind() == redis::ErrorKind::NoScriptError => {
+                    Err(err)
+                        if err.kind()
+                            == redis::ErrorKind::Server(redis::ServerErrorKind::NoScript) =>
+                    {
                         script.load_async(&mut conn).await?;
                         pipe.query_async(&mut conn).await
                     }

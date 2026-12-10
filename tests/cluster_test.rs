@@ -490,17 +490,18 @@ async fn multi_slot_pool_recovers_after_disconnect() {
 
     let conn_info = redis::IntoConnectionInfo::into_connection_info(url.as_str())
         .expect("valid AXLE_TEST_REDIS_URL");
-    let redis::ConnectionAddr::Tcp(host, port) = conn_info.addr else {
+    let redis::ConnectionAddr::Tcp(host, port) = conn_info.addr() else {
         println!("skipping: multi_slot_pool_recovers_after_disconnect requires tcp redis:// URL");
         return;
     };
 
     let proxy = FaultyTcpProxy::start(format!("{host}:{port}")).await;
     let prefix = unique_prefix();
+    let redis_settings = conn_info.redis_settings();
     let cfg = ClusterRedisConfig {
-        url: format!("redis://{}/{}", proxy.addr, conn_info.redis.db),
-        username: conn_info.redis.username,
-        password: conn_info.redis.password,
+        url: format!("redis://{}/{}", proxy.addr, redis_settings.db()),
+        username: redis_settings.username().map(str::to_string),
+        password: redis_settings.password().map(str::to_string),
         key_prefix: prefix,
         timeout: Duration::from_millis(250),
         pool_size: 8,
@@ -4313,7 +4314,7 @@ async fn rediss_insecure_connects_without_prior_crypto_init() {
 
     let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
     let cert_der = cert.cert.der().clone();
-    let key_der = PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
+    let key_der = PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
 
     // Explicitly supply the ring provider to the mock server without touching the process-global
     // rustls default CryptoProvider, so RedisStore::new must install it itself.

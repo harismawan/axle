@@ -3,7 +3,6 @@ all-features = false
 
 [advisories]
 ignore = [
-    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9 is a dev-dependency used only in tests/integration_test.rs for ephemeral RS256 JWKS keygen and is not linked into the axle binary; no stable 0.10 fix yet" },
     { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml unmaintained notice via serde_yaml; used only for local YAML config parsing at startup and SIGHUP reload" },
     { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile unmaintained notice; used only at startup and SIGHUP to read local PEM cert/key files" },
     { id = "RUSTSEC-2026-0542", reason = "humantime unmaintained notice via humantime-serde; used only for config duration parsing" },
@@ -16,6 +15,7 @@ allow = [
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "BSD-3-Clause",
+    "BSL-1.0",
     "ISC",
     "Zlib",
     "Unicode-3.0",

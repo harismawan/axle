@@ -28,7 +28,7 @@ bytes = "1"
 futures-util = "0.3"
 
 # Ultra-fast radix-tree HTTP router
-matchit = "0.8"
+matchit = "0.9"
 
 # Config & JSON/YAML serialization
 serde = { version = "1", features = ["derive"] }
@@ -38,25 +38,25 @@ humantime-serde = "1"
 
 # Lock-free / low-contention concurrency primitives
 dashmap = "6"
-parking_lot = "0.12"
+parking_lot = "0.13"
 arc-swap = "1"
 
 # Optional cluster mode (Redis/Valkey via rustls, no OpenSSL)
-redis = { version = "0.32", default-features = false, features = ["tokio-rustls-comp", "tls-rustls-webpki-roots", "tls-rustls-insecure", "script"] }
+redis = { version = "1", default-features = false, features = ["tokio-rustls-comp", "tls-rustls-webpki-roots", "tls-rustls-insecure", "script"] }
 
 # Networking, Compression & Request IDs
 ipnet = "2"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
-brotli = { version = "7", default-features = false, features = ["std"] }
+brotli = { version = "9", default-features = false, features = ["std"] }
 uuid = { version = "1", features = ["v4", "fast-rng"] }
 smallvec = "1"
 mimalloc = { version = "0.1", default-features = false }
 
 # Auth (JWT, JWKS, OAuth2 Introspection & mTLS client cert identity)
-jsonwebtoken = "9"
+jsonwebtoken = { version = "12", features = ["rust_crypto"] }
 x509-parser = { version = "0.18", default-features = false }
 sha2 = "0.11"
-base64 = "0.22"
+base64 = "0.23"
 
 # CLI, Logging & Distributed Tracing (OpenTelemetry)
 clap = { version = "4", features = ["derive"] }
@@ -72,10 +72,10 @@ thiserror = "2"
 
 [dev-dependencies]
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["testing"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "gzip", "brotli", "rustls-tls"] }
-rcgen = "0.13"
-rsa = { version = "0.9", features = ["pem"] }
-rand = "0.8"
+reqwest = { version = "0.13", default-features = false, features = ["json", "gzip", "brotli", "rustls-no-provider"] }
+rcgen = "0.14"
+rsa = "0.10"
+rand = "0.10"
 
 [profile.release]
 opt-level = 3

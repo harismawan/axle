@@ -1475,6 +1475,7 @@ impl CompiledJwt {
             let decoding_key = match alg {
                 Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512 => {
                     DecodingKey::from_secret(secret.as_bytes())
+                        .map_err(|e| ConfigError::Compile(format!("invalid JWT secret: {e}")))?
                 }
                 Algorithm::RS256 | Algorithm::RS384 | Algorithm::RS512 => {
                     DecodingKey::from_rsa_pem(secret.as_bytes()).map_err(|e| {
@@ -1566,7 +1567,7 @@ mod tests {
                 exp: now + 3600,
                 nbf: Some(now + 600),
             },
-            &EncodingKey::from_secret(secret.as_bytes()),
+            &EncodingKey::from_secret(secret.as_bytes()).unwrap(),
         )
         .unwrap();
         let mut hdrs = HeaderMap::new();
@@ -1584,7 +1585,7 @@ mod tests {
                 exp: now + 3600,
                 nbf: Some(now.saturating_sub(10)),
             },
-            &EncodingKey::from_secret(secret.as_bytes()),
+            &EncodingKey::from_secret(secret.as_bytes()).unwrap(),
         )
         .unwrap();
         hdrs.insert(
@@ -1601,7 +1602,7 @@ mod tests {
                 exp: now + 3600,
                 nbf: None,
             },
-            &EncodingKey::from_secret(secret.as_bytes()),
+            &EncodingKey::from_secret(secret.as_bytes()).unwrap(),
         )
         .unwrap();
         hdrs.insert(
