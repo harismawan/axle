@@ -37,6 +37,46 @@ jobs:
         run: cargo test
       - name: Release build
         run: cargo build --release
+      - name: Validate install.sh syntax and end-to-end install
+        run: |
+          set -euo pipefail
+          sh -n install.sh
+          ./install.sh --help >/dev/null
+          TMP_TEST="$(mktemp -d)"
+          trap 'rm -rf "$TMP_TEST"' EXIT
+          mkdir -p "$TMP_TEST/srv/releases/download/v0.1.0" "$TMP_TEST/bin" "$TMP_TEST/stage"
+          cp target/release/axle "$TMP_TEST/stage/axle"
+          cp LICENSE README.md "$TMP_TEST/stage/"
+          ARCHIVE="axle-v0.1.0-x86_64-unknown-linux-musl.tar.gz"
+          tar -C "$TMP_TEST/stage" -czf "$TMP_TEST/srv/releases/download/v0.1.0/$ARCHIVE" axle LICENSE README.md
+          (cd "$TMP_TEST/srv/releases/download/v0.1.0" && sha256sum "$ARCHIVE" > checksums.txt)
+          python3 - "$TMP_TEST/srv" <<'PY' &
+          import http.server, os, socketserver, sys
+          os.chdir(sys.argv[1])
+          class H(http.server.SimpleHTTPRequestHandler):
+              def do_HEAD(self):
+                  if self.path == "/releases/latest":
+                      self.send_response(302)
+                      self.send_header("Location", "/releases/tag/v0.1.0")
+                      self.end_headers()
+                  elif self.path == "/releases/tag/v0.1.0":
+                      self.send_response(200)
+                      self.end_headers()
+                  else:
+                      super().do_HEAD()
+              def log_message(self, *args): pass
+          socketserver.TCPServer.allow_reuse_address = True
+          with socketserver.TCPServer(("127.0.0.1", 18765), H) as httpd:
+              httpd.serve_forever()
+          PY
+          SRV_PID=$!
+          trap 'kill "$SRV_PID" 2>/dev/null || true; rm -rf "$TMP_TEST"' EXIT
+          for _ in $(seq 1 30); do
+            curl -sfI http://127.0.0.1:18765/releases/latest >/dev/null 2>&1 && break
+            sleep 0.1
+          done
+          AXLE_BASE_URL="http://127.0.0.1:18765" ./install.sh --dir "$TMP_TEST/bin"
+          "$TMP_TEST/bin/axle" --version
       - name: Validate Kubernetes manifests with kubeconform
         run: |
           KUBECONFORM_VERSION="v0.8.0"

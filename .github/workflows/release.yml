@@ -170,22 +170,138 @@ jobs:
         run: |
           cosign sign --yes "${IMAGE_NAME}@${{ steps.merge.outputs.digest }}"
 
+  build-binaries:
+    needs: [verify-tag, ci]
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+            build_mode: alpine-docker
+            can_run: true
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+            build_mode: alpine-docker
+            can_run: true
+          - target: aarch64-apple-darwin
+            runner: macos-14
+            build_mode: native
+            can_run: true
+          - target: x86_64-apple-darwin
+            runner: macos-14
+            build_mode: native
+            can_run: false
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Build static Linux musl binary (Alpine)
+        if: matrix.build_mode == 'alpine-docker'
+        env:
+          TARGET: ${{ matrix.target }}
+          RUST_ALPINE_IMAGE: rust:1.100-alpine@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915
+        run: |
+          set -euo pipefail
+          UPPER_TARGET="$(printf '%s' "$TARGET" | tr '[:lower:]-' '[:upper:]_')"
+          LOWER_TARGET="$(printf '%s' "$TARGET" | tr '-' '_')"
+          mkdir -p dist "$RUNNER_TEMP/cargo-target"
+          docker run --rm \
+            -v "$PWD:/src:ro" \
+            -v "$PWD/dist:/dist" \
+            -v "$RUNNER_TEMP/cargo-target:/target" \
+            -w /src \
+            -e CARGO_TARGET_DIR=/target \
+            -e "CARGO_TARGET_${UPPER_TARGET}_RUSTFLAGS=-C target-feature=+crt-static" \
+            -e "CFLAGS_${LOWER_TARGET}=-DMI_LIBC_MUSL=1" \
+            "$RUST_ALPINE_IMAGE" \
+            sh -eu -c "
+              apk add --no-cache musl-dev gcc linux-headers
+              cargo build --release --locked --bin axle --target '$TARGET'
+              cp '/target/$TARGET/release/axle' /dist/axle
+              chown $(id -u):$(id -g) /dist/axle
+            "
+      - name: Install Rust toolchain (macOS)
+        if: matrix.build_mode == 'native'
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Cache Cargo artifacts (macOS)
+        if: matrix.build_mode == 'native'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release-bin-${{ matrix.target }}
+      - name: Build macOS release binary
+        if: matrix.build_mode == 'native'
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --bin axle --target ${{ matrix.target }}
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/axle" dist/axle
+      - name: Smoke test binary
+        if: matrix.can_run
+        run: |
+          set -euo pipefail
+          chmod 0755 dist/axle
+          ./dist/axle --version
+          if [ "${{ matrix.build_mode }}" = "alpine-docker" ]; then
+            if ldd dist/axle 2>&1 | grep -q '=>'; then
+              echo "ERROR: expected static musl binary, got dynamic dependencies:"
+              ldd dist/axle
+              exit 1
+            fi
+          fi
+      - name: Package release archive
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          STAGE="$(mktemp -d)"
+          trap 'rm -rf "$STAGE"' EXIT
+          cp dist/axle "$STAGE/axle"
+          cp LICENSE README.md "$STAGE/"
+          chmod 0755 "$STAGE/axle"
+          ARCHIVE="dist/axle-${TAG}-${TARGET}.tar.gz"
+          tar -C "$STAGE" -czf "$ARCHIVE" axle LICENSE README.md
+          ls -lh "$ARCHIVE"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-binary-${{ matrix.target }}
+          path: dist/axle-*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
   github-release:
-    needs: [verify-tag, merge-and-sign]
+    needs: [verify-tag, merge-and-sign, build-binaries]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: /tmp/release-assets
+          pattern: release-binary-*
+          merge-multiple: true
+      - name: Generate SHA-256 checksums
+        run: |
+          set -euo pipefail
+          cd /tmp/release-assets
+          LC_ALL=C sha256sum axle-*.tar.gz | sort -k2 > checksums.txt
+          cat checksums.txt
       - name: Extract changelog notes
         env:
           VERSION: ${{ needs.verify-tag.outputs.version }}
+          TAG: ${{ github.ref_name }}
           IMAGE_DIGEST: ${{ needs.merge-and-sign.outputs.image_digest }}
         run: |
           python3 - <<'PY'
           import os, re, sys
 
           version = os.environ["VERSION"]
+          tag = os.environ["TAG"]
           image = os.environ["IMAGE_NAME"]
           digest = os.environ["IMAGE_DIGEST"]
           text = open("CHANGELOG.md", encoding="utf-8").read()
@@ -201,6 +317,11 @@ jobs:
           notes = m.group(1).strip()
           body = (
               f"{notes}\n\n"
+              f"### Quick Install\n\n"
+              f"```sh\n"
+              f"curl -fsSL https://raw.githubusercontent.com/harismawan/axle/{tag}/install.sh | sh -s -- --version {tag}\n"
+              f"```\n\n"
+              f"Prebuilt binaries (`linux/x86_64` static musl, `linux/arm64` static musl, `macos/arm64`, `macos/x86_64`) and `checksums.txt` are attached below.\n\n"
               f"### Container Image\n\n"
               f"- `{image}:{version}`\n"
               f"- `{image}@{digest}` (multi-arch `linux/amd64`, `linux/arm64`; Cosign keyless signed, provenance & SBOM attested)\n"
@@ -214,3 +335,6 @@ jobs:
           name: ${{ github.ref_name }}
           body_path: /tmp/release-notes.md
           prerelease: ${{ needs.verify-tag.outputs.is_prerelease == 'true' }}
+          files: |
+            /tmp/release-assets/axle-*.tar.gz
+            /tmp/release-assets/checksums.txt
