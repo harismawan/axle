@@ -1756,9 +1756,10 @@ async fn dispatch_request<'a>(
     } else {
         &parts.method
     };
-    // Capture the shared endpoint deadline lazily on the first async I/O boundary (async auth,
-    // cache miss/stale, or body/upstream execution) so local fast paths (redirects, static errors,
-    // warm L1 cache hits, sync auth/rate-limit rejections) avoid a clock_gettime syscall.
+    // Capture the shared endpoint deadline lazily on the first async I/O boundary (cluster Exact
+    // rate-limit Redis I/O, async auth, cache miss/stale, or body/upstream execution) so local fast
+    // paths (redirects, static errors, warm L1 cache hits, sync auth/rate-limit/413 rejections)
+    // avoid a clock_gettime syscall.
     let mut endpoint_deadline: Option<tokio::time::Instant> = None;
 
     // 2. Validate route parameters (Template) or full request path (Prefix / default_backend)
@@ -2112,15 +2113,7 @@ async fn dispatch_request<'a>(
     let mirror_target = if let Some(mirror) = &endpoint.mirror {
         let is_unbounded_grpc_stream = has_incoming_body
             && parsed_content_length.is_none()
-            && parts
-                .headers
-                .get(CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|ct| {
-                    ct.trim_start()
-                        .get(..16)
-                        .is_some_and(|p| p.eq_ignore_ascii_case("application/grpc"))
-                });
+            && is_grpc_content_type(&parts.headers);
         let mirror_body_too_large =
             parsed_content_length.is_some_and(|cl| cl > MAX_MIRROR_BODY_BYTES);
         if client_upgrade.is_none()
@@ -3158,4 +3151,42 @@ fn spawn_mirror_request(
             }
         }
     });
+}
+
+#[inline]
+fn is_grpc_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            ct.trim_start()
+                .get(..16)
+                .is_some_and(|p| p.eq_ignore_ascii_case("application/grpc"))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_grpc_content_type_handles_short_mixed_case_whitespace_and_non_ascii() {
+        let check = |val: &[u8]| {
+            let mut hdrs = HeaderMap::new();
+            hdrs.insert(CONTENT_TYPE, HeaderValue::from_bytes(val).unwrap());
+            is_grpc_content_type(&hdrs)
+        };
+
+        assert!(check(b"application/grpc"));
+        assert!(check(b"application/grpc+proto"));
+        assert!(check(b"  \tApplication/gRPC+json; charset=utf-8"));
+
+        assert!(!is_grpc_content_type(&HeaderMap::new()));
+        assert!(!check(b""));
+        assert!(!check(b"text/plain"));
+        assert!(!check(b"application/grp"));
+        assert!(!check(b"application/json"));
+        // Non-ASCII bytes fail HeaderValue::to_str() cleanly without panicking
+        assert!(!check(b"application/grp\xc3\xa9"));
+    }
 }

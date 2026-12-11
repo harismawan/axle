@@ -1491,11 +1491,9 @@ pub struct CompiledRedirect {
     pub hostname: Option<String>,
     pub port: Option<u16>,
     pub path: Option<String>,
-    pub replace_prefix: Option<String>,
-    /// Pre-normalized `replace_prefix` when the request suffix after `matched_prefix` is empty.
-    replace_prefix_exact: Option<String>,
-    /// Pre-normalized `replace_prefix` (trailing `/` stripped unless `"/"`) when suffix is non-empty.
-    replace_prefix_trimmed: Option<String>,
+    /// Pre-normalized `replace_prefix` pair `(exact_when_no_suffix, trimmed_when_suffix)`
+    /// kept private so the normalized representation cannot desync from configuration.
+    replace_prefix: Option<(String, String)>,
     /// Normalized matched prefix (trailing `/` stripped unless `"/"`), used with `replace_prefix`.
     pub matched_prefix: String,
 }
@@ -1512,23 +1510,22 @@ impl CompiledRedirect {
             None => None,
         };
         let matched_prefix = normalize_k8s_prefix(route_path);
-        let replace_prefix_exact = cfg.replace_prefix.as_deref().map(|rp| {
-            if rp.chars().all(|c| c == '/') {
+        let replace_prefix = cfg.replace_prefix.as_deref().map(|rp| {
+            let exact = if rp.chars().all(|c| c == '/') {
                 "/".to_string()
             } else {
                 rp.to_string()
-            }
+            };
+            let trimmed = normalize_k8s_prefix(rp);
+            (exact, trimmed)
         });
-        let replace_prefix_trimmed = cfg.replace_prefix.as_deref().map(normalize_k8s_prefix);
         Ok(Self {
             status,
             scheme: cfg.scheme.clone(),
             hostname,
             port: cfg.port,
             path: cfg.path.clone(),
-            replace_prefix: cfg.replace_prefix.clone(),
-            replace_prefix_exact,
-            replace_prefix_trimmed,
+            replace_prefix,
             matched_prefix,
         })
     }
@@ -1576,10 +1573,7 @@ impl CompiledRedirect {
         }
         if let Some(full) = &self.path {
             loc.push_str(full);
-        } else if let (Some(rep_exact), Some(rep_trimmed)) = (
-            self.replace_prefix_exact.as_deref(),
-            self.replace_prefix_trimmed.as_deref(),
-        ) {
+        } else if let Some((rep_exact, rep_trimmed)) = &self.replace_prefix {
             write_replace_prefix(
                 &mut loc,
                 req_path,
