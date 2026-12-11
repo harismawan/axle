@@ -38,14 +38,6 @@ Install the latest release (automatically detects OS/arch and verifies SHA-256 c
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/harismawan/axle/main/install.sh | sh
-```
-
-Pin a specific version or install system-wide:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/harismawan/axle/v0.1.0/install.sh | sh -s -- --version v0.1.0
-# Or system-wide into /usr/local/bin:
-curl -fsSL https://raw.githubusercontent.com/harismawan/axle/v0.1.0/install.sh | sudo sh -s -- --version v0.1.0 --dir /usr/local/bin
 
 # Standalone opt-out flavor (smaller binary compiled without `axle kube` / K8s controller):
 curl -fsSL https://raw.githubusercontent.com/harismawan/axle/main/install.sh | sh -s -- --no-k8s
@@ -72,13 +64,13 @@ The sample `axle.yaml` requires `JWT_SECRET` (at least 32 bytes for HS256) and `
 ```bash
 export JWT_SECRET="change-me-to-a-32-byte-or-longer-secret-key"
 export INTERNAL_API_KEY="change-me-to-an-api-key"
-cargo run --release -- check -c axle.yaml
+axle check -c axle.yaml
 ```
 
 ### 2. Run Gateway (`axle run`)
 
 ```bash
-cargo run --release -- run -c axle.yaml
+axle run -c axle.yaml
 ```
 
 ### 3. Zero-Downtime Config Reload (Unix)
@@ -197,7 +189,7 @@ docker run --rm \
   -e JWT_SECRET="change-me-to-a-32-byte-or-longer-secret-key" \
   -e INTERNAL_API_KEY="change-me-to-an-api-key" \
   -v "$(pwd)/axle.yaml:/etc/axle/axle.yaml:ro" \
-  ghcr.io/harismawan/axle:0.1.0-standalone
+  ghcr.io/harismawan/axle:latest-standalone
 ```
 
 The image uses `gcr.io/distroless/cc-debian13:nonroot` (no shell or `curl`) and intentionally omits a Docker `HEALTHCHECK` because Kubernetes probes `/__health` natively via `httpGet` on `admin:9090` and hardcoding a single port would conflict between default `server.listen` (`8080`) and `server.admin_listen` (`9090`).
