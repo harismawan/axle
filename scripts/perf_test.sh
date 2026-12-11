@@ -4,11 +4,19 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
+pick_free_port() {
+  python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'
+}
+
 DURATION="${DURATION:-5s}"
 CONCURRENCY="${CONCURRENCY:-100}"
-GATEWAY_PORT="${GATEWAY_PORT:-18080}"
-UPSTREAM1_PORT="${UPSTREAM1_PORT:-19001}"
-UPSTREAM2_PORT="${UPSTREAM2_PORT:-19002}"
+GATEWAY_PORT="${GATEWAY_PORT:-$(pick_free_port)}"
+TLS_PORT="${TLS_PORT:-$(pick_free_port)}"
+HIGH_ROUTES_PORT="${HIGH_ROUTES_PORT:-$(pick_free_port)}"
+KUBE_GW_PORT="${KUBE_GW_PORT:-$(pick_free_port)}"
+UPSTREAM1_PORT="${UPSTREAM1_PORT:-$(pick_free_port)}"
+UPSTREAM2_PORT="${UPSTREAM2_PORT:-$(pick_free_port)}"
+HIGH_ROUTE_HOSTS="${HIGH_ROUTE_HOSTS:-250}"
 JWT_SECRET="axle-bench-jwt-secret-2026-0123456789"
 # Cluster mode: off (default), exact, or batched. exact/batched need a reachable Redis at REDIS_URL
 # (point REDIS_URL at a closed port, e.g. redis://127.0.0.1:1, to measure the Redis-down fallback).
@@ -38,12 +46,14 @@ fi
 
 TMP_DIR="$(mktemp -d)"
 BENCH_CFG="$TMP_DIR/axle-bench.yaml"
+HIGH_CFG="$TMP_DIR/axle-high-routes.yaml"
 UP1_PID=""
 UP2_PID=""
 AXLE_PID=""
+EXTRA_PIDS=()
 
 cleanup() {
-  for pid in "$AXLE_PID" "$UP1_PID" "$UP2_PID"; do
+  for pid in "${EXTRA_PIDS[@]:-}" "$AXLE_PID" "$UP1_PID" "$UP2_PID"; do
     if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
       kill "$pid" 2>/dev/null || true
       wait "$pid" 2>/dev/null || true
@@ -53,12 +63,51 @@ cleanup() {
 }
 trap cleanup EXIT
 
-cat > "$BENCH_CFG" <<EOF
+HAS_TLS=0
+if command -v openssl >/dev/null 2>&1; then
+  HAS_TLS=1
+  # Generate 2 self-signed SAN certs (exact app.example.com + wildcard *.example.com) for multi-cert SNI bench
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+    -keyout "$TMP_DIR/exact.key" -out "$TMP_DIR/exact.crt" \
+    -subj "/CN=app.example.com" -addext "subjectAltName=DNS:app.example.com" \
+    >/dev/null 2>&1
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+    -keyout "$TMP_DIR/wild.key" -out "$TMP_DIR/wild.crt" \
+    -subj "/CN=*.example.com" -addext "subjectAltName=DNS:*.example.com" \
+    >/dev/null 2>&1
+fi
+
+write_main_config() {
+  local primary_up="$1"
+  local secondary_up="$2"
+  local cfg_out="$3"
+  cat > "$cfg_out" <<EOF
 version: 1
 name: axle-bench
 
 server:
+EOF
+  if [[ "$HAS_TLS" -eq 1 ]]; then
+    cat >> "$cfg_out" <<EOF
+  listen: "127.0.0.1:${TLS_PORT}"
+  http_listen: "127.0.0.1:${GATEWAY_PORT}"
+  tls:
+    certificates:
+      - cert_path: "${TMP_DIR}/exact.crt"
+        key_path: "${TMP_DIR}/exact.key"
+        hosts: ["app.example.com"]
+        default: true
+      - cert_path: "${TMP_DIR}/wild.crt"
+        key_path: "${TMP_DIR}/wild.key"
+        hosts: ["*.example.com"]
+EOF
+  else
+    cat >> "$cfg_out" <<EOF
   listen: "127.0.0.1:${GATEWAY_PORT}"
+EOF
+  fi
+
+  cat >> "$cfg_out" <<EOF
   timeout: "5s"
   max_body_bytes: 4194304
   pool_max_idle_per_host: 256
@@ -78,7 +127,7 @@ endpoints:
     method: "GET"
     output_encoding: "no-op"
     backends:
-      - hosts: ["http://127.0.0.1:${UPSTREAM1_PORT}", "http://127.0.0.1:${UPSTREAM2_PORT}"]
+      - hosts: ["http://127.0.0.1:${primary_up}", "http://127.0.0.1:${secondary_up}"]
         url_pattern: "/ping"
 
   # 2. Single-backend JSON transform (target + nested allow + nested mapping)
@@ -86,7 +135,7 @@ endpoints:
     method: "GET"
     output_encoding: "json"
     backends:
-      - hosts: ["http://127.0.0.1:${UPSTREAM1_PORT}", "http://127.0.0.1:${UPSTREAM2_PORT}"]
+      - hosts: ["http://127.0.0.1:${primary_up}", "http://127.0.0.1:${secondary_up}"]
         url_pattern: "/users/{id}"
         target: "data"
         allow: ["id", "name", "email", "address.city", "address.geo.lat"]
@@ -100,7 +149,7 @@ endpoints:
     method: "GET"
     output_encoding: "json"
     backends:
-      - hosts: ["http://127.0.0.1:${UPSTREAM1_PORT}"]
+      - hosts: ["http://127.0.0.1:${primary_up}"]
         url_pattern: "/users/{id}"
         group: "profile"
         target: "data"
@@ -108,7 +157,7 @@ endpoints:
         mapping:
           email: "contact.email"
           address.city: "city"
-      - hosts: ["http://127.0.0.1:${UPSTREAM2_PORT}"]
+      - hosts: ["http://127.0.0.1:${secondary_up}"]
         url_pattern: "/orders"
         group: "orders"
         is_collection: true
@@ -130,7 +179,7 @@ endpoints:
           sub: "X-User-Id"
           role: "X-User-Role"
     backends:
-      - hosts: ["http://127.0.0.1:${UPSTREAM1_PORT}"]
+      - hosts: ["http://127.0.0.1:${primary_up}"]
         url_pattern: "/ping"
 
   # 5. In-memory TTL cached GET
@@ -139,7 +188,7 @@ endpoints:
     output_encoding: "json"
     cache_ttl: "60s"
     backends:
-      - hosts: ["http://127.0.0.1:${UPSTREAM1_PORT}"]
+      - hosts: ["http://127.0.0.1:${primary_up}"]
         url_pattern: "/ping"
 
   # 6. Response compression (~4 KiB JSON with gzip & brotli)
@@ -152,7 +201,7 @@ endpoints:
       gzip: true
       brotli: true
     backends:
-      - hosts: ["http://127.0.0.1:${UPSTREAM1_PORT}"]
+      - hosts: ["http://127.0.0.1:${primary_up}"]
         url_pattern: "/large"
 
   # 7. Global rate limit only (isolates rate-limit cost; limit never reached)
@@ -164,7 +213,7 @@ endpoints:
       burst: 1000000
       strategy: "global"
     backends:
-      - hosts: ["http://127.0.0.1:${UPSTREAM1_PORT}"]
+      - hosts: ["http://127.0.0.1:${primary_up}"]
         url_pattern: "/ping"
 
   # 8. Cached endpoint driven with unique query keys (every request is a cache miss)
@@ -174,12 +223,75 @@ endpoints:
     cache_ttl: "60s"
     input_query_strings: ["k"]
     backends:
-      - hosts: ["http://127.0.0.1:${UPSTREAM1_PORT}"]
+      - hosts: ["http://127.0.0.1:${primary_up}"]
         url_pattern: "/ping"
+
+  # 10. Gateway API wildcard host + PathType::Prefix + header/query predicate matching + rewrite
+  - hosts: ["*.example.com"]
+    path: "/gw/items"
+    path_type: "prefix"
+    method: "ANY"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["http://127.0.0.1:${primary_up}"]
+        url_pattern: "/ping"
+
+  - hosts: ["*.example.com"]
+    path: "/gw/items"
+    path_type: "prefix"
+    method: "ANY"
+    match_headers:
+      - name: "X-Env"
+        value: "canary"
+    match_query_params:
+      - name: "version"
+        value: "v2 beta"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["http://127.0.0.1:${secondary_up}"]
+        strip_prefix: "/gw/items"
+        add_prefix: "/ping"
+
+  # 11. Gateway API RequestRedirect (301 with replace_prefix, zero upstream hop)
+  - hosts: ["*.example.com"]
+    path: "/gw/old"
+    path_type: "prefix"
+    method: "ANY"
+    redirect:
+      status_code: 301
+      scheme: "https"
+      replace_prefix: "/gw/new"
+
+  # 12. Gateway API RequestMirror (10% fractional shadow traffic on POST JSON body)
+  - hosts: ["*.example.com"]
+    path: "/gw/mirrored"
+    path_type: "prefix"
+    method: "POST"
+    output_encoding: "no-op"
+    mirror:
+      percentage: 10.0
+      backend:
+        hosts: ["http://127.0.0.1:${secondary_up}"]
+        url_pattern: "/ping"
+    backends:
+      - hosts: ["http://127.0.0.1:${primary_up}"]
+        url_pattern: "/ping"
+
+  # 14. Gateway API GRPCRoute (HTTP/2 h2c + grpc-status trailers)
+  - hosts: ["grpc.example.com"]
+    path: "/pkg.Users/GetUser"
+    path_type: "exact"
+    method: "POST"
+    output_encoding: "no-op"
+    input_headers: ["*"]
+    backends:
+      - hosts: ["http://127.0.0.1:${primary_up}"]
+        http2_only: true
+        preserve_host: true
 EOF
 
-if [[ "$CLUSTER_MODE" != "off" ]]; then
-  cat >> "$BENCH_CFG" <<EOF
+  if [[ "$CLUSTER_MODE" != "off" ]]; then
+    cat >> "$cfg_out" <<EOF
 
 cluster:
   enabled: true
@@ -189,12 +301,15 @@ cluster:
   rate_limit:
     mode: "${CLUSTER_MODE}"
 EOF
-fi
+  fi
+}
+
+write_main_config "$UPSTREAM1_PORT" "$UPSTREAM2_PORT" "$BENCH_CFG"
 
 echo "==> Validating benchmark config..."
 "$AXLE_BIN" check -c "$BENCH_CFG"
 
-echo "==> Starting 2 mock upstream servers + Axle gateway..."
+echo "==> Starting 2 mock upstream servers (HTTP/1.1 + HTTP/2 h2c) + Axle gateway..."
 ./target/release/examples/mock_upstream "127.0.0.1:${UPSTREAM1_PORT}" &
 UP1_PID=$!
 ./target/release/examples/mock_upstream "127.0.0.1:${UPSTREAM2_PORT}" &
@@ -241,13 +356,14 @@ echo "--------------------------------------------------------------------------
 
 run_bench() {
   local label="$1"
-  local url="$2"
-  shift 2
+  local expected_code="$2"
+  local url="$3"
+  shift 3
   local json_out="$TMP_DIR/out.json"
   oha --no-tui --output-format json -z "$DURATION" -c "$CONCURRENCY" "$@" "$url" > "$json_out"
-  python3 - "$label" "$json_out" <<'PY'
+  python3 - "$label" "$expected_code" "$json_out" <<'PY'
 import json, sys
-label, path = sys.argv[1], sys.argv[2]
+label, expected, path = sys.argv[1], sys.argv[2], sys.argv[3]
 with open(path) as f:
     d = json.load(f)
 s = d["summary"]
@@ -257,32 +373,335 @@ avg = s.get("average", 0.0) * 1000.0
 p50 = p.get("p50", 0.0) * 1000.0
 p95 = p.get("p95", 0.0) * 1000.0
 p99 = p.get("p99", 0.0) * 1000.0
-ok = s.get("successRate", 0.0) * 100.0
+codes = d.get("statusCodeDistribution", {})
+total = sum(codes.values()) or 1
+ok_cnt = codes.get(expected, 0)
+ok = (ok_cnt / total) * 100.0
 mbps = s.get("sizePerSec", 0.0) / (1024.0 * 1024.0)
 print(f"{label:<34} {rps:>11,.0f} {avg:>8.2f} {p50:>8.2f} {p95:>8.2f} {p99:>8.2f} {ok:>7.2f}% {mbps:>9.2f}")
 PY
 }
 
-run_bench "0. Direct Upstream (baseline)"  "http://127.0.0.1:${UPSTREAM1_PORT}/ping"
-run_bench "1. no-op Streaming PassThrough" "http://127.0.0.1:${GATEWAY_PORT}/bench/noop"
-run_bench "2. JSON Nested Transform"       "http://127.0.0.1:${GATEWAY_PORT}/bench/transform/42"
-run_bench "3. 2-Backend Parallel Fan-Out"  "http://127.0.0.1:${GATEWAY_PORT}/bench/fanout/42"
-run_bench "4. JWT HS256 + IP RateLimit"    "http://127.0.0.1:${GATEWAY_PORT}/bench/secure" \
+run_bench "0. Direct Upstream (baseline)"  200 "http://127.0.0.1:${UPSTREAM1_PORT}/ping"
+run_bench "1. no-op Streaming PassThrough" 200 "http://127.0.0.1:${GATEWAY_PORT}/bench/noop"
+run_bench "2. JSON Nested Transform"       200 "http://127.0.0.1:${GATEWAY_PORT}/bench/transform/42"
+run_bench "3. 2-Backend Parallel Fan-Out"  200 "http://127.0.0.1:${GATEWAY_PORT}/bench/fanout/42"
+run_bench "4. JWT HS256 + IP RateLimit"    200 "http://127.0.0.1:${GATEWAY_PORT}/bench/secure" \
   -H "Authorization: Bearer ${JWT_TOKEN}"
-run_bench "5. In-Memory Cached GET"        "http://127.0.0.1:${GATEWAY_PORT}/bench/cached"
-run_bench "6. Compressed JSON (~4KB gzip)" "http://127.0.0.1:${GATEWAY_PORT}/bench/compressed" \
+run_bench "5. In-Memory Cached GET"        200 "http://127.0.0.1:${GATEWAY_PORT}/bench/cached"
+run_bench "6. Compressed JSON (~4KB gzip)" 200 "http://127.0.0.1:${GATEWAY_PORT}/bench/compressed" \
   -H "Accept-Encoding: gzip"
-run_bench "7. Compressed JSON (~4KB br)"   "http://127.0.0.1:${GATEWAY_PORT}/bench/compressed" \
+run_bench "7. Compressed JSON (~4KB br)"   200 "http://127.0.0.1:${GATEWAY_PORT}/bench/compressed" \
   -H "Accept-Encoding: br"
-run_bench "8. Global RateLimit Only"       "http://127.0.0.1:${GATEWAY_PORT}/bench/ratelimited"
-run_bench "9. Cache Miss (unique keys)"    "http://127.0.0.1:${GATEWAY_PORT}/bench/cache-miss\\?k=[a-z0-9]{16}" \
+run_bench "8. Global RateLimit Only"       200 "http://127.0.0.1:${GATEWAY_PORT}/bench/ratelimited"
+run_bench "9. Cache Miss (unique keys)"    200 "http://127.0.0.1:${GATEWAY_PORT}/bench/cache-miss\\?k=[a-z0-9]{16}" \
   --rand-regex-url
+run_bench "10. GW Wildcard+Prefix+Hdr/Qry" 200 "http://127.0.0.1:${GATEWAY_PORT}/gw/items?version=v2%20beta" \
+  -H "Host: api.example.com" -H "X-Env: canary"
+run_bench "11. GW RequestRedirect (301)"   301 "http://127.0.0.1:${GATEWAY_PORT}/gw/old/docs?p=1" \
+  -H "Host: api.example.com"
+run_bench "12. GW RequestMirror (10% POST)" 200 "http://127.0.0.1:${GATEWAY_PORT}/gw/mirrored" \
+  -m POST -H "Host: api.example.com" -H "Content-Type: application/json" -d '{"event":"order","id":42}'
+if [[ "$HAS_TLS" -eq 1 ]]; then
+  run_bench "13. Multi-Cert SNI TLS + HTTP/2" 200 "https://api.example.com/bench/noop" \
+    --insecure --http2 --connect-to "api.example.com:443:127.0.0.1:${TLS_PORT}"
+fi
+run_bench "14. gRPC over HTTP/2 (h2c)"     200 "http://grpc.example.com/pkg.Users/GetUser" \
+  --http2 -m POST -H "content-type: application/grpc" -H "te: trailers" \
+  --connect-to "grpc.example.com:80:127.0.0.1:${GATEWAY_PORT}"
 
-echo "=================================================================================================="
+# 15. Live SIGHUP hot-swap under active load (toggles upstream order every 500ms)
+(
+  flip=0
+  while kill -0 "$AXLE_PID" 2>/dev/null; do
+    sleep 0.5
+    if [[ "$flip" -eq 0 ]]; then
+      write_main_config "$UPSTREAM2_PORT" "$UPSTREAM1_PORT" "$BENCH_CFG.tmp"
+      flip=1
+    else
+      write_main_config "$UPSTREAM1_PORT" "$UPSTREAM2_PORT" "$BENCH_CFG.tmp"
+      flip=0
+    fi
+    mv -f "$BENCH_CFG.tmp" "$BENCH_CFG"
+    kill -HUP "$AXLE_PID" 2>/dev/null || break
+  done
+) &
+SIGHUP_LOOP_PID=$!
+EXTRA_PIDS+=("$SIGHUP_LOOP_PID")
+run_bench "15. Live SIGHUP Swap Under Load" 200 "http://127.0.0.1:${GATEWAY_PORT}/bench/noop"
+kill "$SIGHUP_LOOP_PID" 2>/dev/null || true
+wait "$SIGHUP_LOOP_PID" 2>/dev/null || true
 
 RSS_KB="$(ps -o rss= -p "$AXLE_PID" | tr -d ' ')"
 RSS_MB="$(python3 -c "print(f'{int(${RSS_KB:-0})/1024:.2f}')")"
+METRICS_SNAP="$(curl -sf "http://127.0.0.1:${GATEWAY_PORT}/__metrics" | grep -E "^axle_(http_requests_total|http_responses_total|backend_requests_total|backend_errors_total|cache_requests_total|endpoint_requests_total|cluster_redis_up|cluster_fallback_total|cache_l2_hits_total)" || true)"
+
+# 16. High-Route-Count Table (250 virtual hosts x 2 prefix paths = 500 routes)
+python3 - "$HIGH_CFG" "$HIGH_ROUTES_PORT" "$UPSTREAM1_PORT" "$HIGH_ROUTE_HOSTS" <<'PY'
+import sys
+out_path, port, up1, n_hosts = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+lines = [
+    "version: 1",
+    "name: axle-high-routes",
+    "server:",
+    f'  listen: "127.0.0.1:{port}"',
+    '  timeout: "5s"',
+    "  pool_max_idle_per_host: 256",
+    "  tcp_nodelay: true",
+    "  access_log: false",
+    "logging:",
+    '  level: "warn"',
+    "endpoints:",
+]
+for i in range(n_hosts):
+    h = f"svc-{i:03d}.bench.local"
+    for p in ("/api", "/v2"):
+        lines += [
+            f'  - hosts: ["{h}"]',
+            f'    path: "{p}"',
+            '    path_type: "prefix"',
+            '    method: "ANY"',
+            '    output_encoding: "no-op"',
+            "    backends:",
+            f'      - hosts: ["http://127.0.0.1:{up1}"]',
+            '        url_pattern: "/ping"',
+        ]
+with open(out_path, "w") as f:
+    f.write("\n".join(lines) + "\n")
+PY
+
+HR_START_NS="$(date +%s%N)"
+"$AXLE_BIN" run -c "$HIGH_CFG" &
+HR_PID=$!
+EXTRA_PIDS+=("$HR_PID")
+for _ in $(seq 1 100); do
+  if ! kill -0 "$HR_PID" 2>/dev/null; then
+    echo "ERROR: High-route Axle instance exited unexpectedly" >&2
+    exit 1
+  fi
+  if curl -sf "http://127.0.0.1:${HIGH_ROUTES_PORT}/__health" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.02
+done
+if ! curl -sf "http://127.0.0.1:${HIGH_ROUTES_PORT}/__health" >/dev/null 2>&1; then
+  echo "ERROR: High-route Axle instance did not become ready" >&2
+  exit 1
+fi
+HR_END_NS="$(date +%s%N)"
+HR_BOOT_MS="$(python3 -c "print(f'{(${HR_END_NS}-${HR_START_NS})/1e6:.1f}')")"
+LAST_HOST="$(printf 'svc-%03d.bench.local' $((HIGH_ROUTE_HOSTS - 1)))"
+TOTAL_ROUTES=$((HIGH_ROUTE_HOSTS * 2))
+run_bench "16. High-Route Table (${TOTAL_ROUTES} routes)" 200 "http://127.0.0.1:${HIGH_ROUTES_PORT}/v2/items" \
+  -H "Host: ${LAST_HOST}"
+HR_RSS_KB="$(ps -o rss= -p "$HR_PID" | tr -d ' ')"
+HR_RSS_MB="$(python3 -c "print(f'{int(${HR_RSS_KB:-0})/1024:.2f}')")"
+kill "$HR_PID" 2>/dev/null || true
+wait "$HR_PID" 2>/dev/null || true
+
+# 17. Live K8s Controller (`axle kube`) EndpointSlice WATCH hot-swap under load (when `k8s` feature is enabled)
+KUBE_SWAP_NOTE=""
+if "$AXLE_BIN" help kube >/dev/null 2>&1; then
+  KUBE_API_PORT_FILE="$TMP_DIR/kube-api.port"
+  KUBE_SWAPS_FILE="$TMP_DIR/kube-swaps.count"
+  KUBECONFIG_PATH="$TMP_DIR/kubeconfig.yaml"
+  python3 - "$KUBE_API_PORT_FILE" "$KUBE_SWAPS_FILE" "$UPSTREAM1_PORT" "$UPSTREAM2_PORT" <<'PY' &
+import http.server, json, queue, socketserver, sys, threading, time
+
+port_file, swaps_file, up1, up2 = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+watch_queues = []
+watch_lock = threading.Lock()
+state = {"port": up1, "rv": 1, "swaps": 0}
+
+def make_slice(port, rv):
+    return {
+        "metadata": {
+            "name": "bench-svc-slice",
+            "namespace": "bench",
+            "resourceVersion": str(rv),
+            "labels": {"kubernetes.io/service-name": "bench-svc"},
+        },
+        "addressType": "IPv4",
+        "endpoints": [{"addresses": ["127.0.0.1"], "conditions": {"ready": True}}],
+        "ports": [{"name": "http", "port": port}],
+    }
+
+LISTS = {
+    "/apis/gateway.networking.k8s.io/v1/gatewayclasses": [
+        {"metadata": {"name": "axle", "generation": 1}, "spec": {"controllerName": "axle.io/gateway-controller"}}
+    ],
+    "/apis/gateway.networking.k8s.io/v1/gateways": [
+        {
+            "metadata": {"name": "bench-gw", "namespace": "bench", "generation": 1},
+            "spec": {
+                "gatewayClassName": "axle",
+                "listeners": [{
+                    "name": "http", "hostname": "k8s.example.com", "port": 8080, "protocol": "HTTP",
+                    "allowedRoutes": {"namespaces": {"from": "All"}},
+                }],
+            },
+        }
+    ],
+    "/apis/gateway.networking.k8s.io/v1/httproutes": [
+        {
+            "metadata": {"name": "bench-route", "namespace": "bench", "generation": 1},
+            "spec": {
+                "parentRefs": [{"name": "bench-gw", "namespace": "bench", "sectionName": "http"}],
+                "hostnames": ["k8s.example.com"],
+                "rules": [{
+                    "matches": [{"path": {"type": "PathPrefix", "value": "/ping"}}],
+                    "backendRefs": [{"name": "bench-svc", "port": 80}],
+                }],
+            },
+        }
+    ],
+    "/api/v1/services": [
+        {"metadata": {"name": "bench-svc", "namespace": "bench"}, "spec": {"ports": [{"name": "http", "port": 80}]}}
+    ],
+    "/api/v1/secrets": [],
+    "/apis/gateway.networking.k8s.io/v1/referencegrants": [],
+    "/apis/gateway.networking.k8s.io/v1/grpcroutes": [],
+}
+
+class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *args): pass
+    def do_PATCH(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        if n > 0:
+            self.rfile.read(n)
+        body = b'{"status":"ok"}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        path, _, query = self.path.partition("?")
+        if "watch=true" in query:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            q = queue.Queue()
+            with watch_lock:
+                watch_queues.append((path, q))
+            try:
+                while True:
+                    line = q.get()
+                    chunk = f"{len(line):x}\r\n".encode() + line + b"\r\n"
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+            except Exception:
+                pass
+            return
+        if path == "/apis/discovery.k8s.io/v1/endpointslices":
+            items = [make_slice(state["port"], state["rv"])]
+        elif path in LISTS:
+            items = LISTS[path]
+        else:
+            body = b'{"code":404,"reason":"NotFound"}'
+            self.send_response(404)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        body = json.dumps({"metadata": {"resourceVersion": str(state["rv"])}, "items": items}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+def emitter():
+    while True:
+        time.sleep(0.5)
+        state["port"] = up2 if state["port"] == up1 else up1
+        state["rv"] += 1
+        state["swaps"] += 1
+        with open(swaps_file, "w") as f:
+            f.write(str(state["swaps"]))
+        ev = (json.dumps({"type": "MODIFIED", "object": make_slice(state["port"], state["rv"])}) + "\n").encode()
+        with watch_lock:
+            for p, q in list(watch_queues):
+                if p == "/apis/discovery.k8s.io/v1/endpointslices":
+                    q.put(ev)
+
+httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+with open(port_file, "w") as f:
+    f.write(str(httpd.server_address[1]))
+threading.Thread(target=emitter, daemon=True).start()
+httpd.serve_forever()
+PY
+  MOCK_KUBE_PID=$!
+  EXTRA_PIDS+=("$MOCK_KUBE_PID")
+  for _ in $(seq 1 50); do
+    [[ -s "$KUBE_API_PORT_FILE" ]] && break
+    sleep 0.05
+  done
+  KUBE_API_PORT="$(cat "$KUBE_API_PORT_FILE")"
+  cat > "$KUBECONFIG_PATH" <<EOF
+apiVersion: v1
+kind: Config
+current-context: bench
+clusters:
+  - name: bench
+    cluster:
+      server: "http://127.0.0.1:${KUBE_API_PORT}"
+contexts:
+  - name: bench
+    context:
+      cluster: bench
+      user: bench
+users:
+  - name: bench
+    user:
+      token: "bench-token"
+EOF
+  "$AXLE_BIN" kube \
+    --mode=gateway \
+    --kubeconfig="$KUBECONFIG_PATH" \
+    --listen="127.0.0.1:${KUBE_GW_PORT}" \
+    --no-leader-election \
+    --log-level=warn &
+  KUBE_AXLE_PID=$!
+  EXTRA_PIDS+=("$KUBE_AXLE_PID")
+  for _ in $(seq 1 100); do
+    if ! kill -0 "$KUBE_AXLE_PID" 2>/dev/null; then
+      echo "ERROR: axle kube controller exited unexpectedly" >&2
+      exit 1
+    fi
+    if curl -sf "http://127.0.0.1:${KUBE_GW_PORT}/__ready" >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.05
+  done
+  if ! curl -sf "http://127.0.0.1:${KUBE_GW_PORT}/__ready" >/dev/null 2>&1; then
+    echo "ERROR: axle kube controller did not become ready" >&2
+    exit 1
+  fi
+  SWAPS_BEFORE="$(cat "$KUBE_SWAPS_FILE" 2>/dev/null || echo 0)"
+  run_bench "17. Live K8s WATCH Swap (kube)" 200 "http://127.0.0.1:${KUBE_GW_PORT}/ping" \
+    -H "Host: k8s.example.com"
+  SWAPS_AFTER="$(cat "$KUBE_SWAPS_FILE" 2>/dev/null || echo 0)"
+  KUBE_RSS_KB="$(ps -o rss= -p "$KUBE_AXLE_PID" | tr -d ' ')"
+  KUBE_RSS_MB="$(python3 -c "print(f'{int(${KUBE_RSS_KB:-0})/1024:.2f}')")"
+  KUBE_SWAP_NOTE="==> Live K8s Controller (axle kube): $((SWAPS_AFTER - SWAPS_BEFORE)) live EndpointSlice WATCH swaps during load | RSS: ${KUBE_RSS_MB} MiB"
+  kill "$KUBE_AXLE_PID" "$MOCK_KUBE_PID" 2>/dev/null || true
+  wait "$KUBE_AXLE_PID" "$MOCK_KUBE_PID" 2>/dev/null || true
+fi
+
+echo "=================================================================================================="
 echo ""
-echo "==> Axle Process Memory (RSS): ${RSS_MB} MiB"
+echo "==> Axle Process Memory (RSS, main suite): ${RSS_MB} MiB"
+echo "==> High-Route Table (${TOTAL_ROUTES} routes): ready in ${HR_BOOT_MS} ms | RSS: ${HR_RSS_MB} MiB"
+if [[ -n "$KUBE_SWAP_NOTE" ]]; then
+  echo "$KUBE_SWAP_NOTE"
+fi
 echo "==> Axle /__metrics snapshot (key counters):"
-curl -sf "http://127.0.0.1:${GATEWAY_PORT}/__metrics" | grep -E "^axle_(http_requests_total|http_responses_total|backend_requests_total|backend_errors_total|cache_requests_total|endpoint_requests_total|cluster_redis_up|cluster_fallback_total|cache_l2_hits_total)" || true
+printf '%s\n' "$METRICS_SNAP"
