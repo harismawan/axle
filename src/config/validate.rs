@@ -1,6 +1,7 @@
 use super::{
     normalize_route_host, AuthConfig, ClientAuthMode, ClusterConfig, ConfigError, CorsConfig,
-    GatewayConfig, OutputEncoding, PathType, RateLimitConfig, RateLimitStrategy, RedirectConfig,
+    GatewayConfig, ListenerProtocol, OutputEncoding, PathType, RateLimitConfig, RateLimitStrategy,
+    RedirectConfig,
 };
 use http::header::{HeaderName, HeaderValue};
 use http::{Method, Uri};
@@ -439,7 +440,8 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         errors.push("endpoints must contain at least one endpoint definition (or configure default_backend)".into());
     }
 
-    let mut seen_routes: HashSet<(Option<String>, String, bool, String)> = HashSet::new();
+    let mut seen_routes: HashSet<(Option<String>, ListenerProtocol, String, bool, String)> =
+        HashSet::new();
 
     for (ep_idx, ep) in cfg.endpoints.iter().enumerate() {
         let prefix = format!("endpoints[{ep_idx}] ({})", ep.path);
@@ -480,14 +482,26 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         }
 
         let is_prefix = ep.path_type == PathType::Prefix;
+        let route_protocols: &[ListenerProtocol] = match ep.listener_protocol {
+            Some(ListenerProtocol::Http) => &[ListenerProtocol::Http],
+            Some(ListenerProtocol::Https) => &[ListenerProtocol::Https],
+            None => &[ListenerProtocol::Http, ListenerProtocol::Https],
+        };
 
         if ep.hosts.is_empty() {
-            if !seen_routes.insert((
-                None,
-                method_upper.clone(),
-                is_prefix,
-                norm_route_path.clone(),
-            )) {
+            let mut dup = false;
+            for &proto in route_protocols {
+                if !seen_routes.insert((
+                    None,
+                    proto,
+                    method_upper.clone(),
+                    is_prefix,
+                    norm_route_path.clone(),
+                )) {
+                    dup = true;
+                }
+            }
+            if dup {
                 errors.push(format!(
                     "{prefix}: duplicate route for {} {}",
                     method_upper, ep.path
@@ -502,16 +516,25 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
                             errors.push(format!(
                                 "{prefix}.hosts[{h_idx}]: duplicate host '{raw_host}' on the same endpoint"
                             ));
-                        } else if !seen_routes.insert((
-                            Some(norm.clone()),
-                            method_upper.clone(),
-                            is_prefix,
-                            norm_route_path.clone(),
-                        )) {
-                            errors.push(format!(
-                                "{prefix}: duplicate route for {} {norm}{}",
-                                method_upper, ep.path
-                            ));
+                        } else {
+                            let mut dup = false;
+                            for &proto in route_protocols {
+                                if !seen_routes.insert((
+                                    Some(norm.clone()),
+                                    proto,
+                                    method_upper.clone(),
+                                    is_prefix,
+                                    norm_route_path.clone(),
+                                )) {
+                                    dup = true;
+                                }
+                            }
+                            if dup {
+                                errors.push(format!(
+                                    "{prefix}: duplicate route for {} {norm}{}",
+                                    method_upper, ep.path
+                                ));
+                            }
                         }
                     }
                     Err(msg) => {
@@ -719,7 +742,31 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
             }
         }
 
-        if let Some(redir) = &ep.redirect {
+        if let Some(code) = ep.static_status {
+            if !(400..=599).contains(&code) {
+                errors.push(format!(
+                    "{prefix}: static_status {code} must be between 400 and 599"
+                ));
+            }
+            if !ep.backends.is_empty() {
+                errors.push(format!(
+                    "{prefix}: cannot configure both 'static_status' and 'backends' on the same endpoint"
+                ));
+            }
+            if ep.redirect.is_some() {
+                errors.push(format!(
+                    "{prefix}: cannot configure both 'static_status' and 'redirect' on the same endpoint"
+                ));
+            }
+            if ep.cache_ttl.is_some()
+                || ep.cache_max_bytes.is_some()
+                || ep.cache_stale_while_revalidate.is_some()
+            {
+                errors.push(format!(
+                    "{prefix}: cannot configure response caching on a 'static_status' endpoint"
+                ));
+            }
+        } else if let Some(redir) = &ep.redirect {
             if !ep.backends.is_empty() {
                 errors.push(format!(
                     "{prefix}: cannot configure both 'redirect' and 'backends' on the same endpoint"

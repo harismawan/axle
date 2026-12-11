@@ -1,0 +1,1317 @@
+#![cfg(feature = "k8s")]
+
+use axle::k8s::client::{KubeClient, KubeClientConfig};
+use axle::k8s::controller::spawn_kube_reconciler;
+use axle::k8s::{KubeControllerConfig, KubeMode};
+use axle::server::{serve_with_listener, serve_with_listener_and_tls_holder};
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use bytes::Bytes;
+use http::{Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::body::{Frame, Incoming};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use parking_lot::Mutex;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{broadcast, oneshot, watch};
+
+/// Lightweight mock HTTP/1.1 upstream pod returning its SocketAddr.
+async fn spawn_pod<F, Fut>(handler: F) -> SocketAddr
+where
+    F: Fn(Request<Incoming>) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Response<Full<Bytes>>> + Send + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handler = Arc::new(handler);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let h = Arc::clone(&handler);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req| {
+                    let h = Arc::clone(&h);
+                    async move { Ok::<_, Infallible>(h(req).await) }
+                });
+                let _ = http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+    addr
+}
+
+type MockBody = http_body_util::combinators::BoxBody<Bytes, Infallible>;
+
+/// In-memory mock Kubernetes API server supporting LIST, streaming NDJSON WATCH,
+/// 404 for missing CRDs, Lease GET/POST/PUT, PATCH `/status` recording, and optional LIST gate.
+struct MockKubeApi {
+    lists: Mutex<HashMap<String, Value>>,
+    leases: Mutex<HashMap<String, Value>>,
+    status_patches: Mutex<Vec<(String, Value)>>,
+    watch_tx: broadcast::Sender<(String, String)>,
+    list_gate: Mutex<Option<watch::Receiver<bool>>>,
+}
+
+impl MockKubeApi {
+    fn new() -> Arc<Self> {
+        let (watch_tx, _) = broadcast::channel(64);
+        Arc::new(Self {
+            lists: Mutex::new(HashMap::new()),
+            leases: Mutex::new(HashMap::new()),
+            status_patches: Mutex::new(Vec::new()),
+            watch_tx,
+            list_gate: Mutex::new(None),
+        })
+    }
+
+    fn set_list_gate(&self, rx: watch::Receiver<bool>) {
+        *self.list_gate.lock() = Some(rx);
+    }
+
+    fn set_list(&self, path: &str, items: Vec<Value>, rv: &str) {
+        self.lists.lock().insert(
+            path.to_string(),
+            json!({
+                "metadata": { "resourceVersion": rv },
+                "items": items
+            }),
+        );
+    }
+
+    fn emit_watch(&self, path: &str, event: Value) {
+        let line = format!("{}\n", serde_json::to_string(&event).unwrap());
+        let _ = self.watch_tx.send((path.to_string(), line));
+    }
+
+    fn status_patches(&self) -> Vec<(String, Value)> {
+        self.status_patches.lock().clone()
+    }
+
+    async fn start(self: Arc<Self>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let api = Arc::clone(&self);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req| {
+                        let api = Arc::clone(&api);
+                        async move { Ok::<_, Infallible>(api.handle(req).await) }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    async fn handle(self: Arc<Self>, req: Request<Incoming>) -> Response<MockBody> {
+        let method = req.method().clone();
+        let path = req.uri().path().to_string();
+        let query = req.uri().query().unwrap_or("").to_string();
+
+        // Status PATCH
+        if method == Method::PATCH && path.ends_with("/status") {
+            let body = req.into_body().collect().await.unwrap().to_bytes();
+            let val: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+            self.status_patches.lock().push((path, val));
+            return json_resp(StatusCode::OK, json!({ "status": "ok" }));
+        }
+
+        // Lease CRUD (`coordination.k8s.io/v1`)
+        if path.contains("/apis/coordination.k8s.io/v1/") {
+            if method == Method::GET {
+                if let Some(lease) = self.leases.lock().get(&path).cloned() {
+                    return json_resp(StatusCode::OK, lease);
+                }
+                return json_resp(
+                    StatusCode::NOT_FOUND,
+                    json!({ "code": 404, "reason": "NotFound", "message": "lease not found" }),
+                );
+            }
+            if method == Method::POST {
+                let body = req.into_body().collect().await.unwrap().to_bytes();
+                let mut val: Value = serde_json::from_slice(&body).unwrap();
+                let name = val["metadata"]["name"]
+                    .as_str()
+                    .unwrap_or("lease")
+                    .to_string();
+                val["metadata"]["resourceVersion"] = json!("1");
+                let item_path = format!("{path}/{name}");
+                let mut map = self.leases.lock();
+                if map.contains_key(&item_path) {
+                    return json_resp(
+                        StatusCode::CONFLICT,
+                        json!({ "code": 409, "reason": "AlreadyExists" }),
+                    );
+                }
+                map.insert(item_path, val.clone());
+                return json_resp(StatusCode::CREATED, val);
+            }
+            if method == Method::PUT {
+                let body = req.into_body().collect().await.unwrap().to_bytes();
+                let mut val: Value = serde_json::from_slice(&body).unwrap();
+                val["metadata"]["resourceVersion"] = json!("2");
+                self.leases.lock().insert(path, val.clone());
+                return json_resp(StatusCode::OK, val);
+            }
+        }
+
+        // Streaming WATCH
+        if method == Method::GET && query.contains("watch=true") {
+            let rx = self.watch_tx.subscribe();
+            let target_path = path.clone();
+            let stream = futures_util::stream::unfold(
+                (rx, target_path),
+                |(mut rx, target_path)| async move {
+                    loop {
+                        match rx.recv().await {
+                            Ok((ev_path, line)) if ev_path == target_path => {
+                                return Some((
+                                    Ok::<_, Infallible>(Frame::data(Bytes::from(line))),
+                                    (rx, target_path),
+                                ));
+                            }
+                            Ok(_) => continue,
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => return None,
+                        }
+                    }
+                },
+            );
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(StreamBody::new(stream).boxed())
+                .unwrap();
+        }
+
+        // LIST
+        if method == Method::GET {
+            let gate = self.list_gate.lock().clone();
+            if let Some(mut rx) = gate {
+                while !*rx.borrow() {
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }
+            if let Some(val) = self.lists.lock().get(&path).cloned() {
+                return json_resp(StatusCode::OK, val);
+            }
+            return json_resp(
+                StatusCode::NOT_FOUND,
+                json!({ "code": 404, "reason": "NotFound", "message": "not found" }),
+            );
+        }
+
+        json_resp(StatusCode::METHOD_NOT_ALLOWED, json!({}))
+    }
+}
+
+fn json_resp(status: StatusCode, val: Value) -> Response<MockBody> {
+    let bytes = serde_json::to_vec(&val).unwrap();
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(bytes)).boxed())
+        .unwrap()
+}
+
+#[allow(deprecated)]
+#[tokio::test]
+async fn k8s_ingress_end_to_end_sni_tls_live_endpointslice_update_and_status() {
+    use rustls::pki_types::ServerName;
+    use tokio_rustls::TlsConnector;
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let pod_a = spawn_pod(|req| async move {
+        let p = req.uri().path().to_string();
+        Response::builder()
+            .status(200)
+            .body(Full::new(Bytes::from(format!("pod-a:{p}"))))
+            .unwrap()
+    })
+    .await;
+    let pod_b = spawn_pod(|req| async move {
+        let p = req.uri().path().to_string();
+        Response::builder()
+            .status(200)
+            .body(Full::new(Bytes::from(format!("pod-b:{p}"))))
+            .unwrap()
+    })
+    .await;
+    let pod_default = spawn_pod(|req| async move {
+        let p = req.uri().path().to_string();
+        Response::builder()
+            .status(200)
+            .body(Full::new(Bytes::from(format!("default:{p}"))))
+            .unwrap()
+    })
+    .await;
+
+    let cert = rcgen::generate_simple_self_signed(vec!["app.local".into()]).unwrap();
+    let cert_der = cert.cert.der().to_vec();
+    let cert_b64 = B64.encode(cert.cert.pem().as_bytes());
+    let key_b64 = B64.encode(cert.signing_key.serialize_pem().as_bytes());
+
+    let api = MockKubeApi::new();
+    api.set_list(
+        "/apis/networking.k8s.io/v1/ingressclasses",
+        vec![json!({
+            "metadata": { "name": "axle" },
+            "spec": { "controller": "axle.io/ingress-controller" }
+        })],
+        "10",
+    );
+    api.set_list(
+        "/api/v1/services",
+        vec![
+            json!({
+                "metadata": { "name": "api-svc", "namespace": "prod" },
+                "spec": { "ports": [{ "name": "http", "port": 80, "targetPort": pod_a.port() }] }
+            }),
+            json!({
+                "metadata": { "name": "fallback-svc", "namespace": "prod" },
+                "spec": { "ports": [{ "name": "http", "port": 80, "targetPort": pod_default.port() }] }
+            }),
+        ],
+        "10",
+    );
+    api.set_list(
+        "/apis/discovery.k8s.io/v1/endpointslices",
+        vec![
+            json!({
+                "metadata": {
+                    "name": "api-svc-slice",
+                    "namespace": "prod",
+                    "labels": { "kubernetes.io/service-name": "api-svc" }
+                },
+                "addressType": "IPv4",
+                "endpoints": [{ "addresses": ["127.0.0.1"], "conditions": { "ready": true } }],
+                "ports": [{ "name": "http", "port": pod_a.port() }]
+            }),
+            json!({
+                "metadata": {
+                    "name": "fallback-svc-slice",
+                    "namespace": "prod",
+                    "labels": { "kubernetes.io/service-name": "fallback-svc" }
+                },
+                "addressType": "IPv4",
+                "endpoints": [{ "addresses": ["127.0.0.1"], "conditions": { "ready": true } }],
+                "ports": [{ "name": "http", "port": pod_default.port() }]
+            }),
+        ],
+        "10",
+    );
+    api.set_list(
+        "/api/v1/secrets",
+        vec![json!({
+            "metadata": { "name": "app-tls", "namespace": "prod" },
+            "type": "kubernetes.io/tls",
+            "data": { "tls.crt": cert_b64, "tls.key": key_b64 }
+        })],
+        "10",
+    );
+    api.set_list(
+        "/apis/networking.k8s.io/v1/ingresses",
+        vec![json!({
+            "metadata": {
+                "name": "demo-ing",
+                "namespace": "prod",
+                "annotations": {
+                    "axle.io/strip-prefix": "/api"
+                }
+            },
+            "spec": {
+                "ingressClassName": "axle",
+                "defaultBackend": {
+                    "service": { "name": "fallback-svc", "port": { "number": 80 } }
+                },
+                "tls": [{ "hosts": ["app.local"], "secretName": "app-tls" }],
+                "rules": [{
+                    "host": "app.local",
+                    "http": {
+                        "paths": [{
+                            "path": "/api",
+                            "pathType": "Prefix",
+                            "backend": {
+                                "service": { "name": "api-svc", "port": { "number": 80 } }
+                            }
+                        }]
+                    }
+                }]
+            }
+        })],
+        "10",
+    );
+
+    let api_url = Arc::clone(&api).start().await;
+    let kube_client = KubeClient::from_config(KubeClientConfig {
+        base_url: api_url,
+        ca_pem: None,
+        client_cert_pem: None,
+        client_key_pem: None,
+        insecure_skip_tls_verify: false,
+        bearer_token: Some("test-token".into()),
+        bearer_token_file: None,
+    })
+    .unwrap();
+
+    let mut cfg = KubeControllerConfig {
+        mode: KubeMode::Ingress,
+        publish_address: Some("203.0.113.55".into()),
+        leader_election: true,
+        lease_namespace: "axle-system".into(),
+        lease_name: "axle-test-leader".into(),
+        holder_identity: "pod-leader-1".into(),
+        reconcile_debounce: Duration::from_millis(20),
+        ..Default::default()
+    };
+    cfg.server.http_listen = Some("127.0.0.1:0".into()); // enables TLS mode on primary listener
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let handles = spawn_kube_reconciler(kube_client, cfg, stop_rx);
+
+    let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tls_addr = tls_listener.local_addr().unwrap();
+    let (srv_tx, srv_rx) = oneshot::channel::<()>();
+    let sh = Arc::clone(&handles.state_holder);
+    let th = Arc::clone(&handles.tls_holder);
+    tokio::spawn(async move {
+        let _ = serve_with_listener_and_tls_holder(tls_listener, sh, th, async move {
+            let _ = srv_rx.await;
+        })
+        .await;
+    });
+
+    // Wait until controller reconciles endpoints & TLS secret
+    for _ in 0..80 {
+        if !handles.state_holder.load().config.endpoints.is_empty()
+            && !api.status_patches().is_empty()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        !handles.state_holder.load().config.endpoints.is_empty(),
+        "Ingress route should be reconciled"
+    );
+
+    // Verify SNI TLS handshake presents the K8s Secret cert for app.local
+    #[derive(Debug)]
+    struct AnyCert;
+    impl rustls::client::danger::ServerCertVerifier for AnyCert {
+        fn verify_server_cert(
+            &self,
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &[rustls::pki_types::CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            rustls::crypto::ring::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+    let tls_cfg = Arc::new(
+        rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AnyCert))
+            .with_no_client_auth(),
+    );
+    let tcp = TcpStream::connect(tls_addr).await.unwrap();
+    let tls = TlsConnector::from(tls_cfg)
+        .connect(ServerName::try_from("app.local").unwrap(), tcp)
+        .await
+        .unwrap();
+    assert_eq!(
+        tls.get_ref().1.peer_certificates().unwrap()[0].as_ref(),
+        cert_der.as_slice()
+    );
+
+    // Send HTTPS traffic via reqwest with custom SNI resolve -> routed to pod-a with strip-prefix
+    let client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .resolve("app.local", tls_addr)
+        .build()
+        .unwrap();
+    let r1 = client
+        .get(format!("https://app.local:{}/api/orders", tls_addr.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+    assert_eq!(r1.text().await.unwrap(), "pod-a:/orders");
+
+    // Unmatched path hits Ingress defaultBackend (pod-default)
+    let r_def = client
+        .get(format!("https://app.local:{}/missing", tls_addr.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_def.status(), 200);
+    assert_eq!(r_def.text().await.unwrap(), "default:/missing");
+
+    // Emit live EndpointSlice WATCH MODIFIED event swapping pod-a -> pod-b
+    api.emit_watch(
+        "/apis/discovery.k8s.io/v1/endpointslices",
+        json!({
+            "type": "MODIFIED",
+            "object": {
+                "metadata": {
+                    "name": "api-svc-slice",
+                    "namespace": "prod",
+                    "resourceVersion": "11",
+                    "labels": { "kubernetes.io/service-name": "api-svc" }
+                },
+                "addressType": "IPv4",
+                "endpoints": [{ "addresses": ["127.0.0.1"], "conditions": { "ready": true } }],
+                "ports": [{ "name": "http", "port": pod_b.port() }]
+            }
+        }),
+    );
+
+    // Wait for hot-swap to pod-b
+    let mut saw_pod_b = false;
+    for _ in 0..40 {
+        let body = client
+            .get(format!("https://app.local:{}/api/orders", tls_addr.port()))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        if body == "pod-b:/orders" {
+            saw_pod_b = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        saw_pod_b,
+        "live EndpointSlice watch update must hot-swap traffic to pod-b"
+    );
+
+    // Verify leader patched Ingress.status.loadBalancer.ingress
+    let patches = api.status_patches();
+    assert!(
+        patches.iter().any(|(p, body)| {
+            p == "/apis/networking.k8s.io/v1/namespaces/prod/ingresses/demo-ing/status"
+                && body["status"]["loadBalancer"]["ingress"][0]["ip"] == "203.0.113.55"
+        }),
+        "expected Ingress status patch with publish_address, got: {patches:?}"
+    );
+
+    let _ = stop_tx.send(true);
+    let _ = srv_tx.send(());
+}
+
+#[tokio::test]
+async fn k8s_gateway_api_httproute_weights_filters_referencegrant_and_410_relist() {
+    let pod_a = spawn_pod(|req| async move {
+        let from_gw = req
+            .headers()
+            .get("x-from-gw")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let body = format!("svc-a:{}:{from_gw}", req.uri().path());
+        Response::builder()
+            .status(200)
+            .body(Full::new(Bytes::from(body)))
+            .unwrap()
+    })
+    .await;
+    let pod_b = spawn_pod(|req| async move {
+        let from_gw = req
+            .headers()
+            .get("x-from-gw")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let body = format!("svc-b:{}:{from_gw}", req.uri().path());
+        Response::builder()
+            .status(200)
+            .body(Full::new(Bytes::from(body)))
+            .unwrap()
+    })
+    .await;
+    let pod_shared = spawn_pod(|_req| async move {
+        Response::builder()
+            .status(200)
+            .body(Full::new(Bytes::from("shared-ok")))
+            .unwrap()
+    })
+    .await;
+    let pod_relist = spawn_pod(|_req| async move {
+        Response::builder()
+            .status(200)
+            .body(Full::new(Bytes::from("after-410-relist")))
+            .unwrap()
+    })
+    .await;
+
+    let api = MockKubeApi::new();
+    api.set_list(
+        "/apis/gateway.networking.k8s.io/v1/gatewayclasses",
+        vec![json!({
+            "metadata": { "name": "axle", "generation": 1 },
+            "spec": { "controllerName": "axle.io/gateway-controller" }
+        })],
+        "20",
+    );
+    api.set_list(
+        "/apis/gateway.networking.k8s.io/v1/gateways",
+        vec![json!({
+            "metadata": { "name": "main-gw", "namespace": "infra", "generation": 2 },
+            "spec": {
+                "gatewayClassName": "axle",
+                "listeners": [{
+                    "name": "http",
+                    "hostname": "*.example.com",
+                    "port": 8080,
+                    "protocol": "HTTP",
+                    "allowedRoutes": { "namespaces": { "from": "All" } }
+                }]
+            }
+        })],
+        "20",
+    );
+    api.set_list(
+        "/api/v1/services",
+        vec![
+            json!({
+                "metadata": { "name": "svc-a", "namespace": "app" },
+                "spec": { "ports": [{ "port": 80 }] }
+            }),
+            json!({
+                "metadata": { "name": "svc-b", "namespace": "app" },
+                "spec": { "ports": [{ "port": 80 }] }
+            }),
+            json!({
+                "metadata": { "name": "secret-svc", "namespace": "restricted" },
+                "spec": { "ports": [{ "port": 80 }] }
+            }),
+            json!({
+                "metadata": { "name": "shared-svc", "namespace": "shared" },
+                "spec": { "ports": [{ "port": 80 }] }
+            }),
+            json!({
+                "metadata": { "name": "relist-svc", "namespace": "app" },
+                "spec": { "ports": [{ "port": 80 }] }
+            }),
+        ],
+        "20",
+    );
+    api.set_list(
+        "/apis/discovery.k8s.io/v1/endpointslices",
+        vec![
+            json!({
+                "metadata": { "name": "es-a", "namespace": "app", "labels": { "kubernetes.io/service-name": "svc-a" } },
+                "addressType": "IPv4",
+                "endpoints": [{ "addresses": ["127.0.0.1"], "conditions": { "ready": true } }],
+                "ports": [{ "port": pod_a.port() }]
+            }),
+            json!({
+                "metadata": { "name": "es-b", "namespace": "app", "labels": { "kubernetes.io/service-name": "svc-b" } },
+                "addressType": "IPv4",
+                "endpoints": [{ "addresses": ["127.0.0.1"], "conditions": { "ready": true } }],
+                "ports": [{ "port": pod_b.port() }]
+            }),
+            json!({
+                "metadata": { "name": "es-sec", "namespace": "restricted", "labels": { "kubernetes.io/service-name": "secret-svc" } },
+                "addressType": "IPv4",
+                "endpoints": [{ "addresses": ["127.0.0.1"], "conditions": { "ready": true } }],
+                "ports": [{ "port": pod_shared.port() }]
+            }),
+            json!({
+                "metadata": { "name": "es-sh", "namespace": "shared", "labels": { "kubernetes.io/service-name": "shared-svc" } },
+                "addressType": "IPv4",
+                "endpoints": [{ "addresses": ["127.0.0.1"], "conditions": { "ready": true } }],
+                "ports": [{ "port": pod_shared.port() }]
+            }),
+            json!({
+                "metadata": { "name": "es-rel", "namespace": "app", "labels": { "kubernetes.io/service-name": "relist-svc" } },
+                "addressType": "IPv4",
+                "endpoints": [{ "addresses": ["127.0.0.1"], "conditions": { "ready": true } }],
+                "ports": [{ "port": pod_relist.port() }]
+            }),
+        ],
+        "20",
+    );
+    api.set_list("/api/v1/secrets", vec![], "20");
+    // ReferenceGrant ONLY permits app/HTTPRoute -> shared/Service/shared-svc (NOT restricted/secret-svc!)
+    api.set_list(
+        "/apis/gateway.networking.k8s.io/v1beta1/referencegrants",
+        vec![json!({
+            "metadata": { "name": "allow-app", "namespace": "shared" },
+            "spec": {
+                "from": [{ "group": "gateway.networking.k8s.io", "kind": "HTTPRoute", "namespace": "app" }],
+                "to": [{ "group": "", "kind": "Service", "name": "shared-svc" }]
+            }
+        })],
+        "20",
+    );
+
+    let base_route = json!({
+        "metadata": { "name": "api-route", "namespace": "app", "generation": 3 },
+        "spec": {
+            "parentRefs": [{ "name": "main-gw", "namespace": "infra", "sectionName": "http" }],
+            "hostnames": ["api.example.com", "unrelated.other.org"],
+            "rules": [
+                {
+                    "matches": [{ "path": { "type": "PathPrefix", "value": "/v1" } }],
+                    "filters": [
+                        { "type": "RequestHeaderModifier", "requestHeaderModifier": { "set": [{ "name": "X-From-Gw", "value": "axle" }] } },
+                        { "type": "ResponseHeaderModifier", "responseHeaderModifier": { "set": [{ "name": "X-Resp", "value": "gw-ok" }] } },
+                        { "type": "URLRewrite", "urlRewrite": { "path": { "type": "ReplacePrefixMatch", "replacePrefixMatch": "/internal" } } }
+                    ],
+                    "backendRefs": [
+                        { "name": "svc-a", "port": 80, "weight": 3 },
+                        { "name": "svc-b", "port": 80, "weight": 1 }
+                    ]
+                },
+                {
+                    "matches": [{ "path": { "type": "PathPrefix", "value": "/old" } }],
+                    "filters": [{
+                        "type": "RequestRedirect",
+                        "requestRedirect": {
+                            "scheme": "https",
+                            "statusCode": 301,
+                            "path": { "type": "ReplacePrefixMatch", "replacePrefixMatch": "/new" }
+                        }
+                    }]
+                },
+                {
+                    "matches": [{ "path": { "type": "PathPrefix", "value": "/shared" } }],
+                    "backendRefs": [{ "name": "shared-svc", "namespace": "shared", "port": 80 }]
+                },
+                {
+                    "matches": [{ "path": { "type": "PathPrefix", "value": "/denied" } }],
+                    "backendRefs": [{ "name": "secret-svc", "namespace": "restricted", "port": 80 }]
+                }
+            ]
+        }
+    });
+    api.set_list(
+        "/apis/gateway.networking.k8s.io/v1/httproutes",
+        vec![base_route.clone()],
+        "20",
+    );
+
+    let api_url = Arc::clone(&api).start().await;
+    let kube_client = KubeClient::from_config(KubeClientConfig {
+        base_url: api_url,
+        ca_pem: None,
+        client_cert_pem: None,
+        client_key_pem: None,
+        insecure_skip_tls_verify: false,
+        bearer_token: None,
+        bearer_token_file: None,
+    })
+    .unwrap();
+
+    let cfg = KubeControllerConfig {
+        mode: KubeMode::Gateway,
+        leader_election: false, // single-replica direct status write
+        publish_address: Some("gw.example.com".into()),
+        reconcile_debounce: Duration::from_millis(20),
+        ..Default::default()
+    };
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let handles = spawn_kube_reconciler(kube_client, cfg, stop_rx);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = listener.local_addr().unwrap();
+    let (srv_tx, srv_rx) = oneshot::channel::<()>();
+    let sh = Arc::clone(&handles.state_holder);
+    tokio::spawn(async move {
+        let _ = serve_with_listener(listener, sh, None, async move {
+            let _ = srv_rx.await;
+        })
+        .await;
+    });
+
+    for _ in 0..80 {
+        if !handles.state_holder.load().config.endpoints.is_empty()
+            && api.status_patches().len() >= 3
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // 1. Weighted 3:1 split + RequestHeaderModifier + ResponseHeaderModifier + URLRewrite
+    let mut count_a = 0;
+    let mut count_b = 0;
+    for _ in 0..8 {
+        let resp = client
+            .get(format!("http://{gw_addr}/v1/items"))
+            .header("Host", "api.example.com")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers().get("x-resp").unwrap(), "gw-ok");
+        let text = resp.text().await.unwrap();
+        if text == "svc-a:/internal/items:axle" {
+            count_a += 1;
+        } else if text == "svc-b:/internal/items:axle" {
+            count_b += 1;
+        } else {
+            panic!("unexpected response body: {text}");
+        }
+    }
+    assert_eq!((count_a, count_b), (6, 2), "expected exact 3:1 SWRR split");
+
+    // 2. Hostname intersection excluded unrelated.other.org -> 404
+    let r_unrel = client
+        .get(format!("http://{gw_addr}/v1/items"))
+        .header("Host", "unrelated.other.org")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_unrel.status(), 404);
+
+    // 3. RequestRedirect with ReplacePrefixMatch
+    let r_redir = client
+        .get(format!("http://{gw_addr}/old/docs?p=1"))
+        .header("Host", "api.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_redir.status(), 301);
+    assert_eq!(
+        r_redir.headers().get("location").unwrap(),
+        "https://api.example.com/new/docs?p=1"
+    );
+
+    // 4. Cross-namespace ReferenceGrant: /shared allowed (200), /denied blocked (500 per Gateway API spec)
+    let r_shared = client
+        .get(format!("http://{gw_addr}/shared"))
+        .header("Host", "api.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_shared.status(), 200);
+    assert_eq!(r_shared.text().await.unwrap(), "shared-ok");
+
+    let r_denied = client
+        .get(format!("http://{gw_addr}/denied"))
+        .header("Host", "api.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_denied.status(), 500);
+
+    // 5. Verify GatewayClass, Gateway, and HTTPRoute status patches (including RefNotPermitted!)
+    let patches = api.status_patches();
+    assert!(patches
+        .iter()
+        .any(|(p, _)| p == "/apis/gateway.networking.k8s.io/v1/gatewayclasses/axle/status"));
+    assert!(patches.iter().any(|(p, b)| {
+        p == "/apis/gateway.networking.k8s.io/v1/namespaces/infra/gateways/main-gw/status"
+            && b["status"]["addresses"][0]["value"] == "gw.example.com"
+            && b["status"]["listeners"][0]["attachedRoutes"] == 1
+    }));
+    assert!(patches.iter().any(|(p, b)| {
+        p == "/apis/gateway.networking.k8s.io/v1/namespaces/app/httproutes/api-route/status"
+            && b["status"]["parents"][0]["conditions"]
+                .as_array()
+                .is_some_and(|cs| {
+                    cs.iter().any(|c| {
+                        c["type"] == "ResolvedRefs"
+                            && c["status"] == "False"
+                            && c["reason"] == "RefNotPermitted"
+                    })
+                })
+    }));
+
+    // 6. Test 410 Gone WATCH ERROR -> client must relist and pick up newly added HTTPRoute
+    let new_route = json!({
+        "metadata": { "name": "relist-route", "namespace": "app", "generation": 1 },
+        "spec": {
+            "parentRefs": [{ "name": "main-gw", "namespace": "infra" }],
+            "hostnames": ["api.example.com"],
+            "rules": [{
+                "matches": [{ "path": { "type": "Exact", "value": "/relisted" } }],
+                "backendRefs": [{ "name": "relist-svc", "port": 80 }]
+            }]
+        }
+    });
+    api.set_list(
+        "/apis/gateway.networking.k8s.io/v1/httproutes",
+        vec![base_route, new_route],
+        "30",
+    );
+    api.emit_watch(
+        "/apis/gateway.networking.k8s.io/v1/httproutes",
+        json!({
+            "type": "ERROR",
+            "object": { "status": "Failure", "reason": "Expired", "code": 410, "message": "too old resource version" }
+        }),
+    );
+
+    let mut relisted_ok = false;
+    for _ in 0..40 {
+        let r = client
+            .get(format!("http://{gw_addr}/relisted"))
+            .header("Host", "api.example.com")
+            .send()
+            .await
+            .unwrap();
+        if r.status() == 200 && r.text().await.unwrap() == "after-410-relist" {
+            relisted_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(relisted_ok, "WATCH 410 Gone must trigger automatic relist");
+
+    let _ = stop_tx.send(true);
+    let _ = srv_tx.send(());
+}
+
+#[tokio::test]
+async fn k8s_follower_does_not_write_status_and_kubeconfig_parses() {
+    let api = MockKubeApi::new();
+    // Pre-populate an active Lease held by ANOTHER replica with fresh renewTime
+    let now_rfc = "2099-01-01T00:00:00.000000Z";
+    api.leases.lock().insert(
+        "/apis/coordination.k8s.io/v1/namespaces/axle-system/leases/shared-lease".into(),
+        json!({
+            "apiVersion": "coordination.k8s.io/v1",
+            "kind": "Lease",
+            "metadata": { "name": "shared-lease", "namespace": "axle-system", "resourceVersion": "5" },
+            "spec": {
+                "holderIdentity": "other-leader-pod",
+                "leaseDurationSeconds": 60,
+                "acquireTime": now_rfc,
+                "renewTime": now_rfc
+            }
+        }),
+    );
+    api.set_list(
+        "/apis/gateway.networking.k8s.io/v1/gatewayclasses",
+        vec![json!({
+            "metadata": { "name": "axle", "generation": 1 },
+            "spec": { "controllerName": "axle.io/gateway-controller" }
+        })],
+        "1",
+    );
+    api.set_list("/apis/gateway.networking.k8s.io/v1/gateways", vec![], "1");
+    api.set_list("/apis/gateway.networking.k8s.io/v1/httproutes", vec![], "1");
+    api.set_list(
+        "/apis/gateway.networking.k8s.io/v1beta1/referencegrants",
+        vec![],
+        "1",
+    );
+    api.set_list("/api/v1/services", vec![], "1");
+    api.set_list("/apis/discovery.k8s.io/v1/endpointslices", vec![], "1");
+    api.set_list("/api/v1/secrets", vec![], "1");
+
+    let api_url = Arc::clone(&api).start().await;
+
+    // Test YAML kubeconfig parsing via KubeClient::from_kubeconfig_file
+    let kc_path = std::env::temp_dir().join(format!("axle_test_kc_{}.yaml", std::process::id()));
+    let kc_yaml = format!(
+        r#"
+apiVersion: v1
+kind: Config
+current-context: test-ctx
+clusters:
+  - name: test-cluster
+    cluster:
+      server: "{api_url}"
+contexts:
+  - name: test-ctx
+    context:
+      cluster: test-cluster
+      user: test-user
+users:
+  - name: test-user
+    user:
+      token: "my-secret-token"
+"#
+    );
+    std::fs::write(&kc_path, kc_yaml).unwrap();
+    let client = KubeClient::from_kubeconfig_file(&kc_path).unwrap();
+    let _ = std::fs::remove_file(&kc_path);
+
+    let cfg = KubeControllerConfig {
+        mode: KubeMode::Gateway,
+        leader_election: true,
+        lease_namespace: "axle-system".into(),
+        lease_name: "shared-lease".into(),
+        holder_identity: "follower-pod".into(),
+        reconcile_debounce: Duration::from_millis(20),
+        ..Default::default()
+    };
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let handles = spawn_kube_reconciler(client, cfg, stop_rx);
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        !handles.is_leader.load(std::sync::atomic::Ordering::Acquire),
+        "follower must not steal unexpired Lease"
+    );
+    assert!(
+        api.status_patches().is_empty(),
+        "follower must NOT write Kubernetes status patches"
+    );
+
+    let _ = stop_tx.send(true);
+}
+
+#[allow(deprecated)]
+#[tokio::test]
+async fn k8s_gateway_dual_http_https_isolation_poison_pill_zero_ready_and_readiness() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let pod_app = spawn_pod(|req| async move {
+        let body = format!("pod-app:{}", req.uri().path());
+        Response::builder()
+            .status(200)
+            .body(Full::new(Bytes::from(body)))
+            .unwrap()
+    })
+    .await;
+
+    let cert = rcgen::generate_simple_self_signed(vec!["app.example.com".into()]).unwrap();
+    let cert_b64 = B64.encode(cert.cert.pem().as_bytes());
+    let key_b64 = B64.encode(cert.signing_key.serialize_pem().as_bytes());
+
+    let api = MockKubeApi::new();
+    let (gate_tx, gate_rx) = watch::channel(false);
+    api.set_list_gate(gate_rx);
+
+    api.set_list(
+        "/apis/gateway.networking.k8s.io/v1/gatewayclasses",
+        vec![json!({
+            "metadata": { "name": "axle", "generation": 1 },
+            "spec": { "controllerName": "axle.io/gateway-controller" }
+        })],
+        "1",
+    );
+    api.set_list(
+        "/apis/gateway.networking.k8s.io/v1/gateways",
+        vec![json!({
+            "metadata": { "name": "dual-gw", "namespace": "infra", "generation": 1 },
+            "spec": {
+                "gatewayClassName": "axle",
+                "listeners": [
+                    {
+                        "name": "http",
+                        "hostname": "app.example.com",
+                        "port": 80,
+                        "protocol": "HTTP",
+                        "allowedRoutes": { "namespaces": { "from": "All" } }
+                    },
+                    {
+                        "name": "https",
+                        "hostname": "app.example.com",
+                        "port": 443,
+                        "protocol": "HTTPS",
+                        "tls": {
+                            "mode": "Terminate",
+                            "certificateRefs": [{ "name": "app-tls" }]
+                        },
+                        "allowedRoutes": { "namespaces": { "from": "All" } }
+                    }
+                ]
+            }
+        })],
+        "1",
+    );
+    api.set_list(
+        "/api/v1/secrets",
+        vec![json!({
+            "metadata": { "name": "app-tls", "namespace": "infra" },
+            "type": "kubernetes.io/tls",
+            "data": { "tls.crt": cert_b64, "tls.key": key_b64 }
+        })],
+        "1",
+    );
+    api.set_list(
+        "/api/v1/services",
+        vec![
+            json!({
+                "metadata": { "name": "app-svc", "namespace": "app" },
+                "spec": { "clusterIP": "10.96.0.10", "ports": [{ "port": 80 }] }
+            }),
+            json!({
+                "metadata": { "name": "down-svc", "namespace": "app" },
+                "spec": { "clusterIP": "10.96.0.11", "ports": [{ "port": 80 }] }
+            }),
+        ],
+        "1",
+    );
+    api.set_list(
+        "/apis/discovery.k8s.io/v1/endpointslices",
+        vec![
+            json!({
+                "metadata": { "name": "es-app", "namespace": "app", "labels": { "kubernetes.io/service-name": "app-svc" } },
+                "addressType": "IPv4",
+                "endpoints": [{ "addresses": ["127.0.0.1"], "conditions": { "ready": true } }],
+                "ports": [{ "port": pod_app.port() }]
+            }),
+            // 0 ready pods -> must return synthetic 503 (NOT fall back to ClusterIP!)
+            json!({
+                "metadata": { "name": "es-down", "namespace": "app", "labels": { "kubernetes.io/service-name": "down-svc" } },
+                "addressType": "IPv4",
+                "endpoints": [{ "addresses": ["127.0.0.1"], "conditions": { "ready": false } }],
+                "ports": [{ "port": 80 }]
+            }),
+        ],
+        "1",
+    );
+    api.set_list(
+        "/apis/gateway.networking.k8s.io/v1/httproutes",
+        vec![
+            // HTTP listener redirects / -> https://app.example.com/...
+            json!({
+                "metadata": { "name": "http-redirect", "namespace": "app", "generation": 1 },
+                "spec": {
+                    "parentRefs": [{ "name": "dual-gw", "namespace": "infra", "sectionName": "http" }],
+                    "hostnames": ["app.example.com"],
+                    "rules": [{
+                        "matches": [{ "path": { "type": "PathPrefix", "value": "/" } }],
+                        "filters": [{
+                            "type": "RequestRedirect",
+                            "requestRedirect": { "scheme": "https", "statusCode": 301 }
+                        }]
+                    }]
+                }
+            }),
+            // HTTPS listener serves SAME (app.example.com, /) -> pod_app + /unhealthy -> 503
+            json!({
+                "metadata": { "name": "https-app", "namespace": "app", "generation": 1 },
+                "spec": {
+                    "parentRefs": [{ "name": "dual-gw", "namespace": "infra", "sectionName": "https" }],
+                    "hostnames": ["app.example.com"],
+                    "rules": [
+                        {
+                            "matches": [{ "path": { "type": "PathPrefix", "value": "/" } }],
+                            "backendRefs": [{ "name": "app-svc", "port": 80 }]
+                        },
+                        {
+                            "matches": [{ "path": { "type": "PathPrefix", "value": "/unhealthy" } }],
+                            "backendRefs": [{ "name": "down-svc", "port": 80 }]
+                        }
+                    ]
+                }
+            }),
+            // Poison-pill HTTPRoute (SSRF URLRewrite + CRLF header + unsupported header matcher)
+            // must be rejected per-route without impacting sibling routes!
+            json!({
+                "metadata": { "name": "poison-route", "namespace": "app", "generation": 1 },
+                "spec": {
+                    "parentRefs": [{ "name": "dual-gw", "namespace": "infra", "sectionName": "https" }],
+                    "hostnames": ["app.example.com"],
+                    "rules": [
+                        {
+                            "matches": [{ "path": { "type": "PathPrefix", "value": "/ssrf" } }],
+                            "filters": [{
+                                "type": "URLRewrite",
+                                "urlRewrite": {
+                                    "path": { "type": "ReplaceFullPath", "replaceFullPath": "@169.254.169.254/latest/meta-data" }
+                                }
+                            }],
+                            "backendRefs": [{ "name": "app-svc", "port": 80 }]
+                        },
+                        {
+                            "matches": [{
+                                "path": { "type": "PathPrefix", "value": "/hdr" },
+                                "headers": [{ "name": "X-Env", "value": "canary" }]
+                            }],
+                            "backendRefs": [{ "name": "app-svc", "port": 80 }]
+                        }
+                    ]
+                }
+            }),
+        ],
+        "1",
+    );
+
+    let api_url = Arc::clone(&api).start().await;
+    let kube_client = KubeClient::from_config(KubeClientConfig {
+        base_url: api_url,
+        ca_pem: None,
+        client_cert_pem: None,
+        client_key_pem: None,
+        insecure_skip_tls_verify: false,
+        bearer_token: None,
+        bearer_token_file: None,
+    })
+    .unwrap();
+
+    let mut cfg = KubeControllerConfig {
+        mode: KubeMode::Gateway,
+        leader_election: false,
+        tls_enabled: true,
+        reconcile_debounce: Duration::from_millis(20),
+        ..Default::default()
+    };
+    cfg.server.http_listen = Some("127.0.0.1:0".into());
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let handles = spawn_kube_reconciler(kube_client, cfg, stop_rx);
+
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tls_addr = tls_listener.local_addr().unwrap();
+
+    let (http_tx, http_rx) = oneshot::channel::<()>();
+    let (tls_tx, tls_rx) = oneshot::channel::<()>();
+    let sh_http = Arc::clone(&handles.state_holder);
+    let sh_tls = Arc::clone(&handles.state_holder);
+    let th_tls = Arc::clone(&handles.tls_holder);
+    tokio::spawn(async move {
+        let _ = serve_with_listener(http_listener, sh_http, None, async move {
+            let _ = http_rx.await;
+        })
+        .await;
+    });
+    tokio::spawn(async move {
+        let _ = serve_with_listener_and_tls_holder(tls_listener, sh_tls, th_tls, async move {
+            let _ = tls_rx.await;
+        })
+        .await;
+    });
+
+    let http_client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // 1. Before initial K8s LIST completes, `/__ready` MUST return 503
+    let r_not_ready = http_client
+        .get(format!("http://{http_addr}/__ready"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_not_ready.status(), 503);
+
+    // Release LIST gate and wait until `/__ready` flips to 200 and routes reconcile
+    let _ = gate_tx.send(true);
+    let mut ready = false;
+    for _ in 0..80 {
+        let resp = http_client
+            .get(format!("http://{http_addr}/__ready"))
+            .send()
+            .await
+            .unwrap();
+        if resp.status() == 200
+            && !handles.state_holder.load().config.endpoints.is_empty()
+            && api.status_patches().len() >= 4
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(ready, "/__ready must flip to 200 after initial K8s sync");
+
+    // 2. Plain HTTP on (app.example.com, /) -> 301 redirect to https://app.example.com/hello
+    let r_http = http_client
+        .get(format!("http://{http_addr}/hello"))
+        .header("Host", "app.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_http.status(), 301);
+    assert_eq!(
+        r_http.headers().get("location").unwrap(),
+        "https://app.example.com/hello"
+    );
+
+    // 3. HTTPS on SAME (app.example.com, /) -> 200 from pod_app (no collision or redirect loop!)
+    let https_client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve("app.example.com", tls_addr)
+        .build()
+        .unwrap();
+    let r_https = https_client
+        .get(format!("https://app.example.com:{}/hello", tls_addr.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_https.status(), 200);
+    assert_eq!(r_https.text().await.unwrap(), "pod-app:/hello");
+
+    // 4. Zero-ready EndpointSlice returns synthetic 503 (never falls back to ClusterIP)
+    let r_down = https_client
+        .get(format!(
+            "https://app.example.com:{}/unhealthy",
+            tls_addr.port()
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_down.status(), 503);
+
+    // 5. Poison-pill HTTPRoute rejected with Accepted: False while sibling routes stay healthy
+    let patches = api.status_patches();
+    assert!(
+        patches.iter().any(|(p, b)| {
+            p == "/apis/gateway.networking.k8s.io/v1/namespaces/app/httproutes/poison-route/status"
+                && b["status"]["parents"][0]["conditions"]
+                    .as_array()
+                    .is_some_and(|cs| {
+                        cs.iter()
+                            .any(|c| c["type"] == "Accepted" && c["status"] == "False")
+                    })
+        }),
+        "poison-route must be reported as Accepted: False in status patches, got: {patches:?}"
+    );
+
+    let _ = stop_tx.send(true);
+    let _ = http_tx.send(());
+    let _ = tls_tx.send(());
+}

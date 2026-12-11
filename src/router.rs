@@ -1,5 +1,5 @@
 use crate::config::compiled::{normalize_k8s_prefix, CompiledEndpoint};
-use crate::config::{ConfigError, PathType};
+use crate::config::{ConfigError, ListenerProtocol, PathType};
 use http::Method;
 use smallvec::SmallVec;
 use std::collections::HashMap;
@@ -533,38 +533,20 @@ impl MethodRouter {
     }
 }
 
-/// Zero-allocation radix-tree router supporting host/subdomain routing with method + path partitioning.
-///
-/// Precedence order:
-/// 1. Exact host match (e.g. `api.example.com`)
-/// 2. Wildcard subdomain match, longest suffix first (e.g. `*.tenant.example.com` before `*.example.com`)
-/// 3. Default routes with no `hosts` restriction
-pub struct Router {
+/// Per-listener-protocol routing table partitioned by exact host, wildcard suffix, and unscoped default.
+struct RouterTable {
     exact_hosts: HashMap<String, MethodRouter>,
     /// Keyed by lowercase suffix after `*.` (e.g. `"example.com"` for `"*.example.com"`).
     wildcard_hosts: HashMap<String, MethodRouter>,
     min_wildcard_suffix_len: usize,
     max_wildcard_suffix_len: usize,
     default_routes: MethodRouter,
-    default_backend: Option<Arc<CompiledEndpoint>>,
     has_host_routes: bool,
 }
 
-pub struct RouteMatch<'a> {
-    pub endpoint: &'a Arc<CompiledEndpoint>,
-    pub params: SmallVec<[(&'a str, &'a str); 4]>,
-    /// True when an incoming `HEAD` request matched a `GET` route via fallback.
-    pub head_fallback_to_get: bool,
-}
-
-impl Router {
-    pub fn build(endpoints: &[Arc<CompiledEndpoint>]) -> Result<Self, ConfigError> {
-        Self::build_with_default_backend(endpoints, None)
-    }
-
-    pub fn build_with_default_backend(
-        endpoints: &[Arc<CompiledEndpoint>],
-        default_backend: Option<Arc<CompiledEndpoint>>,
+impl RouterTable {
+    fn build<'a>(
+        endpoints: impl Iterator<Item = &'a Arc<CompiledEndpoint>>,
     ) -> Result<Self, ConfigError> {
         let mut exact_hosts: HashMap<String, MethodRouter> = HashMap::new();
         let mut wildcard_hosts: HashMap<String, MethodRouter> = HashMap::new();
@@ -609,25 +591,11 @@ impl Router {
             min_wildcard_suffix_len,
             max_wildcard_suffix_len,
             default_routes,
-            default_backend,
             has_host_routes,
         })
     }
 
-    /// Returns `true` when at least one route has host/subdomain scoping configured.
-    #[inline]
-    pub fn has_host_routes(&self) -> bool {
-        self.has_host_routes
-    }
-
-    /// Returns `true` when unscoped (hostless) routes or a `default_backend` exist.
-    #[inline]
-    pub fn has_unscoped_routes(&self) -> bool {
-        !self.default_routes.is_empty() || self.default_backend.is_some()
-    }
-
-    /// Returns `true` when `raw_host` matches any configured exact or wildcard host tier.
-    pub fn host_is_configured(&self, raw_host: &str) -> bool {
+    fn host_is_configured(&self, raw_host: &str) -> bool {
         with_normalized_host(raw_host, |h| {
             if self.exact_hosts.contains_key(h) {
                 return Some(true);
@@ -655,14 +623,6 @@ impl Router {
         .unwrap_or(false)
     }
 
-    /// Return the configured catch-all `default_backend` (used only after explicit routes and 405 checks).
-    #[inline]
-    pub fn default_backend(&self) -> Option<&Arc<CompiledEndpoint>> {
-        self.default_backend.as_ref()
-    }
-
-    /// Iterate through matching `MethodRouter` tiers for `norm_host` in precedence order:
-    /// exact host -> longest-to-shortest wildcard suffixes -> default routes.
     #[inline]
     fn for_each_tier<'a, R>(
         &'a self,
@@ -707,13 +667,8 @@ impl Router {
         f(&self.default_routes)
     }
 
-    /// Match an incoming request's optional host, HTTP method, and path against explicit routes.
-    /// `HEAD` requests automatically fall back to a matching `GET` route within each host tier
-    /// when no explicit `HEAD` route exists.
-    /// Returns `Some(RouteMatch)` if found, or `None` if no explicit route matched (callers
-    /// check `allowed_methods_for_path` for `405` before falling back to `default_backend()`).
     #[inline]
-    pub fn find<'a>(
+    fn find<'a>(
         &'a self,
         host: Option<&str>,
         method: &Method,
@@ -726,9 +681,7 @@ impl Router {
         }
     }
 
-    /// Return all HTTP methods valid for `(host, path)` (used to populate the `Allow` header on 405).
-    /// Includes `HEAD` automatically whenever `GET` is valid.
-    pub fn allowed_methods_for_path(&self, host: Option<&str>, path: &str) -> Vec<Method> {
+    fn allowed_methods_for_path(&self, host: Option<&str>, path: &str) -> Vec<Method> {
         let mut methods: Vec<Method> = Vec::new();
         let _: Option<()> = self.for_each_tier(host, |mr| {
             mr.collect_allowed_methods(path, &mut methods);
@@ -753,8 +706,7 @@ impl Router {
         methods
     }
 
-    /// Resolve the target endpoint for an `OPTIONS` CORS preflight request.
-    pub fn find_for_preflight(
+    fn find_for_preflight(
         &self,
         host: Option<&str>,
         path: &str,
@@ -769,6 +721,157 @@ impl Router {
             mr.find_options(path)
                 .or_else(|| mr.find_any_method_entry(path))
         })
+    }
+}
+
+/// Zero-allocation radix-tree router supporting host/subdomain routing with method + path partitioning,
+/// plus optional HTTP vs HTTPS listener protocol isolation (zero extra memory when unused).
+pub struct Router {
+    http: RouterTable,
+    https: Option<RouterTable>,
+    default_backend: Option<Arc<CompiledEndpoint>>,
+}
+
+pub struct RouteMatch<'a> {
+    pub endpoint: &'a Arc<CompiledEndpoint>,
+    pub params: SmallVec<[(&'a str, &'a str); 4]>,
+    /// True when an incoming `HEAD` request matched a `GET` route via fallback.
+    pub head_fallback_to_get: bool,
+}
+
+impl Router {
+    pub fn build(endpoints: &[Arc<CompiledEndpoint>]) -> Result<Self, ConfigError> {
+        Self::build_with_default_backend(endpoints, None)
+    }
+
+    pub fn build_with_default_backend(
+        endpoints: &[Arc<CompiledEndpoint>],
+        default_backend: Option<Arc<CompiledEndpoint>>,
+    ) -> Result<Self, ConfigError> {
+        let has_protocol_scoped = endpoints.iter().any(|ep| ep.listener_protocol.is_some());
+        if !has_protocol_scoped {
+            let http = RouterTable::build(endpoints.iter())?;
+            return Ok(Self {
+                http,
+                https: None,
+                default_backend,
+            });
+        }
+
+        let http = RouterTable::build(
+            endpoints
+                .iter()
+                .filter(|ep| ep.listener_protocol != Some(ListenerProtocol::Https)),
+        )?;
+        let https = RouterTable::build(
+            endpoints
+                .iter()
+                .filter(|ep| ep.listener_protocol != Some(ListenerProtocol::Http)),
+        )?;
+        Ok(Self {
+            http,
+            https: Some(https),
+            default_backend,
+        })
+    }
+
+    #[inline]
+    fn table(&self, is_tls: bool) -> &RouterTable {
+        if is_tls {
+            self.https.as_ref().unwrap_or(&self.http)
+        } else {
+            &self.http
+        }
+    }
+
+    /// Returns `true` when at least one route has host/subdomain scoping configured.
+    #[inline]
+    pub fn has_host_routes(&self) -> bool {
+        self.http.has_host_routes || self.https.as_ref().is_some_and(|t| t.has_host_routes)
+    }
+
+    /// Returns `true` when unscoped (hostless) routes or a `default_backend` exist.
+    #[inline]
+    pub fn has_unscoped_routes(&self) -> bool {
+        !self.http.default_routes.is_empty()
+            || self
+                .https
+                .as_ref()
+                .is_some_and(|t| !t.default_routes.is_empty())
+            || self.default_backend.is_some()
+    }
+
+    /// Returns `true` when `raw_host` matches any configured exact or wildcard host tier.
+    pub fn host_is_configured(&self, raw_host: &str) -> bool {
+        self.http.host_is_configured(raw_host)
+            || self
+                .https
+                .as_ref()
+                .is_some_and(|t| t.host_is_configured(raw_host))
+    }
+
+    /// Return the configured catch-all `default_backend` (used only after explicit routes and 405 checks).
+    #[inline]
+    pub fn default_backend(&self) -> Option<&Arc<CompiledEndpoint>> {
+        self.default_backend.as_ref()
+    }
+
+    /// Match an incoming request against explicit routes (shared table / HTTP tier).
+    #[inline]
+    pub fn find<'a>(
+        &'a self,
+        host: Option<&str>,
+        method: &Method,
+        path: &'a str,
+    ) -> Option<RouteMatch<'a>> {
+        self.find_for_protocol(false, host, method, path)
+    }
+
+    /// Match an incoming request against explicit routes scoped to the listener's TLS state.
+    #[inline]
+    pub fn find_for_protocol<'a>(
+        &'a self,
+        is_tls: bool,
+        host: Option<&str>,
+        method: &Method,
+        path: &'a str,
+    ) -> Option<RouteMatch<'a>> {
+        self.table(is_tls).find(host, method, path)
+    }
+
+    /// Return all HTTP methods valid for `(host, path)` (used to populate the `Allow` header on 405).
+    pub fn allowed_methods_for_path(&self, host: Option<&str>, path: &str) -> Vec<Method> {
+        self.allowed_methods_for_path_protocol(false, host, path)
+    }
+
+    pub fn allowed_methods_for_path_protocol(
+        &self,
+        is_tls: bool,
+        host: Option<&str>,
+        path: &str,
+    ) -> Vec<Method> {
+        self.table(is_tls).allowed_methods_for_path(host, path)
+    }
+
+    /// Resolve the target endpoint for an `OPTIONS` CORS preflight request.
+    pub fn find_for_preflight(
+        &self,
+        host: Option<&str>,
+        path: &str,
+        requested_method: Option<&Method>,
+    ) -> Option<&Arc<CompiledEndpoint>> {
+        self.find_for_preflight_protocol(false, host, path, requested_method)
+    }
+
+    pub fn find_for_preflight_protocol(
+        &self,
+        is_tls: bool,
+        host: Option<&str>,
+        path: &str,
+        requested_method: Option<&Method>,
+    ) -> Option<&Arc<CompiledEndpoint>> {
+        self.table(is_tls)
+            .find_for_preflight(host, path, requested_method)
     }
 }
 

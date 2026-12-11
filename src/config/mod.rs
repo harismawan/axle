@@ -1112,6 +1112,14 @@ fn default_endpoint_redirect_status() -> u16 {
     301
 }
 
+/// Optional listener protocol scoping for an endpoint (used by Gateway API HTTP vs HTTPS listeners).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ListenerProtocol {
+    Http,
+    Https,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct EndpointConfig {
     /// Optional host/subdomain matchers for virtual-host routing (e.g. `["api.example.com", "*.tenant.example.com"]`).
@@ -1123,6 +1131,9 @@ pub struct EndpointConfig {
     /// Path matching semantics: `template` (default), `exact`, or `prefix` (Kubernetes Ingress / Gateway API)
     #[serde(default)]
     pub path_type: PathType,
+    /// Optional listener protocol restriction (`http` or `https`; `None` matches both listeners).
+    #[serde(default)]
+    pub listener_protocol: Option<ListenerProtocol>,
     /// HTTP method: GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS, or ANY
     #[serde(default = "default_method")]
     pub method: String,
@@ -1186,7 +1197,11 @@ pub struct EndpointConfig {
     /// Optional built-in HTTP redirect action (mutually exclusive with `backends`; Gateway API `RequestRedirect` compatible)
     #[serde(default)]
     pub redirect: Option<RedirectConfig>,
-    /// Upstream backend definitions (executed concurrently on fan-out; omitted when `redirect` is configured)
+    /// Optional synthetic HTTP error status returned directly without forwarding upstream
+    /// (used by Gateway API when a matched route has unresolved/unpermitted backends to prevent route shadowing)
+    #[serde(default)]
+    pub static_status: Option<u16>,
+    /// Upstream backend definitions (executed concurrently on fan-out; omitted when `redirect` or `static_status` is configured)
     #[serde(default)]
     pub backends: Vec<BackendConfig>,
 }

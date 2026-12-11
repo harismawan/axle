@@ -1,0 +1,96 @@
+pub mod client;
+pub mod controller;
+pub mod leader;
+pub mod translator;
+pub mod types;
+
+use crate::config::{HttpsRedirectConfig, ServerConfig};
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// Operating mode for the Kubernetes control plane (`axle kube`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KubeMode {
+    /// Watch both Kubernetes `Ingress` (`networking.k8s.io/v1`) and Gateway API (`gateway.networking.k8s.io/v1`).
+    /// Missing Gateway API CRDs (HTTP 404) are handled gracefully.
+    Auto,
+    /// Watch only `networking.k8s.io/v1` `Ingress` and `IngressClass`.
+    Ingress,
+    /// Watch only `gateway.networking.k8s.io/v1` `GatewayClass`, `Gateway`, `HTTPRoute`, and `ReferenceGrant`.
+    Gateway,
+}
+
+/// Configuration for the embedded Kubernetes Ingress / Gateway API controller.
+#[derive(Debug, Clone)]
+pub struct KubeControllerConfig {
+    pub mode: KubeMode,
+    /// Gateway API `GatewayClass.spec.controllerName` (default: `"axle.io/gateway-controller"`).
+    pub controller_name: String,
+    /// Kubernetes `IngressClass.metadata.name` (default: `"axle"`).
+    pub ingress_class: String,
+    /// Kubernetes `IngressClass.spec.controller` (default: `"axle.io/ingress-controller"`).
+    pub ingress_controller_name: String,
+    /// Optional single-namespace scope (`None` watches all namespaces).
+    pub namespace: Option<String>,
+    /// Optional explicit kubeconfig path (otherwise `$KUBECONFIG`, `~/.kube/config`, or in-cluster SA).
+    pub kubeconfig: Option<PathBuf>,
+    /// External IP or hostname published to `Ingress.status.loadBalancer` and `Gateway.status.addresses`.
+    pub publish_address: Option<String>,
+    /// Base data-plane server settings (listen addresses, timeouts, proxy protocol, etc.).
+    pub server: ServerConfig,
+    /// Explicitly enable TLS termination on `server.listen` (also implied when `server.http_listen` is set).
+    pub tls_enabled: bool,
+    /// Enable `coordination.k8s.io/v1` `Lease` leader election for status writes.
+    pub leader_election: bool,
+    pub lease_namespace: String,
+    pub lease_name: String,
+    pub holder_identity: String,
+    /// Debounce interval for batching rapid K8s watch events into a single atomic data-plane swap.
+    pub reconcile_debounce: Duration,
+}
+
+impl Default for KubeControllerConfig {
+    fn default() -> Self {
+        let lease_namespace = std::env::var("POD_NAMESPACE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "default".to_string());
+        let holder_identity = std::env::var("POD_NAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("axle-{}", std::process::id()));
+        let server = ServerConfig {
+            listen: "0.0.0.0:8080".to_string(),
+            ..Default::default()
+        };
+        Self {
+            mode: KubeMode::Auto,
+            controller_name: "axle.io/gateway-controller".to_string(),
+            ingress_class: "axle".to_string(),
+            ingress_controller_name: "axle.io/ingress-controller".to_string(),
+            namespace: None,
+            kubeconfig: None,
+            publish_address: None,
+            server,
+            tls_enabled: false,
+            leader_election: true,
+            lease_namespace,
+            lease_name: "axle-controller-leader".to_string(),
+            holder_identity,
+            reconcile_debounce: Duration::from_millis(50),
+        }
+    }
+}
+
+impl KubeControllerConfig {
+    /// Enable default HTTP -> HTTPS 308 redirect (preserving ACME HTTP-01 challenge path).
+    pub fn enable_https_redirect(&mut self, https_port: Option<u16>) {
+        self.server.https_redirect = Some(HttpsRedirectConfig {
+            enabled: true,
+            status_code: 308,
+            port: https_port,
+            exclude_paths: vec!["/.well-known/acme-challenge/".to_string()],
+        });
+    }
+}
