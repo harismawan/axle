@@ -2,17 +2,33 @@
 
 FROM rust:1.100-trixie@sha256:6dcfb310c01d394058c01a3ab1ce8aea6a6c2b837ec4a8d0ce388251d7abcfc5 AS builder
 
+ARG ENABLE_K8S=true
+
 WORKDIR /app
 
 # Cache Cargo dependencies first
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir -p src && echo "fn main() {}" > src/main.rs && touch src/lib.rs \
-    && cargo build --release --bin axle --locked \
-    && rm -rf src
+RUN set -eu; \
+    mkdir -p src && echo "fn main() {}" > src/main.rs && touch src/lib.rs; \
+    if [ "$ENABLE_K8S" = "false" ] || [ "$ENABLE_K8S" = "0" ]; then \
+        cargo build --release --bin axle --locked --no-default-features; \
+    elif [ "$ENABLE_K8S" = "true" ] || [ "$ENABLE_K8S" = "1" ]; then \
+        cargo build --release --bin axle --locked; \
+    else \
+        echo "ERROR: ENABLE_K8S must be true or false (got '$ENABLE_K8S')" >&2; \
+        exit 1; \
+    fi; \
+    rm -rf src
 
 # Build actual application binary
 COPY src ./src
-RUN touch src/lib.rs src/main.rs && cargo build --release --bin axle --locked
+RUN set -eu; \
+    touch src/lib.rs src/main.rs; \
+    if [ "$ENABLE_K8S" = "false" ] || [ "$ENABLE_K8S" = "0" ]; then \
+        cargo build --release --bin axle --locked --no-default-features; \
+    else \
+        cargo build --release --bin axle --locked; \
+    fi
 
 # Minimal Google Distroless C/C++ runtime (glibc, libgcc_s for mimalloc/std, CA certs, nonroot UID 65532, no shell/apt/curl).
 # Docker HEALTHCHECK is intentionally omitted: distroless has no shell/curl, Kubernetes probes /__health via httpGet on admin:9090,

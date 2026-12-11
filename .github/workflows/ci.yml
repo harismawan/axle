@@ -29,14 +29,23 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Format check
         run: cargo fmt --all -- --check
-      - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+      - name: Clippy (default & standalone opt-out)
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy --no-default-features --all-targets -- -D warnings
       - name: Unit and integration tests
         env:
           AXLE_TEST_REDIS_URL: redis://127.0.0.1:6379
-        run: cargo test
-      - name: Release build
-        run: cargo build --release
+        run: |
+          cargo test
+          cargo test --no-default-features --lib --bin axle
+      - name: Release build (full & standalone opt-out)
+        run: |
+          cargo build --release --locked
+          cp target/release/axle target/release/axle-full
+          cargo build --release --locked --no-default-features
+          cp target/release/axle target/release/axle-standalone
+          cp target/release/axle-full target/release/axle
       - name: Validate install.sh syntax and end-to-end install
         run: |
           set -euo pipefail
@@ -53,12 +62,16 @@ jobs:
             rm -rf "$TMP_TEST"
           }
           trap cleanup EXIT
-          mkdir -p "$TMP_TEST/srv/releases/download/v0.1.0" "$TMP_TEST/bin-curl" "$TMP_TEST/bin-wget" "$TMP_TEST/stage"
-          cp target/release/axle "$TMP_TEST/stage/axle"
-          cp LICENSE README.md "$TMP_TEST/stage/"
+          mkdir -p "$TMP_TEST/srv/releases/download/v0.1.0" "$TMP_TEST/bin-curl" "$TMP_TEST/bin-wget" "$TMP_TEST/bin-standalone" "$TMP_TEST/stage-full" "$TMP_TEST/stage-standalone"
+          cp target/release/axle-full "$TMP_TEST/stage-full/axle"
+          cp LICENSE README.md "$TMP_TEST/stage-full/"
           ARCHIVE="axle-v0.1.0-x86_64-unknown-linux-musl.tar.gz"
-          tar -C "$TMP_TEST/stage" -czf "$TMP_TEST/srv/releases/download/v0.1.0/$ARCHIVE" axle LICENSE README.md
-          (cd "$TMP_TEST/srv/releases/download/v0.1.0" && sha256sum "$ARCHIVE" > checksums.txt)
+          tar -C "$TMP_TEST/stage-full" -czf "$TMP_TEST/srv/releases/download/v0.1.0/$ARCHIVE" axle LICENSE README.md
+          cp target/release/axle-standalone "$TMP_TEST/stage-standalone/axle"
+          cp LICENSE README.md "$TMP_TEST/stage-standalone/"
+          ARCHIVE_STANDALONE="axle-v0.1.0-x86_64-unknown-linux-musl-standalone.tar.gz"
+          tar -C "$TMP_TEST/stage-standalone" -czf "$TMP_TEST/srv/releases/download/v0.1.0/$ARCHIVE_STANDALONE" axle LICENSE README.md
+          (cd "$TMP_TEST/srv/releases/download/v0.1.0" && sha256sum "$ARCHIVE" "$ARCHIVE_STANDALONE" > checksums.txt)
           python3 - "$TMP_TEST/srv" "$TMP_TEST/port" <<'PY' &
           import http.server, os, socketserver, sys
           os.chdir(sys.argv[1])
@@ -108,10 +121,19 @@ jobs:
             echo "ERROR: mock release server did not become ready"
             exit 1
           fi
-          # 1. Test curl path (latest + explicit version)
+          # 1. Test curl path (full flavor, latest)
           AXLE_BASE_URL="http://127.0.0.1:${PORT}" ./install.sh --dir "$TMP_TEST/bin-curl"
           "$TMP_TEST/bin-curl/axle" --version
-          # 2. Test wget fallback path (hide curl from PATH)
+          "$TMP_TEST/bin-curl/axle" help kube >/dev/null
+          # 2. Test standalone opt-out path (--no-k8s and AXLE_NO_K8S=1)
+          AXLE_BASE_URL="http://127.0.0.1:${PORT}" ./install.sh --no-k8s --dir "$TMP_TEST/bin-standalone"
+          "$TMP_TEST/bin-standalone/axle" --version
+          if "$TMP_TEST/bin-standalone/axle" help kube >/dev/null 2>&1; then
+            echo "ERROR: standalone binary unexpectedly exposed 'kube' subcommand"
+            exit 1
+          fi
+          AXLE_NO_K8S=1 AXLE_BASE_URL="http://127.0.0.1:${PORT}" ./install.sh --version v0.1.0 --dir "$TMP_TEST/bin-standalone"
+          # 3. Test wget fallback path (hide curl from PATH)
           NO_CURL_BIN="$TMP_TEST/no-curl-bin"
           mkdir -p "$NO_CURL_BIN"
           for tool in sh awk tr tar gzip mktemp uname id mkdir cp cat chmod mv rm grep wget sha256sum; do
@@ -120,7 +142,7 @@ jobs:
           done
           PATH="$NO_CURL_BIN" AXLE_BASE_URL="http://127.0.0.1:${PORT}" ./install.sh --dir "$TMP_TEST/bin-wget"
           "$TMP_TEST/bin-wget/axle" --version
-          # 3. Verify corrupted checksum is rejected
+          # 4. Verify corrupted checksum is rejected
           echo "0000000000000000000000000000000000000000000000000000000000000000  $ARCHIVE" > "$TMP_TEST/srv/releases/download/v0.1.0/checksums.txt"
           if AXLE_BASE_URL="http://127.0.0.1:${PORT}" ./install.sh --version v0.1.0 --dir "$TMP_TEST/bin-curl" 2>&1; then
             echo "ERROR: install.sh accepted a corrupted checksum"
@@ -136,6 +158,7 @@ jobs:
           echo "${KUBECONFORM_SHA256}  $TMP_DIR/kubeconform.tar.gz" | sha256sum -c -
           tar -xzf "$TMP_DIR/kubeconform.tar.gz" -C "$TMP_DIR" kubeconform
           "$TMP_DIR/kubeconform" -strict -summary -skip Kustomization deploy/k8s/*.yaml
+          "$TMP_DIR/kubeconform" -strict -summary -ignore-missing-schemas -skip Kustomization deploy/k8s/controller/*.yaml
 
   security:
     runs-on: ubuntu-latest
@@ -158,10 +181,19 @@ jobs:
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Lint Dockerfile
         run: docker buildx build --check .
-      - name: Build container image (no push)
+      - name: Build container image (full, no push)
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           push: false
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          build-args: ENABLE_K8S=true
+          cache-from: type=gha,scope=ci-full
+          cache-to: type=gha,mode=max,scope=ci-full
+      - name: Build container image (standalone, no-k8s, no push)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          push: false
+          build-args: ENABLE_K8S=false
+          cache-from: type=gha,scope=ci-standalone
+          cache-to: type=gha,mode=max,scope=ci-standalone

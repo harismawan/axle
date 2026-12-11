@@ -1162,10 +1162,12 @@ axle kube \
 Supported Kubernetes resources:
 - **Core / Discovery**: `Service`, `EndpointSlice` (direct Pod IP:port routing bypassing `kube-proxy`, with `appProtocol: https|h2c|grpc` detection), and `Secret` (`type=kubernetes.io/tls` live SNI hot-swap with per-Secret fault isolation).
 - **Ingress (`networking.k8s.io/v1`)**: `IngressClass`, `Ingress` (`Exact`, `Prefix`, `ImplementationSpecific`, `defaultBackend`, `spec.tls`, and `axle.io/*` annotations: `timeout`, `rate-limit-rps`, `rate-limit-burst`, `rate-limit-strategy`, `strip-prefix`, `add-prefix`, `retries`, `cors-allow-origins`, `backend-protocol`, `preserve-host`).
-- **Gateway API (`gateway.networking.k8s.io/v1` + `v1beta1`)**: `GatewayClass`, `Gateway` (listeners, `allowedRoutes.namespaces`, TLS `certificateRefs`), `HTTPRoute` (hostname intersection, `PathPrefix`/`Exact`, `method`, weighted `backendRefs` scaled across Pod counts via SWRR, `RequestHeaderModifier`, `ResponseHeaderModifier`, `RequestRedirect`, `URLRewrite`, `timeouts`), and fail-closed cross-namespace `ReferenceGrant`.
-- **High Availability**: `coordination.k8s.io/v1` `Lease` leader election ensures active-active traffic serving across replicas while only the leader patches `.status` (`Ingress`, `GatewayClass`, `Gateway`, `HTTPRoute`).
+- **Gateway API (`gateway.networking.k8s.io/v1` + `v1beta1`)**: `GatewayClass`, `Gateway` (HTTP/HTTPS listener isolation, `allowedRoutes.namespaces`, TLS `certificateRefs`), `HTTPRoute` (hostname intersection, `PathPrefix`/`Exact`, `method`, exact `headers` and `queryParams` matching with Gateway API precedence, weighted `backendRefs` scaled across Pod counts via SWRR, `RequestHeaderModifier`, `ResponseHeaderModifier`, `RequestRedirect`, `URLRewrite`, `RequestMirror` fractional traffic shadowing, `timeouts`), `GRPCRoute` (exact `service`/`method` and service-prefix routing over HTTP/2 `h2c`/`https`, exact `headers` matching, header modifiers, `RequestMirror`, and `GRPCRoute.status`), and fail-closed cross-namespace `ReferenceGrant`.
+- **High Availability**: `coordination.k8s.io/v1` `Lease` leader election ensures active-active traffic serving across replicas while only the leader patches `.status` (`Ingress`, `GatewayClass`, `Gateway`, `HTTPRoute`, `GRPCRoute`).
 
-Ready-to-apply controller manifests live in [`deploy/k8s/controller/`](deploy/k8s/controller/) (`rbac.yaml`, `classes.yaml`, `deployment.yaml`).
+Ready-to-apply controller manifests live in [`deploy/k8s/controller/`](deploy/k8s/controller/) (`rbac.yaml`, `classes.yaml`, `deployment.yaml`, `pdb.yaml`, `kustomization.yaml`) — deploy with `kubectl apply -k deploy/k8s/controller`.
+
+> **Standalone Opt-Out:** If you only deploy Axle as a standalone YAML gateway without Kubernetes, install the opt-out flavor via `install.sh --no-k8s` (or `AXLE_NO_K8S=1`), pull `ghcr.io/harismawan/axle:<version>-standalone`, or compile with `cargo build --release --no-default-features`.
 
 ---
 

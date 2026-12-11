@@ -4,7 +4,7 @@ use crate::k8s::translator::{
     translate_snapshot, KubeSnapshot, StatusPatch, TRANSITION_TIME_PLACEHOLDER,
 };
 use crate::k8s::types::{
-    EndpointSlice, Gateway, GatewayClass, HttpRoute, Ingress, IngressClass, KubeObject,
+    EndpointSlice, Gateway, GatewayClass, GrpcRoute, HttpRoute, Ingress, IngressClass, KubeObject,
     ReferenceGrant, ResourceKey, Secret, Service,
 };
 use crate::k8s::{KubeControllerConfig, KubeMode};
@@ -242,6 +242,20 @@ pub fn spawn_kube_reconciler(
             Arc::clone(&dirty),
             shutdown.clone(),
             |s| &mut s.http_routes,
+        );
+        // Optional GRPCRoute CRD (`gateway.networking.k8s.io/v1`) with periodic 404 re-probing
+        spawn_typed_watcher::<GrpcRoute, _>(
+            client.clone(),
+            "grpcroutes",
+            vec![format!(
+                "/apis/gateway.networking.k8s.io/v1{ns_prefix}/grpcroutes"
+            )],
+            true,
+            None,
+            Arc::clone(&snapshot),
+            Arc::clone(&dirty),
+            shutdown.clone(),
+            |s| &mut s.grpc_routes,
         );
         // Support both Gateway API v1 and v1beta1 ReferenceGrant seamlessly
         spawn_typed_watcher::<ReferenceGrant, _>(

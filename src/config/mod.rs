@@ -1120,6 +1120,34 @@ pub enum ListenerProtocol {
     Https,
 }
 
+/// Exact HTTP header matcher on an endpoint (Gateway API `HTTPHeaderMatch` / `GRPCHeaderMatch`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
+pub struct HeaderMatch {
+    pub name: String,
+    pub value: String,
+}
+
+/// Exact URL query parameter matcher on an endpoint (Gateway API `HTTPQueryParamMatch`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
+pub struct QueryParamMatch {
+    pub name: String,
+    pub value: String,
+}
+
+/// Async fire-and-forget traffic mirroring target (Gateway API `RequestMirror` filter).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct MirrorConfig {
+    /// Upstream backend receiving mirrored shadow requests
+    pub backend: BackendConfig,
+    /// Percentage of requests to mirror in `0.0..=100.0` (default: 100.0)
+    #[serde(default = "default_mirror_percentage")]
+    pub percentage: f64,
+}
+
+fn default_mirror_percentage() -> f64 {
+    100.0
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct EndpointConfig {
     /// Optional host/subdomain matchers for virtual-host routing (e.g. `["api.example.com", "*.tenant.example.com"]`).
@@ -1137,6 +1165,12 @@ pub struct EndpointConfig {
     /// HTTP method: GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS, or ANY
     #[serde(default = "default_method")]
     pub method: String,
+    /// Optional exact HTTP header matchers required for this route to match (Gateway API `matches[].headers`)
+    #[serde(default)]
+    pub match_headers: Vec<HeaderMatch>,
+    /// Optional exact URL query parameter matchers required for this route to match (Gateway API `matches[].queryParams`)
+    #[serde(default)]
+    pub match_query_params: Vec<QueryParamMatch>,
     /// Per-endpoint timeout override
     #[serde(default, with = "duration_serde")]
     pub timeout: Option<Duration>,
@@ -1201,6 +1235,9 @@ pub struct EndpointConfig {
     /// (used by Gateway API when a matched route has unresolved/unpermitted backends to prevent route shadowing)
     #[serde(default)]
     pub static_status: Option<u16>,
+    /// Optional async fire-and-forget traffic mirror target (Gateway API `RequestMirror` filter)
+    #[serde(default)]
+    pub mirror: Option<MirrorConfig>,
     /// Upstream backend definitions (executed concurrently on fan-out; omitted when `redirect` or `static_status` is configured)
     #[serde(default)]
     pub backends: Vec<BackendConfig>,

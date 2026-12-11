@@ -440,8 +440,16 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         errors.push("endpoints must contain at least one endpoint definition (or configure default_backend)".into());
     }
 
-    let mut seen_routes: HashSet<(Option<String>, ListenerProtocol, String, bool, String)> =
-        HashSet::new();
+    type SeenRouteKey = (
+        Option<String>,
+        ListenerProtocol,
+        String,
+        bool,
+        String,
+        Vec<(String, String)>,
+        Vec<(String, String)>,
+    );
+    let mut seen_routes: HashSet<SeenRouteKey> = HashSet::new();
 
     for (ep_idx, ep) in cfg.endpoints.iter().enumerate() {
         let prefix = format!("endpoints[{ep_idx}] ({})", ep.path);
@@ -488,6 +496,60 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
             None => &[ListenerProtocol::Http, ListenerProtocol::Https],
         };
 
+        let mut seen_hdr_match_names: HashSet<String> = HashSet::new();
+        let mut norm_hdr_matches: Vec<(String, String)> =
+            Vec::with_capacity(ep.match_headers.len());
+        for (h_idx, hm) in ep.match_headers.iter().enumerate() {
+            if hm.name.is_empty() || HeaderName::from_bytes(hm.name.as_bytes()).is_err() {
+                errors.push(format!(
+                    "{prefix}.match_headers[{h_idx}]: invalid header name '{}'",
+                    hm.name
+                ));
+            } else {
+                let lower = hm.name.to_ascii_lowercase();
+                if !seen_hdr_match_names.insert(lower.clone()) {
+                    errors.push(format!(
+                        "{prefix}.match_headers[{h_idx}]: duplicate header matcher name '{}'",
+                        hm.name
+                    ));
+                }
+                if HeaderValue::from_str(&hm.value).is_err() {
+                    errors.push(format!(
+                        "{prefix}.match_headers[{h_idx}]: invalid header value for '{}'",
+                        hm.name
+                    ));
+                }
+                norm_hdr_matches.push((lower, hm.value.clone()));
+            }
+        }
+        norm_hdr_matches.sort();
+
+        let mut seen_qp_match_names: HashSet<&str> = HashSet::new();
+        let mut norm_qp_matches: Vec<(String, String)> =
+            Vec::with_capacity(ep.match_query_params.len());
+        for (q_idx, qm) in ep.match_query_params.iter().enumerate() {
+            if qm.name.is_empty() {
+                errors.push(format!(
+                    "{prefix}.match_query_params[{q_idx}]: query parameter name must not be empty"
+                ));
+            } else if qm.name.bytes().any(|b| b <= 0x1f || b == 0x7f)
+                || qm.value.bytes().any(|b| b <= 0x1f || b == 0x7f)
+            {
+                errors.push(format!(
+                    "{prefix}.match_query_params[{q_idx}]: query parameter name/value must not contain control characters"
+                ));
+            } else {
+                if !seen_qp_match_names.insert(qm.name.as_str()) {
+                    errors.push(format!(
+                        "{prefix}.match_query_params[{q_idx}]: duplicate query parameter matcher name '{}'",
+                        qm.name
+                    ));
+                }
+                norm_qp_matches.push((qm.name.clone(), qm.value.clone()));
+            }
+        }
+        norm_qp_matches.sort();
+
         if ep.hosts.is_empty() {
             let mut dup = false;
             for &proto in route_protocols {
@@ -497,6 +559,8 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
                     method_upper.clone(),
                     is_prefix,
                     norm_route_path.clone(),
+                    norm_hdr_matches.clone(),
+                    norm_qp_matches.clone(),
                 )) {
                     dup = true;
                 }
@@ -525,6 +589,8 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
                                     method_upper.clone(),
                                     is_prefix,
                                     norm_route_path.clone(),
+                                    norm_hdr_matches.clone(),
+                                    norm_qp_matches.clone(),
                                 )) {
                                     dup = true;
                                 }
@@ -806,6 +872,27 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         for (b_idx, backend) in ep.backends.iter().enumerate() {
             let b_prefix = format!("{prefix}.backends[{b_idx}]");
             validate_backend(&b_prefix, backend, &ep.path, &route_params, &mut errors);
+        }
+
+        if let Some(mirror) = &ep.mirror {
+            if !mirror.percentage.is_finite() || !(0.0..=100.0).contains(&mirror.percentage) {
+                errors.push(format!(
+                    "{prefix}.mirror.percentage ({}) must be a finite number between 0.0 and 100.0",
+                    mirror.percentage
+                ));
+            }
+            if ep.redirect.is_some() || ep.static_status.is_some() {
+                errors.push(format!(
+                    "{prefix}: cannot configure 'mirror' on a 'redirect' or 'static_status' endpoint"
+                ));
+            }
+            validate_backend(
+                &format!("{prefix}.mirror.backend"),
+                &mirror.backend,
+                &ep.path,
+                &route_params,
+                &mut errors,
+            );
         }
     }
 
