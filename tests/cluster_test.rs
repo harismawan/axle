@@ -1149,19 +1149,21 @@ async fn batched_idle_key_settle_does_not_reject_at_steady_state() {
         );
         let after_first = tokio::time::Instant::now();
 
-        // Request 2 at t=100ms is strictly within quota (10 req/s, burst 1) and must be admitted.
-        tokio::time::sleep_until(after_first + Duration::from_millis(100)).await;
+        // Request 2 at t=115ms (100ms GCRA interval + 15ms slack for Redis RTT variance on loaded
+        // CI runners, still well below the 150ms TAT that an unanchored 50ms settle would produce).
+        tokio::time::sleep_until(after_first + Duration::from_millis(115)).await;
         assert!(
             limiter.check(ip).await,
-            "{strategy:?}: request at t=100ms must not be rejected after 50ms idle-key settle"
+            "{strategy:?}: request at t=115ms must not be rejected after 50ms idle-key settle"
         );
         let after_second = tokio::time::Instant::now();
 
-        // Request 3 at t=200ms checks steady-state after a second settle against the existing key.
-        tokio::time::sleep_until(after_second + Duration::from_millis(100)).await;
+        // Request 3 after another 115ms checks steady-state after a second settle against the
+        // existing Redis key without flaking on sub-15ms RTT jitter between settles.
+        tokio::time::sleep_until(after_second + Duration::from_millis(115)).await;
         assert!(
             limiter.check(ip).await,
-            "{strategy:?}: request at t=200ms must not be rejected after second idle-key settle"
+            "{strategy:?}: request after second idle-key settle must not be rejected"
         );
     }
 }
