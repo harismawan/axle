@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-11
+
 ### Added
 - Advanced Gateway API routing, traffic shadowing, `GRPCRoute`, and standalone (`--no-k8s`) release distribution (zero new external crate dependencies):
   - **Header & query-parameter route matching**: `endpoints[].match_headers` and `endpoints[].match_query_params` (exact match, first-value-only query semantics, percent-decoding) with zero-allocation single-slot fast path and full Gateway API precedence ordering (`Exact` > longest `Prefix` > header count > query count > method > oldest route).
@@ -65,3 +67,4 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Replaced global rate limiter `Mutex` with a cache-aligned lock-free atomic GCRA bucket (PR #4).
 - Offloaded large response compression (`>= 64 KiB`) to `spawn_blocking`, switched request-path state loads to `ArcSwap::load` guards, and short-circuited fatal fan-out errors (PR #2, PR #3).
 - Reduced request-path CPU overhead by using stack-allocated `tokio::select!` for 2-backend fan-out, eliding redundant inner timers when bounded by `endpoint_deadline`, pre-formatting connection peer IP headers, avoiding static JWT `DecodingKey` clones, pre-reserving upstream `HeaderMap` capacity, and dropping dead clock reads (PR #5).
+- Optimized Kubernetes & Gateway API hot paths: single-allocation stack-buffered (`SmallStr<256>`) URI and redirect `Location` assembly, single-pass zero-alloc `validate_request_path`/`is_dot_segment` (skipping validated `Exact` routes), outlined zero-alloc SNI lowercase lookup, early-exit `MethodRouter` exact/prefix matching, lazy `endpoint_deadline` deferral past local fast paths, and gated `Content-Length`/mirror checks (PR #19).
