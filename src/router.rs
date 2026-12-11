@@ -428,17 +428,6 @@ fn match_prefix_list_any<'a>(
     None
 }
 
-/// Gateway API precedence within a path specificity tier:
-/// explicit HTTP method (`method_tier`) > header match count > query parameter match count.
-#[inline]
-fn predicate_rank(ep: &CompiledEndpoint, method_tier: u8) -> (u8, usize, usize) {
-    (
-        method_tier,
-        ep.match_headers.len(),
-        ep.match_query_params.len(),
-    )
-}
-
 /// Radix-tree router partitioned by HTTP method, with exact-path HashMaps, `matchit` templates,
 /// `ANY` fallback, Kubernetes segment-boundary `Prefix` routes, and Gateway API header/query predicates.
 #[derive(Default)]
@@ -668,40 +657,30 @@ impl MethodRouter {
         // 3. Prefix path tier (longest prefix first across specific method, HEAD->GET, and ANY;
         //    ties broken by Gateway API precedence: specific method > HEAD->GET > ANY > header count > query param count).
         //    Because lower method tiers can only win if their matched prefix is strictly longer than
-        //    the current best, skip/prune lists whose prefixes are <= best_len.
-        type PrefixCand<'a> = (&'a Arc<CompiledEndpoint>, bool, (usize, u8, usize, usize));
-        let mut best_prefix: Option<PrefixCand<'a>> = None;
+        //    the current best, `match_prefix_list` prunes any prefix with len <= best_len.
+        let mut best_prefix: Option<(&'a Arc<CompiledEndpoint>, bool, usize)> = None;
         if !self.prefix_by_method.is_empty() {
             if let Some(list) = self.prefix_by_method.get(method) {
                 if let Some((plen, ep)) = match_prefix_list(list, path, headers, query, 0) {
-                    let (mt, hc, qc) = predicate_rank(ep, 2);
-                    best_prefix = Some((ep, false, (plen, mt, hc, qc)));
+                    best_prefix = Some((ep, false, plen));
                 }
             }
             if *method == Method::HEAD {
                 if let Some(list) = self.prefix_by_method.get(&Method::GET) {
-                    let min_len = best_prefix.map_or(0, |(_, _, bk)| bk.0);
+                    let min_len = best_prefix.map_or(0, |(_, _, bl)| bl);
                     if let Some((plen, ep)) = match_prefix_list(list, path, headers, query, min_len)
                     {
-                        let (mt, hc, qc) = predicate_rank(ep, 1);
-                        let key = (plen, mt, hc, qc);
-                        if best_prefix.is_none_or(|(_, _, bk)| key > bk) {
-                            best_prefix = Some((ep, true, key));
-                        }
+                        best_prefix = Some((ep, true, plen));
                     }
                 }
             }
         }
         if !self.prefix_any_method.is_empty() {
-            let min_len = best_prefix.map_or(0, |(_, _, bk)| bk.0);
+            let min_len = best_prefix.map_or(0, |(_, _, bl)| bl);
             if let Some((plen, ep)) =
                 match_prefix_list(&self.prefix_any_method, path, headers, query, min_len)
             {
-                let (mt, hc, qc) = predicate_rank(ep, 0);
-                let key = (plen, mt, hc, qc);
-                if best_prefix.is_none_or(|(_, _, bk)| key > bk) {
-                    best_prefix = Some((ep, false, key));
-                }
+                best_prefix = Some((ep, false, plen));
             }
         }
         if let Some((endpoint, head_fallback_to_get, _)) = best_prefix {
@@ -1704,5 +1683,127 @@ endpoints:
             )
             .unwrap();
         assert_eq!(m_hq.endpoint.backends[0].hosts[0], "http://127.0.0.1:9103");
+    }
+
+    #[test]
+    fn exact_early_exit_and_prefix_pruning_preserve_gateway_precedence() {
+        let yaml = r#"
+endpoints:
+  - path: /exact
+    path_type: exact
+    method: GET
+    backends: [{ hosts: ["http://127.0.0.1:9201"] }]
+  - path: /exact
+    path_type: exact
+    method: ANY
+    match_headers: [{ name: x-env, value: canary }]
+    backends: [{ hosts: ["http://127.0.0.1:9202"] }]
+  - path: /
+    path_type: prefix
+    method: GET
+    backends: [{ hosts: ["http://127.0.0.1:9203"] }]
+  - path: /api
+    path_type: prefix
+    method: GET
+    backends: [{ hosts: ["http://127.0.0.1:9204"] }]
+  - path: /api
+    path_type: prefix
+    method: ANY
+    match_headers: [{ name: x-env, value: canary }]
+    backends: [{ hosts: ["http://127.0.0.1:9205"] }]
+  - path: /api/v1
+    path_type: prefix
+    method: ANY
+    backends: [{ hosts: ["http://127.0.0.1:9206"] }]
+  - path: /head
+    path_type: prefix
+    method: HEAD
+    backends: [{ hosts: ["http://127.0.0.1:9207"] }]
+  - path: /head/v1
+    path_type: prefix
+    method: GET
+    backends: [{ hosts: ["http://127.0.0.1:9208"] }]
+  - path: /head/v1/deep
+    path_type: prefix
+    method: ANY
+    backends: [{ hosts: ["http://127.0.0.1:9209"] }]
+"#;
+        let cfg: GatewayConfig = serde_saphyr::from_str(yaml).unwrap();
+        let metrics = Metrics::new();
+        let compiled = crate::config::compiled::CompiledGateway::compile(&cfg, &metrics).unwrap();
+        let router = Router::build(&compiled.endpoints).unwrap();
+
+        let mut canary = HeaderMap::new();
+        canary.insert("x-env", http::HeaderValue::from_static("canary"));
+
+        // Exact: explicit GET beats ANY even when ANY has header match; HEAD->GET beats ANY; POST hits ANY
+        let m_exact_get = router
+            .find_for_request(false, None, &Method::GET, "/exact", &canary, None)
+            .unwrap();
+        assert_eq!(
+            m_exact_get.endpoint.backends[0].hosts[0],
+            "http://127.0.0.1:9201"
+        );
+        assert!(!m_exact_get.head_fallback_to_get);
+
+        let m_exact_head = router
+            .find_for_request(false, None, &Method::HEAD, "/exact", &canary, None)
+            .unwrap();
+        assert_eq!(
+            m_exact_head.endpoint.backends[0].hosts[0],
+            "http://127.0.0.1:9201"
+        );
+        assert!(m_exact_head.head_fallback_to_get);
+
+        let m_exact_post = router
+            .find_for_request(false, None, &Method::POST, "/exact", &canary, None)
+            .unwrap();
+        assert_eq!(
+            m_exact_post.endpoint.backends[0].hosts[0],
+            "http://127.0.0.1:9202"
+        );
+
+        // Prefix "/": len=1 > min_len_exclusive=0 must still match
+        let m_root = router
+            .find_for_request(false, None, &Method::GET, "/other", &canary, None)
+            .unwrap();
+        assert_eq!(
+            m_root.endpoint.backends[0].hosts[0],
+            "http://127.0.0.1:9203"
+        );
+
+        // Equal-length prefix: explicit GET /api beats ANY /api+header
+        let m_api = router
+            .find_for_request(false, None, &Method::GET, "/api/x", &canary, None)
+            .unwrap();
+        assert_eq!(m_api.endpoint.backends[0].hosts[0], "http://127.0.0.1:9204");
+
+        // Strictly longer ANY /api/v1 beats shorter GET /api
+        let m_api_v1 = router
+            .find_for_request(false, None, &Method::GET, "/api/v1/x", &canary, None)
+            .unwrap();
+        assert_eq!(
+            m_api_v1.endpoint.backends[0].hosts[0],
+            "http://127.0.0.1:9206"
+        );
+
+        // HEAD prefix tier progression: HEAD /head < GET /head/v1 < ANY /head/v1/deep
+        let m_h0 = router
+            .find_for_request(false, None, &Method::HEAD, "/head/a", &canary, None)
+            .unwrap();
+        assert_eq!(m_h0.endpoint.backends[0].hosts[0], "http://127.0.0.1:9207");
+        assert!(!m_h0.head_fallback_to_get);
+
+        let m_h1 = router
+            .find_for_request(false, None, &Method::HEAD, "/head/v1/a", &canary, None)
+            .unwrap();
+        assert_eq!(m_h1.endpoint.backends[0].hosts[0], "http://127.0.0.1:9208");
+        assert!(m_h1.head_fallback_to_get);
+
+        let m_h2 = router
+            .find_for_request(false, None, &Method::HEAD, "/head/v1/deep/a", &canary, None)
+            .unwrap();
+        assert_eq!(m_h2.endpoint.backends[0].hosts[0], "http://127.0.0.1:9209");
+        assert!(!m_h2.head_fallback_to_get);
     }
 }

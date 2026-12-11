@@ -1782,7 +1782,12 @@ async fn dispatch_request<'a>(
                 EffectiveRateLimiter::Cluster(c) => {
                     match c.try_check_pre_auth_sync(client_ip, &parts.headers) {
                         Some(d) => d,
-                        None => Box::pin(c.check_exact_pre_auth(client_ip, &parts.headers)).await,
+                        None => {
+                            endpoint_deadline.get_or_insert_with(|| {
+                                tokio::time::Instant::now() + endpoint.timeout
+                            });
+                            Box::pin(c.check_exact_pre_auth(client_ip, &parts.headers)).await
+                        }
                     }
                 }
             };
@@ -1904,7 +1909,12 @@ async fn dispatch_request<'a>(
                         EffectiveRateLimiter::Local(l) => l.check_with_identity(key),
                         EffectiveRateLimiter::Cluster(c) => match c.try_check_identity_sync(key) {
                             Some(d) => d,
-                            None => Box::pin(c.check_exact_identity(key)).await,
+                            None => {
+                                endpoint_deadline.get_or_insert_with(|| {
+                                    tokio::time::Instant::now() + endpoint.timeout
+                                });
+                                Box::pin(c.check_exact_identity(key)).await
+                            }
                         },
                     };
                     if !decision.allowed {
@@ -2061,16 +2071,16 @@ async fn dispatch_request<'a>(
         }
     }
 
-    let endpoint_deadline =
-        endpoint_deadline.unwrap_or_else(|| tokio::time::Instant::now() + endpoint.timeout);
-
     // 7. Prepare incoming request body:
     // - `no-op` mode streams request bodies directly to upstream without buffering (checking
     //   Content-Length up front for fast 413 and enforcing max_body_bytes incrementally while streaming).
     // - `json` mode (or an eligible traffic mirror sample) buffers the incoming body so it can be shared.
     let max_body = endpoint.max_body_bytes;
-    let has_incoming_body = client_upgrade.is_none() && !incoming_body.is_end_stream();
-    let parsed_content_length = if has_incoming_body {
+    let body_not_ended = !incoming_body.is_end_stream();
+    let has_incoming_body = client_upgrade.is_none() && body_not_ended;
+    // Do NOT gate Content-Length on `client_upgrade.is_none()` so spoofed WebSocket upgrade headers
+    // carrying a huge Content-Length still trigger immediate pre-flight 413 rejection before upstream.
+    let parsed_content_length = if body_not_ended {
         parts
             .headers
             .get(CONTENT_LENGTH)
@@ -2092,6 +2102,9 @@ async fn dispatch_request<'a>(
             );
         }
     }
+
+    let endpoint_deadline =
+        endpoint_deadline.unwrap_or_else(|| tokio::time::Instant::now() + endpoint.timeout);
 
     // Never pre-buffer streaming gRPC requests without Content-Length (prevents bidi stream deadlock)
     // or request bodies larger than MAX_MIRROR_BODY_BYTES (prevents mirror RAM amplification).

@@ -118,17 +118,28 @@ impl<const N: usize> SmallStr<N> {
     }
 
     #[inline]
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Inline { buf, len } => {
+                std::str::from_utf8(&buf[..*len]).expect("SmallStr only contains valid UTF-8")
+            }
+            Self::Heap(s) => s.as_str(),
+        }
+    }
+
+    #[inline]
     fn push_str(&mut self, s: &str) {
         match self {
             Self::Inline { buf, len } => {
-                if *len + s.len() <= N {
+                if s.len() <= N - *len {
                     buf[*len..*len + s.len()].copy_from_slice(s.as_bytes());
                     *len += s.len();
                 } else {
-                    let mut heap = String::with_capacity((*len + s.len()).max(N * 2));
-                    if let Ok(prefix) = std::str::from_utf8(&buf[..*len]) {
-                        heap.push_str(prefix);
-                    }
+                    let cap = (*len).saturating_add(s.len()).max(N.saturating_mul(2));
+                    let mut heap = String::with_capacity(cap);
+                    let prefix = std::str::from_utf8(&buf[..*len])
+                        .expect("SmallStr only contains valid UTF-8");
+                    heap.push_str(prefix);
                     heap.push_str(s);
                     *self = Self::Heap(heap);
                 }
@@ -139,19 +150,28 @@ impl<const N: usize> SmallStr<N> {
 
     #[inline]
     fn push_char(&mut self, c: char) {
-        if c.is_ascii() {
-            let b = c as u8;
-            match self {
-                Self::Inline { buf, len } if *len < N => {
-                    buf[*len] = b;
-                    *len += 1;
-                    return;
-                }
-                _ => {}
+        match self {
+            Self::Inline { buf, len } if c.is_ascii() && *len < N => {
+                buf[*len] = c as u8;
+                *len += 1;
+                return;
             }
+            Self::Heap(heap) => {
+                heap.push(c);
+                return;
+            }
+            _ => {}
         }
         let mut tmp = [0u8; 4];
         self.push_str(c.encode_utf8(&mut tmp));
+    }
+
+    #[inline]
+    fn into_uri(self) -> Result<Uri, http::uri::InvalidUri> {
+        match self {
+            Self::Inline { buf, len } => Uri::try_from(&buf[..len]),
+            Self::Heap(s) => Uri::try_from(s),
+        }
     }
 }
 
@@ -238,7 +258,7 @@ fn has_encoded_byte(input: &str, pred: impl Fn(u8) -> bool) -> bool {
 
 /// Detect `.` / `..` segments including percent-encoded forms (`%2e`, `%2E`, mixed)
 /// and servlet matrix-parameter bypasses (`..;`, `.;`, `..;x`, `%2e%2e;`, `..%3b`).
-/// Zero-allocation stack check: a dot segment before `;` is at most 2 decoded bytes.
+/// Zero-allocation check: counts up to 2 decoded `.` bytes before `;` or end of segment.
 #[inline]
 fn is_dot_segment(seg: &str) -> bool {
     let bytes = seg.as_bytes();
@@ -248,8 +268,7 @@ fn is_dot_segment(seg: &str) -> bool {
     if first != b'.' && first != b'%' {
         return false;
     }
-    let mut decoded = [0u8; 3];
-    let mut n = 0usize;
+    let mut dots = 0u8;
     let mut i = 0usize;
     while i < bytes.len() {
         let b = if bytes[i] == b'%' && i + 2 < bytes.len() {
@@ -269,13 +288,12 @@ fn is_dot_segment(seg: &str) -> bool {
         if b == b';' {
             break;
         }
-        if n == 3 {
+        if b != b'.' || dots == 2 {
             return false;
         }
-        decoded[n] = b;
-        n += 1;
+        dots += 1;
     }
-    &decoded[..n] == b"." || &decoded[..n] == b".."
+    dots == 1 || dots == 2
 }
 
 /// Validate a matched route parameter against path traversal and unsafe encodings.
@@ -625,14 +643,12 @@ impl CompiledUrlTemplate {
                             }
                         }
                     }
-                    if let Ok(rp) = std::str::from_utf8(rendered_path.as_bytes()) {
-                        apply_path_prefix_rewrites(
-                            rp,
-                            self.strip_prefix.as_deref(),
-                            self.add_prefix.as_deref(),
-                            out,
-                        );
-                    }
+                    apply_path_prefix_rewrites(
+                        rendered_path.as_str(),
+                        self.strip_prefix.as_deref(),
+                        self.add_prefix.as_deref(),
+                        out,
+                    );
                 }
             }
         }
@@ -883,9 +899,6 @@ impl RetryBudget {
 
 pub struct CompiledBackend {
     pub hosts: Vec<String>,
-    /// Pre-parsed `(Scheme, Authority)` per host (when host has no base path), avoiding
-    /// host string concatenation and scheme/authority re-parsing on dynamic/passthrough URIs.
-    host_bases: Option<Vec<(http::uri::Scheme, http::uri::Authority)>>,
     /// Pre-computed lock-free smooth weighted schedule (`None` when all host weights are equal).
     weighted_schedule: Option<Box<WeightedSchedule>>,
     /// Pre-parsed URIs per host when `url_template` has no `{param}` segments (zero-alloc hot path).
@@ -956,27 +969,6 @@ impl CompiledBackend {
             .iter()
             .map(|h| h.url().trim_end_matches('/').to_string())
             .collect();
-        let host_bases = {
-            let mut bases = Vec::with_capacity(hosts.len());
-            for h in &hosts {
-                if let Ok(u) = h.parse::<Uri>() {
-                    if u.path_and_query().is_none() {
-                        let parts = u.into_parts();
-                        if let (Some(scheme), Some(authority)) = (parts.scheme, parts.authority) {
-                            bases.push((scheme, authority));
-                            continue;
-                        }
-                    }
-                }
-                bases.clear();
-                break;
-            }
-            if bases.len() == hosts.len() {
-                Some(bases)
-            } else {
-                None
-            }
-        };
         let weights: Vec<u32> = cfg.hosts.iter().map(|h| h.weight().max(1)).collect();
         let weighted_schedule = match WeightedSchedule::from_weights(&weights) {
             WeightedSchedule::Uniform => None,
@@ -1267,7 +1259,6 @@ impl CompiledBackend {
 
         Ok(Self {
             hosts,
-            host_bases,
             weighted_schedule,
             static_uris,
             rr_counter: AtomicUsize::new(0),
@@ -1355,26 +1346,8 @@ impl CompiledBackend {
                     return Ok((uris[idx].clone(), None, None));
                 }
             }
-            if let Some(bases) = &self.host_bases {
-                if let Some(uri) = self.build_uri_from_base(
-                    &bases[idx],
-                    idx,
-                    incoming_path,
-                    params,
-                    non_empty_query,
-                )? {
-                    return Ok((uri, None, None));
-                }
-            }
-            let rendered = self.url_template.render_with_path(
-                &self.hosts[idx],
-                incoming_path,
-                params,
-                extra_query,
-            );
-            let uri = rendered
-                .parse::<Uri>()
-                .map_err(ResolveUriError::InvalidUri)?;
+            let uri =
+                self.build_uri_for_host(&self.hosts[idx], incoming_path, params, non_empty_query)?;
             return Ok((uri, None, None));
         }
 
@@ -1388,68 +1361,27 @@ impl CompiledBackend {
         )
     }
 
-    /// Fast-path URI assembly using pre-parsed `(Scheme, Authority)`: formats only `PathAndQuery`
-    /// on a stack buffer (or borrows `incoming_path` directly when unmodified) and builds `Uri::from_parts`.
-    /// Returns `Ok(None)` when the path does not start with `'/'` so callers can fall back to full parsing.
+    /// Assemble and parse the full upstream `Uri` via a stack `SmallStr<256>` (single allocation
+    /// and single parse; zero-copy `Uri::try_from(String)` on spill). Rejects non-`'/'` passthrough
+    /// paths to prevent authority injection.
     #[inline]
-    fn build_uri_from_base(
+    fn build_uri_for_host(
         &self,
-        base: &(http::uri::Scheme, http::uri::Authority),
-        idx: usize,
+        base_host: &str,
         incoming_path: &str,
         params: &[(&str, &str)],
         extra_query: Option<&str>,
-    ) -> Result<Option<Uri>, ResolveUriError> {
-        // Zero-alloc fast path for K8s passthrough / Ingress / HTTPRoute / GRPCRoute without rewrites or query
-        if self.url_template.segments.is_none()
-            && self.url_template.strip_prefix.is_none()
-            && self.url_template.add_prefix.is_none()
-            && extra_query.is_none()
-        {
-            if !incoming_path.starts_with('/') {
-                return Ok(None);
-            }
-            let pq = http::uri::PathAndQuery::try_from(incoming_path)
-                .map_err(ResolveUriError::InvalidUri)?;
-            let mut parts = http::uri::Parts::default();
-            parts.scheme = Some(base.0.clone());
-            parts.authority = Some(base.1.clone());
-            parts.path_and_query = Some(pq);
-            return Ok(Uri::from_parts(parts).ok());
+    ) -> Result<Uri, ResolveUriError> {
+        if self.url_template.segments.is_none() && !incoming_path.starts_with('/') {
+            return Err(ResolveUriError::InvalidUri(
+                http::uri::PathAndQuery::try_from("").unwrap_err(),
+            ));
         }
-
-        let mut pq_buf = SmallStr::<256>::new();
-        if let (Some(uris), Some(q)) = (&self.static_uris, extra_query) {
-            if let Some(orig_pq) = uris[idx].path_and_query() {
-                pq_buf.push_str(orig_pq.as_str());
-                if self.url_template.has_query || orig_pq.query().is_some() {
-                    pq_buf.push_char('&');
-                } else {
-                    pq_buf.push_char('?');
-                }
-                pq_buf.push_str(q);
-            } else {
-                return Ok(None);
-            }
-        } else {
-            self.url_template.render_path_and_query_into(
-                incoming_path,
-                params,
-                extra_query,
-                &mut pq_buf,
-            );
-        }
-
-        if !pq_buf.as_bytes().starts_with(b"/") {
-            return Ok(None);
-        }
-        let pq = http::uri::PathAndQuery::try_from(pq_buf.as_bytes())
-            .map_err(ResolveUriError::InvalidUri)?;
-        let mut parts = http::uri::Parts::default();
-        parts.scheme = Some(base.0.clone());
-        parts.authority = Some(base.1.clone());
-        parts.path_and_query = Some(pq);
-        Ok(Uri::from_parts(parts).ok())
+        let mut buf = SmallStr::<256>::new();
+        buf.push_str(base_host);
+        self.url_template
+            .render_path_and_query_into(incoming_path, params, extra_query, &mut buf);
+        buf.into_uri().map_err(ResolveUriError::InvalidUri)
     }
 
     #[inline(never)]
@@ -1471,17 +1403,13 @@ impl CompiledBackend {
         } else {
             None
         };
-        if extra_query.is_none() {
+        let non_empty_query = extra_query.filter(|q| !q.is_empty());
+        if non_empty_query.is_none() {
             if let Some(uri) = &slot.static_uri {
                 return Ok((uri.clone(), Some(slot), guard));
             }
         }
-        let rendered =
-            self.url_template
-                .render_with_path(&slot.host, incoming_path, params, extra_query);
-        let uri = rendered
-            .parse::<Uri>()
-            .map_err(ResolveUriError::InvalidUri)?;
+        let uri = self.build_uri_for_host(&slot.host, incoming_path, params, non_empty_query)?;
         Ok((uri, Some(slot), guard))
     }
 
@@ -1666,7 +1594,7 @@ impl CompiledRedirect {
             loc.push_char('?');
             loc.push_str(q);
         }
-        HeaderValue::from_bytes(loc.as_bytes()).ok()
+        HeaderValue::from_str(loc.as_str()).ok()
     }
 }
 
@@ -1732,7 +1660,7 @@ impl CompiledHttpsRedirect {
             loc.push_char('?');
             loc.push_str(q);
         }
-        HeaderValue::from_bytes(loc.as_bytes()).ok()
+        HeaderValue::from_str(loc.as_str()).ok()
     }
 }
 
@@ -3753,5 +3681,310 @@ mod retry_budget_tests {
             allowed, 10,
             "expected max(ratio*N, min_retries_per_sec) = 10, got {allowed}"
         );
+    }
+}
+
+#[cfg(test)]
+mod hot_path_opt_tests {
+    use super::*;
+    use std::fmt::Write as _;
+
+    #[test]
+    fn small_str_inline_boundary_utf8_and_heap_spill() {
+        let mut s = SmallStr::<8>::new();
+        s.push_str("1234567");
+        s.push_char('8');
+        assert!(matches!(s, SmallStr::Inline { len: 8, .. }));
+        assert_eq!(s.as_str(), "12345678");
+
+        // Next byte spills cleanly to Heap without dropping prefix
+        s.push_char('9');
+        assert!(matches!(s, SmallStr::Heap(_)));
+        assert_eq!(s.as_str(), "123456789");
+
+        // Multi-byte UTF-8 crossing inline boundary
+        let mut u = SmallStr::<5>::new();
+        u.push_str("abc");
+        u.push_char('é'); // 2 bytes -> fits exactly at 5
+        assert!(matches!(u, SmallStr::Inline { len: 5, .. }));
+        assert_eq!(u.as_str(), "abcé");
+        u.push_char('€'); // 3 bytes -> spills to Heap
+        assert!(matches!(u, SmallStr::Heap(_)));
+        assert_eq!(u.as_str(), "abcé€");
+
+        // fmt::Write spill + into_uri (inline & heap)
+        let mut w = SmallStr::<4>::new();
+        write!(w, ":{}", 8443u16).unwrap();
+        assert!(matches!(w, SmallStr::Heap(_)));
+        assert_eq!(w.as_str(), ":8443");
+
+        let mut u_inline = SmallStr::<64>::new();
+        u_inline.push_str("http://127.0.0.1:8080/ok");
+        assert!(matches!(u_inline, SmallStr::Inline { .. }));
+        assert_eq!(u_inline.into_uri().unwrap(), "http://127.0.0.1:8080/ok");
+
+        let mut u_heap = SmallStr::<16>::new();
+        u_heap.push_str("http://127.0.0.1:8080/spilled");
+        assert!(matches!(u_heap, SmallStr::Heap(_)));
+        assert_eq!(u_heap.into_uri().unwrap(), "http://127.0.0.1:8080/spilled");
+    }
+
+    #[test]
+    fn compiled_backend_fast_uri_assembly_and_ssrf_guard() {
+        let yaml = r#"
+endpoints:
+  - path: /api
+    path_type: prefix
+    method: ANY
+    backends:
+      - hosts: ["http://127.0.0.1:8080/", "https://[::1]:8443/"]
+        strip_prefix: /api
+        add_prefix: /v2
+  - path: /raw
+    path_type: prefix
+    method: ANY
+    backends:
+      - hosts: ["http://127.0.0.1:8080"]
+  - path: /static
+    method: GET
+    backends:
+      - hosts: ["http://127.0.0.1:8080"]
+        url_pattern: "/items?fixed=1"
+  - path: /users/{id}
+    method: GET
+    backends:
+      - hosts: ["http://127.0.0.1:8080"]
+        url_pattern: "/u/{id}"
+  - path: /basepath
+    path_type: prefix
+    method: ANY
+    backends:
+      - hosts: ["http://127.0.0.1:8080/sub"]
+  - path: /pooled
+    path_type: prefix
+    method: ANY
+    backends:
+      - hosts: ["http://127.0.0.1:8080"]
+        lb_strategy: least_connections
+"#;
+        let cfg: GatewayConfig = serde_saphyr::from_str(yaml).unwrap();
+        let metrics = Metrics::new();
+        let compiled = CompiledGateway::compile(&cfg, &metrics).unwrap();
+
+        // 0: prefix rewrite with trailing-slash trimmed hosts (inline SmallStr -> Uri)
+        let b_rewrite = &compiled.endpoints[0].backends[0];
+        let (u0, _, _) = b_rewrite
+            .resolve_uri_with_slot(0, 0, "/api/orders", &[], Some("a=1"), None)
+            .unwrap();
+        assert_eq!(u0, "http://127.0.0.1:8080/v2/orders?a=1");
+        let (u1, _, _) = b_rewrite
+            .resolve_uri_with_slot(1, 0, "/api", &[], None, None)
+            .unwrap();
+        assert_eq!(u1, "https://[::1]:8443/v2");
+
+        // 1: raw passthrough + SSRF guard rejecting non-'/' authority injection
+        let b_raw = &compiled.endpoints[1].backends[0];
+        let (u_raw, _, _) = b_raw
+            .resolve_uri_with_slot(0, 0, "/raw/item", &[], None, None)
+            .unwrap();
+        assert_eq!(u_raw, "http://127.0.0.1:8080/raw/item");
+        assert!(
+            b_raw
+                .resolve_uri_with_slot(0, 0, "@evil.com/pwn", &[], None, None)
+                .is_err(),
+            "non-slash path must be rejected instead of allowing authority injection"
+        );
+
+        // 2: static_uris with existing '?' + extra_query and empty Some("")
+        let b_static = &compiled.endpoints[2].backends[0];
+        let (u_s0, _, _) = b_static
+            .resolve_uri_with_slot(0, 0, "/static", &[], Some(""), None)
+            .unwrap();
+        assert_eq!(u_s0, "http://127.0.0.1:8080/items?fixed=1");
+        let (u_s1, _, _) = b_static
+            .resolve_uri_with_slot(0, 0, "/static", &[], Some("page=2"), None)
+            .unwrap();
+        assert_eq!(u_s1, "http://127.0.0.1:8080/items?fixed=1&page=2");
+
+        // 3: template params + >256B spill (zero-copy Uri::try_from(String))
+        let b_tpl = &compiled.endpoints[3].backends[0];
+        let long_id = "x".repeat(300);
+        let (u_long, _, _) = b_tpl
+            .resolve_uri_with_slot(0, 0, "/users/x", &[("id", long_id.as_str())], None, None)
+            .unwrap();
+        assert_eq!(
+            u_long.to_string(),
+            format!("http://127.0.0.1:8080/u/{long_id}")
+        );
+
+        // 4: host with base path preserves /sub
+        let b_base = &compiled.endpoints[4].backends[0];
+        let (u_base, _, _) = b_base
+            .resolve_uri_with_slot(0, 0, "/basepath/ok", &[], None, None)
+            .unwrap();
+        assert_eq!(u_base, "http://127.0.0.1:8080/sub/basepath/ok");
+
+        // 5: health_pool uses stack-buffered URI assembly + ignores empty Some("") query
+        let b_pool = &compiled.endpoints[5].backends[0];
+        let (u_pool, slot, guard) = b_pool
+            .resolve_uri_with_slot(0, 0, "/pooled/x", &[], Some(""), None)
+            .unwrap();
+        assert_eq!(u_pool, "http://127.0.0.1:8080/pooled/x");
+        assert!(slot.is_some());
+        assert!(guard.is_some());
+    }
+
+    #[test]
+    fn redirect_location_rejects_non_ascii_and_handles_spill_and_replace_prefix() {
+        let cfg = RedirectConfig {
+            status_code: 301,
+            scheme: Some("https".into()),
+            hostname: None,
+            port: None,
+            path: None,
+            replace_prefix: Some("/v2/".into()),
+        };
+        let redir = CompiledRedirect::compile(&cfg, "/v1/").unwrap();
+        assert_eq!(
+            redir
+                .build_location("http", Some("example.com"), "/v1", None)
+                .unwrap(),
+            "https://example.com/v2/"
+        );
+        assert_eq!(
+            redir
+                .build_location("http", Some("example.com"), "/v1/items", Some("a=1"))
+                .unwrap(),
+            "https://example.com/v2/items?a=1"
+        );
+        // RFC 3986 / RFC 9110: raw non-ASCII bytes in path or query MUST be rejected
+        assert!(redir
+            .build_location("http", Some("example.com"), "/v1/café", None)
+            .is_none());
+        assert!(redir
+            .build_location("http", Some("example.com"), "/v1/ok", Some("q=é"))
+            .is_none());
+
+        // >256B Location spill
+        let long_path = format!("/v1/{}", "a".repeat(300));
+        let loc = redir
+            .build_location("http", Some("example.com"), &long_path, None)
+            .unwrap();
+        assert_eq!(
+            loc.to_str().unwrap(),
+            format!("https://example.com/v2/{}", "a".repeat(300))
+        );
+
+        // replace_prefix all slashes normalizes to "/"
+        let slash_redir = CompiledRedirect::compile(
+            &RedirectConfig {
+                status_code: 302,
+                scheme: None,
+                hostname: Some("new.example.com".into()),
+                port: Some(8443),
+                path: None,
+                replace_prefix: Some("///".into()),
+            },
+            "/old",
+        )
+        .unwrap();
+        assert_eq!(
+            slash_redir
+                .build_location("https", None, "/old", None)
+                .unwrap(),
+            "https://new.example.com:8443/"
+        );
+        assert_eq!(
+            slash_redir
+                .build_location("https", None, "/old/sub", None)
+                .unwrap(),
+            "https://new.example.com:8443/sub"
+        );
+
+        // CompiledHttpsRedirect rejects non-ASCII and handles >256B spill
+        let https_redir = CompiledHttpsRedirect::compile(&HttpsRedirectConfig {
+            enabled: true,
+            status_code: 308,
+            port: Some(8443),
+            exclude_paths: vec![],
+        })
+        .unwrap();
+        assert!(https_redir
+            .build_location("example.com", "/café", None)
+            .is_none());
+        assert!(https_redir
+            .build_location("example.com", "/ok", Some("q=é"))
+            .is_none());
+        assert_eq!(
+            https_redir
+                .build_location("example.com:8080", &long_path, None)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            format!("https://example.com:8443{long_path}")
+        );
+    }
+
+    #[test]
+    fn validate_request_path_and_needs_path_validation_edge_cases() {
+        for ok in [
+            "/",
+            "/api/v1/users",
+            "/...",
+            "/.well-known/acme-challenge/abc",
+            "/%2",
+            "/café/ok",
+        ] {
+            assert!(validate_request_path(ok).is_ok(), "expected ok for {ok}");
+        }
+        for bad in [
+            "",
+            "relative",
+            "//",
+            "/a//b",
+            "/.",
+            "/..",
+            "/./a",
+            "/a/../b",
+            "/..;x",
+            "/.;x",
+            "/%2e",
+            "/%2E%2e",
+            "/%2e%2e%3bx",
+            "/a/%2f/b",
+            "/a\\b",
+            "/a\0b",
+        ] {
+            assert!(
+                validate_request_path(bad).is_err(),
+                "expected err for {bad}"
+            );
+        }
+
+        let yaml = r#"
+endpoints:
+  - path: /exact-safe
+    path_type: exact
+    method: GET
+    backends: [{ hosts: ["http://127.0.0.1:8080"] }]
+  - path: /exact//unsafe
+    path_type: exact
+    method: GET
+    backends: [{ hosts: ["http://127.0.0.1:8080"] }]
+  - path: /prefix
+    path_type: prefix
+    method: GET
+    backends: [{ hosts: ["http://127.0.0.1:8080"] }]
+  - path: /tpl/{id}
+    method: GET
+    backends: [{ hosts: ["http://127.0.0.1:8080"] }]
+"#;
+        let cfg: GatewayConfig = serde_saphyr::from_str(yaml).unwrap();
+        let metrics = Metrics::new();
+        let compiled = CompiledGateway::compile(&cfg, &metrics).unwrap();
+        assert!(!compiled.endpoints[0].needs_path_validation);
+        assert!(compiled.endpoints[1].needs_path_validation);
+        assert!(compiled.endpoints[2].needs_path_validation);
+        assert!(!compiled.endpoints[3].needs_path_validation);
     }
 }

@@ -155,35 +155,46 @@ impl SniCertResolver {
                         has_upper = true;
                     }
                 }
-                let mut stack_buf = [0u8; 253];
-                let lower: &str = if has_upper {
-                    for (dst, src) in stack_buf.iter_mut().zip(trimmed.bytes()) {
-                        *dst = src.to_ascii_lowercase();
-                    }
-                    // `trimmed` is valid UTF-8 and `to_ascii_lowercase` only modifies ASCII bytes.
-                    std::str::from_utf8(&stack_buf[..trimmed.len()]).unwrap_or(trimmed)
-                } else {
-                    trimmed
-                };
-                if let Some(ck) = self.exact.get(lower) {
-                    return Some(Arc::clone(ck));
+                if has_upper {
+                    return self.resolve_name_uppercase(trimmed);
                 }
-                if !self.wildcards.is_empty() {
-                    // RFC 6125 §6.4.3 / Kubernetes TLS single-label wildcard matching:
-                    // `*.example.com` matches `a.example.com`, NOT `a.b.example.com`
-                    // (which requires `*.b.example.com` or falls back to default).
-                    if let Some(dot) = lower.find('.') {
-                        if dot > 0 {
-                            let suffix = &lower[dot + 1..];
-                            if let Some(ck) = self.wildcards.get(suffix) {
-                                return Some(Arc::clone(ck));
-                            }
-                        }
+                return self.lookup_lower(trimmed);
+            }
+        }
+        self.default_cert.as_ref().map(Arc::clone)
+    }
+
+    #[inline]
+    fn lookup_lower(&self, lower: &str) -> Option<Arc<CertifiedKey>> {
+        if let Some(ck) = self.exact.get(lower) {
+            return Some(Arc::clone(ck));
+        }
+        if !self.wildcards.is_empty() {
+            // RFC 6125 §6.4.3 / Kubernetes TLS single-label wildcard matching:
+            // `*.example.com` matches `a.example.com`, NOT `a.b.example.com`
+            // (which requires `*.b.example.com` or falls back to default).
+            if let Some(dot) = lower.find('.') {
+                if dot > 0 {
+                    let suffix = &lower[dot + 1..];
+                    if let Some(ck) = self.wildcards.get(suffix) {
+                        return Some(Arc::clone(ck));
                     }
                 }
             }
         }
         self.default_cert.as_ref().map(Arc::clone)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_name_uppercase(&self, trimmed: &str) -> Option<Arc<CertifiedKey>> {
+        let mut stack_buf = [0u8; 253];
+        for (dst, src) in stack_buf.iter_mut().zip(trimmed.bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        // `trimmed` is valid UTF-8 and `to_ascii_lowercase` only modifies ASCII bytes.
+        let lower = std::str::from_utf8(&stack_buf[..trimmed.len()]).unwrap_or(trimmed);
+        self.lookup_lower(lower)
     }
 }
 
@@ -442,6 +453,40 @@ mod tests {
         // Literal '*' in SNI must fall back to default (never match wildcard key)
         assert_eq!(
             resolver.resolve_name(Some("*.example.com")).unwrap().cert[0],
+            default_der
+        );
+        // Mixed-case wildcard & multi-byte UTF-8 label match via outlined uppercase stack path
+        assert_eq!(
+            resolver.resolve_name(Some("APP.EXAMPLE.COM")).unwrap().cert[0],
+            wild_der
+        );
+        assert_eq!(
+            resolver
+                .resolve_name(Some("CAFÉ.EXAMPLE.COM"))
+                .unwrap()
+                .cert[0],
+            wild_der
+        );
+        // Control chars, whitespace, >253B length, and non-matching UTF-8 fall back safely to default
+        for bad_sni in [
+            "api.example.com\0",
+            "api.example.com\r",
+            "api.example.com\x7f",
+            "api.example.com ",
+            "CAFÉ.other.org",
+            &"a".repeat(254),
+        ] {
+            assert_eq!(
+                resolver.resolve_name(Some(bad_sni)).unwrap().cert[0],
+                default_der,
+                "expected default cert fallback for SNI {bad_sni:?}"
+            );
+        }
+        // Exact 253-byte name stays within bounds and falls back cleanly
+        let len_253 = format!("{}.other", "A".repeat(247));
+        assert_eq!(len_253.len(), 253);
+        assert_eq!(
+            resolver.resolve_name(Some(&len_253)).unwrap().cert[0],
             default_der
         );
 

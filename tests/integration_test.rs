@@ -4529,6 +4529,22 @@ endpoints:
         .unwrap();
     assert_eq!(r_cl.status(), 413);
 
+    // (d) Spoofed WebSocket upgrade headers with Content-Length > max_body_bytes -> still immediate 413
+    let mut sock3 = TcpStream::connect(gw_addr).await.unwrap();
+    sock3
+        .write_all(
+            b"POST /upload HTTP/1.1\r\nHost: localhost\r\nConnection: upgrade\r\nUpgrade: websocket\r\nContent-Length: 100\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut resp3_buf = Vec::new();
+    sock3.read_to_end(&mut resp3_buf).await.unwrap();
+    let resp3_str = String::from_utf8_lossy(&resp3_buf);
+    assert!(
+        resp3_str.starts_with("HTTP/1.1 413 "),
+        "spoofed WebSocket upgrade with oversized Content-Length must return 413, got: {resp3_str}"
+    );
+
     let _ = shutdown.send(());
 }
 
