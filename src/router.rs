@@ -368,7 +368,9 @@ fn matches_segment_prefix(path: &str, prefix: &str) -> bool {
     if prefix == "/" {
         return path.starts_with('/');
     }
-    path == prefix || (path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/'))
+    let p = path.as_bytes();
+    let pref = prefix.as_bytes();
+    p.len() >= pref.len() && p.starts_with(pref) && (p.len() == pref.len() || p[pref.len()] == b'/')
 }
 
 fn insert_prefix_route(
@@ -398,8 +400,12 @@ fn match_prefix_list<'a>(
     path: &str,
     headers: Option<&HeaderMap>,
     query: Option<&str>,
+    min_len_exclusive: usize,
 ) -> Option<(usize, &'a Arc<CompiledEndpoint>)> {
     for r in list {
+        if r.prefix.len() <= min_len_exclusive {
+            break;
+        }
         if matches_segment_prefix(path, &r.prefix) {
             if let Some(ep) = r.slot.select(headers, query) {
                 return Some((r.prefix.len(), ep));
@@ -573,9 +579,9 @@ impl MethodRouter {
         headers: Option<&HeaderMap>,
         query: Option<&str>,
     ) -> Option<RouteMatch<'a>> {
-        // 1. Exact path tier (highest specificity: compare Method > Header count > QueryParam count per Gateway API spec)
-        type ExactCand<'a> = (&'a Arc<CompiledEndpoint>, bool, (u8, usize, usize));
-        let mut best_exact: Option<ExactCand<'a>> = None;
+        // 1. Exact path tier (highest specificity: Method > Header count > QueryParam count per Gateway API spec).
+        //    Because explicit method (tier 2) > HEAD->GET (tier 1) > ANY (tier 0) strictly dominates
+        //    within the Exact tier, return immediately on the first tier hit.
         if !self.exact_by_method.is_empty() {
             if let Some(ep) = self
                 .exact_by_method
@@ -583,7 +589,11 @@ impl MethodRouter {
                 .and_then(|m| m.get(path))
                 .and_then(|s| s.select(headers, query))
             {
-                best_exact = Some((ep, false, predicate_rank(ep, 2)));
+                return Some(RouteMatch {
+                    endpoint: ep,
+                    params: SmallVec::new(),
+                    head_fallback_to_get: false,
+                });
             }
             if *method == Method::HEAD {
                 if let Some(ep) = self
@@ -592,10 +602,11 @@ impl MethodRouter {
                     .and_then(|m| m.get(path))
                     .and_then(|s| s.select(headers, query))
                 {
-                    let r = predicate_rank(ep, 1);
-                    if best_exact.is_none_or(|(_, _, br)| r > br) {
-                        best_exact = Some((ep, true, r));
-                    }
+                    return Some(RouteMatch {
+                        endpoint: ep,
+                        params: SmallVec::new(),
+                        head_fallback_to_get: true,
+                    });
                 }
             }
         }
@@ -605,18 +616,12 @@ impl MethodRouter {
                 .get(path)
                 .and_then(|s| s.select(headers, query))
             {
-                let r = predicate_rank(ep, 0);
-                if best_exact.is_none_or(|(_, _, br)| r > br) {
-                    best_exact = Some((ep, false, r));
-                }
+                return Some(RouteMatch {
+                    endpoint: ep,
+                    params: SmallVec::new(),
+                    head_fallback_to_get: false,
+                });
             }
-        }
-        if let Some((endpoint, head_fallback_to_get, _)) = best_exact {
-            return Some(RouteMatch {
-                endpoint,
-                params: SmallVec::new(),
-                head_fallback_to_get,
-            });
         }
 
         // 2. Template path tier (`matchit`: exact method -> HEAD->GET -> ANY)
@@ -661,19 +666,23 @@ impl MethodRouter {
         }
 
         // 3. Prefix path tier (longest prefix first across specific method, HEAD->GET, and ANY;
-        //    ties broken by Gateway API precedence: specific method > HEAD->GET > ANY > header count > query param count)
+        //    ties broken by Gateway API precedence: specific method > HEAD->GET > ANY > header count > query param count).
+        //    Because lower method tiers can only win if their matched prefix is strictly longer than
+        //    the current best, skip/prune lists whose prefixes are <= best_len.
         type PrefixCand<'a> = (&'a Arc<CompiledEndpoint>, bool, (usize, u8, usize, usize));
         let mut best_prefix: Option<PrefixCand<'a>> = None;
         if !self.prefix_by_method.is_empty() {
             if let Some(list) = self.prefix_by_method.get(method) {
-                if let Some((plen, ep)) = match_prefix_list(list, path, headers, query) {
+                if let Some((plen, ep)) = match_prefix_list(list, path, headers, query, 0) {
                     let (mt, hc, qc) = predicate_rank(ep, 2);
                     best_prefix = Some((ep, false, (plen, mt, hc, qc)));
                 }
             }
             if *method == Method::HEAD {
                 if let Some(list) = self.prefix_by_method.get(&Method::GET) {
-                    if let Some((plen, ep)) = match_prefix_list(list, path, headers, query) {
+                    let min_len = best_prefix.map_or(0, |(_, _, bk)| bk.0);
+                    if let Some((plen, ep)) = match_prefix_list(list, path, headers, query, min_len)
+                    {
                         let (mt, hc, qc) = predicate_rank(ep, 1);
                         let key = (plen, mt, hc, qc);
                         if best_prefix.is_none_or(|(_, _, bk)| key > bk) {
@@ -684,8 +693,9 @@ impl MethodRouter {
             }
         }
         if !self.prefix_any_method.is_empty() {
+            let min_len = best_prefix.map_or(0, |(_, _, bk)| bk.0);
             if let Some((plen, ep)) =
-                match_prefix_list(&self.prefix_any_method, path, headers, query)
+                match_prefix_list(&self.prefix_any_method, path, headers, query, min_len)
             {
                 let (mt, hc, qc) = predicate_rank(ep, 0);
                 let key = (plen, mt, hc, qc);
@@ -731,7 +741,7 @@ impl MethodRouter {
             }
         }
         for (m, list) in &self.prefix_by_method {
-            if match_prefix_list(list, path, headers, query).is_some() && !out.contains(m) {
+            if match_prefix_list(list, path, headers, query, 0).is_some() && !out.contains(m) {
                 out.push(m.clone());
             }
         }

@@ -145,12 +145,27 @@ impl SniCertResolver {
     pub fn resolve_name(&self, server_name: Option<&str>) -> Option<Arc<CertifiedKey>> {
         if let Some(raw) = server_name {
             let trimmed = raw.strip_suffix('.').unwrap_or(raw);
-            if !trimmed.is_empty()
-                && trimmed.len() <= 253
-                && !trimmed.bytes().any(|b| b == b'*' || b <= 0x20 || b == 0x7f)
-            {
-                let lower = trimmed.to_ascii_lowercase();
-                if let Some(ck) = self.exact.get(&lower) {
+            if !trimmed.is_empty() && trimmed.len() <= 253 {
+                let mut has_upper = false;
+                for b in trimmed.bytes() {
+                    if b == b'*' || b <= 0x20 || b == 0x7f {
+                        return self.default_cert.as_ref().map(Arc::clone);
+                    }
+                    if b.is_ascii_uppercase() {
+                        has_upper = true;
+                    }
+                }
+                let mut stack_buf = [0u8; 253];
+                let lower: &str = if has_upper {
+                    for (dst, src) in stack_buf.iter_mut().zip(trimmed.bytes()) {
+                        *dst = src.to_ascii_lowercase();
+                    }
+                    // `trimmed` is valid UTF-8 and `to_ascii_lowercase` only modifies ASCII bytes.
+                    std::str::from_utf8(&stack_buf[..trimmed.len()]).unwrap_or(trimmed)
+                } else {
+                    trimmed
+                };
+                if let Some(ck) = self.exact.get(lower) {
                     return Some(Arc::clone(ck));
                 }
                 if !self.wildcards.is_empty() {

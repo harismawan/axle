@@ -7,7 +7,7 @@ use crate::config::compiled::{
     validate_request_path, validate_route_param, CompiledEndpoint, CompiledGateway, CompiledMirror,
     HeaderFilter, HostOverride, PoolConfigFingerprint,
 };
-use crate::config::{ClientAuthMode, ConfigError, GatewayConfig, OutputEncoding, PathType};
+use crate::config::{ClientAuthMode, ConfigError, GatewayConfig, OutputEncoding};
 use crate::metrics::Metrics;
 use crate::middleware::auth::{AuthError, ClientCertIdentity};
 use crate::middleware::cache::{
@@ -1756,13 +1756,14 @@ async fn dispatch_request<'a>(
     } else {
         &parts.method
     };
-    // Capture a single shared endpoint deadline before auth/body read so backend calls
-    // clamp strictly to the remaining budget and always record breaker failures before any outer timeout.
-    let endpoint_deadline = tokio::time::Instant::now() + endpoint.timeout;
+    // Capture the shared endpoint deadline lazily on the first async I/O boundary (async auth,
+    // cache miss/stale, or body/upstream execution) so local fast paths (redirects, static errors,
+    // warm L1 cache hits, sync auth/rate-limit rejections) avoid a clock_gettime syscall.
+    let mut endpoint_deadline: Option<tokio::time::Instant> = None;
 
-    // 2. Validate route parameters (Template) or full request path (Prefix / Exact / default_backend)
+    // 2. Validate route parameters (Template) or full request path (Prefix / default_backend)
     //    against path traversal, repeated slashes (`//`), and unsafe percent-encodings.
-    if endpoint.path_type != PathType::Template {
+    if endpoint.needs_path_validation {
         if let Err(msg) = validate_request_path(path) {
             return (error_json(StatusCode::BAD_REQUEST, msg), matched_ep);
         }
@@ -1805,7 +1806,10 @@ async fn dispatch_request<'a>(
                 .as_ref()
                 .and_then(|rl| rl.local().claim_path());
             let (hdrs, rl_claim_identity) = if auth.has_async_io() || rl_claim_path.is_some() {
-                let dl = auth.has_async_io().then_some(endpoint_deadline);
+                let dl = auth.has_async_io().then(|| {
+                    *endpoint_deadline
+                        .get_or_insert_with(|| tokio::time::Instant::now() + endpoint.timeout)
+                });
                 match Box::pin(authenticate_out_of_line(
                     auth,
                     &parts.headers,
@@ -2024,6 +2028,8 @@ async fn dispatch_request<'a>(
                 return (resp, matched_ep);
             }
             initial_miss_or_stale => {
+                let dl = *endpoint_deadline
+                    .get_or_insert_with(|| tokio::time::Instant::now() + endpoint.timeout);
                 match Box::pin(resolve_cache_miss_or_stale(
                     state,
                     endpoint,
@@ -2041,7 +2047,7 @@ async fn dispatch_request<'a>(
                     &matched.params,
                     filtered_query.as_deref(),
                     is_head,
-                    endpoint_deadline,
+                    dl,
                 ))
                 .await
                 {
@@ -2055,16 +2061,24 @@ async fn dispatch_request<'a>(
         }
     }
 
+    let endpoint_deadline =
+        endpoint_deadline.unwrap_or_else(|| tokio::time::Instant::now() + endpoint.timeout);
+
     // 7. Prepare incoming request body:
     // - `no-op` mode streams request bodies directly to upstream without buffering (checking
     //   Content-Length up front for fast 413 and enforcing max_body_bytes incrementally while streaming).
     // - `json` mode (or an eligible traffic mirror sample) buffers the incoming body so it can be shared.
     let max_body = endpoint.max_body_bytes;
-    let parsed_content_length = parts
-        .headers
-        .get(CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<usize>().ok());
+    let has_incoming_body = client_upgrade.is_none() && !incoming_body.is_end_stream();
+    let parsed_content_length = if has_incoming_body {
+        parts
+            .headers
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<usize>().ok())
+    } else {
+        None
+    };
 
     // Always enforce fast pre-flight 413 BEFORE deciding whether to buffer for mirroring
     if let Some(cl) = parsed_content_length {
@@ -2081,29 +2095,31 @@ async fn dispatch_request<'a>(
 
     // Never pre-buffer streaming gRPC requests without Content-Length (prevents bidi stream deadlock)
     // or request bodies larger than MAX_MIRROR_BODY_BYTES (prevents mirror RAM amplification).
-    let is_unbounded_grpc_stream = parsed_content_length.is_none()
-        && !incoming_body.is_end_stream()
-        && parts
-            .headers
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|ct| {
-                ct.trim_start()
-                    .to_ascii_lowercase()
-                    .starts_with("application/grpc")
-            });
-    let mirror_body_too_large = parsed_content_length.is_some_and(|cl| cl > MAX_MIRROR_BODY_BYTES);
-
-    let mirror_target = if client_upgrade.is_none()
-        && !is_unbounded_grpc_stream
-        && !mirror_body_too_large
-        && state.mirror_semaphore.available_permits() > 0
-    {
-        endpoint
-            .mirror
-            .as_ref()
-            .filter(|m| m.should_mirror())
-            .cloned()
+    // Only inspect Content-Type and mirror permits when the endpoint actually configures a mirror.
+    let mirror_target = if let Some(mirror) = &endpoint.mirror {
+        let is_unbounded_grpc_stream = has_incoming_body
+            && parsed_content_length.is_none()
+            && parts
+                .headers
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| {
+                    ct.trim_start()
+                        .get(..16)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("application/grpc"))
+                });
+        let mirror_body_too_large =
+            parsed_content_length.is_some_and(|cl| cl > MAX_MIRROR_BODY_BYTES);
+        if client_upgrade.is_none()
+            && !is_unbounded_grpc_stream
+            && !mirror_body_too_large
+            && state.mirror_semaphore.available_permits() > 0
+            && mirror.should_mirror()
+        {
+            Some(Arc::clone(mirror))
+        } else {
+            None
+        }
     } else {
         None
     };

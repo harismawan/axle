@@ -94,6 +94,121 @@ pub struct CompiledUrlTemplate {
     add_prefix: Option<String>,
 }
 
+/// Small stack-allocated UTF-8 buffer that spills to a heap `String` only when `N` bytes are exceeded.
+enum SmallStr<const N: usize> {
+    Inline { buf: [u8; N], len: usize },
+    Heap(String),
+}
+
+impl<const N: usize> SmallStr<N> {
+    #[inline]
+    fn new() -> Self {
+        Self::Inline {
+            buf: [0u8; N],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(s) => s.as_bytes(),
+        }
+    }
+
+    #[inline]
+    fn push_str(&mut self, s: &str) {
+        match self {
+            Self::Inline { buf, len } => {
+                if *len + s.len() <= N {
+                    buf[*len..*len + s.len()].copy_from_slice(s.as_bytes());
+                    *len += s.len();
+                } else {
+                    let mut heap = String::with_capacity((*len + s.len()).max(N * 2));
+                    if let Ok(prefix) = std::str::from_utf8(&buf[..*len]) {
+                        heap.push_str(prefix);
+                    }
+                    heap.push_str(s);
+                    *self = Self::Heap(heap);
+                }
+            }
+            Self::Heap(heap) => heap.push_str(s),
+        }
+    }
+
+    #[inline]
+    fn push_char(&mut self, c: char) {
+        if c.is_ascii() {
+            let b = c as u8;
+            match self {
+                Self::Inline { buf, len } if *len < N => {
+                    buf[*len] = b;
+                    *len += 1;
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let mut tmp = [0u8; 4];
+        self.push_str(c.encode_utf8(&mut tmp));
+    }
+}
+
+impl<const N: usize> std::fmt::Write for SmallStr<N> {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.push_str(s);
+        Ok(())
+    }
+
+    #[inline]
+    fn write_char(&mut self, c: char) -> std::fmt::Result {
+        self.push_char(c);
+        Ok(())
+    }
+}
+
+trait StrSink {
+    fn push_str(&mut self, s: &str);
+    fn push_char(&mut self, c: char);
+    fn as_bytes(&self) -> &[u8];
+}
+
+impl StrSink for String {
+    #[inline]
+    fn push_str(&mut self, s: &str) {
+        String::push_str(self, s);
+    }
+
+    #[inline]
+    fn push_char(&mut self, c: char) {
+        String::push(self, c);
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        String::as_bytes(self)
+    }
+}
+
+impl<const N: usize> StrSink for SmallStr<N> {
+    #[inline]
+    fn push_str(&mut self, s: &str) {
+        SmallStr::push_str(self, s);
+    }
+
+    #[inline]
+    fn push_char(&mut self, c: char) {
+        SmallStr::push_char(self, c);
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        SmallStr::as_bytes(self)
+    }
+}
+
 fn hex_val(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -101,25 +216,6 @@ fn hex_val(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
-}
-
-/// Percent-decode ASCII `%XX` sequences into raw bytes for security inspection.
-fn percent_decode_bytes(input: &str) -> Vec<u8> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    out
 }
 
 fn has_encoded_byte(input: &str, pred: impl Fn(u8) -> bool) -> bool {
@@ -142,13 +238,44 @@ fn has_encoded_byte(input: &str, pred: impl Fn(u8) -> bool) -> bool {
 
 /// Detect `.` / `..` segments including percent-encoded forms (`%2e`, `%2E`, mixed)
 /// and servlet matrix-parameter bypasses (`..;`, `.;`, `..;x`, `%2e%2e;`, `..%3b`).
+/// Zero-allocation stack check: a dot segment before `;` is at most 2 decoded bytes.
+#[inline]
 fn is_dot_segment(seg: &str) -> bool {
-    let decoded = percent_decode_bytes(seg);
-    let base = match decoded.iter().position(|&b| b == b';') {
-        Some(idx) => &decoded[..idx],
-        None => decoded.as_slice(),
+    let bytes = seg.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
     };
-    base == b"." || base == b".."
+    if first != b'.' && first != b'%' {
+        return false;
+    }
+    let mut decoded = [0u8; 3];
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                i += 3;
+                (hi << 4) | lo
+            } else {
+                let raw = bytes[i];
+                i += 1;
+                raw
+            }
+        } else {
+            let raw = bytes[i];
+            i += 1;
+            raw
+        };
+        if b == b';' {
+            break;
+        }
+        if n == 3 {
+            return false;
+        }
+        decoded[n] = b;
+        n += 1;
+    }
+    &decoded[..n] == b"." || &decoded[..n] == b".."
 }
 
 /// Validate a matched route parameter against path traversal and unsafe encodings.
@@ -194,34 +321,50 @@ pub fn validate_route_param(val: &str, is_catch_all: bool) -> Result<(), &'stati
 /// Used for `PathType::Prefix`, `PathType::Exact`, `default_backend`, and `https_redirect`
 /// exclude matching where `matchit` route parameters are not present.
 pub fn validate_request_path(path: &str) -> Result<(), &'static str> {
-    if !path.starts_with('/') {
+    let bytes = path.as_bytes();
+    if bytes.first() != Some(&b'/') {
         return Err("request path must start with '/'");
     }
-    if path.contains("//") {
-        return Err("repeated slashes not permitted in request path");
-    }
-    if path.bytes().any(|b| b == b'\\' || b < 0x20 || b == 0x7f) {
-        return Err("invalid characters in request path");
-    }
-    if has_encoded_byte(path, |b| b == b'\\' || b == b'/' || b < 0x20 || b == 0x7f) {
-        return Err("invalid percent-encoded characters in request path");
-    }
-    for seg in path.split('/') {
-        if !seg.is_empty() && is_dot_segment(seg) {
-            return Err("dot-segment traversal not permitted in request path");
+    let mut prev_slash = false;
+    let mut has_percent = false;
+    let mut seg_start = 1usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\\' || b < 0x20 || b == 0x7f {
+            return Err("invalid characters in request path");
         }
+        if b == b'/' {
+            if prev_slash {
+                return Err("repeated slashes not permitted in request path");
+            }
+            if i > seg_start && is_dot_segment(&path[seg_start..i]) {
+                return Err("dot-segment traversal not permitted in request path");
+            }
+            prev_slash = true;
+            seg_start = i + 1;
+        } else {
+            prev_slash = false;
+            if b == b'%' {
+                has_percent = true;
+            }
+        }
+    }
+    if bytes.len() > seg_start && is_dot_segment(&path[seg_start..]) {
+        return Err("dot-segment traversal not permitted in request path");
+    }
+    if has_percent && has_encoded_byte(path, |b| b == b'\\' || b == b'/' || b < 0x20 || b == 0x7f) {
+        return Err("invalid percent-encoded characters in request path");
     }
     Ok(())
 }
 
-fn push_percent_encoded(out: &mut String, b: u8) {
+fn push_percent_encoded<S: StrSink>(out: &mut S, b: u8) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    out.push('%');
-    out.push(HEX[(b >> 4) as usize] as char);
-    out.push(HEX[(b & 0x0f) as usize] as char);
+    out.push_char('%');
+    out.push_char(HEX[(b >> 4) as usize] as char);
+    out.push_char(HEX[(b & 0x0f) as usize] as char);
 }
 
-fn append_encoded_query_param(out: &mut String, val: &str) {
+fn append_encoded_query_param<S: StrSink>(out: &mut S, val: &str) {
     for &b in val.as_bytes() {
         match b {
             b'&'
@@ -241,12 +384,12 @@ fn append_encoded_query_param(out: &mut String, val: &str) {
             | b'`'
             | 0x00..=0x1f
             | 0x7f => push_percent_encoded(out, b),
-            _ => out.push(b as char),
+            _ => out.push_char(b as char),
         }
     }
 }
 
-fn append_encoded_path_param(out: &mut String, val: &str) {
+fn append_encoded_path_param<S: StrSink>(out: &mut S, val: &str) {
     for &b in val.as_bytes() {
         match b {
             b'?'
@@ -263,7 +406,7 @@ fn append_encoded_path_param(out: &mut String, val: &str) {
             | b'`'
             | 0x00..=0x1f
             | 0x7f => push_percent_encoded(out, b),
-            _ => out.push(b as char),
+            _ => out.push_char(b as char),
         }
     }
 }
@@ -278,11 +421,11 @@ fn normalize_prefix(raw: Option<&str>) -> Option<String> {
 }
 
 /// Apply segment-boundary `strip_prefix` and `add_prefix` to `path_and_query`, appending into `out`.
-fn apply_path_prefix_rewrites(
+fn apply_path_prefix_rewrites<S: StrSink>(
     path_and_query: &str,
     strip_prefix: Option<&str>,
     add_prefix: Option<&str>,
-    out: &mut String,
+    out: &mut S,
 ) {
     if strip_prefix.is_none() && add_prefix.is_none() {
         out.push_str(path_and_query);
@@ -312,18 +455,18 @@ fn apply_path_prefix_rewrites(
         out.push_str(ap);
         if !after_strip.is_empty() {
             if !after_strip.starts_with('/') {
-                out.push('/');
+                out.push_char('/');
             }
             out.push_str(after_strip);
         }
     } else if after_strip.is_empty() {
-        out.push('/');
+        out.push_char('/');
     } else {
         out.push_str(after_strip);
     }
 
     if let Some(q) = query_suffix {
-        out.push('?');
+        out.push_char('?');
         out.push_str(q);
     }
 }
@@ -422,14 +565,24 @@ impl CompiledUrlTemplate {
     ) -> String {
         let mut out = String::with_capacity(base_host.len() + incoming_path.len().max(64));
         out.push_str(base_host);
+        self.render_path_and_query_into(incoming_path, params, extra_query, &mut out);
+        out
+    }
 
+    fn render_path_and_query_into<S: StrSink>(
+        &self,
+        incoming_path: &str,
+        params: &[(&str, &str)],
+        extra_query: Option<&str>,
+        out: &mut S,
+    ) {
         match &self.segments {
             None => {
                 apply_path_prefix_rewrites(
                     incoming_path,
                     self.strip_prefix.as_deref(),
                     self.add_prefix.as_deref(),
-                    &mut out,
+                    out,
                 );
             }
             Some(segs) => {
@@ -442,11 +595,9 @@ impl CompiledUrlTemplate {
                                     params.iter().find(|(k, _)| *k == name.as_str())
                                 {
                                     match position {
-                                        ParamPosition::Path => {
-                                            append_encoded_path_param(&mut out, val)
-                                        }
+                                        ParamPosition::Path => append_encoded_path_param(out, val),
                                         ParamPosition::Query => {
-                                            append_encoded_query_param(&mut out, val)
+                                            append_encoded_query_param(out, val)
                                         }
                                     }
                                 }
@@ -454,7 +605,7 @@ impl CompiledUrlTemplate {
                         }
                     }
                 } else {
-                    let mut rendered_path = String::with_capacity(64);
+                    let mut rendered_path = SmallStr::<256>::new();
                     for seg in segs {
                         match seg {
                             TemplateSegment::Literal(lit) => rendered_path.push_str(lit),
@@ -474,28 +625,28 @@ impl CompiledUrlTemplate {
                             }
                         }
                     }
-                    apply_path_prefix_rewrites(
-                        &rendered_path,
-                        self.strip_prefix.as_deref(),
-                        self.add_prefix.as_deref(),
-                        &mut out,
-                    );
+                    if let Ok(rp) = std::str::from_utf8(rendered_path.as_bytes()) {
+                        apply_path_prefix_rewrites(
+                            rp,
+                            self.strip_prefix.as_deref(),
+                            self.add_prefix.as_deref(),
+                            out,
+                        );
+                    }
                 }
             }
         }
 
         if let Some(q) = extra_query {
             if !q.is_empty() {
-                if self.has_query || out.contains('?') {
-                    out.push('&');
+                if self.has_query || out.as_bytes().contains(&b'?') {
+                    out.push_char('&');
                 } else {
-                    out.push('?');
+                    out.push_char('?');
                 }
                 out.push_str(q);
             }
         }
-
-        out
     }
 }
 
@@ -732,6 +883,9 @@ impl RetryBudget {
 
 pub struct CompiledBackend {
     pub hosts: Vec<String>,
+    /// Pre-parsed `(Scheme, Authority)` per host (when host has no base path), avoiding
+    /// host string concatenation and scheme/authority re-parsing on dynamic/passthrough URIs.
+    host_bases: Option<Vec<(http::uri::Scheme, http::uri::Authority)>>,
     /// Pre-computed lock-free smooth weighted schedule (`None` when all host weights are equal).
     weighted_schedule: Option<Box<WeightedSchedule>>,
     /// Pre-parsed URIs per host when `url_template` has no `{param}` segments (zero-alloc hot path).
@@ -802,6 +956,27 @@ impl CompiledBackend {
             .iter()
             .map(|h| h.url().trim_end_matches('/').to_string())
             .collect();
+        let host_bases = {
+            let mut bases = Vec::with_capacity(hosts.len());
+            for h in &hosts {
+                if let Ok(u) = h.parse::<Uri>() {
+                    if u.path_and_query().is_none() {
+                        let parts = u.into_parts();
+                        if let (Some(scheme), Some(authority)) = (parts.scheme, parts.authority) {
+                            bases.push((scheme, authority));
+                            continue;
+                        }
+                    }
+                }
+                bases.clear();
+                break;
+            }
+            if bases.len() == hosts.len() {
+                Some(bases)
+            } else {
+                None
+            }
+        };
         let weights: Vec<u32> = cfg.hosts.iter().map(|h| h.weight().max(1)).collect();
         let weighted_schedule = match WeightedSchedule::from_weights(&weights) {
             WeightedSchedule::Uniform => None,
@@ -1092,6 +1267,7 @@ impl CompiledBackend {
 
         Ok(Self {
             hosts,
+            host_bases,
             weighted_schedule,
             static_uris,
             rr_counter: AtomicUsize::new(0),
@@ -1173,9 +1349,21 @@ impl CompiledBackend {
     ) -> Result<ResolvedTarget, ResolveUriError> {
         if self.health_pool.is_none() {
             let idx = self.host_index_for_attempt(start_idx, attempt);
-            if extra_query.is_none() {
+            let non_empty_query = extra_query.filter(|q| !q.is_empty());
+            if non_empty_query.is_none() {
                 if let Some(uris) = &self.static_uris {
                     return Ok((uris[idx].clone(), None, None));
+                }
+            }
+            if let Some(bases) = &self.host_bases {
+                if let Some(uri) = self.build_uri_from_base(
+                    &bases[idx],
+                    idx,
+                    incoming_path,
+                    params,
+                    non_empty_query,
+                )? {
+                    return Ok((uri, None, None));
                 }
             }
             let rendered = self.url_template.render_with_path(
@@ -1198,6 +1386,70 @@ impl CompiledBackend {
             extra_query,
             avoid_slot,
         )
+    }
+
+    /// Fast-path URI assembly using pre-parsed `(Scheme, Authority)`: formats only `PathAndQuery`
+    /// on a stack buffer (or borrows `incoming_path` directly when unmodified) and builds `Uri::from_parts`.
+    /// Returns `Ok(None)` when the path does not start with `'/'` so callers can fall back to full parsing.
+    #[inline]
+    fn build_uri_from_base(
+        &self,
+        base: &(http::uri::Scheme, http::uri::Authority),
+        idx: usize,
+        incoming_path: &str,
+        params: &[(&str, &str)],
+        extra_query: Option<&str>,
+    ) -> Result<Option<Uri>, ResolveUriError> {
+        // Zero-alloc fast path for K8s passthrough / Ingress / HTTPRoute / GRPCRoute without rewrites or query
+        if self.url_template.segments.is_none()
+            && self.url_template.strip_prefix.is_none()
+            && self.url_template.add_prefix.is_none()
+            && extra_query.is_none()
+        {
+            if !incoming_path.starts_with('/') {
+                return Ok(None);
+            }
+            let pq = http::uri::PathAndQuery::try_from(incoming_path)
+                .map_err(ResolveUriError::InvalidUri)?;
+            let mut parts = http::uri::Parts::default();
+            parts.scheme = Some(base.0.clone());
+            parts.authority = Some(base.1.clone());
+            parts.path_and_query = Some(pq);
+            return Ok(Uri::from_parts(parts).ok());
+        }
+
+        let mut pq_buf = SmallStr::<256>::new();
+        if let (Some(uris), Some(q)) = (&self.static_uris, extra_query) {
+            if let Some(orig_pq) = uris[idx].path_and_query() {
+                pq_buf.push_str(orig_pq.as_str());
+                if self.url_template.has_query || orig_pq.query().is_some() {
+                    pq_buf.push_char('&');
+                } else {
+                    pq_buf.push_char('?');
+                }
+                pq_buf.push_str(q);
+            } else {
+                return Ok(None);
+            }
+        } else {
+            self.url_template.render_path_and_query_into(
+                incoming_path,
+                params,
+                extra_query,
+                &mut pq_buf,
+            );
+        }
+
+        if !pq_buf.as_bytes().starts_with(b"/") {
+            return Ok(None);
+        }
+        let pq = http::uri::PathAndQuery::try_from(pq_buf.as_bytes())
+            .map_err(ResolveUriError::InvalidUri)?;
+        let mut parts = http::uri::Parts::default();
+        parts.scheme = Some(base.0.clone());
+        parts.authority = Some(base.1.clone());
+        parts.path_and_query = Some(pq);
+        Ok(Uri::from_parts(parts).ok())
     }
 
     #[inline(never)]
@@ -1312,6 +1564,10 @@ pub struct CompiledRedirect {
     pub port: Option<u16>,
     pub path: Option<String>,
     pub replace_prefix: Option<String>,
+    /// Pre-normalized `replace_prefix` when the request suffix after `matched_prefix` is empty.
+    replace_prefix_exact: Option<String>,
+    /// Pre-normalized `replace_prefix` (trailing `/` stripped unless `"/"`) when suffix is non-empty.
+    replace_prefix_trimmed: Option<String>,
     /// Normalized matched prefix (trailing `/` stripped unless `"/"`), used with `replace_prefix`.
     pub matched_prefix: String,
 }
@@ -1328,6 +1584,14 @@ impl CompiledRedirect {
             None => None,
         };
         let matched_prefix = normalize_k8s_prefix(route_path);
+        let replace_prefix_exact = cfg.replace_prefix.as_deref().map(|rp| {
+            if rp.chars().all(|c| c == '/') {
+                "/".to_string()
+            } else {
+                rp.to_string()
+            }
+        });
+        let replace_prefix_trimmed = cfg.replace_prefix.as_deref().map(normalize_k8s_prefix);
         Ok(Self {
             status,
             scheme: cfg.scheme.clone(),
@@ -1335,6 +1599,8 @@ impl CompiledRedirect {
             port: cfg.port,
             path: cfg.path.clone(),
             replace_prefix: cfg.replace_prefix.clone(),
+            replace_prefix_exact,
+            replace_prefix_trimmed,
             matched_prefix,
         })
     }
@@ -1362,17 +1628,7 @@ impl CompiledRedirect {
             None => strip_host_port(validated_incoming?)?,
         };
 
-        let target_path_owned: String;
-        let target_path: &str = if let Some(full) = &self.path {
-            full.as_str()
-        } else if let Some(rp) = &self.replace_prefix {
-            target_path_owned = apply_replace_prefix(req_path, &self.matched_prefix, rp);
-            target_path_owned.as_str()
-        } else {
-            req_path
-        };
-
-        let mut loc = String::with_capacity(scheme.len() + raw_host.len() + target_path.len() + 16);
+        let mut loc = SmallStr::<256>::new();
         loc.push_str(scheme);
         loc.push_str("://");
         loc.push_str(raw_host);
@@ -1390,12 +1646,27 @@ impl CompiledRedirect {
                 let _ = write!(loc, ":{p}");
             }
         }
-        loc.push_str(target_path);
+        if let Some(full) = &self.path {
+            loc.push_str(full);
+        } else if let (Some(rep_exact), Some(rep_trimmed)) = (
+            self.replace_prefix_exact.as_deref(),
+            self.replace_prefix_trimmed.as_deref(),
+        ) {
+            write_replace_prefix(
+                &mut loc,
+                req_path,
+                &self.matched_prefix,
+                rep_exact,
+                rep_trimmed,
+            );
+        } else {
+            loc.push_str(req_path);
+        }
         if let Some(q) = req_query {
-            loc.push('?');
+            loc.push_char('?');
             loc.push_str(q);
         }
-        HeaderValue::from_str(&loc).ok()
+        HeaderValue::from_bytes(loc.as_bytes()).ok()
     }
 }
 
@@ -1447,7 +1718,7 @@ impl CompiledHttpsRedirect {
             return None;
         }
         let host = strip_host_port(incoming_host)?;
-        let mut loc = String::with_capacity(host.len() + req_path.len() + 24);
+        let mut loc = SmallStr::<256>::new();
         loc.push_str("https://");
         loc.push_str(host);
         if let Some(p) = self.port {
@@ -1458,10 +1729,10 @@ impl CompiledHttpsRedirect {
         }
         loc.push_str(req_path);
         if let Some(q) = req_query {
-            loc.push('?');
+            loc.push_char('?');
             loc.push_str(q);
         }
-        HeaderValue::from_str(&loc).ok()
+        HeaderValue::from_bytes(loc.as_bytes()).ok()
     }
 }
 
@@ -1508,7 +1779,14 @@ fn extract_host_port(raw: &str) -> Option<u16> {
     }
 }
 
-fn apply_replace_prefix(req_path: &str, matched_prefix: &str, replacement: &str) -> String {
+#[inline]
+fn write_replace_prefix<S: StrSink>(
+    out: &mut S,
+    req_path: &str,
+    matched_prefix: &str,
+    rep_exact: &str,
+    rep_trimmed: &str,
+) {
     let suffix = if matched_prefix == "/" {
         if req_path == "/" {
             ""
@@ -1519,23 +1797,20 @@ fn apply_replace_prefix(req_path: &str, matched_prefix: &str, replacement: &str)
         req_path.strip_prefix(matched_prefix).unwrap_or("")
     };
     if suffix.is_empty() {
-        return if replacement.chars().all(|c| c == '/') {
-            "/".to_string()
-        } else {
-            replacement.to_string()
-        };
+        out.push_str(rep_exact);
+        return;
     }
-    let rep_trimmed = normalize_k8s_prefix(replacement);
     if rep_trimmed == "/" {
-        if suffix.starts_with('/') {
-            suffix.to_string()
-        } else {
-            format!("/{suffix}")
+        if !suffix.starts_with('/') {
+            out.push_char('/');
         }
-    } else if suffix.starts_with('/') {
-        format!("{rep_trimmed}{suffix}")
+        out.push_str(suffix);
     } else {
-        format!("{rep_trimmed}/{suffix}")
+        out.push_str(rep_trimmed);
+        if !suffix.starts_with('/') {
+            out.push_char('/');
+        }
+        out.push_str(suffix);
     }
 }
 
@@ -1588,6 +1863,10 @@ pub struct CompiledEndpoint {
     pub has_preserve_host: bool,
     pub path: String,
     pub path_type: PathType,
+    /// Precomputed flag: true when per-request `validate_request_path` must run
+    /// (always for `PathType::Prefix`, never for `PathType::Template`, and only for
+    /// `PathType::Exact` if the compiled path itself did not pass validation).
+    pub needs_path_validation: bool,
     pub listener_protocol: Option<ListenerProtocol>,
     pub method: String,
     /// Exact HTTP header matchers (sorted by header name for deterministic equality checks).
@@ -2728,6 +3007,11 @@ impl CompiledEndpoint {
             .iter()
             .any(|b| matches!(b.host_override, HostOverride::Preserve));
         let cache_varies_by_host = has_variable_host || has_preserve_host;
+        let needs_path_validation = match cfg.path_type {
+            PathType::Template => false,
+            PathType::Prefix => true,
+            PathType::Exact => validate_request_path(&cfg.path).is_err(),
+        };
 
         Ok(Self {
             hosts,
@@ -2735,6 +3019,7 @@ impl CompiledEndpoint {
             has_preserve_host,
             path: cfg.path.clone(),
             path_type: cfg.path_type,
+            needs_path_validation,
             listener_protocol: cfg.listener_protocol,
             method,
             match_headers,
