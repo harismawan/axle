@@ -4,10 +4,10 @@ pub mod passthrough;
 
 use crate::cluster::ClusterHandle;
 use crate::config::compiled::{
-    validate_route_param, CompiledEndpoint, CompiledGateway, HeaderFilter, HostOverride,
-    PoolConfigFingerprint,
+    validate_request_path, validate_route_param, CompiledEndpoint, CompiledGateway, HeaderFilter,
+    HostOverride, PoolConfigFingerprint,
 };
-use crate::config::{ConfigError, GatewayConfig, OutputEncoding};
+use crate::config::{ClientAuthMode, ConfigError, GatewayConfig, OutputEncoding, PathType};
 use crate::metrics::Metrics;
 use crate::middleware::auth::{AuthError, ClientCertIdentity};
 use crate::middleware::cache::{
@@ -29,8 +29,8 @@ use crate::router::{RouteMatch, Router};
 use bytes::Bytes;
 use http::header::{
     HeaderMap, HeaderName, HeaderValue, ACCESS_CONTROL_REQUEST_METHOD, ALLOW, CACHE_CONTROL,
-    CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST, ORIGIN, RETRY_AFTER, SET_COOKIE,
-    WWW_AUTHENTICATE,
+    CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION, ORIGIN, RETRY_AFTER,
+    SET_COOKIE, WWW_AUTHENTICATE,
 };
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -247,7 +247,10 @@ impl GatewayState {
         if cluster_reset {
             resets.push("cluster".to_string());
         }
-        let router = Router::build(&compiled.endpoints)?;
+        let router = Router::build_with_default_backend(
+            &compiled.endpoints,
+            compiled.default_backend.clone(),
+        )?;
 
         // Point of no return: all fallible config/router steps have succeeded.
         // Activate any newly prepared ClusterHandle and commit cluster sinks / registrations.
@@ -282,13 +285,11 @@ impl GatewayState {
 
         if prev.is_some() {
             let active_endpoints: std::collections::HashSet<String> = compiled
-                .endpoints
-                .iter()
+                .all_endpoints()
                 .map(|ep| ep.metrics_key.clone())
                 .collect();
             let active_backends: std::collections::HashSet<(String, usize)> = compiled
-                .endpoints
-                .iter()
+                .all_endpoints()
                 .flat_map(|ep| {
                     let key = ep.metrics_key.clone();
                     (0..ep.backends.len()).map(move |idx| (key.clone(), idx))
@@ -311,7 +312,7 @@ impl GatewayState {
             std::collections::HashMap::new();
 
         if spawn_bg && tokio::runtime::Handle::try_current().is_ok() {
-            for ep in &compiled.endpoints {
+            for ep in compiled.all_endpoints() {
                 for backend in &ep.backends {
                     if let Some(pool) = &backend.health_pool {
                         let (host_override_bytes, preserve_host) = match &backend.host_override {
@@ -559,7 +560,7 @@ fn try_serve_operational(
                 is_head,
             ));
         }
-        let missing_discovery = state.config.endpoints.iter().any(|ep| {
+        let missing_discovery = state.config.all_endpoints().any(|ep| {
             ep.backends.iter().any(|b| {
                 b.discovery.is_some()
                     && b.health_pool
@@ -632,7 +633,7 @@ fn append_operational_metrics(state: &GatewayState, out: &mut String) {
     let mut cache_bytes_lines = Vec::new();
     let mut cache_entries_lines = Vec::new();
 
-    for ep in &state.config.endpoints {
+    for ep in state.config.all_endpoints() {
         let ep_label = escape_prom_label(&ep.metrics_key);
 
         if let Some(cache) = &ep.cache {
@@ -662,7 +663,7 @@ fn append_operational_metrics(state: &GatewayState, out: &mut String) {
         }
     }
 
-    for ep in &state.config.endpoints {
+    for ep in state.config.all_endpoints() {
         let ep_label = escape_prom_label(&ep.metrics_key);
         for (b_idx, backend) in ep.backends.iter().enumerate() {
             let Some(cb) = &backend.circuit_breaker else {
@@ -738,12 +739,36 @@ pub async fn handle_admin_request(
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_request(
     state: &GatewayState,
+    req: Request<Incoming>,
+    peer_addr: SocketAddr,
+    peer_ip_header: &HeaderValue,
+    is_tls: bool,
+    client_cert: Option<&ClientCertIdentity>,
+    serve_ops: bool,
+) -> Result<Response<ProxyBody>, std::convert::Infallible> {
+    handle_request_with_proxy_trust(
+        state,
+        req,
+        peer_addr,
+        peer_ip_header,
+        is_tls,
+        client_cert,
+        serve_ops,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_request_with_proxy_trust(
+    state: &GatewayState,
     mut req: Request<Incoming>,
     peer_addr: SocketAddr,
     peer_ip_header: &HeaderValue,
     is_tls: bool,
     client_cert: Option<&ClientCertIdentity>,
     serve_ops: bool,
+    allow_l7_proxy_trust: bool,
 ) -> Result<Response<ProxyBody>, std::convert::Infallible> {
     let start = Instant::now();
 
@@ -758,12 +783,17 @@ pub async fn handle_request(
     state.metrics.inc_request_start();
     let _in_flight_guard = InFlightGuard(&state.metrics);
 
-    // Resolve real client IP honoring trusted_proxies
+    // Resolve real client IP honoring trusted_proxies (disabled on PROXY protocol LOCAL/UNKNOWN)
     let peer_ip = peer_addr.ip();
-    let client_ip = state
-        .config
-        .trusted_proxies
-        .resolve_client_ip(peer_ip, req.headers());
+    let is_l7_trusted = allow_l7_proxy_trust && state.config.trusted_proxies.is_trusted(peer_ip);
+    let client_ip = if is_l7_trusted {
+        state
+            .config
+            .trusted_proxies
+            .resolve_client_ip(peer_ip, req.headers())
+    } else {
+        peer_ip
+    };
 
     // Extract or generate correlation Request ID
     let req_id_header = &state.config.request_id_header;
@@ -782,12 +812,128 @@ pub async fn handle_request(
     let (parts, body) = req.into_parts();
     let path = parts.uri.path();
 
-    // When host/subdomain routing is active, validate Host / :authority upfront (RFC 9112 §3.2 /
-    // RFC 9113 §8.3.1) so duplicate, mismatched, or malformed hosts return 400 Bad Request
-    // instead of silently falling through to default routes or bypassing wildcard matchers.
-    if state.router.has_host_routes() {
-        if let Err(msg) = extract_validated_request_host(&parts) {
-            let mut resp = error_json(StatusCode::BAD_REQUEST, msg);
+    // When plain HTTP arrives while HTTPS redirect or required listener mTLS is active, validate
+    // the full request path before evaluating exclude_paths so traversal payloads like
+    // `/.well-known/acme-challenge/../../secret` or `OPTIONS *` cannot bypass redirects or mTLS.
+    let listener_mtls_required = state
+        .config
+        .server
+        .tls
+        .as_ref()
+        .and_then(|t| t.client_auth.as_ref())
+        .is_some_and(|ca| ca.mode == ClientAuthMode::Required);
+
+    let https_redirect_cfg = if !is_tls {
+        state.config.https_redirect.as_ref()
+    } else {
+        None
+    };
+
+    if (!is_tls && (https_redirect_cfg.is_some() || listener_mtls_required))
+        && validate_request_path(path).is_err()
+    {
+        let mut resp = error_json(StatusCode::BAD_REQUEST, "invalid request path");
+        resp.headers_mut()
+            .insert(req_id_header.clone(), request_id_val.clone());
+        finish_request(
+            state,
+            resp.status().as_u16(),
+            start,
+            None,
+            client_ip,
+            &parts,
+            &request_id_val,
+        );
+        return Ok(resp);
+    }
+
+    let https_redirect = https_redirect_cfg.filter(|hr| hr.should_redirect(path));
+
+    // When host/subdomain routing or HTTP->HTTPS redirect is active, validate Host / :authority
+    // upfront (RFC 9112 §3.2 / RFC 9113 §8.3.1) so duplicate, mismatched, or malformed hosts return
+    // 400 Bad Request instead of silently falling through to default routes or causing Host header
+    // injection in redirect Location headers.
+    let validated_host = if state.router.has_host_routes() || https_redirect.is_some() {
+        match extract_validated_request_host(&parts) {
+            Ok(h) => h,
+            Err(msg) => {
+                let mut resp = error_json(StatusCode::BAD_REQUEST, msg);
+                resp.headers_mut()
+                    .insert(req_id_header.clone(), request_id_val.clone());
+                finish_request(
+                    state,
+                    resp.status().as_u16(),
+                    start,
+                    None,
+                    client_ip,
+                    &parts,
+                    &request_id_val,
+                );
+                return Ok(resp);
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Some(hr) = https_redirect {
+        // Apply global pre-auth rate limit to HTTP->HTTPS redirects to prevent unthrottled floods
+        if let Some(rl) = &state.config.global_rate_limit {
+            if !rl.local().is_post_auth() {
+                let decision = match rl {
+                    EffectiveRateLimiter::Local(l) => l.check_pre_auth(client_ip, &parts.headers),
+                    EffectiveRateLimiter::Cluster(c) => {
+                        match c.try_check_pre_auth_sync(client_ip, &parts.headers) {
+                            Some(d) => d,
+                            None => {
+                                Box::pin(c.check_exact_pre_auth(client_ip, &parts.headers)).await
+                            }
+                        }
+                    }
+                };
+                if !decision.allowed {
+                    state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
+                    let mut resp = rate_limit_response(decision);
+                    resp.headers_mut()
+                        .insert(req_id_header.clone(), request_id_val.clone());
+                    finish_request(
+                        state,
+                        resp.status().as_u16(),
+                        start,
+                        None,
+                        client_ip,
+                        &parts,
+                        &request_id_val,
+                    );
+                    return Ok(resp);
+                }
+            }
+        }
+
+        // Prevent open redirects when all configured routes are host-scoped: only redirect known hosts
+        if state.router.has_host_routes() && !state.router.has_unscoped_routes() {
+            let known_host = validated_host.is_some_and(|h| state.router.host_is_configured(h));
+            if !known_host {
+                let mut resp = error_json(StatusCode::NOT_FOUND, "endpoint not found");
+                resp.headers_mut()
+                    .insert(req_id_header.clone(), request_id_val.clone());
+                finish_request(
+                    state,
+                    resp.status().as_u16(),
+                    start,
+                    None,
+                    client_ip,
+                    &parts,
+                    &request_id_val,
+                );
+                return Ok(resp);
+            }
+        }
+
+        let Some(location) =
+            validated_host.and_then(|h| hr.build_location(h, path, parts.uri.query()))
+        else {
+            let mut resp = error_json(StatusCode::BAD_REQUEST, "missing or invalid Host header");
             resp.headers_mut()
                 .insert(req_id_header.clone(), request_id_val.clone());
             finish_request(
@@ -800,7 +946,42 @@ pub async fn handle_request(
                 &request_id_val,
             );
             return Ok(resp);
-        }
+        };
+        let resp = Response::builder()
+            .status(hr.status)
+            .header(LOCATION, location)
+            .header(req_id_header, request_id_val.clone())
+            .body(full_body(Bytes::new()))
+            .unwrap();
+        finish_request(
+            state,
+            resp.status().as_u16(),
+            start,
+            None,
+            client_ip,
+            &parts,
+            &request_id_val,
+        );
+        return Ok(resp);
+    }
+
+    // Hard defense-in-depth guard: if listener mTLS is `required`, never allow non-redirected
+    // plain-HTTP requests through except validated ACME HTTP-01 challenge paths.
+    if !is_tls && listener_mtls_required && !path.starts_with("/.well-known/acme-challenge/") {
+        state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+        let mut resp = error_json(StatusCode::FORBIDDEN, "client TLS certificate required");
+        resp.headers_mut()
+            .insert(req_id_header.clone(), request_id_val.clone());
+        finish_request(
+            state,
+            resp.status().as_u16(),
+            start,
+            None,
+            client_ip,
+            &parts,
+            &request_id_val,
+        );
+        return Ok(resp);
     }
 
     // Handle CORS preflight honoring per-endpoint CORS & rate_limit overrides (including `cors.disabled: true`).
@@ -909,7 +1090,21 @@ pub async fn handle_request(
                 .or_else(|| Some(raw.to_string()))
         });
         let server_addr = server_addr_owned.as_deref().unwrap_or("");
-        let route_template = pre_matched.as_ref().map(|m| m.endpoint.path.as_str());
+        let route_template = pre_matched
+            .as_ref()
+            .map(|m| m.endpoint.path.as_str())
+            .or_else(|| {
+                if state.router.default_backend().is_some()
+                    && state
+                        .router
+                        .allowed_methods_for_path(req_host, path)
+                        .is_empty()
+                {
+                    Some("DEFAULT")
+                } else {
+                    None
+                }
+            });
         let span_name = match route_template {
             Some(route) => format!("{} {route}", parts.method),
             None => parts.method.to_string(),
@@ -946,6 +1141,8 @@ pub async fn handle_request(
             peer_ip,
             peer_ip_header,
             client_ip,
+            is_l7_trusted,
+            validated_host,
             is_tls,
             client_cert,
             client_upgrade,
@@ -965,6 +1162,8 @@ pub async fn handle_request(
             peer_ip,
             peer_ip_header,
             client_ip,
+            is_l7_trusted,
+            validated_host,
             is_tls,
             client_cert,
             client_upgrade,
@@ -1130,21 +1329,44 @@ pub fn ip_to_header_value(ip: IpAddr) -> HeaderValue {
     HeaderValue::from_bytes(buf.as_bytes()).unwrap()
 }
 
+#[inline]
+fn resolve_effective_scheme(
+    parts: &http::request::Parts,
+    is_tls: bool,
+    is_trusted: bool,
+) -> &'static str {
+    let derived = if is_tls { "https" } else { "http" };
+    if is_trusted {
+        match parts
+            .headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+        {
+            Some(p) if p.eq_ignore_ascii_case("https") => "https",
+            Some(p) if p.eq_ignore_ascii_case("http") => "http",
+            _ => derived,
+        }
+    } else {
+        derived
+    }
+}
+
 /// Build gateway-controlled forwarding headers (never forwarding spoofed client values).
-/// When `peer_ip` is in `trusted_proxies`, existing `X-Forwarded-For` chain is extended and
-/// valid `X-Forwarded-Proto` (`http`/`https`) and `X-Forwarded-Host` values are preserved.
+/// When `is_trusted` is true (peer is in `trusted_proxies` and not PROXY `LOCAL`/`UNKNOWN`),
+/// existing `X-Forwarded-For` chain is extended and valid `X-Forwarded-Proto` (`http`/`https`)
+/// and `X-Forwarded-Host` values are preserved.
 #[allow(clippy::too_many_arguments)]
 fn build_forwarding_headers(
-    state: &GatewayState,
     parts: &http::request::Parts,
     peer_ip: IpAddr,
     peer_ip_header: &HeaderValue,
     client_ip: IpAddr,
+    is_trusted: bool,
     is_tls: bool,
     normalize_xf_host: bool,
 ) -> SmallVec<[(HeaderName, HeaderValue); 4]> {
     let mut hdrs = SmallVec::new();
-    let is_trusted = state.config.trusted_proxies.is_trusted(peer_ip);
 
     // X-Forwarded-For: preserve existing chain only when peer_ip is a trusted proxy, then append peer_ip
     let xff_val = if is_trusted {
@@ -1173,21 +1395,7 @@ fn build_forwarding_headers(
     }
 
     // X-Forwarded-Proto: trust valid http/https from trusted proxy, otherwise derive from TLS state
-    let derived_proto = if is_tls { "https" } else { "http" };
-    let proto = if is_trusted {
-        match parts
-            .headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-        {
-            Some(p) if p.eq_ignore_ascii_case("https") => "https",
-            Some(p) if p.eq_ignore_ascii_case("http") => "http",
-            _ => derived_proto,
-        }
-    } else {
-        derived_proto
-    };
+    let proto = resolve_effective_scheme(parts, is_tls, is_trusted);
     hdrs.push((
         HeaderName::from_static("x-forwarded-proto"),
         HeaderValue::from_static(proto),
@@ -1376,6 +1584,8 @@ async fn dispatch_request<'a>(
     peer_ip: IpAddr,
     peer_ip_header: &HeaderValue,
     client_ip: IpAddr,
+    is_l7_trusted: bool,
+    validated_host: Option<&'a str>,
     is_tls: bool,
     client_cert: Option<&ClientCertIdentity>,
     client_upgrade: Option<OnUpgrade>,
@@ -1388,7 +1598,7 @@ async fn dispatch_request<'a>(
         PreMatch::Resolved(m) => m,
         PreMatch::Unresolved => {
             let req_host = if state.router.has_host_routes() {
-                extract_request_host(parts)
+                validated_host.or_else(|| extract_request_host(parts))
             } else {
                 None
             };
@@ -1398,31 +1608,34 @@ async fn dispatch_request<'a>(
     let matched = match matched_opt {
         Some(m) => m,
         None => {
-            // Apply global rate limit on unmatched routes to protect against 404 floods
-            if let Some(rl) = &state.config.global_rate_limit {
-                let decision = match rl {
-                    EffectiveRateLimiter::Local(l) => l.check_pre_auth(client_ip, &parts.headers),
-                    EffectiveRateLimiter::Cluster(c) => {
-                        match c.try_check_pre_auth_sync(client_ip, &parts.headers) {
-                            Some(d) => d,
-                            None => {
-                                Box::pin(c.check_exact_pre_auth(client_ip, &parts.headers)).await
-                            }
-                        }
-                    }
-                };
-                if !decision.allowed {
-                    state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
-                    return (rate_limit_response(decision), None);
-                }
-            }
             let req_host = if state.router.has_host_routes() {
-                extract_request_host(parts)
+                validated_host.or_else(|| extract_request_host(parts))
             } else {
                 None
             };
             let allowed = state.router.allowed_methods_for_path(req_host, path);
-            let resp = if !allowed.is_empty() {
+            if !allowed.is_empty() {
+                // Apply global rate limit before returning 405 Method Not Allowed
+                if let Some(rl) = &state.config.global_rate_limit {
+                    let decision = match rl {
+                        EffectiveRateLimiter::Local(l) => {
+                            l.check_pre_auth(client_ip, &parts.headers)
+                        }
+                        EffectiveRateLimiter::Cluster(c) => {
+                            match c.try_check_pre_auth_sync(client_ip, &parts.headers) {
+                                Some(d) => d,
+                                None => {
+                                    Box::pin(c.check_exact_pre_auth(client_ip, &parts.headers))
+                                        .await
+                                }
+                            }
+                        }
+                    };
+                    if !decision.allowed {
+                        state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
+                        return (rate_limit_response(decision), None);
+                    }
+                }
                 let mut r = error_json(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
                 let allow_str = allowed
                     .iter()
@@ -1432,11 +1645,42 @@ async fn dispatch_request<'a>(
                 if let Ok(hv) = HeaderValue::from_str(&allow_str) {
                     r.headers_mut().insert(ALLOW, hv);
                 }
-                r
+                return (r, None);
+            }
+
+            if let Some(def_ep) = state.router.default_backend() {
+                RouteMatch {
+                    endpoint: def_ep,
+                    params: SmallVec::new(),
+                    head_fallback_to_get: false,
+                }
             } else {
-                error_json(StatusCode::NOT_FOUND, "endpoint not found")
-            };
-            return (resp, None);
+                // Apply global rate limit on unmatched routes to protect against 404 floods
+                if let Some(rl) = &state.config.global_rate_limit {
+                    let decision = match rl {
+                        EffectiveRateLimiter::Local(l) => {
+                            l.check_pre_auth(client_ip, &parts.headers)
+                        }
+                        EffectiveRateLimiter::Cluster(c) => {
+                            match c.try_check_pre_auth_sync(client_ip, &parts.headers) {
+                                Some(d) => d,
+                                None => {
+                                    Box::pin(c.check_exact_pre_auth(client_ip, &parts.headers))
+                                        .await
+                                }
+                            }
+                        }
+                    };
+                    if !decision.allowed {
+                        state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
+                        return (rate_limit_response(decision), None);
+                    }
+                }
+                return (
+                    error_json(StatusCode::NOT_FOUND, "endpoint not found"),
+                    None,
+                );
+            }
         }
     };
 
@@ -1452,7 +1696,13 @@ async fn dispatch_request<'a>(
     // clamp strictly to the remaining budget and always record breaker failures before any outer timeout.
     let endpoint_deadline = tokio::time::Instant::now() + endpoint.timeout;
 
-    // 2. Validate route parameters against path traversal and unsafe encodings
+    // 2. Validate route parameters (Template) or full request path (Prefix / Exact / default_backend)
+    //    against path traversal, repeated slashes (`//`), and unsafe percent-encodings.
+    if endpoint.path_type != PathType::Template {
+        if let Err(msg) = validate_request_path(path) {
+            return (error_json(StatusCode::BAD_REQUEST, msg), matched_ep);
+        }
+    }
     for &(name, val) in &matched.params {
         if let Err(msg) = validate_route_param(val, endpoint.is_catch_all_param(name)) {
             return (error_json(StatusCode::BAD_REQUEST, msg), matched_ep);
@@ -1617,6 +1867,51 @@ async fn dispatch_request<'a>(
     // Always propagate correlation Request ID to backends
     propagated_headers.push((req_id_header.clone(), request_id_val.clone()));
 
+    // 4c. Per-endpoint built-in HTTP redirect (Gateway API `RequestRedirect` compatible)
+    if let Some(redirect) = &endpoint.redirect {
+        let incoming_scheme = resolve_effective_scheme(parts, is_tls, is_l7_trusted);
+        let need_incoming_host = redirect.hostname.is_none()
+            || (redirect.port.is_none()
+                && redirect
+                    .scheme
+                    .as_deref()
+                    .is_none_or(|s| s == incoming_scheme));
+        let req_host = if need_incoming_host {
+            if let Some(h) = validated_host {
+                Some(h)
+            } else {
+                match extract_validated_request_host(parts) {
+                    Ok(Some(h)) => Some(h),
+                    Ok(None) if redirect.hostname.is_none() => {
+                        return (
+                            error_json(StatusCode::BAD_REQUEST, "missing Host header for redirect"),
+                            matched_ep,
+                        );
+                    }
+                    Ok(None) => None,
+                    Err(msg) => return (error_json(StatusCode::BAD_REQUEST, msg), matched_ep),
+                }
+            }
+        } else {
+            None
+        };
+        let Some(location) =
+            redirect.build_location(incoming_scheme, req_host, path, parts.uri.query())
+        else {
+            return (
+                error_json(StatusCode::BAD_REQUEST, "invalid redirect Location target"),
+                matched_ep,
+            );
+        };
+        let mut resp = Response::builder()
+            .status(redirect.status)
+            .header(LOCATION, location)
+            .body(full_body(Bytes::new()))
+            .unwrap();
+        endpoint.apply_response_headers(resp.headers_mut());
+        return (resp, matched_ep);
+    }
+
     // 5. Filtered query string & cache key
     // Bypass cache when endpoint has auth or a verified client cert (prevent cross-identity leaks)
     // or wildcard input_headers "*" (prevent unbounded cache cardinality).
@@ -1635,7 +1930,7 @@ async fn dispatch_request<'a>(
             parts,
             filtered_query.as_deref(),
             req_id_header,
-            state.config.trusted_proxies.is_trusted(peer_ip),
+            is_l7_trusted,
         ))
     } else {
         None
@@ -1665,6 +1960,7 @@ async fn dispatch_request<'a>(
                     peer_ip,
                     peer_ip_header,
                     client_ip,
+                    is_l7_trusted,
                     is_tls,
                     upstream_method,
                     &propagated_headers,
@@ -1753,11 +2049,11 @@ async fn dispatch_request<'a>(
     let normalize_xf_host =
         is_cacheable && !endpoint.has_preserve_host && !endpoint.hosts.is_empty();
     let forwarding_headers = build_forwarding_headers(
-        state,
         parts,
         peer_ip,
         peer_ip_header,
         client_ip,
+        is_l7_trusted,
         is_tls,
         normalize_xf_host,
     );
@@ -1992,6 +2288,7 @@ async fn resolve_cache_miss_or_stale(
     peer_ip: IpAddr,
     peer_ip_header: &HeaderValue,
     client_ip: IpAddr,
+    is_l7_trusted: bool,
     is_tls: bool,
     upstream_method: &Method,
     propagated_headers: &SmallVec<[(HeaderName, HeaderValue); 4]>,
@@ -2016,11 +2313,11 @@ async fn resolve_cache_miss_or_stale(
                 if tokio::runtime::Handle::try_current().is_ok() {
                     if let Some(leader) = cache.try_begin_background_refresh(key) {
                         let forwarding_headers = build_forwarding_headers(
-                            state,
                             parts,
                             peer_ip,
                             peer_ip_header,
                             client_ip,
+                            is_l7_trusted,
                             is_tls,
                             !endpoint.has_preserve_host && !endpoint.hosts.is_empty(),
                         );

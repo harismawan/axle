@@ -1,6 +1,6 @@
 use super::{
     normalize_route_host, AuthConfig, ClientAuthMode, ClusterConfig, ConfigError, CorsConfig,
-    GatewayConfig, OutputEncoding, RateLimitConfig, RateLimitStrategy,
+    GatewayConfig, OutputEncoding, PathType, RateLimitConfig, RateLimitStrategy, RedirectConfig,
 };
 use http::header::{HeaderName, HeaderValue};
 use http::{Method, Uri};
@@ -30,6 +30,11 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         ));
     }
 
+    let parsed_admin_listen = cfg
+        .server
+        .admin_listen
+        .as_deref()
+        .map(str::parse::<SocketAddr>);
     if let Some(admin_listen) = &cfg.server.admin_listen {
         match admin_listen.parse::<SocketAddr>() {
             Err(_) => {
@@ -48,6 +53,102 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
                 }
             }
         }
+    }
+
+    let listener_mtls_required = cfg
+        .server
+        .tls
+        .as_ref()
+        .and_then(|t| t.client_auth.as_ref())
+        .is_some_and(|ca| ca.mode == ClientAuthMode::Required);
+
+    if let Some(http_listen) = &cfg.server.http_listen {
+        match http_listen.parse::<SocketAddr>() {
+            Err(_) => {
+                errors.push(format!(
+                    "server.http_listen '{}' is not a valid socket address (expected ip:port)",
+                    http_listen
+                ));
+            }
+            Ok(http_addr) => {
+                if let Ok(listen_addr) = parsed_listen {
+                    if http_addr == listen_addr && http_addr.port() != 0 {
+                        errors.push(
+                            "server.http_listen must not be identical to server.listen".into(),
+                        );
+                    }
+                }
+                if let Some(Ok(admin_addr)) = parsed_admin_listen {
+                    if http_addr == admin_addr && http_addr.port() != 0 {
+                        errors.push(
+                            "server.http_listen must not be identical to server.admin_listen"
+                                .into(),
+                        );
+                    }
+                }
+            }
+        }
+        if cfg.server.tls.is_none() {
+            errors.push(
+                "server.http_listen requires server.tls to be configured on server.listen".into(),
+            );
+        }
+        if listener_mtls_required {
+            match &cfg.server.https_redirect {
+                Some(hr) if hr.enabled => {
+                    for (i, p) in hr.exclude_paths.iter().enumerate() {
+                        let is_acme = p == "/.well-known/acme-challenge"
+                            || p.starts_with("/.well-known/acme-challenge/");
+                        if !is_acme {
+                            errors.push(format!(
+                                "server.https_redirect.exclude_paths[{i}] ('{p}'): when server.tls.client_auth.mode is 'required', only '/.well-known/acme-challenge/' may be excluded from HTTPS redirect"
+                            ));
+                        }
+                    }
+                }
+                _ => {
+                    errors.push(
+                        "server.http_listen cannot be enabled with server.tls.client_auth.mode 'required' unless server.https_redirect.enabled is true"
+                            .into(),
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(redir) = &cfg.server.https_redirect {
+        if redir.enabled && (cfg.server.http_listen.is_none() || cfg.server.tls.is_none()) {
+            errors.push(
+                "server.https_redirect (enabled: true) requires both server.tls and server.http_listen"
+                    .into(),
+            );
+        }
+        if !matches!(redir.status_code, 301 | 302 | 307 | 308) {
+            errors.push(format!(
+                "server.https_redirect.status_code {} must be one of 301, 302, 307, or 308",
+                redir.status_code
+            ));
+        }
+        if redir.port == Some(0) {
+            errors.push("server.https_redirect.port must be between 1 and 65535".into());
+        }
+        for (i, p) in redir.exclude_paths.iter().enumerate() {
+            if !is_valid_path_prefix(p) {
+                errors.push(format!(
+                    "server.https_redirect.exclude_paths[{i}] '{p}' must be a valid path starting with '/'"
+                ));
+            }
+        }
+    }
+
+    if cfg.server.proxy_protocol
+        && cfg.server.proxy_protocol_trusted_proxies.is_empty()
+        && cfg.server.trusted_proxies.is_empty()
+    {
+        errors.push(
+            "server.proxy_protocol requires non-empty server.proxy_protocol_trusted_proxies or server.trusted_proxies (fail-closed against client IP spoofing)"
+                .into(),
+        );
     }
 
     if cfg.server.timeout.is_zero() {
@@ -120,6 +221,15 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         }
     }
 
+    for cidr in &cfg.server.proxy_protocol_trusted_proxies {
+        if cidr.parse::<IpNet>().is_err() && cidr.parse::<IpAddr>().is_err() {
+            errors.push(format!(
+                "server.proxy_protocol_trusted_proxies entry '{}' is not a valid IP or CIDR",
+                cidr
+            ));
+        }
+    }
+
     let listener_mtls_enabled = cfg
         .server
         .tls
@@ -128,8 +238,61 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         .is_some_and(|ca| ca.mode != ClientAuthMode::None);
 
     if let Some(tls) = &cfg.server.tls {
-        if tls.cert_path.trim().is_empty() || tls.key_path.trim().is_empty() {
-            errors.push("server.tls requires non-empty cert_path and key_path".into());
+        let has_cert = !tls.cert_path.trim().is_empty();
+        let has_key = !tls.key_path.trim().is_empty();
+        if has_cert != has_key {
+            errors.push(
+                "server.tls must set both cert_path and key_path together (or omit both when using certificates)"
+                    .into(),
+            );
+        }
+        if !has_cert && tls.certificates.is_empty() {
+            errors.push(
+                "server.tls requires cert_path + key_path or at least one entry in server.tls.certificates"
+                    .into(),
+            );
+        }
+        let mut seen_tls_hosts: HashSet<String> = HashSet::new();
+        let mut default_count = usize::from(has_cert && has_key);
+        for (idx, cert) in tls.certificates.iter().enumerate() {
+            let c_prefix = format!("server.tls.certificates[{idx}]");
+            if cert.cert_path.trim().is_empty() || cert.key_path.trim().is_empty() {
+                errors.push(format!(
+                    "{c_prefix} requires non-empty cert_path and key_path"
+                ));
+            }
+            if cert.default {
+                default_count += 1;
+            }
+            if cert.hosts.is_empty() && !cert.default && (has_cert || tls.certificates.len() > 1) {
+                errors.push(format!(
+                    "{c_prefix} with empty hosts must set default: true (or be the sole certificate)"
+                ));
+            }
+            for (h_idx, raw_host) in cert.hosts.iter().enumerate() {
+                match normalize_route_host(raw_host) {
+                    Ok(norm) => {
+                        if norm.starts_with('[') || norm.parse::<IpAddr>().is_ok() {
+                            errors.push(format!(
+                                "{c_prefix}.hosts[{h_idx}] ('{raw_host}'): TLS SNI does not support IP literals; use a DNS hostname or wildcard"
+                            ));
+                        } else if !seen_tls_hosts.insert(norm) {
+                            errors.push(format!(
+                                "{c_prefix}.hosts[{h_idx}]: duplicate SNI host '{raw_host}' in server.tls.certificates"
+                            ));
+                        }
+                    }
+                    Err(msg) => {
+                        errors.push(format!("{c_prefix}.hosts[{h_idx}] ('{raw_host}'): {msg}"));
+                    }
+                }
+            }
+        }
+        if default_count > 1 {
+            errors.push(
+                "server.tls may specify at most one default certificate (cert_path/key_path or one certificates[] entry with default: true)"
+                    .into(),
+            );
         }
         if let Some(ca) = &tls.client_auth {
             if ca.mode != ClientAuthMode::None && ca.ca_file.trim().is_empty() {
@@ -272,11 +435,11 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         }
     }
 
-    if cfg.endpoints.is_empty() {
-        errors.push("endpoints must contain at least one endpoint definition".into());
+    if cfg.endpoints.is_empty() && cfg.default_backend.is_none() {
+        errors.push("endpoints must contain at least one endpoint definition (or configure default_backend)".into());
     }
 
-    let mut seen_routes: HashSet<(Option<String>, String, String)> = HashSet::new();
+    let mut seen_routes: HashSet<(Option<String>, String, bool, String)> = HashSet::new();
 
     for (ep_idx, ep) in cfg.endpoints.iter().enumerate() {
         let prefix = format!("endpoints[{ep_idx}] ({})", ep.path);
@@ -285,13 +448,46 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
             errors.push(format!("{prefix}: path must start with '/'"));
         }
 
+        if ep.path_type != PathType::Template {
+            if ep.path.contains('{') || ep.path.contains('}') {
+                errors.push(format!(
+                    "{prefix}: path_type '{:?}' must not contain template braces '{{' or '}}'",
+                    ep.path_type
+                ));
+            }
+            if !is_valid_path_prefix(&ep.path) {
+                errors.push(format!(
+                    "{prefix}: path '{}' must not contain whitespace, '?', or '#'",
+                    ep.path
+                ));
+            }
+        }
+
+        let norm_route_path = if ep.path_type == PathType::Prefix && ep.path.len() > 1 {
+            ep.path.trim_end_matches('/').to_string()
+        } else {
+            ep.path.clone()
+        };
+        let norm_route_path = if norm_route_path.is_empty() {
+            "/".to_string()
+        } else {
+            norm_route_path
+        };
+
         let method_upper = ep.method.to_uppercase();
         if method_upper != "ANY" && Method::from_bytes(method_upper.as_bytes()).is_err() {
             errors.push(format!("{prefix}: invalid HTTP method '{}'", ep.method));
         }
 
+        let is_prefix = ep.path_type == PathType::Prefix;
+
         if ep.hosts.is_empty() {
-            if !seen_routes.insert((None, method_upper.clone(), ep.path.clone())) {
+            if !seen_routes.insert((
+                None,
+                method_upper.clone(),
+                is_prefix,
+                norm_route_path.clone(),
+            )) {
                 errors.push(format!(
                     "{prefix}: duplicate route for {} {}",
                     method_upper, ep.path
@@ -309,7 +505,8 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
                         } else if !seen_routes.insert((
                             Some(norm.clone()),
                             method_upper.clone(),
-                            ep.path.clone(),
+                            is_prefix,
+                            norm_route_path.clone(),
                         )) {
                             errors.push(format!(
                                 "{prefix}: duplicate route for {} {norm}{}",
@@ -522,318 +719,77 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
             }
         }
 
-        if ep.backends.is_empty() {
-            errors.push(format!("{prefix}: must define at least one backend"));
-        }
+        if let Some(redir) = &ep.redirect {
+            if !ep.backends.is_empty() {
+                errors.push(format!(
+                    "{prefix}: cannot configure both 'redirect' and 'backends' on the same endpoint"
+                ));
+            }
+            if ep.cache_ttl.is_some()
+                || ep.cache_max_bytes.is_some()
+                || ep.cache_stale_while_revalidate.is_some()
+            {
+                errors.push(format!(
+                    "{prefix}: cannot configure response caching (cache_ttl/cache_max_bytes/cache_stale_while_revalidate) on a 'redirect' endpoint"
+                ));
+            }
+            validate_redirect(
+                &format!("{prefix}.redirect"),
+                redir,
+                ep.path_type,
+                &mut errors,
+            );
+        } else {
+            if ep.backends.is_empty() {
+                errors.push(format!(
+                    "{prefix}: must define at least one backend (or configure 'redirect')"
+                ));
+            }
 
-        if ep.output_encoding == OutputEncoding::NoOp && ep.backends.len() != 1 {
-            errors.push(format!(
-                "{prefix}: output_encoding 'no-op' requires exactly 1 backend (found {})",
-                ep.backends.len()
-            ));
+            if ep.output_encoding == OutputEncoding::NoOp && ep.backends.len() != 1 {
+                errors.push(format!(
+                    "{prefix}: output_encoding 'no-op' requires exactly 1 backend (found {})",
+                    ep.backends.len()
+                ));
+            }
         }
 
         let route_params = extract_route_params(&ep.path);
 
         for (b_idx, backend) in ep.backends.iter().enumerate() {
             let b_prefix = format!("{prefix}.backends[{b_idx}]");
+            validate_backend(&b_prefix, backend, &ep.path, &route_params, &mut errors);
+        }
+    }
 
-            if backend.hosts.is_empty() && backend.discovery.is_none() {
-                errors.push(format!(
-                    "{b_prefix}: must configure either 'hosts' or 'discovery'"
-                ));
-            }
-            if !backend.hosts.is_empty() && backend.discovery.is_some() {
-                errors.push(format!(
-                    "{b_prefix}: cannot set both 'hosts' and 'discovery' on the same backend"
-                ));
-            }
-
-            if let Some(disc) = &backend.discovery {
-                let dns = disc.dns.trim();
-                if dns.is_empty()
-                    || dns.contains("://")
-                    || dns.contains('/')
-                    || dns.chars().any(char::is_whitespace)
+    if let Some(default_backend) = &cfg.default_backend {
+        let empty_params = HashSet::new();
+        validate_backend(
+            "default_backend",
+            default_backend,
+            "/",
+            &empty_params,
+            &mut errors,
+        );
+        if let Some(rl) = cfg.rate_limit.as_ref().filter(|rl| !rl.disabled) {
+            let effective_auth = cfg.auth.as_ref().filter(|a| !a.disabled);
+            match rl.strategy {
+                RateLimitStrategy::ApiKey if effective_auth.is_none_or(|a| a.api_key.is_none()) => {
+                    errors.push(
+                        "default_backend: global rate_limit strategy 'api_key' requires global 'api_key' authentication"
+                            .into(),
+                    );
+                }
+                RateLimitStrategy::JwtClaim
+                    if effective_auth
+                        .is_none_or(|a| a.jwt.is_none() && a.introspection.is_none()) =>
                 {
-                    errors.push(format!(
-                        "{b_prefix}.discovery.dns '{}' is not a valid hostname",
-                        disc.dns
-                    ));
+                    errors.push(
+                        "default_backend: global rate_limit strategy 'jwt_claim' requires global 'jwt' or 'introspection' authentication"
+                            .into(),
+                    );
                 }
-                if disc.port == 0 {
-                    errors.push(format!("{b_prefix}.discovery.port must be >= 1"));
-                }
-                let scheme_lower = disc.scheme.to_lowercase();
-                if scheme_lower != "http" && scheme_lower != "https" {
-                    errors.push(format!(
-                        "{b_prefix}.discovery.scheme '{}' must be 'http' or 'https'",
-                        disc.scheme
-                    ));
-                }
-                if disc.refresh_interval.is_zero() {
-                    errors.push(format!("{b_prefix}.discovery.refresh_interval must be > 0"));
-                }
-                if scheme_lower == "https"
-                    && backend
-                        .tls
-                        .as_ref()
-                        .is_none_or(|t| !t.insecure_skip_verify && t.server_name.is_none())
-                    && rustls::pki_types::ServerName::try_from(dns.to_string()).is_err()
-                {
-                    errors.push(format!(
-                        "{b_prefix}.discovery.dns '{}' is not a valid TLS server_name for scheme 'https'",
-                        disc.dns
-                    ));
-                }
-            }
-
-            for (h_idx, entry) in backend.hosts.iter().enumerate() {
-                let host = entry.url();
-                if !host.starts_with("http://") && !host.starts_with("https://") {
-                    errors.push(format!(
-                        "{b_prefix}: host '{host}' must start with http:// or https://"
-                    ));
-                } else if host.parse::<Uri>().is_err() {
-                    errors.push(format!("{b_prefix}: host '{host}' is not a valid URI"));
-                }
-                if entry.weight() == 0 {
-                    errors.push(format!("{b_prefix}.hosts[{h_idx}].weight must be >= 1"));
-                }
-            }
-
-            if let Some(url_pattern) = &backend.url_pattern {
-                if !url_pattern.starts_with('/') {
-                    errors.push(format!(
-                        "{b_prefix}: url_pattern '{url_pattern}' must start with '/'"
-                    ));
-                }
-
-                for param in extract_url_pattern_params(url_pattern) {
-                    if param.is_empty() || !route_params.contains(&param) {
-                        errors.push(format!(
-                            "{b_prefix}: url_pattern '{url_pattern}' references undeclared route parameter '{{{param}}}' (not in route '{}')",
-                            ep.path
-                        ));
-                    }
-                }
-            }
-
-            if let Some(sp) = &backend.strip_prefix {
-                if !is_valid_path_prefix(sp) {
-                    errors.push(format!(
-                        "{b_prefix}.strip_prefix '{sp}' must start with '/' and must not contain '?', '#', or whitespace"
-                    ));
-                }
-            }
-
-            if let Some(ap) = &backend.add_prefix {
-                if !is_valid_path_prefix(ap) {
-                    errors.push(format!(
-                        "{b_prefix}.add_prefix '{ap}' must start with '/' and must not contain '?', '#', or whitespace"
-                    ));
-                }
-            }
-
-            if let Some(m) = &backend.method {
-                if Method::from_bytes(m.to_uppercase().as_bytes()).is_err() {
-                    errors.push(format!("{b_prefix}: invalid HTTP method '{m}'"));
-                }
-            }
-
-            if let Some(t) = backend.timeout {
-                if t.is_zero() {
-                    errors.push(format!("{b_prefix}: timeout must be greater than 0"));
-                }
-            }
-
-            if !backend.allow.is_empty() && !backend.deny.is_empty() {
-                errors.push(format!(
-                    "{b_prefix}: cannot set both 'allow' and 'deny' on the same backend"
-                ));
-            }
-
-            if let Some(target) = &backend.target {
-                if !is_valid_field_path(target) {
-                    errors.push(format!("{b_prefix}.target: invalid field path '{target}'"));
-                }
-            }
-
-            for path in &backend.allow {
-                if !is_valid_field_path(path) {
-                    errors.push(format!("{b_prefix}.allow: invalid field path '{path}'"));
-                }
-            }
-
-            for path in &backend.deny {
-                if !is_valid_field_path(path) {
-                    errors.push(format!("{b_prefix}.deny: invalid field path '{path}'"));
-                }
-            }
-
-            for (from, to) in &backend.mapping {
-                if !is_valid_field_path(from) {
-                    errors.push(format!(
-                        "{b_prefix}.mapping: invalid source field path '{from}'"
-                    ));
-                }
-                if !is_valid_field_path(to) {
-                    errors.push(format!(
-                        "{b_prefix}.mapping: invalid target field path '{to}'"
-                    ));
-                }
-            }
-
-            for (k, v) in &backend.extra_headers {
-                if HeaderName::from_bytes(k.as_bytes()).is_err() {
-                    errors.push(format!(
-                        "{b_prefix}.extra_headers: invalid header name '{k}'"
-                    ));
-                }
-                if HeaderValue::from_str(v).is_err() {
-                    errors.push(format!(
-                        "{b_prefix}.extra_headers: invalid header value for '{k}'"
-                    ));
-                }
-            }
-
-            for hdr in &backend.remove_request_headers {
-                if HeaderName::from_bytes(hdr.as_bytes()).is_err() {
-                    errors.push(format!(
-                        "{b_prefix}.remove_request_headers: invalid header name '{hdr}'"
-                    ));
-                }
-            }
-
-            if let Some(cb) = &backend.circuit_breaker {
-                if cb.max_errors == 0 {
-                    errors.push(format!(
-                        "{b_prefix}.circuit_breaker.max_errors must be >= 1"
-                    ));
-                }
-                if cb.timeout.is_zero() {
-                    errors.push(format!("{b_prefix}.circuit_breaker.timeout must be > 0"));
-                }
-            }
-
-            for (i, &code) in backend.retry_on_status.iter().enumerate() {
-                if !(100..=599).contains(&code) {
-                    errors.push(format!(
-                        "{b_prefix}.retry_on_status[{i}] ({code}) must be between 100 and 599"
-                    ));
-                }
-            }
-
-            if let Some(rb) = &backend.retry_budget {
-                if !rb.ratio.is_finite() || rb.ratio <= 0.0 || rb.ratio > 1.0 {
-                    errors.push(format!(
-                        "{b_prefix}.retry_budget.ratio must be a finite number in (0.0, 1.0]"
-                    ));
-                }
-            }
-
-            if let Some(tls) = &backend.tls {
-                if tls.client_cert_file.is_some() != tls.client_key_file.is_some() {
-                    errors.push(format!(
-                        "{b_prefix}.tls: client_cert_file and client_key_file must both be set together for mTLS"
-                    ));
-                }
-                if let Some(p) = &tls.ca_file {
-                    if p.trim().is_empty() {
-                        errors.push(format!("{b_prefix}.tls.ca_file must not be empty"));
-                    }
-                }
-                if let Some(p) = &tls.client_cert_file {
-                    if p.trim().is_empty() {
-                        errors.push(format!("{b_prefix}.tls.client_cert_file must not be empty"));
-                    }
-                }
-                if let Some(p) = &tls.client_key_file {
-                    if p.trim().is_empty() {
-                        errors.push(format!("{b_prefix}.tls.client_key_file must not be empty"));
-                    }
-                }
-                if let Some(sn) = &tls.server_name {
-                    if sn.trim().is_empty() {
-                        errors.push(format!("{b_prefix}.tls.server_name must not be empty"));
-                    } else if rustls::pki_types::ServerName::try_from(sn.clone()).is_err() {
-                        errors.push(format!(
-                            "{b_prefix}.tls.server_name '{sn}' is not a valid DNS name or IP"
-                        ));
-                    }
-                }
-            }
-
-            if backend.host_header.is_some() && backend.preserve_host {
-                errors.push(format!(
-                    "{b_prefix}: cannot set both 'host_header' and 'preserve_host: true'"
-                ));
-            }
-            if let Some(hh) = &backend.host_header {
-                if hh.trim().is_empty()
-                    || hh.parse::<http::uri::Authority>().is_err()
-                    || HeaderValue::from_str(hh).is_err()
-                {
-                    errors.push(format!(
-                        "{b_prefix}.host_header '{hh}' is not a valid Host value"
-                    ));
-                }
-            }
-
-            if let Some(hc) = &backend.health_check {
-                if !hc.path.starts_with('/') {
-                    errors.push(format!(
-                        "{b_prefix}.health_check.path '{}' must start with '/'",
-                        hc.path
-                    ));
-                }
-                if hc.interval.is_zero() {
-                    errors.push(format!("{b_prefix}.health_check.interval must be > 0"));
-                }
-                if hc.timeout.is_zero() {
-                    errors.push(format!("{b_prefix}.health_check.timeout must be > 0"));
-                }
-                if hc.healthy_threshold == 0 {
-                    errors.push(format!(
-                        "{b_prefix}.health_check.healthy_threshold must be >= 1"
-                    ));
-                }
-                if hc.unhealthy_threshold == 0 {
-                    errors.push(format!(
-                        "{b_prefix}.health_check.unhealthy_threshold must be >= 1"
-                    ));
-                }
-                if !(100..=599).contains(&hc.expected_status) {
-                    errors.push(format!(
-                        "{b_prefix}.health_check.expected_status {} must be between 100 and 599",
-                        hc.expected_status
-                    ));
-                }
-            }
-
-            if let Some(od) = &backend.outlier_detection {
-                if od.consecutive_failures == 0 {
-                    errors.push(format!(
-                        "{b_prefix}.outlier_detection.consecutive_failures must be >= 1"
-                    ));
-                }
-                if od.base_ejection_time.is_zero() {
-                    errors.push(format!(
-                        "{b_prefix}.outlier_detection.base_ejection_time must be > 0"
-                    ));
-                }
-                if od.max_ejection_time < od.base_ejection_time {
-                    errors.push(format!(
-                        "{b_prefix}.outlier_detection.max_ejection_time must be >= base_ejection_time"
-                    ));
-                }
-                if let Some(decay) = od.ejection_decay {
-                    if decay.is_zero() {
-                        errors.push(format!(
-                            "{b_prefix}.outlier_detection.ejection_decay must be > 0"
-                        ));
-                    }
-                }
+                _ => {}
             }
         }
     }
@@ -842,6 +798,372 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         Ok(())
     } else {
         Err(ConfigError::Validation(errors))
+    }
+}
+
+fn validate_backend(
+    b_prefix: &str,
+    backend: &super::BackendConfig,
+    route_path: &str,
+    route_params: &HashSet<String>,
+    errors: &mut Vec<String>,
+) {
+    if backend.hosts.is_empty() && backend.discovery.is_none() {
+        errors.push(format!(
+            "{b_prefix}: must configure either 'hosts' or 'discovery'"
+        ));
+    }
+    if !backend.hosts.is_empty() && backend.discovery.is_some() {
+        errors.push(format!(
+            "{b_prefix}: cannot set both 'hosts' and 'discovery' on the same backend"
+        ));
+    }
+
+    if let Some(disc) = &backend.discovery {
+        let dns = disc.dns.trim();
+        if dns.is_empty()
+            || dns.contains("://")
+            || dns.contains('/')
+            || dns.chars().any(char::is_whitespace)
+        {
+            errors.push(format!(
+                "{b_prefix}.discovery.dns '{}' is not a valid hostname",
+                disc.dns
+            ));
+        }
+        if disc.port == 0 {
+            errors.push(format!("{b_prefix}.discovery.port must be >= 1"));
+        }
+        let scheme_lower = disc.scheme.to_lowercase();
+        if scheme_lower != "http" && scheme_lower != "https" {
+            errors.push(format!(
+                "{b_prefix}.discovery.scheme '{}' must be 'http' or 'https'",
+                disc.scheme
+            ));
+        }
+        if disc.refresh_interval.is_zero() {
+            errors.push(format!("{b_prefix}.discovery.refresh_interval must be > 0"));
+        }
+        if scheme_lower == "https"
+            && backend
+                .tls
+                .as_ref()
+                .is_none_or(|t| !t.insecure_skip_verify && t.server_name.is_none())
+            && rustls::pki_types::ServerName::try_from(dns.to_string()).is_err()
+        {
+            errors.push(format!(
+                "{b_prefix}.discovery.dns '{}' is not a valid TLS server_name for scheme 'https'",
+                disc.dns
+            ));
+        }
+    }
+
+    for (h_idx, entry) in backend.hosts.iter().enumerate() {
+        let host = entry.url();
+        if !host.starts_with("http://") && !host.starts_with("https://") {
+            errors.push(format!(
+                "{b_prefix}: host '{host}' must start with http:// or https://"
+            ));
+        } else if host.parse::<Uri>().is_err() {
+            errors.push(format!("{b_prefix}: host '{host}' is not a valid URI"));
+        }
+        if entry.weight() == 0 {
+            errors.push(format!("{b_prefix}.hosts[{h_idx}].weight must be >= 1"));
+        }
+    }
+
+    if let Some(url_pattern) = &backend.url_pattern {
+        if !url_pattern.starts_with('/') {
+            errors.push(format!(
+                "{b_prefix}: url_pattern '{url_pattern}' must start with '/'"
+            ));
+        }
+
+        for param in extract_url_pattern_params(url_pattern) {
+            if param.is_empty() || !route_params.contains(&param) {
+                errors.push(format!(
+                    "{b_prefix}: url_pattern '{url_pattern}' references undeclared route parameter '{{{param}}}' (not in route '{route_path}')"
+                ));
+            }
+        }
+    }
+
+    if let Some(sp) = &backend.strip_prefix {
+        if !is_valid_path_prefix(sp) {
+            errors.push(format!(
+                "{b_prefix}.strip_prefix '{sp}' must start with '/' and must not contain '?', '#', or whitespace"
+            ));
+        }
+    }
+
+    if let Some(ap) = &backend.add_prefix {
+        if !is_valid_path_prefix(ap) {
+            errors.push(format!(
+                "{b_prefix}.add_prefix '{ap}' must start with '/' and must not contain '?', '#', or whitespace"
+            ));
+        }
+    }
+
+    if let Some(m) = &backend.method {
+        if Method::from_bytes(m.to_uppercase().as_bytes()).is_err() {
+            errors.push(format!("{b_prefix}: invalid HTTP method '{m}'"));
+        }
+    }
+
+    if let Some(t) = backend.timeout {
+        if t.is_zero() {
+            errors.push(format!("{b_prefix}: timeout must be greater than 0"));
+        }
+    }
+
+    if !backend.allow.is_empty() && !backend.deny.is_empty() {
+        errors.push(format!(
+            "{b_prefix}: cannot set both 'allow' and 'deny' on the same backend"
+        ));
+    }
+
+    if let Some(target) = &backend.target {
+        if !is_valid_field_path(target) {
+            errors.push(format!("{b_prefix}.target: invalid field path '{target}'"));
+        }
+    }
+
+    for path in &backend.allow {
+        if !is_valid_field_path(path) {
+            errors.push(format!("{b_prefix}.allow: invalid field path '{path}'"));
+        }
+    }
+
+    for path in &backend.deny {
+        if !is_valid_field_path(path) {
+            errors.push(format!("{b_prefix}.deny: invalid field path '{path}'"));
+        }
+    }
+
+    for (from, to) in &backend.mapping {
+        if !is_valid_field_path(from) {
+            errors.push(format!(
+                "{b_prefix}.mapping: invalid source field path '{from}'"
+            ));
+        }
+        if !is_valid_field_path(to) {
+            errors.push(format!(
+                "{b_prefix}.mapping: invalid target field path '{to}'"
+            ));
+        }
+    }
+
+    for (k, v) in &backend.extra_headers {
+        if HeaderName::from_bytes(k.as_bytes()).is_err() {
+            errors.push(format!(
+                "{b_prefix}.extra_headers: invalid header name '{k}'"
+            ));
+        }
+        if HeaderValue::from_str(v).is_err() {
+            errors.push(format!(
+                "{b_prefix}.extra_headers: invalid header value for '{k}'"
+            ));
+        }
+    }
+
+    for hdr in &backend.remove_request_headers {
+        if HeaderName::from_bytes(hdr.as_bytes()).is_err() {
+            errors.push(format!(
+                "{b_prefix}.remove_request_headers: invalid header name '{hdr}'"
+            ));
+        }
+    }
+
+    if let Some(cb) = &backend.circuit_breaker {
+        if cb.max_errors == 0 {
+            errors.push(format!(
+                "{b_prefix}.circuit_breaker.max_errors must be >= 1"
+            ));
+        }
+        if cb.timeout.is_zero() {
+            errors.push(format!("{b_prefix}.circuit_breaker.timeout must be > 0"));
+        }
+    }
+
+    for (i, &code) in backend.retry_on_status.iter().enumerate() {
+        if !(100..=599).contains(&code) {
+            errors.push(format!(
+                "{b_prefix}.retry_on_status[{i}] ({code}) must be between 100 and 599"
+            ));
+        }
+    }
+
+    if let Some(rb) = &backend.retry_budget {
+        if !rb.ratio.is_finite() || rb.ratio <= 0.0 || rb.ratio > 1.0 {
+            errors.push(format!(
+                "{b_prefix}.retry_budget.ratio must be a finite number in (0.0, 1.0]"
+            ));
+        }
+    }
+
+    if let Some(tls) = &backend.tls {
+        if tls.client_cert_file.is_some() != tls.client_key_file.is_some() {
+            errors.push(format!(
+                "{b_prefix}.tls: client_cert_file and client_key_file must both be set together for mTLS"
+            ));
+        }
+        if let Some(p) = &tls.ca_file {
+            if p.trim().is_empty() {
+                errors.push(format!("{b_prefix}.tls.ca_file must not be empty"));
+            }
+        }
+        if let Some(p) = &tls.client_cert_file {
+            if p.trim().is_empty() {
+                errors.push(format!("{b_prefix}.tls.client_cert_file must not be empty"));
+            }
+        }
+        if let Some(p) = &tls.client_key_file {
+            if p.trim().is_empty() {
+                errors.push(format!("{b_prefix}.tls.client_key_file must not be empty"));
+            }
+        }
+        if let Some(sn) = &tls.server_name {
+            if sn.trim().is_empty() {
+                errors.push(format!("{b_prefix}.tls.server_name must not be empty"));
+            } else if rustls::pki_types::ServerName::try_from(sn.clone()).is_err() {
+                errors.push(format!(
+                    "{b_prefix}.tls.server_name '{sn}' is not a valid DNS name or IP"
+                ));
+            }
+        }
+    }
+
+    if backend.host_header.is_some() && backend.preserve_host {
+        errors.push(format!(
+            "{b_prefix}: cannot set both 'host_header' and 'preserve_host: true'"
+        ));
+    }
+    if let Some(hh) = &backend.host_header {
+        if hh.trim().is_empty()
+            || hh.parse::<http::uri::Authority>().is_err()
+            || HeaderValue::from_str(hh).is_err()
+        {
+            errors.push(format!(
+                "{b_prefix}.host_header '{hh}' is not a valid Host value"
+            ));
+        }
+    }
+
+    if let Some(hc) = &backend.health_check {
+        if !hc.path.starts_with('/') {
+            errors.push(format!(
+                "{b_prefix}.health_check.path '{}' must start with '/'",
+                hc.path
+            ));
+        }
+        if hc.interval.is_zero() {
+            errors.push(format!("{b_prefix}.health_check.interval must be > 0"));
+        }
+        if hc.timeout.is_zero() {
+            errors.push(format!("{b_prefix}.health_check.timeout must be > 0"));
+        }
+        if hc.healthy_threshold == 0 {
+            errors.push(format!(
+                "{b_prefix}.health_check.healthy_threshold must be >= 1"
+            ));
+        }
+        if hc.unhealthy_threshold == 0 {
+            errors.push(format!(
+                "{b_prefix}.health_check.unhealthy_threshold must be >= 1"
+            ));
+        }
+        if !(100..=599).contains(&hc.expected_status) {
+            errors.push(format!(
+                "{b_prefix}.health_check.expected_status {} must be between 100 and 599",
+                hc.expected_status
+            ));
+        }
+    }
+
+    if let Some(od) = &backend.outlier_detection {
+        if od.consecutive_failures == 0 {
+            errors.push(format!(
+                "{b_prefix}.outlier_detection.consecutive_failures must be >= 1"
+            ));
+        }
+        if od.base_ejection_time.is_zero() {
+            errors.push(format!(
+                "{b_prefix}.outlier_detection.base_ejection_time must be > 0"
+            ));
+        }
+        if od.max_ejection_time < od.base_ejection_time {
+            errors.push(format!(
+                "{b_prefix}.outlier_detection.max_ejection_time must be >= base_ejection_time"
+            ));
+        }
+        if let Some(decay) = od.ejection_decay {
+            if decay.is_zero() {
+                errors.push(format!(
+                    "{b_prefix}.outlier_detection.ejection_decay must be > 0"
+                ));
+            }
+        }
+    }
+}
+
+fn validate_redirect(
+    prefix: &str,
+    redir: &RedirectConfig,
+    path_type: PathType,
+    errors: &mut Vec<String>,
+) {
+    if !matches!(redir.status_code, 301 | 302 | 307 | 308) {
+        errors.push(format!(
+            "{prefix}.status_code {} must be one of 301, 302, 307, or 308",
+            redir.status_code
+        ));
+    }
+    if let Some(scheme) = &redir.scheme {
+        if !matches!(scheme.as_str(), "http" | "https") {
+            errors.push(format!(
+                "{prefix}.scheme '{scheme}' must be 'http' or 'https'"
+            ));
+        }
+    }
+    if let Some(hostname) = &redir.hostname {
+        match normalize_route_host(hostname) {
+            Ok(norm) if norm.starts_with("*.") => {
+                errors.push(format!(
+                    "{prefix}.hostname '{hostname}' must not be a wildcard"
+                ));
+            }
+            Ok(_) => {}
+            Err(msg) => {
+                errors.push(format!("{prefix}.hostname '{hostname}': {msg}"));
+            }
+        }
+    }
+    if redir.port == Some(0) {
+        errors.push(format!("{prefix}.port must be between 1 and 65535"));
+    }
+    if redir.path.is_some() && redir.replace_prefix.is_some() {
+        errors.push(format!(
+            "{prefix}: cannot set both 'path' and 'replace_prefix'"
+        ));
+    }
+    if let Some(p) = &redir.path {
+        if !is_valid_path_prefix(p) {
+            errors.push(format!(
+                "{prefix}.path '{p}' must be a valid path starting with '/'"
+            ));
+        }
+    }
+    if let Some(rp) = &redir.replace_prefix {
+        if path_type != PathType::Prefix {
+            errors.push(format!(
+                "{prefix}.replace_prefix requires endpoint path_type: 'prefix'"
+            ));
+        }
+        if !is_valid_path_prefix(rp) {
+            errors.push(format!(
+                "{prefix}.replace_prefix '{rp}' must be a valid path starting with '/'"
+            ));
+        }
     }
 }
 
@@ -2826,5 +3148,244 @@ endpoints:
                 "invalid host pattern {bad:?} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn fase1_ingress_data_plane_validation() {
+        // 1. proxy_protocol without trusted_proxies must be rejected (fail-closed)
+        let pp_no_trusted = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+  proxy_protocol: true
+endpoints:
+  - path: "/ok"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+"#;
+        let err = GatewayConfig::from_yaml_str(pp_no_trusted)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("proxy_protocol"), "got: {err}");
+
+        // 2. http_listen without tls must be rejected
+        let http_no_tls = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8443"
+  http_listen: "127.0.0.1:8080"
+endpoints:
+  - path: "/ok"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+"#;
+        let err = GatewayConfig::from_yaml_str(http_no_tls)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("http_listen"), "got: {err}");
+
+        // 3. https_redirect without http_listen must be rejected
+        let hr_no_http = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8443"
+  tls:
+    cert_path: "/tmp/c.pem"
+    key_path: "/tmp/k.pem"
+  https_redirect:
+    enabled: true
+endpoints:
+  - path: "/ok"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+"#;
+        let err = GatewayConfig::from_yaml_str(hr_no_http)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("https_redirect"), "got: {err}");
+
+        // 4. Multi-cert TLS validation: duplicate SNI host, IP literal, >1 default
+        let tls_bad = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8443"
+  tls:
+    cert_path: "/tmp/default.pem"
+    key_path: "/tmp/default.key"
+    certificates:
+      - hosts: ["a.example.com", "127.0.0.1"]
+        cert_path: "/tmp/a.pem"
+        key_path: "/tmp/a.key"
+        default: true
+      - hosts: ["A.EXAMPLE.COM"]
+        cert_path: "/tmp/a2.pem"
+        key_path: "/tmp/a2.key"
+endpoints:
+  - path: "/ok"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+"#;
+        let err = GatewayConfig::from_yaml_str(tls_bad)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("duplicate SNI host"), "got: {err}");
+        assert!(err.contains("IP literals"), "got: {err}");
+        assert!(
+            err.contains("at most one default certificate"),
+            "got: {err}"
+        );
+
+        // 5. Exact/Prefix disallow template braces; Exact + Prefix on same path allowed;
+        //    Template + Exact on same path rejected as duplicate.
+        let braces_in_prefix = r#"
+version: 1
+endpoints:
+  - path: "/users/{id}"
+    path_type: "prefix"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+"#;
+        assert!(GatewayConfig::from_yaml_str(braces_in_prefix).is_err());
+
+        let exact_and_prefix = r#"
+version: 1
+endpoints:
+  - path: "/api"
+    path_type: "exact"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+  - path: "/api"
+    path_type: "prefix"
+    backends:
+      - hosts: ["http://127.0.0.1:9002"]
+"#;
+        assert!(GatewayConfig::from_yaml_str(exact_and_prefix).is_ok());
+
+        let template_and_exact_dup = r#"
+version: 1
+endpoints:
+  - path: "/api"
+    path_type: "template"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+  - path: "/api"
+    path_type: "exact"
+    backends:
+      - hosts: ["http://127.0.0.1:9002"]
+"#;
+        let err = GatewayConfig::from_yaml_str(template_and_exact_dup)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("duplicate route"), "got: {err}");
+
+        // 6. Per-endpoint redirect validation
+        let redir_with_backends = r#"
+version: 1
+endpoints:
+  - path: "/old"
+    redirect:
+      status_code: 301
+      path: "/new"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+"#;
+        assert!(GatewayConfig::from_yaml_str(redir_with_backends).is_err());
+
+        let redir_replace_on_exact = r#"
+version: 1
+endpoints:
+  - path: "/old"
+    path_type: "exact"
+    redirect:
+      status_code: 302
+      replace_prefix: "/new"
+"#;
+        let err = GatewayConfig::from_yaml_str(redir_replace_on_exact)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("replace_prefix"), "got: {err}");
+
+        let redir_valid = r#"
+version: 1
+endpoints:
+  - path: "/old"
+    path_type: "prefix"
+    redirect:
+      status_code: 308
+      scheme: "https"
+      hostname: "new.example.com"
+      port: 8443
+      replace_prefix: "/v2"
+"#;
+        assert!(GatewayConfig::from_yaml_str(redir_valid).is_ok());
+
+        // 7. default_backend alone (empty endpoints) is valid, and full backend validation runs on it
+        let default_only = r#"
+version: 1
+default_backend:
+  hosts: ["http://127.0.0.1:9001"]
+"#;
+        assert!(GatewayConfig::from_yaml_str(default_only).is_ok());
+
+        let default_bad_hc = r#"
+version: 1
+default_backend:
+  hosts: ["http://127.0.0.1:9001"]
+  health_check:
+    path: "/health"
+    interval: "0s"
+"#;
+        let err = GatewayConfig::from_yaml_str(default_bad_hc)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("health_check.interval"), "got: {err}");
+
+        // 8. redirect + cache_ttl must be rejected
+        let redir_with_cache = r#"
+version: 1
+endpoints:
+  - path: "/old"
+    cache_ttl: "10s"
+    redirect:
+      status_code: 301
+      path: "/new"
+"#;
+        assert!(GatewayConfig::from_yaml_str(redir_with_cache).is_err());
+
+        // 9. listener mTLS required + http_listen without https_redirect must be rejected
+        let mtls_http_bypass = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8443"
+  http_listen: "127.0.0.1:8080"
+  tls:
+    cert_path: "/tmp/c.pem"
+    key_path: "/tmp/k.pem"
+    client_auth:
+      mode: "required"
+      ca_file: "/tmp/ca.pem"
+endpoints:
+  - path: "/ok"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+"#;
+        let err = GatewayConfig::from_yaml_str(mtls_http_bypass)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("required"), "got: {err}");
+
+        // 10. proxy_protocol_trusted_proxies satisfies proxy_protocol without trusted_proxies
+        let pp_sep = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+  proxy_protocol: true
+  proxy_protocol_trusted_proxies: ["10.0.0.0/8"]
+endpoints:
+  - path: "/ok"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+"#;
+        assert!(GatewayConfig::from_yaml_str(pp_sep).is_ok());
     }
 }

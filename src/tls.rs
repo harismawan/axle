@@ -1,0 +1,442 @@
+use crate::config::{normalize_route_host, ClientAuthMode, TlsConfig};
+use rustls::crypto::ring::sign::any_supported_type;
+use rustls::pki_types::pem::{self, PemObject};
+use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io;
+use std::sync::{Arc, Once};
+use tokio_rustls::TlsAcceptor;
+
+static INIT_TLS_CRYPTO: Once = Once::new();
+
+fn ensure_ring_provider() {
+    #[allow(deprecated)]
+    INIT_TLS_CRYPTO.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
+fn pem_to_io(e: pem::Error) -> io::Error {
+    match e {
+        pem::Error::Io(io_err) => io_err,
+        other => io::Error::new(io::ErrorKind::InvalidData, other.to_string()),
+    }
+}
+
+/// In-memory TLS certificate entry (used by both file-based config and dynamic K8s Secret loaders).
+#[derive(Debug, Clone)]
+pub struct PemCertEntry {
+    pub hosts: Vec<String>,
+    pub cert_pem: Vec<u8>,
+    pub key_pem: Vec<u8>,
+    pub default: bool,
+}
+
+/// Multi-certificate SNI resolver supporting exact hostnames, RFC 6125 single-label wildcard
+/// domains (`*.example.com`), and an optional default fallback certificate.
+#[derive(Debug)]
+pub struct SniCertResolver {
+    exact: HashMap<String, Arc<CertifiedKey>>,
+    /// Keyed by lowercase suffix after `*.` (e.g. `"example.com"` for `"*.example.com"`).
+    wildcards: HashMap<String, Arc<CertifiedKey>>,
+    default_cert: Option<Arc<CertifiedKey>>,
+}
+
+impl SniCertResolver {
+    /// Build a resolver from in-memory PEM certificate/key entries.
+    pub fn from_pem_entries(entries: &[PemCertEntry]) -> io::Result<Self> {
+        ensure_ring_provider();
+
+        let mut parsed = Vec::with_capacity(entries.len());
+        for (idx, entry) in entries.iter().enumerate() {
+            let ck = Arc::new(parse_certified_key_from_pem(
+                &entry.cert_pem,
+                &entry.key_pem,
+                &format!("certificates[{idx}]"),
+            )?);
+            parsed.push((entry.hosts.as_slice(), entry.default, ck));
+        }
+        Self::from_certified_keys(&parsed)
+    }
+
+    fn from_certified_keys(entries: &[(&[String], bool, Arc<CertifiedKey>)]) -> io::Result<Self> {
+        let mut exact: HashMap<String, Arc<CertifiedKey>> = HashMap::new();
+        let mut wildcards: HashMap<String, Arc<CertifiedKey>> = HashMap::new();
+        let mut default_cert: Option<Arc<CertifiedKey>> = None;
+
+        for (idx, (hosts, is_default, ck)) in entries.iter().enumerate() {
+            if *is_default || (hosts.is_empty() && entries.len() == 1) {
+                if default_cert.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "multiple default TLS certificates configured",
+                    ));
+                }
+                default_cert = Some(Arc::clone(ck));
+            } else if hosts.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("certificates[{idx}] with empty hosts must set default: true"),
+                ));
+            }
+
+            for raw_host in *hosts {
+                let norm = normalize_route_host(raw_host).map_err(|msg| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid TLS SNI host '{raw_host}': {msg}"),
+                    )
+                })?;
+                if norm.starts_with('[') || norm.parse::<std::net::IpAddr>().is_ok() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("TLS SNI does not support IP literal '{raw_host}'"),
+                    ));
+                }
+                if let Some(suffix) = norm.strip_prefix("*.") {
+                    if wildcards
+                        .insert(suffix.to_string(), Arc::clone(ck))
+                        .is_some()
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("duplicate wildcard TLS SNI host '{raw_host}'"),
+                        ));
+                    }
+                } else if exact.insert(norm, Arc::clone(ck)).is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("duplicate TLS SNI host '{raw_host}'"),
+                    ));
+                }
+            }
+        }
+
+        if exact.is_empty() && wildcards.is_empty() && default_cert.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "no TLS certificates configured",
+            ));
+        }
+
+        Ok(Self {
+            exact,
+            wildcards,
+            default_cert,
+        })
+    }
+
+    /// Resolve the best matching certificate for an incoming SNI server name.
+    pub fn resolve_name(&self, server_name: Option<&str>) -> Option<Arc<CertifiedKey>> {
+        if let Some(raw) = server_name {
+            let trimmed = raw.strip_suffix('.').unwrap_or(raw);
+            if !trimmed.is_empty()
+                && trimmed.len() <= 253
+                && !trimmed.bytes().any(|b| b == b'*' || b <= 0x20 || b == 0x7f)
+            {
+                let lower = trimmed.to_ascii_lowercase();
+                if let Some(ck) = self.exact.get(&lower) {
+                    return Some(Arc::clone(ck));
+                }
+                if !self.wildcards.is_empty() {
+                    // RFC 6125 §6.4.3 / Kubernetes TLS single-label wildcard matching:
+                    // `*.example.com` matches `a.example.com`, NOT `a.b.example.com`
+                    // (which requires `*.b.example.com` or falls back to default).
+                    if let Some(dot) = lower.find('.') {
+                        if dot > 0 {
+                            let suffix = &lower[dot + 1..];
+                            if let Some(ck) = self.wildcards.get(suffix) {
+                                return Some(Arc::clone(ck));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.default_cert.as_ref().map(Arc::clone)
+    }
+}
+
+impl ResolvesServerCert for SniCertResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        self.resolve_name(client_hello.server_name())
+    }
+}
+
+fn parse_certified_key_from_pem(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+    label: &str,
+) -> io::Result<CertifiedKey> {
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
+        .collect::<Result<_, _>>()
+        .map_err(pem_to_io)?;
+    if certs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("no certificates found in '{label}'"),
+        ));
+    }
+
+    let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| match e {
+        pem::Error::NoItemsFound => io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("no private key found in '{label}'"),
+        ),
+        other => pem_to_io(other),
+    })?;
+
+    let signing_key = any_supported_type(&key).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unsupported private key in '{label}': {e}"),
+        )
+    })?;
+
+    let ck = CertifiedKey::new(certs, signing_key);
+    ck.keys_match().map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("certificate and private key mismatch in '{label}': {e}"),
+        )
+    })?;
+    Ok(ck)
+}
+
+/// Build a `TlsAcceptor` from a `TlsConfig` (supports both legacy single cert and multi-cert SNI).
+pub fn build_tls_acceptor(tls: &TlsConfig) -> io::Result<TlsAcceptor> {
+    ensure_ring_provider();
+
+    let has_legacy = !tls.cert_path.trim().is_empty() && !tls.key_path.trim().is_empty();
+    let mut parsed: Vec<(&[String], bool, Arc<CertifiedKey>)> =
+        Vec::with_capacity(tls.certificates.len() + usize::from(has_legacy));
+
+    if has_legacy {
+        let cert_pem = std::fs::read(&tls.cert_path)?;
+        let key_pem = std::fs::read(&tls.key_path)?;
+        let ck = Arc::new(parse_certified_key_from_pem(
+            &cert_pem,
+            &key_pem,
+            &tls.cert_path,
+        )?);
+        parsed.push((&[], true, ck));
+    }
+
+    for cert in &tls.certificates {
+        let cert_pem = std::fs::read(&cert.cert_path)?;
+        let key_pem = std::fs::read(&cert.key_path)?;
+        let ck = Arc::new(parse_certified_key_from_pem(
+            &cert_pem,
+            &key_pem,
+            &cert.cert_path,
+        )?);
+        parsed.push((cert.hosts.as_slice(), cert.default, ck));
+    }
+
+    let resolver = Arc::new(SniCertResolver::from_certified_keys(&parsed)?);
+    build_tls_acceptor_with_resolver(resolver, tls.client_auth.as_ref())
+}
+
+/// Build a `TlsAcceptor` from an already-constructed `SniCertResolver` and optional client mTLS config.
+pub fn build_tls_acceptor_with_resolver(
+    resolver: Arc<SniCertResolver>,
+    client_auth: Option<&crate::config::ClientAuthConfig>,
+) -> io::Result<TlsAcceptor> {
+    ensure_ring_provider();
+
+    let mut server_cfg = match client_auth {
+        Some(ca) if ca.mode != ClientAuthMode::None => {
+            let ca_file = File::open(&ca.ca_file).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("failed to open client_auth.ca_file '{}': {e}", ca.ca_file),
+                )
+            })?;
+            let mut root_store = rustls::RootCertStore::empty();
+            let mut added = 0usize;
+            for cert_res in CertificateDer::pem_reader_iter(ca_file) {
+                let cert = cert_res.map_err(pem_to_io)?;
+                root_store.add(cert).map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid CA cert in '{}': {e}", ca.ca_file),
+                    )
+                })?;
+                added += 1;
+            }
+            if added == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("no CA certificates found in '{}'", ca.ca_file),
+                ));
+            }
+
+            let mut verifier_builder =
+                rustls::server::WebPkiClientVerifier::builder(Arc::new(root_store));
+
+            if let Some(crl_path) = &ca.crl_file {
+                let crl_file = File::open(crl_path).map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!("failed to open client_auth.crl_file '{crl_path}': {e}"),
+                    )
+                })?;
+                let crls: Vec<_> = CertificateRevocationListDer::pem_reader_iter(crl_file)
+                    .collect::<Result<_, _>>()
+                    .map_err(pem_to_io)?;
+                if crls.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("no CRLs found in '{crl_path}'"),
+                    ));
+                }
+                verifier_builder = verifier_builder.with_crls(crls);
+            }
+
+            if ca.mode == ClientAuthMode::Optional {
+                verifier_builder = verifier_builder.allow_unauthenticated();
+            }
+
+            let verifier = verifier_builder.build().map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("failed to build client certificate verifier: {e}"),
+                )
+            })?;
+
+            rustls::ServerConfig::builder()
+                .with_client_cert_verifier(verifier)
+                .with_cert_resolver(resolver)
+        }
+        _ => rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_cert_resolver(resolver),
+    };
+
+    server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(TlsAcceptor::from(Arc::new(server_cfg)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_self_signed(host: &str) -> (Vec<u8>, Vec<u8>) {
+        let ck = rcgen::generate_simple_self_signed(vec![host.to_string()]).unwrap();
+        (
+            ck.cert.pem().into_bytes(),
+            ck.signing_key.serialize_pem().into_bytes(),
+        )
+    }
+
+    #[test]
+    fn sni_resolver_matches_exact_wildcard_longest_suffix_and_default() {
+        let (default_c, default_k) = make_self_signed("default.local");
+        let (exact_c, exact_k) = make_self_signed("api.example.com");
+        let (wild_c, wild_k) = make_self_signed("*.example.com");
+        let (deep_c, deep_k) = make_self_signed("*.eu.example.com");
+
+        let resolver = SniCertResolver::from_pem_entries(&[
+            PemCertEntry {
+                hosts: vec![],
+                cert_pem: default_c.clone(),
+                key_pem: default_k,
+                default: true,
+            },
+            PemCertEntry {
+                hosts: vec!["api.example.com".into()],
+                cert_pem: exact_c.clone(),
+                key_pem: exact_k,
+                default: false,
+            },
+            PemCertEntry {
+                hosts: vec!["*.example.com".into()],
+                cert_pem: wild_c.clone(),
+                key_pem: wild_k,
+                default: false,
+            },
+            PemCertEntry {
+                hosts: vec!["*.eu.example.com".into()],
+                cert_pem: deep_c.clone(),
+                key_pem: deep_k,
+                default: false,
+            },
+        ])
+        .unwrap();
+
+        let exact_der = CertificateDer::pem_slice_iter(&exact_c)
+            .next()
+            .unwrap()
+            .unwrap();
+        let wild_der = CertificateDer::pem_slice_iter(&wild_c)
+            .next()
+            .unwrap()
+            .unwrap();
+        let deep_der = CertificateDer::pem_slice_iter(&deep_c)
+            .next()
+            .unwrap()
+            .unwrap();
+        let default_der = CertificateDer::pem_slice_iter(&default_c)
+            .next()
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            resolver
+                .resolve_name(Some("API.EXAMPLE.COM."))
+                .unwrap()
+                .cert[0],
+            exact_der
+        );
+        assert_eq!(
+            resolver.resolve_name(Some("app.example.com")).unwrap().cert[0],
+            wild_der
+        );
+        assert_eq!(
+            resolver
+                .resolve_name(Some("app.eu.example.com"))
+                .unwrap()
+                .cert[0],
+            deep_der
+        );
+        // RFC 6125 single-label wildcard: a.b.example.com does NOT match *.example.com -> default
+        assert_eq!(
+            resolver.resolve_name(Some("a.b.example.com")).unwrap().cert[0],
+            default_der
+        );
+        assert_eq!(
+            resolver.resolve_name(Some("other.org")).unwrap().cert[0],
+            default_der
+        );
+        assert_eq!(resolver.resolve_name(None).unwrap().cert[0], default_der);
+        // Literal '*' in SNI must fall back to default (never match wildcard key)
+        assert_eq!(
+            resolver.resolve_name(Some("*.example.com")).unwrap().cert[0],
+            default_der
+        );
+
+        // Cert / private key mismatch must be rejected eagerly
+        let (c1, _k1) = make_self_signed("one.local");
+        let (_c2, k2) = make_self_signed("two.local");
+        assert!(SniCertResolver::from_pem_entries(&[PemCertEntry {
+            hosts: vec!["one.local".into()],
+            cert_pem: c1,
+            key_pem: k2,
+            default: true,
+        }])
+        .is_err());
+
+        // IP literal in from_pem_entries must be rejected
+        let (ip_c, ip_k) = make_self_signed("localhost");
+        assert!(SniCertResolver::from_pem_entries(&[PemCertEntry {
+            hosts: vec!["127.0.0.1".into()],
+            cert_pem: ip_c,
+            key_pem: ip_k,
+            default: false,
+        }])
+        .is_err());
+    }
+}

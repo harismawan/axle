@@ -1212,6 +1212,7 @@ endpoints:
     let tls_acceptor = build_tls_acceptor(&TlsConfig {
         cert_path: cert_path.display().to_string(),
         key_path: key_path.display().to_string(),
+        certificates: Vec::new(),
         client_auth: None,
     })
     .unwrap();
@@ -2094,6 +2095,7 @@ endpoints:
     let tls_acceptor = build_tls_acceptor(&TlsConfig {
         cert_path: cert_path.display().to_string(),
         key_path: key_path.display().to_string(),
+        certificates: Vec::new(),
         client_auth: None,
     })
     .unwrap();
@@ -2426,6 +2428,7 @@ endpoints:
     let tls_acceptor = build_tls_acceptor(&TlsConfig {
         cert_path: cert_path.display().to_string(),
         key_path: key_path.display().to_string(),
+        certificates: Vec::new(),
         client_auth: None,
     })
     .unwrap();
@@ -11116,4 +11119,850 @@ endpoints:
     );
 
     let _ = tx.send(());
+}
+
+#[allow(deprecated)]
+#[tokio::test]
+async fn multi_cert_sni_tls_and_sighup_rotation() {
+    use rustls::pki_types::ServerName;
+    use tokio_rustls::TlsConnector;
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let up_url = spawn_mock_server(|_req| async move {
+        Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(r#"{"ok":true}"#)))
+            .unwrap()
+    })
+    .await;
+
+    let gen_cert = |name: &str, san: &str| {
+        let mut params = rcgen::CertificateParams::new(vec![san.to_string()]).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, name);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        (cert.pem(), key.serialize_pem(), cert.der().to_vec())
+    };
+
+    let tmp_dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let (a_pem, a_key, a_der) = gen_cert("cert-a", "a.local");
+    let (b_pem, b_key, b_der) = gen_cert("cert-wild-b", "*.b.local");
+    let (d_pem, d_key, d_der) = gen_cert("cert-default", "fallback.local");
+    let (a2_pem, a2_key, a2_der) = gen_cert("cert-a-rotated", "a.local");
+
+    let a_cert_path = tmp_dir.join(format!("axle_sni_a_cert_{pid}.pem"));
+    let a_key_path = tmp_dir.join(format!("axle_sni_a_key_{pid}.pem"));
+    let b_cert_path = tmp_dir.join(format!("axle_sni_b_cert_{pid}.pem"));
+    let b_key_path = tmp_dir.join(format!("axle_sni_b_key_{pid}.pem"));
+    let d_cert_path = tmp_dir.join(format!("axle_sni_d_cert_{pid}.pem"));
+    let d_key_path = tmp_dir.join(format!("axle_sni_d_key_{pid}.pem"));
+
+    std::fs::write(&a_cert_path, &a_pem).unwrap();
+    std::fs::write(&a_key_path, &a_key).unwrap();
+    std::fs::write(&b_cert_path, &b_pem).unwrap();
+    std::fs::write(&b_key_path, &b_key).unwrap();
+    std::fs::write(&d_cert_path, &d_pem).unwrap();
+    std::fs::write(&d_key_path, &d_key).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "{addr}"
+  tls:
+    certificates:
+      - hosts: ["a.local"]
+        cert_path: "{}"
+        key_path: "{}"
+      - hosts: ["*.b.local"]
+        cert_path: "{}"
+        key_path: "{}"
+      - default: true
+        cert_path: "{}"
+        key_path: "{}"
+endpoints:
+  - path: "/ping"
+    backends:
+      - hosts: ["{up_url}"]
+"#,
+        a_cert_path.display(),
+        a_key_path.display(),
+        b_cert_path.display(),
+        b_key_path.display(),
+        d_cert_path.display(),
+        d_key_path.display(),
+    );
+
+    let cfg = GatewayConfig::from_yaml_str(&yaml).unwrap();
+    let state = GatewayState::from_config(&cfg).unwrap();
+    let holder = Arc::new(ArcSwap::from_pointee(state));
+    let tls_acceptor = build_tls_acceptor(cfg.server.tls.as_ref().unwrap()).unwrap();
+    let tls_holder = Arc::new(ArcSwap::from_pointee(Some(tls_acceptor)));
+
+    let (tx, rx) = oneshot::channel::<()>();
+    let h = Arc::clone(&holder);
+    let th = Arc::clone(&tls_holder);
+    tokio::spawn(async move {
+        let _ = axle::server::serve_with_listener_and_tls_holder(listener, h, th, async move {
+            let _ = rx.await;
+        })
+        .await;
+    });
+
+    #[derive(Debug)]
+    struct NoVerify;
+    impl rustls::client::danger::ServerCertVerifier for NoVerify {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &rustls::pki_types::CertificateDer<'_>,
+            _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+            _server_name: &ServerName<'_>,
+            _ocsp: &[u8],
+            _now: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls::pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls::pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            rustls::crypto::ring::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+
+    let client_cfg = Arc::new(
+        rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoVerify))
+            .with_no_client_auth(),
+    );
+    let connector = TlsConnector::from(client_cfg);
+
+    let fetch_leaf_der = |sni: &'static str| {
+        let connector = connector.clone();
+        async move {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let tls = connector
+                .connect(ServerName::try_from(sni).unwrap(), tcp)
+                .await
+                .unwrap();
+            tls.get_ref().1.peer_certificates().unwrap()[0].to_vec()
+        }
+    };
+
+    assert_eq!(fetch_leaf_der("a.local").await, a_der);
+    assert_eq!(fetch_leaf_der("sub.b.local").await, b_der);
+    assert_eq!(fetch_leaf_der("unknown.local").await, d_der);
+
+    // Rotate a.local cert on disk and reload via SIGHUP helper
+    std::fs::write(&a_cert_path, &a2_pem).unwrap();
+    std::fs::write(&a_key_path, &a2_key).unwrap();
+    axle::server::reload_state_from_config_with_tls(&holder, Some(&tls_holder), &cfg).unwrap();
+
+    assert_eq!(
+        fetch_leaf_der("a.local").await,
+        a2_der,
+        "SNI cert must rotate atomically on reload"
+    );
+    assert_eq!(fetch_leaf_der("sub.b.local").await, b_der);
+
+    let _ = tx.send(());
+    let _ = std::fs::remove_file(&a_cert_path);
+    let _ = std::fs::remove_file(&a_key_path);
+    let _ = std::fs::remove_file(&b_cert_path);
+    let _ = std::fs::remove_file(&b_key_path);
+    let _ = std::fs::remove_file(&d_cert_path);
+    let _ = std::fs::remove_file(&d_key_path);
+}
+
+#[tokio::test]
+async fn dual_http_https_listeners_with_https_redirect_and_acme_exclusion() {
+    let up_url = spawn_mock_server(|req| async move {
+        let path = req.uri().path().to_string();
+        Response::builder()
+            .status(200)
+            .header("content-type", "text/plain")
+            .body(Full::new(Bytes::from(format!("upstream:{path}"))))
+            .unwrap()
+    })
+    .await;
+
+    let https_port = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let http_port = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    };
+
+    let cert =
+        rcgen::generate_simple_self_signed(vec!["localhost".into(), "app.local".into()]).unwrap();
+    let tmp_dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let cert_path = tmp_dir.join(format!("axle_dual_cert_{pid}.pem"));
+    let key_path = tmp_dir.join(format!("axle_dual_key_{pid}.pem"));
+    std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+    std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:{https_port}"
+  http_listen: "127.0.0.1:{http_port}"
+  tls:
+    cert_path: "{}"
+    key_path: "{}"
+  https_redirect:
+    enabled: true
+    status_code: 308
+    port: {https_port}
+endpoints:
+  - path: "/.well-known/acme-challenge"
+    path_type: "prefix"
+    method: "GET"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["{up_url}"]
+  - path: "/hello"
+    method: "GET"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["{up_url}"]
+"#,
+        cert_path.display(),
+        key_path.display(),
+    );
+
+    let cfg = GatewayConfig::from_yaml_str(&yaml).unwrap();
+    let state = GatewayState::from_config(&cfg).unwrap();
+    let holder = Arc::new(ArcSwap::from_pointee(state));
+    let tls_acceptor = build_tls_acceptor(cfg.server.tls.as_ref().unwrap()).unwrap();
+    let tls_holder = Arc::new(ArcSwap::from_pointee(Some(tls_acceptor)));
+
+    let (tx, rx) = oneshot::channel::<()>();
+    let srv = tokio::spawn(async move {
+        axle::server::run_server_with_tls_holder(holder, tls_holder, async move {
+            let _ = rx.await;
+        })
+        .await
+    });
+
+    for _ in 0..40 {
+        if TcpStream::connect(("127.0.0.1", http_port)).await.is_ok()
+            && TcpStream::connect(("127.0.0.1", https_port)).await.is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    let no_redir_client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .danger_accept_invalid_certs(true)
+        .build()
+        .unwrap();
+
+    // 1. Plain HTTP normal route -> 308 redirect to https://<host>:<https_port><path>?<query>
+    let r1 = no_redir_client
+        .get(format!("http://127.0.0.1:{http_port}/hello?foo=bar"))
+        .header("Host", "app.local:80")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 308);
+    assert_eq!(
+        r1.headers().get("location").unwrap().to_str().unwrap(),
+        format!("https://app.local:{https_port}/hello?foo=bar")
+    );
+
+    // 2. ACME challenge path is excluded from HTTP->HTTPS redirect and proxied normally
+    let r_acme = no_redir_client
+        .get(format!(
+            "http://127.0.0.1:{http_port}/.well-known/acme-challenge/tok-123"
+        ))
+        .header("Host", "app.local")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_acme.status(), 200);
+    assert_eq!(
+        r_acme.text().await.unwrap(),
+        "upstream:/.well-known/acme-challenge/tok-123"
+    );
+
+    // 3. Built-in /__health works on HTTP without redirect
+    let r_health = no_redir_client
+        .get(format!("http://127.0.0.1:{http_port}/__health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_health.status(), 200);
+
+    // 4. Malformed Host header on HTTP redirect returns 400 (no Host header injection)
+    let mut raw = TcpStream::connect(("127.0.0.1", http_port)).await.unwrap();
+    raw.write_all(b"GET /hello HTTP/1.1\r\nHost: evil.com/inject\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = Vec::new();
+    raw.read_to_end(&mut buf).await.unwrap();
+    let raw_resp = String::from_utf8_lossy(&buf);
+    assert!(
+        raw_resp.starts_with("HTTP/1.1 400"),
+        "expected 400 on malformed Host, got: {raw_resp}"
+    );
+
+    // 4b. Path traversal under ACME exclude path is rejected with 400 (cannot bypass HTTPS redirect)
+    let mut raw_trav = TcpStream::connect(("127.0.0.1", http_port)).await.unwrap();
+    raw_trav
+        .write_all(
+            b"GET /.well-known/acme-challenge/../../hello HTTP/1.1\r\nHost: app.local\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut buf_trav = Vec::new();
+    raw_trav.read_to_end(&mut buf_trav).await.unwrap();
+    let raw_trav_resp = String::from_utf8_lossy(&buf_trav);
+    assert!(
+        raw_trav_resp.starts_with("HTTP/1.1 400"),
+        "expected 400 on ACME path traversal, got: {raw_trav_resp}"
+    );
+
+    // 5. HTTPS listener serves the route directly
+    let r_https = no_redir_client
+        .get(format!("https://127.0.0.1:{https_port}/hello"))
+        .header("Host", "app.local")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_https.status(), 200);
+    assert_eq!(r_https.text().await.unwrap(), "upstream:/hello");
+
+    let _ = tx.send(());
+    let _ = srv.await;
+    let _ = std::fs::remove_file(&cert_path);
+    let _ = std::fs::remove_file(&key_path);
+}
+
+#[tokio::test]
+async fn k8s_path_type_exact_prefix_redirects_and_default_backend() {
+    let up_exact = spawn_mock_server(|req| async move {
+        let body = format!("exact:{}", req.uri().path());
+        Response::builder()
+            .status(200)
+            .body(Full::new(Bytes::from(body)))
+            .unwrap()
+    })
+    .await;
+    let up_prefix = spawn_mock_server(|req| async move {
+        let body = format!("prefix:{}", req.uri().path());
+        Response::builder()
+            .status(200)
+            .body(Full::new(Bytes::from(body)))
+            .unwrap()
+    })
+    .await;
+    let up_v1 = spawn_mock_server(|req| async move {
+        let body = format!("v1:{}", req.uri().path());
+        Response::builder()
+            .status(200)
+            .body(Full::new(Bytes::from(body)))
+            .unwrap()
+    })
+    .await;
+    let up_default = spawn_mock_server(|req| async move {
+        let body = format!("default:{}", req.uri().path());
+        Response::builder()
+            .status(200)
+            .body(Full::new(Bytes::from(body)))
+            .unwrap()
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+default_backend:
+  hosts: ["{up_default}"]
+endpoints:
+  - path: "/api"
+    path_type: "exact"
+    method: "GET"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["{up_exact}"]
+  - path: "/api"
+    path_type: "prefix"
+    method: "GET"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["{up_prefix}"]
+  - path: "/api/v1"
+    path_type: "prefix"
+    method: "GET"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["{up_v1}"]
+  - path: "/old"
+    path_type: "prefix"
+    method: "GET"
+    response_headers:
+      X-Redirect-Source: "axle"
+    redirect:
+      status_code: 301
+      scheme: "https"
+      hostname: "new.example.com"
+      port: 8443
+      replace_prefix: "/v2"
+  - path: "/legacy"
+    path_type: "exact"
+    method: "GET"
+    redirect:
+      status_code: 302
+      path: "/modern"
+"#
+    );
+
+    let (gw_url, _gw_tx) = start_gateway(&yaml).await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // Exact beats Prefix
+    let r = client.get(format!("{gw_url}/api")).send().await.unwrap();
+    assert_eq!(r.text().await.unwrap(), "exact:/api");
+
+    // Prefix /api matches /api/ and /api/v2
+    let r = client.get(format!("{gw_url}/api/v2")).send().await.unwrap();
+    assert_eq!(r.text().await.unwrap(), "prefix:/api/v2");
+
+    // Longest prefix /api/v1 beats /api
+    let r = client
+        .get(format!("{gw_url}/api/v1/orders"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.text().await.unwrap(), "v1:/api/v1/orders");
+
+    // Segment boundary: /apiv2 does NOT match /api, hits default_backend
+    let r = client.get(format!("{gw_url}/apiv2")).send().await.unwrap();
+    assert_eq!(r.text().await.unwrap(), "default:/apiv2");
+
+    // Wrong method on explicit route returns 405 Method Not Allowed (NOT swallowed by default_backend)
+    let r_405 = client.post(format!("{gw_url}/api")).send().await.unwrap();
+    assert_eq!(r_405.status(), 405);
+    assert!(r_405
+        .headers()
+        .get("allow")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("GET"));
+
+    // Path traversal / double slashes on Prefix & default_backend are rejected with 400
+    for bad_path in [
+        "/api/../secret",
+        "/api/%2e%2e/secret",
+        "/api/..;/x",
+        "//api",
+    ] {
+        let mut s = TcpStream::connect(gw_url.strip_prefix("http://").unwrap())
+            .await
+            .unwrap();
+        let req =
+            format!("GET {bad_path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(
+            text.starts_with("HTTP/1.1 400"),
+            "expected 400 for {bad_path}, got: {text}"
+        );
+    }
+
+    // Prefix replace_prefix redirect with scheme + hostname + port + query + response_headers
+    let r = client
+        .get(format!("{gw_url}/old/items/42?a=1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 301);
+    assert_eq!(
+        r.headers().get("location").unwrap().to_str().unwrap(),
+        "https://new.example.com:8443/v2/items/42?a=1"
+    );
+    assert_eq!(
+        r.headers()
+            .get("x-redirect-source")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "axle"
+    );
+
+    // Exact path redirect preserves incoming Host + port when scheme & hostname omitted
+    let r = client
+        .get(format!("{gw_url}/legacy?q=ok"))
+        .header("Host", "shop.local:8080")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 302);
+    assert_eq!(
+        r.headers().get("location").unwrap().to_str().unwrap(),
+        "http://shop.local:8080/modern?q=ok"
+    );
+
+    // Metrics expose DEFAULT endpoint label for default_backend
+    let metrics_text = client
+        .get(format!("{gw_url}/__metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        metrics_text.contains("endpoint=\"DEFAULT\""),
+        "expected DEFAULT endpoint metric, got:\n{metrics_text}"
+    );
+}
+
+#[allow(deprecated)]
+#[tokio::test]
+async fn proxy_protocol_v1_v2_plain_and_tls_fail_closed() {
+    use tokio_rustls::TlsConnector;
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let echo_url = spawn_mock_server(|req| async move {
+        let real_ip = req
+            .headers()
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let xff = req
+            .headers()
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let xfp = req
+            .headers()
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let body = format!("{{\"real_ip\":\"{real_ip}\",\"xff\":\"{xff}\",\"xfp\":\"{xfp}\"}}");
+        Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(body)))
+            .unwrap()
+    })
+    .await;
+
+    // 1. Plain HTTP + PROXY protocol with trusted 127.0.0.1/32
+    let yaml_plain = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  proxy_protocol: true
+  trusted_proxies: ["127.0.0.1/32"]
+endpoints:
+  - path: "/echo"
+    method: "GET"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["{echo_url}"]
+"#
+    );
+    let cfg = GatewayConfig::from_yaml_str(&yaml_plain).unwrap();
+    let holder = Arc::new(ArcSwap::from_pointee(
+        GatewayState::from_config(&cfg).unwrap(),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx1, rx1) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = serve_with_listener(listener, holder, None, async move {
+            let _ = rx1.await;
+        })
+        .await;
+    });
+
+    // (a) PROXY v1 TCP4 + spoofed client XFF must be ignored because resolved client IP is untrusted
+    {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(
+            b"PROXY TCP4 198.51.100.42 10.0.0.1 54321 80\r\nGET /echo HTTP/1.1\r\nHost: app.local\r\nX-Forwarded-For: 1.2.3.4\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(
+            text.contains("\"real_ip\":\"198.51.100.42\""),
+            "got: {text}"
+        );
+        assert!(text.contains("\"xff\":\"198.51.100.42\""), "got: {text}");
+    }
+
+    // (b) PROXY v2 binary IPv4 + 4-byte TLV
+    {
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(b"\r\n\r\n\0\r\nQUIT\n");
+        hdr.push(0x21); // v2 + PROXY
+        hdr.push(0x11); // AF_INET + STREAM
+        hdr.extend_from_slice(&16u16.to_be_bytes()); // 12 addr + 4 TLV
+        hdr.extend_from_slice(&[203, 0, 113, 7]); // src
+        hdr.extend_from_slice(&[10, 0, 0, 1]); // dst
+        hdr.extend_from_slice(&44444u16.to_be_bytes());
+        hdr.extend_from_slice(&80u16.to_be_bytes());
+        hdr.extend_from_slice(&[0x04, 0x00, 0x01, 0x00]); // 4-byte NOOP TLV
+        hdr.extend_from_slice(
+            b"GET /echo HTTP/1.1\r\nHost: app.local\r\nConnection: close\r\n\r\n",
+        );
+
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(&hdr).await.unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.contains("\"real_ip\":\"203.0.113.7\""), "got: {text}");
+        assert!(text.contains("\"xfp\":\"http\""), "got: {text}");
+    }
+
+    // (c) PROXY v2 LOCAL preserves TCP peer IP (127.0.0.1) AND ignores spoofed X-Forwarded-For
+    {
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(b"\r\n\r\n\0\r\nQUIT\n");
+        hdr.push(0x20); // v2 + LOCAL
+        hdr.push(0x00);
+        hdr.extend_from_slice(&0u16.to_be_bytes());
+        hdr.extend_from_slice(
+            b"GET /echo HTTP/1.1\r\nHost: app.local\r\nX-Forwarded-For: 9.9.9.9\r\nConnection: close\r\n\r\n",
+        );
+
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(&hdr).await.unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.contains("\"real_ip\":\"127.0.0.1\""), "got: {text}");
+        assert!(text.contains("\"xff\":\"127.0.0.1\""), "got: {text}");
+    }
+
+    // (d) Raw HTTP without PROXY header is rejected (connection closed with 0 bytes)
+    {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"GET /echo HTTP/1.1\r\nHost: app.local\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        assert!(
+            resp.is_empty(),
+            "raw HTTP without PROXY header must be closed"
+        );
+    }
+    let _ = tx1.send(());
+
+    // 2. Fail-closed when peer IP is NOT in trusted_proxies
+    let yaml_untrusted = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  proxy_protocol: true
+  trusted_proxies: ["10.99.0.0/16"]
+endpoints:
+  - path: "/echo"
+    method: "GET"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["{echo_url}"]
+"#
+    );
+    let cfg_u = GatewayConfig::from_yaml_str(&yaml_untrusted).unwrap();
+    let holder_u = Arc::new(ArcSwap::from_pointee(
+        GatewayState::from_config(&cfg_u).unwrap(),
+    ));
+    let l_u = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_u = l_u.local_addr().unwrap();
+    let (tx_u, rx_u) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = serve_with_listener(l_u, holder_u, None, async move {
+            let _ = rx_u.await;
+        })
+        .await;
+    });
+    {
+        let mut s = TcpStream::connect(addr_u).await.unwrap();
+        let _ = s
+            .write_all(
+                b"PROXY TCP4 198.51.100.42 10.0.0.1 54321 80\r\nGET /echo HTTP/1.1\r\nHost: app.local\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        let mut resp = Vec::new();
+        let _ = s.read_to_end(&mut resp).await;
+        assert!(
+            resp.is_empty(),
+            "untrusted peer sending PROXY header must be rejected fail-closed"
+        );
+    }
+    let _ = tx_u.send(());
+
+    // 3. PROXY v2 + TLS (PROXY header parsed BEFORE TLS handshake)
+    let cert = rcgen::generate_simple_self_signed(vec!["app.local".into()]).unwrap();
+    let tmp_dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let cert_path = tmp_dir.join(format!("axle_pp_tls_cert_{pid}.pem"));
+    let key_path = tmp_dir.join(format!("axle_pp_tls_key_{pid}.pem"));
+    std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+    std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
+
+    let yaml_tls = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  proxy_protocol: true
+  trusted_proxies: ["127.0.0.1/32"]
+  tls:
+    cert_path: "{}"
+    key_path: "{}"
+endpoints:
+  - path: "/echo"
+    method: "GET"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["{echo_url}"]
+"#,
+        cert_path.display(),
+        key_path.display(),
+    );
+    let cfg_t = GatewayConfig::from_yaml_str(&yaml_tls).unwrap();
+    let acceptor = build_tls_acceptor(cfg_t.server.tls.as_ref().unwrap()).unwrap();
+    let holder_t = Arc::new(ArcSwap::from_pointee(
+        GatewayState::from_config(&cfg_t).unwrap(),
+    ));
+    let l_t = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_t = l_t.local_addr().unwrap();
+    let (tx_t, rx_t) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = serve_with_listener(l_t, holder_t, Some(acceptor), async move {
+            let _ = rx_t.await;
+        })
+        .await;
+    });
+
+    {
+        #[derive(Debug)]
+        struct AcceptAnyCert;
+        impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
+            fn verify_server_cert(
+                &self,
+                _: &rustls::pki_types::CertificateDer<'_>,
+                _: &[rustls::pki_types::CertificateDer<'_>],
+                _: &rustls::pki_types::ServerName<'_>,
+                _: &[u8],
+                _: rustls::pki_types::UnixTime,
+            ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+                Ok(rustls::client::danger::ServerCertVerified::assertion())
+            }
+            fn verify_tls12_signature(
+                &self,
+                _: &[u8],
+                _: &rustls::pki_types::CertificateDer<'_>,
+                _: &rustls::DigitallySignedStruct,
+            ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+            {
+                Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+            }
+            fn verify_tls13_signature(
+                &self,
+                _: &[u8],
+                _: &rustls::pki_types::CertificateDer<'_>,
+                _: &rustls::DigitallySignedStruct,
+            ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+            {
+                Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+            }
+            fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+                rustls::crypto::ring::default_provider()
+                    .signature_verification_algorithms
+                    .supported_schemes()
+            }
+        }
+
+        let mut tcp = TcpStream::connect(addr_t).await.unwrap();
+        let mut v2 = Vec::new();
+        v2.extend_from_slice(b"\r\n\r\n\0\r\nQUIT\n");
+        v2.push(0x21);
+        v2.push(0x11);
+        v2.extend_from_slice(&12u16.to_be_bytes());
+        v2.extend_from_slice(&[203, 0, 113, 99]);
+        v2.extend_from_slice(&[10, 0, 0, 1]);
+        v2.extend_from_slice(&55555u16.to_be_bytes());
+        v2.extend_from_slice(&443u16.to_be_bytes());
+        tcp.write_all(&v2).await.unwrap();
+
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
+                .with_no_client_auth(),
+        );
+        let mut tls = TlsConnector::from(client_cfg)
+            .connect(
+                rustls::pki_types::ServerName::try_from("app.local").unwrap(),
+                tcp,
+            )
+            .await
+            .unwrap();
+        tls.write_all(b"GET /echo HTTP/1.1\r\nHost: app.local\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        tls.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.contains("\"real_ip\":\"203.0.113.99\""), "got: {text}");
+        assert!(text.contains("\"xfp\":\"https\""), "got: {text}");
+    }
+
+    let _ = tx_t.send(());
+    let _ = std::fs::remove_file(&cert_path);
+    let _ = std::fs::remove_file(&key_path);
 }

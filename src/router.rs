@@ -1,5 +1,5 @@
-use crate::config::compiled::CompiledEndpoint;
-use crate::config::ConfigError;
+use crate::config::compiled::{normalize_k8s_prefix, CompiledEndpoint};
+use crate::config::{ConfigError, PathType};
 use http::Method;
 use smallvec::SmallVec;
 use std::collections::HashMap;
@@ -174,14 +174,69 @@ pub(crate) fn is_valid_request_host(raw: &str) -> bool {
     }
 }
 
-/// Radix-tree router partitioned by HTTP method, with an `ANY` fallback tree.
+struct PrefixRoute {
+    /// Normalized prefix (never trailing `'/'`, except `"/"`).
+    prefix: String,
+    endpoint: Arc<CompiledEndpoint>,
+}
+
+#[inline]
+fn matches_segment_prefix(path: &str, prefix: &str) -> bool {
+    if prefix == "/" {
+        return path.starts_with('/');
+    }
+    path == prefix || (path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/'))
+}
+
+fn insert_prefix_route(
+    list: &mut Vec<PrefixRoute>,
+    ep: &Arc<CompiledEndpoint>,
+) -> Result<(), String> {
+    let prefix = normalize_k8s_prefix(&ep.path);
+    if list.iter().any(|r| r.prefix == prefix) {
+        return Err(format!("duplicate prefix route '{prefix}'"));
+    }
+    list.push(PrefixRoute {
+        prefix,
+        endpoint: Arc::clone(ep),
+    });
+    // Sort longest prefix first so first match is always the most specific (K8s Ingress / Gateway API rule).
+    list.sort_by_key(|a| std::cmp::Reverse(a.prefix.len()));
+    Ok(())
+}
+
+#[inline]
+fn match_prefix_list<'a>(list: &'a [PrefixRoute], path: &str) -> Option<&'a Arc<CompiledEndpoint>> {
+    for r in list {
+        if matches_segment_prefix(path, &r.prefix) {
+            return Some(&r.endpoint);
+        }
+    }
+    None
+}
+
+/// Radix-tree router partitioned by HTTP method, with exact-path HashMaps, `matchit` templates,
+/// `ANY` fallback, and Kubernetes segment-boundary `Prefix` routes (longest-prefix-first).
 #[derive(Default)]
 struct MethodRouter {
+    exact_by_method: HashMap<Method, HashMap<String, Arc<CompiledEndpoint>>>,
+    exact_any_method: HashMap<String, Arc<CompiledEndpoint>>,
     by_method: HashMap<Method, matchit::Router<Arc<CompiledEndpoint>>>,
     any_method: Option<matchit::Router<Arc<CompiledEndpoint>>>,
+    prefix_by_method: HashMap<Method, Vec<PrefixRoute>>,
+    prefix_any_method: Vec<PrefixRoute>,
 }
 
 impl MethodRouter {
+    fn is_empty(&self) -> bool {
+        self.exact_by_method.is_empty()
+            && self.exact_any_method.is_empty()
+            && self.by_method.is_empty()
+            && self.any_method.is_none()
+            && self.prefix_by_method.is_empty()
+            && self.prefix_any_method.is_empty()
+    }
+
     fn insert(
         &mut self,
         ep: &Arc<CompiledEndpoint>,
@@ -191,6 +246,55 @@ impl MethodRouter {
             Some(h) => format!("{h}{}", ep.path),
             None => ep.path.clone(),
         };
+
+        if ep.path_type == PathType::Exact {
+            if ep.method == "ANY" {
+                if self
+                    .exact_any_method
+                    .insert(ep.path.clone(), Arc::clone(ep))
+                    .is_some()
+                {
+                    return Err(ConfigError::Compile(format!(
+                        "route conflict on ANY {}",
+                        format_scope()
+                    )));
+                }
+            } else {
+                let method = Method::from_bytes(ep.method.as_bytes()).map_err(|e| {
+                    ConfigError::Compile(format!("invalid method '{}': {e}", ep.method))
+                })?;
+                let map = self.exact_by_method.entry(method).or_default();
+                if map.insert(ep.path.clone(), Arc::clone(ep)).is_some() {
+                    return Err(ConfigError::Compile(format!(
+                        "route conflict on {} {}",
+                        ep.method,
+                        format_scope()
+                    )));
+                }
+            }
+            return Ok(());
+        }
+
+        if ep.path_type == PathType::Prefix {
+            if ep.method == "ANY" {
+                insert_prefix_route(&mut self.prefix_any_method, ep).map_err(|e| {
+                    ConfigError::Compile(format!("route conflict on ANY {}: {e}", format_scope()))
+                })?;
+            } else {
+                let method = Method::from_bytes(ep.method.as_bytes()).map_err(|e| {
+                    ConfigError::Compile(format!("invalid method '{}': {e}", ep.method))
+                })?;
+                let list = self.prefix_by_method.entry(method).or_default();
+                insert_prefix_route(list, ep).map_err(|e| {
+                    ConfigError::Compile(format!(
+                        "route conflict on {} {}: {e}",
+                        ep.method,
+                        format_scope()
+                    ))
+                })?;
+            }
+            return Ok(());
+        }
 
         if ep.method == "ANY" {
             let router = self.any_method.get_or_insert_with(matchit::Router::new);
@@ -215,6 +319,18 @@ impl MethodRouter {
 
     #[inline]
     fn find<'a>(&'a self, method: &Method, path: &'a str) -> Option<RouteMatch<'a>> {
+        // 1. Exact match on exact method
+        if !self.exact_by_method.is_empty() {
+            if let Some(ep) = self.exact_by_method.get(method).and_then(|m| m.get(path)) {
+                return Some(RouteMatch {
+                    endpoint: ep,
+                    params: SmallVec::new(),
+                    head_fallback_to_get: false,
+                });
+            }
+        }
+
+        // 2. Template match on exact method
         if let Some(router) = self.by_method.get(method) {
             if let Ok(matched) = router.at(path) {
                 let params: SmallVec<[(&'a str, &'a str); 4]> = matched.params.iter().collect();
@@ -226,7 +342,34 @@ impl MethodRouter {
             }
         }
 
+        // 3. Prefix match on exact method (longest prefix first)
+        if !self.prefix_by_method.is_empty() {
+            if let Some(list) = self.prefix_by_method.get(method) {
+                if let Some(ep) = match_prefix_list(list, path) {
+                    return Some(RouteMatch {
+                        endpoint: ep,
+                        params: SmallVec::new(),
+                        head_fallback_to_get: false,
+                    });
+                }
+            }
+        }
+
+        // 4. HEAD -> GET fallback (Exact, Template, then Prefix)
         if *method == Method::HEAD {
+            if !self.exact_by_method.is_empty() {
+                if let Some(ep) = self
+                    .exact_by_method
+                    .get(&Method::GET)
+                    .and_then(|m| m.get(path))
+                {
+                    return Some(RouteMatch {
+                        endpoint: ep,
+                        params: SmallVec::new(),
+                        head_fallback_to_get: true,
+                    });
+                }
+            }
             if let Some(router) = self.by_method.get(&Method::GET) {
                 if let Ok(matched) = router.at(path) {
                     let params: SmallVec<[(&'a str, &'a str); 4]> = matched.params.iter().collect();
@@ -237,8 +380,29 @@ impl MethodRouter {
                     });
                 }
             }
+            if !self.prefix_by_method.is_empty() {
+                if let Some(list) = self.prefix_by_method.get(&Method::GET) {
+                    if let Some(ep) = match_prefix_list(list, path) {
+                        return Some(RouteMatch {
+                            endpoint: ep,
+                            params: SmallVec::new(),
+                            head_fallback_to_get: true,
+                        });
+                    }
+                }
+            }
         }
 
+        // 5. ANY method (Exact, Template, then Prefix)
+        if !self.exact_any_method.is_empty() {
+            if let Some(ep) = self.exact_any_method.get(path) {
+                return Some(RouteMatch {
+                    endpoint: ep,
+                    params: SmallVec::new(),
+                    head_fallback_to_get: false,
+                });
+            }
+        }
         if let Some(router) = &self.any_method {
             if let Ok(matched) = router.at(path) {
                 let params: SmallVec<[(&'a str, &'a str); 4]> = matched.params.iter().collect();
@@ -249,58 +413,123 @@ impl MethodRouter {
                 });
             }
         }
+        if !self.prefix_any_method.is_empty() {
+            if let Some(ep) = match_prefix_list(&self.prefix_any_method, path) {
+                return Some(RouteMatch {
+                    endpoint: ep,
+                    params: SmallVec::new(),
+                    head_fallback_to_get: false,
+                });
+            }
+        }
 
         None
     }
 
     fn collect_allowed_methods(&self, path: &str, out: &mut Vec<Method>) {
+        for (m, map) in &self.exact_by_method {
+            if map.contains_key(path) && !out.contains(m) {
+                out.push(m.clone());
+            }
+        }
         for (m, r) in &self.by_method {
             if r.at(path).is_ok() && !out.contains(m) {
+                out.push(m.clone());
+            }
+        }
+        for (m, list) in &self.prefix_by_method {
+            if match_prefix_list(list, path).is_some() && !out.contains(m) {
                 out.push(m.clone());
             }
         }
     }
 
     fn find_endpoint(&self, method: &Method, path: &str) -> Option<&Arc<CompiledEndpoint>> {
+        if let Some(ep) = self.exact_by_method.get(method).and_then(|m| m.get(path)) {
+            return Some(ep);
+        }
         if let Some(router) = self.by_method.get(method) {
             if let Ok(matched) = router.at(path) {
                 return Some(matched.value);
             }
         }
+        if let Some(list) = self.prefix_by_method.get(method) {
+            if let Some(ep) = match_prefix_list(list, path) {
+                return Some(ep);
+            }
+        }
         if *method == Method::HEAD {
+            if let Some(ep) = self
+                .exact_by_method
+                .get(&Method::GET)
+                .and_then(|m| m.get(path))
+            {
+                return Some(ep);
+            }
             if let Some(router) = self.by_method.get(&Method::GET) {
                 if let Ok(matched) = router.at(path) {
                     return Some(matched.value);
                 }
             }
+            if let Some(list) = self.prefix_by_method.get(&Method::GET) {
+                if let Some(ep) = match_prefix_list(list, path) {
+                    return Some(ep);
+                }
+            }
+        }
+        if let Some(ep) = self.exact_any_method.get(path) {
+            return Some(ep);
         }
         if let Some(router) = &self.any_method {
             if let Ok(matched) = router.at(path) {
                 return Some(matched.value);
             }
         }
-        None
+        match_prefix_list(&self.prefix_any_method, path)
     }
 
     fn find_options(&self, path: &str) -> Option<&Arc<CompiledEndpoint>> {
-        self.by_method
+        self.exact_by_method
             .get(&Method::OPTIONS)
-            .and_then(|r| r.at(path).ok())
-            .map(|m| m.value)
+            .and_then(|m| m.get(path))
+            .or_else(|| {
+                self.by_method
+                    .get(&Method::OPTIONS)
+                    .and_then(|r| r.at(path).ok())
+                    .map(|m| m.value)
+            })
+            .or_else(|| {
+                self.prefix_by_method
+                    .get(&Method::OPTIONS)
+                    .and_then(|list| match_prefix_list(list, path))
+            })
     }
 
     fn find_any_method_entry(&self, path: &str) -> Option<&Arc<CompiledEndpoint>> {
+        for map in self.exact_by_method.values() {
+            if let Some(ep) = map.get(path) {
+                return Some(ep);
+            }
+        }
         for router in self.by_method.values() {
             if let Ok(matched) = router.at(path) {
                 return Some(matched.value);
             }
         }
+        for list in self.prefix_by_method.values() {
+            if let Some(ep) = match_prefix_list(list, path) {
+                return Some(ep);
+            }
+        }
+        if let Some(ep) = self.exact_any_method.get(path) {
+            return Some(ep);
+        }
         if let Some(router) = &self.any_method {
             if let Ok(matched) = router.at(path) {
                 return Some(matched.value);
             }
         }
-        None
+        match_prefix_list(&self.prefix_any_method, path)
     }
 }
 
@@ -317,6 +546,7 @@ pub struct Router {
     min_wildcard_suffix_len: usize,
     max_wildcard_suffix_len: usize,
     default_routes: MethodRouter,
+    default_backend: Option<Arc<CompiledEndpoint>>,
     has_host_routes: bool,
 }
 
@@ -329,6 +559,13 @@ pub struct RouteMatch<'a> {
 
 impl Router {
     pub fn build(endpoints: &[Arc<CompiledEndpoint>]) -> Result<Self, ConfigError> {
+        Self::build_with_default_backend(endpoints, None)
+    }
+
+    pub fn build_with_default_backend(
+        endpoints: &[Arc<CompiledEndpoint>],
+        default_backend: Option<Arc<CompiledEndpoint>>,
+    ) -> Result<Self, ConfigError> {
         let mut exact_hosts: HashMap<String, MethodRouter> = HashMap::new();
         let mut wildcard_hosts: HashMap<String, MethodRouter> = HashMap::new();
         let mut default_routes = MethodRouter::default();
@@ -372,6 +609,7 @@ impl Router {
             min_wildcard_suffix_len,
             max_wildcard_suffix_len,
             default_routes,
+            default_backend,
             has_host_routes,
         })
     }
@@ -380,6 +618,47 @@ impl Router {
     #[inline]
     pub fn has_host_routes(&self) -> bool {
         self.has_host_routes
+    }
+
+    /// Returns `true` when unscoped (hostless) routes or a `default_backend` exist.
+    #[inline]
+    pub fn has_unscoped_routes(&self) -> bool {
+        !self.default_routes.is_empty() || self.default_backend.is_some()
+    }
+
+    /// Returns `true` when `raw_host` matches any configured exact or wildcard host tier.
+    pub fn host_is_configured(&self, raw_host: &str) -> bool {
+        with_normalized_host(raw_host, |h| {
+            if self.exact_hosts.contains_key(h) {
+                return Some(true);
+            }
+            if !self.wildcard_hosts.is_empty() && !h.starts_with('[') {
+                let mut rest = h;
+                while let Some(dot_idx) = rest.find('.') {
+                    if dot_idx == 0 {
+                        break;
+                    }
+                    let suffix = &rest[dot_idx + 1..];
+                    if suffix.len() < self.min_wildcard_suffix_len {
+                        break;
+                    }
+                    if suffix.len() <= self.max_wildcard_suffix_len
+                        && self.wildcard_hosts.contains_key(suffix)
+                    {
+                        return Some(true);
+                    }
+                    rest = suffix;
+                }
+            }
+            Some(false)
+        })
+        .unwrap_or(false)
+    }
+
+    /// Return the configured catch-all `default_backend` (used only after explicit routes and 405 checks).
+    #[inline]
+    pub fn default_backend(&self) -> Option<&Arc<CompiledEndpoint>> {
+        self.default_backend.as_ref()
     }
 
     /// Iterate through matching `MethodRouter` tiers for `norm_host` in precedence order:
@@ -428,10 +707,11 @@ impl Router {
         f(&self.default_routes)
     }
 
-    /// Match an incoming request's optional host, HTTP method, and path.
+    /// Match an incoming request's optional host, HTTP method, and path against explicit routes.
     /// `HEAD` requests automatically fall back to a matching `GET` route within each host tier
     /// when no explicit `HEAD` route exists.
-    /// Returns `Some(RouteMatch)` if found, or `None` if not matched.
+    /// Returns `Some(RouteMatch)` if found, or `None` if no explicit route matched (callers
+    /// check `allowed_methods_for_path` for `405` before falling back to `default_backend()`).
     #[inline]
     pub fn find<'a>(
         &'a self,
@@ -440,9 +720,10 @@ impl Router {
         path: &'a str,
     ) -> Option<RouteMatch<'a>> {
         if !self.has_host_routes {
-            return self.default_routes.find(method, path);
+            self.default_routes.find(method, path)
+        } else {
+            self.for_each_tier(host, |mr| mr.find(method, path))
         }
-        self.for_each_tier(host, |mr| mr.find(method, path))
     }
 
     /// Return all HTTP methods valid for `(host, path)` (used to populate the `Allow` header on 405).
@@ -775,5 +1056,100 @@ endpoints:
             .unwrap();
         assert!(pf_none.cors.is_none());
         assert_eq!(pf_none.backends[0].hosts[0], "http://127.0.0.1:9004");
+    }
+
+    #[test]
+    fn k8s_prefix_exact_precedence_and_default_backend() {
+        let yaml = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+default_backend:
+  hosts: ["http://127.0.0.1:9999"]
+endpoints:
+  - path: "/api"
+    path_type: "exact"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+  - path: "/api"
+    path_type: "prefix"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:9002"]
+  - path: "/api/v1/"
+    path_type: "prefix"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:9003"]
+  - path: "/any-prefix"
+    path_type: "prefix"
+    method: "ANY"
+    backends:
+      - hosts: ["http://127.0.0.1:9004"]
+"#;
+        let cfg = GatewayConfig::from_yaml_str(yaml).unwrap();
+        let metrics = Arc::new(Metrics::new());
+        let compiled = crate::config::compiled::CompiledGateway::compile(&cfg, &metrics).unwrap();
+        let router = Router::build_with_default_backend(
+            &compiled.endpoints,
+            compiled.default_backend.clone(),
+        )
+        .unwrap();
+
+        // Exact /api beats Prefix /api
+        let m_exact = router.find(None, &Method::GET, "/api").unwrap();
+        assert_eq!(
+            m_exact.endpoint.backends[0].hosts[0],
+            "http://127.0.0.1:9001"
+        );
+
+        // /api/ and /api/v2 match Prefix /api
+        let m_slash = router.find(None, &Method::GET, "/api/").unwrap();
+        assert_eq!(
+            m_slash.endpoint.backends[0].hosts[0],
+            "http://127.0.0.1:9002"
+        );
+        let m_v2 = router.find(None, &Method::GET, "/api/v2/items").unwrap();
+        assert_eq!(m_v2.endpoint.backends[0].hosts[0], "http://127.0.0.1:9002");
+
+        // Longest prefix /api/v1 beats /api (trailing slash normalized)
+        let m_v1 = router.find(None, &Method::GET, "/api/v1").unwrap();
+        assert_eq!(m_v1.endpoint.backends[0].hosts[0], "http://127.0.0.1:9003");
+        let m_v1_sub = router.find(None, &Method::GET, "/api/v1/users").unwrap();
+        assert_eq!(
+            m_v1_sub.endpoint.backends[0].hosts[0],
+            "http://127.0.0.1:9003"
+        );
+
+        // Segment boundary: /api/v10 must NOT match /api/v1, falls back to /api
+        let m_v10 = router.find(None, &Method::GET, "/api/v10/users").unwrap();
+        assert_eq!(m_v10.endpoint.backends[0].hosts[0], "http://127.0.0.1:9002");
+
+        // Segment boundary: /apiv2 must NOT match /api -> find returns None, default_backend catches it
+        assert!(router.find(None, &Method::GET, "/apiv2").is_none());
+        let def_ep = router.default_backend().unwrap();
+        assert_eq!(def_ep.backends[0].hosts[0], "http://127.0.0.1:9999");
+        assert_eq!(def_ep.metrics_key, "DEFAULT");
+        // Method mismatch on /api still reports GET/HEAD in allowed_methods_for_path (for 405)
+        assert!(router.find(None, &Method::POST, "/api").is_none());
+        let allowed = router.allowed_methods_for_path(None, "/api");
+        assert!(allowed.contains(&Method::GET));
+        assert!(allowed.contains(&Method::HEAD));
+
+        // HEAD falls back to GET on Prefix routes
+        let m_head = router.find(None, &Method::HEAD, "/api/v1/users").unwrap();
+        assert_eq!(
+            m_head.endpoint.backends[0].hosts[0],
+            "http://127.0.0.1:9003"
+        );
+        assert!(m_head.head_fallback_to_get);
+
+        // ANY prefix matches POST
+        let m_any = router.find(None, &Method::POST, "/any-prefix/x").unwrap();
+        assert_eq!(m_any.endpoint.backends[0].hosts[0], "http://127.0.0.1:9004");
+
+        // Distinct metrics keys for Exact /api vs Prefix /api
+        assert_ne!(m_exact.endpoint.metrics_key, m_slash.endpoint.metrics_key);
     }
 }
