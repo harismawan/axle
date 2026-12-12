@@ -7,14 +7,6 @@ use std::fmt::Write as _;
 use std::net::Ipv6Addr;
 use std::sync::Arc;
 
-#[inline]
-fn is_valid_port(port: &str) -> bool {
-    !port.is_empty()
-        && port.len() <= 5
-        && port.bytes().all(|b| b.is_ascii_digit())
-        && port.parse::<u16>().is_ok_and(|p| p > 0)
-}
-
 #[cold]
 #[inline(never)]
 fn with_canonical_ipv6<R>(inner: &str, f: impl FnOnce(&str) -> Option<R>) -> Option<R> {
@@ -92,7 +84,7 @@ const HOST_BYTE_CLASS: [u8; 256] = {
 
 #[inline]
 fn is_valid_port_bytes(bytes: &[u8]) -> bool {
-    if bytes.is_empty() || bytes.len() > 5 || bytes[0] == b'0' {
+    if bytes.is_empty() || bytes.len() > 5 {
         return false;
     }
     let mut acc: u32 = 0;
@@ -102,7 +94,7 @@ fn is_valid_port_bytes(bytes: &[u8]) -> bool {
         }
         acc = acc * 10 + u32::from(b - b'0');
     }
-    acc <= 65535
+    (1..=65535).contains(&acc)
 }
 
 #[inline]
@@ -117,7 +109,7 @@ fn validate_request_host_bytes(bytes: &[u8]) -> Option<ValidatedHost<'_>> {
         let rest = &raw[close + 1..];
         if !rest.is_empty() {
             let port = rest.strip_prefix(':')?;
-            if !is_valid_port(port) {
+            if !is_valid_port_bytes(port.as_bytes()) {
                 return None;
             }
         }
