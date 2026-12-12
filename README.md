@@ -8,6 +8,18 @@
 
 High-performance, stateless API Gateway and embedded Kubernetes Ingress & Gateway API controller built in Rust.
 
+## Architecture
+
+![Axle Architecture](./docs/images/architecture.svg)
+
+Axle compiles declarative YAML (`axle.yaml`) or live Kubernetes resources (`axle kube`) into an immutable routing, middleware, and SNI TLS snapshot swapped atomically via `ArcSwap` — keeping the hot data plane lock-free and zero-copy for streaming passthrough (`no-op`), while supporting concurrent multi-backend BFF aggregation (`json`) and optional Redis/Valkey cluster state.
+
+## Performance
+
+![Throughput Comparison — Axle vs NGINX, Kong, Traefik, KrakenD & Tyk](./docs/images/benchmark-throughput.svg)
+
+See [PERFORMANCE.md](./PERFORMANCE.md) for the full 6-way benchmark tables (throughput, p99 latency, JSON transform, 2-backend parallel fan-out, CPU time per request, RSS memory, cluster-mode overhead) and reproduction steps via [`scripts/bench_compare.sh`](./scripts/bench_compare.sh).
+
 ## Design Principles
 
 - **Stateless by default**: Run from a single declarative YAML file (`axle.yaml`, with `${ENV_VAR:-default}` interpolation and zero-downtime `SIGHUP` hot-reload via `ArcSwap`), or run natively inside Kubernetes (`axle kube`) watching `Ingress` and Gateway API resources directly with zero external CRDs/controllers required. Opt-in Redis/Valkey-backed `cluster` mode is available when multiple replicas need shared state, with zero overhead when disabled.
@@ -172,9 +184,12 @@ SCENARIOS=all scripts/cpu_per_request.sh base=/path/to/axle-base cand=/path/to/a
 
 # Run all 18 throughput/latency scenarios including Ingress, Gateway API, gRPC h2c, TLS SNI HTTP/2 & traffic mirroring
 scripts/perf_test.sh
+
+# Run pinned 6-way comparison (Axle vs NGINX, Traefik, Kong, KrakenD & Tyk)
+scripts/bench_compare.sh
 ```
 
-See [PERFORMANCE.md](./PERFORMANCE.md) for benchmark results, including the cost of cluster mode.
+See [PERFORMANCE.md](./PERFORMANCE.md) for benchmark results, including cross-gateway comparisons and the cost of cluster mode.
 
 ## Container Image & Releasing
 
