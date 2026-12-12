@@ -1,8 +1,8 @@
-use crate::cluster::events::{ClusterEvent, EventBus};
+use crate::cluster::events::{ClusterEvent, ClusterEventSink, EventBus};
 use crate::config::compiled::{CompiledUrlTemplate, HostOverride};
 use crate::config::{DiscoveryConfig, HealthCheckConfig, LbStrategy, OutlierDetectionConfig};
 use crate::proxy::client::{UpstreamBody, UpstreamClient};
-use arc_swap::{ArcSwap, ArcSwapOption};
+use arc_swap::ArcSwap;
 use futures_util::stream::{self, StreamExt};
 use http::header::HOST;
 use http::{Method, Request, Uri};
@@ -12,7 +12,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
@@ -31,31 +31,6 @@ pub enum ActiveTransition {
     BecameUnhealthy,
     StillUnhealthy,
     BecameHealthy,
-}
-
-struct ClusterSink {
-    id: String,
-    target: SinkTarget,
-}
-
-enum SinkTarget {
-    Bus(Weak<EventBus>),
-    #[cfg(test)]
-    Test(Arc<dyn Fn(ClusterEvent) + Send + Sync>),
-}
-
-impl ClusterSink {
-    fn emit(&self, ev: ClusterEvent) {
-        match &self.target {
-            SinkTarget::Bus(weak) => {
-                if let Some(bus) = weak.upgrade() {
-                    bus.emit(ev);
-                }
-            }
-            #[cfg(test)]
-            SinkTarget::Test(f) => f(ev),
-        }
-    }
 }
 
 /// RAII container of background tasks (health probes, DNS discovery) tied to a `GatewayState`.
@@ -468,7 +443,7 @@ pub struct HostHealthPool {
     pub outlier_detection: Option<OutlierDetectionConfig>,
     rr_counter: AtomicUsize,
     fallback_counter: AtomicUsize,
-    cluster_sink: ArcSwapOption<ClusterSink>,
+    cluster_sink: ClusterEventSink,
     max_remote_ejection_percent: AtomicU8,
     remote_eject_lock: Mutex<()>,
 }
@@ -511,7 +486,7 @@ impl HostHealthPool {
             outlier_detection,
             rr_counter: AtomicUsize::new(0),
             fallback_counter: AtomicUsize::new(0),
-            cluster_sink: ArcSwapOption::empty(),
+            cluster_sink: ClusterEventSink::empty(),
             max_remote_ejection_percent: AtomicU8::new(DEFAULT_MAX_REMOTE_EJECTION_PERCENT),
             remote_eject_lock: Mutex::new(()),
         }
@@ -525,20 +500,17 @@ impl HostHealthPool {
     pub fn attach_cluster(&self, bus: &Arc<EventBus>, id: String, max_remote_ejection_percent: u8) {
         self.max_remote_ejection_percent
             .store(max_remote_ejection_percent.min(100), Ordering::Relaxed);
-        self.cluster_sink.store(Some(Arc::new(ClusterSink {
-            id,
-            target: SinkTarget::Bus(Arc::downgrade(bus)),
-        })));
+        self.cluster_sink.attach(id, bus);
     }
 
     /// Detach this pool from any previously attached cluster event bus.
     pub fn detach_cluster(&self) {
-        self.cluster_sink.store(None);
+        self.cluster_sink.detach();
     }
 
     /// Returns `true` if a cluster event sink is currently attached to this pool.
     pub fn has_cluster_sink(&self) -> bool {
-        self.cluster_sink.load().is_some()
+        self.cluster_sink.is_attached()
     }
 
     #[cfg(test)]
@@ -550,47 +522,33 @@ impl HostHealthPool {
     ) {
         self.max_remote_ejection_percent
             .store(max_remote_ejection_percent.min(100), Ordering::Relaxed);
-        self.cluster_sink.store(Some(Arc::new(ClusterSink {
-            id,
-            target: SinkTarget::Test(Arc::new(sink)),
-        })));
+        self.cluster_sink.attach_test(id, sink);
     }
 
     #[inline]
     fn emit_host_eject(&self, host: &str, dur: Duration) {
-        let guard = self.cluster_sink.load();
-        if let Some(sink) = guard.as_deref() {
-            let for_ms = u64::try_from(dur.as_millis()).unwrap_or(u64::MAX).max(1);
-            sink.emit(ClusterEvent::HostEject {
-                id: sink.id.clone(),
-                host: host.to_string(),
-                for_ms,
-            });
-        }
+        self.cluster_sink.emit_with(|id| ClusterEvent::HostEject {
+            id,
+            host: host.to_string(),
+            for_ms: u64::try_from(dur.as_millis()).unwrap_or(u64::MAX).max(1),
+        });
     }
 
     #[inline]
     fn emit_host_down(&self, host: &str, dur: Duration) {
-        let guard = self.cluster_sink.load();
-        if let Some(sink) = guard.as_deref() {
-            let for_ms = u64::try_from(dur.as_millis()).unwrap_or(u64::MAX).max(1);
-            sink.emit(ClusterEvent::HostDown {
-                id: sink.id.clone(),
-                host: host.to_string(),
-                for_ms,
-            });
-        }
+        self.cluster_sink.emit_with(|id| ClusterEvent::HostDown {
+            id,
+            host: host.to_string(),
+            for_ms: u64::try_from(dur.as_millis()).unwrap_or(u64::MAX).max(1),
+        });
     }
 
     #[inline]
     fn emit_host_up(&self, host: &str) {
-        let guard = self.cluster_sink.load();
-        if let Some(sink) = guard.as_deref() {
-            sink.emit(ClusterEvent::HostUp {
-                id: sink.id.clone(),
-                host: host.to_string(),
-            });
-        }
+        self.cluster_sink.emit_with(|id| ClusterEvent::HostUp {
+            id,
+            host: host.to_string(),
+        });
     }
 
     /// Apply a remote ejection (`HostEject` or `HostDown`) for `host`.

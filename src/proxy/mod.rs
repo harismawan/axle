@@ -1,6 +1,7 @@
 pub mod aggregate;
 pub mod client;
 pub mod passthrough;
+pub(crate) mod upstream;
 
 use crate::cluster::ClusterHandle;
 use crate::config::compiled::{
@@ -13,9 +14,7 @@ use crate::middleware::auth::{AuthError, ClientCertIdentity};
 use crate::middleware::cache::{
     CacheLookup, CachedResponse, CoalesceOutcome, CoalesceRole, InFlightLeader, ResponseCache,
 };
-use crate::middleware::compression::{
-    ensure_vary_accept_encoding, weaken_strong_etag, CompiledCompression,
-};
+use crate::middleware::compression::CompiledCompression;
 use crate::middleware::health::{
     spawn_dns_discovery_task, spawn_health_check_task, BackgroundTaskGuard, HostInFlightGuard,
 };
@@ -28,12 +27,13 @@ use crate::proxy::client::{
 use crate::proxy::passthrough::{
     execute_passthrough, is_websocket_upgrade, PassthroughBody, PassthroughReqBody, WsTunnelTracker,
 };
+use crate::proxy::upstream::UpstreamHeaderCtx;
 use crate::router::{RouteMatch, Router};
 use bytes::Bytes;
 use http::header::{
     HeaderMap, HeaderName, HeaderValue, ACCESS_CONTROL_REQUEST_METHOD, ALLOW, CACHE_CONTROL,
-    CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION, ORIGIN, RETRY_AFTER,
-    SET_COOKIE, TE, VARY, WWW_AUTHENTICATE,
+    CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION, ORIGIN, RETRY_AFTER, SET_COOKIE, VARY,
+    WWW_AUTHENTICATE,
 };
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -161,6 +161,24 @@ pub fn is_response_cacheable(headers: &HeaderMap) -> bool {
     true
 }
 
+/// Returns `true` if `name` is excluded from cache keys (and therefore unsafe to `Vary` on).
+#[inline]
+fn is_excluded_from_cache_key(
+    name: &HeaderName,
+    req_id_header: &HeaderName,
+    is_json: bool,
+    conn_nominated: &[HeaderName],
+    remove_request_headers: &[HeaderName],
+) -> bool {
+    let lower = name.as_str();
+    name == req_id_header
+        || is_hop_by_hop_header(lower)
+        || is_forwarding_header(lower)
+        || (is_json && lower == "accept-encoding")
+        || conn_nominated.contains(name)
+        || (!remove_request_headers.is_empty() && remove_request_headers.contains(name))
+}
+
 /// Endpoint-aware cacheability check: rejects responses carrying `Vary` header names (other
 /// than `Accept-Encoding`, which is handled by lazy variant memoization) that are not actually
 /// incorporated into `build_cache_key` for this endpoint (preventing cross-client cache poisoning).
@@ -197,16 +215,15 @@ pub(crate) fn is_response_cacheable_for_endpoint(
             {
                 return false;
             }
-            let lower = hn.as_str();
             let nominated =
                 conn_nominated.get_or_insert_with(|| parse_connection_headers(req_headers));
-            if hn == *req_id_header
-                || is_hop_by_hop_header(lower)
-                || is_forwarding_header(lower)
-                || (is_json && lower == "accept-encoding")
-                || nominated.contains(&hn)
-                || endpoint.remove_request_headers.contains(&hn)
-            {
+            if is_excluded_from_cache_key(
+                &hn,
+                req_id_header,
+                is_json,
+                nominated,
+                &endpoint.remove_request_headers,
+            ) {
                 return false;
             }
         }
@@ -362,19 +379,7 @@ impl GatewayState {
                 // Live TLS acceptor was not swapped: keep enforcing the active listener's mTLS mode.
                 compiled.active_mtls_required = p.config.active_mtls_required;
             }
-            compiled.server.listen = p.config.server.listen.clone();
-            compiled.server.http_listen = p.config.server.http_listen.clone();
-            compiled.server.admin_listen = p.config.server.admin_listen.clone();
-            compiled.server.proxy_protocol = p.config.server.proxy_protocol;
-            compiled.server.max_connections = p.config.server.max_connections;
-            compiled.server.header_read_timeout = p.config.server.header_read_timeout;
-            compiled.server.tls_handshake_timeout = p.config.server.tls_handshake_timeout;
-            compiled.server.http2_keep_alive_interval = p.config.server.http2_keep_alive_interval;
-            compiled.server.http2_keep_alive_timeout = p.config.server.http2_keep_alive_timeout;
-            compiled.server.idle_timeout = p.config.server.idle_timeout;
-            compiled.server.write_timeout = p.config.server.write_timeout;
-            compiled.server.tcp_nodelay = p.config.server.tcp_nodelay;
-            compiled.server.shutdown_timeout = p.config.server.shutdown_timeout;
+            compiled.server.preserve_restart_required(&p.config.server);
         }
         if cluster_reset {
             resets.push("cluster".to_string());
@@ -1006,98 +1011,53 @@ pub async fn handle_request_with_conn_ctx(
         None
     };
 
+    let finish_early =
+        |mut resp: Response<ProxyBody>, ep: Option<&CompiledEndpoint>| -> Response<ProxyBody> {
+            if !resp.headers().contains_key(req_id_header) {
+                resp.headers_mut()
+                    .insert(req_id_header.clone(), request_id_val.clone());
+            }
+            finish_request(
+                state,
+                resp.status().as_u16(),
+                start,
+                ep,
+                client_ip,
+                &parts,
+                &request_id_val,
+            );
+            resp
+        };
+
     if (!is_tls && (https_redirect_cfg.is_some() || listener_mtls_required))
         && validate_request_path(path).is_err()
     {
-        let mut resp = error_json(StatusCode::BAD_REQUEST, "invalid request path");
-        resp.headers_mut()
-            .insert(req_id_header.clone(), request_id_val.clone());
-        finish_request(
-            state,
-            resp.status().as_u16(),
-            start,
+        return Ok(finish_early(
+            error_json(StatusCode::BAD_REQUEST, "invalid request path"),
             None,
-            client_ip,
-            &parts,
-            &request_id_val,
-        );
-        return Ok(resp);
+        ));
     }
 
     let https_redirect = https_redirect_cfg.filter(|hr| hr.should_redirect(path));
 
     // Always validate Host / :authority upfront (RFC 9112 §3.2 / RFC 9113 §8.3.1) so duplicate,
     // mismatched, or malformed hosts return 400 Bad Request even on non-host-scoped routes.
-    // On non-host-scoped routes without redirect, validate raw bytes in one pass without `to_str()`.
-    let need_host_str = state.router.has_host_routes() || https_redirect.is_some();
-    let validated_host = if need_host_str {
-        match extract_validated_request_host(&parts) {
-            Ok(h) => h,
-            Err(msg) => {
-                let mut resp = error_json(StatusCode::BAD_REQUEST, msg);
-                resp.headers_mut()
-                    .insert(req_id_header.clone(), request_id_val.clone());
-                finish_request(
-                    state,
-                    resp.status().as_u16(),
-                    start,
-                    None,
-                    client_ip,
-                    &parts,
-                    &request_id_val,
-                );
-                return Ok(resp);
-            }
+    let validated_host = match extract_validated_request_host(&parts) {
+        Ok(h) => h,
+        Err(msg) => {
+            return Ok(finish_early(error_json(StatusCode::BAD_REQUEST, msg), None));
         }
-    } else {
-        if let Err(msg) = validate_request_host_only(&parts) {
-            let mut resp = error_json(StatusCode::BAD_REQUEST, msg);
-            resp.headers_mut()
-                .insert(req_id_header.clone(), request_id_val.clone());
-            finish_request(
-                state,
-                resp.status().as_u16(),
-                start,
-                None,
-                client_ip,
-                &parts,
-                &request_id_val,
-            );
-            return Ok(resp);
-        }
-        None
     };
 
     if let Some(hr) = https_redirect {
         // Apply global pre-auth rate limit to HTTP->HTTPS redirects to prevent unthrottled floods
         if let Some(rl) = &state.config.global_rate_limit {
             if !rl.local().is_post_auth() {
-                let decision = match rl {
-                    EffectiveRateLimiter::Local(l) => l.check_pre_auth(client_ip, &parts.headers),
-                    EffectiveRateLimiter::Cluster(c) => {
-                        match c.try_check_pre_auth_sync(client_ip, &parts.headers) {
-                            Some(d) => d,
-                            None => {
-                                Box::pin(c.check_exact_pre_auth(client_ip, &parts.headers)).await
-                            }
-                        }
-                    }
-                };
-                if !decision.allowed {
-                    state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
-                    let mut resp = rate_limit_response(decision);
-                    resp.headers_mut()
-                        .insert(req_id_header.clone(), request_id_val.clone());
-                    finish_request(
-                        state,
-                        resp.status().as_u16(),
-                        start,
-                        None,
-                        client_ip,
-                        &parts,
-                        &request_id_val,
-                    );
-                    return Ok(resp);
+                if let Some(resp) =
+                    enforce_pre_auth_rate_limit(rl, client_ip, &parts.headers, &state.metrics, None)
+                        .await
+                {
+                    return Ok(finish_early(resp, None));
                 }
             }
         }
@@ -1106,74 +1066,37 @@ pub async fn handle_request_with_conn_ctx(
         if state.router.has_host_routes() && !state.router.has_unscoped_routes() {
             let known_host = validated_host.is_some_and(|h| state.router.host_is_configured(h));
             if !known_host {
-                let mut resp = error_json(StatusCode::NOT_FOUND, "endpoint not found");
-                resp.headers_mut()
-                    .insert(req_id_header.clone(), request_id_val.clone());
-                finish_request(
-                    state,
-                    resp.status().as_u16(),
-                    start,
+                return Ok(finish_early(
+                    error_json(StatusCode::NOT_FOUND, "endpoint not found"),
                     None,
-                    client_ip,
-                    &parts,
-                    &request_id_val,
-                );
-                return Ok(resp);
+                ));
             }
         }
 
         let Some(location) =
             validated_host.and_then(|h| hr.build_location(h, path, parts.uri.query()))
         else {
-            let mut resp = error_json(StatusCode::BAD_REQUEST, "missing or invalid Host header");
-            resp.headers_mut()
-                .insert(req_id_header.clone(), request_id_val.clone());
-            finish_request(
-                state,
-                resp.status().as_u16(),
-                start,
+            return Ok(finish_early(
+                error_json(StatusCode::BAD_REQUEST, "missing or invalid Host header"),
                 None,
-                client_ip,
-                &parts,
-                &request_id_val,
-            );
-            return Ok(resp);
+            ));
         };
         let resp = Response::builder()
             .status(hr.status)
             .header(LOCATION, location)
-            .header(req_id_header, request_id_val.clone())
             .body(full_body(Bytes::new()))
             .unwrap();
-        finish_request(
-            state,
-            resp.status().as_u16(),
-            start,
-            None,
-            client_ip,
-            &parts,
-            &request_id_val,
-        );
-        return Ok(resp);
+        return Ok(finish_early(resp, None));
     }
 
     // Hard defense-in-depth guard: if listener mTLS is `required`, never allow non-redirected
     // plain-HTTP requests through except validated ACME HTTP-01 challenge paths.
     if !is_tls && listener_mtls_required && !path.starts_with("/.well-known/acme-challenge/") {
         state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
-        let mut resp = error_json(StatusCode::FORBIDDEN, "client TLS certificate required");
-        resp.headers_mut()
-            .insert(req_id_header.clone(), request_id_val.clone());
-        finish_request(
-            state,
-            resp.status().as_u16(),
-            start,
+        return Ok(finish_early(
+            error_json(StatusCode::FORBIDDEN, "client TLS certificate required"),
             None,
-            client_ip,
-            &parts,
-            &request_id_val,
-        );
-        return Ok(resp);
+        ));
     }
 
     // Handle CORS preflight honoring per-endpoint CORS & rate_limit overrides (including `cors.disabled: true`).
@@ -1220,55 +1143,26 @@ pub async fn handle_request_with_conn_ctx(
                     None => state.config.global_rate_limit.as_ref(),
                 };
                 if let Some(rl) = effective_rl {
-                    let decision = match rl {
-                        EffectiveRateLimiter::Local(l) => {
-                            l.check_pre_auth(client_ip, &parts.headers)
-                        }
-                        EffectiveRateLimiter::Cluster(c) => {
-                            match c.try_check_pre_auth_sync(client_ip, &parts.headers) {
-                                Some(d) => d,
-                                None => {
-                                    Box::pin(c.check_exact_pre_auth(client_ip, &parts.headers))
-                                        .await
-                                }
-                            }
-                        }
-                    };
-                    if !decision.allowed {
-                        state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
-                        let mut resp = rate_limit_response(decision);
-                        resp.headers_mut()
-                            .insert(req_id_header.clone(), request_id_val.clone());
+                    if let Some(mut resp) = enforce_pre_auth_rate_limit(
+                        rl,
+                        client_ip,
+                        &parts.headers,
+                        &state.metrics,
+                        None,
+                    )
+                    .await
+                    {
                         cors.apply_headers(&parts.headers, resp.headers_mut(), false);
-                        finish_request(
-                            state,
-                            resp.status().as_u16(),
-                            start,
-                            preflight_ep.map(Arc::as_ref),
-                            client_ip,
-                            &parts,
-                            &request_id_val,
-                        );
-                        return Ok(resp);
+                        return Ok(finish_early(resp, preflight_ep.map(Arc::as_ref)));
                     }
                 }
 
                 let mut resp = Response::builder()
                     .status(StatusCode::NO_CONTENT)
-                    .header(req_id_header, request_id_val.clone())
                     .body(full_body(Bytes::new()))
                     .unwrap();
                 cors.apply_headers(&parts.headers, resp.headers_mut(), true);
-                finish_request(
-                    state,
-                    resp.status().as_u16(),
-                    start,
-                    preflight_ep.map(Arc::as_ref),
-                    client_ip,
-                    &parts,
-                    &request_id_val,
-                );
-                return Ok(resp);
+                return Ok(finish_early(resp, preflight_ep.map(Arc::as_ref)));
             }
         }
     }
@@ -1276,7 +1170,7 @@ pub async fn handle_request_with_conn_ctx(
     let (mut resp, matched_ep) = if state.config.tracing_enabled {
         // Resolve route once when tracing is enabled and pass into dispatch_request (no double lookup).
         let req_host = if state.router.has_host_routes() {
-            extract_request_host(&parts)
+            validated_host
         } else {
             None
         };
@@ -1294,7 +1188,7 @@ pub async fn handle_request_with_conn_ctx(
         );
         let rid = request_id_val.to_str().unwrap_or("-");
         let client_ip_str = client_ip.to_string();
-        let server_addr_owned: Option<String> = extract_request_host(&parts).and_then(|raw| {
+        let server_addr_owned: Option<String> = validated_host.and_then(|raw| {
             crate::router::with_normalized_host(raw, |h| Some(h.to_string()))
                 .or_else(|| Some(raw.to_string()))
         });
@@ -1437,10 +1331,12 @@ fn extract_request_host(parts: &http::request::Parts) -> Option<&str> {
     }
 }
 
-/// Fast byte-level RFC 9112 §3.2 / RFC 9113 §8.3.1 `Host` / `:authority` validation for
-/// non-host-scoped routes: identical rejection semantics without a redundant `to_str()` scan.
+/// Fast single-pass RFC 9112 §3.2 / RFC 9113 §8.3.1 `Host` / `:authority` validation returning
+/// the validated `&str` directly from raw bytes without a redundant UTF-8 pre-scan.
 #[inline]
-fn validate_request_host_only(parts: &http::request::Parts) -> Result<(), &'static str> {
+fn extract_validated_request_host(
+    parts: &http::request::Parts,
+) -> Result<Option<&str>, &'static str> {
     let mut host_iter = parts.headers.get_all(HOST).iter();
     let host_bytes = match host_iter.next() {
         Some(hv) => {
@@ -1452,6 +1348,7 @@ fn validate_request_host_only(parts: &http::request::Parts) -> Result<(), &'stat
         None => None,
     };
     let uri_auth = parts.uri.authority().map(|a| a.as_str().as_bytes());
+
     let raw = match (host_bytes, uri_auth) {
         (Some(h), Some(a)) => {
             if !h.eq_ignore_ascii_case(a) {
@@ -1463,48 +1360,13 @@ fn validate_request_host_only(parts: &http::request::Parts) -> Result<(), &'stat
         (None, Some(a)) => Some(a),
         (None, None) => None,
     };
-    if let Some(r) = raw {
-        if !crate::router::is_valid_request_host_bytes(r) {
-            return Err("invalid Host header");
-        }
+
+    match raw {
+        Some(r) => crate::router::validate_request_host_bytes_str(r)
+            .map(Some)
+            .ok_or("invalid Host header"),
+        None => Ok(None),
     }
-    Ok(())
-}
-
-#[inline]
-fn extract_validated_request_host(
-    parts: &http::request::Parts,
-) -> Result<Option<&str>, &'static str> {
-    let mut host_iter = parts.headers.get_all(HOST).iter();
-    let host_hdr = match host_iter.next() {
-        Some(hv) => {
-            if host_iter.next().is_some() {
-                return Err("multiple Host headers not permitted");
-            }
-            Some(hv.to_str().map_err(|_| "invalid Host header")?)
-        }
-        None => None,
-    };
-    let uri_auth = parts.uri.authority().map(|a| a.as_str());
-
-    let raw = match (host_hdr, uri_auth) {
-        (Some(h), Some(a)) => {
-            if !h.eq_ignore_ascii_case(a) {
-                return Err("mismatched Host header and request authority");
-            }
-            Some(h)
-        }
-        (Some(h), None) => Some(h),
-        (None, Some(a)) => Some(a),
-        (None, None) => None,
-    };
-
-    if let Some(r) = raw {
-        if !crate::router::is_valid_request_host(r) {
-            return Err("invalid Host header");
-        }
-    }
-    Ok(raw)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1581,6 +1443,17 @@ pub fn ip_to_header_value(ip: IpAddr) -> HeaderValue {
     let mut buf = StackBuf::<48>::new();
     let _ = write!(&mut buf, "{ip}");
     HeaderValue::from_bytes(buf.as_bytes()).unwrap()
+}
+
+#[inline]
+fn extract_trusted_xf_host(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get_all("x-forwarded-host")
+        .iter()
+        .next_back()
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && crate::router::is_valid_request_host(s))
 }
 
 #[inline]
@@ -1691,15 +1564,7 @@ fn build_forwarding_headers(
 
     // X-Forwarded-Host: preserve validated host from trusted proxy when present, otherwise use Host / authority
     let trusted_xf_host = if is_trusted {
-        parts
-            .headers
-            .get_all("x-forwarded-host")
-            .iter()
-            .next_back()
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && crate::router::is_valid_request_host(s))
-            .and_then(|s| HeaderValue::from_str(s).ok())
+        extract_trusted_xf_host(&parts.headers).and_then(|s| HeaderValue::from_str(s).ok())
     } else {
         None
     };
@@ -1759,19 +1624,16 @@ fn build_cache_key(
         let conn_nominated = parse_connection_headers(&parts.headers);
         let is_json = endpoint.output_encoding == OutputEncoding::Json;
         for name in sorted {
-            if name == req_id_header {
+            if is_excluded_from_cache_key(
+                name,
+                req_id_header,
+                is_json,
+                &conn_nominated,
+                &endpoint.remove_request_headers,
+            ) {
                 continue;
             }
             let lower = name.as_str();
-            if is_hop_by_hop_header(lower)
-                || is_forwarding_header(lower)
-                || (is_json && lower == "accept-encoding")
-                || conn_nominated.iter().any(|h| h == name)
-                || (!endpoint.remove_request_headers.is_empty()
-                    && endpoint.remove_request_headers.iter().any(|h| h == name))
-            {
-                continue;
-            }
             for val in parts.headers.get_all(name) {
                 key.push('\n');
                 key.push_str(lower);
@@ -1810,15 +1672,7 @@ fn build_cache_key(
     }
 
     if is_trusted_proxy {
-        if let Some(xfh) = parts
-            .headers
-            .get_all("x-forwarded-host")
-            .iter()
-            .next_back()
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && crate::router::is_valid_request_host(s))
-        {
+        if let Some(xfh) = extract_trusted_xf_host(&parts.headers) {
             key.push_str("\nxfh:");
             for ch in xfh.chars() {
                 key.push(ch.to_ascii_lowercase());
@@ -1827,6 +1681,168 @@ fn build_cache_key(
     }
 
     key
+}
+
+/// Enforce a pre-auth rate limiter (`global`, `ip`, `header`) keeping cluster `Exact` Redis I/O
+/// boxed out-of-line so `dispatch_request` keeps a compact Future frame on local/batched fast paths.
+#[inline]
+async fn enforce_pre_auth_rate_limit(
+    rl: &EffectiveRateLimiter,
+    client_ip: IpAddr,
+    headers: &HeaderMap,
+    metrics: &Metrics,
+    deadline_slot: Option<(&mut Option<tokio::time::Instant>, Duration)>,
+) -> Option<Response<ProxyBody>> {
+    let decision = match rl {
+        EffectiveRateLimiter::Local(l) => l.check_pre_auth(client_ip, headers),
+        EffectiveRateLimiter::Cluster(c) => match c.try_check_pre_auth_sync(client_ip, headers) {
+            Some(d) => d,
+            None => {
+                if let Some((slot, timeout)) = deadline_slot {
+                    slot.get_or_insert_with(|| tokio::time::Instant::now() + timeout);
+                }
+                Box::pin(c.check_exact_pre_auth(client_ip, headers)).await
+            }
+        },
+    };
+    if !decision.allowed {
+        metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
+        Some(rate_limit_response(decision))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn auth_error_response(metrics: &Metrics, err: AuthError) -> Response<ProxyBody> {
+    metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+    match err {
+        AuthError::Unauthorized(reason) => error_json(StatusCode::UNAUTHORIZED, reason),
+        AuthError::Forbidden {
+            message,
+            www_authenticate,
+        } => {
+            let mut resp = error_json(StatusCode::FORBIDDEN, message);
+            if let Some(hdr) = www_authenticate {
+                resp.headers_mut().insert(WWW_AUTHENTICATE, hdr);
+            }
+            resp
+        }
+        AuthError::ServiceUnavailable(reason) => {
+            error_json(StatusCode::SERVICE_UNAVAILABLE, reason)
+        }
+    }
+}
+
+enum CachePayload<'a> {
+    Owned(HeaderMap, Bytes),
+    Borrowed(&'a HeaderMap, &'a Bytes),
+}
+
+impl CachePayload<'_> {
+    #[inline]
+    fn headers(&self) -> &HeaderMap {
+        match self {
+            Self::Owned(h, _) => h,
+            Self::Borrowed(h, _) => h,
+        }
+    }
+
+    #[inline]
+    fn into_owned(self) -> (HeaderMap, Bytes) {
+        match self {
+            Self::Owned(h, b) => (h, b),
+            Self::Borrowed(h, b) => (h.clone(), b.clone()),
+        }
+    }
+}
+
+/// Insert a cacheable buffered response into L1 (and L2 cluster cache when enabled).
+/// Defers cloning borrowed payloads until all cacheability checks pass.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn try_store_cache_entry(
+    endpoint: &CompiledEndpoint,
+    cache: &ResponseCache,
+    key: String,
+    status: StatusCode,
+    payload: CachePayload<'_>,
+    upstream_cacheable: bool,
+    req_id_header: &HeaderName,
+    req_headers: &HeaderMap,
+) -> Option<Arc<CachedResponse>> {
+    if !status.is_success()
+        || !upstream_cacheable
+        || !is_response_cacheable_for_endpoint(
+            payload.headers(),
+            endpoint,
+            req_id_header,
+            req_headers,
+        )
+    {
+        return None;
+    }
+    let (headers, body) = payload.into_owned();
+    if let Some(cluster_cache) = &endpoint.cluster_cache {
+        let entry = cache.insert(key.clone(), status, headers, body);
+        if let Some(e) = &entry {
+            cluster_cache.put_detached(&key, e);
+        }
+        entry
+    } else {
+        cache.insert(key, status, headers, body)
+    }
+}
+
+#[inline]
+fn complete_coalesce_leader(leader: InFlightLeader, stored_entry: Option<Arc<CachedResponse>>) {
+    if let Some(entry) = stored_entry {
+        leader.complete_cached(entry);
+    } else {
+        leader.complete_uncacheable();
+    }
+}
+
+#[inline]
+fn finalize_buffered_response(
+    status: StatusCode,
+    mut headers: HeaderMap,
+    out_bytes: Bytes,
+    is_head: bool,
+) -> Response<ProxyBody> {
+    let resp_body = if is_head {
+        if !out_bytes.is_empty() || !headers.contains_key(CONTENT_LENGTH) {
+            headers.insert(CONTENT_LENGTH, HeaderValue::from(out_bytes.len()));
+        }
+        full_body(Bytes::new())
+    } else {
+        full_body(out_bytes)
+    };
+    let mut resp = Response::new(resp_body);
+    *resp.status_mut() = status;
+    *resp.headers_mut() = headers;
+    resp
+}
+
+#[inline]
+async fn read_incoming_body_bounded(
+    incoming_body: Incoming,
+    max_body: usize,
+    endpoint_deadline: tokio::time::Instant,
+) -> Result<Bytes, Response<ProxyBody>> {
+    match tokio::time::timeout_at(
+        endpoint_deadline,
+        read_incoming_body(incoming_body, max_body),
+    )
+    .await
+    {
+        Ok(Ok(b)) => Ok(b),
+        Ok(Err(status)) => Err(error_json(status, "request body too large or unreadable")),
+        Err(_) => Err(error_json(
+            StatusCode::REQUEST_TIMEOUT,
+            "request body read timed out",
+        )),
+    }
 }
 
 enum PreMatch<'a> {
@@ -1891,7 +1907,7 @@ async fn dispatch_request<'a>(
         PreMatch::Resolved(m) => m,
         PreMatch::Unresolved => {
             let req_host = if state.router.has_host_routes() {
-                validated_host.or_else(|| extract_request_host(parts))
+                validated_host
             } else {
                 None
             };
@@ -1909,7 +1925,7 @@ async fn dispatch_request<'a>(
         Some(m) => m,
         None => {
             let req_host = if state.router.has_host_routes() {
-                validated_host.or_else(|| extract_request_host(parts))
+                validated_host
             } else {
                 None
             };
@@ -1923,23 +1939,16 @@ async fn dispatch_request<'a>(
             if !allowed.is_empty() {
                 // Apply global rate limit before returning 405 Method Not Allowed
                 if let Some(rl) = &state.config.global_rate_limit {
-                    let decision = match rl {
-                        EffectiveRateLimiter::Local(l) => {
-                            l.check_pre_auth(client_ip, &parts.headers)
-                        }
-                        EffectiveRateLimiter::Cluster(c) => {
-                            match c.try_check_pre_auth_sync(client_ip, &parts.headers) {
-                                Some(d) => d,
-                                None => {
-                                    Box::pin(c.check_exact_pre_auth(client_ip, &parts.headers))
-                                        .await
-                                }
-                            }
-                        }
-                    };
-                    if !decision.allowed {
-                        state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
-                        return (rate_limit_response(decision), None);
+                    if let Some(resp) = enforce_pre_auth_rate_limit(
+                        rl,
+                        client_ip,
+                        &parts.headers,
+                        &state.metrics,
+                        None,
+                    )
+                    .await
+                    {
+                        return (resp, None);
                     }
                 }
                 let mut r = error_json(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
@@ -1963,23 +1972,16 @@ async fn dispatch_request<'a>(
             } else {
                 // Apply global rate limit on unmatched routes to protect against 404 floods
                 if let Some(rl) = &state.config.global_rate_limit {
-                    let decision = match rl {
-                        EffectiveRateLimiter::Local(l) => {
-                            l.check_pre_auth(client_ip, &parts.headers)
-                        }
-                        EffectiveRateLimiter::Cluster(c) => {
-                            match c.try_check_pre_auth_sync(client_ip, &parts.headers) {
-                                Some(d) => d,
-                                None => {
-                                    Box::pin(c.check_exact_pre_auth(client_ip, &parts.headers))
-                                        .await
-                                }
-                            }
-                        }
-                    };
-                    if !decision.allowed {
-                        state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
-                        return (rate_limit_response(decision), None);
+                    if let Some(resp) = enforce_pre_auth_rate_limit(
+                        rl,
+                        client_ip,
+                        &parts.headers,
+                        &state.metrics,
+                        None,
+                    )
+                    .await
+                    {
+                        return (resp, None);
                     }
                 }
                 return (
@@ -2020,23 +2022,16 @@ async fn dispatch_request<'a>(
     // 3. Pre-auth rate limit (`global`, `ip`, `header`) — rejects floods before auth crypto/IO
     if let Some(rl) = &endpoint.rate_limit {
         if !rl.local().is_post_auth() {
-            let decision = match rl {
-                EffectiveRateLimiter::Local(l) => l.check_pre_auth(client_ip, &parts.headers),
-                EffectiveRateLimiter::Cluster(c) => {
-                    match c.try_check_pre_auth_sync(client_ip, &parts.headers) {
-                        Some(d) => d,
-                        None => {
-                            endpoint_deadline.get_or_insert_with(|| {
-                                tokio::time::Instant::now() + endpoint.timeout
-                            });
-                            Box::pin(c.check_exact_pre_auth(client_ip, &parts.headers)).await
-                        }
-                    }
-                }
-            };
-            if !decision.allowed {
-                state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
-                return (rate_limit_response(decision), matched_ep);
+            if let Some(resp) = enforce_pre_auth_rate_limit(
+                rl,
+                client_ip,
+                &parts.headers,
+                &state.metrics,
+                Some((&mut endpoint_deadline, endpoint.timeout)),
+            )
+            .await
+            {
+                return (resp, matched_ep);
             }
         }
     }
@@ -2069,28 +2064,7 @@ async fn dispatch_request<'a>(
                 .await
                 {
                     Ok(Ok(pair)) => pair,
-                    Ok(Err(AuthError::Unauthorized(reason))) => {
-                        state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
-                        return (error_json(StatusCode::UNAUTHORIZED, reason), matched_ep);
-                    }
-                    Ok(Err(AuthError::Forbidden {
-                        message,
-                        www_authenticate,
-                    })) => {
-                        state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
-                        let mut resp = error_json(StatusCode::FORBIDDEN, message);
-                        if let Some(hdr) = www_authenticate {
-                            resp.headers_mut().insert(WWW_AUTHENTICATE, hdr);
-                        }
-                        return (resp, matched_ep);
-                    }
-                    Ok(Err(AuthError::ServiceUnavailable(reason))) => {
-                        state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
-                        return (
-                            error_json(StatusCode::SERVICE_UNAVAILABLE, reason),
-                            matched_ep,
-                        );
-                    }
+                    Ok(Err(err)) => return (auth_error_response(&state.metrics, err), matched_ep),
                     Err(_) => {
                         return (
                             error_json(StatusCode::GATEWAY_TIMEOUT, "endpoint timeout exceeded"),
@@ -2108,28 +2082,7 @@ async fn dispatch_request<'a>(
                     .await
                 {
                     Ok(hdrs) => (hdrs, None),
-                    Err(AuthError::Unauthorized(reason)) => {
-                        state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
-                        return (error_json(StatusCode::UNAUTHORIZED, reason), matched_ep);
-                    }
-                    Err(AuthError::Forbidden {
-                        message,
-                        www_authenticate,
-                    }) => {
-                        state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
-                        let mut resp = error_json(StatusCode::FORBIDDEN, message);
-                        if let Some(hdr) = www_authenticate {
-                            resp.headers_mut().insert(WWW_AUTHENTICATE, hdr);
-                        }
-                        return (resp, matched_ep);
-                    }
-                    Err(AuthError::ServiceUnavailable(reason)) => {
-                        state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
-                        return (
-                            error_json(StatusCode::SERVICE_UNAVAILABLE, reason),
-                            matched_ep,
-                        );
-                    }
+                    Err(err) => return (auth_error_response(&state.metrics, err), matched_ep),
                 }
             };
 
@@ -2388,26 +2341,13 @@ async fn dispatch_request<'a>(
             } else if mirror_target.is_some()
                 && (max_body <= MAX_MIRROR_BODY_BYTES || parsed_content_length.is_some())
             {
-                let req_body = match tokio::time::timeout_at(
-                    endpoint_deadline,
-                    read_incoming_body(incoming_body, max_body),
-                )
-                .await
-                {
-                    Ok(Ok(b)) => b,
-                    Ok(Err(status)) => {
-                        return (
-                            error_json(status, "request body too large or unreadable"),
-                            matched_ep,
-                        );
-                    }
-                    Err(_) => {
-                        return (
-                            error_json(StatusCode::REQUEST_TIMEOUT, "request body read timed out"),
-                            matched_ep,
-                        );
-                    }
-                };
+                let req_body =
+                    match read_incoming_body_bounded(incoming_body, max_body, endpoint_deadline)
+                        .await
+                    {
+                        Ok(b) => b,
+                        Err(resp) => return (resp, matched_ep),
+                    };
                 if req_body.len() <= MAX_MIRROR_BODY_BYTES {
                     mirror_body = Some(req_body.clone());
                 }
@@ -2420,25 +2360,9 @@ async fn dispatch_request<'a>(
             let req_body = if client_upgrade.is_some() || incoming_body.is_end_stream() {
                 Bytes::new()
             } else {
-                match tokio::time::timeout_at(
-                    endpoint_deadline,
-                    read_incoming_body(incoming_body, max_body),
-                )
-                .await
-                {
-                    Ok(Ok(b)) => b,
-                    Ok(Err(status)) => {
-                        return (
-                            error_json(status, "request body too large or unreadable"),
-                            matched_ep,
-                        );
-                    }
-                    Err(_) => {
-                        return (
-                            error_json(StatusCode::REQUEST_TIMEOUT, "request body read timed out"),
-                            matched_ep,
-                        );
-                    }
+                match read_incoming_body_bounded(incoming_body, max_body, endpoint_deadline).await {
+                    Ok(b) => b,
+                    Err(resp) => return (resp, matched_ep),
                 }
             };
             if mirror_target.is_some() && req_body.len() <= MAX_MIRROR_BODY_BYTES {
@@ -2504,16 +2428,8 @@ async fn dispatch_request<'a>(
     let exec_result = tokio::time::timeout_at(outer_safety_deadline, async {
         match prepared_body {
             PreparedReqBody::Passthrough(req_body) => {
-                let backend0 = &endpoint.backends[0];
                 let upstream_client =
-                    backend0
-                        .client
-                        .as_deref()
-                        .unwrap_or(if backend0.http2_only {
-                            &state.h2_client
-                        } else {
-                            &state.client
-                        });
+                    endpoint.backends[0].select_client(&state.client, &state.h2_client);
                 let res = execute_passthrough(
                     upstream_client,
                     &state.metrics,
@@ -2649,34 +2565,21 @@ async fn dispatch_request<'a>(
 
             // Store uncompressed response in cache only when status is 2xx and neither upstream
             // nor endpoint response headers forbid caching (Set-Cookie, Cache-Control: no-store/private).
-            let mut stored_entry = None;
-            if let (Some(cache), Some(key)) = (&endpoint.cache, cache_key) {
-                if status.is_success()
-                    && upstream_cacheable
-                    && is_response_cacheable_for_endpoint(
-                        &headers,
-                        endpoint,
-                        req_id_header,
-                        &parts.headers,
-                    )
-                {
-                    if let Some(cluster_cache) = &endpoint.cluster_cache {
-                        stored_entry =
-                            cache.insert(key.clone(), status, headers.clone(), body.clone());
-                        if let Some(entry) = &stored_entry {
-                            cluster_cache.put_detached(&key, entry);
-                        }
-                    } else {
-                        stored_entry = cache.insert(key, status, headers.clone(), body.clone());
-                    }
-                }
-            }
+            let stored_entry = match (&endpoint.cache, cache_key) {
+                (Some(cache), Some(key)) => try_store_cache_entry(
+                    endpoint,
+                    cache,
+                    key,
+                    status,
+                    CachePayload::Borrowed(&headers, &body),
+                    upstream_cacheable,
+                    req_id_header,
+                    &parts.headers,
+                ),
+                _ => None,
+            };
             if let Some(leader) = coalesce_leader.take() {
-                if let Some(entry) = stored_entry {
-                    leader.complete_cached(entry);
-                } else {
-                    leader.complete_uncacheable();
-                }
+                complete_coalesce_leader(*leader, stored_entry);
             }
 
             if is_cacheable {
@@ -2693,18 +2596,10 @@ async fn dispatch_request<'a>(
                 body,
             )
             .await;
-            let resp_body = if is_head {
-                if !out_bytes.is_empty() || !headers.contains_key(CONTENT_LENGTH) {
-                    headers.insert(CONTENT_LENGTH, HeaderValue::from(out_bytes.len()));
-                }
-                full_body(Bytes::new())
-            } else {
-                full_body(out_bytes)
-            };
-            let mut resp = Response::new(resp_body);
-            *resp.status_mut() = status;
-            *resp.headers_mut() = headers;
-            (resp, matched_ep)
+            (
+                finalize_buffered_response(status, headers, out_bytes, is_head),
+                matched_ep,
+            )
         }
     }
 }
@@ -2971,16 +2866,7 @@ fn spawn_swr_background_refresh(
         let refresh_fut = tokio::time::timeout_at(outer_deadline, async {
             match endpoint.output_encoding {
                 OutputEncoding::NoOp => {
-                    let backend0 = &endpoint.backends[0];
-                    let upstream_client =
-                        backend0
-                            .client
-                            .as_deref()
-                            .unwrap_or(if backend0.http2_only {
-                                &h2_client
-                            } else {
-                                &client
-                            });
+                    let upstream_client = endpoint.backends[0].select_client(&client, &h2_client);
                     let res = execute_passthrough(
                         upstream_client,
                         &metrics,
@@ -3062,28 +2948,18 @@ fn spawn_swr_background_refresh(
 
         if let Ok(Some((status, mut headers, body, upstream_cacheable))) = result {
             endpoint.apply_response_headers(&mut headers);
-            if status.is_success()
-                && upstream_cacheable
-                && is_response_cacheable_for_endpoint(
-                    &headers,
-                    &endpoint,
-                    &req_id_header,
-                    &req_headers,
-                )
-            {
-                if let Some(cluster_cache) = &endpoint.cluster_cache {
-                    if let Some(entry) = cache.insert(cache_key.clone(), status, headers, body) {
-                        cluster_cache.put_detached(&cache_key, &entry);
-                        leader.complete_cached(entry);
-                        return;
-                    }
-                } else if let Some(entry) = cache.insert(cache_key, status, headers, body) {
-                    leader.complete_cached(entry);
-                    return;
-                }
-            }
-            // Non-cacheable response: keep existing stale entry intact and release singleflight slot.
-            leader.complete_uncacheable();
+            let stored = try_store_cache_entry(
+                &endpoint,
+                &cache,
+                cache_key,
+                status,
+                CachePayload::Owned(headers, body),
+                upstream_cacheable,
+                &req_id_header,
+                &req_headers,
+            );
+            // Non-cacheable response keeps any existing stale entry intact and releases singleflight slot.
+            complete_coalesce_leader(leader, stored);
         } else {
             // Upstream failure or timeout: keep existing stale entry intact until stale_until ends.
             drop(leader);
@@ -3112,17 +2988,12 @@ async fn build_cached_response(
     );
 
     let out_bytes = if let Some(comp) = endpoint.compression.as_ref() {
-        if comp.should_compress(cached.body.len(), &resp_headers) {
-            ensure_vary_accept_encoding(&mut resp_headers);
-            if let Some(enc) = comp.negotiate(req_headers) {
-                if let Some(compressed) = cached.get_or_compress_async(comp, enc).await {
-                    resp_headers.insert(CONTENT_ENCODING, enc.header_value());
-                    resp_headers.remove(CONTENT_LENGTH);
-                    weaken_strong_etag(&mut resp_headers);
-                    compressed
-                } else {
-                    cached.body.clone()
-                }
+        if let Some(enc) =
+            comp.prepare_compression(cached.body.len(), req_headers, &mut resp_headers)
+        {
+            if let Some(compressed) = cached.get_or_compress_async(comp, enc).await {
+                CompiledCompression::apply_compressed_headers(&mut resp_headers, enc);
+                compressed
             } else {
                 cached.body.clone()
             }
@@ -3133,18 +3004,7 @@ async fn build_cached_response(
         cached.body.clone()
     };
 
-    let resp_body = if is_head {
-        if !out_bytes.is_empty() || !resp_headers.contains_key(CONTENT_LENGTH) {
-            resp_headers.insert(CONTENT_LENGTH, HeaderValue::from(out_bytes.len()));
-        }
-        full_body(Bytes::new())
-    } else {
-        full_body(out_bytes)
-    };
-    let mut resp = Response::new(resp_body);
-    *resp.status_mut() = cached.status;
-    *resp.headers_mut() = resp_headers;
-    resp
+    finalize_buffered_response(cached.status, resp_headers, out_bytes, is_head)
 }
 
 async fn build_l2_response(
@@ -3167,18 +3027,7 @@ async fn build_l2_response(
         body,
     )
     .await;
-    let resp_body = if is_head {
-        if !out_bytes.is_empty() || !resp_headers.contains_key(CONTENT_LENGTH) {
-            resp_headers.insert(CONTENT_LENGTH, HeaderValue::from(out_bytes.len()));
-        }
-        full_body(Bytes::new())
-    } else {
-        full_body(out_bytes)
-    };
-    let mut resp = Response::new(resp_body);
-    *resp.status_mut() = status;
-    *resp.headers_mut() = resp_headers;
-    resp
+    finalize_buffered_response(status, resp_headers, out_bytes, is_head)
 }
 
 #[inline]
@@ -3197,51 +3046,14 @@ async fn maybe_compress_async(
     }
 }
 
-async fn read_incoming_body(mut body: Incoming, max_bytes: usize) -> Result<Bytes, StatusCode> {
-    let mut first: Option<Bytes> = None;
-    let mut collected: Option<Vec<u8>> = None;
-
-    while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|_| StatusCode::BAD_REQUEST)?;
-        let Ok(data) = frame.into_data() else {
-            continue;
-        };
-        if data.is_empty() {
-            continue;
-        }
-        if let Some(buf) = &mut collected {
-            if buf.len() + data.len() > max_bytes {
-                return Err(StatusCode::PAYLOAD_TOO_LARGE);
-            }
-            buf.extend_from_slice(&data);
-        } else if let Some(prev) = first.take() {
-            if prev.len() + data.len() > max_bytes {
-                return Err(StatusCode::PAYLOAD_TOO_LARGE);
-            }
-            // Cap pre-allocation from untrusted Content-Length hints to prevent memory amplification DoS.
-            const MAX_BODY_PREALLOC_BYTES: usize = 64 * 1024;
-            let hint_cap = (body.size_hint().lower() as usize)
-                .min(max_bytes)
-                .min(MAX_BODY_PREALLOC_BYTES);
-            let mut buf = Vec::with_capacity((prev.len() + data.len()).max(hint_cap));
-            buf.extend_from_slice(&prev);
-            buf.extend_from_slice(&data);
-            collected = Some(buf);
-        } else {
-            if data.len() > max_bytes {
-                return Err(StatusCode::PAYLOAD_TOO_LARGE);
-            }
-            first = Some(data);
-        }
-    }
-
-    if let Some(buf) = collected {
-        Ok(Bytes::from(buf))
-    } else if let Some(single) = first {
-        Ok(single)
-    } else {
-        Ok(Bytes::new())
-    }
+async fn read_incoming_body(body: Incoming, max_bytes: usize) -> Result<Bytes, StatusCode> {
+    upstream::read_limited_body_mapped(
+        body,
+        max_bytes,
+        || StatusCode::PAYLOAD_TOO_LARGE,
+        |_| StatusCode::BAD_REQUEST,
+    )
+    .await
 }
 
 #[inline]
@@ -3328,81 +3140,30 @@ fn spawn_mirror_request(
     *upstream_req.method_mut() = method;
     *upstream_req.uri_mut() = target_uri;
 
-    let out_hdrs = upstream_req.headers_mut();
-    if !endpoint.input_headers.is_none() {
-        let conn_nominated = parse_connection_headers(req_headers);
-        for (name, value) in req_headers {
-            let lower = name.as_str();
-            if !is_hop_by_hop_header(lower)
-                && !is_forwarding_header(lower)
-                && !conn_nominated.iter().any(|h| h == name)
-                && endpoint.input_headers.allows(name)
-                && !backend.removes_request_header(name)
-            {
-                out_hdrs.append(name.clone(), value.clone());
-            }
-        }
-    }
-    if has_body && !backend.removes_request_header(&CONTENT_TYPE) {
-        if let Some(ct) = req_headers.get(CONTENT_TYPE) {
-            out_hdrs.insert(CONTENT_TYPE, ct.clone());
-        }
-    }
-    // RFC 9113 §8.2.2 / gRPC: preserve `TE: trailers` when every TE value is "trailers"
-    if (backend.http2_only || endpoint.input_headers.allows(&TE))
-        && !backend.removes_request_header(&TE)
-        && req_headers.contains_key(TE)
-    {
-        let only_trailers = req_headers.get_all(TE).iter().all(|v| {
-            v.to_str()
-                .is_ok_and(|s| s.trim().eq_ignore_ascii_case("trailers"))
-        });
-        if only_trailers {
-            out_hdrs.insert(TE, HeaderValue::from_static("trailers"));
-        }
-    }
-    // Always strip every configured JWT/introspection claim header before inserting verified values
-    if !out_hdrs.is_empty() {
-        for hdr_name in endpoint.claim_header_names() {
-            out_hdrs.remove(hdr_name);
-        }
-    }
-    for (k, v) in forwarding_headers {
-        out_hdrs.insert(k.clone(), v.clone());
-    }
-    for (k, v) in propagated_headers {
-        out_hdrs.insert(k.clone(), v.clone());
-    }
-    for (k, v) in &backend.extra_headers {
-        out_hdrs.insert(k.clone(), v.clone());
-    }
-    for (k, v) in &backend.add_headers {
-        out_hdrs.append(k.clone(), v.clone());
-    }
-    match &backend.host_override {
-        HostOverride::Fixed(hv) => {
-            out_hdrs.insert(HOST, hv.clone());
-        }
-        HostOverride::Preserve => {
-            if let Some(hv) = req_headers.get(HOST) {
-                out_hdrs.insert(HOST, hv.clone());
-            } else if let Some(auth) = req_authority {
-                if let Ok(hv) = HeaderValue::from_str(auth.as_str()) {
-                    out_hdrs.insert(HOST, hv);
-                }
-            }
-        }
-        HostOverride::Default => {}
-    }
+    let conn_nominated = if !endpoint.input_headers.is_none() {
+        parse_connection_headers(req_headers)
+    } else {
+        SmallVec::new()
+    };
+    let header_ctx = UpstreamHeaderCtx {
+        endpoint,
+        backend,
+        req_headers,
+        req_authority,
+        conn_nominated: &conn_nominated,
+        forwarding_headers,
+        propagated_headers,
+        claim_headers: endpoint.claim_header_names(),
+        is_ws: false,
+        has_body,
+    };
+    upstream::populate_upstream_headers::<false, false, true>(
+        upstream_req.headers_mut(),
+        &header_ctx,
+    );
 
     let client = backend
-        .client
-        .as_deref()
-        .unwrap_or(if backend.http2_only {
-            &state.h2_client
-        } else {
-            &state.client
-        })
+        .select_client(&state.client, &state.h2_client)
         .clone();
     let timeout = backend.timeout;
     let mirror_backend = Arc::clone(&mirror.backend);

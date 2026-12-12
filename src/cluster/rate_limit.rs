@@ -1,12 +1,12 @@
-use crate::cluster::{id_hash, ClusterHandle, GcraReply, GcraRequest, RedisStore};
+use crate::cluster::{ClusterHandle, GcraReply, GcraRequest, RedisStore};
 use crate::config::{ClusterRateLimitMode, RateLimitConfig, RateLimitStrategy};
 use crate::metrics::Metrics;
 use crate::middleware::rate_limit::{
-    effective_burst, IdentityBucketKey, IpBucketKey, RateLimitDecision, RateLimiter,
+    effective_burst, IdentityBucketKey, RateLimitDecision, RateLimiter,
 };
 use http::header::HeaderMap;
 use parking_lot::Mutex;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::IpAddr;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -47,8 +47,9 @@ pub fn scope_id_with_hosts(
         .map(|h| h.trim().to_ascii_lowercase())
         .unwrap_or_default();
     let claim_norm = cfg.claim.as_deref().map(str::trim).unwrap_or("");
-    if hosts.is_empty() {
-        id_hash(&[
+    crate::cluster::id_hash_with_hosts(
+        hosts,
+        &[
             method.as_bytes(),
             path_part.as_bytes(),
             &rate_bits,
@@ -56,24 +57,8 @@ pub fn scope_id_with_hosts(
             strategy_bytes,
             header_norm.as_bytes(),
             claim_norm.as_bytes(),
-        ])
-    } else {
-        let host_count_bytes = (hosts.len() as u64).to_be_bytes();
-        let mut parts: Vec<&[u8]> = Vec::with_capacity(9 + hosts.len());
-        parts.push(b"hosts");
-        parts.push(&host_count_bytes);
-        for h in hosts {
-            parts.push(h.as_bytes());
-        }
-        parts.push(method.as_bytes());
-        parts.push(path_part.as_bytes());
-        parts.push(&rate_bits);
-        parts.push(&burst_bytes);
-        parts.push(strategy_bytes);
-        parts.push(header_norm.as_bytes());
-        parts.push(claim_norm.as_bytes());
-        id_hash(&parts)
-    }
+        ],
+    )
 }
 
 /// Redis-backed distributed rate limiter wrapping a local `RateLimiter` for fallback.
@@ -171,13 +156,7 @@ impl ClusterRateLimiter {
     }
 
     fn key_for_ip(&self, client_ip: IpAddr) -> String {
-        let suffix = match IpBucketKey::from_ip(client_ip) {
-            IpBucketKey::V4(v4) => format!(":{v4}"),
-            IpBucketKey::V6Prefix(prefix) => {
-                format!(":{}/64", Ipv6Addr::from(u128::from(prefix) << 64))
-            }
-        };
-        self.store.key("rl", &self.scope_id, &suffix)
+        self.key_for_identity(IdentityBucketKey::from_ip(client_ip))
     }
 
     fn key_for_identity(&self, key: IdentityBucketKey) -> String {
@@ -300,6 +279,24 @@ impl ClusterRateLimiter {
             .allowed
     }
 
+    async fn check_exact_key(
+        &self,
+        key: &str,
+        fallback: impl FnOnce() -> RateLimitDecision,
+    ) -> RateLimitDecision {
+        match self
+            .store
+            .gcra(key, self.interval, self.tolerance, 1, false)
+            .await
+        {
+            Ok(reply) => self.decision_from_reply(reply),
+            Err(_) => {
+                self.metrics.inc_cluster_fallback("rate_limit");
+                fallback()
+            }
+        }
+    }
+
     /// Execute exact-mode Redis GCRA check for pre-auth strategies (`global`, `ip`, `header`).
     pub async fn check_exact_pre_auth(
         &self,
@@ -310,7 +307,6 @@ impl ClusterRateLimiter {
             self.metrics.inc_cluster_fallback("rate_limit");
             return self.local.check_pre_auth(client_ip, headers);
         }
-
         let dyn_key;
         let key: &str = match self.strategy {
             RateLimitStrategy::Global => &self.global_key,
@@ -324,18 +320,8 @@ impl ClusterRateLimiter {
                 &dyn_key
             }
         };
-
-        match self
-            .store
-            .gcra(key, self.interval, self.tolerance, 1, false)
+        self.check_exact_key(key, || self.local.check_pre_auth(client_ip, headers))
             .await
-        {
-            Ok(reply) => self.decision_from_reply(reply),
-            Err(_) => {
-                self.metrics.inc_cluster_fallback("rate_limit");
-                self.local.check_pre_auth(client_ip, headers)
-            }
-        }
     }
 
     /// Execute exact-mode Redis GCRA check for a resolved `IdentityBucketKey` (`api_key`, `jwt_claim`, or IP).
@@ -344,7 +330,6 @@ impl ClusterRateLimiter {
             self.metrics.inc_cluster_fallback("rate_limit");
             return self.local.check_with_identity(id_key);
         }
-
         let dyn_key;
         let key: &str = match self.strategy {
             RateLimitStrategy::Global => &self.global_key,
@@ -353,18 +338,8 @@ impl ClusterRateLimiter {
                 &dyn_key
             }
         };
-
-        match self
-            .store
-            .gcra(key, self.interval, self.tolerance, 1, false)
+        self.check_exact_key(key, || self.local.check_with_identity(id_key))
             .await
-        {
-            Ok(reply) => self.decision_from_reply(reply),
-            Err(_) => {
-                self.metrics.inc_cluster_fallback("rate_limit");
-                self.local.check_with_identity(id_key)
-            }
-        }
     }
 }
 
@@ -499,7 +474,7 @@ async fn settle_once(
 mod tests {
     use super::*;
     use crate::config::{ClusterConfig, ClusterRedisConfig};
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
     fn rl_cfg(per_second: f64, burst: Option<u32>, strategy: RateLimitStrategy) -> RateLimitConfig {
         RateLimitConfig {

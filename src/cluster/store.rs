@@ -10,7 +10,7 @@ use std::fmt;
 use std::future::Future;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Once};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{info, warn};
@@ -19,8 +19,6 @@ const FAILURE_THRESHOLD: u32 = 3;
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 pub(crate) const MAX_IN_FLIGHT_DETACHED_WRITES: usize = 128;
-
-static INIT_CRYPTO: Once = Once::new();
 
 const GCRA_LUA: &str = r#"
 -- KEYS[1]=key ARGV: interval_us, tolerance_us, count, force(0|1), earliest_age_us(optional)
@@ -254,7 +252,7 @@ impl AvailabilityTracker {
     }
 }
 
-fn is_loopback_host(host: &str) -> bool {
+pub(crate) fn is_loopback_host(host: &str) -> bool {
     if host.eq_ignore_ascii_case("localhost") {
         return true;
     }
@@ -325,10 +323,7 @@ impl RedisStore {
         metrics: Arc<Metrics>,
     ) -> Result<Arc<Self>, ConfigError> {
         // Install the rustls ring CryptoProvider once before any Redis TLS use (e.g. rediss://.../#insecure).
-        INIT_CRYPTO.call_once(|| {
-            #[allow(deprecated)]
-            let _ = rustls::crypto::ring::default_provider().install_default();
-        });
+        crate::tls::ensure_crypto_provider();
 
         let conn_info = cfg.url.as_str().into_connection_info().map_err(|_| {
             ConfigError::Compile(format!(
@@ -730,6 +725,63 @@ impl RedisStore {
                 .await
         })
         .await
+    }
+
+    /// Fetch an L2 cache entry and its remaining PTTL, evaluating `make_key` only when Redis is
+    /// available and recording `component` fallback metrics when Redis is unavailable or errors out.
+    pub(crate) async fn get_l2_with_fallback(
+        &self,
+        make_key: impl FnOnce() -> String,
+        component: &'static str,
+    ) -> Option<(Bytes, Duration)> {
+        if !self.is_available() {
+            self.metrics.inc_cluster_fallback(component);
+            return None;
+        }
+        let key = make_key();
+        match self.get_with_pttl(&key).await {
+            Ok(Some(pair)) => Some(pair),
+            Ok(None) => None,
+            Err(_) => {
+                self.metrics.inc_cluster_fallback(component);
+                None
+            }
+        }
+    }
+
+    /// Fire-and-forget L2 cache write with availability gating, concurrency backpressure,
+    /// lazy key construction and value encoding, and fallback metric recording.
+    pub(crate) fn put_l2_detached(
+        self: &Arc<Self>,
+        make_key: impl FnOnce() -> String,
+        encode: impl FnOnce() -> Option<Bytes>,
+        ttl: Duration,
+        component: &'static str,
+    ) {
+        if ttl.is_zero() {
+            return;
+        }
+        if !self.is_available() {
+            self.metrics.inc_cluster_fallback(component);
+            return;
+        }
+        let Some(write_guard) = self.try_acquire_detached_write() else {
+            self.metrics.inc_cluster_fallback(component);
+            return;
+        };
+        let Some(encoded) = encode() else {
+            return;
+        };
+        let key = make_key();
+        let store = Arc::clone(self);
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let _write_guard = write_guard;
+                if store.set_px(&key, encoded, ttl).await.is_err() {
+                    store.metrics.inc_cluster_fallback(component);
+                }
+            });
+        }
     }
 
     /// Delete `key` from Redis (best-effort; succeeds whether or not the key existed).

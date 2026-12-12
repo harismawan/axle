@@ -1,3 +1,5 @@
+mod common;
+
 use arc_swap::ArcSwap;
 use axle::config::{interpolate_env, GatewayConfig, TlsConfig};
 use axle::proxy::GatewayState;
@@ -5,11 +7,10 @@ use axle::server::{build_tls_acceptor, reload_state_from_config, serve_with_list
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use bytes::Bytes;
+use common::{build_insecure_tls_connector, spawn_mock_server, start_gateway, TestCa};
 use http::header::{HeaderValue, CONTENT_ENCODING, CONTENT_TYPE};
 use http::{Request, Response, StatusCode};
 use http_body_util::Full;
-use hyper::body::Incoming;
-use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
@@ -18,70 +19,18 @@ use rsa::traits::PublicKeyParts;
 use rsa::PrivateKey;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
-/// Spawn a lightweight mock HTTP/1.1 upstream server and return its base URL (e.g. `http://127.0.0.1:xxxxx`).
-async fn spawn_mock_server<F, Fut>(handler: F) -> String
-where
-    F: Fn(Request<Incoming>) -> Fut + Send + Sync + 'static,
-    Fut: std::future::Future<Output = Response<Full<Bytes>>> + Send + 'static,
-{
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let handler = Arc::new(handler);
-
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            let h = Arc::clone(&handler);
-            tokio::spawn(async move {
-                let io = TokioIo::new(stream);
-                let svc = service_fn(move |req| {
-                    let h = Arc::clone(&h);
-                    async move { Ok::<_, std::convert::Infallible>(h(req).await) }
-                });
-                let _ = http1::Builder::new().serve_connection(io, svc).await;
-            });
-        }
-    });
-
-    format!("http://{addr}")
-}
-
 /// Start an Axle gateway on an ephemeral local port and return `(base_url, holder, shutdown_tx)`.
 async fn start_gateway_with_holder(
     yaml: &str,
 ) -> (String, Arc<ArcSwap<GatewayState>>, oneshot::Sender<()>) {
-    let cfg = GatewayConfig::from_yaml_str(yaml).expect("valid test config");
-    let state = GatewayState::from_config(&cfg).expect("gateway state");
-    let holder = Arc::new(ArcSwap::from_pointee(state));
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr: SocketAddr = listener.local_addr().unwrap();
-    let (tx, rx) = oneshot::channel::<()>();
-
-    let holder_clone = Arc::clone(&holder);
-    tokio::spawn(async move {
-        let _ = serve_with_listener(listener, holder_clone, None, async move {
-            let _ = rx.await;
-        })
-        .await;
-    });
-
-    (format!("http://{addr}"), holder, tx)
-}
-
-/// Start an Axle gateway on an ephemeral local port and return `(base_url, shutdown_tx)`.
-async fn start_gateway(yaml: &str) -> (String, oneshot::Sender<()>) {
-    let (url, _holder, tx) = start_gateway_with_holder(yaml).await;
-    (url, tx)
+    let (url, tx, holder) = common::start_gateway_with_holder(yaml).await;
+    (url, holder, tx)
 }
 
 #[tokio::test]
@@ -4843,39 +4792,19 @@ endpoints:
 #[tokio::test]
 async fn test_item4_upstream_tls_custom_ca_mtls_server_name_and_skip_verify() {
     use hyper_util::rt::TokioIo;
-    use rcgen::{
-        BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
-    };
     use tokio_rustls::TlsAcceptor;
 
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    // 1. Generate a private CA
-    let mut ca_params = CertificateParams::default();
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    let mut ca_dn = DistinguishedName::new();
-    ca_dn.push(DnType::CommonName, "Axle Test CA");
-    ca_params.distinguished_name = ca_dn;
-    let ca_key = KeyPair::generate().unwrap();
-    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
-    let ca_issuer = Issuer::from_params(&ca_params, &ca_key);
-
-    // 2. Generate a server cert signed by our CA with SAN = "upstream.internal" (NOT 127.0.0.1)
-    let mut srv_params = CertificateParams::new(vec!["upstream.internal".to_string()]).unwrap();
-    let mut srv_dn = DistinguishedName::new();
-    srv_dn.push(DnType::CommonName, "upstream.internal");
-    srv_params.distinguished_name = srv_dn;
-    let srv_key = KeyPair::generate().unwrap();
-    let srv_cert = srv_params.signed_by(&srv_key, &ca_issuer).unwrap();
-
-    // 3. Generate a client cert signed by our CA for mTLS
-    let mut cli_params = CertificateParams::new(vec!["axle-client".to_string()]).unwrap();
-    let mut cli_dn = DistinguishedName::new();
-    cli_dn.push(DnType::CommonName, "axle-client");
-    cli_params.distinguished_name = cli_dn;
-    let cli_key = KeyPair::generate().unwrap();
-    let cli_cert = cli_params.signed_by(&cli_key, &ca_issuer).unwrap();
+    // 1. Generate a private CA + server/client leaf certs
+    let ca = TestCa::generate("Axle Test CA");
+    let (srv_cert, srv_key) = ca.sign_leaf(
+        Some("upstream.internal"),
+        vec!["upstream.internal".to_string()],
+    );
+    let (cli_cert, cli_key) = ca.sign_leaf(Some("axle-client"), vec!["axle-client".to_string()]);
+    let ca_cert = ca.cert;
 
     // Write PEM files to temp dir
     let tmp_dir = std::env::temp_dir();
@@ -5844,27 +5773,15 @@ endpoints:
 #[tokio::test]
 async fn test_review_https_discovery_defaults_tls_server_name_to_dns() {
     use hyper_util::rt::TokioIo;
-    use rcgen::{
-        BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
-    };
     use tokio_rustls::TlsAcceptor;
 
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     // Generate CA + server cert whose SAN is ONLY "localhost" (NOT 127.0.0.1 or ::1!)
-    let mut ca_params = CertificateParams::default();
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    let mut ca_dn = DistinguishedName::new();
-    ca_dn.push(DnType::CommonName, "Axle Disc CA");
-    ca_params.distinguished_name = ca_dn;
-    let ca_key = KeyPair::generate().unwrap();
-    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
-    let ca_issuer = Issuer::from_params(&ca_params, &ca_key);
-
-    let srv_params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
-    let srv_key = KeyPair::generate().unwrap();
-    let srv_cert = srv_params.signed_by(&srv_key, &ca_issuer).unwrap();
+    let ca = TestCa::generate("Axle Disc CA");
+    let (srv_cert, srv_key) = ca.sign_leaf(None, vec!["localhost".to_string()]);
+    let ca_cert = ca.cert;
 
     let tmp_dir = std::env::temp_dir();
     let ca_path = tmp_dir.join(format!("axle_disc_https_ca_{}.pem", std::process::id()));
@@ -7254,9 +7171,6 @@ async fn test_listener_mtls_required_optional_san_header_stripping_and_sighup_ca
     use axle::server::{
         build_tls_acceptor, reload_state_from_config_with_tls, run_server_with_tls_holder,
     };
-    use rcgen::{
-        BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
-    };
 
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -7301,38 +7215,16 @@ async fn test_listener_mtls_required_optional_san_header_stripping_and_sighup_ca
     std::fs::write(&srv_cert_path, srv.cert.pem()).unwrap();
     std::fs::write(&srv_key_path, srv.signing_key.serialize_pem()).unwrap();
 
-    // Helper to build a CA + signed client cert
-    let make_ca = |cn: &str| {
-        let mut p = CertificateParams::default();
-        p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let mut dn = DistinguishedName::new();
-        dn.push(DnType::CommonName, cn);
-        p.distinguished_name = dn;
-        let key = KeyPair::generate().unwrap();
-        let cert = p.self_signed(&key).unwrap();
-        let issuer = Issuer::new(p, key);
-        (cert, issuer)
-    };
-    let sign_client = |cn: &str, sans: Vec<String>, ca_issuer: &Issuer<'static, KeyPair>| {
-        let mut p = CertificateParams::new(sans).unwrap();
-        let mut dn = DistinguishedName::new();
-        dn.push(DnType::CommonName, cn);
-        p.distinguished_name = dn;
-        let key = KeyPair::generate().unwrap();
-        let cert = p.signed_by(&key, ca_issuer).unwrap();
-        format!("{}\n{}", cert.pem(), key.serialize_pem())
-    };
-
-    let (ca1, ca1_issuer) = make_ca("Axle Client CA 1");
-    let (ca2, ca2_issuer) = make_ca("Axle Client CA 2");
+    let ca1 = TestCa::generate("Axle Client CA 1");
+    let ca2 = TestCa::generate("Axle Client CA 2");
     let ca1_path = tmp.join("ca1.pem");
     let ca2_path = tmp.join("ca2.pem");
-    std::fs::write(&ca1_path, ca1.pem()).unwrap();
-    std::fs::write(&ca2_path, ca2.pem()).unwrap();
+    std::fs::write(&ca1_path, ca1.cert.pem()).unwrap();
+    std::fs::write(&ca2_path, ca2.cert.pem()).unwrap();
 
-    let cli_a_pem = sign_client("svc-a", vec!["svc-a.internal".into()], &ca1_issuer);
-    let cli_b_pem = sign_client("svc-b", vec!["svc-b.internal".into()], &ca1_issuer);
-    let cli_ca2_pem = sign_client("svc-a", vec!["svc-a.internal".into()], &ca2_issuer);
+    let cli_a_pem = ca1.sign_leaf_pem_bundle("svc-a", vec!["svc-a.internal".into()]);
+    let cli_b_pem = ca1.sign_leaf_pem_bundle("svc-b", vec!["svc-b.internal".into()]);
+    let cli_ca2_pem = ca2.sign_leaf_pem_bundle("svc-a", vec!["svc-a.internal".into()]);
 
     let make_client = |identity_pem: Option<&str>| {
         let mut b = reqwest::Client::builder()
@@ -11141,7 +11033,6 @@ endpoints:
 #[tokio::test]
 async fn multi_cert_sni_tls_and_sighup_rotation() {
     use rustls::pki_types::ServerName;
-    use tokio_rustls::TlsConnector;
 
     let _ = rustls::crypto::ring::default_provider().install_default();
 
@@ -11233,49 +11124,7 @@ endpoints:
         .await;
     });
 
-    #[derive(Debug)]
-    struct NoVerify;
-    impl rustls::client::danger::ServerCertVerifier for NoVerify {
-        fn verify_server_cert(
-            &self,
-            _end_entity: &rustls::pki_types::CertificateDer<'_>,
-            _intermediates: &[rustls::pki_types::CertificateDer<'_>],
-            _server_name: &ServerName<'_>,
-            _ocsp: &[u8],
-            _now: rustls::pki_types::UnixTime,
-        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-            Ok(rustls::client::danger::ServerCertVerified::assertion())
-        }
-        fn verify_tls12_signature(
-            &self,
-            _message: &[u8],
-            _cert: &rustls::pki_types::CertificateDer<'_>,
-            _dss: &rustls::DigitallySignedStruct,
-        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-        }
-        fn verify_tls13_signature(
-            &self,
-            _message: &[u8],
-            _cert: &rustls::pki_types::CertificateDer<'_>,
-            _dss: &rustls::DigitallySignedStruct,
-        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-        }
-        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-            rustls::crypto::ring::default_provider()
-                .signature_verification_algorithms
-                .supported_schemes()
-        }
-    }
-
-    let client_cfg = Arc::new(
-        rustls::ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoVerify))
-            .with_no_client_auth(),
-    );
-    let connector = TlsConnector::from(client_cfg);
+    let connector = build_insecure_tls_connector();
 
     let fetch_leaf_der = |sni: &'static str| {
         let connector = connector.clone();
@@ -11675,8 +11524,6 @@ endpoints:
 #[allow(deprecated)]
 #[tokio::test]
 async fn proxy_protocol_v1_v2_plain_and_tls_fail_closed() {
-    use tokio_rustls::TlsConnector;
-
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let echo_url = spawn_mock_server(|req| async move {
@@ -11905,44 +11752,6 @@ endpoints:
     });
 
     {
-        #[derive(Debug)]
-        struct AcceptAnyCert;
-        impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
-            fn verify_server_cert(
-                &self,
-                _: &rustls::pki_types::CertificateDer<'_>,
-                _: &[rustls::pki_types::CertificateDer<'_>],
-                _: &rustls::pki_types::ServerName<'_>,
-                _: &[u8],
-                _: rustls::pki_types::UnixTime,
-            ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-                Ok(rustls::client::danger::ServerCertVerified::assertion())
-            }
-            fn verify_tls12_signature(
-                &self,
-                _: &[u8],
-                _: &rustls::pki_types::CertificateDer<'_>,
-                _: &rustls::DigitallySignedStruct,
-            ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
-            {
-                Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-            }
-            fn verify_tls13_signature(
-                &self,
-                _: &[u8],
-                _: &rustls::pki_types::CertificateDer<'_>,
-                _: &rustls::DigitallySignedStruct,
-            ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
-            {
-                Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-            }
-            fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-                rustls::crypto::ring::default_provider()
-                    .signature_verification_algorithms
-                    .supported_schemes()
-            }
-        }
-
         let mut tcp = TcpStream::connect(addr_t).await.unwrap();
         let mut v2 = Vec::new();
         v2.extend_from_slice(b"\r\n\r\n\0\r\nQUIT\n");
@@ -11955,13 +11764,7 @@ endpoints:
         v2.extend_from_slice(&443u16.to_be_bytes());
         tcp.write_all(&v2).await.unwrap();
 
-        let client_cfg = Arc::new(
-            rustls::ClientConfig::builder()
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
-                .with_no_client_auth(),
-        );
-        let mut tls = TlsConnector::from(client_cfg)
+        let mut tls = build_insecure_tls_connector()
             .connect(
                 rustls::pki_types::ServerName::try_from("app.local").unwrap(),
                 tcp,

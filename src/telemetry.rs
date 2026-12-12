@@ -93,8 +93,7 @@ impl HyperOtlpClient {
             ConfigError::Compile("OTLP HTTP exporter requires an active Tokio runtime".to_string())
         })?;
 
-        #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::tls::ensure_crypto_provider();
 
         let mut http = HttpConnector::new();
         http.enforce_http(false);

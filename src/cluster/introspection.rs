@@ -1,21 +1,10 @@
+use crate::cluster::ids::hex_encode;
 use crate::cluster::{id_hash, ClusterHandle, RedisStore};
-use crate::metrics::Metrics;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
-
-const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
-
-fn hex_encode_32(bytes: &[u8; 32]) -> String {
-    let mut out = String::with_capacity(64);
-    for &b in bytes {
-        out.push(HEX_LOWER[(b >> 4) as usize] as char);
-        out.push(HEX_LOWER[(b & 0x0f) as usize] as char);
-    }
-    out
-}
 
 #[derive(Serialize)]
 struct EncodedIntrospection<'a> {
@@ -66,7 +55,6 @@ fn decode_value(raw: &[u8]) -> Option<(bool, Arc<serde_json::Map<String, Value>>
 /// Keys are derived exclusively from SHA-256 token hashes; raw bearer tokens are never stored.
 pub struct ClusterIntrospectionCache {
     store: Arc<RedisStore>,
-    metrics: Arc<Metrics>,
     id: String,
 }
 
@@ -75,13 +63,12 @@ impl ClusterIntrospectionCache {
         let id = id_hash(&[url.as_bytes(), client_id.as_bytes()]);
         Arc::new(Self {
             store: Arc::clone(&handle.store),
-            metrics: Arc::clone(&handle.metrics),
             id,
         })
     }
 
     fn redis_key(&self, token_hash: &[u8; 32]) -> String {
-        let suffix = format!(":{}", hex_encode_32(token_hash));
+        let suffix = format!(":{}", hex_encode(token_hash));
         self.store.key("ic", &self.id, &suffix)
     }
 
@@ -93,19 +80,10 @@ impl ClusterIntrospectionCache {
         &self,
         token_hash: &[u8; 32],
     ) -> Option<(bool, Arc<serde_json::Map<String, Value>>, Duration)> {
-        if !self.store.is_available() {
-            self.metrics.inc_cluster_fallback("introspection");
-            return None;
-        }
-        let redis_key = self.redis_key(token_hash);
-        let (raw, remaining_ttl) = match self.store.get_with_pttl(&redis_key).await {
-            Ok(Some(pair)) => pair,
-            Ok(None) => return None,
-            Err(_) => {
-                self.metrics.inc_cluster_fallback("introspection");
-                return None;
-            }
-        };
+        let (raw, remaining_ttl) = self
+            .store
+            .get_l2_with_fallback(|| self.redis_key(token_hash), "introspection")
+            .await?;
         let (active, claims) = decode_value(&raw)?;
         Some((active, claims, remaining_ttl))
     }
@@ -119,32 +97,12 @@ impl ClusterIntrospectionCache {
         claims: Option<&serde_json::Map<String, Value>>,
         ttl: Duration,
     ) {
-        if ttl.is_zero() {
-            return;
-        }
-        if !self.store.is_available() {
-            self.metrics.inc_cluster_fallback("introspection");
-            return;
-        }
-        let Some(write_guard) = self.store.try_acquire_detached_write() else {
-            self.metrics.inc_cluster_fallback("introspection");
-            return;
-        };
-        let Some(encoded) = encode_value(active, claims) else {
-            return;
-        };
-        let store = Arc::clone(&self.store);
-        let metrics = Arc::clone(&self.metrics);
-        let redis_key = self.redis_key(token_hash);
-
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(async move {
-                let _write_guard = write_guard;
-                if store.set_px(&redis_key, encoded, ttl).await.is_err() {
-                    metrics.inc_cluster_fallback("introspection");
-                }
-            });
-        }
+        self.store.put_l2_detached(
+            || self.redis_key(token_hash),
+            || encode_value(active, claims),
+            ttl,
+            "introspection",
+        );
     }
 }
 
@@ -152,6 +110,7 @@ impl ClusterIntrospectionCache {
 mod tests {
     use super::*;
     use crate::config::{ClusterConfig, ClusterRedisConfig};
+    use crate::metrics::Metrics;
     use sha2::{Digest, Sha256};
 
     #[test]
@@ -172,10 +131,7 @@ mod tests {
 
         let key = cache.redis_key(&hash);
         let expected_id = id_hash(&[b"https://idp.example/introspect", b"gw"]);
-        assert_eq!(
-            key,
-            format!("p:ic:{{{expected_id}}}:{}", hex_encode_32(&hash))
-        );
+        assert_eq!(key, format!("p:ic:{{{expected_id}}}:{}", hex_encode(&hash)));
         assert!(!key.contains(raw_token));
     }
 

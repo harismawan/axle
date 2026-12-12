@@ -2,6 +2,7 @@ use crate::cluster::RedisStore;
 use crate::metrics::Metrics;
 use crate::middleware::circuit_breaker::CircuitBreaker;
 use crate::middleware::health::HostHealthPool;
+use arc_swap::ArcSwapOption;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use parking_lot::Mutex;
@@ -12,6 +13,123 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::debug;
+
+enum ClusterSinkTarget {
+    Bus(Weak<EventBus>),
+    #[cfg(test)]
+    Test(Arc<dyn Fn(ClusterEvent) + Send + Sync>),
+}
+
+struct ClusterSinkInner {
+    id: String,
+    target: ClusterSinkTarget,
+}
+
+/// Lock-free optional cluster event sink shared by `CircuitBreaker` and `HostHealthPool`.
+/// Uses a `Weak<EventBus>` so carried-over middleware never pins an old `ClusterHandle` across reloads.
+pub(crate) struct ClusterEventSink(ArcSwapOption<ClusterSinkInner>);
+
+impl ClusterEventSink {
+    #[inline]
+    pub(crate) fn empty() -> Self {
+        Self(ArcSwapOption::empty())
+    }
+
+    pub(crate) fn attach(&self, id: String, bus: &Arc<EventBus>) {
+        self.0.store(Some(Arc::new(ClusterSinkInner {
+            id,
+            target: ClusterSinkTarget::Bus(Arc::downgrade(bus)),
+        })));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attach_test(
+        &self,
+        id: String,
+        sink: impl Fn(ClusterEvent) + Send + Sync + 'static,
+    ) {
+        self.0.store(Some(Arc::new(ClusterSinkInner {
+            id,
+            target: ClusterSinkTarget::Test(Arc::new(sink)),
+        })));
+    }
+
+    pub(crate) fn detach(&self) {
+        self.0.store(None);
+    }
+
+    #[inline]
+    pub(crate) fn is_attached(&self) -> bool {
+        self.0.load().is_some()
+    }
+
+    #[inline]
+    pub(crate) fn emit_with(&self, build: impl FnOnce(String) -> ClusterEvent) {
+        let guard = self.0.load();
+        let Some(sink) = guard.as_deref() else {
+            return;
+        };
+        match &sink.target {
+            ClusterSinkTarget::Bus(weak) => {
+                if let Some(bus) = weak.upgrade() {
+                    bus.emit(build(sink.id.clone()));
+                }
+            }
+            #[cfg(test)]
+            ClusterSinkTarget::Test(f) => f(build(sink.id.clone())),
+        }
+    }
+}
+
+struct WeakRegistry<T> {
+    inner: Mutex<HashMap<String, Weak<T>>>,
+}
+
+impl<T> WeakRegistry<T> {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Insert `weak` under `id`, pruning dead entries; returns `true` if the exact same
+    /// pointer was already registered under `id`.
+    fn insert(&self, id: String, weak: Weak<T>) -> bool {
+        let mut map = self.inner.lock();
+        map.retain(|_, w| w.strong_count() > 0);
+        let same = map.get(&id).is_some_and(|prev| prev.ptr_eq(&weak));
+        map.insert(id, weak);
+        same
+    }
+
+    fn live_count(&self) -> usize {
+        self.inner
+            .lock()
+            .values()
+            .filter(|w| w.strong_count() > 0)
+            .count()
+    }
+
+    fn lookup(&self, id: &str) -> Option<Arc<T>> {
+        let mut map = self.inner.lock();
+        match map.get(id) {
+            Some(w) => match w.upgrade() {
+                Some(v) => Some(v),
+                None => {
+                    map.remove(id);
+                    None
+                }
+            },
+            None => None,
+        }
+    }
+
+    fn snapshot_live(&self) -> Vec<(String, Weak<T>)> {
+        let mut map = self.inner.lock();
+        map.retain(|_, w| w.strong_count() > 0);
+        map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+}
 
 const EVENT_CHANNEL_CAPACITY: usize = 1024;
 const DECODE_LOG_INTERVAL: Duration = Duration::from_secs(10);
@@ -70,8 +188,8 @@ pub struct EventBus {
     tx: mpsc::Sender<ClusterEvent>,
     store: Arc<RedisStore>,
     metrics: Arc<Metrics>,
-    breakers: Mutex<HashMap<String, Weak<CircuitBreaker>>>,
-    pools: Mutex<HashMap<String, Weak<HostHealthPool>>>,
+    breakers: WeakRegistry<CircuitBreaker>,
+    pools: WeakRegistry<HostHealthPool>,
 }
 
 impl EventBus {
@@ -84,8 +202,8 @@ impl EventBus {
             tx,
             store,
             metrics,
-            breakers: Mutex::new(HashMap::new()),
-            pools: Mutex::new(HashMap::new()),
+            breakers: WeakRegistry::new(),
+            pools: WeakRegistry::new(),
         });
         (bus, rx)
     }
@@ -106,13 +224,7 @@ impl EventBus {
     /// on reload) and spawn a one-shot task to inherit any currently open marker from Redis.
     pub fn register_breaker(&self, id: String, cb: &Arc<CircuitBreaker>) {
         let weak = Arc::downgrade(cb);
-        let already_registered = {
-            let mut map = self.breakers.lock();
-            map.retain(|_, w| w.strong_count() > 0);
-            let same = map.get(&id).is_some_and(|prev| prev.ptr_eq(&weak));
-            map.insert(id.clone(), weak.clone());
-            same
-        };
+        let already_registered = self.breakers.insert(id.clone(), weak.clone());
 
         if !already_registered && tokio::runtime::Handle::try_current().is_ok() {
             let store = Arc::clone(&self.store);
@@ -132,20 +244,13 @@ impl EventBus {
     /// Register a host health pool under `id` using a `Weak` reference (replacing any prior entry
     /// on reload).
     pub fn register_pool(&self, id: String, pool: &Arc<HostHealthPool>) {
-        let weak = Arc::downgrade(pool);
-        let mut map = self.pools.lock();
-        map.retain(|_, w| w.strong_count() > 0);
-        map.insert(id, weak);
+        self.pools.insert(id, Arc::downgrade(pool));
     }
 
     /// Re-sync PTTL open markers for all currently live registered circuit breakers
     /// (invoked after every Pub/Sub reconnect so missed `CbOpen` events are recovered).
     pub(crate) async fn resync_breakers(&self) {
-        let snapshot: Vec<(String, Weak<CircuitBreaker>)> = {
-            let mut map = self.breakers.lock();
-            map.retain(|_, w| w.strong_count() > 0);
-            map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-        };
+        let snapshot = self.breakers.snapshot_live();
         for (id, weak) in snapshot {
             let Some(breaker) = weak.upgrade() else {
                 continue;
@@ -161,70 +266,34 @@ impl EventBus {
 
     /// Number of currently live circuit breakers registered on this bus.
     pub fn registered_breaker_count(&self) -> usize {
-        self.breakers
-            .lock()
-            .values()
-            .filter(|w| w.strong_count() > 0)
-            .count()
+        self.breakers.live_count()
     }
 
     /// Number of currently live host health pools registered on this bus.
     pub fn registered_pool_count(&self) -> usize {
-        self.pools
-            .lock()
-            .values()
-            .filter(|w| w.strong_count() > 0)
-            .count()
-    }
-
-    fn lookup_breaker(&self, id: &str) -> Option<Arc<CircuitBreaker>> {
-        let mut map = self.breakers.lock();
-        match map.get(id) {
-            Some(w) => match w.upgrade() {
-                Some(cb) => Some(cb),
-                None => {
-                    map.remove(id);
-                    None
-                }
-            },
-            None => None,
-        }
-    }
-
-    fn lookup_pool(&self, id: &str) -> Option<Arc<HostHealthPool>> {
-        let mut map = self.pools.lock();
-        match map.get(id) {
-            Some(w) => match w.upgrade() {
-                Some(pool) => Some(pool),
-                None => {
-                    map.remove(id);
-                    None
-                }
-            },
-            None => None,
-        }
+        self.pools.live_count()
     }
 
     pub(crate) fn dispatch(&self, ev: ClusterEvent) {
         match ev {
             ClusterEvent::CbOpen { id, timeout_ms } => {
-                if let Some(cb) = self.lookup_breaker(&id) {
+                if let Some(cb) = self.breakers.lookup(&id) {
                     cb.force_open_for(Duration::from_millis(timeout_ms));
                 }
             }
             ClusterEvent::CbClose { id } => {
-                if let Some(cb) = self.lookup_breaker(&id) {
+                if let Some(cb) = self.breakers.lookup(&id) {
                     cb.force_close_if_open();
                 }
             }
             ClusterEvent::HostEject { id, host, for_ms }
             | ClusterEvent::HostDown { id, host, for_ms } => {
-                if let Some(pool) = self.lookup_pool(&id) {
+                if let Some(pool) = self.pools.lookup(&id) {
                     let _ = pool.apply_remote_ejection(&host, Duration::from_millis(for_ms));
                 }
             }
             ClusterEvent::HostUp { id, host } => {
-                if let Some(pool) = self.lookup_pool(&id) {
+                if let Some(pool) = self.pools.lookup(&id) {
                     pool.clear_remote_ejection(&host);
                 }
             }

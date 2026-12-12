@@ -327,6 +327,30 @@ impl AtomicGcraBucket {
     }
 }
 
+#[inline]
+fn should_retain_bucket(
+    v: &AtomicIpBucket,
+    batched_active: &AtomicBool,
+    now_ms: u64,
+    stale_ms: u64,
+) -> bool {
+    if !batched_active.load(Ordering::Acquire) {
+        if v.has_batch_state.load(Ordering::Acquire) {
+            let mut b = v.batch.lock();
+            b.unreported = 0;
+            b.earliest_unreported = None;
+            b.in_dirty = false;
+            v.has_batch_state.store(false, Ordering::Release);
+        }
+        return is_bucket_fresh(now_ms, v.last_seen_ms.load(Ordering::Relaxed), stale_ms);
+    }
+    let pinned = v.has_batch_state.load(Ordering::Acquire) && {
+        let b = v.batch.lock();
+        b.unreported > 0 || b.in_dirty
+    };
+    pinned || is_bucket_fresh(now_ms, v.last_seen_ms.load(Ordering::Relaxed), stale_ms)
+}
+
 struct SweepGuard(Arc<AtomicBool>);
 
 impl Drop for SweepGuard {
@@ -479,59 +503,13 @@ impl<K: Eq + std::hash::Hash + Copy + Send + Sync + 'static> BoundedKeyTable<K> 
                                 coarse_last_seen,
                             );
                             buckets_bg.retain(|_, v| {
-                                if !batched_bg.load(Ordering::Acquire) {
-                                    if v.has_batch_state.load(Ordering::Acquire) {
-                                        let mut b = v.batch.lock();
-                                        b.unreported = 0;
-                                        b.earliest_unreported = None;
-                                        b.in_dirty = false;
-                                        v.has_batch_state.store(false, Ordering::Release);
-                                    }
-                                    return is_bucket_fresh(
-                                        sweep_now_ms,
-                                        v.last_seen_ms.load(Ordering::Relaxed),
-                                        stale_ms,
-                                    );
-                                }
-                                let pinned = v.has_batch_state.load(Ordering::Acquire) && {
-                                    let b = v.batch.lock();
-                                    b.unreported > 0 || b.in_dirty
-                                };
-                                pinned
-                                    || is_bucket_fresh(
-                                        sweep_now_ms,
-                                        v.last_seen_ms.load(Ordering::Relaxed),
-                                        stale_ms,
-                                    )
+                                should_retain_bucket(v, &batched_bg, sweep_now_ms, stale_ms)
                             });
                         });
                     } else {
                         let _guard = SweepGuard(Arc::clone(&self.sweeping));
                         self.buckets.retain(|_, v| {
-                            if !batched_active.load(Ordering::Acquire) {
-                                if v.has_batch_state.load(Ordering::Acquire) {
-                                    let mut b = v.batch.lock();
-                                    b.unreported = 0;
-                                    b.earliest_unreported = None;
-                                    b.in_dirty = false;
-                                    v.has_batch_state.store(false, Ordering::Release);
-                                }
-                                return is_bucket_fresh(
-                                    now_coarse_ms,
-                                    v.last_seen_ms.load(Ordering::Relaxed),
-                                    stale_ms,
-                                );
-                            }
-                            let pinned = v.has_batch_state.load(Ordering::Acquire) && {
-                                let b = v.batch.lock();
-                                b.unreported > 0 || b.in_dirty
-                            };
-                            pinned
-                                || is_bucket_fresh(
-                                    now_coarse_ms,
-                                    v.last_seen_ms.load(Ordering::Relaxed),
-                                    stale_ms,
-                                )
+                            should_retain_bucket(v, batched_active, now_coarse_ms, stale_ms)
                         });
                     }
                 } else {
@@ -543,30 +521,7 @@ impl<K: Eq + std::hash::Hash + Copy + Send + Sync + 'static> BoundedKeyTable<K> 
                         }
                         #[cfg(not(test))]
                         let _ = k;
-                        if !batched_active.load(Ordering::Acquire) {
-                            if v.has_batch_state.load(Ordering::Acquire) {
-                                let mut b = v.batch.lock();
-                                b.unreported = 0;
-                                b.earliest_unreported = None;
-                                b.in_dirty = false;
-                                v.has_batch_state.store(false, Ordering::Release);
-                            }
-                            return is_bucket_fresh(
-                                now_coarse_ms,
-                                v.last_seen_ms.load(Ordering::Relaxed),
-                                stale_ms,
-                            );
-                        }
-                        let pinned = v.has_batch_state.load(Ordering::Acquire) && {
-                            let b = v.batch.lock();
-                            b.unreported > 0 || b.in_dirty
-                        };
-                        pinned
-                            || is_bucket_fresh(
-                                now_coarse_ms,
-                                v.last_seen_ms.load(Ordering::Relaxed),
-                                stale_ms,
-                            )
+                        should_retain_bucket(v, batched_active, now_coarse_ms, stale_ms)
                     });
                 }
             }
@@ -1058,17 +1013,7 @@ impl RateLimiter {
                 &self.batched_active,
             ),
             RateLimiterInner::PerKey(pk) => {
-                let key = if pk.strategy == RateLimitStrategy::Header {
-                    pk.header
-                        .as_ref()
-                        .and_then(|hn| headers.get(hn))
-                        .map(|v| v.as_bytes().trim_ascii())
-                        .filter(|b| !b.is_empty())
-                        .map(IdentityBucketKey::from_identity_bytes)
-                        .unwrap_or_else(|| IdentityBucketKey::from_ip(client_ip))
-                } else {
-                    IdentityBucketKey::from_ip(client_ip)
-                };
+                let key = self.pre_auth_identity_key(client_ip, headers);
                 pk.table.check(key, now, count_batch, &self.batched_active)
             }
         }

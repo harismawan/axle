@@ -587,6 +587,23 @@ impl CompiledUrlTemplate {
         out
     }
 
+    #[inline]
+    fn render_segments<S: StrSink>(segs: &[TemplateSegment], params: &[(&str, &str)], out: &mut S) {
+        for seg in segs {
+            match seg {
+                TemplateSegment::Literal(lit) => out.push_str(lit),
+                TemplateSegment::Param { name, position } => {
+                    if let Some((_, val)) = params.iter().find(|(k, _)| *k == name.as_str()) {
+                        match position {
+                            ParamPosition::Path => append_encoded_path_param(out, val),
+                            ParamPosition::Query => append_encoded_query_param(out, val),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn render_path_and_query_into<S: StrSink>(
         &self,
         incoming_path: &str,
@@ -605,44 +622,10 @@ impl CompiledUrlTemplate {
             }
             Some(segs) => {
                 if self.strip_prefix.is_none() && self.add_prefix.is_none() {
-                    for seg in segs {
-                        match seg {
-                            TemplateSegment::Literal(lit) => out.push_str(lit),
-                            TemplateSegment::Param { name, position } => {
-                                if let Some((_, val)) =
-                                    params.iter().find(|(k, _)| *k == name.as_str())
-                                {
-                                    match position {
-                                        ParamPosition::Path => append_encoded_path_param(out, val),
-                                        ParamPosition::Query => {
-                                            append_encoded_query_param(out, val)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    Self::render_segments(segs, params, out);
                 } else {
                     let mut rendered_path = SmallStr::<256>::new();
-                    for seg in segs {
-                        match seg {
-                            TemplateSegment::Literal(lit) => rendered_path.push_str(lit),
-                            TemplateSegment::Param { name, position } => {
-                                if let Some((_, val)) =
-                                    params.iter().find(|(k, _)| *k == name.as_str())
-                                {
-                                    match position {
-                                        ParamPosition::Path => {
-                                            append_encoded_path_param(&mut rendered_path, val)
-                                        }
-                                        ParamPosition::Query => {
-                                            append_encoded_query_param(&mut rendered_path, val)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    Self::render_segments(segs, params, &mut rendered_path);
                     apply_path_prefix_rewrites(
                         rendered_path.as_str(),
                         self.strip_prefix.as_deref(),
@@ -949,6 +932,19 @@ pub enum ResolveUriError {
 pub type ResolvedTarget = (Uri, Option<Arc<HostSlot>>, Option<HostInFlightGuard>);
 
 impl CompiledBackend {
+    /// Select the effective HTTP client for this backend (per-backend custom TLS client,
+    /// otherwise prior-knowledge HTTP/2 or default HTTP/1.1+HTTP/2 client).
+    #[inline]
+    pub(crate) fn select_client<'a>(
+        &'a self,
+        h1: &'a UpstreamClient,
+        h2: &'a UpstreamClient,
+    ) -> &'a UpstreamClient {
+        self.client
+            .as_deref()
+            .unwrap_or(if self.http2_only { h2 } else { h1 })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn compile(
         cfg: &BackendConfig,
@@ -987,26 +983,17 @@ impl CompiledBackend {
 
         // Pre-merge global -> endpoint `request_headers` -> backend `extra_headers` (backend wins)
         let mut merged_req = merged_ep_req_headers.clone();
-        for (k, v) in &cfg.extra_headers {
-            let hn = HeaderName::from_bytes(k.as_bytes())
-                .map_err(|e| ConfigError::Compile(format!("invalid extra header '{k}': {e}")))?;
-            let hv = HeaderValue::from_str(v)
-                .map_err(|e| ConfigError::Compile(format!("invalid extra header value: {e}")))?;
-            merged_req.insert(hn, hv);
-        }
+        insert_header_map(&mut merged_req, &cfg.extra_headers, "extra header")?;
         let extra_headers: Vec<(HeaderName, HeaderValue)> = merged_req.into_iter().collect();
         let add_headers: Vec<(HeaderName, HeaderValue)> = ep_add_req_headers.to_vec();
 
         // Pre-merge global + endpoint + backend `remove_request_headers` (deduplicated)
         let mut remove_request_headers: Vec<HeaderName> = ep_remove_req_headers.to_vec();
-        for raw in &cfg.remove_request_headers {
-            let hn = HeaderName::from_bytes(raw.as_bytes()).map_err(|e| {
-                ConfigError::Compile(format!("invalid remove_request_headers entry '{raw}': {e}"))
-            })?;
-            if !remove_request_headers.contains(&hn) {
-                remove_request_headers.push(hn);
-            }
-        }
+        extend_unique_header_names(
+            &mut remove_request_headers,
+            &cfg.remove_request_headers,
+            "remove_request_headers",
+        )?;
 
         let target_path = cfg
             .target
@@ -1045,22 +1032,14 @@ impl CompiledBackend {
             }
         }
         if let Some(sp) = &cfg.strip_prefix {
-            if !sp.starts_with('/')
-                || sp.contains('?')
-                || sp.contains('#')
-                || sp.bytes().any(|b| b <= 0x20 || b == 0x7f)
-            {
+            if !super::validate::is_valid_path_prefix(sp) {
                 return Err(ConfigError::Compile(format!(
                     "invalid backend strip_prefix '{sp}'"
                 )));
             }
         }
         if let Some(ap) = &cfg.add_prefix {
-            if !ap.starts_with('/')
-                || ap.contains('?')
-                || ap.contains('#')
-                || ap.bytes().any(|b| b <= 0x20 || b == 0x7f)
-            {
+            if !super::validate::is_valid_path_prefix(ap) {
                 return Err(ConfigError::Compile(format!(
                     "invalid backend add_prefix '{ap}'"
                 )));
@@ -1111,29 +1090,21 @@ impl CompiledBackend {
 
         let client = if let Some(tls_cfg) = &effective_tls {
             let key = CustomTlsClientKey::new(server_cfg, tls_cfg, cfg.http2_only);
-            if let Some(existing) = next_state.custom_tls_clients.get(&key) {
-                Some(Arc::clone(existing))
-            } else if let Some(reused) = prev_state.and_then(|p| p.custom_tls_clients.get(&key)) {
-                next_state
-                    .custom_tls_clients
-                    .insert(key, Arc::clone(reused));
-                Some(Arc::clone(reused))
-            } else {
-                if prev_state.is_some() {
-                    resets.push(format!(
-                        "endpoint {ep_metrics_key} backend[{backend_idx}] upstream_tls_client"
-                    ));
-                }
-                let built = Arc::new(build_custom_upstream_client(
-                    server_cfg,
-                    tls_cfg,
-                    cfg.http2_only,
-                )?);
-                next_state
-                    .custom_tls_clients
-                    .insert(key, Arc::clone(&built));
-                Some(built)
-            }
+            let built = reuse_or_init_dedup(
+                key,
+                prev_state.map(|p| &p.custom_tls_clients),
+                &mut next_state.custom_tls_clients,
+                resets,
+                || format!("endpoint {ep_metrics_key} backend[{backend_idx}] upstream_tls_client"),
+                || {
+                    Ok(Arc::new(build_custom_upstream_client(
+                        server_cfg,
+                        tls_cfg,
+                        cfg.http2_only,
+                    )?))
+                },
+            )?;
+            Some(built)
         } else {
             None
         };
@@ -1156,18 +1127,15 @@ impl CompiledBackend {
         {
             let pool_id = (ep_id.clone(), backend_idx);
             let fp = HealthPoolFingerprint::from_backend(&hosts, &weights, cfg);
-            let reused = prev_state
-                .and_then(|p| p.health_pools.get(&pool_id))
-                .filter(|(prev_fp, _)| *prev_fp == fp)
-                .map(|(_, pool)| Arc::clone(pool));
-            let pool = match reused {
-                Some(pool) => pool,
-                None => {
-                    if prev_state.is_some() {
-                        resets.push(format!(
-                            "endpoint {ep_metrics_key} backend[{backend_idx}] health_pool"
-                        ));
-                    }
+            let pool = reuse_or_init_fingerprinted(
+                pool_id,
+                fp,
+                prev_state.map(|p| &p.health_pools),
+                prev_state.is_some(),
+                &mut next_state.health_pools,
+                resets,
+                || format!("endpoint {ep_metrics_key} backend[{backend_idx}] health_pool"),
+                || {
                     let slots: Vec<Arc<HostSlot>> = hosts
                         .iter()
                         .enumerate()
@@ -1183,8 +1151,8 @@ impl CompiledBackend {
                         cfg.health_check.clone(),
                         cfg.outlier_detection.clone(),
                     ))
-                }
-            };
+                },
+            );
             let cluster_pool_id = cluster.filter(|h| h.cfg.health.enabled).map(|_| {
                 cluster_health_pool_id(
                     &ep_id.0,
@@ -1195,9 +1163,6 @@ impl CompiledBackend {
                     cfg.discovery.as_ref(),
                 )
             });
-            next_state
-                .health_pools
-                .insert(pool_id, (fp, Arc::clone(&pool)));
             (Some(pool), cluster_pool_id)
         } else {
             (None, None)
@@ -1207,75 +1172,45 @@ impl CompiledBackend {
             Some(cb_cfg) => {
                 let cb_id = (ep_id.clone(), backend_idx);
                 let fp = CircuitBreakerFingerprint::from_backend(&hosts, cfg, cb_cfg);
-                let reused = prev_state
-                    .and_then(|p| p.circuit_breakers.get(&cb_id))
-                    .filter(|(prev_fp, _)| *prev_fp == fp)
-                    .map(|(_, cb)| Arc::clone(cb));
-                let cb = match reused {
-                    Some(cb) => cb,
-                    None => {
-                        if prev_state.is_some() {
-                            resets.push(format!(
-                                "endpoint {ep_metrics_key} backend[{backend_idx}] circuit_breaker"
-                            ));
-                        }
-                        Arc::new(CircuitBreaker::from_config(cb_cfg))
-                    }
-                };
                 let cluster_cb_id = cluster.filter(|h| h.cfg.circuit_breaker.enabled).map(|_| {
                     let idx_bytes = (backend_idx as u64).to_be_bytes();
                     let fp_debug = format!("{fp:?}");
-                    if ep_id.0.is_empty() {
-                        crate::cluster::id_hash(&[
+                    crate::cluster::id_hash_with_hosts(
+                        &ep_id.0,
+                        &[
                             ep_id.1.as_bytes(),
                             ep_id.2.as_bytes(),
                             &idx_bytes,
                             fp_debug.as_bytes(),
-                        ])
-                    } else {
-                        let host_count_bytes = (ep_id.0.len() as u64).to_be_bytes();
-                        let mut parts: Vec<&[u8]> = Vec::with_capacity(6 + ep_id.0.len());
-                        parts.push(b"hosts");
-                        parts.push(&host_count_bytes);
-                        for h in &ep_id.0 {
-                            parts.push(h.as_bytes());
-                        }
-                        parts.push(ep_id.1.as_bytes());
-                        parts.push(ep_id.2.as_bytes());
-                        parts.push(&idx_bytes);
-                        parts.push(fp_debug.as_bytes());
-                        crate::cluster::id_hash(&parts)
-                    }
+                        ],
+                    )
                 });
-                next_state
-                    .circuit_breakers
-                    .insert(cb_id, (fp, Arc::clone(&cb)));
+                let cb = reuse_or_init_fingerprinted(
+                    cb_id,
+                    fp,
+                    prev_state.map(|p| &p.circuit_breakers),
+                    prev_state.is_some(),
+                    &mut next_state.circuit_breakers,
+                    resets,
+                    || format!("endpoint {ep_metrics_key} backend[{backend_idx}] circuit_breaker"),
+                    || Arc::new(CircuitBreaker::from_config(cb_cfg)),
+                );
                 (Some(cb), cluster_cb_id)
             }
             None => (None, None),
         };
 
         let retry_budget = cfg.retry_budget.as_ref().map(|rb_cfg| {
-            let key = (ep_id.clone(), backend_idx);
-            let reused = prev_state
-                .and_then(|p| p.retry_budgets.get(&key))
-                .filter(|(prev_cfg, _)| *prev_cfg == *rb_cfg)
-                .map(|(_, rb)| Arc::clone(rb));
-            let rb = match reused {
-                Some(r) => r,
-                None => {
-                    if prev_state.is_some() {
-                        resets.push(format!(
-                            "endpoint {ep_metrics_key} backend[{backend_idx}] retry_budget"
-                        ));
-                    }
-                    Arc::new(RetryBudget::from_config(rb_cfg))
-                }
-            };
-            next_state
-                .retry_budgets
-                .insert(key, (rb_cfg.clone(), Arc::clone(&rb)));
-            rb
+            reuse_or_init_fingerprinted(
+                (ep_id.clone(), backend_idx),
+                rb_cfg.clone(),
+                prev_state.map(|p| &p.retry_budgets),
+                prev_state.is_some(),
+                &mut next_state.retry_budgets,
+                resets,
+                || format!("endpoint {ep_metrics_key} backend[{backend_idx}] retry_budget"),
+                || Arc::new(RetryBudget::from_config(rb_cfg)),
+            )
         });
 
         Ok(Self {
@@ -2057,27 +1992,15 @@ fn cluster_health_pool_id(
         discovery: discovery.map(DiscoveryFingerprint::from_cfg),
     };
     let identity_debug = format!("{identity:?}");
-    if ep_hosts.is_empty() {
-        crate::cluster::id_hash(&[
+    crate::cluster::id_hash_with_hosts(
+        ep_hosts,
+        &[
             ep_method.as_bytes(),
             ep_path.as_bytes(),
             &idx_bytes,
             identity_debug.as_bytes(),
-        ])
-    } else {
-        let host_count_bytes = (ep_hosts.len() as u64).to_be_bytes();
-        let mut parts: Vec<&[u8]> = Vec::with_capacity(6 + ep_hosts.len());
-        parts.push(b"hosts");
-        parts.push(&host_count_bytes);
-        for h in ep_hosts {
-            parts.push(h.as_bytes());
-        }
-        parts.push(ep_method.as_bytes());
-        parts.push(ep_path.as_bytes());
-        parts.push(&idx_bytes);
-        parts.push(identity_debug.as_bytes());
-        crate::cluster::id_hash(&parts)
-    }
+        ],
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -2229,52 +2152,18 @@ impl EndpointCacheFingerprint {
             .to_vec();
         input_query_strings.sort();
 
-        let mut request_headers = BTreeMap::new();
-        for (k, v) in defaults.request_headers {
-            request_headers.insert(k.to_ascii_lowercase(), v.clone());
-        }
-        for (k, v) in &cfg.request_headers {
-            request_headers.insert(k.to_ascii_lowercase(), v.clone());
-        }
-
-        let mut add_request_headers = BTreeMap::new();
-        for (k, v) in &cfg.add_request_headers {
-            add_request_headers.insert(k.to_ascii_lowercase(), v.clone());
-        }
-
-        let mut remove_request_headers: Vec<String> = defaults
-            .remove_request_headers
-            .iter()
-            .chain(cfg.remove_request_headers.iter())
-            .map(|h| h.to_ascii_lowercase())
-            .collect();
-        remove_request_headers.sort();
-        remove_request_headers.dedup();
-
-        let mut response_headers = BTreeMap::new();
-        for (k, v) in defaults.response_headers {
-            response_headers.insert(k.to_ascii_lowercase(), v.clone());
-        }
-        for (k, v) in &cfg.response_headers {
-            response_headers.insert(k.to_ascii_lowercase(), v.clone());
-        }
-
-        let mut set_response_headers = BTreeMap::new();
-        for (k, v) in defaults.set_response_headers {
-            set_response_headers.insert(k.to_ascii_lowercase(), v.clone());
-        }
-        for (k, v) in &cfg.set_response_headers {
-            set_response_headers.insert(k.to_ascii_lowercase(), v.clone());
-        }
-
-        let mut remove_response_headers: Vec<String> = defaults
-            .remove_response_headers
-            .iter()
-            .chain(cfg.remove_response_headers.iter())
-            .map(|h| h.to_ascii_lowercase())
-            .collect();
-        remove_response_headers.sort();
-        remove_response_headers.dedup();
+        let request_headers = merge_lowercase_map(defaults.request_headers, &cfg.request_headers);
+        let add_request_headers = merge_lowercase_map(&HashMap::new(), &cfg.add_request_headers);
+        let remove_request_headers =
+            merge_lowercase_list(defaults.remove_request_headers, &cfg.remove_request_headers);
+        let response_headers =
+            merge_lowercase_map(defaults.response_headers, &cfg.response_headers);
+        let set_response_headers =
+            merge_lowercase_map(defaults.set_response_headers, &cfg.set_response_headers);
+        let remove_response_headers = merge_lowercase_list(
+            defaults.remove_response_headers,
+            &cfg.remove_response_headers,
+        );
 
         let effective_comp = match &cfg.compression {
             Some(c) if c.enabled => Some((c.min_bytes, c.gzip, c.brotli)),
@@ -2524,6 +2413,170 @@ pub struct ReloadStateRegistry {
     custom_tls_clients: HashMap<CustomTlsClientKey, Arc<UpstreamClient>>,
 }
 
+fn insert_header_map(
+    dst: &mut HashMap<HeaderName, HeaderValue>,
+    src: &HashMap<String, String>,
+    label: &str,
+) -> Result<(), ConfigError> {
+    for (k, v) in src {
+        let hn = HeaderName::from_bytes(k.as_bytes())
+            .map_err(|e| ConfigError::Compile(format!("invalid {label} '{k}': {e}")))?;
+        let hv = HeaderValue::from_str(v)
+            .map_err(|e| ConfigError::Compile(format!("invalid {label} value: {e}")))?;
+        dst.insert(hn, hv);
+    }
+    Ok(())
+}
+
+fn merge_header_maps(
+    base: &HashMap<String, String>,
+    override_map: &HashMap<String, String>,
+    base_label: &str,
+    override_label: &str,
+) -> Result<HashMap<HeaderName, HeaderValue>, ConfigError> {
+    let mut merged = HashMap::with_capacity(base.len() + override_map.len());
+    insert_header_map(&mut merged, base, base_label)?;
+    insert_header_map(&mut merged, override_map, override_label)?;
+    Ok(merged)
+}
+
+fn extend_unique_header_names(
+    dst: &mut Vec<HeaderName>,
+    src: &[String],
+    label: &str,
+) -> Result<(), ConfigError> {
+    for raw in src {
+        let hn = HeaderName::from_bytes(raw.as_bytes())
+            .map_err(|e| ConfigError::Compile(format!("invalid {label} entry '{raw}': {e}")))?;
+        if !dst.contains(&hn) {
+            dst.push(hn);
+        }
+    }
+    Ok(())
+}
+
+fn merge_header_names(
+    base: &[String],
+    extra: &[String],
+    label: &str,
+) -> Result<Vec<HeaderName>, ConfigError> {
+    let mut out = Vec::with_capacity(base.len() + extra.len());
+    extend_unique_header_names(&mut out, base, label)?;
+    extend_unique_header_names(&mut out, extra, label)?;
+    Ok(out)
+}
+
+fn merge_lowercase_map(
+    base: &HashMap<String, String>,
+    override_map: &HashMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in base.iter().chain(override_map.iter()) {
+        out.insert(k.to_ascii_lowercase(), v.clone());
+    }
+    out
+}
+
+fn merge_lowercase_list(base: &[String], extra: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = base
+        .iter()
+        .chain(extra.iter())
+        .map(|h| h.to_ascii_lowercase())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Carry over a fingerprinted stateful component from `prev_map` into `next_map`, or initialize
+/// a fresh instance and record a reload reset entry when `record_reset` is true.
+#[allow(clippy::too_many_arguments)]
+fn reuse_or_init_fingerprinted<K, F, V>(
+    key: K,
+    fp: F,
+    prev_map: Option<&HashMap<K, (F, Arc<V>)>>,
+    record_reset: bool,
+    next_map: &mut HashMap<K, (F, Arc<V>)>,
+    resets: &mut Vec<String>,
+    reset_label: impl FnOnce() -> String,
+    init: impl FnOnce() -> Arc<V>,
+) -> Arc<V>
+where
+    K: Eq + std::hash::Hash,
+    F: PartialEq,
+{
+    let val = match prev_map
+        .and_then(|m| m.get(&key))
+        .filter(|(prev_fp, _)| *prev_fp == fp)
+        .map(|(_, v)| Arc::clone(v))
+    {
+        Some(reused) => reused,
+        None => {
+            if record_reset {
+                resets.push(reset_label());
+            }
+            init()
+        }
+    };
+    next_map.insert(key, (fp, Arc::clone(&val)));
+    val
+}
+
+/// Carry over or deduplicate a keyed component across `next_map` and `prev_map`.
+fn reuse_or_init_dedup<K, V>(
+    key: K,
+    prev_map: Option<&HashMap<K, Arc<V>>>,
+    next_map: &mut HashMap<K, Arc<V>>,
+    resets: &mut Vec<String>,
+    reset_label: impl FnOnce() -> String,
+    init: impl FnOnce() -> Result<Arc<V>, ConfigError>,
+) -> Result<Arc<V>, ConfigError>
+where
+    K: Eq + std::hash::Hash,
+{
+    if let Some(existing) = next_map.get(&key) {
+        return Ok(Arc::clone(existing));
+    }
+    let val = if let Some(prev_val) = prev_map.and_then(|m| m.get(&key)) {
+        Arc::clone(prev_val)
+    } else {
+        if prev_map.is_some() {
+            resets.push(reset_label());
+        }
+        init()?
+    };
+    next_map.insert(key, Arc::clone(&val));
+    Ok(val)
+}
+
+fn compile_auth_with_carryover(
+    auth: &AuthConfig,
+    prev_state: Option<&ReloadStateRegistry>,
+    next_state: &mut ReloadStateRegistry,
+    resets: &mut Vec<String>,
+    cluster: Option<&Arc<ClusterHandle>>,
+) -> Result<Arc<CompiledAuth>, ConfigError> {
+    let jwks = auth.jwt.as_ref().and_then(|j| {
+        j.jwks_url.as_deref().map(|url| {
+            get_or_create_jwks_cache(url, j.jwks_refresh_interval, prev_state, next_state, resets)
+        })
+    });
+    let intro = auth
+        .introspection
+        .as_ref()
+        .map(|ic| get_or_create_introspection_cache(ic, prev_state, next_state, resets));
+    let cluster_intro = auth
+        .introspection
+        .as_ref()
+        .and_then(|ic| build_cluster_introspection(ic, cluster));
+    Ok(Arc::new(CompiledAuth::compile_with_caches_and_cluster(
+        auth,
+        jwks,
+        intro,
+        cluster_intro,
+    )?))
+}
+
 impl CompiledEndpoint {
     #[allow(clippy::too_many_arguments)]
     fn compile(
@@ -2657,25 +2710,21 @@ impl CompiledEndpoint {
             Some(rl) if rl.disabled => None,
             Some(rl) => {
                 let fp = RateLimitFingerprint::from_cfg(rl);
-                let reused = prev_state
-                    .and_then(|p| p.endpoint_rate_limits.get(&ep_id))
-                    .filter(|(prev_fp, _)| *prev_fp == fp)
-                    .map(|(_, limiter)| Arc::clone(limiter));
-                let limiter = match reused {
-                    Some(l) => l,
-                    None => {
-                        if prev_state.is_some() {
-                            resets.push(format!("endpoint {metrics_key} rate_limit"));
-                        }
+                let limiter = reuse_or_init_fingerprinted(
+                    ep_id.clone(),
+                    fp,
+                    prev_state.map(|p| &p.endpoint_rate_limits),
+                    prev_state.is_some(),
+                    &mut next_state.endpoint_rate_limits,
+                    resets,
+                    || format!("endpoint {metrics_key} rate_limit"),
+                    || {
                         Arc::new(RateLimiter::from_config_with_overflow_counter(
                             rl,
                             registry.rate_limit_overflow_counter(),
                         ))
-                    }
-                };
-                next_state
-                    .endpoint_rate_limits
-                    .insert(ep_id.clone(), (fp, Arc::clone(&limiter)));
+                    },
+                );
                 Some(wrap_rate_limit(
                     limiter,
                     defaults.cluster,
@@ -2690,32 +2739,13 @@ impl CompiledEndpoint {
 
         let auth = match &cfg.auth {
             Some(a) if a.disabled => None,
-            Some(a) => {
-                let jwks = a.jwt.as_ref().and_then(|j| {
-                    j.jwks_url.as_deref().map(|url| {
-                        get_or_create_jwks_cache(
-                            url,
-                            j.jwks_refresh_interval,
-                            prev_state,
-                            next_state,
-                            resets,
-                        )
-                    })
-                });
-                let intro = a.introspection.as_ref().map(|ic| {
-                    get_or_create_introspection_cache(ic, prev_state, next_state, resets)
-                });
-                let cluster_intro = a
-                    .introspection
-                    .as_ref()
-                    .and_then(|ic| build_cluster_introspection(ic, defaults.cluster));
-                Some(Arc::new(CompiledAuth::compile_with_caches_and_cluster(
-                    a,
-                    jwks,
-                    intro,
-                    cluster_intro,
-                )?))
-            }
+            Some(a) => Some(compile_auth_with_carryover(
+                a,
+                prev_state,
+                next_state,
+                resets,
+                defaults.cluster,
+            )?),
             None => defaults.auth.cloned(),
         };
 
@@ -2735,43 +2765,19 @@ impl CompiledEndpoint {
         };
 
         // Merge global request_headers with endpoint request_headers (endpoint wins on same key, case-insensitive)
-        let mut merged_req_hdrs: HashMap<HeaderName, HeaderValue> =
-            HashMap::with_capacity(defaults.request_headers.len() + cfg.request_headers.len());
-        for (k, v) in defaults.request_headers {
-            let hn = HeaderName::from_bytes(k.as_bytes()).map_err(|e| {
-                ConfigError::Compile(format!("invalid global request header '{k}': {e}"))
-            })?;
-            let hv = HeaderValue::from_str(v).map_err(|e| {
-                ConfigError::Compile(format!("invalid global request header value: {e}"))
-            })?;
-            merged_req_hdrs.insert(hn, hv);
-        }
-        for (k, v) in &cfg.request_headers {
-            let hn = HeaderName::from_bytes(k.as_bytes()).map_err(|e| {
-                ConfigError::Compile(format!("invalid endpoint request header '{k}': {e}"))
-            })?;
-            let hv = HeaderValue::from_str(v).map_err(|e| {
-                ConfigError::Compile(format!("invalid endpoint request header value: {e}"))
-            })?;
-            merged_req_hdrs.insert(hn, hv);
-        }
+        let merged_req_hdrs = merge_header_maps(
+            defaults.request_headers,
+            &cfg.request_headers,
+            "global request header",
+            "endpoint request header",
+        )?;
 
         // Merge global + endpoint remove_request_headers (deduplicated)
-        let mut remove_request_headers: Vec<HeaderName> = Vec::with_capacity(
-            defaults.remove_request_headers.len() + cfg.remove_request_headers.len(),
-        );
-        for raw in defaults
-            .remove_request_headers
-            .iter()
-            .chain(cfg.remove_request_headers.iter())
-        {
-            let hn = HeaderName::from_bytes(raw.as_bytes()).map_err(|e| {
-                ConfigError::Compile(format!("invalid remove_request_headers entry '{raw}': {e}"))
-            })?;
-            if !remove_request_headers.contains(&hn) {
-                remove_request_headers.push(hn);
-            }
-        }
+        let remove_request_headers = merge_header_names(
+            defaults.remove_request_headers,
+            &cfg.remove_request_headers,
+            "remove_request_headers",
+        )?;
 
         let mut add_request_headers: Vec<(HeaderName, HeaderValue)> =
             Vec::with_capacity(cfg.add_request_headers.len());
@@ -2786,69 +2792,31 @@ impl CompiledEndpoint {
         }
 
         // Merge global response_headers with endpoint response_headers (endpoint wins on same key, case-insensitive)
-        let mut merged_hdrs: HashMap<HeaderName, HeaderValue> =
-            HashMap::with_capacity(defaults.response_headers.len() + cfg.response_headers.len());
-        for (k, v) in defaults.response_headers {
-            let hn = HeaderName::from_bytes(k.as_bytes()).map_err(|e| {
-                ConfigError::Compile(format!("invalid global response header '{k}': {e}"))
-            })?;
-            let hv = HeaderValue::from_str(v).map_err(|e| {
-                ConfigError::Compile(format!("invalid global response header value: {e}"))
-            })?;
-            merged_hdrs.insert(hn, hv);
-        }
-        for (k, v) in &cfg.response_headers {
-            let hn = HeaderName::from_bytes(k.as_bytes())
-                .map_err(|e| ConfigError::Compile(format!("invalid response header '{k}': {e}")))?;
-            let hv = HeaderValue::from_str(v)
-                .map_err(|e| ConfigError::Compile(format!("invalid response header value: {e}")))?;
-            merged_hdrs.insert(hn, hv);
-        }
-        let response_headers: Vec<(HeaderName, HeaderValue)> = merged_hdrs.into_iter().collect();
+        let response_headers: Vec<(HeaderName, HeaderValue)> = merge_header_maps(
+            defaults.response_headers,
+            &cfg.response_headers,
+            "global response header",
+            "response header",
+        )?
+        .into_iter()
+        .collect();
 
         // Merge global set_response_headers with endpoint set_response_headers (endpoint wins)
-        let mut merged_set_resp: HashMap<HeaderName, HeaderValue> = HashMap::with_capacity(
-            defaults.set_response_headers.len() + cfg.set_response_headers.len(),
-        );
-        for (k, v) in defaults.set_response_headers {
-            let hn = HeaderName::from_bytes(k.as_bytes()).map_err(|e| {
-                ConfigError::Compile(format!("invalid global set_response_headers '{k}': {e}"))
-            })?;
-            let hv = HeaderValue::from_str(v).map_err(|e| {
-                ConfigError::Compile(format!("invalid global set_response_headers value: {e}"))
-            })?;
-            merged_set_resp.insert(hn, hv);
-        }
-        for (k, v) in &cfg.set_response_headers {
-            let hn = HeaderName::from_bytes(k.as_bytes()).map_err(|e| {
-                ConfigError::Compile(format!("invalid set_response_headers '{k}': {e}"))
-            })?;
-            let hv = HeaderValue::from_str(v).map_err(|e| {
-                ConfigError::Compile(format!("invalid set_response_headers value: {e}"))
-            })?;
-            merged_set_resp.insert(hn, hv);
-        }
-        let set_response_headers: Vec<(HeaderName, HeaderValue)> =
-            merged_set_resp.into_iter().collect();
+        let set_response_headers: Vec<(HeaderName, HeaderValue)> = merge_header_maps(
+            defaults.set_response_headers,
+            &cfg.set_response_headers,
+            "global set_response_headers",
+            "set_response_headers",
+        )?
+        .into_iter()
+        .collect();
 
         // Merge global + endpoint remove_response_headers (deduplicated)
-        let mut remove_response_headers: Vec<HeaderName> = Vec::with_capacity(
-            defaults.remove_response_headers.len() + cfg.remove_response_headers.len(),
-        );
-        for raw in defaults
-            .remove_response_headers
-            .iter()
-            .chain(cfg.remove_response_headers.iter())
-        {
-            let hn = HeaderName::from_bytes(raw.as_bytes()).map_err(|e| {
-                ConfigError::Compile(format!(
-                    "invalid remove_response_headers entry '{raw}': {e}"
-                ))
-            })?;
-            if !remove_response_headers.contains(&hn) {
-                remove_response_headers.push(hn);
-            }
-        }
+        let remove_response_headers = merge_header_names(
+            defaults.remove_response_headers,
+            &cfg.remove_response_headers,
+            "remove_response_headers",
+        )?;
 
         let mut backends = Vec::with_capacity(cfg.backends.len());
         for (b_idx, b) in cfg.backends.iter().enumerate() {
@@ -2935,31 +2903,27 @@ impl CompiledEndpoint {
                         None
                     }
                 });
-                let reused = if defaults.cache_budget_reused {
-                    prev_state
-                        .and_then(|p| p.response_caches.get(&ep_id))
-                        .filter(|(prev_fp, _)| *prev_fp == fp)
-                        .map(|(_, c)| Arc::clone(c))
-                } else {
-                    None
-                };
-                let cache = match reused {
-                    Some(c) => c,
-                    None => {
-                        if prev_state.is_some() {
-                            resets.push(format!("endpoint {metrics_key} response_cache"));
-                        }
+                let prev_caches = defaults
+                    .cache_budget_reused
+                    .then(|| prev_state.map(|p| &p.response_caches))
+                    .flatten();
+                let cache = reuse_or_init_fingerprinted(
+                    ep_id,
+                    fp,
+                    prev_caches,
+                    prev_state.is_some(),
+                    &mut next_state.response_caches,
+                    resets,
+                    || format!("endpoint {metrics_key} response_cache"),
+                    || {
                         ResponseCache::new_shared_with_swr(
                             ttl,
                             swr,
                             cache_max_bytes,
                             Arc::clone(defaults.global_cache_budget),
                         )
-                    }
-                };
-                next_state
-                    .response_caches
-                    .insert(ep_id, (fp, Arc::clone(&cache)));
+                    },
+                );
                 (Some(cache), cluster_cache)
             }
             None => (None, None),
@@ -3043,19 +3007,15 @@ fn get_or_create_jwks_cache(
         url: url.to_string(),
         refresh_interval,
     };
-    if let Some(existing) = next_state.jwks_caches.get(&key) {
-        return Arc::clone(existing);
-    }
-    let cache = if let Some(prev_cache) = prev_state.and_then(|p| p.jwks_caches.get(&key)) {
-        Arc::clone(prev_cache)
-    } else {
-        if prev_state.is_some() {
-            resets.push(format!("jwks_cache({url})"));
-        }
-        Arc::new(JwksCache::new(url.to_string(), refresh_interval))
-    };
-    next_state.jwks_caches.insert(key, Arc::clone(&cache));
-    cache
+    reuse_or_init_dedup(
+        key,
+        prev_state.map(|p| &p.jwks_caches),
+        &mut next_state.jwks_caches,
+        resets,
+        || format!("jwks_cache({url})"),
+        || Ok(Arc::new(JwksCache::new(url.to_string(), refresh_interval))),
+    )
+    .expect("infallible JwksCache::new")
 }
 
 fn get_or_create_introspection_cache(
@@ -3065,25 +3025,20 @@ fn get_or_create_introspection_cache(
     resets: &mut Vec<String>,
 ) -> Arc<IntrospectionCache> {
     let key = IntrospectionCacheKey::from_cfg(cfg);
-    if let Some(existing) = next_state.introspection_caches.get(&key) {
-        return Arc::clone(existing);
-    }
-    let cache = if let Some(prev_cache) = prev_state.and_then(|p| p.introspection_caches.get(&key))
-    {
-        Arc::clone(prev_cache)
-    } else {
-        if prev_state.is_some() {
-            resets.push(format!("introspection_cache({})", cfg.url));
-        }
-        Arc::new(IntrospectionCache::new(
-            cfg.cache_max_entries,
-            cfg.circuit_breaker.as_ref(),
-        ))
-    };
-    next_state
-        .introspection_caches
-        .insert(key, Arc::clone(&cache));
-    cache
+    reuse_or_init_dedup(
+        key,
+        prev_state.map(|p| &p.introspection_caches),
+        &mut next_state.introspection_caches,
+        resets,
+        || format!("introspection_cache({})", cfg.url),
+        || {
+            Ok(Arc::new(IntrospectionCache::new(
+                cfg.cache_max_entries,
+                cfg.circuit_breaker.as_ref(),
+            )))
+        },
+    )
+    .expect("infallible IntrospectionCache::new")
 }
 
 fn build_cluster_introspection(
@@ -3211,32 +3166,13 @@ impl CompiledGateway {
         };
 
         let global_auth = match &cfg.auth {
-            Some(a) if !a.disabled => {
-                let jwks = a.jwt.as_ref().and_then(|j| {
-                    j.jwks_url.as_deref().map(|url| {
-                        get_or_create_jwks_cache(
-                            url,
-                            j.jwks_refresh_interval,
-                            prev_state,
-                            &mut next_state,
-                            &mut resets,
-                        )
-                    })
-                });
-                let intro = a.introspection.as_ref().map(|ic| {
-                    get_or_create_introspection_cache(ic, prev_state, &mut next_state, &mut resets)
-                });
-                let cluster_intro = a
-                    .introspection
-                    .as_ref()
-                    .and_then(|ic| build_cluster_introspection(ic, cluster));
-                Some(Arc::new(CompiledAuth::compile_with_caches_and_cluster(
-                    a,
-                    jwks,
-                    intro,
-                    cluster_intro,
-                )?))
-            }
+            Some(a) if !a.disabled => Some(compile_auth_with_carryover(
+                a,
+                prev_state,
+                &mut next_state,
+                &mut resets,
+                cluster,
+            )?),
             _ => None,
         };
 
@@ -3304,37 +3240,12 @@ impl CompiledGateway {
         let default_backend = match &cfg.default_backend {
             Some(backend_cfg) => {
                 let synth_ep = EndpointConfig {
-                    hosts: Vec::new(),
                     path: "/".to_string(),
                     path_type: PathType::Prefix,
-                    listener_protocol: None,
                     method: "ANY".to_string(),
-                    match_headers: Vec::new(),
-                    match_query_params: Vec::new(),
-                    timeout: None,
-                    max_body_bytes: None,
-                    access_log: None,
-                    compression: None,
-                    cors: None,
                     output_encoding: OutputEncoding::NoOp,
-                    input_headers: None,
-                    input_query_strings: None,
-                    request_headers: HashMap::new(),
-                    add_request_headers: HashMap::new(),
-                    remove_request_headers: Vec::new(),
-                    response_headers: HashMap::new(),
-                    set_response_headers: HashMap::new(),
-                    remove_response_headers: Vec::new(),
-                    cache_ttl: None,
-                    cache_max_bytes: None,
-                    cache_stale_while_revalidate: None,
-                    rate_limit: None,
-                    auth: None,
-                    authorization: None,
-                    redirect: None,
-                    static_status: None,
-                    mirror: None,
                     backends: vec![backend_cfg.clone()],
+                    ..Default::default()
                 };
                 Some(Arc::new(CompiledEndpoint::compile(
                     &synth_ep,

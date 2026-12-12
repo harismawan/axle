@@ -104,64 +104,92 @@ impl CompiledAuthorization {
                     .then(|| claims.get("scp"))
                     .flatten()
             });
-            let mut scopes: smallvec::SmallVec<[&str; 8]> = smallvec::SmallVec::new();
-            if let Some(val) = scope_val {
-                collect_claim_tokens(val, true, &mut scopes);
-            }
-            if !self
-                .scopes_all
-                .iter()
-                .all(|req| scopes.contains(&req.as_str()))
-            {
-                return Err(AuthError::Forbidden {
+            check_required_tokens(scope_val, true, &self.scopes_all, &self.scopes_any, || {
+                AuthError::Forbidden {
                     message: "insufficient scope",
                     www_authenticate: Some(self.insufficient_scope_header.clone()),
-                });
-            }
-            if !self.scopes_any.is_empty()
-                && !self
-                    .scopes_any
-                    .iter()
-                    .any(|req| scopes.contains(&req.as_str()))
-            {
-                return Err(AuthError::Forbidden {
-                    message: "insufficient scope",
-                    www_authenticate: Some(self.insufficient_scope_header.clone()),
-                });
-            }
+                }
+            })?;
         }
 
         if !self.roles_all.is_empty() || !self.roles_any.is_empty() {
             let roles_val = lookup_claim_path(claims, &self.roles_claim_path);
-            let mut roles: smallvec::SmallVec<[&str; 8]> = smallvec::SmallVec::new();
-            if let Some(val) = roles_val {
-                collect_claim_tokens(val, false, &mut roles);
-            }
-            if !self
-                .roles_all
-                .iter()
-                .all(|req| roles.contains(&req.as_str()))
-            {
-                return Err(AuthError::Forbidden {
+            check_required_tokens(roles_val, false, &self.roles_all, &self.roles_any, || {
+                AuthError::Forbidden {
                     message: "insufficient role",
                     www_authenticate: None,
-                });
-            }
-            if !self.roles_any.is_empty()
-                && !self
-                    .roles_any
-                    .iter()
-                    .any(|req| roles.contains(&req.as_str()))
-            {
-                return Err(AuthError::Forbidden {
-                    message: "insufficient role",
-                    www_authenticate: None,
-                });
-            }
+                }
+            })?;
         }
 
         Ok(())
     }
+}
+
+fn check_required_tokens(
+    claim_val: Option<&Value>,
+    split_array_whitespace: bool,
+    required_all: &[String],
+    required_any: &[String],
+    on_denied: impl FnOnce() -> AuthError,
+) -> Result<(), AuthError> {
+    let mut tokens: smallvec::SmallVec<[&str; 8]> = smallvec::SmallVec::new();
+    if let Some(val) = claim_val {
+        collect_claim_tokens(val, split_array_whitespace, &mut tokens);
+    }
+    if !required_all
+        .iter()
+        .all(|req| tokens.contains(&req.as_str()))
+        || (!required_any.is_empty()
+            && !required_any
+                .iter()
+                .any(|req| tokens.contains(&req.as_str())))
+    {
+        return Err(on_denied());
+    }
+    Ok(())
+}
+
+fn compile_propagate_claims(
+    cfg: &HashMap<String, String>,
+) -> Result<Vec<(String, HeaderName)>, ConfigError> {
+    let mut out = Vec::with_capacity(cfg.len());
+    for (claim, hdr) in cfg {
+        let hn = HeaderName::from_bytes(hdr.as_bytes()).map_err(|e| {
+            ConfigError::Compile(format!("invalid propagate_claims header '{hdr}': {e}"))
+        })?;
+        out.push((claim.clone(), hn));
+    }
+    Ok(out)
+}
+
+#[inline]
+fn process_verified_claims(
+    claims: &serde_json::Map<String, Value>,
+    authz: Option<&CompiledAuthorization>,
+    rl_claim_path: Option<&[String]>,
+    propagate_claims: &[(String, HeaderName)],
+    propagated: &mut smallvec::SmallVec<[(HeaderName, HeaderValue); 4]>,
+    rl_identity: &mut Option<IdentityBucketKey>,
+) -> Result<(), AuthError> {
+    if let Some(policy) = authz {
+        policy.evaluate(claims)?;
+    }
+    if let Some(path) = rl_claim_path {
+        *rl_identity = extract_identity_from_claims(claims, path);
+    }
+    for (claim_key, target_header) in propagate_claims {
+        if let Some(claim_val) = claims.get(claim_key) {
+            let hv_res = match claim_val {
+                Value::String(s) => HeaderValue::from_str(s),
+                other => HeaderValue::from_str(&other.to_string()),
+            };
+            if let Ok(hv) = hv_res {
+                propagated.push((target_header.clone(), hv));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn lookup_claim_path<'a>(
@@ -617,13 +645,7 @@ impl CompiledIntrospection {
             .filter(|s| !s.trim().is_empty())
             .map(|h| format!("&token_type_hint={}", form_urlencode(h)));
 
-        let mut propagate_claims = Vec::with_capacity(cfg.propagate_claims.len());
-        for (claim, hdr) in &cfg.propagate_claims {
-            let hn = HeaderName::from_bytes(hdr.as_bytes()).map_err(|e| {
-                ConfigError::Compile(format!("invalid propagate_claims header '{hdr}': {e}"))
-            })?;
-            propagate_claims.push((claim.clone(), hn));
-        }
+        let propagate_claims = compile_propagate_claims(&cfg.propagate_claims)?;
 
         Ok(Self {
             url,
@@ -1530,25 +1552,14 @@ impl CompiledAuth {
                 )
                 .map_err(|_| AuthError::Unauthorized("invalid or expired JWT"))?;
 
-                if let Some(policy) = authz {
-                    policy.evaluate(&token_data.claims)?;
-                }
-
-                if let Some(path) = rl_claim_path {
-                    rl_identity = extract_identity_from_claims(&token_data.claims, path);
-                }
-
-                for (claim_key, target_header) in &jwt.propagate_claims {
-                    if let Some(claim_val) = token_data.claims.get(claim_key) {
-                        let hv_res = match claim_val {
-                            Value::String(s) => HeaderValue::from_str(s),
-                            other => HeaderValue::from_str(&other.to_string()),
-                        };
-                        if let Ok(hv) = hv_res {
-                            propagated.push((target_header.clone(), hv));
-                        }
-                    }
-                }
+                process_verified_claims(
+                    &token_data.claims,
+                    authz,
+                    rl_claim_path,
+                    &jwt.propagate_claims,
+                    &mut propagated,
+                    &mut rl_identity,
+                )?;
             }
         }
 
@@ -1564,25 +1575,14 @@ impl CompiledAuth {
 
             let claims = intro.introspect(token, client).await?;
 
-            if let Some(policy) = authz {
-                policy.evaluate(&claims)?;
-            }
-
-            if let Some(path) = rl_claim_path {
-                rl_identity = extract_identity_from_claims(&claims, path);
-            }
-
-            for (claim_key, target_header) in &intro.propagate_claims {
-                if let Some(claim_val) = claims.get(claim_key) {
-                    let hv_res = match claim_val {
-                        Value::String(s) => HeaderValue::from_str(s),
-                        other => HeaderValue::from_str(&other.to_string()),
-                    };
-                    if let Ok(hv) = hv_res {
-                        propagated.push((target_header.clone(), hv));
-                    }
-                }
-            }
+            process_verified_claims(
+                &claims,
+                authz,
+                rl_claim_path,
+                &intro.propagate_claims,
+                &mut propagated,
+                &mut rl_identity,
+            )?;
         }
 
         Ok((propagated, rl_identity))
@@ -1663,13 +1663,7 @@ impl CompiledJwt {
             validation.validate_aud = false;
         }
 
-        let mut propagate_claims = Vec::with_capacity(cfg.propagate_claims.len());
-        for (claim, hdr) in &cfg.propagate_claims {
-            let hn = HeaderName::from_bytes(hdr.as_bytes()).map_err(|e| {
-                ConfigError::Compile(format!("invalid propagate_claims header '{hdr}': {e}"))
-            })?;
-            propagate_claims.push((claim.clone(), hn));
-        }
+        let propagate_claims = compile_propagate_claims(&cfg.propagate_claims)?;
 
         Ok(Self {
             header,

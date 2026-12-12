@@ -1,5 +1,5 @@
+use crate::cluster::ids::hex_encode;
 use crate::cluster::{id_hash, ClusterHandle, RedisStore};
-use crate::metrics::Metrics;
 use crate::middleware::cache::CachedResponse;
 use bytes::{BufMut, Bytes, BytesMut};
 use http::header::{HeaderMap, HeaderName, HeaderValue};
@@ -9,7 +9,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const ENTRY_VERSION: u8 = 2;
-const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
 /// Decoded L2 response cache entry with relative remaining deadlines.
 #[derive(Debug, Clone)]
@@ -22,13 +21,7 @@ pub struct L2Entry {
 }
 
 fn sha256_hex(input: &str) -> String {
-    let digest = Sha256::digest(input.as_bytes());
-    let mut out = String::with_capacity(64);
-    for &b in &digest {
-        out.push(HEX_LOWER[(b >> 4) as usize] as char);
-        out.push(HEX_LOWER[(b & 0x0f) as usize] as char);
-    }
-    out
+    hex_encode(&Sha256::digest(input.as_bytes()))
 }
 
 fn read_u16(cur: &mut &[u8]) -> Option<u16> {
@@ -138,7 +131,6 @@ pub fn decode_entry(raw: &[u8], remaining_pttl: Duration) -> Option<L2Entry> {
 /// Shared Redis-backed L2 response cache scoped to an endpoint config fingerprint and Axle version.
 pub struct ClusterCache {
     store: Arc<RedisStore>,
-    metrics: Arc<Metrics>,
     id: String,
     max_entry_bytes: usize,
 }
@@ -155,7 +147,6 @@ impl ClusterCache {
         ]);
         Arc::new(Self {
             store: Arc::clone(&handle.store),
-            metrics: Arc::clone(&handle.metrics),
             id,
             max_entry_bytes,
         })
@@ -170,19 +161,10 @@ impl ClusterCache {
     /// Returns `None` on miss, corruption, expiry, or Redis unavailability
     /// (recording a `cache` fallback metric on unavailability).
     pub async fn get(&self, cache_key: &str) -> Option<L2Entry> {
-        if !self.store.is_available() {
-            self.metrics.inc_cluster_fallback("cache");
-            return None;
-        }
-        let redis_key = self.redis_key(cache_key);
-        let (raw, remaining_pttl) = match self.store.get_with_pttl(&redis_key).await {
-            Ok(Some(pair)) => pair,
-            Ok(None) => return None,
-            Err(_) => {
-                self.metrics.inc_cluster_fallback("cache");
-                return None;
-            }
-        };
+        let (raw, remaining_pttl) = self
+            .store
+            .get_l2_with_fallback(|| self.redis_key(cache_key), "cache")
+            .await?;
         // Guard against oversized/corrupt Redis values on L2 read (allow modest header/framing overhead).
         const MAX_L2_HEADER_OVERHEAD: usize = 64 * 1024;
         if raw.len() > self.max_entry_bytes.saturating_add(MAX_L2_HEADER_OVERHEAD) {
@@ -206,35 +188,22 @@ impl ClusterCache {
         if total_remaining.is_zero() {
             return;
         }
-        if !self.store.is_available() {
-            self.metrics.inc_cluster_fallback("cache");
-            return;
-        }
-        let Some(write_guard) = self.store.try_acquire_detached_write() else {
-            self.metrics.inc_cluster_fallback("cache");
-            return;
-        };
-
         let fresh_remaining = entry.expires_at.saturating_duration_since(now_inst);
         let swr_remaining = total_remaining.saturating_sub(fresh_remaining);
 
-        let encoded = encode_entry(entry.status, &entry.headers, &entry.body, swr_remaining);
-        let store = Arc::clone(&self.store);
-        let metrics = Arc::clone(&self.metrics);
-        let redis_key = self.redis_key(cache_key);
-
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(async move {
-                let _write_guard = write_guard;
-                if store
-                    .set_px(&redis_key, encoded, total_remaining)
-                    .await
-                    .is_err()
-                {
-                    metrics.inc_cluster_fallback("cache");
-                }
-            });
-        }
+        self.store.put_l2_detached(
+            || self.redis_key(cache_key),
+            || {
+                Some(encode_entry(
+                    entry.status,
+                    &entry.headers,
+                    &entry.body,
+                    swr_remaining,
+                ))
+            },
+            total_remaining,
+            "cache",
+        );
     }
 }
 

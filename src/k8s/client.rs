@@ -16,12 +16,10 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use serde::Deserialize;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Once};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
-
-static INIT_K8S_TLS: Once = Once::new();
 
 const IN_CLUSTER_CA_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt";
 const IN_CLUSTER_TOKEN_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount/token";
@@ -33,13 +31,6 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const WATCH_TIMEOUT_SECS: u64 = 300;
 const OPTIONAL_CRD_REPROBE_INTERVAL: Duration = Duration::from_secs(60);
 const FAST_WATCH_CLOSE_THRESHOLD: Duration = Duration::from_secs(5);
-
-fn ensure_ring_provider() {
-    #[allow(deprecated)]
-    INIT_K8S_TLS.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
-}
 
 #[derive(Debug)]
 pub enum KubeError {
@@ -339,18 +330,12 @@ impl KubeClient {
             }
         };
 
-        let ca_pem = if let Some(b64) = &cluster.cluster.certificate_authority_data {
-            Some(
-                B64.decode(b64.trim())
-                    .map_err(|e| KubeError::Config(format!("invalid CA base64: {e}")))?,
-            )
-        } else if let Some(ca_file) = &cluster.cluster.certificate_authority {
-            Some(std::fs::read(resolve_path(ca_file)).map_err(|e| {
-                KubeError::Config(format!("failed to read CA file '{ca_file}': {e}"))
-            })?)
-        } else {
-            None
-        };
+        let ca_pem = load_pem_data_or_file(
+            cluster.cluster.certificate_authority_data.as_deref(),
+            cluster.cluster.certificate_authority.as_deref(),
+            &resolve_path,
+            "CA",
+        )?;
 
         let mut client_cert_pem = None;
         let mut client_key_pem = None;
@@ -358,27 +343,18 @@ impl KubeClient {
         let mut bearer_token_file = None;
 
         if let Some(u) = user {
-            if let Some(b64) = &u.client_certificate_data {
-                client_cert_pem =
-                    Some(B64.decode(b64.trim()).map_err(|e| {
-                        KubeError::Config(format!("invalid client cert base64: {e}"))
-                    })?);
-            } else if let Some(f) = &u.client_certificate {
-                client_cert_pem = Some(std::fs::read(resolve_path(f)).map_err(|e| {
-                    KubeError::Config(format!("failed to read client cert '{f}': {e}"))
-                })?);
-            }
-
-            if let Some(b64) = &u.client_key_data {
-                client_key_pem =
-                    Some(B64.decode(b64.trim()).map_err(|e| {
-                        KubeError::Config(format!("invalid client key base64: {e}"))
-                    })?);
-            } else if let Some(f) = &u.client_key {
-                client_key_pem = Some(std::fs::read(resolve_path(f)).map_err(|e| {
-                    KubeError::Config(format!("failed to read client key '{f}': {e}"))
-                })?);
-            }
+            client_cert_pem = load_pem_data_or_file(
+                u.client_certificate_data.as_deref(),
+                u.client_certificate.as_deref(),
+                &resolve_path,
+                "client cert",
+            )?;
+            client_key_pem = load_pem_data_or_file(
+                u.client_key_data.as_deref(),
+                u.client_key.as_deref(),
+                &resolve_path,
+                "client key",
+            )?;
 
             if let Some(tok) = &u.token {
                 bearer_token = Some(tok.clone());
@@ -400,7 +376,7 @@ impl KubeClient {
 
     /// Build client directly from explicit [`KubeClientConfig`] (also used by tests).
     pub fn from_config(cfg: KubeClientConfig) -> Result<Self, KubeError> {
-        ensure_ring_provider();
+        crate::tls::ensure_crypto_provider();
 
         let base_url = cfg.base_url.trim().trim_end_matches('/').to_string();
         let parsed_uri: Uri = base_url
@@ -420,22 +396,16 @@ impl KubeClient {
             TokenSource::None
         };
 
-        if parsed_uri.scheme_str() == Some("http") && !matches!(token, TokenSource::None) {
-            let is_loopback = parsed_uri
+        if parsed_uri.scheme_str() == Some("http")
+            && !matches!(token, TokenSource::None)
+            && !parsed_uri
                 .host()
-                .map(|h| {
-                    let h = h.trim_start_matches('[').trim_end_matches(']');
-                    h.eq_ignore_ascii_case("localhost")
-                        || h.parse::<std::net::IpAddr>()
-                            .is_ok_and(|ip| ip.is_loopback())
-                })
-                .unwrap_or(false);
-            if !is_loopback {
-                warn!(
-                    api_server = %base_url,
-                    "sending Kubernetes bearer token over cleartext non-loopback HTTP"
-                );
-            }
+                .is_some_and(crate::cluster::store::is_loopback_host)
+        {
+            warn!(
+                api_server = %base_url,
+                "sending Kubernetes bearer token over cleartext non-loopback HTTP"
+            );
         }
 
         let tls_cfg = build_client_tls_config(
@@ -577,6 +547,60 @@ impl KubeClient {
         }
     }
 
+    async fn send_api_request(
+        &self,
+        method: Method,
+        path_and_query: &str,
+        content_type: Option<&str>,
+        body: Bytes,
+        max_resp_bytes: usize,
+        timeout: Duration,
+    ) -> Result<Bytes, KubeError> {
+        let deadline = Some(tokio::time::Instant::now() + timeout);
+        let resp = self
+            .send_request_with_auth_retry_deadline(
+                method,
+                path_and_query,
+                content_type,
+                body,
+                deadline,
+            )
+            .await?;
+        let status = resp.status();
+        let bytes = Self::read_bounded_body(resp.into_body(), max_resp_bytes, deadline).await?;
+        if !status.is_success() {
+            return Err(KubeError::Api {
+                status,
+                message: extract_api_error_msg(&bytes),
+            });
+        }
+        Ok(bytes)
+    }
+
+    async fn send_json_with_timeout<B: serde::Serialize, T: serde::de::DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        payload: &B,
+        timeout: Duration,
+    ) -> Result<T, KubeError> {
+        let verb = method.as_str();
+        let bytes = serde_json::to_vec(payload)
+            .map_err(|e| KubeError::Decode(format!("encode {verb} {path}: {e}")))?;
+        let resp_bytes = self
+            .send_api_request(
+                method.clone(),
+                path,
+                Some("application/json"),
+                Bytes::from(bytes),
+                1024 * 1024,
+                timeout,
+            )
+            .await?;
+        serde_json::from_slice(&resp_bytes)
+            .map_err(|e| KubeError::Decode(format!("decode {verb} {path}: {e}")))
+    }
+
     /// Perform a typed `GET` request returning JSON `T`.
     pub async fn get_json<T: serde::de::DeserializeOwned>(
         &self,
@@ -591,25 +615,16 @@ impl KubeClient {
         path_and_query: &str,
         timeout: Duration,
     ) -> Result<T, KubeError> {
-        let deadline = Some(tokio::time::Instant::now() + timeout);
-        let resp = self
-            .send_request_with_auth_retry_deadline(
+        let bytes = self
+            .send_api_request(
                 Method::GET,
                 path_and_query,
                 None,
                 Bytes::new(),
-                deadline,
+                MAX_LIST_BODY_BYTES,
+                timeout,
             )
             .await?;
-        let status = resp.status();
-        let bytes =
-            Self::read_bounded_body(resp.into_body(), MAX_LIST_BODY_BYTES, deadline).await?;
-        if !status.is_success() {
-            return Err(KubeError::Api {
-                status,
-                message: extract_api_error_msg(&bytes),
-            });
-        }
         serde_json::from_slice(&bytes)
             .map_err(|e| KubeError::Decode(format!("failed to decode GET {path_and_query}: {e}")))
     }
@@ -679,28 +694,8 @@ impl KubeClient {
         payload: &B,
         timeout: Duration,
     ) -> Result<T, KubeError> {
-        let bytes = serde_json::to_vec(payload)
-            .map_err(|e| KubeError::Decode(format!("encode POST {path}: {e}")))?;
-        let deadline = Some(tokio::time::Instant::now() + timeout);
-        let resp = self
-            .send_request_with_auth_retry_deadline(
-                Method::POST,
-                path,
-                Some("application/json"),
-                Bytes::from(bytes),
-                deadline,
-            )
-            .await?;
-        let status = resp.status();
-        let resp_bytes = Self::read_bounded_body(resp.into_body(), 1024 * 1024, deadline).await?;
-        if !status.is_success() {
-            return Err(KubeError::Api {
-                status,
-                message: extract_api_error_msg(&resp_bytes),
-            });
-        }
-        serde_json::from_slice(&resp_bytes)
-            .map_err(|e| KubeError::Decode(format!("decode POST {path}: {e}")))
+        self.send_json_with_timeout(Method::POST, path, payload, timeout)
+            .await
     }
 
     /// `PUT` JSON object (optimistic concurrency update with `resourceVersion`, e.g. `Lease` renew).
@@ -719,28 +714,8 @@ impl KubeClient {
         payload: &B,
         timeout: Duration,
     ) -> Result<T, KubeError> {
-        let bytes = serde_json::to_vec(payload)
-            .map_err(|e| KubeError::Decode(format!("encode PUT {path}: {e}")))?;
-        let deadline = Some(tokio::time::Instant::now() + timeout);
-        let resp = self
-            .send_request_with_auth_retry_deadline(
-                Method::PUT,
-                path,
-                Some("application/json"),
-                Bytes::from(bytes),
-                deadline,
-            )
-            .await?;
-        let status = resp.status();
-        let resp_bytes = Self::read_bounded_body(resp.into_body(), 1024 * 1024, deadline).await?;
-        if !status.is_success() {
-            return Err(KubeError::Api {
-                status,
-                message: extract_api_error_msg(&resp_bytes),
-            });
-        }
-        serde_json::from_slice(&resp_bytes)
-            .map_err(|e| KubeError::Decode(format!("decode PUT {path}: {e}")))
+        self.send_json_with_timeout(Method::PUT, path, payload, timeout)
+            .await
     }
 
     /// Patch a resource's `/status` subresource using `application/merge-patch+json`.
@@ -751,24 +726,15 @@ impl KubeClient {
     ) -> Result<(), KubeError> {
         let bytes = serde_json::to_vec(patch_body)
             .map_err(|e| KubeError::Decode(format!("encode PATCH {status_path}: {e}")))?;
-        let deadline = Some(tokio::time::Instant::now() + REQUEST_TIMEOUT);
-        let resp = self
-            .send_request_with_auth_retry_deadline(
-                Method::PATCH,
-                status_path,
-                Some("application/merge-patch+json"),
-                Bytes::from(bytes),
-                deadline,
-            )
-            .await?;
-        let status = resp.status();
-        let resp_bytes = Self::read_bounded_body(resp.into_body(), 1024 * 1024, deadline).await?;
-        if !status.is_success() {
-            return Err(KubeError::Api {
-                status,
-                message: extract_api_error_msg(&resp_bytes),
-            });
-        }
+        self.send_api_request(
+            Method::PATCH,
+            status_path,
+            Some("application/merge-patch+json"),
+            Bytes::from(bytes),
+            1024 * 1024,
+            REQUEST_TIMEOUT,
+        )
+        .await?;
         Ok(())
     }
 
@@ -959,46 +925,35 @@ impl KubeClient {
                     }
                     match serde_json::from_slice::<WatchEventRaw>(trimmed) {
                         Ok(ev) => match ev.event_type.as_str() {
-                            "ADDED" | "MODIFIED" => match serde_json::from_value::<T>(ev.object) {
-                                Ok(obj) => {
-                                    if let Some(new_rv) = obj.meta().resource_version.as_deref() {
-                                        if !new_rv.is_empty() {
-                                            *rv = new_rv.to_string();
+                            kind @ ("ADDED" | "MODIFIED" | "DELETED") => {
+                                match serde_json::from_value::<T>(ev.object) {
+                                    Ok(obj) => {
+                                        if let Some(new_rv) = obj.meta().resource_version.as_deref()
+                                        {
+                                            if !new_rv.is_empty() {
+                                                *rv = new_rv.to_string();
+                                            }
                                         }
+                                        *saw_event = true;
+                                        let action = if kind == "DELETED" {
+                                            WatchAction::Delete(obj)
+                                        } else {
+                                            WatchAction::Apply(obj)
+                                        };
+                                        on_event(action);
                                     }
-                                    *saw_event = true;
-                                    on_event(WatchAction::Apply(obj));
-                                }
-                                Err(e) => {
-                                    warn!(
-                                        resource = resource_label,
-                                        error = %e,
-                                        "failed to decode watch ADDED/MODIFIED object; relisting to avoid stale state"
-                                    );
-                                    *need_relist = true;
-                                    *stream_err = true;
-                                }
-                            },
-                            "DELETED" => match serde_json::from_value::<T>(ev.object) {
-                                Ok(obj) => {
-                                    if let Some(new_rv) = obj.meta().resource_version.as_deref() {
-                                        if !new_rv.is_empty() {
-                                            *rv = new_rv.to_string();
-                                        }
+                                    Err(e) => {
+                                        warn!(
+                                            resource = resource_label,
+                                            event_type = kind,
+                                            error = %e,
+                                            "failed to decode watch object; relisting to avoid stale state"
+                                        );
+                                        *need_relist = true;
+                                        *stream_err = true;
                                     }
-                                    *saw_event = true;
-                                    on_event(WatchAction::Delete(obj));
                                 }
-                                Err(e) => {
-                                    warn!(
-                                        resource = resource_label,
-                                        error = %e,
-                                        "failed to decode watch DELETED object; relisting to avoid stale state"
-                                    );
-                                    *need_relist = true;
-                                    *stream_err = true;
-                                }
-                            },
+                            }
                             "BOOKMARK" => {
                                 if let Some(new_rv) = ev
                                     .object
@@ -1202,6 +1157,25 @@ fn extract_api_error_msg(bytes: &[u8]) -> String {
         format!("{prefix}...")
     } else {
         trimmed.to_string()
+    }
+}
+
+fn load_pem_data_or_file(
+    data_b64: Option<&str>,
+    file_path: Option<&str>,
+    resolve_path: &impl Fn(&str) -> PathBuf,
+    label: &str,
+) -> Result<Option<Vec<u8>>, KubeError> {
+    if let Some(b64) = data_b64 {
+        Ok(Some(B64.decode(b64.trim()).map_err(|e| {
+            KubeError::Config(format!("invalid {label} base64: {e}"))
+        })?))
+    } else if let Some(path) = file_path {
+        Ok(Some(std::fs::read(resolve_path(path)).map_err(|e| {
+            KubeError::Config(format!("failed to read {label} '{path}': {e}"))
+        })?))
+    } else {
+        Ok(None)
     }
 }
 

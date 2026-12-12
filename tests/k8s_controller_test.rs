@@ -1,12 +1,17 @@
 #![cfg(feature = "k8s")]
 
+mod common;
+
+use arc_swap::ArcSwap;
 use axle::k8s::client::{KubeClient, KubeClientConfig};
 use axle::k8s::controller::spawn_kube_reconciler;
 use axle::k8s::{KubeControllerConfig, KubeMode};
-use axle::server::{serve_with_listener, serve_with_listener_and_tls_holder};
+use axle::proxy::GatewayState;
+use axle::server::{serve_with_listener, serve_with_listener_and_tls_holder, TlsAcceptorHolder};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use bytes::Bytes;
+use common::{build_insecure_tls_connector, spawn_mock_server_addr as spawn_pod};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Frame, Incoming};
@@ -23,32 +28,51 @@ use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, oneshot, watch};
 
-/// Lightweight mock HTTP/1.1 upstream pod returning its SocketAddr.
-async fn spawn_pod<F, Fut>(handler: F) -> SocketAddr
-where
-    F: Fn(Request<Incoming>) -> Fut + Send + Sync + 'static,
-    Fut: std::future::Future<Output = Response<Full<Bytes>>> + Send + 'static,
-{
+fn test_kube_client(base_url: String) -> KubeClient {
+    KubeClient::from_config(KubeClientConfig {
+        base_url,
+        ca_pem: None,
+        client_cert_pem: None,
+        client_key_pem: None,
+        insecure_skip_tls_verify: false,
+        bearer_token: None,
+        bearer_token_file: None,
+    })
+    .unwrap()
+}
+
+async fn spawn_http_gw_listener(
+    state_holder: &Arc<ArcSwap<GatewayState>>,
+) -> (SocketAddr, oneshot::Sender<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let handler = Arc::new(handler);
+    let (tx, rx) = oneshot::channel::<()>();
+    let sh = Arc::clone(state_holder);
     tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            let h = Arc::clone(&handler);
-            tokio::spawn(async move {
-                let io = TokioIo::new(stream);
-                let svc = service_fn(move |req| {
-                    let h = Arc::clone(&h);
-                    async move { Ok::<_, Infallible>(h(req).await) }
-                });
-                let _ = http1::Builder::new().serve_connection(io, svc).await;
-            });
-        }
+        let _ = serve_with_listener(listener, sh, None, async move {
+            let _ = rx.await;
+        })
+        .await;
     });
-    addr
+    (addr, tx)
+}
+
+async fn spawn_tls_gw_listener(
+    state_holder: &Arc<ArcSwap<GatewayState>>,
+    tls_holder: &TlsAcceptorHolder,
+) -> (SocketAddr, oneshot::Sender<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    let sh = Arc::clone(state_holder);
+    let th = Arc::clone(tls_holder);
+    tokio::spawn(async move {
+        let _ = serve_with_listener_and_tls_holder(listener, sh, th, async move {
+            let _ = rx.await;
+        })
+        .await;
+    });
+    (addr, tx)
 }
 
 type MockBody = http_body_util::combinators::BoxBody<Bytes, Infallible>;
@@ -237,7 +261,6 @@ fn json_resp(status: StatusCode, val: Value) -> Response<MockBody> {
 #[tokio::test]
 async fn k8s_ingress_end_to_end_sni_tls_live_endpointslice_update_and_status() {
     use rustls::pki_types::ServerName;
-    use tokio_rustls::TlsConnector;
 
     let _ = rustls::crypto::ring::default_provider().install_default();
 
@@ -389,17 +412,8 @@ async fn k8s_ingress_end_to_end_sni_tls_live_endpointslice_update_and_status() {
     let (stop_tx, stop_rx) = watch::channel(false);
     let handles = spawn_kube_reconciler(kube_client, cfg, stop_rx);
 
-    let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let tls_addr = tls_listener.local_addr().unwrap();
-    let (srv_tx, srv_rx) = oneshot::channel::<()>();
-    let sh = Arc::clone(&handles.state_holder);
-    let th = Arc::clone(&handles.tls_holder);
-    tokio::spawn(async move {
-        let _ = serve_with_listener_and_tls_holder(tls_listener, sh, th, async move {
-            let _ = srv_rx.await;
-        })
-        .await;
-    });
+    let (tls_addr, srv_tx) =
+        spawn_tls_gw_listener(&handles.state_holder, &handles.tls_holder).await;
 
     // Wait until controller reconciles endpoints & TLS secret
     for _ in 0..80 {
@@ -416,49 +430,8 @@ async fn k8s_ingress_end_to_end_sni_tls_live_endpointslice_update_and_status() {
     );
 
     // Verify SNI TLS handshake presents the K8s Secret cert for app.local
-    #[derive(Debug)]
-    struct AnyCert;
-    impl rustls::client::danger::ServerCertVerifier for AnyCert {
-        fn verify_server_cert(
-            &self,
-            _: &rustls::pki_types::CertificateDer<'_>,
-            _: &[rustls::pki_types::CertificateDer<'_>],
-            _: &ServerName<'_>,
-            _: &[u8],
-            _: rustls::pki_types::UnixTime,
-        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-            Ok(rustls::client::danger::ServerCertVerified::assertion())
-        }
-        fn verify_tls12_signature(
-            &self,
-            _: &[u8],
-            _: &rustls::pki_types::CertificateDer<'_>,
-            _: &rustls::DigitallySignedStruct,
-        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-        }
-        fn verify_tls13_signature(
-            &self,
-            _: &[u8],
-            _: &rustls::pki_types::CertificateDer<'_>,
-            _: &rustls::DigitallySignedStruct,
-        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-        }
-        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-            rustls::crypto::ring::default_provider()
-                .signature_verification_algorithms
-                .supported_schemes()
-        }
-    }
-    let tls_cfg = Arc::new(
-        rustls::ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AnyCert))
-            .with_no_client_auth(),
-    );
     let tcp = TcpStream::connect(tls_addr).await.unwrap();
-    let tls = TlsConnector::from(tls_cfg)
+    let tls = build_insecure_tls_connector()
         .connect(ServerName::try_from("app.local").unwrap(), tcp)
         .await
         .unwrap();
@@ -737,16 +710,7 @@ async fn k8s_gateway_api_httproute_weights_filters_referencegrant_and_410_relist
     );
 
     let api_url = Arc::clone(&api).start().await;
-    let kube_client = KubeClient::from_config(KubeClientConfig {
-        base_url: api_url,
-        ca_pem: None,
-        client_cert_pem: None,
-        client_key_pem: None,
-        insecure_skip_tls_verify: false,
-        bearer_token: None,
-        bearer_token_file: None,
-    })
-    .unwrap();
+    let kube_client = test_kube_client(api_url);
 
     let cfg = KubeControllerConfig {
         mode: KubeMode::Gateway,
@@ -759,16 +723,7 @@ async fn k8s_gateway_api_httproute_weights_filters_referencegrant_and_410_relist
     let (stop_tx, stop_rx) = watch::channel(false);
     let handles = spawn_kube_reconciler(kube_client, cfg, stop_rx);
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let gw_addr = listener.local_addr().unwrap();
-    let (srv_tx, srv_rx) = oneshot::channel::<()>();
-    let sh = Arc::clone(&handles.state_holder);
-    tokio::spawn(async move {
-        let _ = serve_with_listener(listener, sh, None, async move {
-            let _ = srv_rx.await;
-        })
-        .await;
-    });
+    let (gw_addr, srv_tx) = spawn_http_gw_listener(&handles.state_holder).await;
 
     for _ in 0..80 {
         if !handles.state_holder.load().config.endpoints.is_empty()
@@ -1201,28 +1156,9 @@ async fn k8s_gateway_dual_http_https_isolation_poison_pill_zero_ready_and_readin
     let (stop_tx, stop_rx) = watch::channel(false);
     let handles = spawn_kube_reconciler(kube_client, cfg, stop_rx);
 
-    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let http_addr = http_listener.local_addr().unwrap();
-    let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let tls_addr = tls_listener.local_addr().unwrap();
-
-    let (http_tx, http_rx) = oneshot::channel::<()>();
-    let (tls_tx, tls_rx) = oneshot::channel::<()>();
-    let sh_http = Arc::clone(&handles.state_holder);
-    let sh_tls = Arc::clone(&handles.state_holder);
-    let th_tls = Arc::clone(&handles.tls_holder);
-    tokio::spawn(async move {
-        let _ = serve_with_listener(http_listener, sh_http, None, async move {
-            let _ = http_rx.await;
-        })
-        .await;
-    });
-    tokio::spawn(async move {
-        let _ = serve_with_listener_and_tls_holder(tls_listener, sh_tls, th_tls, async move {
-            let _ = tls_rx.await;
-        })
-        .await;
-    });
+    let (http_addr, http_tx) = spawn_http_gw_listener(&handles.state_holder).await;
+    let (tls_addr, tls_tx) =
+        spawn_tls_gw_listener(&handles.state_holder, &handles.tls_holder).await;
 
     let http_client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -1580,16 +1516,7 @@ async fn k8s_gateway_fase3_header_query_matching_request_mirror_and_grpcroute() 
     );
 
     let api_url = Arc::clone(&api).start().await;
-    let kube_client = KubeClient::from_config(KubeClientConfig {
-        base_url: api_url,
-        ca_pem: None,
-        client_cert_pem: None,
-        client_key_pem: None,
-        insecure_skip_tls_verify: false,
-        bearer_token: None,
-        bearer_token_file: None,
-    })
-    .unwrap();
+    let kube_client = test_kube_client(api_url);
 
     let cfg = KubeControllerConfig {
         mode: KubeMode::Gateway,
@@ -1601,16 +1528,7 @@ async fn k8s_gateway_fase3_header_query_matching_request_mirror_and_grpcroute() 
     let (stop_tx, stop_rx) = watch::channel(false);
     let handles = spawn_kube_reconciler(kube_client, cfg, stop_rx);
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let gw_addr = listener.local_addr().unwrap();
-    let (srv_tx, srv_rx) = oneshot::channel::<()>();
-    let sh = Arc::clone(&handles.state_holder);
-    tokio::spawn(async move {
-        let _ = serve_with_listener(listener, sh, None, async move {
-            let _ = srv_rx.await;
-        })
-        .await;
-    });
+    let (gw_addr, srv_tx) = spawn_http_gw_listener(&handles.state_holder).await;
 
     for _ in 0..80 {
         if handles.state_holder.load().config.endpoints.len() >= 6

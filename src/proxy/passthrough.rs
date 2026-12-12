@@ -1,15 +1,15 @@
-use crate::config::compiled::{CompiledEndpoint, HostOverride, ResolveUriError};
+use crate::config::compiled::CompiledEndpoint;
 use crate::metrics::Metrics;
+use crate::middleware::circuit_breaker::CircuitPermit;
 use crate::proxy::aggregate::{read_limited_body, BackendCallError};
 use crate::proxy::client::{
-    is_forwarding_header, is_hop_by_hop_header, parse_connection_headers, UpstreamBody,
-    UpstreamClient, BODY_ERR_CLIENT_ABORT, BODY_ERR_NONE, BODY_ERR_TOO_LARGE,
+    parse_connection_headers, UpstreamBody, UpstreamClient, BODY_ERR_CLIENT_ABORT, BODY_ERR_NONE,
+    BODY_ERR_TOO_LARGE,
 };
+use crate::proxy::upstream::{self, UpstreamHeaderCtx};
 use crate::proxy::{full_body, ProxyBody};
 use bytes::Bytes;
-use http::header::{
-    HeaderMap, HeaderName, HeaderValue, CONNECTION, CONTENT_TYPE, HOST, TE, UPGRADE,
-};
+use http::header::{HeaderMap, HeaderName, HeaderValue, CONNECTION, HOST, TE, UPGRADE};
 use http::{Method, Request, StatusCode};
 use hyper::body::Incoming;
 use hyper::upgrade::OnUpgrade;
@@ -195,6 +195,33 @@ fn strip_hop_by_hop_in_place(
     }
 }
 
+#[inline]
+fn check_client_body_error(
+    body_err_kind: Option<&Arc<AtomicU8>>,
+    attempt_span: Option<&tracing::Span>,
+    cb_permit: &mut Option<CircuitPermit<'_>>,
+) -> Option<BackendCallError> {
+    let client_err = body_err_kind
+        .map(|flag| flag.load(Ordering::Acquire))
+        .unwrap_or(BODY_ERR_NONE);
+    let err = match client_err {
+        BODY_ERR_TOO_LARGE => BackendCallError {
+            status: StatusCode::PAYLOAD_TOO_LARGE,
+            message: "request body exceeded max_body_bytes".into(),
+        },
+        BODY_ERR_CLIENT_ABORT => BackendCallError {
+            status: StatusCode::BAD_REQUEST,
+            message: "client request body aborted or unreadable".into(),
+        },
+        _ => return None,
+    };
+    if let Some(span) = attempt_span {
+        span.record("outcome", "client_body_error");
+    }
+    drop(cb_permit.take());
+    Some(err)
+}
+
 /// Zero-copy `no-op` proxy fast path:
 /// - Streams upstream frames (including HTTP/2 trailers for gRPC and chunked SSE) without buffering.
 /// - Mutates upstream `HeaderMap` in-place (zero header table clones).
@@ -224,34 +251,7 @@ pub async fn execute_passthrough(
     tracing_enabled: bool,
 ) -> Result<PassthroughResponse, BackendCallError> {
     let backend = &endpoint.backends[0];
-
-    // If pre-upstream work (auth/body read) already exhausted the endpoint budget,
-    // fail without acquiring or blaming the backend's circuit breaker / outlier detector.
-    if (backend.circuit_breaker.is_some() || backend.health_pool.is_some())
-        && tokio::time::Instant::now() >= endpoint_deadline
-    {
-        return Err(BackendCallError {
-            status: StatusCode::GATEWAY_TIMEOUT,
-            message: "endpoint timeout exceeded".into(),
-        });
-    }
-
-    let mut cb_permit = if let Some(cb) = &backend.circuit_breaker {
-        match cb.acquire() {
-            Some(p) => Some(p),
-            None => {
-                metrics
-                    .circuit_open_rejections
-                    .fetch_add(1, Ordering::Relaxed);
-                return Err(BackendCallError {
-                    status: StatusCode::SERVICE_UNAVAILABLE,
-                    message: "upstream circuit breaker is open".into(),
-                });
-            }
-        }
-    } else {
-        None
-    };
+    let mut cb_permit = upstream::acquire_backend_permit(backend, metrics, endpoint_deadline)?;
 
     let is_ws =
         client_upgrade.is_some() && !backend.http2_only && is_websocket_upgrade(req_headers);
@@ -263,6 +263,7 @@ pub async fn execute_passthrough(
         PassthroughReqBody::Stream(incoming) => (Some(incoming), None),
     };
     let is_streamed = streamed_body.is_some();
+    let has_body = is_streamed || buffered_body.as_ref().is_some_and(|b| !b.is_empty());
     let body_err_kind = if is_streamed {
         Some(Arc::new(AtomicU8::new(BODY_ERR_NONE)))
     } else {
@@ -297,41 +298,29 @@ pub async fn execute_passthrough(
     }
 
     for attempt in 0..max_attempts {
-        let attempt_deadline = if need_inner_timeout {
-            let attempt_start = tokio::time::Instant::now();
-            if attempt_start >= endpoint_deadline {
-                if last_err.is_none() {
-                    last_err = Some(BackendCallError {
-                        status: StatusCode::GATEWAY_TIMEOUT,
-                        message: "upstream request timed out".into(),
-                    });
-                }
-                break;
+        let Some(attempt_deadline) = upstream::compute_attempt_deadline(
+            need_inner_timeout,
+            backend.timeout,
+            endpoint_deadline,
+        ) else {
+            if last_err.is_none() {
+                last_err = Some(BackendCallError {
+                    status: StatusCode::GATEWAY_TIMEOUT,
+                    message: "upstream request timed out".into(),
+                });
             }
-            (attempt_start + backend.timeout).min(endpoint_deadline)
-        } else {
-            endpoint_deadline
+            break;
         };
 
-        let (target_uri, host_slot, host_in_flight) = backend
-            .resolve_uri_with_slot(
-                start_host_idx,
-                attempt,
-                req_path,
-                params,
-                filtered_query,
-                prev_host_slot.as_deref(),
-            )
-            .map_err(|e| match e {
-                ResolveUriError::NoAvailableHosts => BackendCallError {
-                    status: StatusCode::SERVICE_UNAVAILABLE,
-                    message: "no upstream hosts available from discovery".into(),
-                },
-                ResolveUriError::InvalidUri(err) => BackendCallError {
-                    status: StatusCode::BAD_GATEWAY,
-                    message: format!("invalid upstream URI: {err}"),
-                },
-            })?;
+        let (target_uri, host_slot, host_in_flight) = upstream::resolve_attempt_uri(
+            backend,
+            start_host_idx,
+            attempt,
+            req_path,
+            params,
+            filtered_query,
+            prev_host_slot.as_deref(),
+        )?;
 
         let out_body = match streamed_body.take() {
             Some(incoming) => UpstreamBody::stream(
@@ -347,159 +336,34 @@ pub async fn execute_passthrough(
         let mut upstream_req = Request::new(out_body);
         *upstream_req.method_mut() = method.clone();
         *upstream_req.uri_mut() = target_uri;
-        let out_hdrs = upstream_req.headers_mut();
-        out_hdrs.reserve(
-            (if scan_req_headers {
-                req_headers.len()
-            } else {
-                0
-            }) + forwarding_headers.len()
-                + propagated_headers.len()
-                + backend.extra_headers.len()
-                + 2,
+        upstream::populate_upstream_headers::<true, false, true>(
+            upstream_req.headers_mut(),
+            &UpstreamHeaderCtx {
+                endpoint,
+                backend,
+                req_headers,
+                req_authority,
+                conn_nominated: &conn_nominated,
+                forwarding_headers,
+                propagated_headers,
+                claim_headers,
+                is_ws,
+                has_body,
+            },
         );
 
-        if scan_req_headers {
-            for (name, value) in req_headers {
-                let lower = name.as_str();
-                if is_ws {
-                    if lower == "connection" || lower == "upgrade" {
-                        continue;
-                    }
-                    if lower.starts_with("sec-websocket-") {
-                        if !backend.removes_request_header(name) {
-                            out_hdrs.append(name.clone(), value.clone());
-                        }
-                        continue;
-                    }
-                }
-                if !is_hop_by_hop_header(lower)
-                    && !is_forwarding_header(lower)
-                    && !conn_nominated.iter().any(|h| h == name)
-                    && endpoint.input_headers.allows(name)
-                    && !backend.removes_request_header(name)
-                {
-                    out_hdrs.append(name.clone(), value.clone());
-                }
-            }
-            if is_ws {
-                // Emit canonical upgrade headers only (never forward arbitrary client Connection tokens).
-                out_hdrs.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
-                out_hdrs.insert(UPGRADE, HeaderValue::from_static("websocket"));
-            }
-        }
-
-        if (is_streamed || buffered_body.as_ref().is_some_and(|b| !b.is_empty()))
-            && !backend.removes_request_header(&CONTENT_TYPE)
-        {
-            if let Some(ct) = req_headers.get(CONTENT_TYPE) {
-                out_hdrs.insert(CONTENT_TYPE, ct.clone());
-            }
-        }
-
-        // RFC 9113 §8.2.2 / gRPC: forward `TE: trailers` ONLY when every TE value is exactly
-        // "trailers" (strip all other TE values as hop-by-hop) and not explicitly removed.
-        if (backend.http2_only || endpoint.input_headers.allows(&TE))
-            && !backend.removes_request_header(&TE)
-            && req_headers.contains_key(TE)
-        {
-            let only_trailers = req_headers.get_all(TE).iter().all(|v| {
-                v.to_str()
-                    .is_ok_and(|s| s.trim().eq_ignore_ascii_case("trailers"))
-            });
-            if only_trailers {
-                out_hdrs.insert(TE, HeaderValue::from_static("trailers"));
-            }
-        }
-
-        // Always strip every configured JWT claim target header even if absent from the token
-        if !out_hdrs.is_empty() {
-            for hdr_name in claim_headers {
-                out_hdrs.remove(hdr_name);
-            }
-        }
-
-        // Gateway-controlled proxy forwarding headers (never client-supplied)
-        for (name, value) in forwarding_headers {
-            out_hdrs.insert(name.clone(), value.clone());
-        }
-
-        // Gateway-controlled propagated JWT claims and correlation ID
-        for (name, value) in propagated_headers {
-            out_hdrs.insert(name.clone(), value.clone());
-        }
-
-        // Gateway-controlled backend static extra headers override any client values
-        for (name, value) in &backend.extra_headers {
-            out_hdrs.insert(name.clone(), value.clone());
-        }
-        // Gateway API RequestHeaderModifier.add headers append to existing client values
-        for (name, value) in &backend.add_headers {
-            out_hdrs.append(name.clone(), value.clone());
-        }
-
-        // Per-backend Host override (default leaves Host unset so hyper derives it from upstream URI)
-        match &backend.host_override {
-            HostOverride::Default => {}
-            HostOverride::Fixed(hv) => {
-                out_hdrs.insert(HOST, hv.clone());
-            }
-            HostOverride::Preserve => {
-                if let Some(hv) = req_headers.get(HOST) {
-                    out_hdrs.insert(HOST, hv.clone());
-                } else if let Some(auth) = req_authority {
-                    if let Ok(hv) = HeaderValue::from_str(auth.as_str()) {
-                        out_hdrs.insert(HOST, hv);
-                    }
-                }
-            }
-        }
-
         metrics.inc_backend_request();
-        let attempt_span = if tracing_enabled {
-            let server_addr = upstream_req
-                .uri()
-                .authority()
-                .map(|a| a.as_str())
-                .unwrap_or("");
-            let span_name = format!("upstream {method}");
-            let span = tracing::info_span!(
-                "upstream_attempt",
-                otel.name = %span_name,
-                otel.kind = "client",
-                server.address = server_addr,
-                retry.attempt = attempt as i64,
-                outcome = tracing::field::Empty,
-                http.response.status_code = tracing::field::Empty,
-            );
-            crate::telemetry::inject_span_context(&span, upstream_req.headers_mut());
-            Some(span)
-        } else {
-            None
-        };
+        let attempt_span =
+            upstream::start_upstream_span(tracing_enabled, method, &mut upstream_req, attempt);
         let call_start = std::time::Instant::now();
 
-        let resp_res = if need_inner_timeout {
-            match tokio::time::timeout_at(attempt_deadline, client.request(upstream_req)).await {
-                Ok(r) => r.map_err(|e| {
-                    (
-                        StatusCode::BAD_GATEWAY,
-                        format!("upstream request failed: {e}"),
-                    )
-                }),
-                Err(_) => Err((
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "upstream request timed out".into(),
-                )),
-            }
-        } else {
-            client.request(upstream_req).await.map_err(|e| {
-                (
-                    StatusCode::BAD_GATEWAY,
-                    format!("upstream request failed: {e}"),
-                )
-            })
-        };
+        let resp_res = upstream::send_upstream_request(
+            client,
+            upstream_req,
+            need_inner_timeout,
+            attempt_deadline,
+        )
+        .await;
 
         let mut resp = match resp_res {
             Ok(r) => r,
@@ -507,29 +371,12 @@ pub async fn execute_passthrough(
                 // Client-side body limit or abort errors must never blame the upstream backend,
                 // circuit breaker, or passive outlier detector (drop permit with no outcome so a
                 // half-open probe reopens via Drop without incrementing consecutive_errors).
-                let client_err = body_err_kind
-                    .as_ref()
-                    .map(|flag| flag.load(Ordering::Acquire))
-                    .unwrap_or(BODY_ERR_NONE);
-                if client_err == BODY_ERR_TOO_LARGE {
-                    if let Some(span) = &attempt_span {
-                        span.record("outcome", "client_body_error");
-                    }
-                    drop(cb_permit.take());
-                    return Err(BackendCallError {
-                        status: StatusCode::PAYLOAD_TOO_LARGE,
-                        message: "request body exceeded max_body_bytes".into(),
-                    });
-                }
-                if client_err == BODY_ERR_CLIENT_ABORT {
-                    if let Some(span) = &attempt_span {
-                        span.record("outcome", "client_body_error");
-                    }
-                    drop(cb_permit.take());
-                    return Err(BackendCallError {
-                        status: StatusCode::BAD_REQUEST,
-                        message: "client request body aborted or unreadable".into(),
-                    });
+                if let Some(err) = check_client_body_error(
+                    body_err_kind.as_ref(),
+                    attempt_span.as_ref(),
+                    &mut cb_permit,
+                ) {
+                    return Err(err);
                 }
                 if let Some(span) = &attempt_span {
                     span.record(
@@ -548,28 +395,18 @@ pub async fn execute_passthrough(
                 backend.record_passive_outcome(host_slot.as_deref(), true);
                 last_err = Some(BackendCallError { status, message });
                 drop(host_in_flight);
-                if attempt + 1 < max_attempts {
-                    if let Some(delay) = crate::proxy::retry_delay_within_deadline(
-                        backend.retry_backoff,
-                        attempt + 1,
-                        endpoint_deadline,
-                    ) {
-                        if backend
-                            .retry_budget
-                            .as_ref()
-                            .is_none_or(|rb| rb.try_acquire_retry())
-                        {
-                            prev_host_slot = host_slot;
-                            metrics.backend_retries.fetch_add(1, Ordering::Relaxed);
-                            if !delay.is_zero() {
-                                tokio::time::sleep(delay).await;
-                            }
-                            continue;
-                        }
-                        metrics
-                            .retry_budget_exhausted
-                            .fetch_add(1, Ordering::Relaxed);
+                if let Some(delay) = upstream::try_acquire_retry_delay(
+                    backend,
+                    metrics,
+                    attempt,
+                    max_attempts,
+                    endpoint_deadline,
+                ) {
+                    prev_host_slot = host_slot;
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
                     }
+                    continue;
                 }
                 break;
             }
@@ -578,29 +415,12 @@ pub async fn execute_passthrough(
         let status = resp.status();
 
         if status.is_server_error() {
-            let client_err = body_err_kind
-                .as_ref()
-                .map(|flag| flag.load(Ordering::Acquire))
-                .unwrap_or(BODY_ERR_NONE);
-            if client_err == BODY_ERR_TOO_LARGE {
-                if let Some(span) = &attempt_span {
-                    span.record("outcome", "client_body_error");
-                }
-                drop(cb_permit.take());
-                return Err(BackendCallError {
-                    status: StatusCode::PAYLOAD_TOO_LARGE,
-                    message: "request body exceeded max_body_bytes".into(),
-                });
-            }
-            if client_err == BODY_ERR_CLIENT_ABORT {
-                if let Some(span) = &attempt_span {
-                    span.record("outcome", "client_body_error");
-                }
-                drop(cb_permit.take());
-                return Err(BackendCallError {
-                    status: StatusCode::BAD_REQUEST,
-                    message: "client request body aborted or unreadable".into(),
-                });
+            if let Some(err) = check_client_body_error(
+                body_err_kind.as_ref(),
+                attempt_span.as_ref(),
+                &mut cb_permit,
+            ) {
+                return Err(err);
             }
         }
 
@@ -620,39 +440,31 @@ pub async fn execute_passthrough(
             .metrics
             .record(call_start.elapsed().as_micros() as u64);
 
-        if backend.should_retry_status(status) && attempt + 1 < max_attempts {
-            if let Some(delay) = crate::proxy::retry_delay_within_deadline(
-                backend.retry_backoff,
-                attempt + 1,
+        if backend.should_retry_status(status) {
+            if let Some(delay) = upstream::try_acquire_retry_delay(
+                backend,
+                metrics,
+                attempt,
+                max_attempts,
                 endpoint_deadline,
             ) {
-                if backend
-                    .retry_budget
-                    .as_ref()
-                    .is_none_or(|rb| rb.try_acquire_retry())
-                {
-                    if status.is_server_error() {
-                        metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
-                        backend.record_passive_outcome(host_slot.as_deref(), true);
-                    } else {
-                        backend.record_passive_outcome(host_slot.as_deref(), false);
-                    }
-                    last_err = Some(BackendCallError {
-                        status,
-                        message: format!("upstream returned status {}", status.as_u16()),
-                    });
-                    drop(host_in_flight);
-                    drop(resp);
-                    prev_host_slot = host_slot;
-                    metrics.backend_retries.fetch_add(1, Ordering::Relaxed);
-                    if !delay.is_zero() {
-                        tokio::time::sleep(delay).await;
-                    }
-                    continue;
+                if status.is_server_error() {
+                    metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+                    backend.record_passive_outcome(host_slot.as_deref(), true);
+                } else {
+                    backend.record_passive_outcome(host_slot.as_deref(), false);
                 }
-                metrics
-                    .retry_budget_exhausted
-                    .fetch_add(1, Ordering::Relaxed);
+                last_err = Some(BackendCallError {
+                    status,
+                    message: format!("upstream returned status {}", status.as_u16()),
+                });
+                drop(host_in_flight);
+                drop(resp);
+                prev_host_slot = host_slot;
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                continue;
             }
         }
 
@@ -798,18 +610,13 @@ pub async fn execute_passthrough(
             };
             match body_res {
                 Ok(body) => {
-                    if status.is_server_error() {
-                        metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
-                        backend.record_passive_outcome(host_slot.as_deref(), true);
-                        if let Some(permit) = cb_permit.take() {
-                            permit.record_failure();
-                        }
-                    } else {
-                        backend.record_passive_outcome(host_slot.as_deref(), false);
-                        if let Some(permit) = cb_permit.take() {
-                            permit.record_success();
-                        }
-                    }
+                    upstream::record_backend_status_outcome(
+                        backend,
+                        metrics,
+                        host_slot.as_deref(),
+                        &mut cb_permit,
+                        status.is_server_error(),
+                    );
                     return Ok(PassthroughResponse {
                         status,
                         headers: resp_parts.headers,
@@ -820,60 +627,52 @@ pub async fn execute_passthrough(
                     if is_backend_fault {
                         metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
                         backend.record_passive_outcome(host_slot.as_deref(), true);
-                        if attempt + 1 < max_attempts {
-                            if let Some(delay) = crate::proxy::retry_delay_within_deadline(
-                                backend.retry_backoff,
-                                attempt + 1,
-                                endpoint_deadline,
-                            ) {
-                                if backend
-                                    .retry_budget
-                                    .as_ref()
-                                    .is_none_or(|rb| rb.try_acquire_retry())
-                                {
-                                    prev_host_slot = host_slot;
-                                    last_err = Some(err);
-                                    metrics.backend_retries.fetch_add(1, Ordering::Relaxed);
-                                    drop(host_in_flight);
-                                    if !delay.is_zero() {
-                                        tokio::time::sleep(delay).await;
-                                    }
-                                    continue;
-                                }
-                                metrics
-                                    .retry_budget_exhausted
-                                    .fetch_add(1, Ordering::Relaxed);
+                        if let Some(delay) = upstream::try_acquire_retry_delay(
+                            backend,
+                            metrics,
+                            attempt,
+                            max_attempts,
+                            endpoint_deadline,
+                        ) {
+                            prev_host_slot = host_slot;
+                            last_err = Some(err);
+                            drop(host_in_flight);
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
                             }
+                            continue;
                         }
                         if let Some(permit) = cb_permit.take() {
                             permit.record_failure();
                         }
                     } else if status.is_server_error() {
-                        metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
-                        backend.record_passive_outcome(host_slot.as_deref(), true);
+                        upstream::record_backend_status_outcome(
+                            backend,
+                            metrics,
+                            host_slot.as_deref(),
+                            &mut cb_permit,
+                            true,
+                        );
+                    } else {
+                        // Local max_body_bytes limit is not an upstream outage: do not retry or
+                        // trip breaker; close any half-open probe while leaving CLOSED error count unchanged.
+                        backend.record_passive_outcome(host_slot.as_deref(), false);
                         if let Some(permit) = cb_permit.take() {
-                            permit.record_failure();
+                            permit.disarm_non_failure();
                         }
-                    } else if let Some(permit) = cb_permit.take() {
-                        permit.record_success();
                     }
                     return Err(err);
                 }
             }
         }
 
-        if status.is_server_error() {
-            metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
-            backend.record_passive_outcome(host_slot.as_deref(), true);
-            if let Some(permit) = cb_permit.take() {
-                permit.record_failure();
-            }
-        } else {
-            backend.record_passive_outcome(host_slot.as_deref(), false);
-            if let Some(permit) = cb_permit.take() {
-                permit.record_success();
-            }
-        }
+        upstream::record_backend_status_outcome(
+            backend,
+            metrics,
+            host_slot.as_deref(),
+            &mut cb_permit,
+            status.is_server_error(),
+        );
 
         // True zero-copy, zero-Box streaming (DATA + HTTP/2 TRAILERS passed straight through).
         // When `least_connections` is enabled, keep `host_in_flight` alive until the stream ends.
@@ -888,19 +687,5 @@ pub async fn execute_passthrough(
         });
     }
 
-    if let Some(permit) = cb_permit.take() {
-        if last_err
-            .as_ref()
-            .is_some_and(|e| !e.status.is_server_error())
-        {
-            permit.record_success();
-        } else {
-            permit.record_failure();
-        }
-    }
-
-    Err(last_err.unwrap_or_else(|| BackendCallError {
-        status: StatusCode::BAD_GATEWAY,
-        message: "upstream request failed".into(),
-    }))
+    Err(upstream::settle_cb_on_exhaustion(cb_permit, last_err))
 }

@@ -6,12 +6,98 @@ use super::{
 use http::header::{HeaderName, HeaderValue};
 use http::{Method, Uri};
 use ipnet::IpNet;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 
 const SUPPORTED_JWT_ALGS: &[&str] = &[
     "HS256", "HS384", "HS512", "RS256", "RS384", "RS512", "ES256", "ES384",
 ];
+
+/// Canonical conflict-detection key shared between static config validation and K8s translation.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct RouteConflictKey {
+    pub host: Option<String>,
+    pub protocol: ListenerProtocol,
+    pub method: String,
+    pub is_prefix: bool,
+    pub path: String,
+    pub match_headers: Vec<(String, String)>,
+    pub match_query_params: Vec<(String, String)>,
+}
+
+/// Expand an optional `ListenerProtocol` into the concrete listener protocol slice(s) it occupies.
+#[inline]
+pub(crate) fn canonical_route_protocols(
+    protocol: Option<ListenerProtocol>,
+) -> &'static [ListenerProtocol] {
+    match protocol {
+        Some(ListenerProtocol::Http) => &[ListenerProtocol::Http],
+        Some(ListenerProtocol::Https) => &[ListenerProtocol::Https],
+        None => &[ListenerProtocol::Http, ListenerProtocol::Https],
+    }
+}
+
+fn validate_header_map(field: &str, map: &HashMap<String, String>, errors: &mut Vec<String>) {
+    for (k, v) in map {
+        if HeaderName::from_bytes(k.as_bytes()).is_err() {
+            errors.push(format!("{field}: invalid header name '{k}'"));
+        }
+        if HeaderValue::from_str(v).is_err() {
+            errors.push(format!("{field}: invalid header value for '{k}'"));
+        }
+    }
+}
+
+fn validate_header_names(
+    field: &str,
+    list: &[String],
+    allow_wildcard: bool,
+    errors: &mut Vec<String>,
+) {
+    for hdr in list {
+        if !(allow_wildcard && hdr == "*") && HeaderName::from_bytes(hdr.as_bytes()).is_err() {
+            errors.push(format!("{field}: invalid header name '{hdr}'"));
+        }
+    }
+}
+
+fn validate_rate_limit_auth_compat(
+    prefix: &str,
+    global_only: bool,
+    effective_rl: Option<&RateLimitConfig>,
+    effective_auth: Option<&AuthConfig>,
+    errors: &mut Vec<String>,
+) {
+    let Some(rl) = effective_rl else {
+        return;
+    };
+    let rl_scope = if global_only {
+        "global rate_limit"
+    } else {
+        "rate_limit"
+    };
+    let auth_scope = if global_only { "global" } else { "effective" };
+    let auth_suffix = if global_only {
+        ""
+    } else {
+        " (endpoint or global)"
+    };
+    match rl.strategy {
+        RateLimitStrategy::ApiKey if effective_auth.is_none_or(|a| a.api_key.is_none()) => {
+            errors.push(format!(
+                "{prefix}: {rl_scope} strategy 'api_key' requires {auth_scope} 'api_key' authentication{auth_suffix}"
+            ));
+        }
+        RateLimitStrategy::JwtClaim
+            if effective_auth.is_none_or(|a| a.jwt.is_none() && a.introspection.is_none()) =>
+        {
+            errors.push(format!(
+                "{prefix}: {rl_scope} strategy 'jwt_claim' requires {auth_scope} 'jwt' or 'introspection' authentication{auth_suffix}"
+            ));
+        }
+        _ => {}
+    }
+}
 
 pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
     let mut errors = Vec::new();
@@ -407,71 +493,32 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         validate_auth("auth", auth, listener_mtls_enabled, &mut errors);
     }
 
-    for hdr in &cfg.input_headers {
-        if hdr != "*" && HeaderName::from_bytes(hdr.as_bytes()).is_err() {
-            errors.push(format!("input_headers: invalid header name '{hdr}'"));
-        }
-    }
-
-    for (k, v) in &cfg.request_headers {
-        if HeaderName::from_bytes(k.as_bytes()).is_err() {
-            errors.push(format!("request_headers: invalid header name '{k}'"));
-        }
-        if HeaderValue::from_str(v).is_err() {
-            errors.push(format!("request_headers: invalid header value for '{k}'"));
-        }
-    }
-
-    for hdr in &cfg.remove_request_headers {
-        if HeaderName::from_bytes(hdr.as_bytes()).is_err() {
-            errors.push(format!(
-                "remove_request_headers: invalid header name '{hdr}'"
-            ));
-        }
-    }
-
-    for (k, v) in &cfg.response_headers {
-        if HeaderName::from_bytes(k.as_bytes()).is_err() {
-            errors.push(format!("response_headers: invalid header name '{k}'"));
-        }
-        if HeaderValue::from_str(v).is_err() {
-            errors.push(format!("response_headers: invalid header value for '{k}'"));
-        }
-    }
-
-    for (k, v) in &cfg.set_response_headers {
-        if HeaderName::from_bytes(k.as_bytes()).is_err() {
-            errors.push(format!("set_response_headers: invalid header name '{k}'"));
-        }
-        if HeaderValue::from_str(v).is_err() {
-            errors.push(format!(
-                "set_response_headers: invalid header value for '{k}'"
-            ));
-        }
-    }
-
-    for hdr in &cfg.remove_response_headers {
-        if HeaderName::from_bytes(hdr.as_bytes()).is_err() {
-            errors.push(format!(
-                "remove_response_headers: invalid header name '{hdr}'"
-            ));
-        }
-    }
+    validate_header_names("input_headers", &cfg.input_headers, true, &mut errors);
+    validate_header_map("request_headers", &cfg.request_headers, &mut errors);
+    validate_header_names(
+        "remove_request_headers",
+        &cfg.remove_request_headers,
+        false,
+        &mut errors,
+    );
+    validate_header_map("response_headers", &cfg.response_headers, &mut errors);
+    validate_header_map(
+        "set_response_headers",
+        &cfg.set_response_headers,
+        &mut errors,
+    );
+    validate_header_names(
+        "remove_response_headers",
+        &cfg.remove_response_headers,
+        false,
+        &mut errors,
+    );
 
     if cfg.endpoints.is_empty() && cfg.default_backend.is_none() {
         errors.push("endpoints must contain at least one endpoint definition (or configure default_backend)".into());
     }
 
-    type SeenRouteKey = (
-        Option<String>,
-        ListenerProtocol,
-        String,
-        bool,
-        String,
-        Vec<(String, String)>,
-        Vec<(String, String)>,
-    );
-    let mut seen_routes: HashSet<SeenRouteKey> = HashSet::new();
+    let mut seen_routes: HashSet<RouteConflictKey> = HashSet::new();
 
     for (ep_idx, ep) in cfg.endpoints.iter().enumerate() {
         let prefix = format!("endpoints[{ep_idx}] ({})", ep.path);
@@ -505,15 +552,10 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
             }
         }
 
-        let norm_route_path = if ep.path_type == PathType::Prefix && ep.path.len() > 1 {
-            ep.path.trim_end_matches('/').to_string()
+        let norm_route_path = if ep.path_type == PathType::Prefix {
+            super::compiled::normalize_k8s_prefix(&ep.path)
         } else {
             ep.path.clone()
-        };
-        let norm_route_path = if norm_route_path.is_empty() {
-            "/".to_string()
-        } else {
-            norm_route_path
         };
 
         let method_upper = ep.method.to_uppercase();
@@ -522,11 +564,7 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         }
 
         let is_prefix = ep.path_type == PathType::Prefix;
-        let route_protocols: &[ListenerProtocol] = match ep.listener_protocol {
-            Some(ListenerProtocol::Http) => &[ListenerProtocol::Http],
-            Some(ListenerProtocol::Https) => &[ListenerProtocol::Https],
-            None => &[ListenerProtocol::Http, ListenerProtocol::Https],
-        };
+        let route_protocols = canonical_route_protocols(ep.listener_protocol);
 
         let mut seen_hdr_match_names: HashSet<String> = HashSet::new();
         let mut norm_hdr_matches: Vec<(String, String)> =
@@ -584,16 +622,16 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
 
         if ep.hosts.is_empty() {
             let mut dup = false;
-            for &proto in route_protocols {
-                if !seen_routes.insert((
-                    None,
-                    proto,
-                    method_upper.clone(),
+            for &protocol in route_protocols {
+                if !seen_routes.insert(RouteConflictKey {
+                    host: None,
+                    protocol,
+                    method: method_upper.clone(),
                     is_prefix,
-                    norm_route_path.clone(),
-                    norm_hdr_matches.clone(),
-                    norm_qp_matches.clone(),
-                )) {
+                    path: norm_route_path.clone(),
+                    match_headers: norm_hdr_matches.clone(),
+                    match_query_params: norm_qp_matches.clone(),
+                }) {
                     dup = true;
                 }
             }
@@ -614,16 +652,16 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
                             ));
                         } else {
                             let mut dup = false;
-                            for &proto in route_protocols {
-                                if !seen_routes.insert((
-                                    Some(norm.clone()),
-                                    proto,
-                                    method_upper.clone(),
+                            for &protocol in route_protocols {
+                                if !seen_routes.insert(RouteConflictKey {
+                                    host: Some(norm.clone()),
+                                    protocol,
+                                    method: method_upper.clone(),
                                     is_prefix,
-                                    norm_route_path.clone(),
-                                    norm_hdr_matches.clone(),
-                                    norm_qp_matches.clone(),
-                                )) {
+                                    path: norm_route_path.clone(),
+                                    match_headers: norm_hdr_matches.clone(),
+                                    match_query_params: norm_qp_matches.clone(),
+                                }) {
                                     dup = true;
                                 }
                             }
@@ -655,13 +693,7 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         }
 
         if let Some(hdrs) = &ep.input_headers {
-            for hdr in hdrs {
-                if hdr != "*" && HeaderName::from_bytes(hdr.as_bytes()).is_err() {
-                    errors.push(format!(
-                        "{prefix}.input_headers: invalid header name '{hdr}'"
-                    ));
-                }
-            }
+            validate_header_names(&format!("{prefix}.input_headers"), hdrs, true, &mut errors);
         }
 
         if let Some(ttl) = ep.cache_ttl {
@@ -704,26 +736,13 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
                 Some(a) => Some(a),
                 None => cfg.auth.as_ref().filter(|a| !a.disabled),
             };
-            if let Some(rl) = effective_rl {
-                match rl.strategy {
-                    RateLimitStrategy::ApiKey
-                        if effective_auth.is_none_or(|a| a.api_key.is_none()) =>
-                    {
-                        errors.push(format!(
-                            "{prefix}: rate_limit strategy 'api_key' requires effective 'api_key' authentication (endpoint or global)"
-                        ));
-                    }
-                    RateLimitStrategy::JwtClaim
-                        if effective_auth
-                            .is_none_or(|a| a.jwt.is_none() && a.introspection.is_none()) =>
-                    {
-                        errors.push(format!(
-                            "{prefix}: rate_limit strategy 'jwt_claim' requires effective 'jwt' or 'introspection' authentication (endpoint or global)"
-                        ));
-                    }
-                    _ => {}
-                }
-            }
+            validate_rate_limit_auth_compat(
+                &prefix,
+                false,
+                effective_rl,
+                effective_auth,
+                &mut errors,
+            );
         }
 
         if let Some(auth) = &ep.auth {
@@ -785,73 +804,38 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
             }
         }
 
-        for (k, v) in &ep.request_headers {
-            if HeaderName::from_bytes(k.as_bytes()).is_err() {
-                errors.push(format!(
-                    "{prefix}.request_headers: invalid header name '{k}'"
-                ));
-            }
-            if HeaderValue::from_str(v).is_err() {
-                errors.push(format!(
-                    "{prefix}.request_headers: invalid header value for '{k}'"
-                ));
-            }
-        }
-
-        for (k, v) in &ep.add_request_headers {
-            if HeaderName::from_bytes(k.as_bytes()).is_err() {
-                errors.push(format!(
-                    "{prefix}.add_request_headers: invalid header name '{k}'"
-                ));
-            }
-            if HeaderValue::from_str(v).is_err() {
-                errors.push(format!(
-                    "{prefix}.add_request_headers: invalid header value for '{k}'"
-                ));
-            }
-        }
-
-        for hdr in &ep.remove_request_headers {
-            if HeaderName::from_bytes(hdr.as_bytes()).is_err() {
-                errors.push(format!(
-                    "{prefix}.remove_request_headers: invalid header name '{hdr}'"
-                ));
-            }
-        }
-
-        for (k, v) in &ep.response_headers {
-            if HeaderName::from_bytes(k.as_bytes()).is_err() {
-                errors.push(format!(
-                    "{prefix}.response_headers: invalid header name '{k}'"
-                ));
-            }
-            if HeaderValue::from_str(v).is_err() {
-                errors.push(format!(
-                    "{prefix}.response_headers: invalid header value for '{k}'"
-                ));
-            }
-        }
-
-        for (k, v) in &ep.set_response_headers {
-            if HeaderName::from_bytes(k.as_bytes()).is_err() {
-                errors.push(format!(
-                    "{prefix}.set_response_headers: invalid header name '{k}'"
-                ));
-            }
-            if HeaderValue::from_str(v).is_err() {
-                errors.push(format!(
-                    "{prefix}.set_response_headers: invalid header value for '{k}'"
-                ));
-            }
-        }
-
-        for hdr in &ep.remove_response_headers {
-            if HeaderName::from_bytes(hdr.as_bytes()).is_err() {
-                errors.push(format!(
-                    "{prefix}.remove_response_headers: invalid header name '{hdr}'"
-                ));
-            }
-        }
+        validate_header_map(
+            &format!("{prefix}.request_headers"),
+            &ep.request_headers,
+            &mut errors,
+        );
+        validate_header_map(
+            &format!("{prefix}.add_request_headers"),
+            &ep.add_request_headers,
+            &mut errors,
+        );
+        validate_header_names(
+            &format!("{prefix}.remove_request_headers"),
+            &ep.remove_request_headers,
+            false,
+            &mut errors,
+        );
+        validate_header_map(
+            &format!("{prefix}.response_headers"),
+            &ep.response_headers,
+            &mut errors,
+        );
+        validate_header_map(
+            &format!("{prefix}.set_response_headers"),
+            &ep.set_response_headers,
+            &mut errors,
+        );
+        validate_header_names(
+            &format!("{prefix}.remove_response_headers"),
+            &ep.remove_response_headers,
+            false,
+            &mut errors,
+        );
 
         if let Some(code) = ep.static_status {
             if !(400..=599).contains(&code) {
@@ -950,27 +934,13 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
             &empty_params,
             &mut errors,
         );
-        if let Some(rl) = cfg.rate_limit.as_ref().filter(|rl| !rl.disabled) {
-            let effective_auth = cfg.auth.as_ref().filter(|a| !a.disabled);
-            match rl.strategy {
-                RateLimitStrategy::ApiKey if effective_auth.is_none_or(|a| a.api_key.is_none()) => {
-                    errors.push(
-                        "default_backend: global rate_limit strategy 'api_key' requires global 'api_key' authentication"
-                            .into(),
-                    );
-                }
-                RateLimitStrategy::JwtClaim
-                    if effective_auth
-                        .is_none_or(|a| a.jwt.is_none() && a.introspection.is_none()) =>
-                {
-                    errors.push(
-                        "default_backend: global rate_limit strategy 'jwt_claim' requires global 'jwt' or 'introspection' authentication"
-                            .into(),
-                    );
-                }
-                _ => {}
-            }
-        }
+        validate_rate_limit_auth_compat(
+            "default_backend",
+            true,
+            cfg.rate_limit.as_ref().filter(|rl| !rl.disabled),
+            cfg.auth.as_ref().filter(|a| !a.disabled),
+            &mut errors,
+        );
     }
 
     if errors.is_empty() {
@@ -1154,26 +1124,17 @@ fn validate_backend(
         }
     }
 
-    for (k, v) in &backend.extra_headers {
-        if HeaderName::from_bytes(k.as_bytes()).is_err() {
-            errors.push(format!(
-                "{b_prefix}.extra_headers: invalid header name '{k}'"
-            ));
-        }
-        if HeaderValue::from_str(v).is_err() {
-            errors.push(format!(
-                "{b_prefix}.extra_headers: invalid header value for '{k}'"
-            ));
-        }
-    }
-
-    for hdr in &backend.remove_request_headers {
-        if HeaderName::from_bytes(hdr.as_bytes()).is_err() {
-            errors.push(format!(
-                "{b_prefix}.remove_request_headers: invalid header name '{hdr}'"
-            ));
-        }
-    }
+    validate_header_map(
+        &format!("{b_prefix}.extra_headers"),
+        &backend.extra_headers,
+        errors,
+    );
+    validate_header_names(
+        &format!("{b_prefix}.remove_request_headers"),
+        &backend.remove_request_headers,
+        false,
+        errors,
+    );
 
     if let Some(cb) = &backend.circuit_breaker {
         if cb.max_errors == 0 {
@@ -1372,7 +1333,7 @@ fn is_valid_field_path(path: &str) -> bool {
     !path.is_empty() && path.split('.').all(|seg| !seg.is_empty())
 }
 
-fn is_valid_path_prefix(prefix: &str) -> bool {
+pub(crate) fn is_valid_path_prefix(prefix: &str) -> bool {
     prefix.starts_with('/')
         && !prefix.contains('?')
         && !prefix.contains('#')
