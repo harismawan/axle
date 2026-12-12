@@ -25,6 +25,12 @@ use tracing::debug;
 /// Default WebSocket tunnel idle timeout when invoked outside the managed server loop.
 const DEFAULT_WS_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
+struct WsTunnelInner {
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    idle_timeout: Duration,
+    tunnel_handle: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
 /// Per-connection lifecycle tracker for upgraded WebSocket tunnels.
 /// Attaching the spawned tunnel handle to the owning connection task ensures WebSockets:
 /// 1. Continue holding the `max_connections` semaphore permit and `active_connections` metric.
@@ -32,28 +38,28 @@ const DEFAULT_WS_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// 3. Enforce `idle_timeout` on silent/half-open tunnels so sockets and `HostInFlightGuard` cannot leak.
 #[derive(Clone)]
 pub struct WsTunnelTracker {
-    shutdown_rx: tokio::sync::watch::Receiver<bool>,
-    idle_timeout: Duration,
-    tunnel_handle: Arc<parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    inner: Arc<WsTunnelInner>,
 }
 
 impl WsTunnelTracker {
     pub fn new(shutdown_rx: tokio::sync::watch::Receiver<bool>, idle_timeout: Duration) -> Self {
         Self {
-            shutdown_rx,
-            idle_timeout,
-            tunnel_handle: Arc::new(parking_lot::Mutex::new(None)),
+            inner: Arc::new(WsTunnelInner {
+                shutdown_rx,
+                idle_timeout,
+                tunnel_handle: parking_lot::Mutex::new(None),
+            }),
         }
     }
 
     fn attach(&self, handle: tokio::task::JoinHandle<()>) {
-        if let Some(prev) = self.tunnel_handle.lock().replace(handle) {
+        if let Some(prev) = self.inner.tunnel_handle.lock().replace(handle) {
             prev.abort();
         }
     }
 
     pub async fn await_tunnel(&self) {
-        let handle = self.tunnel_handle.lock().take();
+        let handle = self.inner.tunnel_handle.lock().take();
         if let Some(h) = handle {
             let _ = h.await;
         }
@@ -132,6 +138,9 @@ pub struct PassthroughResponse {
 
 #[inline]
 pub fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
+    if !headers.contains_key(UPGRADE) {
+        return false;
+    }
     let has_upgrade_ws = headers
         .get_all(UPGRADE)
         .iter()
@@ -140,15 +149,17 @@ pub fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
             v.split(',')
                 .any(|part| part.trim().eq_ignore_ascii_case("websocket"))
         });
-    let has_conn_upgrade = headers
+    if !has_upgrade_ws {
+        return false;
+    }
+    headers
         .get_all(CONNECTION)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .any(|v| {
             v.split(',')
                 .any(|part| part.trim().eq_ignore_ascii_case("upgrade"))
-        });
-    has_upgrade_ws && has_conn_upgrade
+        })
 }
 
 #[inline]
@@ -158,26 +169,25 @@ fn strip_hop_by_hop_in_place(
     preserve_content_length: bool,
 ) {
     // Strip headers dynamically nominated in `Connection` before removing `Connection` itself
-    let nominated = parse_connection_headers(headers);
-    for hn in &nominated {
-        headers.remove(hn);
+    if headers.contains_key(CONNECTION) {
+        let nominated = parse_connection_headers(headers);
+        for hn in &nominated {
+            headers.remove(hn);
+        }
     }
 
-    // Fast fixed-list removal without scanning/cloning the entire HeaderMap
-    const HOP_HEADERS: &[&str] = &[
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "te",
-        "trailers",
-        "transfer-encoding",
-        "host",
-    ];
-    for name in HOP_HEADERS {
-        headers.remove(*name);
-    }
+    // Fast fixed-list removal using pre-validated static `HeaderName` constants
+    const KEEP_ALIVE: HeaderName = HeaderName::from_static("keep-alive");
+    const TRAILERS: HeaderName = HeaderName::from_static("trailers");
+    headers.remove(KEEP_ALIVE);
+    headers.remove(http::header::PROXY_AUTHENTICATE);
+    headers.remove(http::header::PROXY_AUTHORIZATION);
+    headers.remove(TE);
+    headers.remove(TRAILERS);
+    headers.remove(http::header::TRANSFER_ENCODING);
+    headers.remove(HOST);
     if !preserve_content_length {
-        headers.remove("content-length");
+        headers.remove(http::header::CONTENT_LENGTH);
     }
     if !preserve_ws {
         headers.remove(CONNECTION);
@@ -657,9 +667,9 @@ pub async fn execute_passthrough(
             strip_hop_by_hop_in_place(&mut resp_parts.headers, true, false);
 
             if let Some(client_upg) = client_upgrade {
-                let mut shutdown_rx = ws_tracker.map(|t| t.shutdown_rx.clone());
+                let mut shutdown_rx = ws_tracker.map(|t| t.inner.shutdown_rx.clone());
                 let idle_timeout = ws_tracker
-                    .map(|t| t.idle_timeout)
+                    .map(|t| t.inner.idle_timeout)
                     .unwrap_or(DEFAULT_WS_IDLE_TIMEOUT);
                 let handle = tokio::spawn(async move {
                     let _host_in_flight = host_in_flight;

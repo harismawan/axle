@@ -428,10 +428,18 @@ async fn serve_connection_bounded<I>(
         let guard = svc_activity.begin_request(req.version() == http::Version::HTTP_2);
         let peer_ip_hdr = peer_ip_header.clone();
         let client_cert = client_cert.clone();
-        let ws_tracker = svc_ws_tracker.clone();
+        let ws_tracker = if req.method() == http::Method::GET
+            && req.version() == http::Version::HTTP_11
+            && req.headers().contains_key(http::header::UPGRADE)
+        {
+            Some(svc_ws_tracker.clone())
+        } else {
+            None
+        };
         async move {
             let resp = match mode {
                 ListenerMode::Public { serve_ops } => {
+                    let check_ws = ws_tracker.is_some();
                     match crate::proxy::handle_request_with_conn_ctx(
                         &st,
                         req,
@@ -441,7 +449,8 @@ async fn serve_connection_bounded<I>(
                         client_cert.as_deref(),
                         serve_ops,
                         allow_l7_proxy_trust,
-                        Some(&ws_tracker),
+                        ws_tracker.as_ref(),
+                        check_ws,
                     )
                     .await
                     {

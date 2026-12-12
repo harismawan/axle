@@ -929,6 +929,7 @@ pub async fn handle_request_with_proxy_trust(
         serve_ops,
         allow_l7_proxy_trust,
         None,
+        true,
     )
     .await
 }
@@ -944,6 +945,7 @@ pub async fn handle_request_with_conn_ctx(
     serve_ops: bool,
     allow_l7_proxy_trust: bool,
     ws_tracker: Option<&WsTunnelTracker>,
+    check_ws_upgrade: bool,
 ) -> Result<Response<ProxyBody>, std::convert::Infallible> {
     let start = Instant::now();
 
@@ -977,8 +979,11 @@ pub async fn handle_request_with_conn_ctx(
         None => generate_request_id_header(),
     };
 
-    // Capture WebSocket upgrade handle only on HTTP/1.1 GET upgrade requests (RFC 6455)
-    let client_upgrade = if req.method() == Method::GET
+    // Capture WebSocket upgrade handle only on HTTP/1.1 GET upgrade requests (RFC 6455).
+    // When invoked from `serve_connection_bounded`, `check_ws_upgrade` is already false unless
+    // `UPGRADE` was seen on an HTTP/1.1 GET, avoiding a redundant `HeaderMap` lookup.
+    let client_upgrade = if check_ws_upgrade
+        && req.method() == Method::GET
         && req.version() == http::Version::HTTP_11
         && is_websocket_upgrade(req.headers())
     {
@@ -1023,9 +1028,29 @@ pub async fn handle_request_with_conn_ctx(
 
     // Always validate Host / :authority upfront (RFC 9112 §3.2 / RFC 9113 §8.3.1) so duplicate,
     // mismatched, or malformed hosts return 400 Bad Request even on non-host-scoped routes.
-    let validated_host = match extract_validated_request_host(&parts) {
-        Ok(h) => h,
-        Err(msg) => {
+    // On non-host-scoped routes without redirect, validate raw bytes in one pass without `to_str()`.
+    let need_host_str = state.router.has_host_routes() || https_redirect.is_some();
+    let validated_host = if need_host_str {
+        match extract_validated_request_host(&parts) {
+            Ok(h) => h,
+            Err(msg) => {
+                let mut resp = error_json(StatusCode::BAD_REQUEST, msg);
+                resp.headers_mut()
+                    .insert(req_id_header.clone(), request_id_val.clone());
+                finish_request(
+                    state,
+                    resp.status().as_u16(),
+                    start,
+                    None,
+                    client_ip,
+                    &parts,
+                    &request_id_val,
+                );
+                return Ok(resp);
+            }
+        }
+    } else {
+        if let Err(msg) = validate_request_host_only(&parts) {
             let mut resp = error_json(StatusCode::BAD_REQUEST, msg);
             resp.headers_mut()
                 .insert(req_id_header.clone(), request_id_val.clone());
@@ -1040,6 +1065,7 @@ pub async fn handle_request_with_conn_ctx(
             );
             return Ok(resp);
         }
+        None
     };
 
     if let Some(hr) = https_redirect {
@@ -1409,6 +1435,40 @@ fn extract_request_host(parts: &http::request::Parts) -> Option<&str> {
     } else {
         parts.uri.authority().map(|a| a.as_str())
     }
+}
+
+/// Fast byte-level RFC 9112 §3.2 / RFC 9113 §8.3.1 `Host` / `:authority` validation for
+/// non-host-scoped routes: identical rejection semantics without a redundant `to_str()` scan.
+#[inline]
+fn validate_request_host_only(parts: &http::request::Parts) -> Result<(), &'static str> {
+    let mut host_iter = parts.headers.get_all(HOST).iter();
+    let host_bytes = match host_iter.next() {
+        Some(hv) => {
+            if host_iter.next().is_some() {
+                return Err("multiple Host headers not permitted");
+            }
+            Some(hv.as_bytes())
+        }
+        None => None,
+    };
+    let uri_auth = parts.uri.authority().map(|a| a.as_str().as_bytes());
+    let raw = match (host_bytes, uri_auth) {
+        (Some(h), Some(a)) => {
+            if !h.eq_ignore_ascii_case(a) {
+                return Err("mismatched Host header and request authority");
+            }
+            Some(h)
+        }
+        (Some(h), None) => Some(h),
+        (None, Some(a)) => Some(a),
+        (None, None) => None,
+    };
+    if let Some(r) = raw {
+        if !crate::router::is_valid_request_host_bytes(r) {
+            return Err("invalid Host header");
+        }
+    }
+    Ok(())
 }
 
 #[inline]

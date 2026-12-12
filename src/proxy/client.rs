@@ -420,9 +420,34 @@ pub fn is_hop_by_hop_header(name: &str) -> bool {
 /// Extract custom hop-by-hop header names nominated via the `Connection` header (RFC 9110 §7.6.1).
 /// Standard connection control tokens (`keep-alive`, `close`, `upgrade`) are ignored here since
 /// they are handled explicitly by fixed hop-by-hop checks.
+#[inline]
 pub fn parse_connection_headers(headers: &HeaderMap) -> SmallVec<[HeaderName; 4]> {
+    let mut iter = headers.get_all(CONNECTION).iter();
+    let Some(first) = iter.next() else {
+        return SmallVec::new();
+    };
+    let second = iter.next();
+    if second.is_none() {
+        let b = first.as_bytes();
+        if b.eq_ignore_ascii_case(b"keep-alive")
+            || b.eq_ignore_ascii_case(b"close")
+            || b.eq_ignore_ascii_case(b"upgrade")
+        {
+            return SmallVec::new();
+        }
+    }
+    parse_connection_headers_slow(first, second, iter)
+}
+
+#[cold]
+#[inline(never)]
+fn parse_connection_headers_slow<'a>(
+    first: &'a http::header::HeaderValue,
+    second: Option<&'a http::header::HeaderValue>,
+    rest: impl Iterator<Item = &'a http::header::HeaderValue>,
+) -> SmallVec<[HeaderName; 4]> {
     let mut nominated = SmallVec::new();
-    for val in headers.get_all(CONNECTION) {
+    for val in std::iter::once(first).chain(second).chain(rest) {
         let Ok(s) = val.to_str() else {
             continue;
         };

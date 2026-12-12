@@ -65,13 +65,54 @@ enum ValidatedHost<'a> {
     Dns { host: &'a str, has_upper: bool },
 }
 
+/// ASCII lookup table for single-pass RFC 1123 / IPv4 host validation:
+/// 0 = invalid, 1 = lowercase/digit, 2 = uppercase, 3 = '.', 4 = '-', 5 = ':'
+const HOST_BYTE_CLASS: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut b = b'a';
+    while b <= b'z' {
+        t[b as usize] = 1;
+        b += 1;
+    }
+    let mut b = b'0';
+    while b <= b'9' {
+        t[b as usize] = 1;
+        b += 1;
+    }
+    let mut b = b'A';
+    while b <= b'Z' {
+        t[b as usize] = 2;
+        b += 1;
+    }
+    t[b'.' as usize] = 3;
+    t[b'-' as usize] = 4;
+    t[b':' as usize] = 5;
+    t
+};
+
 #[inline]
-fn validate_request_host_parts(raw: &str) -> Option<ValidatedHost<'_>> {
-    if raw.is_empty() {
+fn is_valid_port_bytes(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > 5 || bytes[0] == b'0' {
+        return false;
+    }
+    let mut acc: u32 = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return false;
+        }
+        acc = acc * 10 + u32::from(b - b'0');
+    }
+    acc <= 65535
+}
+
+#[inline]
+fn validate_request_host_bytes(bytes: &[u8]) -> Option<ValidatedHost<'_>> {
+    if bytes.is_empty() {
         return None;
     }
 
-    if raw.starts_with('[') {
+    if bytes[0] == b'[' {
+        let raw = std::str::from_utf8(bytes).ok()?;
         let close = raw.find(']')?;
         let rest = &raw[close + 1..];
         if !rest.is_empty() {
@@ -83,60 +124,79 @@ fn validate_request_host_parts(raw: &str) -> Option<ValidatedHost<'_>> {
         return Some(ValidatedHost::Ipv6(&raw[1..close]));
     }
 
-    let host_no_port = if let Some((h, port)) = raw.split_once(':') {
-        if !is_valid_port(port) {
-            return None;
-        }
-        h
-    } else {
-        raw
-    };
-
-    let host = host_no_port.strip_suffix('.').unwrap_or(host_no_port);
-    let bytes = host.as_bytes();
-    if bytes.is_empty() || bytes.len() > 253 {
-        return None;
-    }
-
-    // Single-pass RFC 1123 / IPv4 syntax validation + uppercase detection.
+    // Single-pass RFC 1123 / IPv4 syntax validation, optional `:port` check, and uppercase detection.
+    // Every accepted byte is pure ASCII (`HOST_BYTE_CLASS[b] != 0`), guaranteeing valid UTF-8.
     let mut has_upper = false;
     let mut label_len = 0usize;
-    let mut prev = b'.';
-    for &b in bytes {
-        if b == b'.' {
-            if label_len == 0 || prev == b'-' {
-                return None;
+    let mut prev = 0u8;
+    let mut host_end = bytes.len();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match HOST_BYTE_CLASS[b as usize] {
+            1 => {
+                label_len += 1;
+                if label_len > 63 {
+                    return None;
+                }
             }
-            label_len = 0;
-        } else if b.is_ascii_lowercase() || b.is_ascii_digit() {
-            label_len += 1;
-            if label_len > 63 {
-                return None;
+            2 => {
+                has_upper = true;
+                label_len += 1;
+                if label_len > 63 {
+                    return None;
+                }
             }
-        } else if b.is_ascii_uppercase() {
-            has_upper = true;
-            label_len += 1;
-            if label_len > 63 {
-                return None;
+            3 => {
+                if label_len == 0 || prev == b'-' {
+                    return None;
+                }
+                label_len = 0;
             }
-        } else if b == b'-' {
-            if label_len == 0 {
-                return None;
+            4 => {
+                if label_len == 0 {
+                    return None;
+                }
+                label_len += 1;
+                if label_len > 63 {
+                    return None;
+                }
             }
-            label_len += 1;
-            if label_len > 63 {
-                return None;
+            5 => {
+                if !is_valid_port_bytes(&bytes[i + 1..]) {
+                    return None;
+                }
+                host_end = i;
+                break;
             }
-        } else {
-            return None;
+            _ => return None,
         }
         prev = b;
+        i += 1;
     }
-    if label_len == 0 || prev == b'-' {
+
+    let end = if prev == b'.' {
+        // Single optional trailing FQDN dot (`api.example.com.` -> `api.example.com`).
+        host_end - 1
+    } else {
+        if label_len == 0 || prev == b'-' {
+            return None;
+        }
+        host_end
+    };
+
+    if end == 0 || end > 253 {
         return None;
     }
 
+    // SAFETY: Every byte in `&bytes[..end]` passed `HOST_BYTE_CLASS[b] in 1..=4` (strict ASCII).
+    let host = unsafe { std::str::from_utf8_unchecked(&bytes[..end]) };
     Some(ValidatedHost::Dns { host, has_upper })
+}
+
+#[inline]
+fn validate_request_host_parts(raw: &str) -> Option<ValidatedHost<'_>> {
+    validate_request_host_bytes(raw.as_bytes())
 }
 
 /// Validate and normalize an incoming HTTP `Host` / `:authority` header and pass the normalized
@@ -167,7 +227,14 @@ pub(crate) fn with_normalized_host<R>(raw: &str, f: impl FnOnce(&str) -> Option<
 /// without copying/lowering uppercase hostnames or formatting IPv6 addresses.
 #[inline]
 pub(crate) fn is_valid_request_host(raw: &str) -> bool {
-    match validate_request_host_parts(raw) {
+    is_valid_request_host_bytes(raw.as_bytes())
+}
+
+/// Byte-slice variant of [`is_valid_request_host`] avoiding a redundant UTF-8 pre-scan on
+/// `HeaderValue` bytes for the common DNS/IPv4 ASCII host case.
+#[inline]
+pub(crate) fn is_valid_request_host_bytes(raw: &[u8]) -> bool {
+    match validate_request_host_bytes(raw) {
         Some(ValidatedHost::Dns { .. }) => true,
         Some(ValidatedHost::Ipv6(inner)) => inner.parse::<Ipv6Addr>().is_ok(),
         None => false,
@@ -501,26 +568,37 @@ type RouteParams<'a> = SmallVec<[(&'a str, &'a str); 4]>;
 
 impl TemplateRouter {
     fn insert(&mut self, path: &str, ep: &Arc<CompiledEndpoint>) -> Result<(), String> {
-        if !path.contains('{') && !path.contains('}') {
-            match self.static_routes.get_mut(path) {
-                Some(slot) => slot.insert(Arc::clone(ep)).map_err(|e| e.to_string()),
-                None => {
+        let is_plain_static = !path.contains('{') && !path.contains('}');
+        let is_predicated = !ep.match_headers.is_empty() || !ep.match_query_params.is_empty();
+        // Keep unpredicated static template routes inside `matchit` (zero SipHash on hot path).
+        // Only split predicated static routes into `static_routes` so a predicate miss can fall
+        // back to a less-specific param/catch-all template in `dynamic_routes`.
+        if is_plain_static {
+            if let Some(slot) = self.static_routes.get_mut(path) {
+                return slot.insert(Arc::clone(ep)).map_err(|e| e.to_string());
+            }
+            if is_predicated {
+                let already_in_dynamic = self
+                    .dynamic_routes
+                    .as_mut()
+                    .and_then(|r| r.at_mut(path).ok())
+                    .is_some_and(|existing| existing.value.first().path == path);
+                if !already_in_dynamic {
                     self.static_routes
                         .insert(path.to_string(), RouteSlot::new(Arc::clone(ep)));
-                    Ok(())
+                    return Ok(());
                 }
             }
-        } else {
-            let router = self.dynamic_routes.get_or_insert_with(matchit::Router::new);
-            insert_matchit_slot(router, path, ep)?;
-            if has_unescaped_catchall(path) {
-                let fallback = self
-                    .catchall_fallback
-                    .get_or_insert_with(matchit::Router::new);
-                insert_matchit_slot(fallback, path, ep)?;
-            }
-            Ok(())
         }
+        let router = self.dynamic_routes.get_or_insert_with(matchit::Router::new);
+        insert_matchit_slot(router, path, ep)?;
+        if has_unescaped_catchall(path) {
+            let fallback = self
+                .catchall_fallback
+                .get_or_insert_with(matchit::Router::new);
+            insert_matchit_slot(fallback, path, ep)?;
+        }
+        Ok(())
     }
 
     #[inline]
@@ -530,12 +608,14 @@ impl TemplateRouter {
         headers: Option<&HeaderMap>,
         query: Option<&str>,
     ) -> Option<(&'a Arc<CompiledEndpoint>, RouteParams<'a>)> {
-        if let Some(ep) = self
-            .static_routes
-            .get(path)
-            .and_then(|s| s.select(headers, query))
-        {
-            return Some((ep, SmallVec::new()));
+        if !self.static_routes.is_empty() {
+            if let Some(ep) = self
+                .static_routes
+                .get(path)
+                .and_then(|s| s.select(headers, query))
+            {
+                return Some((ep, SmallVec::new()));
+            }
         }
         if let Some(router) = &self.dynamic_routes {
             if let Ok(matched) = router.at(path) {
@@ -561,8 +641,10 @@ impl TemplateRouter {
 
     #[inline]
     fn find_any<'a>(&'a self, path: &str) -> Option<&'a Arc<CompiledEndpoint>> {
-        if let Some(slot) = self.static_routes.get(path) {
-            return Some(slot.unscoped_or_first());
+        if !self.static_routes.is_empty() {
+            if let Some(slot) = self.static_routes.get(path) {
+                return Some(slot.unscoped_or_first());
+            }
         }
         if let Some(router) = &self.dynamic_routes {
             if let Ok(matched) = router.at(path) {
