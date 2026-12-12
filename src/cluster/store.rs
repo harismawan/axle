@@ -258,7 +258,11 @@ fn is_loopback_host(host: &str) -> bool {
     if host.eq_ignore_ascii_case("localhost") {
         return true;
     }
-    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    let stripped = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    stripped.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 struct SlotConn {
@@ -306,6 +310,7 @@ pub struct RedisStore {
     key_prefix: String,
     events_channel: String,
     timeout: Duration,
+    connect_timeout: Duration,
     gcra_script: redis::Script,
     tracker: AvailabilityTracker,
     metrics: Arc<Metrics>,
@@ -351,6 +356,7 @@ impl RedisStore {
             _ => None,
         };
 
+        let is_tls = matches!(conn_info.addr(), ConnectionAddr::TcpTls { .. });
         let client = redis::Client::open(conn_info).map_err(|_| {
             ConfigError::Compile(format!(
                 "failed to configure Redis client for '{}'",
@@ -364,8 +370,14 @@ impl RedisStore {
             .collect::<Vec<_>>()
             .into_boxed_slice();
 
+        // Give cold TLS handshakes enough budget even when per-command timeout is tight (50ms).
+        let connect_timeout = if is_tls {
+            cfg.timeout.max(Duration::from_secs(2))
+        } else {
+            cfg.timeout
+        };
         let conn_config = AsyncConnectionConfig::new()
-            .set_connection_timeout(Some(cfg.timeout))
+            .set_connection_timeout(Some(connect_timeout))
             .set_response_timeout(Some(cfg.timeout));
 
         let events_channel = format!("{}events", cfg.key_prefix);
@@ -381,6 +393,7 @@ impl RedisStore {
             key_prefix: cfg.key_prefix.clone(),
             events_channel,
             timeout: cfg.timeout,
+            connect_timeout,
             gcra_script: redis::Script::new(GCRA_LUA),
             tracker,
             metrics,
@@ -522,17 +535,24 @@ impl RedisStore {
         let idx = self.next_conn.fetch_add(1, Ordering::Relaxed) % self.pool.len();
         let start = Instant::now();
         let mut used_entry: Option<Arc<SlotConn>> = None;
-        let res = tokio::time::timeout(self.timeout, async {
-            let entry = self.get_or_connect(idx, is_probe).await?;
+        let res = async {
+            let entry =
+                tokio::time::timeout(self.connect_timeout, self.get_or_connect(idx, is_probe))
+                    .await
+                    .map_err(|_| ())?
+                    .map_err(|_| ())?;
             let conn = entry.conn.clone();
             used_entry = Some(entry);
-            f(conn).await
-        })
+            tokio::time::timeout(self.timeout, f(conn))
+                .await
+                .map_err(|_| ())?
+                .map_err(|_| ())
+        }
         .await;
         self.metrics.observe_cluster_redis_latency(start.elapsed());
 
         match res {
-            Ok(Ok(val)) => {
+            Ok(val) => {
                 if guard.record_success() {
                     if let Some(entry) = used_entry {
                         self.clear_pool_except(idx, &entry);
@@ -542,7 +562,7 @@ impl RedisStore {
                 }
                 Ok(val)
             }
-            Ok(Err(_)) | Err(_) => {
+            Err(()) => {
                 if let Some(entry) = used_entry {
                     self.evict_slot(idx, &entry);
                 }
@@ -754,12 +774,21 @@ impl RedisStore {
 
     /// Subscribe to the cluster events channel and return an owned stream of message payloads.
     pub async fn subscribe(&self) -> Result<BoxStream<'static, Bytes>, Unavailable> {
+        let (_sink, stream) = self.subscribe_with_sink().await?;
+        Ok(stream)
+    }
+
+    /// Subscribe to the cluster events channel, retaining the `PubSubSink` for periodic PING
+    /// keepalive heartbeats to detect silently dropped / half-open TCP connections.
+    pub(crate) async fn subscribe_with_sink(
+        &self,
+    ) -> Result<(redis::aio::PubSubSink, BoxStream<'static, Bytes>), Unavailable> {
         let Some(guard) = self.tracker.begin_call() else {
             return Err(Unavailable);
         };
         let start = Instant::now();
         let channel = self.events_channel.clone();
-        let res = tokio::time::timeout(self.timeout, async {
+        let res = tokio::time::timeout(self.connect_timeout, async {
             let mut pubsub = self.client.get_async_pubsub().await?;
             pubsub.subscribe(&channel).await?;
             Ok::<_, redis::RedisError>(pubsub)
@@ -772,11 +801,11 @@ impl RedisStore {
                 if guard.record_success() {
                     self.clear_pool();
                 }
-                let (_sink, stream) = pubsub.split();
+                let (sink, stream) = pubsub.split();
                 let mapped = stream
                     .map(|msg| Bytes::copy_from_slice(msg.get_payload_bytes()))
                     .boxed();
-                Ok(mapped)
+                Ok((sink, mapped))
             }
             Ok(Err(_)) | Err(_) => {
                 self.metrics.inc_cluster_redis_error("subscribe");
@@ -786,6 +815,11 @@ impl RedisStore {
                 Err(Unavailable)
             }
         }
+    }
+
+    #[inline]
+    pub(crate) fn command_timeout(&self) -> Duration {
+        self.timeout
     }
 }
 

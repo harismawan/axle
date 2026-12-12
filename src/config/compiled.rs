@@ -2,7 +2,7 @@ use super::{
     normalize_route_host, AuthConfig, BackendConfig, BackendTlsConfig, CircuitBreakerConfig,
     CompressionConfig, ConfigError, DiscoveryConfig, EndpointConfig, ErrorStrategy, GatewayConfig,
     HealthCheckConfig, HttpsRedirectConfig, IntrospectionAuthConfig, IntrospectionClientAuth,
-    LbStrategy, ListenerProtocol, OutlierDetectionConfig, OutputEncoding, PathType,
+    LbStrategy, ListenerProtocol, LoggingConfig, OutlierDetectionConfig, OutputEncoding, PathType,
     RateLimitConfig, RateLimitStrategy, RedirectConfig, RetryBudgetConfig, ServerConfig,
     TracingConfig,
 };
@@ -914,6 +914,7 @@ pub struct CompiledBackend {
     pub deny: Option<FieldTree>,
     pub mapping: Vec<CompiledMapping>,
     pub extra_headers: Vec<(HeaderName, HeaderValue)>,
+    pub add_headers: Vec<(HeaderName, HeaderValue)>,
     pub remove_request_headers: Vec<HeaderName>,
     pub on_error: ErrorStrategy,
     pub fallback: Option<serde_json::Value>,
@@ -957,6 +958,7 @@ impl CompiledBackend {
         ep_metrics_key: &str,
         backend_idx: usize,
         merged_ep_req_headers: &HashMap<HeaderName, HeaderValue>,
+        ep_add_req_headers: &[(HeaderName, HeaderValue)],
         ep_remove_req_headers: &[HeaderName],
         registry: &Metrics,
         prev_state: Option<&ReloadStateRegistry>,
@@ -993,6 +995,7 @@ impl CompiledBackend {
             merged_req.insert(hn, hv);
         }
         let extra_headers: Vec<(HeaderName, HeaderValue)> = merged_req.into_iter().collect();
+        let add_headers: Vec<(HeaderName, HeaderValue)> = ep_add_req_headers.to_vec();
 
         // Pre-merge global + endpoint + backend `remove_request_headers` (deduplicated)
         let mut remove_request_headers: Vec<HeaderName> = ep_remove_req_headers.to_vec();
@@ -1252,10 +1255,28 @@ impl CompiledBackend {
             None => (None, None),
         };
 
-        let retry_budget = cfg
-            .retry_budget
-            .as_ref()
-            .map(|rb| Arc::new(RetryBudget::from_config(rb)));
+        let retry_budget = cfg.retry_budget.as_ref().map(|rb_cfg| {
+            let key = (ep_id.clone(), backend_idx);
+            let reused = prev_state
+                .and_then(|p| p.retry_budgets.get(&key))
+                .filter(|(prev_cfg, _)| *prev_cfg == *rb_cfg)
+                .map(|(_, rb)| Arc::clone(rb));
+            let rb = match reused {
+                Some(r) => r,
+                None => {
+                    if prev_state.is_some() {
+                        resets.push(format!(
+                            "endpoint {ep_metrics_key} backend[{backend_idx}] retry_budget"
+                        ));
+                    }
+                    Arc::new(RetryBudget::from_config(rb_cfg))
+                }
+            };
+            next_state
+                .retry_budgets
+                .insert(key, (rb_cfg.clone(), Arc::clone(&rb)));
+            rb
+        });
 
         Ok(Self {
             hosts,
@@ -1272,6 +1293,7 @@ impl CompiledBackend {
             deny: FieldTree::compile(&cfg.deny),
             mapping,
             extra_headers,
+            add_headers,
             remove_request_headers,
             on_error: cfg.on_error,
             fallback: cfg.fallback.clone(),
@@ -2146,6 +2168,7 @@ struct EndpointCacheFingerprint {
     input_headers: Vec<String>,
     input_query_strings: Vec<String>,
     request_headers: BTreeMap<String, String>,
+    add_request_headers: BTreeMap<String, String>,
     remove_request_headers: Vec<String>,
     response_headers: BTreeMap<String, String>,
     set_response_headers: BTreeMap<String, String>,
@@ -2212,6 +2235,11 @@ impl EndpointCacheFingerprint {
         }
         for (k, v) in &cfg.request_headers {
             request_headers.insert(k.to_ascii_lowercase(), v.clone());
+        }
+
+        let mut add_request_headers = BTreeMap::new();
+        for (k, v) in &cfg.add_request_headers {
+            add_request_headers.insert(k.to_ascii_lowercase(), v.clone());
         }
 
         let mut remove_request_headers: Vec<String> = defaults
@@ -2334,6 +2362,7 @@ impl EndpointCacheFingerprint {
             input_headers,
             input_query_strings,
             request_headers,
+            add_request_headers,
             remove_request_headers,
             response_headers,
             set_response_headers,
@@ -2433,7 +2462,8 @@ impl PoolConfigFingerprint {
     }
 }
 
-fn file_stamp(path: Option<&str>) -> Option<(u64, u64)> {
+fn file_stamp(path: Option<&str>) -> Option<(u64, u64, [u8; 32])> {
+    use sha2::{Digest, Sha256};
     let p = path?;
     let meta = std::fs::metadata(p).ok()?;
     let mtime_ns = meta
@@ -2442,7 +2472,16 @@ fn file_stamp(path: Option<&str>) -> Option<(u64, u64)> {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
-    Some((mtime_ns, meta.len()))
+    // Hash PEM contents (up to 4 MiB) so same-second equal-length rotations still trigger reload.
+    let hash: [u8; 32] = if meta.len() <= 4 * 1024 * 1024 {
+        std::fs::read(p)
+            .ok()
+            .map(|b| Sha256::digest(&b).into())
+            .unwrap_or([0u8; 32])
+    } else {
+        [0u8; 32]
+    };
+    Some((mtime_ns, meta.len(), hash))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -2450,7 +2489,7 @@ struct CustomTlsClientKey {
     pool: PoolConfigFingerprint,
     tls: BackendTlsConfig,
     http2_only: bool,
-    file_stamps: [Option<(u64, u64)>; 3],
+    file_stamps: [Option<(u64, u64, [u8; 32])>; 3],
 }
 
 impl CustomTlsClientKey {
@@ -2481,6 +2520,7 @@ pub struct ReloadStateRegistry {
     health_pools: HashMap<(EndpointId, usize), (HealthPoolFingerprint, Arc<HostHealthPool>)>,
     global_cache_budget: Option<(usize, Arc<GlobalCacheBudget>)>,
     response_caches: HashMap<EndpointId, (EndpointCacheFingerprint, Arc<ResponseCache>)>,
+    retry_budgets: HashMap<(EndpointId, usize), (RetryBudgetConfig, Arc<RetryBudget>)>,
     custom_tls_clients: HashMap<CustomTlsClientKey, Arc<UpstreamClient>>,
 }
 
@@ -2733,6 +2773,18 @@ impl CompiledEndpoint {
             }
         }
 
+        let mut add_request_headers: Vec<(HeaderName, HeaderValue)> =
+            Vec::with_capacity(cfg.add_request_headers.len());
+        for (k, v) in &cfg.add_request_headers {
+            let hn = HeaderName::from_bytes(k.as_bytes()).map_err(|e| {
+                ConfigError::Compile(format!("invalid add_request_headers '{k}': {e}"))
+            })?;
+            let hv = HeaderValue::from_str(v).map_err(|e| {
+                ConfigError::Compile(format!("invalid add_request_headers value: {e}"))
+            })?;
+            add_request_headers.push((hn, hv));
+        }
+
         // Merge global response_headers with endpoint response_headers (endpoint wins on same key, case-insensitive)
         let mut merged_hdrs: HashMap<HeaderName, HeaderValue> =
             HashMap::with_capacity(defaults.response_headers.len() + cfg.response_headers.len());
@@ -2808,6 +2860,7 @@ impl CompiledEndpoint {
                 &metrics_key,
                 b_idx,
                 &merged_req_hdrs,
+                &add_request_headers,
                 &remove_request_headers,
                 registry,
                 prev_state,
@@ -2834,6 +2887,7 @@ impl CompiledEndpoint {
                     &metrics_key,
                     usize::MAX,
                     &merged_req_hdrs,
+                    &add_request_headers,
                     &remove_request_headers,
                     registry,
                     prev_state,
@@ -2867,7 +2921,11 @@ impl CompiledEndpoint {
                 );
                 let cluster_cache = defaults.cluster.and_then(|handle| {
                     if handle.cfg.cache.enabled {
-                        let fp_debug = format!("{fp:?}");
+                        // Exclude per-replica local L1 `cache_max_bytes` so heterogeneous replicas
+                        // share L2 Redis cache entries seamlessly.
+                        let mut shared_fp = fp.clone();
+                        shared_fp.cache_max_bytes = 0;
+                        let fp_debug = format!("{shared_fp:?}");
                         Some(ClusterCache::new(
                             handle,
                             &fp_debug,
@@ -3068,6 +3126,9 @@ fn wrap_rate_limit(
 pub struct CompiledGateway {
     pub name: String,
     pub server: ServerConfig,
+    pub logging: LoggingConfig,
+    pub startup_tls_enabled: bool,
+    pub active_mtls_required: bool,
     pub metrics_latency_buckets: Vec<f64>,
     pub tracing: TracingConfig,
     pub tracing_enabled: bool,
@@ -3259,6 +3320,7 @@ impl CompiledGateway {
                     input_headers: None,
                     input_query_strings: None,
                     request_headers: HashMap::new(),
+                    add_request_headers: HashMap::new(),
                     remove_request_headers: Vec::new(),
                     response_headers: HashMap::new(),
                     set_response_headers: HashMap::new(),
@@ -3291,6 +3353,14 @@ impl CompiledGateway {
             Self {
                 name: cfg.name.clone(),
                 server: cfg.server.clone(),
+                logging: cfg.logging.clone(),
+                startup_tls_enabled: cfg.server.tls.is_some(),
+                active_mtls_required: cfg
+                    .server
+                    .tls
+                    .as_ref()
+                    .and_then(|t| t.client_auth.as_ref())
+                    .is_some_and(|ca| ca.mode == crate::config::ClientAuthMode::Required),
                 metrics_latency_buckets: cfg.metrics.latency_buckets.clone(),
                 tracing_enabled: cfg.tracing.enabled,
                 trust_incoming_trace: cfg.tracing.trust_incoming_trace,
@@ -3349,7 +3419,8 @@ impl CompiledGateway {
             if let Some(rl) = &ep.rate_limit {
                 activate_rl(rl);
             }
-            for backend in &ep.backends {
+            let mirror_backend = ep.mirror.as_ref().map(|m| m.backend.as_ref());
+            for backend in ep.backends.iter().chain(mirror_backend) {
                 if let Some(pool) = &backend.health_pool {
                     if let (Some(handle), Some(pool_id)) = (
                         cluster.filter(|h| h.cfg.health.enabled),

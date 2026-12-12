@@ -497,13 +497,13 @@ impl KubeClient {
             .map_err(|e| KubeError::Http(format!("failed to build request for '{url}': {e}")))
     }
 
-    async fn send_request_with_auth_retry(
+    async fn send_request_with_auth_retry_deadline(
         &self,
         method: Method,
         path_and_query: &str,
         content_type: Option<&str>,
         body: Bytes,
-        timeout: Option<Duration>,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<http::Response<Incoming>, KubeError> {
         for attempt in 0..2 {
             let force_reload = attempt > 0;
@@ -517,8 +517,8 @@ impl KubeClient {
                 )
                 .await?;
             let fut = self.client.request(req);
-            let resp = match timeout {
-                Some(dur) => tokio::time::timeout(dur, fut)
+            let resp = match deadline {
+                Some(dl) => tokio::time::timeout_at(dl, fut)
                     .await
                     .map_err(|_| KubeError::Http(format!("request timed out: {path_and_query}")))?
                     .map_err(|e| {
@@ -528,11 +528,16 @@ impl KubeClient {
                     KubeError::Http(format!("request failed ({path_and_query}): {e}"))
                 })?,
             };
-            if resp.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
+            if resp.status() == StatusCode::UNAUTHORIZED
+                && attempt == 0
+                && matches!(*self.token, TokenSource::File { .. })
+            {
                 debug!(
                     path = path_and_query,
-                    "received 401 from k8s API; reloading token and retrying once"
+                    "received 401 from k8s API; reloading projected token and retrying once"
                 );
+                // Drain small error body within remaining deadline so HTTP/1.1 keep-alive can reuse the connection.
+                let _ = Self::read_bounded_body(resp.into_body(), 16 * 1024, deadline).await;
                 continue;
             }
             return Ok(resp);
@@ -543,20 +548,33 @@ impl KubeClient {
         })
     }
 
-    async fn read_bounded_body(mut body: Incoming, max_bytes: usize) -> Result<Bytes, KubeError> {
-        let mut buf = BytesMut::new();
-        while let Some(frame_res) = body.frame().await {
-            let frame = frame_res.map_err(|e| KubeError::Http(format!("body read error: {e}")))?;
-            if let Some(data) = frame.data_ref() {
-                if buf.len() + data.len() > max_bytes {
-                    return Err(KubeError::Http(format!(
-                        "response body exceeded {max_bytes} byte safety cap"
-                    )));
+    async fn read_bounded_body(
+        mut body: Incoming,
+        max_bytes: usize,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Bytes, KubeError> {
+        let read_fut = async move {
+            let mut buf = BytesMut::new();
+            while let Some(frame_res) = body.frame().await {
+                let frame =
+                    frame_res.map_err(|e| KubeError::Http(format!("body read error: {e}")))?;
+                if let Some(data) = frame.data_ref() {
+                    if buf.len() + data.len() > max_bytes {
+                        return Err(KubeError::Http(format!(
+                            "response body exceeded {max_bytes} byte safety cap"
+                        )));
+                    }
+                    buf.extend_from_slice(data);
                 }
-                buf.extend_from_slice(data);
             }
+            Ok(buf.freeze())
+        };
+        match deadline {
+            Some(dl) => tokio::time::timeout_at(dl, read_fut)
+                .await
+                .map_err(|_| KubeError::Http("response body read timed out".into()))?,
+            None => read_fut.await,
         }
-        Ok(buf.freeze())
     }
 
     /// Perform a typed `GET` request returning JSON `T`.
@@ -573,17 +591,19 @@ impl KubeClient {
         path_and_query: &str,
         timeout: Duration,
     ) -> Result<T, KubeError> {
+        let deadline = Some(tokio::time::Instant::now() + timeout);
         let resp = self
-            .send_request_with_auth_retry(
+            .send_request_with_auth_retry_deadline(
                 Method::GET,
                 path_and_query,
                 None,
                 Bytes::new(),
-                Some(timeout),
+                deadline,
             )
             .await?;
         let status = resp.status();
-        let bytes = Self::read_bounded_body(resp.into_body(), MAX_LIST_BODY_BYTES).await?;
+        let bytes =
+            Self::read_bounded_body(resp.into_body(), MAX_LIST_BODY_BYTES, deadline).await?;
         if !status.is_success() {
             return Err(KubeError::Api {
                 status,
@@ -661,17 +681,18 @@ impl KubeClient {
     ) -> Result<T, KubeError> {
         let bytes = serde_json::to_vec(payload)
             .map_err(|e| KubeError::Decode(format!("encode POST {path}: {e}")))?;
+        let deadline = Some(tokio::time::Instant::now() + timeout);
         let resp = self
-            .send_request_with_auth_retry(
+            .send_request_with_auth_retry_deadline(
                 Method::POST,
                 path,
                 Some("application/json"),
                 Bytes::from(bytes),
-                Some(timeout),
+                deadline,
             )
             .await?;
         let status = resp.status();
-        let resp_bytes = Self::read_bounded_body(resp.into_body(), 1024 * 1024).await?;
+        let resp_bytes = Self::read_bounded_body(resp.into_body(), 1024 * 1024, deadline).await?;
         if !status.is_success() {
             return Err(KubeError::Api {
                 status,
@@ -700,17 +721,18 @@ impl KubeClient {
     ) -> Result<T, KubeError> {
         let bytes = serde_json::to_vec(payload)
             .map_err(|e| KubeError::Decode(format!("encode PUT {path}: {e}")))?;
+        let deadline = Some(tokio::time::Instant::now() + timeout);
         let resp = self
-            .send_request_with_auth_retry(
+            .send_request_with_auth_retry_deadline(
                 Method::PUT,
                 path,
                 Some("application/json"),
                 Bytes::from(bytes),
-                Some(timeout),
+                deadline,
             )
             .await?;
         let status = resp.status();
-        let resp_bytes = Self::read_bounded_body(resp.into_body(), 1024 * 1024).await?;
+        let resp_bytes = Self::read_bounded_body(resp.into_body(), 1024 * 1024, deadline).await?;
         if !status.is_success() {
             return Err(KubeError::Api {
                 status,
@@ -729,17 +751,18 @@ impl KubeClient {
     ) -> Result<(), KubeError> {
         let bytes = serde_json::to_vec(patch_body)
             .map_err(|e| KubeError::Decode(format!("encode PATCH {status_path}: {e}")))?;
+        let deadline = Some(tokio::time::Instant::now() + REQUEST_TIMEOUT);
         let resp = self
-            .send_request_with_auth_retry(
+            .send_request_with_auth_retry_deadline(
                 Method::PATCH,
                 status_path,
                 Some("application/merge-patch+json"),
                 Bytes::from(bytes),
-                Some(REQUEST_TIMEOUT),
+                deadline,
             )
             .await?;
         let status = resp.status();
-        let resp_bytes = Self::read_bounded_body(resp.into_body(), 1024 * 1024).await?;
+        let resp_bytes = Self::read_bounded_body(resp.into_body(), 1024 * 1024, deadline).await?;
         if !status.is_success() {
             return Err(KubeError::Api {
                 status,
@@ -770,6 +793,7 @@ impl KubeClient {
         let max_backoff = Duration::from_secs(30);
         let mut logged_missing_crd = false;
         let mut path_idx = 0usize;
+        let mut error_relist = false;
 
         loop {
             if *shutdown.borrow() || resource_paths.is_empty() {
@@ -786,7 +810,12 @@ impl KubeClient {
             let mut rv = match list_res {
                 Ok(list) => {
                     logged_missing_crd = false;
-                    backoff = Duration::from_millis(250);
+                    // Preserve backoff across error-induced relists so repeated in-stream WATCH
+                    // failures cannot tight-loop LIST+WATCH against the API server.
+                    if !error_relist {
+                        backoff = Duration::from_millis(250);
+                    }
+                    error_relist = false;
                     let rv = list.metadata.resource_version.unwrap_or_default();
                     on_relist(list.items);
                     rv
@@ -810,6 +839,9 @@ impl KubeClient {
                             path = %resource_path,
                             "optional Kubernetes CRD not installed in cluster (404); will re-probe periodically"
                         );
+                        // Signal initial sync completion (empty resource set) so readiness gating
+                        // does not stall waiting for an uninstalled optional CRD.
+                        on_relist(Vec::new());
                     }
                     tokio::select! {
                         _ = shutdown.changed() => return,
@@ -848,14 +880,15 @@ impl KubeClient {
                     percent_encode_component(&rv)
                 );
                 let watch_started = Instant::now();
+                let watch_deadline = Some(tokio::time::Instant::now() + REQUEST_TIMEOUT);
                 let watch_resp = tokio::select! {
                     _ = shutdown.changed() => return,
-                    res = self.send_request_with_auth_retry(
+                    res = self.send_request_with_auth_retry_deadline(
                         Method::GET,
                         &watch_url,
                         None,
                         Bytes::new(),
-                        Some(REQUEST_TIMEOUT),
+                        watch_deadline,
                     ) => res,
                 };
 
@@ -872,6 +905,7 @@ impl KubeClient {
                             _ = tokio::time::sleep(backoff) => {}
                         }
                         backoff = (backoff * 2).min(max_backoff);
+                        error_relist = true;
                         break; // relist
                     }
                 };
@@ -885,9 +919,13 @@ impl KubeClient {
                     break;
                 }
                 if !status.is_success() {
-                    let body = Self::read_bounded_body(resp.into_body(), 64 * 1024)
-                        .await
-                        .unwrap_or_default();
+                    let body = Self::read_bounded_body(
+                        resp.into_body(),
+                        64 * 1024,
+                        Some(tokio::time::Instant::now() + Duration::from_secs(5)),
+                    )
+                    .await
+                    .unwrap_or_default();
                     warn!(
                         resource = resource_label,
                         status = status.as_u16(),
@@ -899,6 +937,7 @@ impl KubeClient {
                         _ = tokio::time::sleep(backoff) => {}
                     }
                     backoff = (backoff * 2).min(max_backoff);
+                    error_relist = true;
                     break;
                 }
 
@@ -913,6 +952,7 @@ impl KubeClient {
                                     rv: &mut String,
                                     on_event: &mut FEvent,
                                     need_relist: &mut bool,
+                                    stream_err: &mut bool,
                                     saw_event: &mut bool| {
                     if trimmed.is_empty() {
                         return;
@@ -929,11 +969,15 @@ impl KubeClient {
                                     *saw_event = true;
                                     on_event(WatchAction::Apply(obj));
                                 }
-                                Err(e) => warn!(
-                                    resource = resource_label,
-                                    error = %e,
-                                    "failed to decode watch ADDED/MODIFIED object"
-                                ),
+                                Err(e) => {
+                                    warn!(
+                                        resource = resource_label,
+                                        error = %e,
+                                        "failed to decode watch ADDED/MODIFIED object; relisting to avoid stale state"
+                                    );
+                                    *need_relist = true;
+                                    *stream_err = true;
+                                }
                             },
                             "DELETED" => match serde_json::from_value::<T>(ev.object) {
                                 Ok(obj) => {
@@ -945,11 +989,15 @@ impl KubeClient {
                                     *saw_event = true;
                                     on_event(WatchAction::Delete(obj));
                                 }
-                                Err(e) => warn!(
-                                    resource = resource_label,
-                                    error = %e,
-                                    "failed to decode watch DELETED object"
-                                ),
+                                Err(e) => {
+                                    warn!(
+                                        resource = resource_label,
+                                        error = %e,
+                                        "failed to decode watch DELETED object; relisting to avoid stale state"
+                                    );
+                                    *need_relist = true;
+                                    *stream_err = true;
+                                }
                             },
                             "BOOKMARK" => {
                                 if let Some(new_rv) = ev
@@ -978,8 +1026,9 @@ impl KubeClient {
                                         code = ?st.code,
                                         reason = ?st.reason,
                                         message = ?st.message,
-                                        "k8s WATCH ERROR event; relisting"
+                                        "k8s WATCH ERROR event; backing off before relist"
                                     );
+                                    *stream_err = true;
                                 }
                                 *need_relist = true;
                             }
@@ -995,9 +1044,10 @@ impl KubeClient {
                             warn!(
                                 resource = resource_label,
                                 error = %e,
-                                "malformed JSON in k8s WATCH stream; relisting"
+                                "malformed JSON in k8s WATCH stream; backing off before relist"
                             );
                             *need_relist = true;
+                            *stream_err = true;
                         }
                     }
                 };
@@ -1013,9 +1063,10 @@ impl KubeClient {
                                 if line_buf.len() + chunk.len() > MAX_WATCH_LINE_BYTES {
                                     warn!(
                                         resource = resource_label,
-                                        "k8s WATCH line exceeded safety limit; relisting"
+                                        "k8s WATCH line exceeded safety limit; backing off before relist"
                                     );
                                     need_relist = true;
+                                    stream_err = true;
                                     break;
                                 }
                                 line_buf.extend_from_slice(chunk);
@@ -1026,6 +1077,7 @@ impl KubeClient {
                                         &mut rv,
                                         &mut on_event,
                                         &mut need_relist,
+                                        &mut stream_err,
                                         &mut saw_event,
                                     );
                                     if need_relist {
@@ -1053,6 +1105,7 @@ impl KubeClient {
                                     &mut rv,
                                     &mut on_event,
                                     &mut need_relist,
+                                    &mut stream_err,
                                     &mut saw_event,
                                 );
                             }
@@ -1073,7 +1126,9 @@ impl KubeClient {
                     }
                 }
 
-                if saw_event || watch_started.elapsed() >= FAST_WATCH_CLOSE_THRESHOLD {
+                if !stream_err
+                    && (saw_event || watch_started.elapsed() >= FAST_WATCH_CLOSE_THRESHOLD)
+                {
                     backoff = Duration::from_millis(250);
                 } else if !need_relist || stream_err {
                     tokio::select! {
@@ -1084,6 +1139,7 @@ impl KubeClient {
                 }
 
                 if need_relist {
+                    error_relist = stream_err;
                     break;
                 }
             }

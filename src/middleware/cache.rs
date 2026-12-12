@@ -1,4 +1,6 @@
-use crate::middleware::compression::{CompiledCompression, Encoding, COMPRESS_OFFLOAD_THRESHOLD};
+use crate::middleware::compression::{
+    CompiledCompression, Encoding, BROTLI_OFFLOAD_THRESHOLD, COMPRESS_OFFLOAD_THRESHOLD,
+};
 use crate::sharded_map::ShardedMap;
 use bytes::Bytes;
 use http::header::HeaderMap;
@@ -121,6 +123,12 @@ impl GlobalCacheBudget {
     }
 }
 
+/// High bit stored inside `CacheBudget::endpoint_bytes` once `ResponseCache` is dropped.
+/// Ensures zero leaks and zero double-releases between `ResponseCache::drop`, lazy variant
+/// memoization, and in-flight evictions across any thread interleaving.
+const BUDGET_CLOSED_BIT: usize = 1usize << (usize::BITS - 1);
+const BUDGET_MAX_TRACKED: usize = BUDGET_CLOSED_BIT - 1;
+
 struct CacheBudget {
     endpoint_bytes: AtomicUsize,
     endpoint_max_bytes: usize,
@@ -128,24 +136,99 @@ struct CacheBudget {
 }
 
 impl CacheBudget {
+    #[inline]
+    fn current_bytes(&self) -> usize {
+        self.endpoint_bytes.load(Ordering::Relaxed) & !BUDGET_CLOSED_BIT
+    }
+
+    #[inline]
+    fn add_endpoint_bytes(&self, amount: usize) {
+        let mut cur = self.endpoint_bytes.load(Ordering::Relaxed);
+        loop {
+            if cur & BUDGET_CLOSED_BIT != 0 {
+                return;
+            }
+            let next = (cur.saturating_add(amount)).min(BUDGET_MAX_TRACKED);
+            match self.endpoint_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
     /// Atomically reserve `amount` bytes from BOTH the per-endpoint budget and the gateway-wide
     /// budget (used for lazy gzip/br compressed variants so they never exceed either budget).
     #[inline]
     fn try_reserve_variant(&self, amount: usize) -> bool {
-        if !atomic_try_add_bounded(&self.endpoint_bytes, amount, self.endpoint_max_bytes) {
+        if self.endpoint_bytes.load(Ordering::Acquire) & BUDGET_CLOSED_BIT != 0 {
             return false;
         }
         if !self.global.try_reserve(amount) {
-            atomic_sub_saturating(&self.endpoint_bytes, amount);
             return false;
         }
-        true
+        let mut cur = self.endpoint_bytes.load(Ordering::Acquire);
+        loop {
+            if cur & BUDGET_CLOSED_BIT != 0 {
+                self.global.release(amount);
+                return false;
+            }
+            let next = cur.saturating_add(amount);
+            if next > self.endpoint_max_bytes || next > BUDGET_MAX_TRACKED {
+                self.global.release(amount);
+                return false;
+            }
+            match self.endpoint_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::SeqCst,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     #[inline]
     fn release_both(&self, amount: usize) {
-        atomic_sub_saturating(&self.endpoint_bytes, amount);
-        self.global.release(amount);
+        let mut cur = self.endpoint_bytes.load(Ordering::Acquire);
+        loop {
+            if cur & BUDGET_CLOSED_BIT != 0 {
+                // `ResponseCache::drop` already swept and released all remaining endpoint bytes.
+                return;
+            }
+            let sub = cur.min(amount);
+            let next = cur - sub;
+            match self.endpoint_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::SeqCst,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    if sub > 0 {
+                        self.global.release(sub);
+                    }
+                    return;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn close_and_release_all(&self) {
+        let prev = self
+            .endpoint_bytes
+            .swap(BUDGET_CLOSED_BIT, Ordering::SeqCst);
+        let remaining = prev & !BUDGET_CLOSED_BIT;
+        if remaining > 0 {
+            self.global.release(remaining);
+        }
     }
 }
 
@@ -169,8 +252,8 @@ impl CachedResponse {
     /// compressed bytes exactly once without double-counting or underflow.
     #[inline]
     fn release_from_budget(&self) {
-        if !self.evicted.swap(true, Ordering::AcqRel) {
-            let extra = self.extra_bytes.swap(0, Ordering::AcqRel);
+        if !self.evicted.swap(true, Ordering::SeqCst) {
+            let extra = self.extra_bytes.swap(0, Ordering::SeqCst);
             self.budget.release_both(self.base_bytes + extra);
         }
     }
@@ -185,17 +268,17 @@ impl CachedResponse {
             let _ = slot.set(None);
             return None;
         };
-        if self.evicted.load(Ordering::Acquire) {
+        if self.evicted.load(Ordering::SeqCst) {
             return Some(bytes);
         }
         // Only memoize the compressed variant if it fits within both endpoint and global byte budgets.
         // If budgets are full, still return the compressed bytes for this request without exceeding limits.
         if self.budget.try_reserve_variant(bytes.len()) {
             if slot.set(Some(bytes.clone())).is_ok() {
-                self.extra_bytes.fetch_add(bytes.len(), Ordering::AcqRel);
-                // Re-check in case eviction raced right after our reservation; if so, reclaim immediately.
-                if self.evicted.load(Ordering::Acquire) {
-                    let leaked = self.extra_bytes.swap(0, Ordering::AcqRel);
+                self.extra_bytes.fetch_add(bytes.len(), Ordering::SeqCst);
+                // SeqCst pair with `release_from_budget` guarantees neither side misses the other.
+                if self.evicted.load(Ordering::SeqCst) {
+                    let leaked = self.extra_bytes.swap(0, Ordering::SeqCst);
                     if leaked > 0 {
                         self.budget.release_both(leaked);
                     }
@@ -223,7 +306,8 @@ impl CachedResponse {
     }
 
     /// Async variant of `get_or_compress` that offloads compression to `spawn_blocking`
-    /// when the uncached compressed variant is >= `COMPRESS_OFFLOAD_THRESHOLD` (64 KiB).
+    /// when the uncached compressed variant is >= the encoding offload threshold
+    /// (`BROTLI_OFFLOAD_THRESHOLD` = 16 KiB, `COMPRESS_OFFLOAD_THRESHOLD` = 64 KiB).
     pub async fn get_or_compress_async(
         &self,
         comp: &CompiledCompression,
@@ -236,7 +320,11 @@ impl CachedResponse {
         if let Some(existing) = slot.get() {
             return existing.clone();
         }
-        if self.body.len() < COMPRESS_OFFLOAD_THRESHOLD {
+        let offload_threshold = match enc {
+            Encoding::Brotli => BROTLI_OFFLOAD_THRESHOLD,
+            Encoding::Gzip => COMPRESS_OFFLOAD_THRESHOLD,
+        };
+        if self.body.len() < offload_threshold {
             return self.get_or_compress(comp, enc);
         }
         let compressed = CompiledCompression::compress_bytes_async(enc, self.body.clone()).await;
@@ -332,10 +420,7 @@ pub struct ResponseCache {
 
 impl Drop for ResponseCache {
     fn drop(&mut self) {
-        let remaining = self.budget.endpoint_bytes.swap(0, Ordering::AcqRel);
-        if remaining > 0 {
-            self.budget.global.release(remaining);
-        }
+        self.budget.close_and_release_all();
     }
 }
 
@@ -397,7 +482,7 @@ impl ResponseCache {
         max_bytes: usize,
         global: Arc<GlobalCacheBudget>,
     ) -> Arc<Self> {
-        let max_bytes = max_bytes.max(1);
+        let max_bytes = max_bytes.clamp(1, BUDGET_MAX_TRACKED);
         let max_entries = max_entries.max(1);
         let effective_cap = max_bytes.min(global.max_bytes());
         // Single response body must not exceed min(2 MiB, effective_cap / 4) (at least 1 byte)
@@ -439,7 +524,7 @@ impl ResponseCache {
 
     #[inline]
     pub fn current_bytes(&self) -> usize {
-        self.budget.endpoint_bytes.load(Ordering::Relaxed)
+        self.budget.current_bytes()
     }
 
     #[inline]
@@ -651,13 +736,15 @@ impl ResponseCache {
 
         let mut queue = self.evict_queue.lock();
 
+        // Account `base_bytes` in `endpoint_bytes` BEFORE publishing to `self.entries` so a
+        // concurrent lazy expiry in `lookup()` can never decrement `endpoint_bytes` before
+        // this entry's bytes have been added.
+        self.budget.add_endpoint_bytes(base_bytes);
+
         // Remove any prior version of the same key so byte accounting stays exact
         if let Some(prev) = self.entries.insert(key.clone(), Arc::clone(&new_entry)) {
             prev.release_from_budget();
         }
-        self.budget
-            .endpoint_bytes
-            .fetch_add(base_bytes, Ordering::Relaxed);
         queue.push_back((key, gen));
 
         // O(1) amortized eviction: pop oldest entries until both endpoint byte budget and entry cap hold

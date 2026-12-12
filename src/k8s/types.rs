@@ -312,12 +312,14 @@ pub struct ServiceBackendPort {
 pub struct GatewayClass {
     #[serde(default)]
     pub metadata: ObjectMeta,
+    #[serde(default)]
     pub spec: GatewayClassSpec,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GatewayClassSpec {
+    #[serde(default)]
     pub controller_name: String,
 }
 
@@ -326,12 +328,14 @@ pub struct GatewayClassSpec {
 pub struct Gateway {
     #[serde(default)]
     pub metadata: ObjectMeta,
+    #[serde(default)]
     pub spec: GatewaySpec,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GatewaySpec {
+    #[serde(default)]
     pub gateway_class_name: String,
     #[serde(default)]
     pub listeners: Vec<GatewayListener>,
@@ -402,6 +406,7 @@ pub struct RouteNamespaces {
 pub struct HttpRoute {
     #[serde(default)]
     pub metadata: ObjectMeta,
+    #[serde(default)]
     pub spec: HttpRouteSpec,
     #[serde(default)]
     pub status: Option<HttpRouteStatus>,
@@ -633,6 +638,7 @@ pub struct HttpRouteTimeouts {
 pub struct GrpcRoute {
     #[serde(default)]
     pub metadata: ObjectMeta,
+    #[serde(default)]
     pub spec: GrpcRouteSpec,
     #[serde(default)]
     pub status: Option<HttpRouteStatus>,
@@ -699,6 +705,7 @@ pub struct GrpcRouteFilter {
 pub struct ReferenceGrant {
     #[serde(default)]
     pub metadata: ObjectMeta,
+    #[serde(default)]
     pub spec: ReferenceGrantSpec,
 }
 

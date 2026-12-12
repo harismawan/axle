@@ -1,88 +1,21 @@
-use arc_swap::ArcSwap;
-use axle::config::{GatewayConfig, OtlpProtocol, TracingConfig};
-use axle::proxy::GatewayState;
-use axle::server::run_server;
+mod common;
+
+use axle::config::{OtlpProtocol, TracingConfig};
 use axle::telemetry::{build_tracer_provider, TelemetryGuard};
 use bytes::Bytes;
+use common::{spawn_mock_server, start_gateway};
 use http::header::CONTENT_TYPE;
-use http::{Request, Response, StatusCode};
+use http::{Response, StatusCode};
 use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
-use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use opentelemetry::trace::{SpanId, SpanKind, TraceId, Tracer as _, TracerProvider as _};
 use opentelemetry::Value as OtelValue;
 use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider, SimpleSpanProcessor};
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::convert::Infallible;
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use tokio::net::TcpListener;
-use tokio::sync::oneshot;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-
-async fn spawn_mock_server<F, Fut>(handler: F) -> String
-where
-    F: Fn(Request<Incoming>) -> Fut + Send + Sync + 'static,
-    Fut: std::future::Future<Output = Response<Full<Bytes>>> + Send + 'static,
-{
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let handler = Arc::new(handler);
-
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            let h = Arc::clone(&handler);
-            tokio::spawn(async move {
-                let io = TokioIo::new(stream);
-                let svc = service_fn(move |req| {
-                    let h = Arc::clone(&h);
-                    async move { Ok::<_, Infallible>(h(req).await) }
-                });
-                let _ = AutoServerBuilder::new(TokioExecutor::new())
-                    .serve_connection(io, svc)
-                    .await;
-            });
-        }
-    });
-
-    format!("http://{addr}")
-}
-
-async fn start_gateway(yaml: &str) -> (String, oneshot::Sender<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr: SocketAddr = listener.local_addr().unwrap();
-    drop(listener);
-
-    let patched = yaml.replace("127.0.0.1:0", &addr.to_string());
-    let cfg = GatewayConfig::from_yaml_str(&patched).unwrap();
-    let state = GatewayState::from_config(&cfg).unwrap();
-    let holder = Arc::new(ArcSwap::from_pointee(state));
-
-    let (tx, rx) = oneshot::channel::<()>();
-    tokio::spawn(async move {
-        let _ = run_server(holder, async {
-            let _ = rx.await;
-        })
-        .await;
-    });
-
-    for _ in 0..50 {
-        if tokio::net::TcpStream::connect(addr).await.is_ok() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-
-    (format!("http://{addr}"), tx)
-}
 
 fn attr_str<'a>(span: &'a opentelemetry_sdk::trace::SpanData, key: &str) -> Option<&'a str> {
     span.attributes

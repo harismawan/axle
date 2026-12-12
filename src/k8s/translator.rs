@@ -257,10 +257,11 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                         _ => PathType::Prefix, // "Prefix" | "ImplementationSpecific"
                     };
 
+                    let mut ep_hosts = rule_hosts.clone();
                     if !claim_route_keys(
                         &mut seen_routes,
                         None,
-                        &rule_hosts,
+                        &mut ep_hosts,
                         "ANY",
                         path_type,
                         raw_path,
@@ -288,7 +289,7 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                     };
 
                     endpoints.push(EndpointConfig {
-                        hosts: rule_hosts.clone(),
+                        hosts: ep_hosts,
                         path: raw_path.to_string(),
                         path_type,
                         listener_protocol: None,
@@ -304,6 +305,7 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                         input_headers: Some(vec!["*".to_string()]),
                         input_query_strings: Some(vec!["*".to_string()]),
                         request_headers: HashMap::new(),
+                        add_request_headers: HashMap::new(),
                         remove_request_headers: Vec::new(),
                         response_headers: HashMap::new(),
                         set_response_headers: HashMap::new(),
@@ -772,6 +774,7 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                                 }
                                 (Some(b), None)
                             }
+                            Err(BackendResolveErr::AllZeroWeight) => (None, Some(500)),
                             Err(BackendResolveErr::NoReadyEndpoints) => (None, Some(503)),
                             Err(BackendResolveErr::MixedProtocols) => {
                                 rule_validation_error.get_or_insert("UnsupportedValue");
@@ -802,7 +805,9 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                             false,
                         ) {
                             Ok(mc) if static_status.is_none() => Some(mc),
-                            Ok(_) | Err(BackendResolveErr::NoReadyEndpoints) => None,
+                            Ok(_)
+                            | Err(BackendResolveErr::NoReadyEndpoints)
+                            | Err(BackendResolveErr::AllZeroWeight) => None,
                             Err(BackendResolveErr::MixedProtocols) => {
                                 rule_validation_error.get_or_insert("UnsupportedValue");
                                 None
@@ -963,6 +968,7 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                                 input_headers: Some(vec!["*".to_string()]),
                                 input_query_strings: Some(vec!["*".to_string()]),
                                 request_headers: parsed_filters.req_set_headers.clone(),
+                                add_request_headers: parsed_filters.req_add_headers.clone(),
                                 remove_request_headers: parsed_filters.req_remove_headers.clone(),
                                 response_headers: parsed_filters.resp_add_headers.clone(),
                                 set_response_headers: parsed_filters.resp_set_headers.clone(),
@@ -985,14 +991,16 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
 
             // Atomic commit: only install endpoints and count attachedRoutes when ALL rules passed validation
             if rule_validation_error.is_none() {
-                for key in attached_listeners {
+                let unique_listeners: std::collections::BTreeSet<_> =
+                    attached_listeners.into_iter().collect();
+                for key in unique_listeners {
                     *gw_listener_attached.entry(key).or_insert(0) += 1;
                 }
-                for ep in staged_endpoints {
+                for mut ep in staged_endpoints {
                     if !claim_route_keys(
                         &mut seen_routes,
                         ep.listener_protocol,
-                        &ep.hosts,
+                        &mut ep.hosts,
                         &ep.method,
                         ep.path_type,
                         &ep.path,
@@ -1012,16 +1020,19 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                 }
             }
 
-            // Attach ResolvedRefs (and update Accepted if any rule failed validation)
+            // Attach ResolvedRefs (and update Accepted only if it was previously True,
+            // preserving earlier parent rejection reasons like NotAllowedByListeners)
             for ps in &mut parent_statuses {
                 if let Some(conds) = ps.get_mut("conditions").and_then(|c| c.as_array_mut()) {
                     if let Some(err_reason) = rule_validation_error {
                         if let Some(acc) = conds.iter_mut().find(|c| c["type"] == "Accepted") {
-                            acc["status"] = serde_json::json!("False");
-                            acc["reason"] = serde_json::json!(err_reason);
-                            acc["message"] = serde_json::json!(
-                                "One or more HTTPRoute rules contain unsupported or invalid matchers/filters"
-                            );
+                            if acc["status"] == "True" {
+                                acc["status"] = serde_json::json!("False");
+                                acc["reason"] = serde_json::json!(err_reason);
+                                acc["message"] = serde_json::json!(
+                                    "One or more HTTPRoute rules contain unsupported or invalid matchers/filters"
+                                );
+                            }
                         }
                     }
                     conds.push(serde_json::json!({
@@ -1287,6 +1298,7 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                             }
                             (Some(b), None)
                         }
+                        Err(BackendResolveErr::AllZeroWeight) => (None, Some(500)),
                         Err(BackendResolveErr::NoReadyEndpoints) => (None, Some(503)),
                         Err(BackendResolveErr::MixedProtocols) => {
                             rule_validation_error.get_or_insert("UnsupportedValue");
@@ -1311,7 +1323,9 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                             true,
                         ) {
                             Ok(mc) if static_status.is_none() => Some(mc),
-                            Ok(_) | Err(BackendResolveErr::NoReadyEndpoints) => None,
+                            Ok(_)
+                            | Err(BackendResolveErr::NoReadyEndpoints)
+                            | Err(BackendResolveErr::AllZeroWeight) => None,
                             Err(BackendResolveErr::MixedProtocols) => {
                                 rule_validation_error.get_or_insert("UnsupportedValue");
                                 None
@@ -1413,6 +1427,7 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                                 input_headers: Some(vec!["*".to_string()]),
                                 input_query_strings: Some(vec!["*".to_string()]),
                                 request_headers: parsed_filters.req_set_headers.clone(),
+                                add_request_headers: parsed_filters.req_add_headers.clone(),
                                 remove_request_headers: parsed_filters.req_remove_headers.clone(),
                                 response_headers: parsed_filters.resp_add_headers.clone(),
                                 set_response_headers: parsed_filters.resp_set_headers.clone(),
@@ -1434,14 +1449,16 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
             }
 
             if rule_validation_error.is_none() {
-                for key in attached_listeners {
+                let unique_listeners: std::collections::BTreeSet<_> =
+                    attached_listeners.into_iter().collect();
+                for key in unique_listeners {
                     *gw_listener_attached.entry(key).or_insert(0) += 1;
                 }
-                for ep in staged_endpoints {
+                for mut ep in staged_endpoints {
                     if !claim_route_keys(
                         &mut seen_routes,
                         ep.listener_protocol,
-                        &ep.hosts,
+                        &mut ep.hosts,
                         &ep.method,
                         ep.path_type,
                         &ep.path,
@@ -1464,11 +1481,13 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                 if let Some(conds) = ps.get_mut("conditions").and_then(|c| c.as_array_mut()) {
                     if let Some(err_reason) = rule_validation_error {
                         if let Some(acc) = conds.iter_mut().find(|c| c["type"] == "Accepted") {
-                            acc["status"] = serde_json::json!("False");
-                            acc["reason"] = serde_json::json!(err_reason);
-                            acc["message"] = serde_json::json!(
-                                "One or more GRPCRoute rules contain unsupported or invalid matchers/filters"
-                            );
+                            if acc["status"] == "True" {
+                                acc["status"] = serde_json::json!("False");
+                                acc["reason"] = serde_json::json!(err_reason);
+                                acc["message"] = serde_json::json!(
+                                    "One or more GRPCRoute rules contain unsupported or invalid matchers/filters"
+                                );
+                            }
                         }
                     }
                     conds.push(serde_json::json!({
@@ -1602,6 +1621,21 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                 })
                 .collect();
 
+            let any_listener_accepted = listeners.iter().any(|l| {
+                l["conditions"].as_array().is_some_and(|cs| {
+                    cs.iter()
+                        .any(|c| c["type"] == "Accepted" && c["status"] == "True")
+                })
+            });
+            let any_listener_programmed = listeners.iter().any(|l| {
+                l["conditions"].as_array().is_some_and(|cs| {
+                    cs.iter()
+                        .any(|c| c["type"] == "Programmed" && c["status"] == "True")
+                })
+            });
+            let gw_accepted = listeners.is_empty() || any_listener_accepted;
+            let gw_programmed = listeners.is_empty() || any_listener_programmed;
+
             let enc_ns = percent_encode_component(&gw_key.namespace);
             let enc_name = percent_encode_component(&gw_key.name);
             status_patches.push(StatusPatch {
@@ -1614,18 +1648,18 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                         "conditions": [
                             {
                                 "type": "Accepted",
-                                "status": "True",
+                                "status": if gw_accepted { "True" } else { "False" },
                                 "observedGeneration": gen,
-                                "reason": "Accepted",
-                                "message": "Gateway accepted by Axle",
+                                "reason": if gw_accepted { "Accepted" } else { "ListenersNotValid" },
+                                "message": if gw_accepted { "Gateway accepted by Axle" } else { "No valid listeners accepted by Axle" },
                                 "lastTransitionTime": TRANSITION_TIME_PLACEHOLDER
                             },
                             {
                                 "type": "Programmed",
-                                "status": "True",
+                                "status": if gw_programmed { "True" } else { "False" },
                                 "observedGeneration": gen,
-                                "reason": "Programmed",
-                                "message": "Gateway programmed in Axle",
+                                "reason": if gw_programmed { "Programmed" } else { "ListenersNotValid" },
+                                "message": if gw_programmed { "Gateway programmed in Axle" } else { "No listeners could be programmed in Axle" },
                                 "lastTransitionTime": TRANSITION_TIME_PLACEHOLDER
                             }
                         ],
@@ -1719,7 +1753,7 @@ fn sort_meta_key(meta: &crate::k8s::types::ObjectMeta) -> (&str, &str, &str) {
 fn claim_route_keys(
     seen: &mut HashSet<SeenRouteKey>,
     proto: Option<ListenerProtocol>,
-    hosts: &[String],
+    hosts: &mut Vec<String>,
     method: &str,
     path_type: PathType,
     raw_path: &str,
@@ -1783,9 +1817,12 @@ fn claim_route_keys(
         }
         true
     } else {
-        for &p in protos {
-            for h in hosts {
-                if seen.contains(&(
+        // Filter `hosts` to only unclaimed hosts so a conflict on one host never drops
+        // traffic for non-conflicting sibling hosts on the same multi-host route.
+        let mut retained_hosts = Vec::with_capacity(hosts.len());
+        for h in hosts.iter() {
+            let conflicted = protos.iter().any(|&p| {
+                seen.contains(&(
                     p,
                     Some(h.clone()),
                     method.to_string(),
@@ -1793,25 +1830,29 @@ fn claim_route_keys(
                     norm_path.clone(),
                     norm_hdrs.clone(),
                     norm_qps.clone(),
-                )) {
-                    return false;
+                ))
+            });
+            if !conflicted {
+                for &p in protos {
+                    seen.insert((
+                        p,
+                        Some(h.clone()),
+                        method.to_string(),
+                        is_prefix,
+                        norm_path.clone(),
+                        norm_hdrs.clone(),
+                        norm_qps.clone(),
+                    ));
                 }
+                retained_hosts.push(h.clone());
             }
         }
-        for &p in protos {
-            for h in hosts {
-                seen.insert((
-                    p,
-                    Some(h.clone()),
-                    method.to_string(),
-                    is_prefix,
-                    norm_path.clone(),
-                    norm_hdrs.clone(),
-                    norm_qps.clone(),
-                ));
-            }
+        if retained_hosts.is_empty() {
+            false
+        } else {
+            *hosts = retained_hosts;
+            true
         }
-        true
     }
 }
 
@@ -2112,6 +2153,8 @@ struct ResolvedServiceEndpoints {
 enum BackendResolveErr {
     NoReadyEndpoints,
     MixedProtocols,
+    /// All backendRefs resolved and were permitted, but every backendRef has `weight == 0`.
+    AllZeroWeight,
     StatusReason(&'static str),
 }
 
@@ -2194,7 +2237,9 @@ fn resolve_service_endpoints(
                 .filter(|p| is_tcp_protocol(p.protocol.as_deref()))
                 .collect();
 
-            // Match EndpointSlicePort by ServicePort.name (Kubernetes spec: unnamed single port uses "")
+            // Match EndpointSlicePort by ServicePort.name (Kubernetes spec: unnamed single port uses "").
+            // Only fall back to `numeric_target_port` when `slice.ports` is empty (avoiding routing
+            // to pods in an EndpointSlice that explicitly omitted the named port).
             let ep_port = tcp_slice_ports
                 .iter()
                 .find(|p| p.name.as_deref().unwrap_or("") == svc_port_name)
@@ -2202,8 +2247,10 @@ fn resolve_service_endpoints(
                 .or_else(|| {
                     if tcp_slice_ports.len() == 1 && svc_port_name.is_empty() {
                         tcp_slice_ports[0].port
-                    } else {
+                    } else if slice.ports.is_empty() {
                         numeric_target_port
+                    } else {
+                        None
                     }
                 });
 
@@ -2341,6 +2388,7 @@ fn resolve_ingress_backend(
 #[derive(Default)]
 struct ParsedRouteFilters {
     req_set_headers: HashMap<String, String>,
+    req_add_headers: HashMap<String, String>,
     req_remove_headers: Vec<String>,
     resp_set_headers: HashMap<String, String>,
     resp_add_headers: HashMap<String, String>,
@@ -2388,7 +2436,7 @@ fn parse_grpc_route_filters(
                     for h in &m.add {
                         let (k, v) =
                             validate_header_kv(&h.name, &h.value).ok_or("UnsupportedValue")?;
-                        out.req_set_headers
+                        out.req_add_headers
                             .entry(k)
                             .and_modify(|existing| {
                                 existing.push(',');
@@ -2468,7 +2516,7 @@ fn parse_http_route_filters(
                     for h in &m.add {
                         let (k, v) =
                             validate_header_kv(&h.name, &h.value).ok_or("UnsupportedValue")?;
-                        out.req_set_headers
+                        out.req_add_headers
                             .entry(k)
                             .and_modify(|existing| {
                                 existing.push(',');
@@ -2736,6 +2784,12 @@ fn resolve_route_backend(
     let mut per_svc: Vec<(Vec<String>, u32, bool)> = Vec::new();
     let mut ref_err: Option<&'static str> = None;
     let mut saw_no_ready = false;
+    let mut saw_zero_weight_valid = false;
+    let record_local_ref_err = |slot: &mut Option<&'static str>, reason: &'static str| {
+        if reason == "RefNotPermitted" || slot.is_none() {
+            *slot = Some(reason);
+        }
+    };
 
     for bref in backend_refs {
         let group = bref.group.as_deref().unwrap_or("");
@@ -2745,7 +2799,7 @@ fn resolve_route_backend(
             .filter(|s| !s.is_empty())
             .unwrap_or("Service");
         if !is_core_group(group) || kind != "Service" {
-            ref_err.get_or_insert("InvalidKind");
+            record_local_ref_err(&mut ref_err, "InvalidKind");
             continue;
         }
         let target_ns = bref
@@ -2763,7 +2817,7 @@ fn resolve_route_backend(
             target_ns,
             &bref.name,
         ) {
-            ref_err.get_or_insert("RefNotPermitted");
+            record_local_ref_err(&mut ref_err, "RefNotPermitted");
             continue;
         }
         let weight = bref.weight.unwrap_or(1);
@@ -2779,18 +2833,25 @@ fn resolve_route_backend(
             Ok(resolved) => {
                 if weight > 0 {
                     per_svc.push((resolved.urls, weight, force_grpc || resolved.http2_only));
+                } else {
+                    saw_zero_weight_valid = true;
                 }
             }
             Err(BackendResolveErr::NoReadyEndpoints) => {
                 if weight > 0 {
                     saw_no_ready = true;
+                } else {
+                    saw_zero_weight_valid = true;
                 }
             }
             Err(BackendResolveErr::MixedProtocols) => {
                 return Err(BackendResolveErr::MixedProtocols);
             }
+            Err(BackendResolveErr::AllZeroWeight) => {
+                saw_zero_weight_valid = true;
+            }
             Err(BackendResolveErr::StatusReason(r)) => {
-                ref_err.get_or_insert(r);
+                record_local_ref_err(&mut ref_err, r);
             }
         }
     }
@@ -2801,6 +2862,9 @@ fn resolve_route_backend(
         }
         if saw_no_ready {
             return Err(BackendResolveErr::NoReadyEndpoints);
+        }
+        if saw_zero_weight_valid {
+            return Err(BackendResolveErr::AllZeroWeight);
         }
         return Err(BackendResolveErr::StatusReason("BackendNotFound"));
     }

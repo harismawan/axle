@@ -2,12 +2,18 @@ use crate::config::CompressionConfig;
 use bytes::Bytes;
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use http::header::{HeaderMap, HeaderValue, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, VARY};
+use http::header::{
+    HeaderMap, HeaderValue, ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH,
+    CONTENT_RANGE, CONTENT_TYPE, ETAG, VARY,
+};
 use std::io::Write;
 
 /// Responses at or above this byte size are compressed on Tokio's blocking thread pool
-/// so large gzip/brotli workloads do not stall async reactor worker threads.
+/// so large gzip workloads do not stall async reactor worker threads.
 pub const COMPRESS_OFFLOAD_THRESHOLD: usize = 64 * 1024;
+/// Brotli quality 4 does substantially more CPU work per KiB than gzip-fast; offload earlier
+/// so 16-64 KiB responses do not block Tokio worker threads for 1-3ms.
+pub const BROTLI_OFFLOAD_THRESHOLD: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Encoding {
@@ -55,6 +61,89 @@ pub fn ensure_vary_accept_encoding(resp_headers: &mut HeaderMap) {
     resp_headers.append(VARY, HeaderValue::from_static("Accept-Encoding"));
 }
 
+/// Weaken a strong `ETag` (`"abc"` -> `W/"abc"`) when applying a content-coding (RFC 9110 §8.8.3.3).
+/// Operates on raw bytes so ETags containing RFC 9110 `obs-text` bytes are still weakened.
+#[inline]
+pub fn weaken_strong_etag(resp_headers: &mut HeaderMap) {
+    let Some(etag) = resp_headers.get(ETAG) else {
+        return;
+    };
+    let bytes = etag.as_bytes();
+    let start = bytes
+        .iter()
+        .position(|&b| b != b' ' && b != b'\t')
+        .unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|&b| b != b' ' && b != b'\t')
+        .map_or(start, |i| i + 1);
+    let trimmed = &bytes[start..end];
+    if trimmed.first() == Some(&b'"') {
+        let mut weak = Vec::with_capacity(trimmed.len() + 2);
+        weak.extend_from_slice(b"W/");
+        weak.extend_from_slice(trimmed);
+        if let Ok(val) = HeaderValue::from_bytes(&weak) {
+            resp_headers.insert(ETAG, val);
+        }
+    }
+}
+
+/// Strictly parse RFC 9110 §12.4.2 `qvalue = ( "0" [ "." 0*3DIGIT ] ) / ( "1" [ "." 0*3("0") ] )`.
+/// Returns scaled `0..=1000` or `None` if malformed.
+fn parse_rfc9110_qvalue(v: &str) -> Option<u16> {
+    let bytes = v.as_bytes();
+    match bytes.first().copied()? {
+        b'0' => match bytes.get(1) {
+            None => Some(0),
+            Some(b'.') => {
+                let frac = &bytes[2..];
+                if frac.len() > 3 || !frac.iter().all(u8::is_ascii_digit) {
+                    return None;
+                }
+                let mut q: u16 = 0;
+                let mut scale: u16 = 100;
+                for &d in frac {
+                    q += u16::from(d - b'0') * scale;
+                    scale /= 10;
+                }
+                Some(q)
+            }
+            _ => None,
+        },
+        b'1' => match bytes.get(1) {
+            None => Some(1000),
+            Some(b'.') => {
+                let frac = &bytes[2..];
+                if frac.len() > 3 || !frac.iter().all(|&b| b == b'0') {
+                    return None;
+                }
+                Some(1000)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Parse RFC 9110 §12.4.2 quality value `q` from semicolon-separated parameters.
+/// Returns `Some(0..=1000)` (scaled by 1000) or `None` if invalid.
+fn parse_q_value<'a>(params: impl Iterator<Item = &'a str>) -> Option<u16> {
+    let mut q: u16 = 1000;
+    for raw in params {
+        let p = raw.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = p.split_once('=') else {
+            continue;
+        };
+        if k.trim().eq_ignore_ascii_case("q") {
+            q = parse_rfc9110_qvalue(v.trim())?;
+        }
+    }
+    Some(q)
+}
+
 impl CompiledCompression {
     pub fn compile(cfg: &CompressionConfig) -> Self {
         Self {
@@ -65,51 +154,73 @@ impl CompiledCompression {
         }
     }
 
-    /// Pick the best enabled encoding accepted by the client (`br` preferred over `gzip`).
+    /// Pick the best enabled encoding accepted by the client, honoring RFC 9110 `q`-weights
+    /// across all `Accept-Encoding` headers (ties broken as `br` over `gzip`).
     #[inline]
     pub fn negotiate(&self, req_headers: &HeaderMap) -> Option<Encoding> {
         if !self.enabled {
             return None;
         }
-        let ae = req_headers.get(ACCEPT_ENCODING)?.to_str().ok()?;
+        let mut all = req_headers.get_all(ACCEPT_ENCODING).iter();
+        let first = all.next()?;
+        let second = all.next();
 
-        // Ultra-fast paths for the two most common single-token headers
-        if ae.eq_ignore_ascii_case("gzip") {
-            return self.gzip.then_some(Encoding::Gzip);
+        // Ultra-fast paths for the two most common single-header single-token cases
+        if second.is_none() {
+            if let Ok(ae) = first.to_str() {
+                if ae.eq_ignore_ascii_case("gzip") {
+                    return self.gzip.then_some(Encoding::Gzip);
+                }
+                if ae.eq_ignore_ascii_case("br") {
+                    return self.brotli.then_some(Encoding::Brotli);
+                }
+            }
         }
-        if ae.eq_ignore_ascii_case("br") {
-            return self.brotli.then_some(Encoding::Brotli);
-        }
 
-        let mut wants_br = false;
-        let mut wants_gzip = false;
+        let mut br_q: Option<u16> = None;
+        let mut gzip_q: Option<u16> = None;
+        let mut star_q: Option<u16> = None;
 
-        for token in ae.split(',') {
-            let mut parts = token.trim().split(';');
-            let enc = parts.next().unwrap_or("").trim();
-            let rejected = parts.any(|p| {
-                let p = p.trim();
-                (p.starts_with("q=0") && !p.starts_with("q=0."))
-                    || p == "q=0.0"
-                    || p == "q=0.00"
-                    || p == "q=0.000"
-            });
-            if rejected {
+        for hdr in std::iter::once(first).chain(second).chain(all) {
+            let Ok(ae) = hdr.to_str() else {
                 continue;
-            }
-            if enc.eq_ignore_ascii_case("br") {
-                wants_br = true;
-            } else if enc.eq_ignore_ascii_case("gzip") {
-                wants_gzip = true;
+            };
+            for token in ae.split(',') {
+                let mut parts = token.trim().split(';');
+                let enc = parts.next().unwrap_or("").trim();
+                if enc.is_empty() {
+                    continue;
+                }
+                let Some(q) = parse_q_value(parts) else {
+                    continue;
+                };
+                if enc.eq_ignore_ascii_case("br") {
+                    br_q = Some(br_q.map_or(q, |prev| prev.min(q)));
+                } else if enc.eq_ignore_ascii_case("gzip") || enc.eq_ignore_ascii_case("x-gzip") {
+                    gzip_q = Some(gzip_q.map_or(q, |prev| prev.min(q)));
+                } else if enc == "*" {
+                    star_q = Some(star_q.map_or(q, |prev| prev.min(q)));
+                }
             }
         }
 
-        if self.brotli && wants_br {
-            Some(Encoding::Brotli)
-        } else if self.gzip && wants_gzip {
-            Some(Encoding::Gzip)
+        let eff_br = if self.brotli {
+            br_q.or(star_q).unwrap_or(0)
         } else {
+            0
+        };
+        let eff_gzip = if self.gzip {
+            gzip_q.or(star_q).unwrap_or(0)
+        } else {
+            0
+        };
+
+        if eff_br == 0 && eff_gzip == 0 {
             None
+        } else if eff_br >= eff_gzip {
+            Some(Encoding::Brotli)
+        } else {
+            Some(Encoding::Gzip)
         }
     }
 
@@ -118,8 +229,17 @@ impl CompiledCompression {
         if !self.enabled || body_len < self.min_bytes {
             return false;
         }
-        if resp_headers.contains_key(CONTENT_ENCODING) {
+        if resp_headers.contains_key(CONTENT_ENCODING) || resp_headers.contains_key(CONTENT_RANGE) {
             return false;
+        }
+        for cc in resp_headers.get_all(CACHE_CONTROL) {
+            if let Ok(s) = cc.to_str() {
+                if s.split(',')
+                    .any(|d| d.trim().eq_ignore_ascii_case("no-transform"))
+                {
+                    return false;
+                }
+            }
         }
         if let Some(ct) = resp_headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
             if starts_with_ignore_ascii_case(ct, "image/")
@@ -141,10 +261,14 @@ impl CompiledCompression {
         compress_bytes_raw(enc, input)
     }
 
-    /// Compress `input`, offloading bodies >= `COMPRESS_OFFLOAD_THRESHOLD` (64 KiB)
+    /// Compress `input`, offloading large payloads (`>= 64 KiB` gzip, `>= 16 KiB` brotli)
     /// to `tokio::task::spawn_blocking` while keeping small payloads fast and inline.
     pub async fn compress_bytes_async(enc: Encoding, input: Bytes) -> Option<Bytes> {
-        if input.len() < COMPRESS_OFFLOAD_THRESHOLD {
+        let threshold = match enc {
+            Encoding::Gzip => COMPRESS_OFFLOAD_THRESHOLD,
+            Encoding::Brotli => BROTLI_OFFLOAD_THRESHOLD,
+        };
+        if input.len() < threshold {
             compress_bytes_raw(enc, &input)
         } else {
             tokio::task::spawn_blocking(move || compress_bytes_raw(enc, &input))
@@ -173,6 +297,8 @@ impl CompiledCompression {
 
         if let Some(out) = self.compress_bytes(enc, &body) {
             resp_headers.insert(CONTENT_ENCODING, enc.header_value());
+            resp_headers.remove(CONTENT_LENGTH);
+            weaken_strong_etag(resp_headers);
             out
         } else {
             body
@@ -196,6 +322,8 @@ impl CompiledCompression {
 
         if let Some(out) = Self::compress_bytes_async(enc, body.clone()).await {
             resp_headers.insert(CONTENT_ENCODING, enc.header_value());
+            resp_headers.remove(CONTENT_LENGTH);
+            weaken_strong_etag(resp_headers);
             out
         } else {
             body

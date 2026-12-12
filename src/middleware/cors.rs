@@ -34,8 +34,18 @@ fn ensure_vary_origin(resp_headers: &mut HeaderMap) {
 
 impl CompiledCors {
     pub fn compile(cfg: &CorsConfig) -> Result<Self, ConfigError> {
-        let allow_any_origin = cfg.allow_origins.iter().any(|o| o == "*");
-        let allowed_origins = cfg.allow_origins.iter().cloned().collect();
+        let allow_any_origin = cfg.allow_origins.iter().any(|o| o.trim() == "*");
+        if allow_any_origin && cfg.allow_credentials {
+            return Err(ConfigError::Compile(
+                "cors allow_credentials=true cannot be combined with wildcard allow_origins=[\"*\"]"
+                    .to_string(),
+            ));
+        }
+        let allowed_origins = cfg
+            .allow_origins
+            .iter()
+            .map(|o| o.trim().to_string())
+            .collect();
 
         let allow_methods = HeaderValue::from_str(&cfg.allow_methods.join(", "))
             .map_err(|e| ConfigError::Compile(format!("invalid cors allow_methods: {e}")))?;
@@ -70,7 +80,21 @@ impl CompiledCors {
         resp_headers: &mut HeaderMap,
         is_preflight: bool,
     ) {
-        let origin = req_headers.get(ORIGIN).and_then(|v| v.to_str().ok());
+        // Gateway CORS policy is authoritative: strip any upstream Access-Control-* headers
+        // so backends cannot bypass origin restrictions or inject Allow-Credentials.
+        resp_headers.remove(ACCESS_CONTROL_ALLOW_ORIGIN);
+        resp_headers.remove(ACCESS_CONTROL_ALLOW_CREDENTIALS);
+        resp_headers.remove(ACCESS_CONTROL_EXPOSE_HEADERS);
+        resp_headers.remove(ACCESS_CONTROL_ALLOW_METHODS);
+        resp_headers.remove(ACCESS_CONTROL_ALLOW_HEADERS);
+        resp_headers.remove(ACCESS_CONTROL_MAX_AGE);
+
+        // Reject duplicate Origin headers rather than silently inspecting only the first.
+        let mut origins = req_headers.get_all(ORIGIN).iter();
+        let origin = match (origins.next(), origins.next()) {
+            (Some(v), None) => v.to_str().ok(),
+            _ => None,
+        };
         let varies_by_origin = !self.allow_any_origin || self.allow_credentials;
 
         // Always advertise `Vary: Origin` whenever ACAO varies by request Origin, even on
@@ -80,10 +104,10 @@ impl CompiledCors {
             ensure_vary_origin(resp_headers);
         }
 
-        let allowed_origin_val = if self.allow_any_origin && !self.allow_credentials {
+        let allowed_origin_val = if self.allow_any_origin {
             Some(HeaderValue::from_static("*"))
         } else if let Some(orig) = origin {
-            if self.allow_any_origin || self.allowed_origins.contains(orig) {
+            if self.allowed_origins.contains(orig) {
                 HeaderValue::from_str(orig).ok()
             } else {
                 None

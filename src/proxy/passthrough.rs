@@ -14,9 +14,102 @@ use http::{Method, Request, StatusCode};
 use hyper::body::Incoming;
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tracing::debug;
+
+/// Default WebSocket tunnel idle timeout when invoked outside the managed server loop.
+const DEFAULT_WS_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Per-connection lifecycle tracker for upgraded WebSocket tunnels.
+/// Attaching the spawned tunnel handle to the owning connection task ensures WebSockets:
+/// 1. Continue holding the `max_connections` semaphore permit and `active_connections` metric.
+/// 2. Participate in graceful shutdown via `shutdown_rx` and `active_tasks` draining.
+/// 3. Enforce `idle_timeout` on silent/half-open tunnels so sockets and `HostInFlightGuard` cannot leak.
+#[derive(Clone)]
+pub struct WsTunnelTracker {
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    idle_timeout: Duration,
+    tunnel_handle: Arc<parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>>,
+}
+
+impl WsTunnelTracker {
+    pub fn new(shutdown_rx: tokio::sync::watch::Receiver<bool>, idle_timeout: Duration) -> Self {
+        Self {
+            shutdown_rx,
+            idle_timeout,
+            tunnel_handle: Arc::new(parking_lot::Mutex::new(None)),
+        }
+    }
+
+    fn attach(&self, handle: tokio::task::JoinHandle<()>) {
+        if let Some(prev) = self.tunnel_handle.lock().replace(handle) {
+            prev.abort();
+        }
+    }
+
+    pub async fn await_tunnel(&self) {
+        let handle = self.tunnel_handle.lock().take();
+        if let Some(h) = handle {
+            let _ = h.await;
+        }
+    }
+}
+
+struct ActivityTrackedIo<T> {
+    inner: T,
+    started: Instant,
+    last_activity_ms: Arc<AtomicU64>,
+}
+
+impl<T> ActivityTrackedIo<T> {
+    #[inline]
+    fn touch(&self) {
+        let now_ms = self.started.elapsed().as_millis() as u64;
+        self.last_activity_ms.store(now_ms, Ordering::Relaxed);
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for ActivityTrackedIo<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(res, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.touch();
+        }
+        res
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for ActivityTrackedIo<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if matches!(res, Poll::Ready(Ok(n)) if n > 0) {
+            self.touch();
+        }
+        res
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
 
 pub enum PassthroughReqBody {
     Empty,
@@ -40,13 +133,18 @@ pub struct PassthroughResponse {
 #[inline]
 pub fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
     let has_upgrade_ws = headers
-        .get(UPGRADE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+        .get_all(UPGRADE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| {
+            v.split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("websocket"))
+        });
     let has_conn_upgrade = headers
-        .get(CONNECTION)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| {
             v.split(',')
                 .any(|part| part.trim().eq_ignore_ascii_case("upgrade"))
         });
@@ -108,6 +206,7 @@ pub async fn execute_passthrough(
     filtered_query: Option<&str>,
     req_body: PassthroughReqBody,
     client_upgrade: Option<OnUpgrade>,
+    ws_tracker: Option<&WsTunnelTracker>,
     buffer_for_cache: bool,
     preserve_content_length: bool,
     max_body_bytes: usize,
@@ -144,7 +243,8 @@ pub async fn execute_passthrough(
         None
     };
 
-    let is_ws = client_upgrade.is_some() && is_websocket_upgrade(req_headers);
+    let is_ws =
+        client_upgrade.is_some() && !backend.http2_only && is_websocket_upgrade(req_headers);
     let method = backend.method_override.as_ref().unwrap_or(req_method);
 
     let (mut streamed_body, buffered_body) = match req_body {
@@ -239,19 +339,29 @@ pub async fn execute_passthrough(
         *upstream_req.uri_mut() = target_uri;
         let out_hdrs = upstream_req.headers_mut();
         out_hdrs.reserve(
-            forwarding_headers.len() + propagated_headers.len() + backend.extra_headers.len() + 2,
+            (if scan_req_headers {
+                req_headers.len()
+            } else {
+                0
+            }) + forwarding_headers.len()
+                + propagated_headers.len()
+                + backend.extra_headers.len()
+                + 2,
         );
 
         if scan_req_headers {
             for (name, value) in req_headers {
                 let lower = name.as_str();
-                if is_ws
-                    && (lower == "connection"
-                        || lower == "upgrade"
-                        || lower.starts_with("sec-websocket-"))
-                {
-                    out_hdrs.append(name.clone(), value.clone());
-                    continue;
+                if is_ws {
+                    if lower == "connection" || lower == "upgrade" {
+                        continue;
+                    }
+                    if lower.starts_with("sec-websocket-") {
+                        if !backend.removes_request_header(name) {
+                            out_hdrs.append(name.clone(), value.clone());
+                        }
+                        continue;
+                    }
                 }
                 if !is_hop_by_hop_header(lower)
                     && !is_forwarding_header(lower)
@@ -262,17 +372,25 @@ pub async fn execute_passthrough(
                     out_hdrs.append(name.clone(), value.clone());
                 }
             }
+            if is_ws {
+                // Emit canonical upgrade headers only (never forward arbitrary client Connection tokens).
+                out_hdrs.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
+                out_hdrs.insert(UPGRADE, HeaderValue::from_static("websocket"));
+            }
         }
 
-        if is_streamed || buffered_body.as_ref().is_some_and(|b| !b.is_empty()) {
+        if (is_streamed || buffered_body.as_ref().is_some_and(|b| !b.is_empty()))
+            && !backend.removes_request_header(&CONTENT_TYPE)
+        {
             if let Some(ct) = req_headers.get(CONTENT_TYPE) {
                 out_hdrs.insert(CONTENT_TYPE, ct.clone());
             }
         }
 
         // RFC 9113 §8.2.2 / gRPC: forward `TE: trailers` ONLY when every TE value is exactly
-        // "trailers" (strip all other TE values as hop-by-hop).
+        // "trailers" (strip all other TE values as hop-by-hop) and not explicitly removed.
         if (backend.http2_only || endpoint.input_headers.allows(&TE))
+            && !backend.removes_request_header(&TE)
             && req_headers.contains_key(TE)
         {
             let only_trailers = req_headers.get_all(TE).iter().all(|v| {
@@ -304,6 +422,10 @@ pub async fn execute_passthrough(
         // Gateway-controlled backend static extra headers override any client values
         for (name, value) in &backend.extra_headers {
             out_hdrs.insert(name.clone(), value.clone());
+        }
+        // Gateway API RequestHeaderModifier.add headers append to existing client values
+        for (name, value) in &backend.add_headers {
+            out_hdrs.append(name.clone(), value.clone());
         }
 
         // Per-backend Host override (default leaves Host unset so hyper derives it from upstream URI)
@@ -524,37 +646,95 @@ pub async fn execute_passthrough(
             }
         }
 
-        if status.is_server_error() {
-            metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
-            backend.record_passive_outcome(host_slot.as_deref(), true);
-            if let Some(permit) = cb_permit.take() {
-                permit.record_failure();
-            }
-        } else {
+        // Full-duplex WebSocket tunnel on 101 Switching Protocols
+        if is_ws && status == StatusCode::SWITCHING_PROTOCOLS {
             backend.record_passive_outcome(host_slot.as_deref(), false);
             if let Some(permit) = cb_permit.take() {
                 permit.record_success();
             }
-        }
-
-        // Full-duplex WebSocket tunnel on 101 Switching Protocols
-        if is_ws && status == StatusCode::SWITCHING_PROTOCOLS {
             let upstream_upgrade = hyper::upgrade::on(&mut resp);
             let (mut resp_parts, _) = resp.into_parts();
             strip_hop_by_hop_in_place(&mut resp_parts.headers, true, false);
 
             if let Some(client_upg) = client_upgrade {
-                tokio::spawn(async move {
+                let mut shutdown_rx = ws_tracker.map(|t| t.shutdown_rx.clone());
+                let idle_timeout = ws_tracker
+                    .map(|t| t.idle_timeout)
+                    .unwrap_or(DEFAULT_WS_IDLE_TIMEOUT);
+                let handle = tokio::spawn(async move {
                     let _host_in_flight = host_in_flight;
-                    match tokio::try_join!(client_upg, upstream_upgrade) {
+                    async fn wait_shutdown(rx: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+                        match rx.as_mut() {
+                            Some(rx) => {
+                                if !*rx.borrow() {
+                                    let _ = rx.changed().await;
+                                }
+                            }
+                            None => std::future::pending::<()>().await,
+                        }
+                    }
+
+                    let upgrade_res = tokio::select! {
+                        res = async { tokio::try_join!(client_upg, upstream_upgrade) } => Some(res),
+                        _ = wait_shutdown(&mut shutdown_rx) => {
+                            debug!("aborting websocket upgrade due to graceful shutdown");
+                            None
+                        }
+                        _ = tokio::time::sleep(idle_timeout) => {
+                            debug!("aborting websocket upgrade due to idle timeout");
+                            None
+                        }
+                    };
+                    let Some(upgrade_res) = upgrade_res else {
+                        return;
+                    };
+
+                    match upgrade_res {
                         Ok((client_upgraded, upstream_upgraded)) => {
-                            let mut client_io = TokioIo::new(client_upgraded);
-                            let mut upstream_io = TokioIo::new(upstream_upgraded);
-                            if let Err(err) =
-                                tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io)
-                                    .await
-                            {
-                                debug!(error = %err, "websocket tunnel closed");
+                            let started = Instant::now();
+                            let last_activity_ms = Arc::new(AtomicU64::new(0));
+                            let mut client_io = ActivityTrackedIo {
+                                inner: TokioIo::new(client_upgraded),
+                                started,
+                                last_activity_ms: Arc::clone(&last_activity_ms),
+                            };
+                            let mut upstream_io = ActivityTrackedIo {
+                                inner: TokioIo::new(upstream_upgraded),
+                                started,
+                                last_activity_ms: Arc::clone(&last_activity_ms),
+                            };
+                            let idle_ms = u64::try_from(idle_timeout.as_millis())
+                                .unwrap_or(u64::MAX)
+                                .max(1);
+                            let check_interval = (idle_timeout / 4)
+                                .clamp(Duration::from_millis(50), Duration::from_secs(5));
+                            let idle_watch = async {
+                                let mut interval = tokio::time::interval(check_interval);
+                                interval.set_missed_tick_behavior(
+                                    tokio::time::MissedTickBehavior::Delay,
+                                );
+                                interval.tick().await;
+                                loop {
+                                    interval.tick().await;
+                                    let now_ms = started.elapsed().as_millis() as u64;
+                                    let last = last_activity_ms.load(Ordering::Relaxed);
+                                    if now_ms.saturating_sub(last) >= idle_ms {
+                                        break;
+                                    }
+                                }
+                            };
+                            tokio::select! {
+                                res = tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io) => {
+                                    if let Err(err) = res {
+                                        debug!(error = %err, "websocket tunnel closed");
+                                    }
+                                }
+                                _ = idle_watch => {
+                                    debug!(idle_ms, "closing idle websocket tunnel");
+                                }
+                                _ = wait_shutdown(&mut shutdown_rx) => {
+                                    debug!("closing websocket tunnel due to graceful shutdown");
+                                }
                             }
                         }
                         Err(err) => {
@@ -562,6 +742,9 @@ pub async fn execute_passthrough(
                         }
                     }
                 });
+                if let Some(tracker) = ws_tracker {
+                    tracker.attach(handle);
+                }
             }
 
             return Ok(PassthroughResponse {
@@ -575,32 +758,111 @@ pub async fn execute_passthrough(
         strip_hop_by_hop_in_place(&mut resp_parts.headers, false, preserve_content_length);
 
         if buffer_for_cache {
-            let body = if need_inner_timeout {
+            let body_res = if need_inner_timeout {
                 match tokio::time::timeout_at(
                     attempt_deadline,
                     read_limited_body(resp_body, max_body_bytes),
                 )
                 .await
                 {
-                    Ok(Ok(b)) => b,
-                    Ok(Err(e)) => return Err(e.into_call_error()),
-                    Err(_) => {
-                        return Err(BackendCallError {
+                    Ok(Ok(b)) => Ok(b),
+                    Ok(Err(e)) => {
+                        let is_io = matches!(e, crate::proxy::aggregate::BodyReadError::Io(_));
+                        Err((e.into_call_error(), is_io))
+                    }
+                    Err(_) => Err((
+                        BackendCallError {
                             status: StatusCode::GATEWAY_TIMEOUT,
                             message: "upstream body read timed out".into(),
-                        })
-                    }
+                        },
+                        true,
+                    )),
                 }
             } else {
                 read_limited_body(resp_body, max_body_bytes)
                     .await
-                    .map_err(|e| e.into_call_error())?
+                    .map_err(|e| {
+                        let is_io = matches!(e, crate::proxy::aggregate::BodyReadError::Io(_));
+                        (e.into_call_error(), is_io)
+                    })
             };
-            return Ok(PassthroughResponse {
-                status,
-                headers: resp_parts.headers,
-                body: PassthroughBody::Buffered(body),
-            });
+            match body_res {
+                Ok(body) => {
+                    if status.is_server_error() {
+                        metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+                        backend.record_passive_outcome(host_slot.as_deref(), true);
+                        if let Some(permit) = cb_permit.take() {
+                            permit.record_failure();
+                        }
+                    } else {
+                        backend.record_passive_outcome(host_slot.as_deref(), false);
+                        if let Some(permit) = cb_permit.take() {
+                            permit.record_success();
+                        }
+                    }
+                    return Ok(PassthroughResponse {
+                        status,
+                        headers: resp_parts.headers,
+                        body: PassthroughBody::Buffered(body),
+                    });
+                }
+                Err((err, is_backend_fault)) => {
+                    if is_backend_fault {
+                        metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+                        backend.record_passive_outcome(host_slot.as_deref(), true);
+                        if attempt + 1 < max_attempts {
+                            if let Some(delay) = crate::proxy::retry_delay_within_deadline(
+                                backend.retry_backoff,
+                                attempt + 1,
+                                endpoint_deadline,
+                            ) {
+                                if backend
+                                    .retry_budget
+                                    .as_ref()
+                                    .is_none_or(|rb| rb.try_acquire_retry())
+                                {
+                                    prev_host_slot = host_slot;
+                                    last_err = Some(err);
+                                    metrics.backend_retries.fetch_add(1, Ordering::Relaxed);
+                                    drop(host_in_flight);
+                                    if !delay.is_zero() {
+                                        tokio::time::sleep(delay).await;
+                                    }
+                                    continue;
+                                }
+                                metrics
+                                    .retry_budget_exhausted
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        if let Some(permit) = cb_permit.take() {
+                            permit.record_failure();
+                        }
+                    } else if status.is_server_error() {
+                        metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+                        backend.record_passive_outcome(host_slot.as_deref(), true);
+                        if let Some(permit) = cb_permit.take() {
+                            permit.record_failure();
+                        }
+                    } else if let Some(permit) = cb_permit.take() {
+                        permit.record_success();
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        if status.is_server_error() {
+            metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+            backend.record_passive_outcome(host_slot.as_deref(), true);
+            if let Some(permit) = cb_permit.take() {
+                permit.record_failure();
+            }
+        } else {
+            backend.record_passive_outcome(host_slot.as_deref(), false);
+            if let Some(permit) = cb_permit.take() {
+                permit.record_success();
+            }
         }
 
         // True zero-copy, zero-Box streaming (DATA + HTTP/2 TRAILERS passed straight through).

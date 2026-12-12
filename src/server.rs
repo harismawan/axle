@@ -1,8 +1,6 @@
 use crate::config::{ClientAuthMode, GatewayConfig, ServerConfig};
 use crate::middleware::auth::ClientCertIdentity;
-use crate::proxy::{
-    handle_admin_request, handle_request_with_proxy_trust, ip_to_header_value, GatewayState,
-};
+use crate::proxy::{handle_admin_request, ip_to_header_value, GatewayState};
 use crate::proxy_protocol::{read_proxy_header, ProxyHeader};
 pub use crate::tls::build_tls_acceptor;
 use arc_swap::ArcSwap;
@@ -187,7 +185,10 @@ impl ConnActivity {
             return;
         }
         let mut streams = self.h2_streams.lock();
-        streams.retain(|s| !s.finished.load(Ordering::Acquire));
+        // Avoid O(N) scan on every stream registration; compact opportunistically.
+        if streams.len() >= 16 {
+            streams.retain(|s| !s.finished.load(Ordering::Acquire));
+        }
         if !tracker.finished.load(Ordering::Acquire) {
             streams.push(tracker);
             self.has_h2_streams.store(true, Ordering::Release);
@@ -418,16 +419,20 @@ async fn serve_connection_bounded<I>(
     let svc_activity = Arc::clone(&activity);
     // Format peer IP header once per TCP connection instead of per request
     let peer_ip_header = ip_to_header_value(peer_addr.ip());
+    let ws_tracker =
+        crate::proxy::passthrough::WsTunnelTracker::new(conn_shutdown.clone(), timeouts.idle);
+    let svc_ws_tracker = ws_tracker.clone();
 
     let service = service_fn(move |req| {
         let st = holder.load();
         let guard = svc_activity.begin_request(req.version() == http::Version::HTTP_2);
         let peer_ip_hdr = peer_ip_header.clone();
         let client_cert = client_cert.clone();
+        let ws_tracker = svc_ws_tracker.clone();
         async move {
             let resp = match mode {
                 ListenerMode::Public { serve_ops } => {
-                    match handle_request_with_proxy_trust(
+                    match crate::proxy::handle_request_with_conn_ctx(
                         &st,
                         req,
                         peer_addr,
@@ -436,6 +441,7 @@ async fn serve_connection_bounded<I>(
                         client_cert.as_deref(),
                         serve_ops,
                         allow_l7_proxy_trust,
+                        Some(&ws_tracker),
                     )
                     .await
                     {
@@ -479,143 +485,152 @@ async fn serve_connection_bounded<I>(
         .keep_alive_interval(timeouts.http2_keep_alive_interval)
         .keep_alive_timeout(timeouts.http2_keep_alive_timeout);
 
-    let io = TokioIo::new(stream);
-    let conn = builder.serve_connection_with_upgrades(io, service);
-    tokio::pin!(conn);
+    // Scope `conn` inside `'conn_loop` so it is ALWAYS dropped before `ws_tracker.await_tunnel()`.
+    // Otherwise a pending `hyper::upgrade::on` inside the tunnel task could deadlock waiting for
+    // `conn` to finish/drop while `serve_connection_bounded` waits for the tunnel task.
+    'conn_loop: {
+        let io = TokioIo::new(stream);
+        let conn = builder.serve_connection_with_upgrades(io, service);
+        tokio::pin!(conn);
 
-    // Phase 1: bound time from accept (or post-TLS handshake) until the first request arrives.
-    // Prevents silent TCP sockets stuck in hyper-util auto::Builder ReadVersion or H2 preface
-    // without streams from holding max_connections permits forever.
-    let first_deadline = activity.started + timeouts.header_read;
-    let first_sleep = tokio::time::sleep_until(first_deadline);
-    tokio::pin!(first_sleep);
+        // Phase 1: bound time from accept (or post-TLS handshake) until the first request arrives.
+        // Register `first_notified` via `enable()` BEFORE checking `seen_first` so a concurrent
+        // `notify_waiters()` when `conn` is polled first in `select!` can never be lost.
+        let first_deadline = activity.started + timeouts.header_read;
+        let first_sleep = tokio::time::sleep_until(first_deadline);
+        tokio::pin!(first_sleep);
+        let first_notified = activity.first_notify.notified();
+        tokio::pin!(first_notified);
+        first_notified.as_mut().enable();
 
-    if !activity.seen_first.load(Ordering::Acquire) {
-        tokio::select! {
-            res = conn.as_mut() => {
-                if let Err(err) = res {
-                    debug!(peer = %peer_addr, tls = is_tls, error = %err, "connection closed before first request");
-                }
-                return;
-            }
-            _ = conn_shutdown.changed() => {
-                return;
-            }
-            _ = activity.first_notify.notified() => {}
-            _ = &mut first_sleep => {
-                if !activity.seen_first.load(Ordering::Acquire) {
-                    debug!(peer = %peer_addr, tls = is_tls, "closing idle connection before first request");
-                    return;
-                }
-            }
-        }
-    }
-
-    // Phase 2: serve keep-alive HTTP/1.1 and HTTP/2 streams with idle and slow-reader write caps.
-    let idle_ms = timeouts.idle.as_millis().max(1) as u64;
-    let write_ms = timeouts.write.as_millis().max(1) as u64;
-    loop {
-        let now_ms = activity.now_ms();
-
-        // HTTP/1.1 slow-reader check: one active response at a time -> hard-close connection.
-        let h1_pending = activity.h1_pending_write_since_ms.load(Ordering::Acquire);
-        if h1_pending != 0 && now_ms.saturating_sub(h1_pending - 1) >= write_ms {
-            debug!(
-                peer = %peer_addr,
-                tls = is_tls,
-                "closing HTTP/1 connection due to write_timeout (slow reader)"
-            );
-            return;
-        }
-
-        // HTTP/2 per-stream slow-reader check: abort only stalled streams so h2 sends
-        // RST_STREAM(CANCEL) for each stalled stream while keeping the connection and
-        // healthy sibling streams alive. Skipped permanently if pairing safety net tripped.
-        let mut h2_next_wake_ms: Option<u64> = None;
-        if activity.has_h2_streams.load(Ordering::Acquire) {
-            if activity.h2_reset_disabled.load(Ordering::Acquire) {
-                let mut streams = activity.h2_streams.lock();
-                streams.clear();
-                activity.has_h2_streams.store(false, Ordering::Release);
-            } else {
-                let mut streams = activity.h2_streams.lock();
-                streams.retain(|s| {
-                    if s.finished.load(Ordering::Acquire) {
-                        return false;
+        if !activity.seen_first.load(Ordering::Acquire) {
+            tokio::select! {
+                res = conn.as_mut() => {
+                    if let Err(err) = res {
+                        debug!(peer = %peer_addr, tls = is_tls, error = %err, "connection closed before first request");
                     }
-                    let pending = s.pending_write_since_ms.load(Ordering::Acquire);
-                    if pending != 0 {
-                        let elapsed = now_ms.saturating_sub(pending - 1);
-                        if elapsed >= write_ms {
-                            debug!(
-                                peer = %peer_addr,
-                                tls = is_tls,
-                                "resetting stalled HTTP/2 stream due to write_timeout"
-                            );
-                            s.finished.store(true, Ordering::Release);
-                            s.pending_write_since_ms.store(0, Ordering::Release);
-                            if let Some(handle) = s.abort_handle.get() {
-                                handle.abort();
-                            }
+                    break 'conn_loop;
+                }
+                _ = conn_shutdown.changed() => {
+                    break 'conn_loop;
+                }
+                _ = &mut first_notified => {}
+                _ = &mut first_sleep => {
+                    if !activity.seen_first.load(Ordering::Acquire) {
+                        debug!(peer = %peer_addr, tls = is_tls, "closing idle connection before first request");
+                        break 'conn_loop;
+                    }
+                }
+            }
+        }
+
+        // Phase 2: serve keep-alive HTTP/1.1 and HTTP/2 streams with idle and slow-reader write caps.
+        let idle_ms = timeouts.idle.as_millis().max(1) as u64;
+        let write_ms = timeouts.write.as_millis().max(1) as u64;
+        loop {
+            let now_ms = activity.now_ms();
+
+            // HTTP/1.1 slow-reader check: one active response at a time -> hard-close connection.
+            let h1_pending = activity.h1_pending_write_since_ms.load(Ordering::Acquire);
+            if h1_pending != 0 && now_ms.saturating_sub(h1_pending - 1) >= write_ms {
+                debug!(
+                    peer = %peer_addr,
+                    tls = is_tls,
+                    "closing HTTP/1 connection due to write_timeout (slow reader)"
+                );
+                break 'conn_loop;
+            }
+
+            // HTTP/2 per-stream slow-reader check: abort only stalled streams so h2 sends
+            // RST_STREAM(CANCEL) for each stalled stream while keeping the connection and
+            // healthy sibling streams alive. Skipped permanently if pairing safety net tripped.
+            let mut h2_next_wake_ms: Option<u64> = None;
+            if activity.has_h2_streams.load(Ordering::Acquire) {
+                if activity.h2_reset_disabled.load(Ordering::Acquire) {
+                    let mut streams = activity.h2_streams.lock();
+                    streams.clear();
+                    activity.has_h2_streams.store(false, Ordering::Release);
+                } else {
+                    let mut streams = activity.h2_streams.lock();
+                    streams.retain(|s| {
+                        if s.finished.load(Ordering::Acquire) {
                             return false;
                         }
-                        let rem = write_ms.saturating_sub(elapsed).max(1);
-                        h2_next_wake_ms = Some(h2_next_wake_ms.map_or(rem, |cur| cur.min(rem)));
+                        let pending = s.pending_write_since_ms.load(Ordering::Acquire);
+                        if pending != 0 {
+                            let elapsed = now_ms.saturating_sub(pending - 1);
+                            if elapsed >= write_ms {
+                                debug!(
+                                    peer = %peer_addr,
+                                    tls = is_tls,
+                                    "resetting stalled HTTP/2 stream due to write_timeout"
+                                );
+                                s.finished.store(true, Ordering::Release);
+                                s.pending_write_since_ms.store(0, Ordering::Release);
+                                if let Some(handle) = s.abort_handle.get() {
+                                    handle.abort();
+                                }
+                                return false;
+                            }
+                            let rem = write_ms.saturating_sub(elapsed).max(1);
+                            h2_next_wake_ms = Some(h2_next_wake_ms.map_or(rem, |cur| cur.min(rem)));
+                        }
+                        true
+                    });
+                    if streams.is_empty() {
+                        activity.has_h2_streams.store(false, Ordering::Release);
                     }
-                    true
-                });
-                if streams.is_empty() {
-                    activity.has_h2_streams.store(false, Ordering::Release);
                 }
             }
-        }
 
-        let mut wait_ms = if h1_pending != 0 {
-            let elapsed = now_ms.saturating_sub(h1_pending - 1);
-            write_ms.saturating_sub(elapsed).max(1)
-        } else if activity.in_flight.load(Ordering::Acquire) > 0 {
-            // Active response stream(s): wake within half a write_timeout so a newly stalled
-            // frame is caught promptly without per-frame Notify overhead on the hot path.
-            (write_ms / 2).max(1).min(idle_ms)
-        } else {
-            let last_ms = activity.last_activity_ms.load(Ordering::Acquire);
-            idle_ms
-                .saturating_sub(now_ms.saturating_sub(last_ms))
-                .max(1)
-        };
-        if let Some(h2_rem) = h2_next_wake_ms {
-            wait_ms = wait_ms.min(h2_rem);
-        }
-        let idle_sleep = tokio::time::sleep(Duration::from_millis(wait_ms));
+            let mut wait_ms = if h1_pending != 0 {
+                let elapsed = now_ms.saturating_sub(h1_pending - 1);
+                write_ms.saturating_sub(elapsed).max(1)
+            } else if activity.in_flight.load(Ordering::Acquire) > 0 {
+                // Active response stream(s): wake within half a write_timeout so a newly stalled
+                // frame is caught promptly without per-frame Notify overhead on the hot path.
+                (write_ms / 2).max(1).min(idle_ms)
+            } else {
+                let last_ms = activity.last_activity_ms.load(Ordering::Acquire);
+                idle_ms
+                    .saturating_sub(now_ms.saturating_sub(last_ms))
+                    .max(1)
+            };
+            if let Some(h2_rem) = h2_next_wake_ms {
+                wait_ms = wait_ms.min(h2_rem);
+            }
+            let idle_sleep = tokio::time::sleep(Duration::from_millis(wait_ms));
 
-        tokio::select! {
-            res = conn.as_mut() => {
-                if let Err(err) = res {
-                    debug!(peer = %peer_addr, tls = is_tls, error = %err, "connection closed with error");
+            tokio::select! {
+                res = conn.as_mut() => {
+                    if let Err(err) = res {
+                        debug!(peer = %peer_addr, tls = is_tls, error = %err, "connection closed with error");
+                    }
+                    break 'conn_loop;
                 }
-                return;
-            }
-            _ = conn_shutdown.changed() => {
-                conn.as_mut().graceful_shutdown();
-                if let Err(err) = conn.await {
-                    debug!(peer = %peer_addr, tls = is_tls, error = %err, "connection error during drain");
+                _ = conn_shutdown.changed() => {
+                    conn.as_mut().graceful_shutdown();
+                    if let Err(err) = conn.await {
+                        debug!(peer = %peer_addr, tls = is_tls, error = %err, "connection error during drain");
+                    }
+                    break 'conn_loop;
                 }
-                return;
-            }
-            _ = idle_sleep => {
-                if activity.in_flight.load(Ordering::Acquire) == 0 {
-                    let now_ms = activity.now_ms();
-                    let latest = activity.last_activity_ms.load(Ordering::Acquire);
-                    if now_ms.saturating_sub(latest) >= idle_ms {
-                        debug!(peer = %peer_addr, tls = is_tls, "closing idle keep-alive connection");
-                        conn.as_mut().graceful_shutdown();
-                        let _ = tokio::time::timeout(IDLE_GRACEFUL_DRAIN_CAP, conn.as_mut()).await;
-                        return;
+                _ = idle_sleep => {
+                    if activity.in_flight.load(Ordering::Acquire) == 0 {
+                        let now_ms = activity.now_ms();
+                        let latest = activity.last_activity_ms.load(Ordering::Acquire);
+                        if now_ms.saturating_sub(latest) >= idle_ms {
+                            debug!(peer = %peer_addr, tls = is_tls, "closing idle keep-alive connection");
+                            conn.as_mut().graceful_shutdown();
+                            let _ = tokio::time::timeout(IDLE_GRACEFUL_DRAIN_CAP, conn.as_mut()).await;
+                            break 'conn_loop;
+                        }
                     }
                 }
             }
         }
     }
+    ws_tracker.await_tunnel().await;
 }
 
 /// Shared atomic holder for the active TLS acceptor, allowing zero-downtime certificate rotation on SIGHUP.
@@ -709,8 +724,18 @@ pub fn reload_state_from_config_with_tls(
 ) -> Result<Vec<&'static str>, crate::config::ConfigError> {
     let current = holder.load();
     let mut restart_only = diff_restart_required_server_fields(&current.config.server, &cfg.server);
+    if current.config.startup_tls_enabled == cfg.server.tls.is_some() {
+        restart_only.retain(|f| *f != "server.tls (enabled/disabled)");
+    } else if !restart_only.contains(&"server.tls (enabled/disabled)") {
+        restart_only.push("server.tls (enabled/disabled)");
+    }
     if current.config.metrics_latency_buckets != cfg.metrics.latency_buckets {
         restart_only.push("metrics.latency_buckets");
+    }
+    if current.config.logging.level != cfg.logging.level
+        || current.config.logging.format != cfg.logging.format
+    {
+        restart_only.push("logging");
     }
     if current.config.tracing.enabled != cfg.tracing.enabled
         || current.config.tracing.otlp_endpoint != cfg.tracing.otlp_endpoint
@@ -732,8 +757,10 @@ pub fn reload_state_from_config_with_tls(
     }
 
     // Reload TLS certificates before swapping gateway state so invalid certs abort the reload cleanly.
+    // Check `startup_tls_enabled` (not `current.config.server.tls.is_some()`) so a two-step reload
+    // that temporarily omitted `server.tls` never permanently disables certificate rotation.
     let new_tls = if let (Some(_), Some(tls_cfg)) = (tls_holder, &cfg.server.tls) {
-        if current.config.server.tls.is_some() {
+        if current.config.startup_tls_enabled {
             Some(build_tls_acceptor(tls_cfg).map_err(|e| {
                 crate::config::ConfigError::Compile(format!(
                     "failed to reload TLS certificates: {e}"
@@ -746,7 +773,8 @@ pub fn reload_state_from_config_with_tls(
         None
     };
 
-    let new_state = GatewayState::from_config_reloading(cfg, &current)?;
+    let new_state =
+        GatewayState::from_config_reloading_with_tls_status(cfg, &current, new_tls.is_some())?;
     new_state
         .metrics
         .config_reloads
@@ -793,12 +821,15 @@ pub async fn run_server_with_tls_holder(
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
     let snapshot = state_holder.load();
-    let listen_addr: SocketAddr = snapshot
-        .config
-        .server
-        .listen
-        .parse()
-        .expect("listen address already validated");
+    let listen_addr: SocketAddr = snapshot.config.server.listen.parse().map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "invalid server.listen '{}': {e}",
+                snapshot.config.server.listen
+            ),
+        )
+    })?;
 
     let tls_enabled = tls_holder.load().is_some();
 
@@ -806,9 +837,12 @@ pub async fn run_server_with_tls_holder(
 
     let http_listener = match &snapshot.config.server.http_listen {
         Some(http_str) => {
-            let http_addr: SocketAddr = http_str
-                .parse()
-                .expect("http_listen address already validated");
+            let http_addr: SocketAddr = http_str.parse().map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("invalid server.http_listen '{http_str}': {e}"),
+                )
+            })?;
             let l = TcpListener::bind(http_addr).await?;
             info!(
                 http_listen = %http_addr,
@@ -822,9 +856,12 @@ pub async fn run_server_with_tls_holder(
 
     let admin_listener = match &snapshot.config.server.admin_listen {
         Some(admin_str) => {
-            let admin_addr: SocketAddr = admin_str
-                .parse()
-                .expect("admin_listen address already validated");
+            let admin_addr: SocketAddr = admin_str.parse().map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("invalid server.admin_listen '{admin_str}': {e}"),
+                )
+            })?;
             let l = TcpListener::bind(admin_addr).await?;
             info!(
                 admin_listen = %admin_addr,
@@ -879,10 +916,10 @@ pub async fn run_server_with_tls_holder(
             let mut stop_rx_admin = stop_tx.subscribe();
             let admin_holder = Arc::clone(&state_holder);
             tokio::spawn(async move {
-                let _ = serve_admin_with_listener(admin_l, admin_holder, async move {
+                serve_admin_with_listener(admin_l, admin_holder, async move {
                     let _ = stop_rx_admin.changed().await;
                 })
-                .await;
+                .await
             })
         });
 
@@ -978,7 +1015,21 @@ pub async fn run_server_with_tls_holder(
             }
         }
         if let Some(task) = admin_task {
-            let _ = task.await;
+            match task.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    error!(error = %e, "admin listener exited with error");
+                    if http_err.is_none() {
+                        http_err = Some(e);
+                    }
+                }
+                Err(e) => {
+                    error!(error = %e, "admin listener task panicked");
+                    if http_err.is_none() {
+                        http_err = Some(std::io::Error::other(e.to_string()));
+                    }
+                }
+            }
         }
         pub_res.and(match http_err {
             Some(e) => Err(e),

@@ -206,6 +206,28 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         errors.push("server.cache_total_max_bytes must be greater than 0".into());
     }
 
+    if cfg.server.cache_max_bytes > cfg.server.cache_total_max_bytes {
+        errors.push(format!(
+            "server.cache_max_bytes ({}) must not exceed server.cache_total_max_bytes ({})",
+            cfg.server.cache_max_bytes, cfg.server.cache_total_max_bytes
+        ));
+    }
+
+    if cfg.server.shutdown_timeout.is_zero() {
+        errors.push("server.shutdown_timeout must be greater than 0".into());
+    }
+
+    if cfg.server.pool_idle_timeout.is_zero() {
+        errors.push("server.pool_idle_timeout must be greater than 0".into());
+    }
+
+    if tracing_subscriber::EnvFilter::try_new(&cfg.logging.level).is_err() {
+        errors.push(format!(
+            "logging.level '{}' is not a valid tracing filter directive",
+            cfg.logging.level
+        ));
+    }
+
     if HeaderName::from_bytes(cfg.server.request_id_header.as_bytes()).is_err() {
         errors.push(format!(
             "server.request_id_header '{}' is not a valid header name",
@@ -316,9 +338,9 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         }
         let mut prev = 0.0f64;
         for (idx, &bound) in cfg.metrics.latency_buckets.iter().enumerate() {
-            if !bound.is_finite() || bound <= 0.0 {
+            if !bound.is_finite() || bound < 1e-6 {
                 errors.push(format!(
-                    "metrics.latency_buckets[{idx}] must be a positive finite number"
+                    "metrics.latency_buckets[{idx}] must be a positive finite number (>= 1e-6 seconds)"
                 ));
             } else if bound <= prev {
                 errors.push(format!(
@@ -456,6 +478,16 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
 
         if !ep.path.starts_with('/') {
             errors.push(format!("{prefix}: path must start with '/'"));
+        }
+
+        if ep.path.chars().any(|c| c.is_control() || c.is_whitespace())
+            || ep.path.contains('?')
+            || ep.path.contains('#')
+        {
+            errors.push(format!(
+                "{prefix}: path '{}' must not contain control characters, whitespace, '?', or '#'",
+                ep.path
+            ));
         }
 
         if ep.path_type != PathType::Template {
@@ -766,6 +798,19 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
             }
         }
 
+        for (k, v) in &ep.add_request_headers {
+            if HeaderName::from_bytes(k.as_bytes()).is_err() {
+                errors.push(format!(
+                    "{prefix}.add_request_headers: invalid header name '{k}'"
+                ));
+            }
+            if HeaderValue::from_str(v).is_err() {
+                errors.push(format!(
+                    "{prefix}.add_request_headers: invalid header value for '{k}'"
+                ));
+            }
+        }
+
         for hdr in &ep.remove_request_headers {
             if HeaderName::from_bytes(hdr.as_bytes()).is_err() {
                 errors.push(format!(
@@ -958,7 +1003,10 @@ fn validate_backend(
         if dns.is_empty()
             || dns.contains("://")
             || dns.contains('/')
-            || dns.chars().any(char::is_whitespace)
+            || dns.contains(':')
+            || dns.contains('?')
+            || dns.contains('#')
+            || dns.chars().any(|c| c.is_whitespace() || c.is_control())
         {
             errors.push(format!(
                 "{b_prefix}.discovery.dns '{}' is not a valid hostname",
@@ -998,8 +1046,18 @@ fn validate_backend(
             errors.push(format!(
                 "{b_prefix}: host '{host}' must start with http:// or https://"
             ));
-        } else if host.parse::<Uri>().is_err() {
-            errors.push(format!("{b_prefix}: host '{host}' is not a valid URI"));
+        } else {
+            match host.parse::<Uri>() {
+                Ok(uri) if uri.query().is_some() => {
+                    errors.push(format!(
+                        "{b_prefix}: host '{host}' must not include a query string"
+                    ));
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    errors.push(format!("{b_prefix}: host '{host}' is not a valid URI"));
+                }
+            }
         }
         if entry.weight() == 0 {
             errors.push(format!("{b_prefix}.hosts[{h_idx}].weight must be >= 1"));
@@ -1010,6 +1068,15 @@ fn validate_backend(
         if !url_pattern.starts_with('/') {
             errors.push(format!(
                 "{b_prefix}: url_pattern '{url_pattern}' must start with '/'"
+            ));
+        }
+        if url_pattern.contains('#')
+            || url_pattern
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            errors.push(format!(
+                "{b_prefix}: url_pattern '{url_pattern}' must not contain '#', whitespace, or control characters"
             ));
         }
 
@@ -1410,6 +1477,23 @@ fn validate_cors(prefix: &str, cors: &CorsConfig, errors: &mut Vec<String>) {
             "{prefix}: cannot combine allow_origins '*' with allow_credentials: true"
         ));
     }
+    if HeaderValue::from_str(&cors.allow_methods.join(", ")).is_err() {
+        errors.push(format!(
+            "{prefix}.allow_methods contains invalid header characters"
+        ));
+    }
+    if HeaderValue::from_str(&cors.allow_headers.join(", ")).is_err() {
+        errors.push(format!(
+            "{prefix}.allow_headers contains invalid header characters"
+        ));
+    }
+    if !cors.expose_headers.is_empty()
+        && HeaderValue::from_str(&cors.expose_headers.join(", ")).is_err()
+    {
+        errors.push(format!(
+            "{prefix}.expose_headers contains invalid header characters"
+        ));
+    }
 }
 
 fn validate_rate_limit(prefix: &str, rl: &RateLimitConfig, errors: &mut Vec<String>) {
@@ -1558,6 +1642,11 @@ fn validate_auth(
                 SUPPORTED_JWT_ALGS.join(", ")
             ));
         } else if matches!(alg.as_str(), "HS256" | "HS384" | "HS512") {
+            if has_jwks {
+                errors.push(format!(
+                    "{prefix}.jwt: jwks_url requires an asymmetric algorithm (RS256/RS384/RS512/ES256/ES384), got {alg}"
+                ));
+            }
             if let Some(secret) = &jwt.secret {
                 if !secret.is_empty() && secret.len() < 32 {
                     errors.push(format!(

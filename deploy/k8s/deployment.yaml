@@ -24,6 +24,7 @@ spec:
         prometheus.io/port: "9090"
         prometheus.io/path: "/__metrics"
     spec:
+      automountServiceAccountToken: false
       # Comfortably above lifecycle.preStop.sleep (5s) + server.shutdown_timeout (15s)
       terminationGracePeriodSeconds: 30
       topologySpreadConstraints:

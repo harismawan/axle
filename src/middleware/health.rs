@@ -114,7 +114,11 @@ fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
 pub enum WeightedSchedule {
     Uniform,
     SmoothTable(Vec<u16>),
-    Cumulative { prefix: Vec<u64>, total: u64 },
+    Cumulative {
+        prefix: Vec<u64>,
+        total: u64,
+        stride: u64,
+    },
 }
 
 impl WeightedSchedule {
@@ -161,9 +165,28 @@ impl WeightedSchedule {
             acc = acc.saturating_add(r);
             prefix.push(acc);
         }
+        let total = acc.max(1);
+        // Compute a Weyl/golden-ratio stride strictly coprime to `total` so every residue
+        // `0..total` is visited evenly and no tail host is ever starved (note: the raw
+        // golden-ratio constant 0x9e37_79b9_7f4a_7c15 is divisible by 5).
+        let mut stride = (((total as u128).wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 64) as u64;
+        if total == 1 {
+            stride = 1;
+        } else {
+            if stride == 0 {
+                stride = 1;
+            }
+            while gcd_u64(stride, total) != 1 {
+                stride += 1;
+                if stride >= total {
+                    stride = 1;
+                }
+            }
+        }
         Self::Cumulative {
             prefix,
-            total: acc.max(1),
+            total,
+            stride,
         }
     }
 
@@ -176,9 +199,12 @@ impl WeightedSchedule {
         match self {
             Self::Uniform => cursor % host_len,
             Self::SmoothTable(slots) => (slots[cursor % slots.len()] as usize) % host_len,
-            Self::Cumulative { prefix, total } => {
-                // Weyl/golden-ratio coprime stride spreads consecutive requests smoothly across weights
-                let target = (cursor as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) % *total;
+            Self::Cumulative {
+                prefix,
+                total,
+                stride,
+            } => {
+                let target = (((cursor as u128) * (*stride as u128)) % (*total as u128)) as u64;
                 let idx = prefix.partition_point(|&c| c <= target);
                 idx.min(host_len - 1)
             }
@@ -301,38 +327,53 @@ impl HostSlot {
         if self.outlier_failures.load(Ordering::Relaxed) != 0 {
             self.outlier_failures.store(0, Ordering::Relaxed);
         }
-        if self.ejected_until_ms.load(Ordering::Relaxed) != 0 {
-            self.ejected_until_ms.store(0, Ordering::Relaxed);
+        // Never cancel an active passive ejection early (e.g., from an already in-flight 200 OK)
+        // and never decay `ejection_count` while still actively ejected.
+        let until = self.ejected_until_ms.load(Ordering::Acquire);
+        if until != 0 {
+            if now_ms < until {
+                return;
+            }
+            let _ = self.ejected_until_ms.compare_exchange(
+                until,
+                0,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
         }
-        if self.ejection_count.load(Ordering::Relaxed) > 0 {
+        if self.ejection_count.load(Ordering::Acquire) > 0 {
             let decay_at = self.decay_after_ms.load(Ordering::Acquire);
-            if decay_at == 0 || now_ms >= decay_at {
-                let decay_ms = cfg
-                    .ejection_decay
-                    .unwrap_or(cfg.base_ejection_time)
-                    .as_millis()
-                    .max(1) as u64;
+            if decay_at != 0 && now_ms >= decay_at {
+                let decay_ms = u64::try_from(
+                    cfg.ejection_decay
+                        .unwrap_or(cfg.base_ejection_time)
+                        .as_millis(),
+                )
+                .unwrap_or(u64::MAX)
+                .max(1);
+                let next_decay_at = now_ms.saturating_add(decay_ms);
                 if self
                     .decay_after_ms
-                    .compare_exchange(
-                        decay_at,
-                        now_ms.saturating_add(decay_ms),
-                        Ordering::AcqRel,
-                        Ordering::Relaxed,
-                    )
+                    .compare_exchange(decay_at, next_decay_at, Ordering::AcqRel, Ordering::Relaxed)
                     .is_ok()
                 {
-                    let mut c = self.ejection_count.load(Ordering::Relaxed);
+                    let mut c = self.ejection_count.load(Ordering::Acquire);
                     while c > 0 {
                         match self.ejection_count.compare_exchange_weak(
                             c,
                             c - 1,
                             Ordering::AcqRel,
-                            Ordering::Relaxed,
+                            Ordering::Acquire,
                         ) {
                             Ok(_) => {
                                 if c == 1 {
-                                    self.decay_after_ms.store(0, Ordering::Release);
+                                    // Only clear `decay_after_ms` if no concurrent ejection overwrote it.
+                                    let _ = self.decay_after_ms.compare_exchange(
+                                        next_decay_at,
+                                        0,
+                                        Ordering::AcqRel,
+                                        Ordering::Relaxed,
+                                    );
                                 }
                                 break;
                             }
@@ -352,27 +393,59 @@ impl HostSlot {
         now_ms: u64,
         cfg: &OutlierDetectionConfig,
     ) -> Option<Duration> {
+        // If already passively ejected, ignore concurrent in-flight failures from the same outage
+        // so backoff doesn't explode straight to `max_ejection_time`.
+        let mut cur_until = self.ejected_until_ms.load(Ordering::Acquire);
+        if cur_until != 0 && now_ms < cur_until {
+            return None;
+        }
         let fails = self.outlier_failures.fetch_add(1, Ordering::Relaxed) + 1;
         if fails >= cfg.consecutive_failures {
-            self.outlier_failures.store(0, Ordering::Relaxed);
-            let prev_ejects = self.ejection_count.fetch_add(1, Ordering::Relaxed);
-            let shift = prev_ejects.min(16);
+            // Serialize ejection transition via CAS on `ejected_until_ms` so only one concurrent
+            // failure in a burst advances `ejection_count` and emits a cluster event.
+            // Retry the CAS if a concurrent `record_passive_success` merely cleared an expired
+            // timestamp (`T1 -> 0`) while we were computing `until`.
+            let next_count = self.ejection_count.load(Ordering::Acquire);
+            let shift = next_count.min(16);
             let dur = cfg
                 .base_ejection_time
                 .saturating_mul(1u32 << shift)
                 .min(cfg.max_ejection_time);
-            let until = now_ms.saturating_add(dur.as_millis().max(1) as u64);
-            let decay_ms = cfg
-                .ejection_decay
-                .unwrap_or(cfg.base_ejection_time)
-                .as_millis()
-                .max(1) as u64;
-            self.ejected_until_ms.store(until, Ordering::Relaxed);
+            let dur_ms = u64::try_from(dur.as_millis()).unwrap_or(u64::MAX).max(1);
+            let until = now_ms.saturating_add(dur_ms);
+            loop {
+                match self.ejected_until_ms.compare_exchange_weak(
+                    cur_until,
+                    until,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => {
+                        if actual != 0 && now_ms < actual {
+                            self.outlier_failures.store(0, Ordering::Relaxed);
+                            return None;
+                        }
+                        cur_until = actual;
+                    }
+                }
+            }
+            self.outlier_failures.store(0, Ordering::Relaxed);
+            let decay_ms = u64::try_from(
+                cfg.ejection_decay
+                    .unwrap_or(cfg.base_ejection_time)
+                    .as_millis(),
+            )
+            .unwrap_or(u64::MAX)
+            .max(1);
+            // Publish `decay_after_ms` before incrementing `ejection_count` so a concurrent
+            // `record_passive_success` never sees `ejection_count > 0` with stale `decay_after_ms`.
             self.decay_after_ms
                 .store(until.saturating_add(decay_ms), Ordering::Release);
+            let prev_ejects = self.ejection_count.fetch_add(1, Ordering::AcqRel);
             warn!(
                 host = %self.host,
-                ejection_ms = dur.as_millis() as u64,
+                ejection_ms = dur_ms,
                 ejections = prev_ejects + 1,
                 "passive outlier detection ejected upstream host"
             );
@@ -667,12 +740,29 @@ impl HostHealthPool {
                     // Fail open: all hosts are unhealthy/ejected
                     Some(Arc::clone(&list[primary]))
                 } else {
-                    // Retry failover: step away from primary host
+                    // Retry failover: step away from primary host and avoid the just-failed host
+                    // whenever another healthy (or fail-open) host exists.
                     let base = (primary + attempt as usize) % len;
+                    let mut avoided_avail: Option<&Arc<HostSlot>> = None;
                     for offset in 0..len {
                         let idx = (base + offset) % len;
                         let slot = &list[idx];
-                        if slot.is_available(now_ms) {
+                        if !slot.is_available(now_ms) {
+                            continue;
+                        }
+                        if avoid.is_some_and(|a| std::ptr::eq(a, Arc::as_ptr(slot))) {
+                            avoided_avail = Some(slot);
+                            continue;
+                        }
+                        return Some(Arc::clone(slot));
+                    }
+                    if let Some(slot) = avoided_avail {
+                        return Some(Arc::clone(slot));
+                    }
+                    for offset in 0..len {
+                        let idx = (base + offset) % len;
+                        let slot = &list[idx];
+                        if !avoid.is_some_and(|a| std::ptr::eq(a, Arc::as_ptr(slot))) {
                             return Some(Arc::clone(slot));
                         }
                     }
@@ -819,7 +909,7 @@ pub fn spawn_health_check_task(
                     let hc = hc.clone();
                     let host_override = host_override.clone();
                     async move {
-                        let probe_url = format!("{}{}", slot.host, hc.path);
+                        let probe_url = format!("{}{}", slot.host.trim_end_matches('/'), hc.path);
                         let ok = probe_single_host(&client, &probe_url, &hc, &host_override).await;
                         match slot.record_active_result(ok, &hc) {
                             ActiveTransition::BecameUnhealthy
@@ -859,7 +949,9 @@ async fn probe_single_host(
         return false;
     };
 
-    let deadline = tokio::time::Instant::now() + hc.timeout;
+    let deadline = tokio::time::Instant::now()
+        .checked_add(hc.timeout)
+        .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(60));
     match tokio::time::timeout_at(deadline, client.request(req)).await {
         Ok(Ok(resp)) => {
             let status = resp.status().as_u16();

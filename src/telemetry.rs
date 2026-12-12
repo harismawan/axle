@@ -21,9 +21,10 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
+use tracing_subscriber::filter::Targets;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::{EnvFilter, Layer};
 
 const DEFAULT_OTLP_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_OTLP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -62,9 +63,7 @@ impl TelemetryGuard {
             return;
         }
         if let Some(provider) = &self.provider {
-            if let Err(err) = provider.force_flush() {
-                eprintln!("WARN: OpenTelemetry tracer force_flush failed: {err}");
-            }
+            // `SdkTracerProvider::shutdown()` flushes pending spans before tearing down.
             if let Err(err) = provider.shutdown() {
                 eprintln!("WARN: OpenTelemetry tracer shutdown failed: {err}");
             }
@@ -230,7 +229,7 @@ pub fn build_tracer_provider(
 
     let exporter = match protocol {
         OtlpProtocol::Grpc => {
-            let mut builder = SpanExporter::builder().with_tonic();
+            let mut builder = SpanExporter::builder().with_tonic().with_timeout(timeout);
             if let Some(ep) = &cfg.otlp_endpoint {
                 builder = builder.with_endpoint(ep.clone());
             }
@@ -315,20 +314,34 @@ pub fn init_logging_and_tracing(
 
     let provider = build_tracer_provider(tracing_cfg, default_service_name)?;
     let tracer = provider.tracer("axle");
+    // Apply per-layer filtering: `EnvFilter` controls log output only, while OpenTelemetry
+    // always receives Axle `INFO` spans (even when `logging.level: warn`/`error`) and never
+    // exports noisy internal hyper/h2/tonic debug spans when `logging.level: debug`.
+    let otel_filter = Targets::new().with_target("axle", tracing::Level::INFO);
 
     match logging.format {
         LogFormat::Json => {
             tracing_subscriber::registry()
-                .with(filter)
-                .with(tracing_subscriber::fmt::layer().json())
-                .with(tracing_opentelemetry::layer().with_tracer(tracer))
+                .with(tracing_subscriber::fmt::layer().json().with_filter(filter))
+                .with(
+                    tracing_opentelemetry::layer()
+                        .with_tracer(tracer)
+                        .with_filter(otel_filter),
+                )
                 .init();
         }
         LogFormat::Pretty => {
             tracing_subscriber::registry()
-                .with(filter)
-                .with(tracing_subscriber::fmt::layer().compact())
-                .with(tracing_opentelemetry::layer().with_tracer(tracer))
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .compact()
+                        .with_filter(filter),
+                )
+                .with(
+                    tracing_opentelemetry::layer()
+                        .with_tracer(tracer)
+                        .with_filter(otel_filter),
+                )
                 .init();
         }
     }

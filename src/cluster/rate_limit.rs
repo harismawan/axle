@@ -420,6 +420,22 @@ async fn settle_once(
         earliest_at: Instant,
     }
 
+    // When Redis is unavailable, drain and discard local unreported counts so buckets do not
+    // stay pinned from eviction, trigger per-request notify spin loops, or dump a stale outage
+    // backlog into Redis upon recovery. Only count a fallback when traffic was actually dropped.
+    if !store.is_available() {
+        let mut dropped_any = false;
+        for limiter in &live {
+            if limiter.local.clear_unreported_if_any() {
+                dropped_any = true;
+            }
+        }
+        if dropped_any {
+            metrics.inc_cluster_fallback("rate_limit");
+        }
+        return;
+    }
+
     let mut pending = Vec::new();
 
     for (idx, limiter) in live.iter().enumerate() {

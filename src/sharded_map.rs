@@ -190,6 +190,9 @@ where
     }
 
     /// Run `f` with an atomic mutable [`Entry`] for `key` while holding only that key's shard lock.
+    ///
+    /// **Reentrancy:** Must not re-enter this `ShardedMap` from inside `f` (the underlying
+    /// `parking_lot::RwLock` is non-reentrant and would self-deadlock).
     pub fn with_entry<R>(&self, key: K, f: impl FnOnce(Entry<'_, K, V>) -> R) -> R {
         let shard = self.shard_for(&key).write();
         let before = shard.len();
@@ -202,6 +205,8 @@ where
     }
 
     /// Insert `default()` if `key` is absent, then run `f` on `&V` while holding the shard lock.
+    ///
+    /// **Reentrancy:** Must not re-enter this `ShardedMap` from inside `default` or `f`.
     pub fn or_insert_with_and<R>(
         &self,
         key: K,
@@ -215,6 +220,8 @@ where
     }
 
     /// Retain only entries matching `f`, locking one shard at a time.
+    ///
+    /// **Reentrancy:** Must not re-enter this `ShardedMap` from inside `f`.
     pub fn retain(&self, mut f: impl FnMut(&K, &mut V) -> bool) {
         for shard in &self.shards {
             let guard = shard.0.write();
@@ -225,10 +232,16 @@ where
                 before,
             };
             sync.shard.retain(|k, v| f(k, v));
+            let after = sync.shard.len();
+            if sync.shard.capacity() > 64 && after.saturating_mul(4) < sync.shard.capacity() {
+                sync.shard.shrink_to(after.saturating_mul(2).max(16));
+            }
         }
     }
 
     /// Visit every `(key, value)` pair across all shards, locking one shard at a time.
+    ///
+    /// **Reentrancy:** Must not write to this `ShardedMap` from inside `f`.
     pub fn for_each(&self, mut f: impl FnMut(&K, &V)) {
         for shard in &self.shards {
             let guard = shard.0.read();

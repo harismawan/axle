@@ -49,6 +49,7 @@ impl From<serde_saphyr::Error> for ConfigError {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct GatewayConfig {
     #[serde(default = "default_version")]
     pub version: u32,
@@ -122,6 +123,7 @@ pub enum ClientAuthMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClientAuthConfig {
     /// Client certificate verification mode: "none", "optional", or "required"
     #[serde(default)]
@@ -135,6 +137,7 @@ pub struct ClientAuthConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct TlsCertConfig {
     /// Optional SNI hostname patterns (e.g. `["api.example.com", "*.tenant.example.com"]`).
     #[serde(default)]
@@ -149,6 +152,7 @@ pub struct TlsCertConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct TlsConfig {
     /// Default certificate chain PEM path (optional when `certificates` is populated).
     #[serde(default)]
@@ -165,6 +169,7 @@ pub struct TlsConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct HttpsRedirectConfig {
     /// Enable automatic HTTP -> HTTPS redirects on plain-HTTP connections (default: true when block is present).
     #[serde(default = "default_true")]
@@ -189,6 +194,7 @@ fn default_https_redirect_excludes() -> Vec<String> {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct CompressionConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -205,6 +211,7 @@ fn default_compression_min_bytes() -> usize {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     #[serde(default = "default_listen")]
     pub listen: String,
@@ -410,6 +417,7 @@ fn default_true() -> bool {
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct MetricsConfig {
     /// Custom latency histogram upper bounds in seconds (strictly increasing, finite, > 0).
     /// Empty uses the default buckets [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0].
@@ -425,6 +433,7 @@ pub enum OtlpProtocol {
 }
 
 #[derive(Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct TracingConfig {
     /// Enable OpenTelemetry span creation, W3C trace propagation, and OTLP export.
     #[serde(default)]
@@ -487,6 +496,7 @@ fn default_sample_ratio() -> f64 {
 
 /// Opt-in Redis-backed cluster mode configuration shared across gateway replicas
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClusterConfig {
     /// Enable cluster mode (disabled by default; when false, no Redis connection is made)
     #[serde(default)]
@@ -520,6 +530,7 @@ impl ClusterConfig {
 
 /// Redis connection settings for cluster mode
 #[derive(Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClusterRedisConfig {
     /// Redis connection URI (`redis://` or `rediss://`; userinfo redacted from Debug output)
     #[serde(default)]
@@ -615,6 +626,7 @@ pub enum ClusterRateLimitMode {
 
 /// Cluster-wide rate-limiting configuration
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClusterRateLimitConfig {
     /// Enable cluster-wide rate limiting (default: true when cluster is enabled)
     #[serde(default = "default_true")]
@@ -651,6 +663,7 @@ fn default_cluster_settle_interval() -> Duration {
 
 /// Shared L2 response cache configuration
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClusterCacheConfig {
     /// Enable shared L2 response cache (default: true when cluster is enabled)
     #[serde(default = "default_true")]
@@ -675,6 +688,7 @@ fn default_cluster_cache_max_entry_bytes() -> usize {
 
 /// Boolean enable toggle for a cluster sub-component
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClusterToggle {
     /// Enable sharing for this component (default: true when cluster is enabled)
     #[serde(default = "default_true")]
@@ -689,6 +703,7 @@ impl Default for ClusterToggle {
 
 /// Shared host health and outlier ejection configuration
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClusterHealthConfig {
     /// Enable shared host health signals (default: true when cluster is enabled)
     #[serde(default = "default_true")]
@@ -712,6 +727,7 @@ fn default_cluster_max_remote_ejection_percent() -> u8 {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct LoggingConfig {
     #[serde(default = "default_log_level")]
     pub level: String,
@@ -743,6 +759,7 @@ pub enum LogFormat {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct CorsConfig {
     /// Set true on an endpoint to explicitly disable global CORS
     #[serde(default)]
@@ -786,6 +803,7 @@ fn default_cors_max_age() -> Duration {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct RateLimitConfig {
     /// Set true on an endpoint to explicitly disable global rate limiting
     #[serde(default)]
@@ -830,6 +848,7 @@ pub enum RateLimitStrategy {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct MtlsAuthConfig {
     /// Require a verified client certificate on this route (useful with listener client_auth.mode: optional)
     #[serde(default)]
@@ -843,6 +862,7 @@ pub struct MtlsAuthConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthConfig {
     /// Set true on an endpoint to explicitly disable global authentication
     #[serde(default)]
@@ -870,6 +890,7 @@ pub enum IntrospectionClientAuth {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct IntrospectionAuthConfig {
     /// RFC 7662 token introspection endpoint URL (`http://` or `https://`)
     pub url: String,
@@ -942,6 +963,7 @@ fn default_introspection_negative_cache_ttl() -> Duration {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApiKeyAuthConfig {
     #[serde(default = "default_api_key_header")]
     pub header: String,
@@ -962,6 +984,7 @@ fn default_api_key_header() -> String {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct JwtAuthConfig {
     /// Static HMAC secret (HS256..512) or PEM public key (RS256..512 / ES256..384)
     #[serde(default)]
@@ -1028,6 +1051,7 @@ pub enum ErrorStrategy {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct CircuitBreakerConfig {
     /// Consecutive failures before tripping open
     #[serde(default = "default_cb_max_errors")]
@@ -1045,6 +1069,7 @@ fn default_cb_timeout() -> Duration {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthorizationConfig {
     /// All listed scopes must be present in the token's scope claim
     #[serde(default)]
@@ -1087,6 +1112,7 @@ pub enum PathType {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct RedirectConfig {
     /// Redirect HTTP status code: 301, 302, 307, or 308 (default: 301).
     #[serde(default = "default_endpoint_redirect_status")]
@@ -1122,6 +1148,7 @@ pub enum ListenerProtocol {
 
 /// Exact HTTP header matcher on an endpoint (Gateway API `HTTPHeaderMatch` / `GRPCHeaderMatch`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct HeaderMatch {
     pub name: String,
     pub value: String,
@@ -1129,6 +1156,7 @@ pub struct HeaderMatch {
 
 /// Exact URL query parameter matcher on an endpoint (Gateway API `HTTPQueryParamMatch`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct QueryParamMatch {
     pub name: String,
     pub value: String,
@@ -1136,6 +1164,7 @@ pub struct QueryParamMatch {
 
 /// Async fire-and-forget traffic mirroring target (Gateway API `RequestMirror` filter).
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct MirrorConfig {
     /// Upstream backend receiving mirrored shadow requests
     pub backend: BackendConfig,
@@ -1149,6 +1178,7 @@ fn default_mirror_percentage() -> f64 {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct EndpointConfig {
     /// Optional host/subdomain matchers for virtual-host routing (e.g. `["api.example.com", "*.tenant.example.com"]`).
     /// When empty or omitted, the route matches any incoming `Host` / `:authority` as a fallback after host-scoped routes.
@@ -1198,6 +1228,9 @@ pub struct EndpointConfig {
     /// Static headers set on outbound upstream requests for this endpoint (merged over global `request_headers`)
     #[serde(default)]
     pub request_headers: HashMap<String, String>,
+    /// Static headers appended to outbound upstream requests for this endpoint (Gateway API `RequestHeaderModifier.add`)
+    #[serde(default)]
+    pub add_request_headers: HashMap<String, String>,
     /// Incoming client headers stripped before forwarding upstream for this endpoint (merged with global `remove_request_headers`)
     #[serde(default)]
     pub remove_request_headers: Vec<String>,
@@ -1361,6 +1394,7 @@ fn validate_dns_hostname(host: &str) -> Result<(), &'static str> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct BackendTlsConfig {
     /// Path to a PEM CA certificate bundle trusted when verifying upstream TLS certificates
     #[serde(default)]
@@ -1380,6 +1414,7 @@ pub struct BackendTlsConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct HealthCheckConfig {
     /// Upstream HTTP path probed via GET (must start with '/')
     pub path: String,
@@ -1417,6 +1452,7 @@ fn default_hc_expected_status() -> u16 {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct OutlierDetectionConfig {
     /// Consecutive connect/timeout/5xx failures before ejecting a host (default: 5)
     #[serde(default = "default_od_consecutive_failures")]
@@ -1443,6 +1479,7 @@ fn default_od_max_ejection_time() -> Duration {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct DiscoveryConfig {
     /// DNS hostname to resolve via A/AAAA records
     pub dns: String,
@@ -1466,7 +1503,8 @@ fn default_discovery_refresh_interval() -> Duration {
     Duration::from_secs(30)
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct RetryBudgetConfig {
     /// Maximum fraction of primary requests that may trigger retries, in (0.0, 1.0] (default: 0.2)
     #[serde(default = "default_retry_budget_ratio")]
@@ -1487,7 +1525,7 @@ fn default_retry_budget_min_per_sec() -> u32 {
 /// Upstream host entry supporting both plain URL strings (`"http://host:8080"`, weight = 1)
 /// and weighted objects (`{ url: "http://canary:8080", weight: 10 }`) for canary traffic splitting.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum HostEntry {
     Url(String),
     Weighted {
@@ -1531,6 +1569,7 @@ pub enum LbStrategy {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct BackendConfig {
     /// List of upstream base URLs (plain strings or `{ url, weight }` objects; mutually exclusive with `discovery`)
     #[serde(default)]
@@ -1630,12 +1669,18 @@ fn default_retry_backoff() -> Duration {
 }
 
 /// Interpolate `${VAR}` and `${VAR:-default}` placeholders using process environment variables.
+/// Supports `$$` escaping so literal `${...}` sequences can be written as `$${...}`.
 pub fn interpolate_env(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0;
 
     while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'$' {
+            out.push('$');
+            i += 2;
+            continue;
+        }
         if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
             if let Some(end_rel) = input[i + 2..].find('}') {
                 let expr = &input[i + 2..i + 2 + end_rel];

@@ -104,14 +104,14 @@ impl CompiledAuthorization {
                     .then(|| claims.get("scp"))
                     .flatten()
             });
-            let mut scopes = HashSet::new();
+            let mut scopes: smallvec::SmallVec<[&str; 8]> = smallvec::SmallVec::new();
             if let Some(val) = scope_val {
                 collect_claim_tokens(val, true, &mut scopes);
             }
             if !self
                 .scopes_all
                 .iter()
-                .all(|req| scopes.contains(req.as_str()))
+                .all(|req| scopes.contains(&req.as_str()))
             {
                 return Err(AuthError::Forbidden {
                     message: "insufficient scope",
@@ -122,7 +122,7 @@ impl CompiledAuthorization {
                 && !self
                     .scopes_any
                     .iter()
-                    .any(|req| scopes.contains(req.as_str()))
+                    .any(|req| scopes.contains(&req.as_str()))
             {
                 return Err(AuthError::Forbidden {
                     message: "insufficient scope",
@@ -133,14 +133,14 @@ impl CompiledAuthorization {
 
         if !self.roles_all.is_empty() || !self.roles_any.is_empty() {
             let roles_val = lookup_claim_path(claims, &self.roles_claim_path);
-            let mut roles = HashSet::new();
+            let mut roles: smallvec::SmallVec<[&str; 8]> = smallvec::SmallVec::new();
             if let Some(val) = roles_val {
-                collect_claim_tokens(val, true, &mut roles);
+                collect_claim_tokens(val, false, &mut roles);
             }
             if !self
                 .roles_all
                 .iter()
-                .all(|req| roles.contains(req.as_str()))
+                .all(|req| roles.contains(&req.as_str()))
             {
                 return Err(AuthError::Forbidden {
                     message: "insufficient role",
@@ -151,7 +151,7 @@ impl CompiledAuthorization {
                 && !self
                     .roles_any
                     .iter()
-                    .any(|req| roles.contains(req.as_str()))
+                    .any(|req| roles.contains(&req.as_str()))
             {
                 return Err(AuthError::Forbidden {
                     message: "insufficient role",
@@ -201,26 +201,28 @@ fn extract_identity_from_claims(
     }
 }
 
-fn collect_claim_tokens<'a>(val: &'a Value, split_ws: bool, out: &mut HashSet<&'a str>) {
+fn collect_claim_tokens<'a>(
+    val: &'a Value,
+    split_ws: bool,
+    out: &mut smallvec::SmallVec<[&'a str; 8]>,
+) {
     match val {
         Value::String(s) => {
             if split_ws {
                 for tok in s.split_whitespace() {
-                    out.insert(tok);
+                    out.push(tok);
                 }
             } else if !s.is_empty() {
-                out.insert(s.as_str());
+                out.push(s.as_str());
             }
         }
         Value::Array(arr) => {
+            // Never split JSON array elements on whitespace: an element like `"not admin"`
+            // is a single role/scope identifier, not two separate tokens.
             for item in arr {
                 if let Value::String(s) = item {
-                    if split_ws {
-                        for tok in s.split_whitespace() {
-                            out.insert(tok);
-                        }
-                    } else if !s.is_empty() {
-                        out.insert(s.as_str());
+                    if !s.is_empty() {
+                        out.push(s.as_str());
                     }
                 }
             }
@@ -229,11 +231,58 @@ fn collect_claim_tokens<'a>(val: &'a Value, split_ws: bool, out: &mut HashSet<&'
     }
 }
 
+/// Extract a bearer token from an auth header value.
+/// Handles RFC 7235 case-insensitive `Bearer ` scheme, rejects other explicit schemes
+/// (e.g., `Basic ...`), rejects bare scheme names or embedded whitespace, and preserves
+/// raw schemeless tokens for custom headers.
+fn extract_bearer_token(raw: &str) -> Result<&str, AuthError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("bearer") {
+        return Err(AuthError::Unauthorized("empty bearer token"));
+    }
+    if trimmed.eq_ignore_ascii_case("basic") {
+        return Err(AuthError::Unauthorized("unsupported authorization scheme"));
+    }
+    if let Some((scheme, rest)) = trimmed.split_once(char::is_whitespace) {
+        if scheme.eq_ignore_ascii_case("bearer") {
+            let tok = rest.trim();
+            if tok.is_empty() {
+                return Err(AuthError::Unauthorized("empty bearer token"));
+            }
+            if tok.chars().any(char::is_whitespace) {
+                return Err(AuthError::Unauthorized("malformed bearer token"));
+            }
+            return Ok(tok);
+        }
+        return Err(AuthError::Unauthorized("unsupported authorization scheme"));
+    }
+    Ok(trimmed)
+}
+
+/// Extract a single UTF-8 authentication header value, failing closed on duplicate headers
+/// so smuggled secondary credentials cannot reach upstream services unvalidated.
+fn single_auth_header<'a>(
+    headers: &'a HeaderMap,
+    name: &HeaderName,
+    missing_msg: &'static str,
+    duplicate_msg: &'static str,
+) -> Result<&'a str, AuthError> {
+    let mut all = headers.get_all(name).iter();
+    let first = all.next().ok_or(AuthError::Unauthorized(missing_msg))?;
+    if all.next().is_some() {
+        return Err(AuthError::Unauthorized(duplicate_msg));
+    }
+    first
+        .to_str()
+        .map_err(|_| AuthError::Unauthorized(missing_msg))
+}
+
 /// Verified client certificate identity extracted once per TLS connection.
 #[derive(Debug, Clone)]
 pub struct ClientCertIdentity {
     pub subject: String,
     pub sans: Vec<String>,
+    pub dns_sans_lower: Vec<String>,
     pub subject_header: HeaderValue,
     pub san_header: Option<HeaderValue>,
 }
@@ -269,12 +318,23 @@ impl ClientCertIdentity {
         let cert = x509_cert::Certificate::from_der(der).ok()?;
         let subject = Self::format_subject_forward(cert.tbs_certificate().subject());
         let mut sans = Vec::new();
-        if let Ok(Some((_, san_ext))) = cert.tbs_certificate().get_extension::<SubjectAltName>() {
+        let mut dns_sans_lower = Vec::new();
+        // Fail closed on malformed SAN extensions rather than silently ignoring them.
+        if let Some((_, san_ext)) = cert
+            .tbs_certificate()
+            .get_extension::<SubjectAltName>()
+            .ok()?
+        {
             for gn in &san_ext.0 {
                 match gn {
-                    GeneralName::DnsName(s)
-                    | GeneralName::UniformResourceIdentifier(s)
-                    | GeneralName::Rfc822Name(s) => sans.push(s.as_str().to_string()),
+                    GeneralName::DnsName(s) => {
+                        let s_str = s.as_str();
+                        sans.push(s_str.to_string());
+                        dns_sans_lower.push(s_str.to_ascii_lowercase());
+                    }
+                    GeneralName::UniformResourceIdentifier(s) | GeneralName::Rfc822Name(s) => {
+                        sans.push(s.as_str().to_string())
+                    }
                     GeneralName::IpAddress(octets) => {
                         let bytes = octets.as_bytes();
                         if bytes.len() == 4 {
@@ -295,11 +355,12 @@ impl ClientCertIdentity {
         let san_header = if sans.is_empty() {
             None
         } else {
-            HeaderValue::from_str(&sans.join(",")).ok()
+            Some(HeaderValue::from_str(&sans.join(",")).ok()?)
         };
         Some(Self {
             subject,
             sans,
+            dns_sans_lower,
             subject_header,
             san_header,
         })
@@ -310,6 +371,7 @@ struct CompiledMtls {
     required: bool,
     allowed_subjects: HashSet<String>,
     allowed_sans: HashSet<String>,
+    allowed_sans_lower: HashSet<String>,
 }
 
 impl CompiledMtls {
@@ -320,6 +382,11 @@ impl CompiledMtls {
                 || !cfg.allowed_sans.is_empty(),
             allowed_subjects: cfg.allowed_subjects.iter().cloned().collect(),
             allowed_sans: cfg.allowed_sans.iter().cloned().collect(),
+            allowed_sans_lower: cfg
+                .allowed_sans
+                .iter()
+                .map(|s| s.to_ascii_lowercase())
+                .collect(),
         }
     }
 
@@ -331,7 +398,12 @@ impl CompiledMtls {
         if !self.allowed_subjects.is_empty() && !self.allowed_subjects.contains(&cert.subject) {
             return Err("client certificate subject not allowed");
         }
-        if !self.allowed_sans.is_empty() && !cert.sans.iter().any(|s| self.allowed_sans.contains(s))
+        if !self.allowed_sans.is_empty()
+            && !cert.sans.iter().any(|s| self.allowed_sans.contains(s))
+            && !cert
+                .dns_sans_lower
+                .iter()
+                .any(|d| self.allowed_sans_lower.contains(d))
         {
             return Err("client certificate SAN not allowed");
         }
@@ -340,6 +412,7 @@ impl CompiledMtls {
 }
 
 const MAX_INTROSPECTION_BODY_BYTES: usize = 1024 * 1024;
+const MAX_INTROSPECTION_IN_FLIGHT: usize = 1024;
 const DEFAULT_INTROSPECTION_CB_MAX_ERRORS: u32 = 5;
 const DEFAULT_INTROSPECTION_CB_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -375,6 +448,7 @@ struct IntrospectionCacheEntry {
     active: bool,
     claims: Arc<serde_json::Map<String, Value>>,
     expires_at: Instant,
+    generation: u64,
 }
 
 struct InFlightCleanup<'a> {
@@ -405,7 +479,8 @@ impl Drop for InFlightCleanup<'_> {
 pub struct IntrospectionCache {
     max_entries: usize,
     entries: ShardedMap<[u8; 32], IntrospectionCacheEntry>,
-    eviction_order: SyncMutex<VecDeque<[u8; 32]>>,
+    eviction_order: SyncMutex<VecDeque<([u8; 32], u64)>>,
+    next_generation: std::sync::atomic::AtomicU64,
     in_flight: ShardedMap<[u8; 32], watch::Receiver<Option<IntrospectionOutcome>>>,
     circuit_breaker: CircuitBreaker,
 }
@@ -423,25 +498,66 @@ impl IntrospectionCache {
             max_entries: max_entries.max(1),
             entries: ShardedMap::with_capacity(max_entries.min(1024)),
             eviction_order: SyncMutex::new(VecDeque::with_capacity(max_entries.min(1024))),
+            next_generation: std::sync::atomic::AtomicU64::new(1),
             in_flight: ShardedMap::with_capacity(64),
             circuit_breaker: cb,
         }
     }
 
-    fn insert(&self, key: [u8; 32], entry: IntrospectionCacheEntry) {
-        let already_present = self.entries.contains_key(&key);
-        if !already_present {
-            let mut order = self.eviction_order.lock();
-            while self.entries.len() >= self.max_entries {
-                if let Some(oldest) = order.pop_front() {
-                    self.entries.remove(&oldest);
-                } else {
-                    break;
-                }
-            }
-            order.push_back(key);
-        }
+    fn insert(
+        &self,
+        key: [u8; 32],
+        active: bool,
+        claims: Arc<serde_json::Map<String, Value>>,
+        expires_at: Instant,
+    ) {
+        let generation = self
+            .next_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let entry = IntrospectionCacheEntry {
+            active,
+            claims,
+            expires_at,
+            generation,
+        };
+        let mut order = self.eviction_order.lock();
         self.entries.insert(key, entry);
+        order.push_back((key, generation));
+
+        let now = Instant::now();
+        while self.entries.len() > self.max_entries {
+            let Some((oldest_key, oldest_gen)) = order.pop_front() else {
+                break;
+            };
+            if oldest_gen == generation {
+                // Never evict the entry we just inserted; keep it in the queue.
+                order.push_back((oldest_key, oldest_gen));
+                break;
+            }
+            self.entries
+                .remove_if(&oldest_key, |_, e| e.generation == oldest_gen);
+        }
+
+        // Prevent unbounded queue growth from lazy expiry / repeated key refreshes,
+        // and purge expired entries from `self.entries` as well so they never orphan.
+        let max_queue = self.max_entries.saturating_mul(2).max(64);
+        if order.len() > max_queue {
+            order.retain(|(k, g)| {
+                let status = self
+                    .entries
+                    .get(k)
+                    .map(|e| (e.generation == *g, now < e.expires_at));
+                match status {
+                    Some((true, true)) => true,
+                    Some((true, false)) => {
+                        self.entries
+                            .remove_if(k, |_, e| e.generation == *g && now >= e.expires_at);
+                        false
+                    }
+                    _ => false,
+                }
+            });
+        }
     }
 }
 
@@ -552,14 +668,19 @@ impl CompiledIntrospection {
             let role = self.cache.in_flight.with_entry(key, |entry| {
                 use std::collections::hash_map::Entry;
                 match entry {
-                    Entry::Occupied(occ) => Err(occ.get().clone()),
+                    Entry::Occupied(occ) => Ok(Err(occ.get().clone())),
                     Entry::Vacant(vac) => {
+                        if self.cache.in_flight.len() >= MAX_INTROSPECTION_IN_FLIGHT {
+                            return Err(AuthError::ServiceUnavailable(
+                                "too many concurrent token introspection requests",
+                            ));
+                        }
                         let (tx, rx) = watch::channel(None);
                         vac.insert(rx);
-                        Ok(tx)
+                        Ok(Ok(tx))
                     }
                 }
-            });
+            })?;
             let leader_tx = match role {
                 Ok(tx) => tx,
                 Err(mut rx) => {
@@ -630,18 +751,22 @@ impl CompiledIntrospection {
     ) -> Result<Arc<serde_json::Map<String, Value>>, AuthError> {
         let write_l2 = matches!(origin, IntrospectionOrigin::Idp);
 
-        // Validate exp and cache active/inactive outcomes (never cache 503 outage errors)
+        // Validate exp/nbf and cache active/inactive outcomes (never cache 503 outage errors)
         let (waiter_outcome, result) = match outcome {
             IntrospectionOutcome::Active(claims) => {
                 let mut ttl = match origin {
                     IntrospectionOrigin::L2(remaining_ttl) => remaining_ttl.min(self.cache_ttl),
                     IntrospectionOrigin::Idp => self.cache_ttl,
                 };
+                let now_unix = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs_f64();
+                let not_yet_valid = claims
+                    .get("nbf")
+                    .and_then(|v| v.as_f64())
+                    .is_some_and(|nbf_secs| nbf_secs > now_unix);
                 let expired = if let Some(exp_secs) = claims.get("exp").and_then(|v| v.as_f64()) {
-                    let now_unix = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs_f64();
                     if exp_secs <= now_unix {
                         true
                     } else {
@@ -661,16 +786,17 @@ impl CompiledIntrospection {
                         IntrospectionOutcome::Inactive,
                         Err(AuthError::Unauthorized("expired token")),
                     )
+                } else if not_yet_valid {
+                    (
+                        IntrospectionOutcome::Inactive,
+                        Err(AuthError::Unauthorized("token not yet valid")),
+                    )
                 } else {
                     if !ttl.is_zero() {
-                        self.cache.insert(
-                            key,
-                            IntrospectionCacheEntry {
-                                active: true,
-                                claims: Arc::clone(&claims),
-                                expires_at: Instant::now() + ttl,
-                            },
-                        );
+                        if let Some(expires_at) = Instant::now().checked_add(ttl) {
+                            self.cache
+                                .insert(key, true, Arc::clone(&claims), expires_at);
+                        }
                         if write_l2 {
                             if let Some(cluster) = &self.cluster {
                                 cluster.put_detached(&key, true, Some(claims.as_ref()), ttl);
@@ -691,14 +817,10 @@ impl CompiledIntrospection {
                     IntrospectionOrigin::Idp => self.negative_cache_ttl,
                 };
                 if !ttl.is_zero() {
-                    self.cache.insert(
-                        key,
-                        IntrospectionCacheEntry {
-                            active: false,
-                            claims: Arc::new(serde_json::Map::new()),
-                            expires_at: Instant::now() + ttl,
-                        },
-                    );
+                    if let Some(expires_at) = Instant::now().checked_add(ttl) {
+                        self.cache
+                            .insert(key, false, Arc::new(serde_json::Map::new()), expires_at);
+                    }
                     if write_l2 {
                         if let Some(cluster) = &self.cluster {
                             cluster.put_detached(&key, false, None, ttl);
@@ -756,7 +878,9 @@ impl CompiledIntrospection {
             return IntrospectionOutcome::Unavailable("token introspection request build failed");
         };
 
-        let deadline = tokio::time::Instant::now() + self.timeout;
+        let deadline = tokio::time::Instant::now()
+            .checked_add(self.timeout)
+            .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(60));
         let resp = match tokio::time::timeout_at(deadline, client.request(req)).await {
             Ok(Ok(r)) => r,
             Ok(Err(_)) => {
@@ -959,6 +1083,8 @@ struct JwksDocument {
 #[derive(Debug, Deserialize)]
 struct JwkEntry {
     kty: String,
+    #[serde(default, rename = "use")]
+    key_use: Option<String>,
     #[serde(default)]
     kid: Option<String>,
     #[serde(default)]
@@ -1056,13 +1182,7 @@ impl JwksCache {
     fn lookup(snap: &JwksSnapshot, kid: Option<&str>) -> Option<DecodingKey> {
         match kid {
             Some(id) => snap.keys_by_kid.get(id).cloned(),
-            None => {
-                if snap.keys_by_kid.len() == 1 {
-                    snap.keys_by_kid.values().next().cloned()
-                } else {
-                    snap.fallback_key.clone()
-                }
-            }
+            None => snap.fallback_key.clone(),
         }
     }
 
@@ -1100,9 +1220,13 @@ impl JwksCache {
             serde_json::from_slice(&body).map_err(|e| format!("invalid jwks JSON: {e}"))?;
 
         let mut map = HashMap::with_capacity(doc.keys.len());
-        let mut fallback = None;
+        let mut kidless_keys: Vec<DecodingKey> = Vec::new();
 
         for entry in doc.keys {
+            // RFC 7517 §4.2: ignore non-signature keys (e.g. `use: "enc"`).
+            if entry.key_use.as_deref().is_some_and(|u| u != "sig") {
+                continue;
+            }
             let parsed = match entry.kty.as_str() {
                 "RSA" => match (entry.n.as_deref(), entry.e.as_deref()) {
                     (Some(n), Some(e)) => DecodingKey::from_rsa_components(n, e).ok(),
@@ -1116,13 +1240,26 @@ impl JwksCache {
             };
 
             if let Some(key) = parsed {
-                if fallback.is_none() {
-                    fallback = Some(key.clone());
-                }
                 if let Some(kid) = entry.kid {
                     map.insert(kid, key);
+                } else {
+                    kidless_keys.push(key);
                 }
             }
+        }
+
+        // Only populate fallback_key when unambiguous: either exactly one kid-less key
+        // exists, or the JWKS contains a single key overall.
+        let fallback = if kidless_keys.len() == 1 {
+            kidless_keys.pop()
+        } else if kidless_keys.is_empty() && map.len() == 1 {
+            map.values().next().cloned()
+        } else {
+            None
+        };
+
+        if map.is_empty() && fallback.is_none() {
+            return Err("jwks response contained no usable signing keys".to_string());
         }
 
         self.snapshot.store(Arc::new(JwksSnapshot {
@@ -1338,10 +1475,12 @@ impl CompiledAuth {
         AuthError,
     > {
         if let Some(ak) = &self.api_key {
-            let val = headers
-                .get(&ak.header)
-                .and_then(|v| v.to_str().ok())
-                .ok_or(AuthError::Unauthorized("missing API key"))?;
+            let val = single_auth_header(
+                headers,
+                &ak.header,
+                "missing API key",
+                "duplicate API key header",
+            )?;
             if !ak.keys.matches(val) {
                 return Err(AuthError::Unauthorized("invalid API key"));
             }
@@ -1350,20 +1489,14 @@ impl CompiledAuth {
         let mut propagated = smallvec::SmallVec::new();
         let mut rl_identity = None;
         if let Some(jwt) = &self.jwt {
-            let raw = headers
-                .get(&jwt.header)
-                .and_then(|v| v.to_str().ok())
-                .ok_or(AuthError::Unauthorized("missing authorization token"))?;
+            let raw = single_auth_header(
+                headers,
+                &jwt.header,
+                "missing authorization token",
+                "duplicate authorization header",
+            )?;
 
-            let token = raw
-                .strip_prefix("Bearer ")
-                .or_else(|| raw.strip_prefix("bearer "))
-                .unwrap_or(raw)
-                .trim();
-
-            if token.is_empty() {
-                return Err(AuthError::Unauthorized("empty bearer token"));
-            }
+            let token = extract_bearer_token(raw)?;
 
             let jwks_key;
             let decoding_key: &DecodingKey = match &jwt.key_source {
@@ -1371,6 +1504,10 @@ impl CompiledAuth {
                 JwtKeySource::Jwks(cache) => {
                     let header = jsonwebtoken::decode_header(token)
                         .map_err(|_| AuthError::Unauthorized("malformed JWT header"))?;
+                    // Reject mismatched algorithm before triggering any JWKS refresh.
+                    if !jwt.validation.algorithms.contains(&header.alg) {
+                        return Err(AuthError::Unauthorized("invalid or expired JWT"));
+                    }
                     jwks_key = cache
                         .resolve_key(header.kid.as_deref(), client)
                         .await
@@ -1416,20 +1553,14 @@ impl CompiledAuth {
         }
 
         if let Some(intro) = &self.introspection {
-            let raw = headers
-                .get(&intro.header)
-                .and_then(|v| v.to_str().ok())
-                .ok_or(AuthError::Unauthorized("missing authorization token"))?;
+            let raw = single_auth_header(
+                headers,
+                &intro.header,
+                "missing authorization token",
+                "duplicate authorization header",
+            )?;
 
-            let token = raw
-                .strip_prefix("Bearer ")
-                .or_else(|| raw.strip_prefix("bearer "))
-                .unwrap_or(raw)
-                .trim();
-
-            if token.is_empty() {
-                return Err(AuthError::Unauthorized("empty bearer token"));
-            }
+            let token = extract_bearer_token(raw)?;
 
             let claims = intro.introspect(token, client).await?;
 
@@ -1492,6 +1623,12 @@ impl CompiledJwt {
         };
 
         let key_source = if let Some(jwks_url) = &cfg.jwks_url {
+            if matches!(alg, Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512) {
+                return Err(ConfigError::Compile(format!(
+                    "jwt jwks_url requires an asymmetric algorithm (RS256/RS384/RS512/ES256/ES384), got {}",
+                    cfg.algorithm
+                )));
+            }
             JwtKeySource::Jwks(jwks_provider(jwks_url, cfg.jwks_refresh_interval))
         } else {
             let secret = cfg
@@ -1922,5 +2059,83 @@ mod tests {
         // Forward DER order with ", " separator (compatible with x509-parser format)
         assert_eq!(id.subject, "C=US, O=Acme, CN=svc-a");
         assert_eq!(id.sans, vec!["svc-a.internal".to_string()]);
+    }
+
+    #[test]
+    fn introspection_cache_compaction_purges_expired_and_never_self_evicts() {
+        let cache = IntrospectionCache::new(4, None);
+        let past = Instant::now()
+            .checked_sub(Duration::from_secs(10))
+            .unwrap_or_else(Instant::now);
+        // Insert enough expired tokens to trigger `eviction_order` compaction (> max_queue = 64).
+        for i in 0u32..100 {
+            let mut key = [0u8; 32];
+            key[..4].copy_from_slice(&i.to_be_bytes());
+            cache.insert(key, true, Arc::new(serde_json::Map::new()), past);
+        }
+        // Now insert a live token: it must stay cached and never be self-evicted by orphaned entries.
+        let fresh_key = [0xFFu8; 32];
+        let future = Instant::now() + Duration::from_secs(60);
+        cache.insert(fresh_key, true, Arc::new(serde_json::Map::new()), future);
+        assert!(
+            cache.entries.get(&fresh_key).is_some(),
+            "fresh entry must remain cached after expired compaction"
+        );
+        assert!(
+            cache.entries.len() <= 4,
+            "cache size must remain bounded by max_entries, got {}",
+            cache.entries.len()
+        );
+    }
+
+    #[test]
+    fn extract_bearer_token_rejects_bare_scheme_and_embedded_whitespace() {
+        assert!(extract_bearer_token("").is_err());
+        assert!(extract_bearer_token("   ").is_err());
+        assert!(extract_bearer_token("Bearer").is_err());
+        assert!(extract_bearer_token("bearer").is_err());
+        assert!(extract_bearer_token("Bearer   ").is_err());
+        assert!(extract_bearer_token("Basic").is_err());
+        assert!(extract_bearer_token("Basic dXNlcjpwYXNz").is_err());
+        assert!(extract_bearer_token("Bearer tok1 tok2").is_err());
+        assert_eq!(
+            extract_bearer_token("Bearer valid-tok").unwrap(),
+            "valid-tok"
+        );
+        assert_eq!(
+            extract_bearer_token("bEaReR  valid-tok ").unwrap(),
+            "valid-tok"
+        );
+        assert_eq!(
+            extract_bearer_token("raw-custom-token").unwrap(),
+            "raw-custom-token"
+        );
+    }
+
+    #[test]
+    fn jwks_lookup_uses_fallback_key_exclusively_when_kid_absent() {
+        let mut by_kid = HashMap::new();
+        by_kid.insert(
+            "k1".to_string(),
+            DecodingKey::from_secret(b"key-with-kid").unwrap(),
+        );
+        // Even with `keys_by_kid.len() == 1`, `fallback_key: None` (e.g. ambiguous kid-less keys)
+        // must return `None` when the JWT omits `kid`.
+        let snap_none = JwksSnapshot {
+            keys_by_kid: by_kid.clone(),
+            fallback_key: None,
+            fetched_at: Some(Instant::now()),
+            last_failure_at: None,
+        };
+        assert!(JwksCache::lookup(&snap_none, None).is_none());
+        assert!(JwksCache::lookup(&snap_none, Some("k1")).is_some());
+
+        let snap_some = JwksSnapshot {
+            keys_by_kid: by_kid,
+            fallback_key: Some(DecodingKey::from_secret(b"kidless-key").unwrap()),
+            fetched_at: Some(Instant::now()),
+            last_failure_at: None,
+        };
+        assert!(JwksCache::lookup(&snap_some, None).is_some());
     }
 }

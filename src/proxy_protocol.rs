@@ -142,6 +142,9 @@ pub async fn read_proxy_header<S: AsyncRead + Unpin>(
             ));
         }
         let total_len = 16 + payload_len;
+        if buf.len() < total_len {
+            buf.reserve(total_len - buf.len());
+        }
         while buf.len() < total_len {
             let n = stream.read_buf(&mut buf).await?;
             if n == 0 {

@@ -89,9 +89,15 @@ impl Body for LimitedStreamBody {
     #[inline]
     fn size_hint(&self) -> SizeHint {
         let mut hint = self.inner.size_hint();
+        let rem = self.remaining as u64;
+        // `SizeHint::set_upper` asserts `upper >= lower`; clamp lower first so a mismatched
+        // upstream/client Content-Length can never panic.
+        if hint.lower() > rem {
+            hint.set_lower(rem);
+        }
         if let Some(upper) = hint.upper() {
-            if upper > self.remaining as u64 {
-                hint.set_upper(self.remaining as u64);
+            if upper > rem {
+                hint.set_upper(rem);
             }
         }
         hint
@@ -313,10 +319,10 @@ pub fn build_custom_upstream_client(
             )));
         }
         let mut roots = rustls::RootCertStore::empty();
-        let (added, _ignored) = roots.add_parsable_certificates(certs);
-        if added == 0 {
+        let (added, ignored) = roots.add_parsable_certificates(certs);
+        if added == 0 || ignored > 0 {
             return Err(ConfigError::Compile(format!(
-                "no valid CA certificates found in backend tls.ca_file '{ca_path}'"
+                "invalid CA certificate(s) in backend tls.ca_file '{ca_path}' (valid={added}, invalid={ignored})"
             )));
         }
         rustls::ClientConfig::builder().with_root_certificates(roots)

@@ -138,6 +138,27 @@ impl EventBus {
         map.insert(id, weak);
     }
 
+    /// Re-sync PTTL open markers for all currently live registered circuit breakers
+    /// (invoked after every Pub/Sub reconnect so missed `CbOpen` events are recovered).
+    pub(crate) async fn resync_breakers(&self) {
+        let snapshot: Vec<(String, Weak<CircuitBreaker>)> = {
+            let mut map = self.breakers.lock();
+            map.retain(|_, w| w.strong_count() > 0);
+            map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        for (id, weak) in snapshot {
+            let Some(breaker) = weak.upgrade() else {
+                continue;
+            };
+            let key = self.store.key("cb", &id, "");
+            if let Ok(Some(remaining)) = self.store.pttl(&key).await {
+                if !remaining.is_zero() {
+                    breaker.force_open_for(remaining);
+                }
+            }
+        }
+    }
+
     /// Number of currently live circuit breakers registered on this bus.
     pub fn registered_breaker_count(&self) -> usize {
         self.breakers
@@ -241,6 +262,8 @@ pub(crate) fn spawn_publisher_task(
     })
 }
 
+const SUBSCRIBER_PING_INTERVAL: Duration = Duration::from_secs(15);
+
 pub(crate) fn spawn_subscriber_task(
     store: Arc<RedisStore>,
     events: Weak<EventBus>,
@@ -254,29 +277,62 @@ pub(crate) fn spawn_subscriber_task(
             if events.strong_count() == 0 {
                 break;
             }
-            if let Ok(mut stream) = store.subscribe().await {
-                while let Some(payload) = stream.next().await {
-                    let Some(bus) = events.upgrade() else {
-                        return;
-                    };
-                    match decode_envelope(&payload, instance_id) {
-                        DecodeOutcome::Event(ev) => bus.dispatch(ev),
-                        DecodeOutcome::OwnOrigin => {}
-                        DecodeOutcome::Malformed(err) => {
-                            let now = Instant::now();
-                            let should_log = last_decode_log
-                                .is_none_or(|prev| now.duration_since(prev) >= DECODE_LOG_INTERVAL);
-                            if should_log {
-                                debug!(
-                                    error = %err,
-                                    suppressed = suppressed_decode_errors,
-                                    "ignoring undecodable cluster event payload"
-                                );
-                                last_decode_log = Some(now);
-                                suppressed_decode_errors = 0;
-                            } else {
-                                suppressed_decode_errors =
-                                    suppressed_decode_errors.saturating_add(1);
+            if let Ok((mut sink, mut stream)) = store.subscribe_with_sink().await {
+                // Re-sync circuit breaker open markers on every successful (re)subscribe.
+                if let Some(bus) = events.upgrade() {
+                    bus.resync_breakers().await;
+                } else {
+                    return;
+                }
+
+                let mut ping_interval = tokio::time::interval(SUBSCRIBER_PING_INTERVAL);
+                ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                ping_interval.tick().await;
+                let ping_timeout = store.command_timeout().max(Duration::from_secs(2));
+
+                loop {
+                    tokio::select! {
+                        next_item = stream.next() => {
+                            let Some(payload) = next_item else {
+                                break;
+                            };
+                            let Some(bus) = events.upgrade() else {
+                                return;
+                            };
+                            match decode_envelope(&payload, instance_id) {
+                                DecodeOutcome::Event(ev) => bus.dispatch(ev),
+                                DecodeOutcome::OwnOrigin => {}
+                                DecodeOutcome::Malformed(err) => {
+                                    let now = Instant::now();
+                                    let should_log = last_decode_log
+                                        .is_none_or(|prev| now.duration_since(prev) >= DECODE_LOG_INTERVAL);
+                                    if should_log {
+                                        debug!(
+                                            error = %err,
+                                            suppressed = suppressed_decode_errors,
+                                            "ignoring undecodable cluster event payload"
+                                        );
+                                        last_decode_log = Some(now);
+                                        suppressed_decode_errors = 0;
+                                    } else {
+                                        suppressed_decode_errors =
+                                            suppressed_decode_errors.saturating_add(1);
+                                    }
+                                }
+                            }
+                        }
+                        _ = ping_interval.tick() => {
+                            if events.strong_count() == 0 {
+                                return;
+                            }
+                            let ping_res = tokio::time::timeout(
+                                ping_timeout,
+                                sink.ping::<redis::Value>(),
+                            )
+                            .await;
+                            if !matches!(ping_res, Ok(Ok(_))) {
+                                debug!("cluster Pub/Sub heartbeat PING failed; reconnecting");
+                                break;
                             }
                         }
                     }

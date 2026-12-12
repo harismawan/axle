@@ -27,6 +27,7 @@ pub struct KubeControllerHandles {
     pub tls_holder: TlsAcceptorHolder,
     pub is_leader: Arc<AtomicBool>,
     pub reconciled: Arc<Notify>,
+    leader_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 /// RAII guard ensuring background watcher/leader/status tasks are always notified on exit,
@@ -48,9 +49,9 @@ pub async fn run_kube_controller(
 ) -> std::io::Result<()> {
     let (stop_tx, stop_rx) = watch::channel(false);
     let _stop_guard = ShutdownOnDrop(stop_tx.clone());
-    let handles = spawn_kube_reconciler(client, cfg, stop_rx);
+    let mut handles = spawn_kube_reconciler(client, cfg, stop_rx);
 
-    run_server_with_tls_holder(
+    let res = run_server_with_tls_holder(
         Arc::clone(&handles.state_holder),
         Arc::clone(&handles.tls_holder),
         async move {
@@ -58,7 +59,14 @@ pub async fn run_kube_controller(
             let _ = stop_tx.send(true);
         },
     )
-    .await
+    .await;
+
+    // Await best-effort Lease release so standbys can take over immediately without waiting 15s.
+    if let Some(leader_task) = handles.leader_task.take() {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), leader_task).await;
+    }
+
+    res
 }
 
 /// Spawn Kubernetes API watchers, leader election, debounced hot-swap reconciler, and a dedicated
@@ -68,16 +76,18 @@ pub fn spawn_kube_reconciler(
     cfg: KubeControllerConfig,
     shutdown: watch::Receiver<bool>,
 ) -> KubeControllerHandles {
-    let empty_initial = translate_snapshot(&KubeSnapshot::default(), &cfg);
-    let initial_state = GatewayState::from_config(&empty_initial.config)
-        .expect("initial empty kube GatewayState must compile");
-    // Gate `/__ready` (503) until initial core + primary resource LISTs have synced and reconciled
-    initial_state.metrics.set_ready(false);
-    let state_holder = Arc::new(ArcSwap::from_pointee(initial_state));
-
     // Dedicated TLS mode when `--tls`, `--http-listen`, or `server.tls` is configured:
     // initialize with an empty SniCertResolver so the HTTPS port never speaks plaintext HTTP.
     let tls_mode = cfg.tls_enabled || cfg.server.http_listen.is_some() || cfg.server.tls.is_some();
+    let empty_initial = translate_snapshot(&KubeSnapshot::default(), &cfg);
+    let mut initial_state = GatewayState::from_config(&empty_initial.config)
+        .expect("initial empty kube GatewayState must compile");
+    // Reflect the live dynamic TLS listener in `startup_tls_enabled` so subsequent reconciles
+    // (`GatewayState::from_config_reloading`) preserve `--https-redirect` even when `server.tls` is `None`.
+    initial_state.config.startup_tls_enabled = tls_mode;
+    // Gate `/__ready` (503) until initial core + primary resource LISTs have synced and reconciled
+    initial_state.metrics.set_ready(false);
+    let state_holder = Arc::new(ArcSwap::from_pointee(initial_state));
     let initial_acceptor = if tls_mode {
         let resolver = Arc::new(SniCertResolver::empty());
         Some(
@@ -102,14 +112,14 @@ pub fn spawn_kube_reconciler(
     let required_syncs = Arc::new(AtomicUsize::new(3)); // services, endpointslices, secrets
 
     // Optional Lease leader election (gates `.status` writes)
-    if cfg.leader_election {
+    let (leader_task, keep_leader_tx) = if cfg.leader_election {
         let le_client = client.clone();
         let le_ns = cfg.lease_namespace.clone();
         let le_name = cfg.lease_name.clone();
         let le_id = cfg.holder_identity.clone();
         let le_flag = Arc::clone(&is_leader);
         let le_shutdown = shutdown.clone();
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             run_leader_election(
                 le_client,
                 le_ns,
@@ -121,10 +131,11 @@ pub fn spawn_kube_reconciler(
             )
             .await;
         });
+        (Some(handle), None)
     } else {
-        // Keep sender alive in status worker so `leader_rx.changed()` never observes Closed
-        std::mem::forget(leader_tx);
-    }
+        // Keep sender owned by status worker until shutdown (no `std::mem::forget` leak).
+        (None, Some(leader_tx))
+    };
 
     let ns_prefix = match &cfg.namespace {
         Some(ns) => format!("/namespaces/{}", percent_encode_component(ns)),
@@ -200,12 +211,11 @@ pub fn spawn_kube_reconciler(
     // Gateway API resources (`gateway.networking.k8s.io/v1` + `v1`/`v1beta1` ReferenceGrant)
     if matches!(cfg.mode, KubeMode::Auto | KubeMode::Gateway) {
         let optional = cfg.mode == KubeMode::Auto;
-        let gw_sync = if !optional {
-            required_syncs.fetch_add(3, Ordering::AcqRel);
-            Some(Arc::clone(&required_syncs))
-        } else {
-            None
-        };
+        // Wait for initial LIST (or confirmed 404 for optional CRDs) across all Gateway API
+        // resources including GRPCRoute and ReferenceGrant so cross-namespace refs are never
+        // temporarily denied before ReferenceGrant finishes syncing.
+        required_syncs.fetch_add(5, Ordering::AcqRel);
+        let gw_sync = Some(Arc::clone(&required_syncs));
         spawn_typed_watcher::<GatewayClass, _>(
             client.clone(),
             "gatewayclasses",
@@ -237,7 +247,7 @@ pub fn spawn_kube_reconciler(
                 "/apis/gateway.networking.k8s.io/v1{ns_prefix}/httproutes"
             )],
             optional,
-            gw_sync,
+            gw_sync.clone(),
             Arc::clone(&snapshot),
             Arc::clone(&dirty),
             shutdown.clone(),
@@ -251,7 +261,7 @@ pub fn spawn_kube_reconciler(
                 "/apis/gateway.networking.k8s.io/v1{ns_prefix}/grpcroutes"
             )],
             true,
-            None,
+            gw_sync.clone(),
             Arc::clone(&snapshot),
             Arc::clone(&dirty),
             shutdown.clone(),
@@ -266,7 +276,7 @@ pub fn spawn_kube_reconciler(
                 format!("/apis/gateway.networking.k8s.io/v1beta1{ns_prefix}/referencegrants"),
             ],
             true,
-            None,
+            gw_sync,
             Arc::clone(&snapshot),
             Arc::clone(&dirty),
             shutdown.clone(),
@@ -280,6 +290,7 @@ pub fn spawn_kube_reconciler(
         client,
         status_rx,
         leader_rx,
+        keep_leader_tx,
         shutdown.clone(),
     ));
 
@@ -292,6 +303,7 @@ pub fn spawn_kube_reconciler(
 
     tokio::spawn(async move {
         let mut last_cert_fingerprint: Vec<u8> = cert_fingerprint(&[]);
+        let mut last_config_fingerprint: Option<Vec<u8>> = None;
         let mut marked_ready = false;
 
         loop {
@@ -311,69 +323,95 @@ pub fn spawn_kube_reconciler(
             let snap_clone = snapshot.read().clone();
             let translated = translate_snapshot(&snap_clone, &cfg);
 
-            // 1. Update SNI TLS acceptor atomically when certificates changed
+            // 1. Update SNI TLS acceptor atomically when certificates changed (offloaded from async worker)
             if tls_mode {
                 let fp = cert_fingerprint(&translated.pem_certs);
                 if fp != last_cert_fingerprint {
-                    let resolver_res = if translated.pem_certs.is_empty() {
-                        Ok(SniCertResolver::empty())
-                    } else {
-                        SniCertResolver::from_pem_entries(&translated.pem_certs)
-                    };
-                    match resolver_res.and_then(|r| {
+                    let pem_certs = translated.pem_certs;
+                    let client_auth_cfg =
+                        cfg.server.tls.as_ref().and_then(|t| t.client_auth.clone());
+                    let build_res = tokio::task::spawn_blocking(move || {
+                        let resolver = if pem_certs.is_empty() {
+                            SniCertResolver::empty()
+                        } else {
+                            SniCertResolver::from_pem_entries(&pem_certs)?
+                        };
                         build_tls_acceptor_with_resolver(
-                            Arc::new(r),
-                            cfg.server.tls.as_ref().and_then(|t| t.client_auth.as_ref()),
+                            Arc::new(resolver),
+                            client_auth_cfg.as_ref(),
                         )
-                    }) {
-                        Ok(acceptor) => {
+                    })
+                    .await;
+                    match build_res {
+                        Ok(Ok(acceptor)) => {
                             rec_tls.store(Arc::new(Some(acceptor)));
                             last_cert_fingerprint = fp;
-                            info!(
-                                cert_count = translated.pem_certs.len(),
-                                "k8s reconciler updated SNI TLS certificates"
+                            info!("k8s reconciler updated SNI TLS certificates");
+                        }
+                        Ok(Err(err)) => {
+                            error!(
+                                error = %err,
+                                "k8s reconciler failed to build TLS acceptor; keeping previous certs"
                             );
                         }
                         Err(err) => {
                             error!(
                                 error = %err,
-                                "k8s reconciler failed to build TLS acceptor; keeping previous certs"
+                                "k8s reconciler TLS builder task panicked; keeping previous certs"
                             );
                         }
                     }
                 }
             }
 
-            // 2. Compile and atomically swap GatewayState (carrying over unchanged pools/breakers/RLs)
-            let current = rec_state.load();
-            match GatewayState::from_config_reloading(&translated.config, &current) {
-                Ok(new_state) => {
-                    let ep_count = new_state.config.endpoints.len();
-                    let has_default = new_state.config.default_backend.is_some();
-                    rec_state.store(Arc::new(new_state));
-                    debug!(
-                        endpoints = ep_count,
-                        default_backend = has_default,
-                        "k8s reconciler swapped live GatewayState"
-                    );
-                }
-                Err(err) => {
-                    error!(
-                        error = %err,
-                        "k8s reconciler failed to compile GatewayState; keeping previous routing table"
-                    );
+            // 2. Compile and atomically swap GatewayState ONLY when translated config changed
+            let cfg_fp = config_fingerprint(&translated.config);
+            let mut compile_ok = true;
+            let should_compile = match (&last_config_fingerprint, &cfg_fp) {
+                (Some(prev), Some(curr)) => prev != curr,
+                _ => true,
+            };
+            if should_compile {
+                let current = rec_state.load();
+                match GatewayState::from_config_reloading(&translated.config, &current) {
+                    Ok(new_state) => {
+                        let ep_count = new_state.config.endpoints.len();
+                        let has_default = new_state.config.default_backend.is_some();
+                        rec_state.store(Arc::new(new_state));
+                        last_config_fingerprint = cfg_fp;
+                        debug!(
+                            endpoints = ep_count,
+                            default_backend = has_default,
+                            "k8s reconciler swapped live GatewayState"
+                        );
+                    }
+                    Err(err) => {
+                        compile_ok = false;
+                        error!(
+                            error = %err,
+                            "k8s reconciler failed to compile GatewayState; keeping previous routing table"
+                        );
+                    }
                 }
             }
 
-            // Mark `/__ready` healthy once all required initial LISTs have completed and reconciled
-            if !marked_ready && rec_syncs.load(Ordering::Acquire) == 0 {
+            // Mark `/__ready` healthy only once initial LISTs completed AND config compiled cleanly.
+            if !marked_ready && compile_ok && rec_syncs.load(Ordering::Acquire) == 0 {
                 marked_ready = true;
                 rec_state.load().metrics.set_ready(true);
                 info!("k8s initial resource sync complete; /__ready is now healthy");
             }
 
-            // 3. Publish latest status patches non-blockingly to the status worker
-            let _ = status_tx.send(Arc::new(translated.status_patches));
+            // 3. Publish latest status patches non-blockingly only when patches actually changed,
+            // so unrelated EndpointSlice/Secret churn does not reset status worker retry backoff.
+            status_tx.send_if_modified(|cur| {
+                if **cur != translated.status_patches {
+                    *cur = Arc::new(translated.status_patches);
+                    true
+                } else {
+                    false
+                }
+            });
             rec_done.notify_waiters();
         }
     });
@@ -383,6 +421,7 @@ pub fn spawn_kube_reconciler(
         tls_holder,
         is_leader,
         reconciled,
+        leader_task,
     }
 }
 
@@ -390,49 +429,87 @@ async fn run_status_worker(
     client: KubeClient,
     mut status_rx: watch::Receiver<Arc<Vec<StatusPatch>>>,
     mut leader_rx: watch::Receiver<bool>,
+    _keep_leader_tx: Option<watch::Sender<bool>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut last_status_cache: HashMap<String, serde_json::Value> = HashMap::new();
     // Track `(status_path, condition_key) -> (status_val, rfc3339_transition_time)`
     let mut transition_times: HashMap<(String, String), (String, String)> = HashMap::new();
-    let mut was_leader = *leader_rx.borrow();
+    let mut was_leader = *leader_rx.borrow_and_update();
+    let mut retry_after: Option<tokio::time::Instant> = None;
+    let mut retry_backoff = std::time::Duration::from_secs(2);
+    const MAX_STATUS_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(60);
 
     loop {
+        let retry_sleep = async {
+            match retry_after {
+                Some(dl) => tokio::time::sleep_until(dl).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let mut leader_event = false;
         tokio::select! {
             _ = shutdown.changed() => return,
             res = status_rx.changed() => {
                 if res.is_err() {
                     return;
                 }
+                retry_backoff = std::time::Duration::from_secs(2);
             }
             res = leader_rx.changed() => {
                 if res.is_err() {
                     return;
                 }
+                leader_event = true;
             }
+            _ = retry_sleep => {}
         }
 
-        let is_leader = *leader_rx.borrow();
+        let leader_changed = match leader_rx.has_changed() {
+            Ok(changed) => leader_event || changed,
+            Err(_) => return,
+        };
+        let is_leader = *leader_rx.borrow_and_update();
         if !is_leader {
             if was_leader {
                 last_status_cache.clear();
             }
             was_leader = false;
+            retry_after = None;
+            retry_backoff = std::time::Duration::from_secs(2);
             continue;
         }
-        if !was_leader {
-            // Freshly acquired leadership -> clear cache so all statuses are re-synchronized
+        if !was_leader || leader_changed {
+            // Freshly acquired leadership (or observed a `true -> false -> true` flap):
+            // clear cache so all statuses are re-synchronized cleanly.
             last_status_cache.clear();
             was_leader = true;
+            retry_backoff = std::time::Duration::from_secs(2);
         }
 
-        let patches = Arc::clone(&*status_rx.borrow());
+        let patches = Arc::clone(&*status_rx.borrow_and_update());
         let active_paths: HashSet<&str> = patches.iter().map(|p| p.status_path.as_str()).collect();
         last_status_cache.retain(|k, _| active_paths.contains(k.as_str()));
         transition_times.retain(|(p, _), _| active_paths.contains(p.as_str()));
 
+        let mut any_failed = false;
+        let mut lost_leadership = false;
         for patch in patches.iter() {
-            if *shutdown.borrow() || !*leader_rx.borrow() {
+            if *shutdown.borrow() {
+                return;
+            }
+            let leader_changed = match leader_rx.has_changed() {
+                Ok(changed) => changed,
+                Err(_) => return,
+            };
+            if !*leader_rx.borrow_and_update() {
+                lost_leadership = true;
+                break;
+            }
+            if leader_changed {
+                last_status_cache.clear();
+                retry_backoff = std::time::Duration::from_secs(2);
+                any_failed = true;
                 break;
             }
             // Stamp stable real RFC 3339 lastTransitionTime values before comparing/patching
@@ -444,20 +521,63 @@ async fn run_status_worker(
             }
             let patch_res = tokio::select! {
                 _ = shutdown.changed() => return,
+                res = leader_rx.changed() => {
+                    if res.is_err() {
+                        return;
+                    }
+                    if !*leader_rx.borrow_and_update() {
+                        lost_leadership = true;
+                    } else {
+                        // Observed a `true -> false -> true` leadership flap while `patch_status`
+                        // was in flight: clear cached statuses so another leader's writes are reconciled.
+                        last_status_cache.clear();
+                        retry_backoff = std::time::Duration::from_secs(2);
+                        any_failed = true;
+                    }
+                    break;
+                }
                 res = client.patch_status(&patch.status_path, &body) => res,
             };
             match patch_res {
                 Ok(()) => {
                     last_status_cache.insert(patch.status_path.clone(), body);
                 }
+                Err(crate::k8s::client::KubeError::Api { status, message })
+                    if status == http::StatusCode::NOT_FOUND
+                        || status == http::StatusCode::UNPROCESSABLE_ENTITY =>
+                {
+                    // Permanent error for the current resource/payload: cache body so we wait
+                    // for the next reconcile instead of hammering the API server.
+                    last_status_cache.insert(patch.status_path.clone(), body);
+                    warn!(
+                        path = %patch.status_path,
+                        status = status.as_u16(),
+                        message = %message,
+                        "permanent error patching Kubernetes resource status; skipping retry until next reconcile"
+                    );
+                }
                 Err(err) => {
+                    any_failed = true;
                     warn!(
                         path = %patch.status_path,
                         error = %err,
-                        "failed to patch Kubernetes resource status"
+                        backoff_secs = retry_backoff.as_secs(),
+                        "failed to patch Kubernetes resource status; will retry with backoff"
                     );
                 }
             }
+        }
+        if lost_leadership {
+            last_status_cache.clear();
+            was_leader = false;
+            retry_after = None;
+            retry_backoff = std::time::Duration::from_secs(2);
+        } else if any_failed {
+            retry_after = Some(tokio::time::Instant::now() + retry_backoff);
+            retry_backoff = (retry_backoff * 2).min(MAX_STATUS_RETRY_BACKOFF);
+        } else {
+            retry_after = None;
+            retry_backoff = std::time::Duration::from_secs(2);
         }
     }
 }
@@ -513,7 +633,36 @@ fn stamp_transition_times_inner(
         }
         serde_json::Value::Array(arr) => {
             for (idx, item) in arr.iter_mut().enumerate() {
-                let next_scope = format!("{scope}[{idx}]");
+                // Derive stable scope keys from object identity (listener `name` or route `parentRef`
+                // + `controllerName`) so reordering/inserting sibling entries does not reset `lastTransitionTime`.
+                let elem_id = item
+                    .as_object()
+                    .and_then(|obj| {
+                        if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
+                            return Some(format!("name={name}"));
+                        }
+                        if let Some(pref) = obj.get("parentRef").and_then(|v| v.as_object()) {
+                            let ns = pref.get("namespace").and_then(|v| v.as_str()).unwrap_or("");
+                            let name = pref.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                            let sec = pref
+                                .get("sectionName")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let port = pref
+                                .get("port")
+                                .and_then(|v| v.as_u64())
+                                .map(|p| p.to_string())
+                                .unwrap_or_default();
+                            let ctrl = obj
+                                .get("controllerName")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            return Some(format!("parent={ns}/{name}/{sec}:{port}@{ctrl}"));
+                        }
+                        None
+                    })
+                    .unwrap_or_else(|| idx.to_string());
+                let next_scope = format!("{scope}[{elem_id}]");
                 stamp_transition_times_inner(status_path, &next_scope, item, cache);
             }
         }
@@ -589,6 +738,14 @@ fn spawn_typed_watcher<T, FMap>(
     });
 }
 
+pub(crate) fn config_fingerprint(cfg: &crate::config::GatewayConfig) -> Option<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+    // Convert via `serde_json::Value` (BTreeMap keys) so HashMap fields serialize deterministically.
+    let val = serde_json::to_value(cfg).ok()?;
+    let bytes = serde_json::to_vec(&val).ok()?;
+    Some(Sha256::digest(&bytes).to_vec())
+}
+
 fn cert_fingerprint(certs: &[crate::tls::PemCertEntry]) -> Vec<u8> {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
@@ -605,4 +762,76 @@ fn cert_fingerprint(certs: &[crate::tls::PemCertEntry]) -> Vec<u8> {
         hasher.update(&c.key_pem);
     }
     hasher.finalize().to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::GatewayConfig;
+
+    #[test]
+    fn config_fingerprint_is_deterministic_across_hashmap_insertion_orders() {
+        let yaml = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - path: "/api"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:9000"]
+"#;
+        let mut cfg_a = GatewayConfig::from_yaml_str(yaml).unwrap();
+        let mut cfg_b = GatewayConfig::from_yaml_str(yaml).unwrap();
+        for i in 0..16 {
+            cfg_a.endpoints[0]
+                .request_headers
+                .insert(format!("X-Req-{i:02}"), format!("val-{i}"));
+            cfg_a.endpoints[0]
+                .response_headers
+                .insert(format!("X-Resp-{i:02}"), format!("val-{i}"));
+        }
+        for i in (0..16).rev() {
+            cfg_b.endpoints[0]
+                .request_headers
+                .insert(format!("X-Req-{i:02}"), format!("val-{i}"));
+            cfg_b.endpoints[0]
+                .response_headers
+                .insert(format!("X-Resp-{i:02}"), format!("val-{i}"));
+        }
+        let fp_a = config_fingerprint(&cfg_a).expect("fingerprint A");
+        let fp_b = config_fingerprint(&cfg_b).expect("fingerprint B");
+        assert_eq!(fp_a, fp_b);
+    }
+
+    #[test]
+    fn stamp_transition_times_distinguishes_parent_ref_ports() {
+        let mut cache = HashMap::new();
+        let mut body = serde_json::json!({
+            "status": {
+                "parents": [
+                    {
+                        "parentRef": { "namespace": "default", "name": "gw", "port": 80 },
+                        "controllerName": "axle.dev/gateway-controller",
+                        "conditions": [
+                            { "type": "Accepted", "status": "True", "lastTransitionTime": TRANSITION_TIME_PLACEHOLDER }
+                        ]
+                    },
+                    {
+                        "parentRef": { "namespace": "default", "name": "gw", "port": 443 },
+                        "controllerName": "axle.dev/gateway-controller",
+                        "conditions": [
+                            { "type": "Accepted", "status": "False", "lastTransitionTime": TRANSITION_TIME_PLACEHOLDER }
+                        ]
+                    }
+                ]
+            }
+        });
+        stamp_transition_times("/apis/gateway/httproutes/r/status", &mut body, &mut cache);
+        assert_eq!(
+            cache.len(),
+            2,
+            "distinct parentRef ports must not collide in transition_times cache"
+        );
+    }
 }
