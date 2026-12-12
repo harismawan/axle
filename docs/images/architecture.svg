@@ -1,17 +1,15 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 660" width="1200" height="660" role="img" aria-label="Axle Architecture Diagram">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 660" width="1200" height="660" shape-rendering="geometricPrecision" text-rendering="geometricPrecision" role="img" aria-label="Axle Architecture Diagram">
   <defs>
     <style>
       .font { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
       .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
-      .title { font-size: 15px; font-weight: 700; fill: #0f172a; }
-      .title-white { font-size: 15px; font-weight: 700; fill: #ffffff; }
-      .subtitle { font-size: 11.5px; font-weight: 500; fill: #475569; }
-      .subtitle-light { font-size: 11.5px; font-weight: 500; fill: #cbd5e1; }
-      .box-title { font-size: 13px; font-weight: 700; fill: #0f172a; }
-      .item { font-size: 11.5px; fill: #334155; }
-      .item-sm { font-size: 10.5px; fill: #475569; }
-      .badge { font-size: 10.5px; font-weight: 600; }
-      .label { font-size: 11px; font-weight: 600; fill: #475569; }
+      .title { font-size: 15.5px; font-weight: 700; fill: #0f172a; }
+      .title-white { font-size: 16px; font-weight: 700; fill: #ffffff; }
+      .subtitle-light { font-size: 12px; font-weight: 500; fill: #e2e8f0; }
+      .box-title { font-size: 13.5px; font-weight: 700; fill: #0f172a; }
+      .item { font-size: 12px; fill: #1e293b; }
+      .item-sm { font-size: 11px; fill: #334155; }
+      .badge { font-size: 11.5px; font-weight: 700; }
     </style>
 
     <linearGradient id="bg-grad" x1="0" y1="0" x2="0" y2="1">
@@ -30,12 +28,8 @@
       <stop offset="100%" stop-color="#ffffff"/>
     </linearGradient>
 
-    <filter id="shadow" x="-4%" y="-4%" width="108%" height="112%">
-      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0f172a" flood-opacity="0.07"/>
-    </filter>
-
     <marker id="arrow-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#64748b"/>
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#475569"/>
     </marker>
     <marker id="arrow-orange" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#ea580c"/>
@@ -49,224 +43,219 @@
   </defs>
 
   <!-- Outer Canvas -->
-  <rect x="2" y="2" width="1196" height="656" rx="16" fill="url(#bg-grad)" stroke="#e2e8f0" stroke-width="1.5"/>
+  <rect x="2" y="2" width="1196" height="656" rx="16" fill="url(#bg-grad)" stroke="#cbd5e1" stroke-width="1.5"/>
 
   <!-- Subtle Grid Dots -->
   <pattern id="dots" x="0" y="0" width="24" height="24" patternUnits="userSpaceOnUse">
-    <circle cx="2" cy="2" r="1" fill="#e2e8f0" opacity="0.6"/>
+    <circle cx="2" cy="2" r="1" fill="#cbd5e1" opacity="0.5"/>
   </pattern>
   <rect x="3" y="3" width="1194" height="654" rx="15" fill="url(#dots)"/>
 
   <!-- ==================== TOP: CONTROL PLANES ==================== -->
   <!-- Standalone YAML Control Plane -->
-  <g filter="url(#shadow)">
-    <rect x="260" y="24" width="295" height="92" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
-    <rect x="260" y="24" width="295" height="28" rx="12" fill="#eff6ff"/>
-    <rect x="260" y="40" width="295" height="12" fill="#eff6ff"/>
-    <line x1="260" y1="52" x2="555" y2="52" stroke="#bfdbfe" stroke-width="1"/>
-    <circle cx="278" cy="38" r="5" fill="#2563eb"/>
-    <text x="291" y="42" class="font box-title" fill="#1e3a8a">Declarative YAML Mode</text>
-    <text x="276" y="72" class="font item"><tspan class="mono" font-weight="600" fill="#0f172a">axle.yaml</tspan> + <tspan class="mono" fill="#2563eb">${ENV_VAR}</tspan> interpolation</text>
-    <text x="276" y="91" class="font item">Zero-downtime <tspan class="mono" font-weight="600" fill="#0f172a">SIGHUP</tspan> reload + TLS rotation</text>
-    <text x="276" y="108" class="font item-sm">Stateless single binary · optional -standalone build</text>
-  </g>
+  <rect x="262" y="27" width="295" height="92" rx="12" fill="#e2e8f0" opacity="0.65"/>
+  <rect x="260" y="24" width="295" height="92" rx="12" fill="#ffffff" stroke="#94a3b8" stroke-width="1.3"/>
+  <rect x="260" y="24" width="295" height="28" rx="12" fill="#eff6ff"/>
+  <rect x="260" y="40" width="295" height="12" fill="#eff6ff"/>
+  <line x1="260" y1="52" x2="555" y2="52" stroke="#bfdbfe" stroke-width="1.2"/>
+  <circle cx="278" cy="38" r="5" fill="#2563eb"/>
+  <text x="291" y="43" class="font box-title" fill="#1e3a8a">Declarative YAML Mode</text>
+  <text x="275" y="72" class="font item"><tspan class="mono" font-weight="700" fill="#0f172a">axle.yaml</tspan> + <tspan class="mono" font-weight="600" fill="#1d4ed8">${ENV_VAR}</tspan> interpolation</text>
+  <text x="275" y="91" class="font item">Zero-downtime <tspan class="mono" font-weight="700" fill="#0f172a">SIGHUP</tspan> reload + TLS rotation</text>
+  <text x="275" y="108" class="font item-sm">Stateless single binary · optional -standalone build</text>
 
   <!-- Embedded Kubernetes Controller -->
-  <g filter="url(#shadow)">
-    <rect x="580" y="24" width="335" height="92" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
-    <rect x="580" y="24" width="335" height="28" rx="12" fill="#eff6ff"/>
-    <rect x="580" y="40" width="335" height="12" fill="#eff6ff"/>
-    <line x1="580" y1="52" x2="915" y2="52" stroke="#bfdbfe" stroke-width="1"/>
-    <circle cx="598" cy="38" r="5" fill="#2563eb"/>
-    <text x="611" y="42" class="font box-title" fill="#1e3a8a">Embedded Kubernetes Controller (axle kube)</text>
-    <text x="596" y="72" class="font item"><tspan class="mono" font-weight="600" fill="#0f172a">Ingress</tspan> · <tspan class="mono" font-weight="600" fill="#0f172a">Gateway</tspan> · <tspan class="mono" font-weight="600" fill="#0f172a">HTTPRoute</tspan> · <tspan class="mono" font-weight="600" fill="#0f172a">GRPCRoute</tspan></text>
-    <text x="596" y="91" class="font item"><tspan class="mono" fill="#2563eb">EndpointSlice</tspan> Pod IP · <tspan class="mono" fill="#2563eb">Secret</tspan> SNI · <tspan class="mono" fill="#2563eb">ReferenceGrant</tspan></text>
-    <text x="596" y="108" class="font item-sm">Pure-Rust K8s client · Lease leader election for status writes</text>
-  </g>
+  <rect x="582" y="27" width="352" height="92" rx="12" fill="#e2e8f0" opacity="0.65"/>
+  <rect x="580" y="24" width="352" height="92" rx="12" fill="#ffffff" stroke="#94a3b8" stroke-width="1.3"/>
+  <rect x="580" y="24" width="352" height="28" rx="12" fill="#eff6ff"/>
+  <rect x="580" y="40" width="352" height="12" fill="#eff6ff"/>
+  <line x1="580" y1="52" x2="932" y2="52" stroke="#bfdbfe" stroke-width="1.2"/>
+  <circle cx="598" cy="38" r="5" fill="#2563eb"/>
+  <text x="611" y="43" class="font box-title" fill="#1e3a8a">Embedded Kubernetes Controller (axle kube)</text>
+  <text x="595" y="72" class="font item"><tspan class="mono" font-weight="700" fill="#0f172a">Ingress</tspan> · <tspan class="mono" font-weight="700" fill="#0f172a">Gateway</tspan> · <tspan class="mono" font-weight="700" fill="#0f172a">HTTPRoute</tspan> · <tspan class="mono" font-weight="700" fill="#0f172a">GRPCRoute</tspan></text>
+  <text x="595" y="91" class="font item"><tspan class="mono" font-weight="600" fill="#1d4ed8">EndpointSlice</tspan> Pod IP · <tspan class="mono" font-weight="600" fill="#1d4ed8">Secret</tspan> SNI · <tspan class="mono" font-weight="600" fill="#1d4ed8">ReferenceGrant</tspan></text>
+  <text x="595" y="108" class="font item-sm">Pure-Rust K8s client · Lease leader election for status writes</text>
 
   <!-- Arrows from Control Planes into Axle via ArcSwap -->
-  <path d="M 407 116 L 407 146 L 565 146 L 565 170" fill="none" stroke="#2563eb" stroke-width="2" marker-end="url(#arrow-blue)"/>
-  <path d="M 747 116 L 747 146 L 605 146 L 605 170" fill="none" stroke="#2563eb" stroke-width="2" marker-end="url(#arrow-blue)"/>
-  <rect x="444" y="133" width="282" height="24" rx="12" fill="#dbeafe" stroke="#93c5fd" stroke-width="1"/>
-  <text x="585" y="149" text-anchor="middle" class="font badge" fill="#1d4ed8">Pre-Compile → ArcSwap Atomic Hot-Swap</text>
+  <path d="M 407 116 L 407 145 L 565 145 L 565 170" fill="none" stroke="#2563eb" stroke-width="2.2" marker-end="url(#arrow-blue)"/>
+  <path d="M 747 116 L 747 145 L 605 145 L 605 170" fill="none" stroke="#2563eb" stroke-width="2.2" marker-end="url(#arrow-blue)"/>
+  <rect x="438" y="132" width="294" height="25" rx="12.5" fill="#dbeafe" stroke="#60a5fa" stroke-width="1.2"/>
+  <text x="585" y="149" text-anchor="middle" class="font badge" fill="#1e40af">Pre-Compile → ArcSwap Atomic Hot-Swap</text>
 
   <!-- ==================== LEFT: CLIENTS / INTERNET ==================== -->
-  <g filter="url(#shadow)">
-    <rect x="28" y="218" width="174" height="236" rx="14" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.3"/>
-    <rect x="28" y="218" width="174" height="36" rx="14" fill="#f1f5f9"/>
-    <rect x="28" y="240" width="174" height="14" fill="#f1f5f9"/>
-    <line x1="28" y1="254" x2="202" y2="254" stroke="#e2e8f0" stroke-width="1"/>
-    <text x="115" y="241" text-anchor="middle" class="font title">Clients / Internet</text>
+  <rect x="31" y="221" width="174" height="236" rx="14" fill="#e2e8f0" opacity="0.65"/>
+  <rect x="28" y="218" width="174" height="236" rx="14" fill="#ffffff" stroke="#94a3b8" stroke-width="1.4"/>
+  <rect x="28" y="218" width="174" height="36" rx="14" fill="#f1f5f9"/>
+  <rect x="28" y="240" width="174" height="14" fill="#f1f5f9"/>
+  <line x1="28" y1="254" x2="202" y2="254" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="115" y="242" text-anchor="middle" class="font title">Clients / Internet</text>
 
-    <rect x="42" y="268" width="146" height="34" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
-    <text x="115" y="284" text-anchor="middle" class="font badge" fill="#0f172a">HTTPS · HTTP/2</text>
-    <text x="115" y="297" text-anchor="middle" class="font item-sm">TLS 1.2/1.3 · ALPN · mTLS</text>
+  <rect x="40" y="266" width="150" height="36" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.1"/>
+  <text x="115" y="282" text-anchor="middle" class="font badge" fill="#0f172a">HTTPS · HTTP/2</text>
+  <text x="115" y="296" text-anchor="middle" class="font item-sm">TLS 1.2/1.3 · ALPN · mTLS</text>
 
-    <rect x="42" y="310" width="146" height="34" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
-    <text x="115" y="326" text-anchor="middle" class="font badge" fill="#0f172a">HTTP/1.1 · WebSocket</text>
-    <text x="115" y="339" text-anchor="middle" class="font item-sm">Keep-Alive · SSE · Upgrade</text>
+  <rect x="40" y="310" width="150" height="36" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.1"/>
+  <text x="115" y="326" text-anchor="middle" class="font badge" fill="#0f172a">HTTP/1.1 · WebSocket</text>
+  <text x="115" y="340" text-anchor="middle" class="font item-sm">Keep-Alive · SSE · Upgrade</text>
 
-    <rect x="42" y="352" width="146" height="34" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
-    <text x="115" y="368" text-anchor="middle" class="font badge" fill="#0f172a">gRPC (h2 / h2c)</text>
-    <text x="115" y="381" text-anchor="middle" class="font item-sm">Trailer Preservation</text>
+  <rect x="40" y="354" width="150" height="36" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.1"/>
+  <text x="115" y="370" text-anchor="middle" class="font badge" fill="#0f172a">gRPC (h2 / h2c)</text>
+  <text x="115" y="384" text-anchor="middle" class="font item-sm">Trailer Preservation</text>
 
-    <rect x="42" y="394" width="146" height="44" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
-    <text x="115" y="411" text-anchor="middle" class="font badge" fill="#0f172a">Cloud NLB / Edge</text>
-    <text x="115" y="426" text-anchor="middle" class="font item-sm">PROXY Protocol v1/v2</text>
-  </g>
+  <rect x="40" y="398" width="150" height="42" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.1"/>
+  <text x="115" y="415" text-anchor="middle" class="font badge" fill="#0f172a">Cloud NLB / Edge</text>
+  <text x="115" y="430" text-anchor="middle" class="font item-sm">PROXY Protocol v1/v2</text>
 
   <!-- Arrow Clients -> Axle -->
-  <line x1="202" y1="336" x2="252" y2="336" stroke="#ea580c" stroke-width="2.6" marker-end="url(#arrow-orange)"/>
+  <line x1="202" y1="336" x2="252" y2="336" stroke="#ea580c" stroke-width="2.8" marker-end="url(#arrow-orange)"/>
 
   <!-- ==================== CENTER: AXLE DATA PLANE ==================== -->
-  <g filter="url(#shadow)">
-    <rect x="260" y="176" width="655" height="320" rx="16" fill="url(#axle-card)" stroke="#f97316" stroke-width="2"/>
-    <!-- Header Bar -->
-    <rect x="260" y="176" width="655" height="46" rx="16" fill="url(#axle-hdr)"/>
-    <rect x="260" y="206" width="655" height="16" fill="url(#axle-hdr)"/>
-    <!-- Axle Wheel Emblem -->
-    <g transform="translate(288, 199)">
-      <circle cx="0" cy="0" r="11" fill="none" stroke="#fb923c" stroke-width="2.2"/>
-      <circle cx="0" cy="0" r="3.5" fill="#fb923c"/>
-      <line x1="0" y1="-11" x2="0" y2="-4" stroke="#fb923c" stroke-width="2"/>
-      <line x1="0" y1="4" x2="0" y2="11" stroke="#fb923c" stroke-width="2"/>
-      <line x1="-11" y1="0" x2="-4" y2="0" stroke="#fb923c" stroke-width="2"/>
-      <line x1="4" y1="0" x2="11" y2="0" stroke="#fb923c" stroke-width="2"/>
-    </g>
-    <text x="310" y="204" class="font title-white">AXLE DATA PLANE</text>
-    <text x="896" y="203" text-anchor="end" class="font subtitle-light">Rust · Tokio · Hyper 1.x · mimalloc</text>
-
-    <!-- Stage 1: Listeners & Router -->
-    <rect x="278" y="238" width="178" height="240" rx="11" fill="#ffffff" stroke="#fed7aa" stroke-width="1.3"/>
-    <rect x="278" y="238" width="178" height="28" rx="11" fill="#ffedd5"/>
-    <rect x="278" y="254" width="178" height="12" fill="#ffedd5"/>
-    <text x="367" y="256" text-anchor="middle" class="font box-title" fill="#9a3412">1. Edge &amp; Radix Router</text>
-
-    <text x="290" y="286" class="font badge" fill="#0f172a">TLS / SNI Termination</text>
-    <text x="290" y="301" class="font item-sm">• rustls + ring (multi-cert)</text>
-    <text x="290" y="315" class="font item-sm">• mTLS SAN/Subject + CRL</text>
-    <text x="290" y="329" class="font item-sm">• Dual HTTP + HTTPS redirect</text>
-
-    <line x1="290" y1="342" x2="444" y2="342" stroke="#f1f5f9" stroke-width="1.2"/>
-
-    <text x="290" y="361" class="font badge" fill="#0f172a">matchit Radix Tree</text>
-    <text x="290" y="376" class="font item-sm">• Exact / Template / Prefix</text>
-    <text x="290" y="390" class="font item-sm">• Host &amp; wildcard SNI match</text>
-    <text x="290" y="404" class="font item-sm">• Header &amp; query predicates</text>
-    <text x="290" y="418" class="font item-sm">• Zero-hop RequestRedirect</text>
-    <text x="290" y="432" class="font item-sm">• URL rewrite &amp; strip_prefix</text>
-
-    <rect x="290" y="446" width="154" height="22" rx="6" fill="#fff7ed" stroke="#fdba74"/>
-    <text x="367" y="461" text-anchor="middle" class="mono" font-size="10" fill="#c2410c">O(k) zero-alloc dispatch</text>
-
-    <!-- Arrow 1 -> 2 -->
-    <line x1="456" y1="358" x2="478" y2="358" stroke="#ea580c" stroke-width="2" marker-end="url(#arrow-orange)"/>
-
-    <!-- Stage 2: Middleware Pipeline -->
-    <rect x="486" y="238" width="190" height="240" rx="11" fill="#ffffff" stroke="#fed7aa" stroke-width="1.3"/>
-    <rect x="486" y="238" width="190" height="28" rx="11" fill="#ffedd5"/>
-    <rect x="486" y="254" width="190" height="12" fill="#ffedd5"/>
-    <text x="581" y="256" text-anchor="middle" class="font box-title" fill="#9a3412">2. Pre-Compiled Pipeline</text>
-
-    <rect x="498" y="276" width="166" height="36" rx="7" fill="#f8fafc" stroke="#e2e8f0"/>
-    <text x="508" y="291" class="font badge" fill="#0f172a">Auth &amp; Authorization</text>
-    <text x="508" y="305" class="font item-sm">JWT/JWKS · OAuth2 · API Key</text>
-
-    <rect x="498" y="319" width="166" height="36" rx="7" fill="#f8fafc" stroke="#e2e8f0"/>
-    <text x="508" y="334" class="font badge" fill="#0f172a">GCRA Rate Limiter</text>
-    <text x="508" y="348" class="font item-sm">Lock-free sharded · IP/Key/JWT</text>
-
-    <rect x="498" y="362" width="166" height="36" rx="7" fill="#f8fafc" stroke="#e2e8f0"/>
-    <text x="508" y="377" class="font badge" fill="#0f172a">L1 RAM Response Cache</text>
-    <text x="508" y="391" class="font item-sm">Zero-copy Bytes · Singleflight</text>
-
-    <rect x="498" y="405" width="166" height="36" rx="7" fill="#f8fafc" stroke="#e2e8f0"/>
-    <text x="508" y="420" class="font badge" fill="#0f172a">Compression &amp; Headers</text>
-    <text x="508" y="434" class="font item-sm">zlib-rs gzip · brotli · CORS</text>
-
-    <rect x="498" y="448" width="166" height="20" rx="6" fill="#f0fdf4" stroke="#86efac"/>
-    <text x="581" y="462" text-anchor="middle" class="font item-sm" fill="#166534">Short-circuit on L1 Cache HIT</text>
-
-    <!-- Arrow 2 -> 3 -->
-    <line x1="676" y1="358" x2="698" y2="358" stroke="#ea580c" stroke-width="2" marker-end="url(#arrow-orange)"/>
-
-    <!-- Stage 3: Execution & Resilience -->
-    <rect x="706" y="238" width="191" height="240" rx="11" fill="#ffffff" stroke="#fed7aa" stroke-width="1.3"/>
-    <rect x="706" y="238" width="191" height="28" rx="11" fill="#ffedd5"/>
-    <rect x="706" y="254" width="191" height="12" fill="#ffedd5"/>
-    <text x="801" y="256" text-anchor="middle" class="font box-title" fill="#9a3412">3. Proxy &amp; Resilience</text>
-
-    <rect x="718" y="276" width="167" height="58" rx="8" fill="#f0fdfa" stroke="#99f6e4"/>
-    <text x="728" y="293" class="font badge" fill="#115e59">Zero-Copy Passthrough</text>
-    <text x="728" y="308" class="font item-sm">• output_encoding: no-op</text>
-    <text x="728" y="322" class="font item-sm">• Streaming · gRPC · SSE · WS</text>
-
-    <rect x="718" y="342" width="167" height="58" rx="8" fill="#eff6ff" stroke="#bfdbfe"/>
-    <text x="728" y="359" class="font badge" fill="#1e40af">BFF JSON Aggregation</text>
-    <text x="728" y="374" class="font item-sm">• Parallel multi-backend fan-out</text>
-    <text x="728" y="388" class="font item-sm">• allow / deny / map / fallback</text>
-
-    <rect x="718" y="408" width="167" height="60" rx="8" fill="#f8fafc" stroke="#cbd5e1"/>
-    <text x="728" y="425" class="font badge" fill="#0f172a">Resilience &amp; LB</text>
-    <text x="728" y="440" class="font item-sm">• Smooth WRR / Least-Conn</text>
-    <text x="728" y="454" class="font item-sm">• Circuit Breaker · Retry · Mirror</text>
+  <rect x="264" y="180" width="655" height="320" rx="16" fill="#fed7aa" opacity="0.55"/>
+  <rect x="260" y="176" width="655" height="320" rx="16" fill="url(#axle-card)" stroke="#ea580c" stroke-width="2.2"/>
+  <!-- Header Bar -->
+  <rect x="260" y="176" width="655" height="46" rx="16" fill="url(#axle-hdr)"/>
+  <rect x="260" y="206" width="655" height="16" fill="url(#axle-hdr)"/>
+  <!-- Axle Wheel Emblem -->
+  <g transform="translate(288, 199)">
+    <circle cx="0" cy="0" r="11" fill="none" stroke="#fb923c" stroke-width="2.4"/>
+    <circle cx="0" cy="0" r="3.5" fill="#fb923c"/>
+    <line x1="0" y1="-11" x2="0" y2="-4" stroke="#fb923c" stroke-width="2.2"/>
+    <line x1="0" y1="4" x2="0" y2="11" stroke="#fb923c" stroke-width="2.2"/>
+    <line x1="-11" y1="0" x2="-4" y2="0" stroke="#fb923c" stroke-width="2.2"/>
+    <line x1="4" y1="0" x2="11" y2="0" stroke="#fb923c" stroke-width="2.2"/>
   </g>
+  <text x="310" y="205" class="font title-white">AXLE DATA PLANE</text>
+  <text x="896" y="204" text-anchor="end" class="font subtitle-light">Rust · Tokio · Hyper 1.x · mimalloc</text>
+
+  <!-- Stage 1: Listeners & Router -->
+  <rect x="278" y="238" width="178" height="240" rx="11" fill="#ffffff" stroke="#fdba74" stroke-width="1.4"/>
+  <rect x="278" y="238" width="178" height="28" rx="11" fill="#ffedd5"/>
+  <rect x="278" y="254" width="178" height="12" fill="#ffedd5"/>
+  <line x1="278" y1="266" x2="456" y2="266" stroke="#fed7aa" stroke-width="1"/>
+  <text x="367" y="257" text-anchor="middle" class="font box-title" fill="#9a3412">1. Edge &amp; Radix Router</text>
+
+  <text x="290" y="286" class="font badge" fill="#0f172a">TLS / SNI Termination</text>
+  <text x="290" y="302" class="font item-sm">• rustls + ring (multi-cert)</text>
+  <text x="290" y="316" class="font item-sm">• mTLS SAN/Subject + CRL</text>
+  <text x="290" y="330" class="font item-sm">• Dual HTTP + HTTPS redirect</text>
+
+  <line x1="290" y1="342" x2="444" y2="342" stroke="#e2e8f0" stroke-width="1.2"/>
+
+  <text x="290" y="361" class="font badge" fill="#0f172a">matchit Radix Tree</text>
+  <text x="290" y="377" class="font item-sm">• Exact / Template / Prefix</text>
+  <text x="290" y="391" class="font item-sm">• Host &amp; wildcard SNI match</text>
+  <text x="290" y="405" class="font item-sm">• Header &amp; query predicates</text>
+  <text x="290" y="419" class="font item-sm">• Zero-hop RequestRedirect</text>
+  <text x="290" y="433" class="font item-sm">• URL rewrite &amp; strip_prefix</text>
+
+  <rect x="288" y="446" width="158" height="22" rx="6" fill="#fff7ed" stroke="#fb923c" stroke-width="1.1"/>
+  <text x="367" y="461" text-anchor="middle" class="mono" font-size="10" font-weight="600" fill="#c2410c">O(k) zero-alloc dispatch</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="456" y1="358" x2="478" y2="358" stroke="#ea580c" stroke-width="2.2" marker-end="url(#arrow-orange)"/>
+
+  <!-- Stage 2: Middleware Pipeline -->
+  <rect x="486" y="238" width="190" height="240" rx="11" fill="#ffffff" stroke="#fdba74" stroke-width="1.4"/>
+  <rect x="486" y="238" width="190" height="28" rx="11" fill="#ffedd5"/>
+  <rect x="486" y="254" width="190" height="12" fill="#ffedd5"/>
+  <line x1="486" y1="266" x2="676" y2="266" stroke="#fed7aa" stroke-width="1"/>
+  <text x="581" y="257" text-anchor="middle" class="font box-title" fill="#9a3412">2. Pre-Compiled Pipeline</text>
+
+  <rect x="497" y="276" width="168" height="36" rx="7" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.1"/>
+  <text x="506" y="291" class="font badge" fill="#0f172a">Auth &amp; Authorization</text>
+  <text x="506" y="305" class="font item-sm">JWT/JWKS · OAuth2 · API Key</text>
+
+  <rect x="497" y="319" width="168" height="36" rx="7" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.1"/>
+  <text x="506" y="334" class="font badge" fill="#0f172a">GCRA Rate Limiter</text>
+  <text x="506" y="348" class="font item-sm">Lock-free sharded · IP/Key/JWT</text>
+
+  <rect x="497" y="362" width="168" height="36" rx="7" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.1"/>
+  <text x="506" y="377" class="font badge" fill="#0f172a">L1 RAM Response Cache</text>
+  <text x="506" y="391" class="font item-sm">Zero-copy Bytes · Singleflight</text>
+
+  <rect x="497" y="405" width="168" height="36" rx="7" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.1"/>
+  <text x="506" y="420" class="font badge" fill="#0f172a">Compression &amp; Headers</text>
+  <text x="506" y="434" class="font item-sm">zlib-rs gzip · brotli · CORS</text>
+
+  <rect x="497" y="447" width="168" height="22" rx="6" fill="#f0fdf4" stroke="#4ade80" stroke-width="1.1"/>
+  <text x="581" y="462" text-anchor="middle" class="font item-sm" font-weight="600" fill="#166534">Short-circuit on L1 Cache HIT</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="676" y1="358" x2="698" y2="358" stroke="#ea580c" stroke-width="2.2" marker-end="url(#arrow-orange)"/>
+
+  <!-- Stage 3: Execution & Resilience -->
+  <rect x="706" y="238" width="191" height="240" rx="11" fill="#ffffff" stroke="#fdba74" stroke-width="1.4"/>
+  <rect x="706" y="238" width="191" height="28" rx="11" fill="#ffedd5"/>
+  <rect x="706" y="254" width="191" height="12" fill="#ffedd5"/>
+  <line x1="706" y1="266" x2="897" y2="266" stroke="#fed7aa" stroke-width="1"/>
+  <text x="801" y="257" text-anchor="middle" class="font box-title" fill="#9a3412">3. Proxy &amp; Resilience</text>
+
+  <rect x="717" y="276" width="169" height="58" rx="8" fill="#f0fdfa" stroke="#5eead4" stroke-width="1.2"/>
+  <text x="727" y="293" class="font badge" fill="#115e59">Zero-Copy Passthrough</text>
+  <text x="727" y="309" class="font item-sm">• output_encoding: no-op</text>
+  <text x="727" y="323" class="font item-sm">• Streaming · gRPC · SSE · WS</text>
+
+  <rect x="717" y="342" width="169" height="58" rx="8" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.2"/>
+  <text x="727" y="359" class="font badge" fill="#1e40af">BFF JSON Aggregation</text>
+  <text x="727" y="375" class="font item-sm">• Parallel multi-backend fan-out</text>
+  <text x="727" y="389" class="font item-sm">• allow / deny / map / fallback</text>
+
+  <rect x="717" y="408" width="169" height="60" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="727" y="425" class="font badge" fill="#0f172a">Resilience &amp; LB</text>
+  <text x="727" y="441" class="font item-sm">• Smooth WRR / Least-Conn</text>
+  <text x="727" y="455" class="font item-sm">• Circuit Breaker · Retry · Mirror</text>
 
   <!-- ==================== RIGHT: UPSTREAMS / BACKENDS ==================== -->
-  <!-- Fanned arrows from Axle to Backends -->
-  <path d="M 915 280 C 942 280, 942 248, 976 248" fill="none" stroke="#64748b" stroke-width="2" marker-end="url(#arrow-slate)"/>
-  <path d="M 915 322 C 942 322, 942 308, 976 308" fill="none" stroke="#64748b" stroke-width="2" marker-end="url(#arrow-slate)"/>
-  <path d="M 915 366 C 942 366, 942 368, 976 368" fill="none" stroke="#64748b" stroke-width="2" marker-end="url(#arrow-slate)"/>
-  <path d="M 915 414 C 942 414, 942 428, 976 428" fill="none" stroke="#94a3b8" stroke-width="1.8" stroke-dasharray="5,4" marker-end="url(#arrow-slate)"/>
+  <path d="M 915 280 C 942 280, 942 248, 976 248" fill="none" stroke="#475569" stroke-width="2.2" marker-end="url(#arrow-slate)"/>
+  <path d="M 915 322 C 942 322, 942 308, 976 308" fill="none" stroke="#475569" stroke-width="2.2" marker-end="url(#arrow-slate)"/>
+  <path d="M 915 366 C 942 366, 942 368, 976 368" fill="none" stroke="#475569" stroke-width="2.2" marker-end="url(#arrow-slate)"/>
+  <path d="M 915 414 C 942 414, 942 428, 976 428" fill="none" stroke="#64748b" stroke-width="2" stroke-dasharray="5,4" marker-end="url(#arrow-slate)"/>
 
-  <g filter="url(#shadow)">
-    <rect x="984" y="218" width="188" height="248" rx="14" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.3"/>
-    <rect x="984" y="218" width="188" height="34" rx="14" fill="#f1f5f9"/>
-    <rect x="984" y="238" width="188" height="14" fill="#f1f5f9"/>
-    <line x1="984" y1="252" x2="1172" y2="252" stroke="#e2e8f0" stroke-width="1"/>
-    <text x="1078" y="240" text-anchor="middle" class="font title">Upstreams / Services</text>
+  <rect x="987" y="221" width="188" height="248" rx="14" fill="#e2e8f0" opacity="0.65"/>
+  <rect x="984" y="218" width="188" height="248" rx="14" fill="#ffffff" stroke="#94a3b8" stroke-width="1.4"/>
+  <rect x="984" y="218" width="188" height="34" rx="14" fill="#f1f5f9"/>
+  <rect x="984" y="238" width="188" height="14" fill="#f1f5f9"/>
+  <line x1="984" y1="252" x2="1172" y2="252" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="1078" y="241" text-anchor="middle" class="font title">Upstreams / Services</text>
 
-    <rect x="998" y="264" width="160" height="40" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
-    <text x="1078" y="281" text-anchor="middle" class="font badge" fill="#0f172a">REST / JSON APIs</text>
-    <text x="1078" y="296" text-anchor="middle" class="font item-sm">HTTP/1.1 &amp; H2 Pool</text>
+  <rect x="996" y="264" width="164" height="40" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.1"/>
+  <text x="1078" y="281" text-anchor="middle" class="font badge" fill="#0f172a">REST / JSON APIs</text>
+  <text x="1078" y="296" text-anchor="middle" class="font item-sm">HTTP/1.1 &amp; H2 Pool</text>
 
-    <rect x="998" y="312" width="160" height="40" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
-    <text x="1078" y="329" text-anchor="middle" class="font badge" fill="#0f172a">gRPC &amp; Realtime</text>
-    <text x="1078" y="344" text-anchor="middle" class="font item-sm">h2c · WebSocket · SSE</text>
+  <rect x="996" y="312" width="164" height="40" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.1"/>
+  <text x="1078" y="329" text-anchor="middle" class="font badge" fill="#0f172a">gRPC &amp; Realtime</text>
+  <text x="1078" y="344" text-anchor="middle" class="font item-sm">h2c · WebSocket · SSE</text>
 
-    <rect x="998" y="360" width="160" height="40" rx="8" fill="#eff6ff" stroke="#bfdbfe"/>
-    <text x="1078" y="377" text-anchor="middle" class="font badge" fill="#1e40af">Kubernetes Pods</text>
-    <text x="1078" y="392" text-anchor="middle" class="font item-sm">Direct Pod IP Routing</text>
+  <rect x="996" y="360" width="164" height="40" rx="8" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.2"/>
+  <text x="1078" y="377" text-anchor="middle" class="font badge" fill="#1e40af">Kubernetes Pods</text>
+  <text x="1078" y="392" text-anchor="middle" class="font item-sm">Direct Pod IP Routing</text>
 
-    <rect x="998" y="408" width="160" height="44" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-dasharray="4,3"/>
-    <text x="1078" y="426" text-anchor="middle" class="font badge" fill="#475569">Shadow / Canary</text>
-    <text x="1078" y="441" text-anchor="middle" class="font item-sm">Fractional RequestMirror</text>
-  </g>
+  <rect x="996" y="408" width="164" height="44" rx="8" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.1" stroke-dasharray="4,3"/>
+  <text x="1078" y="426" text-anchor="middle" class="font badge" fill="#334155">Shadow / Canary</text>
+  <text x="1078" y="441" text-anchor="middle" class="font item-sm">Fractional RequestMirror</text>
 
   <!-- ==================== BOTTOM: CLUSTER & OBSERVABILITY ==================== -->
   <!-- Optional Cluster Mode -->
-  <path d="M 432 496 L 432 544" fill="none" stroke="#7c3aed" stroke-width="1.8" stroke-dasharray="5,4" marker-start="url(#arrow-violet)" marker-end="url(#arrow-violet)"/>
-  <g filter="url(#shadow)">
-    <rect x="260" y="550" width="335" height="86" rx="12" fill="#ffffff" stroke="#ddd6fe" stroke-width="1.3"/>
-    <rect x="260" y="550" width="335" height="26" rx="12" fill="#f5f3ff"/>
-    <rect x="260" y="564" width="335" height="12" fill="#f5f3ff"/>
-    <line x1="260" y1="576" x2="595" y2="576" stroke="#ddd6fe" stroke-width="1"/>
-    <text x="276" y="568" class="font box-title" fill="#5b21b6">Optional Cluster Mode (Redis / Valkey)</text>
-    <text x="276" y="596" class="font item">• <tspan font-weight="600">exact</tspan> / <tspan font-weight="600">batched</tspan> distributed rate limits + L2 cache</text>
-    <text x="276" y="614" class="font item">• Cross-pod breaker &amp; host health · auto local fallback</text>
-    <text x="276" y="629" class="font item-sm">Zero overhead when disabled (default stateless mode)</text>
-  </g>
+  <path d="M 432 496 L 432 544" fill="none" stroke="#7c3aed" stroke-width="2" stroke-dasharray="5,4" marker-start="url(#arrow-violet)" marker-end="url(#arrow-violet)"/>
+  <rect x="262" y="553" width="335" height="86" rx="12" fill="#ede9fe" opacity="0.7"/>
+  <rect x="260" y="550" width="335" height="86" rx="12" fill="#ffffff" stroke="#a78bfa" stroke-width="1.3"/>
+  <rect x="260" y="550" width="335" height="26" rx="12" fill="#f5f3ff"/>
+  <rect x="260" y="564" width="335" height="12" fill="#f5f3ff"/>
+  <line x1="260" y1="576" x2="595" y2="576" stroke="#ddd6fe" stroke-width="1.2"/>
+  <text x="275" y="568" class="font box-title" fill="#5b21b6">Optional Cluster Mode (Redis / Valkey)</text>
+  <text x="275" y="596" class="font item">• <tspan font-weight="700">exact</tspan> / <tspan font-weight="700">batched</tspan> distributed rate limits + L2 cache</text>
+  <text x="275" y="614" class="font item">• Cross-pod breaker &amp; host health · auto local fallback</text>
+  <text x="275" y="629" class="font item-sm">Zero overhead when disabled (default stateless mode)</text>
 
   <!-- Observability & Admin -->
-  <path d="M 755 496 L 755 544" fill="none" stroke="#64748b" stroke-width="1.8" marker-end="url(#arrow-slate)"/>
-  <g filter="url(#shadow)">
-    <rect x="615" y="550" width="300" height="86" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.3"/>
-    <rect x="615" y="550" width="300" height="26" rx="12" fill="#f1f5f9"/>
-    <rect x="615" y="564" width="300" height="12" fill="#f1f5f9"/>
-    <line x1="615" y1="576" x2="915" y2="576" stroke="#e2e8f0" stroke-width="1"/>
-    <text x="631" y="568" class="font box-title" fill="#0f172a">Admin &amp; Observability</text>
-    <text x="631" y="596" class="font item">• <tspan class="mono">/__health</tspan> · <tspan class="mono">/__ready</tspan> · <tspan class="mono">/__metrics</tspan> (Prom)</text>
-    <text x="631" y="614" class="font item">• OTel OTLP (gRPC / HTTP) + <tspan class="mono">traceparent</tspan></text>
-    <text x="631" y="629" class="font item-sm">Dedicated admin_listen isolation · X-Request-Id</text>
-  </g>
+  <path d="M 755 496 L 755 544" fill="none" stroke="#475569" stroke-width="2" marker-end="url(#arrow-slate)"/>
+  <rect x="617" y="553" width="300" height="86" rx="12" fill="#e2e8f0" opacity="0.65"/>
+  <rect x="615" y="550" width="300" height="86" rx="12" fill="#ffffff" stroke="#94a3b8" stroke-width="1.3"/>
+  <rect x="615" y="550" width="300" height="26" rx="12" fill="#f1f5f9"/>
+  <rect x="615" y="564" width="300" height="12" fill="#f1f5f9"/>
+  <line x1="615" y1="576" x2="915" y2="576" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="630" y="568" class="font box-title" fill="#0f172a">Admin &amp; Observability</text>
+  <text x="630" y="596" class="font item">• <tspan class="mono" font-weight="600">/__health</tspan> · <tspan class="mono" font-weight="600">/__ready</tspan> · <tspan class="mono" font-weight="600">/__metrics</tspan> (Prom)</text>
+  <text x="630" y="614" class="font item">• OTel OTLP (gRPC / HTTP) + <tspan class="mono" font-weight="600">traceparent</tspan></text>
+  <text x="630" y="629" class="font item-sm">Dedicated admin_listen isolation · X-Request-Id</text>
 </svg>

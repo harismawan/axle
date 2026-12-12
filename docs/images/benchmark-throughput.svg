@@ -1,38 +1,34 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 740" width="1200" height="740" role="img" aria-label="Axle 6-Way Benchmark Throughput Comparison">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 740" width="1200" height="740" shape-rendering="geometricPrecision" text-rendering="geometricPrecision" role="img" aria-label="Axle 6-Way Benchmark Throughput Comparison">
   <defs>
     <style>
       .font { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
       .h1 { font-size: 19px; font-weight: 700; fill: #0f172a; }
       .sub { font-size: 12px; fill: #475569; }
-      .ptitle { font-size: 13px; font-weight: 700; fill: #0f172a; }
-      .lbl { font-size: 11.5px; fill: #334155; font-weight: 500; }
+      .ptitle { font-size: 13.5px; font-weight: 700; fill: #0f172a; }
+      .lbl { font-size: 11.5px; fill: #1e293b; font-weight: 500; }
       .lbl-bold { font-size: 11.5px; fill: #9a3412; font-weight: 700; }
-      .val { font-size: 11px; fill: #334155; font-weight: 600; }
-      .val-axle { font-size: 11px; fill: #c2410c; font-weight: 700; }
-      .foot { font-size: 11px; fill: #64748b; }
+      .val { font-size: 11.5px; fill: #1e293b; font-weight: 600; }
+      .val-axle { font-size: 11.5px; fill: #c2410c; font-weight: 700; }
+      .foot { font-size: 11px; fill: #475569; }
     </style>
-    <filter id="card-shadow" x="-3%" y="-3%" width="106%" height="110%">
-      <feDropShadow dx="0" dy="1.5" stdDeviation="2.5" flood-color="#0f172a" flood-opacity="0.06"/>
-    </filter>
   </defs>
-  <rect x="2" y="2" width="1196" height="736" rx="16" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"/>
+  <rect x="2" y="2" width="1196" height="736" rx="16" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
   <text x="34" y="38" class="font h1">Throughput Comparison — Axle vs NGINX, Kong, Traefik, KrakenD &amp; Tyk</text>
   <text x="34" y="58" class="font sub">Median requests/sec (higher is better) · 2 pinned CPU cores per gateway · oha -c 100 · 3 interleaved rounds · 100% HTTP 200</text>
   <rect x="34" y="74" width="12" height="12" rx="3" fill="#ea580c"/>
-  <text x="52" y="84.5" class="font" font-size="11.5" font-weight="700" fill="#1e293b">Axle 0.1.2</text>
+  <text x="52" y="84.5" class="font" font-size="11.5" font-weight="700" fill="#0f172a">Axle 0.1.2</text>
   <rect x="160" y="74" width="12" height="12" rx="3" fill="#334155"/>
-  <text x="178" y="84.5" class="font" font-size="11.5" font-weight="500" fill="#1e293b">NGINX 1.31</text>
+  <text x="178" y="84.5" class="font" font-size="11.5" font-weight="500" fill="#0f172a">NGINX 1.31</text>
   <rect x="286" y="74" width="12" height="12" rx="3" fill="#059669"/>
-  <text x="304" y="84.5" class="font" font-size="11.5" font-weight="500" fill="#1e293b">Kong 3.9</text>
+  <text x="304" y="84.5" class="font" font-size="11.5" font-weight="500" fill="#0f172a">Kong 3.9</text>
   <rect x="412" y="74" width="12" height="12" rx="3" fill="#0284c7"/>
-  <text x="430" y="84.5" class="font" font-size="11.5" font-weight="500" fill="#1e293b">Traefik 3.8</text>
+  <text x="430" y="84.5" class="font" font-size="11.5" font-weight="500" fill="#0f172a">Traefik 3.8</text>
   <rect x="538" y="74" width="12" height="12" rx="3" fill="#6366f1"/>
-  <text x="556" y="84.5" class="font" font-size="11.5" font-weight="500" fill="#1e293b">KrakenD 2.13</text>
+  <text x="556" y="84.5" class="font" font-size="11.5" font-weight="500" fill="#0f172a">KrakenD 2.13</text>
   <rect x="676" y="74" width="12" height="12" rx="3" fill="#e11d48"/>
-  <text x="694" y="84.5" class="font" font-size="11.5" font-weight="500" fill="#1e293b">Tyk 5.8</text>
-  <g filter="url(#card-shadow)">
-    <rect x="34" y="104" width="552" height="186" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.2"/>
-  </g>
+  <text x="694" y="84.5" class="font" font-size="11.5" font-weight="500" fill="#0f172a">Tyk 5.8</text>
+  <rect x="36" y="107" width="552" height="186" rx="12" fill="#e2e8f0" opacity="0.6"/>
+  <rect x="34" y="104" width="552" height="186" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
   <text x="50" y="128" class="font ptitle">HTTP/1.1 Passthrough (2-UP LB)</text>
   <line x1="234.5" y1="138" x2="234.5" y2="276" stroke="#f1f5f9" stroke-width="1"/>
   <line x1="321.0" y1="138" x2="321.0" y2="276" stroke="#f1f5f9" stroke-width="1"/>
@@ -42,23 +38,22 @@
   <rect x="148" y="142" width="220.5" height="15" rx="4" fill="#ea580c" opacity="1.0"/>
   <text x="375.5" y="154" class="font val-axle">102.7k req/s</text>
   <text x="138" y="176" text-anchor="end" class="font lbl">NGINX 1.31</text>
-  <rect x="148" y="164" width="346.0" height="15" rx="4" fill="#334155" opacity="0.88"/>
+  <rect x="148" y="164" width="346.0" height="15" rx="4" fill="#334155" opacity="0.90"/>
   <text x="501.0" y="176" class="font val">161.2k req/s</text>
   <text x="138" y="198" text-anchor="end" class="font lbl">Kong 3.9</text>
-  <rect x="148" y="186" width="137.0" height="15" rx="4" fill="#059669" opacity="0.88"/>
+  <rect x="148" y="186" width="137.0" height="15" rx="4" fill="#059669" opacity="0.90"/>
   <text x="292.0" y="198" class="font val">63.8k req/s</text>
   <text x="138" y="220" text-anchor="end" class="font lbl">Traefik 3.8</text>
-  <rect x="148" y="208" width="102.0" height="15" rx="4" fill="#0284c7" opacity="0.88"/>
+  <rect x="148" y="208" width="102.0" height="15" rx="4" fill="#0284c7" opacity="0.90"/>
   <text x="257.0" y="220" class="font val">47.6k req/s</text>
   <text x="138" y="242" text-anchor="end" class="font lbl">KrakenD 2.13</text>
-  <rect x="148" y="230" width="69.8" height="15" rx="4" fill="#6366f1" opacity="0.88"/>
+  <rect x="148" y="230" width="69.8" height="15" rx="4" fill="#6366f1" opacity="0.90"/>
   <text x="224.8" y="242" class="font val">32.6k req/s</text>
   <text x="138" y="264" text-anchor="end" class="font lbl">Tyk 5.8</text>
-  <rect x="148" y="252" width="43.3" height="15" rx="4" fill="#e11d48" opacity="0.88"/>
+  <rect x="148" y="252" width="43.3" height="15" rx="4" fill="#e11d48" opacity="0.90"/>
   <text x="198.3" y="264" class="font val">20.2k req/s</text>
-  <g filter="url(#card-shadow)">
-    <rect x="614" y="104" width="552" height="186" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.2"/>
-  </g>
+  <rect x="616" y="107" width="552" height="186" rx="12" fill="#e2e8f0" opacity="0.6"/>
+  <rect x="614" y="104" width="552" height="186" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
   <text x="630" y="128" class="font ptitle">TLS + HTTP/2 Passthrough</text>
   <line x1="814.5" y1="138" x2="814.5" y2="276" stroke="#f1f5f9" stroke-width="1"/>
   <line x1="901.0" y1="138" x2="901.0" y2="276" stroke="#f1f5f9" stroke-width="1"/>
@@ -68,23 +63,22 @@
   <rect x="728" y="142" width="346.0" height="15" rx="4" fill="#ea580c" opacity="1.0"/>
   <text x="1081.0" y="154" class="font val-axle">74.4k req/s</text>
   <text x="718" y="176" text-anchor="end" class="font lbl">NGINX 1.31</text>
-  <rect x="728" y="164" width="277.5" height="15" rx="4" fill="#334155" opacity="0.88"/>
+  <rect x="728" y="164" width="277.5" height="15" rx="4" fill="#334155" opacity="0.90"/>
   <text x="1012.5" y="176" class="font val">59.7k req/s</text>
   <text x="718" y="198" text-anchor="end" class="font lbl">Kong 3.9</text>
-  <rect x="728" y="186" width="211.2" height="15" rx="4" fill="#059669" opacity="0.88"/>
+  <rect x="728" y="186" width="211.2" height="15" rx="4" fill="#059669" opacity="0.90"/>
   <text x="946.2" y="198" class="font val">45.4k req/s</text>
   <text x="718" y="220" text-anchor="end" class="font lbl">Traefik 3.8</text>
-  <rect x="728" y="208" width="129.5" height="15" rx="4" fill="#0284c7" opacity="0.88"/>
+  <rect x="728" y="208" width="129.5" height="15" rx="4" fill="#0284c7" opacity="0.90"/>
   <text x="864.5" y="220" class="font val">27.9k req/s</text>
   <text x="718" y="242" text-anchor="end" class="font lbl">KrakenD 2.13</text>
-  <rect x="728" y="230" width="101.4" height="15" rx="4" fill="#6366f1" opacity="0.88"/>
+  <rect x="728" y="230" width="101.4" height="15" rx="4" fill="#6366f1" opacity="0.90"/>
   <text x="836.4" y="242" class="font val">21.8k req/s</text>
   <text x="718" y="264" text-anchor="end" class="font lbl">Tyk 5.8</text>
-  <rect x="728" y="252" width="61.9" height="15" rx="4" fill="#e11d48" opacity="0.88"/>
+  <rect x="728" y="252" width="61.9" height="15" rx="4" fill="#e11d48" opacity="0.90"/>
   <text x="796.9" y="264" class="font val">13.3k req/s</text>
-  <g filter="url(#card-shadow)">
-    <rect x="34" y="308" width="552" height="186" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.2"/>
-  </g>
+  <rect x="36" y="311" width="552" height="186" rx="12" fill="#e2e8f0" opacity="0.6"/>
+  <rect x="34" y="308" width="552" height="186" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
   <text x="50" y="332" class="font ptitle">Per-IP / Local Rate Limit</text>
   <line x1="234.5" y1="342" x2="234.5" y2="480" stroke="#f1f5f9" stroke-width="1"/>
   <line x1="321.0" y1="342" x2="321.0" y2="480" stroke="#f1f5f9" stroke-width="1"/>
@@ -94,23 +88,22 @@
   <rect x="148" y="346" width="217.2" height="15" rx="4" fill="#ea580c" opacity="1.0"/>
   <text x="372.2" y="358" class="font val-axle">106.6k req/s</text>
   <text x="138" y="380" text-anchor="end" class="font lbl">NGINX 1.31</text>
-  <rect x="148" y="368" width="346.0" height="15" rx="4" fill="#334155" opacity="0.88"/>
+  <rect x="148" y="368" width="346.0" height="15" rx="4" fill="#334155" opacity="0.90"/>
   <text x="501.0" y="380" class="font val">169.8k req/s</text>
   <text x="138" y="402" text-anchor="end" class="font lbl">Kong 3.9</text>
-  <rect x="148" y="390" width="56.0" height="15" rx="4" fill="#059669" opacity="0.88"/>
+  <rect x="148" y="390" width="56.0" height="15" rx="4" fill="#059669" opacity="0.90"/>
   <text x="211.0" y="402" class="font val">27.5k req/s</text>
   <text x="138" y="424" text-anchor="end" class="font lbl">Traefik 3.8</text>
-  <rect x="148" y="412" width="93.1" height="15" rx="4" fill="#0284c7" opacity="0.88"/>
+  <rect x="148" y="412" width="93.1" height="15" rx="4" fill="#0284c7" opacity="0.90"/>
   <text x="248.1" y="424" class="font val">45.7k req/s</text>
   <text x="138" y="446" text-anchor="end" class="font lbl">KrakenD 2.13</text>
-  <rect x="148" y="434" width="65.5" height="15" rx="4" fill="#6366f1" opacity="0.88"/>
+  <rect x="148" y="434" width="65.5" height="15" rx="4" fill="#6366f1" opacity="0.90"/>
   <text x="220.5" y="446" class="font val">32.1k req/s</text>
   <text x="138" y="468" text-anchor="end" class="font lbl">Tyk 5.8</text>
-  <rect x="148" y="456" width="36.8" height="15" rx="4" fill="#e11d48" opacity="0.88"/>
+  <rect x="148" y="456" width="36.8" height="15" rx="4" fill="#e11d48" opacity="0.90"/>
   <text x="191.8" y="468" class="font val">18.0k req/s</text>
-  <g filter="url(#card-shadow)">
-    <rect x="614" y="308" width="552" height="186" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.2"/>
-  </g>
+  <rect x="616" y="311" width="552" height="186" rx="12" fill="#e2e8f0" opacity="0.6"/>
+  <rect x="614" y="308" width="552" height="186" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
   <text x="630" y="332" class="font ptitle">Response Cache Hit</text>
   <line x1="814.5" y1="342" x2="814.5" y2="480" stroke="#f1f5f9" stroke-width="1"/>
   <line x1="901.0" y1="342" x2="901.0" y2="480" stroke="#f1f5f9" stroke-width="1"/>
@@ -120,17 +113,16 @@
   <rect x="728" y="364" width="346.0" height="18" rx="4" fill="#ea580c" opacity="1.0"/>
   <text x="1081.0" y="379" class="font val-axle">267.1k req/s</text>
   <text x="718" y="405" text-anchor="end" class="font lbl">NGINX 1.31</text>
-  <rect x="728" y="390" width="147.5" height="18" rx="4" fill="#334155" opacity="0.88"/>
+  <rect x="728" y="390" width="147.5" height="18" rx="4" fill="#334155" opacity="0.90"/>
   <text x="882.5" y="405" class="font val">113.9k req/s</text>
   <text x="718" y="431" text-anchor="end" class="font lbl">Kong 3.9</text>
-  <rect x="728" y="416" width="79.8" height="18" rx="4" fill="#059669" opacity="0.88"/>
+  <rect x="728" y="416" width="79.8" height="18" rx="4" fill="#059669" opacity="0.90"/>
   <text x="814.8" y="431" class="font val">61.6k req/s</text>
   <text x="718" y="457" text-anchor="end" class="font lbl">Tyk 5.8</text>
-  <rect x="728" y="442" width="48.4" height="18" rx="4" fill="#e11d48" opacity="0.88"/>
+  <rect x="728" y="442" width="48.4" height="18" rx="4" fill="#e11d48" opacity="0.90"/>
   <text x="783.4" y="457" class="font val">37.3k req/s</text>
-  <g filter="url(#card-shadow)">
-    <rect x="34" y="512" width="552" height="186" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.2"/>
-  </g>
+  <rect x="36" y="515" width="552" height="186" rx="12" fill="#e2e8f0" opacity="0.6"/>
+  <rect x="34" y="512" width="552" height="186" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
   <text x="50" y="536" class="font ptitle">JWT HS256 Auth + Passthrough</text>
   <line x1="234.5" y1="546" x2="234.5" y2="684" stroke="#f1f5f9" stroke-width="1"/>
   <line x1="321.0" y1="546" x2="321.0" y2="684" stroke="#f1f5f9" stroke-width="1"/>
@@ -140,17 +132,16 @@
   <rect x="148" y="568" width="346.0" height="18" rx="4" fill="#ea580c" opacity="1.0"/>
   <text x="501.0" y="583" class="font val-axle">94.2k req/s</text>
   <text x="138" y="609" text-anchor="end" class="font lbl">Kong 3.9</text>
-  <rect x="148" y="594" width="122.7" height="18" rx="4" fill="#059669" opacity="0.88"/>
+  <rect x="148" y="594" width="122.7" height="18" rx="4" fill="#059669" opacity="0.90"/>
   <text x="277.7" y="609" class="font val">33.4k req/s</text>
   <text x="138" y="635" text-anchor="end" class="font lbl">KrakenD 2.13</text>
-  <rect x="148" y="620" width="68.8" height="18" rx="4" fill="#6366f1" opacity="0.88"/>
+  <rect x="148" y="620" width="68.8" height="18" rx="4" fill="#6366f1" opacity="0.90"/>
   <text x="223.8" y="635" class="font val">18.7k req/s</text>
   <text x="138" y="661" text-anchor="end" class="font lbl">Tyk 5.8</text>
-  <rect x="148" y="646" width="47.4" height="18" rx="4" fill="#e11d48" opacity="0.88"/>
+  <rect x="148" y="646" width="47.4" height="18" rx="4" fill="#e11d48" opacity="0.90"/>
   <text x="202.4" y="661" class="font val">12.9k req/s</text>
-  <g filter="url(#card-shadow)">
-    <rect x="614" y="512" width="552" height="186" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.2"/>
-  </g>
+  <rect x="616" y="515" width="552" height="186" rx="12" fill="#e2e8f0" opacity="0.6"/>
+  <rect x="614" y="512" width="552" height="186" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
   <text x="630" y="536" class="font ptitle">High-Route Table (500 routes)</text>
   <line x1="814.5" y1="546" x2="814.5" y2="684" stroke="#f1f5f9" stroke-width="1"/>
   <line x1="901.0" y1="546" x2="901.0" y2="684" stroke="#f1f5f9" stroke-width="1"/>
@@ -160,19 +151,19 @@
   <rect x="728" y="550" width="210.7" height="15" rx="4" fill="#ea580c" opacity="1.0"/>
   <text x="945.7" y="562" class="font val-axle">106.0k req/s</text>
   <text x="718" y="584" text-anchor="end" class="font lbl">NGINX 1.31</text>
-  <rect x="728" y="572" width="346.0" height="15" rx="4" fill="#334155" opacity="0.88"/>
+  <rect x="728" y="572" width="346.0" height="15" rx="4" fill="#334155" opacity="0.90"/>
   <text x="1081.0" y="584" class="font val">174.1k req/s</text>
   <text x="718" y="606" text-anchor="end" class="font lbl">Kong 3.9</text>
-  <rect x="728" y="594" width="156.8" height="15" rx="4" fill="#059669" opacity="0.88"/>
+  <rect x="728" y="594" width="156.8" height="15" rx="4" fill="#059669" opacity="0.90"/>
   <text x="891.8" y="606" class="font val">78.9k req/s</text>
   <text x="718" y="628" text-anchor="end" class="font lbl">Traefik 3.8</text>
-  <rect x="728" y="616" width="69.0" height="15" rx="4" fill="#0284c7" opacity="0.88"/>
+  <rect x="728" y="616" width="69.0" height="15" rx="4" fill="#0284c7" opacity="0.90"/>
   <text x="804.0" y="628" class="font val">34.7k req/s</text>
   <text x="718" y="650" text-anchor="end" class="font lbl">KrakenD 2.13</text>
-  <rect x="728" y="638" width="65.4" height="15" rx="4" fill="#6366f1" opacity="0.88"/>
+  <rect x="728" y="638" width="65.4" height="15" rx="4" fill="#6366f1" opacity="0.90"/>
   <text x="800.4" y="650" class="font val">32.9k req/s</text>
   <text x="718" y="672" text-anchor="end" class="font lbl">Tyk 5.8</text>
-  <rect x="728" y="660" width="32.6" height="15" rx="4" fill="#e11d48" opacity="0.88"/>
+  <rect x="728" y="660" width="32.6" height="15" rx="4" fill="#e11d48" opacity="0.90"/>
   <text x="767.6" y="672" class="font val">16.4k req/s</text>
   <text x="34" y="724" class="font foot">Intel Core i5-13400 (proxy cores 0–1, upstreams cores 2–3, oha cores 4–7) · Kong DB-less · Tyk with local Redis on core 3 · Reproduce: scripts/bench_compare.sh</text>
 </svg>

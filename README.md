@@ -14,6 +14,12 @@ High-performance, stateless API Gateway and embedded Kubernetes Ingress & Gatewa
 
 Axle compiles declarative YAML (`axle.yaml`) or live Kubernetes resources (`axle kube`) into an immutable routing, middleware, and SNI TLS snapshot swapped atomically via `ArcSwap` — keeping the hot data plane lock-free and zero-copy for streaming passthrough (`no-op`), while supporting concurrent multi-backend BFF aggregation (`json`) and optional Redis/Valkey cluster state.
 
+## Performance
+
+![Throughput Comparison — Axle vs NGINX, Kong, Traefik, KrakenD & Tyk](./docs/images/benchmark-throughput.svg)
+
+See [PERFORMANCE.md](./PERFORMANCE.md) for the full 6-way benchmark tables (throughput, p99 latency, JSON transform, 2-backend parallel fan-out, CPU time per request, RSS memory, cluster-mode overhead) and reproduction steps via [`scripts/bench_compare.sh`](./scripts/bench_compare.sh).
+
 ## Design Principles
 
 - **Stateless by default**: Run from a single declarative YAML file (`axle.yaml`, with `${ENV_VAR:-default}` interpolation and zero-downtime `SIGHUP` hot-reload via `ArcSwap`), or run natively inside Kubernetes (`axle kube`) watching `Ingress` and Gateway API resources directly with zero external CRDs/controllers required. Opt-in Redis/Valkey-backed `cluster` mode is available when multiple replicas need shared state, with zero overhead when disabled.
@@ -160,27 +166,6 @@ Axle's standalone YAML mode is configured with a single file. [USAGE.md](./USAGE
 | [`cluster`](./USAGE.md#14-cluster) | Optional Redis-backed cluster mode that shares state across replicas |
 
 Values support `${ENV_VAR:-default}` interpolation ([details](./USAGE.md#2-environment-variable-interpolation)).
-
-## Performance
-
-![Throughput Comparison — Axle vs NGINX, Kong, Traefik, KrakenD & Tyk](./docs/images/benchmark-throughput.svg)
-
-Pinned 2-core comparison (`oha -c 100`, 3 interleaved rounds, 100% HTTP 200; median **req/s** with **p99 ms** in parentheses):
-
-| Scenario | Axle 0.1.2 | NGINX 1.31 | Kong 3.9 | Traefik 3.8 | KrakenD 2.13 | Tyk 5.8 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| HTTP/1.1 Passthrough (2-UP LB) | 102,743 *(1.66)* | **161,247** *(0.99)* | 63,826 *(3.21)* | 47,551 *(7.94)* | 32,551 *(8.03)* | 20,160 *(14.89)* |
-| Gzip Compression (~4 KiB) | **62,577** *(2.31)* | 37,716 *(3.41)* | 46,530 *(4.28)* | 33,989 *(9.33)* | *EE only* | *N/A* |
-| TLS + HTTP/2 Passthrough | **74,417** *(2.19)* | 59,681 *(2.57)* | 45,422 *(5.73)* | 27,858 *(10.58)* | 21,812 *(10.31)* | 13,309 *(17.77)* |
-| Per-IP / Local Rate Limit | 106,590 *(1.38)* | **169,779** *(0.90)* | 27,475 *(15.64)* | 45,671 *(8.52)* | 32,129 *(8.31)* | 18,037 *(15.52)* |
-| Response Cache Hit | **267,092** *(0.63)* | 113,863 *(1.22)* | 61,629 *(5.29)* | *N/A* | *N/A* | 37,324 *(8.16)* |
-| JSON Transform (single backend) | **92,274** *(1.60)* | *N/A* | *N/A* | *N/A* | 41,228 *(7.65)* | *N/A* |
-| 2-Backend Parallel Fan-Out | **57,807** *(2.75)* | *N/A* | *N/A* | *N/A* | 21,035 *(11.19)* | *N/A* |
-| JWT HS256 Auth + Passthrough | **94,213** *(1.57)* | *N/A* | 33,397 *(8.61)* | *N/A* | 18,733 *(12.40)* | 12,895 *(21.10)* |
-| High-Route Table (500 routes) | 106,018 *(1.50)* | **174,104** *(0.86)* | 78,877 *(2.62)* | 34,730 *(9.24)* | 32,887 *(8.16)* | 16,403 *(18.42)* |
-| **Memory RSS (500 routes)** | **36.5 MiB** | 43.0 MiB | 348.6 MiB | 157.1 MiB | 87.4 MiB | 127.1 MiB |
-
-See [PERFORMANCE.md](./PERFORMANCE.md) for full methodology, CPU time per request (`µs/req`), cluster-mode overhead, and reproduction steps.
 
 ## Tests & Local Benchmark
 
