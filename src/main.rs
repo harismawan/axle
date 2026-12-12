@@ -50,6 +50,11 @@ Options:
   --proxy-protocol                      Enable HAProxy PROXY protocol v1/v2 on public listeners
   --trusted-proxies <CIDR,...>          Comma-separated trusted proxy IPs/CIDRs
   --proxy-protocol-trusted-proxies <..> Separate L4 PROXY protocol trusted IPs/CIDRs
+  --default-timeout <DURATION>          Default upstream request timeout (e.g. 60s, 5m) [default: 3s]
+  --connect-timeout <DURATION>          Upstream TCP connect timeout (defaults to --default-timeout)
+  --max-body-bytes <SIZE>               Default max request body size, binary units (e.g. 10m, 50Mi, 10g) [default: 4Mi]
+  --idle-timeout <DURATION>             Keep-alive and WebSocket tunnel idle timeout (e.g. 1h) [default: 60s]
+  --write-timeout <DURATION>            Slow-reader response write stall timeout (e.g. 60s) [default: 60s]
   --controller-name <NAME>              GatewayClass controllerName [default: axle.io/gateway-controller]
   --ingress-class <NAME>                IngressClass name [default: axle]
   --namespace <NS>                      Watch only a single Kubernetes namespace (default: all)
@@ -87,6 +92,11 @@ struct KubeCliArgs {
     proxy_protocol: bool,
     trusted_proxies: Vec<String>,
     proxy_protocol_trusted_proxies: Vec<String>,
+    default_timeout: Option<std::time::Duration>,
+    connect_timeout: Option<std::time::Duration>,
+    max_body_bytes: Option<usize>,
+    idle_timeout: Option<std::time::Duration>,
+    write_timeout: Option<std::time::Duration>,
     controller_name: String,
     ingress_class: String,
     namespace: Option<String>,
@@ -175,6 +185,25 @@ fn parse_config_flag(
 }
 
 #[cfg(feature = "k8s")]
+fn parse_positive_kube_duration(flag: &str, raw: &str) -> Result<std::time::Duration, i32> {
+    match axle::config::duration::parse_duration(raw) {
+        Ok(d) if !d.is_zero() && d <= axle::config::duration::MAX_SAFE_DURATION => Ok(d),
+        Ok(d) if d.is_zero() => {
+            eprintln!("error: {flag} must be greater than 0");
+            Err(2)
+        }
+        Ok(_) => {
+            eprintln!("error: {flag} '{raw}' exceeds maximum supported duration (365d)");
+            Err(2)
+        }
+        Err(msg) => {
+            eprintln!("error: invalid {flag} '{raw}': {msg}");
+            Err(2)
+        }
+    }
+}
+
+#[cfg(feature = "k8s")]
 fn parse_kube_flags(mut args: impl Iterator<Item = OsString>) -> Result<KubeCliArgs, i32> {
     let mut mode = axle::k8s::KubeMode::Auto;
     let mut listen = "0.0.0.0:8080".to_string();
@@ -186,6 +215,11 @@ fn parse_kube_flags(mut args: impl Iterator<Item = OsString>) -> Result<KubeCliA
     let mut proxy_protocol = false;
     let mut trusted_proxies = Vec::new();
     let mut proxy_protocol_trusted_proxies = Vec::new();
+    let mut default_timeout = None;
+    let mut connect_timeout = None;
+    let mut max_body_bytes = None;
+    let mut idle_timeout = None;
+    let mut write_timeout = None;
     let mut controller_name = "axle.io/gateway-controller".to_string();
     let mut ingress_class = "axle".to_string();
     let mut namespace = None;
@@ -294,6 +328,36 @@ fn parse_kube_flags(mut args: impl Iterator<Item = OsString>) -> Result<KubeCliA
                         .map(|x| x.trim().to_string())
                         .filter(|x| !x.is_empty()),
                 );
+            }
+            "--default-timeout" => {
+                let v = next_val("--default-timeout")?;
+                default_timeout = Some(parse_positive_kube_duration("--default-timeout", &v)?);
+            }
+            "--connect-timeout" => {
+                let v = next_val("--connect-timeout")?;
+                connect_timeout = Some(parse_positive_kube_duration("--connect-timeout", &v)?);
+            }
+            "--max-body-bytes" => {
+                let v = next_val("--max-body-bytes")?;
+                match axle::config::size::parse_byte_size(&v) {
+                    Ok(0) => {
+                        eprintln!("error: --max-body-bytes must be greater than 0");
+                        return Err(2);
+                    }
+                    Ok(sz) => max_body_bytes = Some(sz),
+                    Err(msg) => {
+                        eprintln!("error: invalid --max-body-bytes '{v}': {msg}");
+                        return Err(2);
+                    }
+                }
+            }
+            "--idle-timeout" => {
+                let v = next_val("--idle-timeout")?;
+                idle_timeout = Some(parse_positive_kube_duration("--idle-timeout", &v)?);
+            }
+            "--write-timeout" => {
+                let v = next_val("--write-timeout")?;
+                write_timeout = Some(parse_positive_kube_duration("--write-timeout", &v)?);
             }
             "--controller-name" => controller_name = next_val("--controller-name")?,
             "--ingress-class" => ingress_class = next_val("--ingress-class")?,
@@ -424,6 +488,11 @@ fn parse_kube_flags(mut args: impl Iterator<Item = OsString>) -> Result<KubeCliA
         proxy_protocol,
         trusted_proxies,
         proxy_protocol_trusted_proxies,
+        default_timeout,
+        connect_timeout,
+        max_body_bytes,
+        idle_timeout,
+        write_timeout,
         controller_name,
         ingress_class,
         namespace,
@@ -707,6 +776,21 @@ async fn main() -> ExitCode {
             ctrl_cfg.server.proxy_protocol = cli.proxy_protocol;
             ctrl_cfg.server.trusted_proxies = cli.trusted_proxies;
             ctrl_cfg.server.proxy_protocol_trusted_proxies = cli.proxy_protocol_trusted_proxies;
+            if let Some(d) = cli.default_timeout {
+                ctrl_cfg.server.timeout = d;
+            }
+            if let Some(d) = cli.connect_timeout {
+                ctrl_cfg.server.connect_timeout = Some(d);
+            }
+            if let Some(sz) = cli.max_body_bytes {
+                ctrl_cfg.server.max_body_bytes = sz;
+            }
+            if let Some(d) = cli.idle_timeout {
+                ctrl_cfg.server.idle_timeout = d;
+            }
+            if let Some(d) = cli.write_timeout {
+                ctrl_cfg.server.write_timeout = d;
+            }
             if cli.https_redirect {
                 ctrl_cfg.enable_https_redirect(cli.https_redirect_port);
             }
@@ -727,6 +811,11 @@ async fn main() -> ExitCode {
                 mode = ?ctrl_cfg.mode,
                 listen = %ctrl_cfg.server.listen,
                 http_listen = ?ctrl_cfg.server.http_listen,
+                default_timeout = ?ctrl_cfg.server.timeout,
+                connect_timeout = ?ctrl_cfg.server.connect_timeout,
+                max_body_bytes = ctrl_cfg.server.max_body_bytes,
+                idle_timeout = ?ctrl_cfg.server.idle_timeout,
+                write_timeout = ?ctrl_cfg.server.write_timeout,
                 controller_name = %ctrl_cfg.controller_name,
                 ingress_class = %ctrl_cfg.ingress_class,
                 "starting Axle Kubernetes controller"
@@ -809,6 +898,11 @@ mod tests {
             "--https-redirect-port=8443",
             "--proxy-protocol",
             "--proxy-protocol-trusted-proxies=10.0.0.0/8",
+            "--default-timeout=60s",
+            "--connect-timeout=5s",
+            "--max-body-bytes=50Mi",
+            "--idle-timeout=1h",
+            "--write-timeout=120s",
             "--controller-name=axle.io/custom",
             "--namespace=prod",
             "--publish-address=203.0.113.10",
@@ -825,12 +919,72 @@ mod tests {
                 assert_eq!(k.https_redirect_port, Some(8443));
                 assert!(k.proxy_protocol);
                 assert_eq!(k.proxy_protocol_trusted_proxies, vec!["10.0.0.0/8"]);
+                assert_eq!(k.default_timeout, Some(std::time::Duration::from_secs(60)));
+                assert_eq!(k.connect_timeout, Some(std::time::Duration::from_secs(5)));
+                assert_eq!(k.max_body_bytes, Some(50 * 1024 * 1024));
+                assert_eq!(k.idle_timeout, Some(std::time::Duration::from_secs(3600)));
+                assert_eq!(k.write_timeout, Some(std::time::Duration::from_secs(120)));
                 assert_eq!(k.controller_name, "axle.io/custom");
                 assert_eq!(k.namespace.as_deref(), Some("prod"));
                 assert_eq!(k.publish_address.as_deref(), Some("203.0.113.10"));
                 assert!(!k.leader_election);
             }
             other => panic!("expected Kube, got {other:?}"),
+        }
+        // Space-separated form & human-readable suffixes for timeouts and body limits
+        match parse_cli_from(os(&[
+            "kube",
+            "--default-timeout",
+            "5m",
+            "--connect-timeout",
+            "10s",
+            "--max-body-bytes",
+            "2g",
+            "--idle-timeout",
+            "30m",
+            "--write-timeout",
+            "90s",
+        ]))
+        .expect("valid space-separated flags")
+        {
+            Commands::Kube(k) => {
+                assert_eq!(k.default_timeout, Some(std::time::Duration::from_secs(300)));
+                assert_eq!(k.connect_timeout, Some(std::time::Duration::from_secs(10)));
+                assert_eq!(k.max_body_bytes, Some(2 * 1024 * 1024 * 1024));
+                assert_eq!(k.idle_timeout, Some(std::time::Duration::from_secs(1800)));
+                assert_eq!(k.write_timeout, Some(std::time::Duration::from_secs(90)));
+            }
+            other => panic!("expected Kube, got {other:?}"),
+        }
+        #[cfg(target_pointer_width = "64")]
+        assert!(matches!(
+            parse_cli_from(os(&["kube", "--max-body-bytes=10g"])),
+            Ok(Commands::Kube(k)) if k.max_body_bytes == Some(10 * 1024 * 1024 * 1024)
+        ));
+        // Zero, invalid, and oversized timeout / byte-size flags must fail
+        for bad_args in [
+            &["kube", "--default-timeout=0s"][..],
+            &["kube", "--default-timeout=abc"][..],
+            &["kube", "--default-timeout=400d"][..],
+            &["kube", "--default-timeout=999999999999y"][..],
+            &["kube", "--connect-timeout=0s"][..],
+            &["kube", "--connect-timeout=400d"][..],
+            &["kube", "--max-body-bytes=0"][..],
+            &["kube", "--max-body-bytes=0m"][..],
+            &["kube", "--max-body-bytes=-10m"][..],
+            &["kube", "--max-body-bytes=10x"][..],
+            &["kube", "--idle-timeout=0s"][..],
+            &["kube", "--idle-timeout=400d"][..],
+            &["kube", "--idle-timeout=bad"][..],
+            &["kube", "--write-timeout=0s"][..],
+            &["kube", "--write-timeout=400d"][..],
+            &["kube", "--write-timeout=5"][..],
+        ] {
+            assert_eq!(
+                parse_cli_from(os(bad_args)),
+                Err(2),
+                "expected failure for {bad_args:?}"
+            );
         }
         // --https-redirect without --http-listen must fail
         assert_eq!(parse_cli_from(os(&["kube", "--https-redirect"])), Err(2));

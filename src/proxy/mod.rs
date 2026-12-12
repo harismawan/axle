@@ -642,7 +642,7 @@ pub(crate) fn retry_delay_within_deadline(
         Some(Duration::ZERO)
     } else {
         let delay = jittered_retry_delay(retry_backoff, next_attempt);
-        if now + delay >= endpoint_deadline {
+        if delay >= endpoint_deadline.saturating_duration_since(now) {
             None
         } else {
             Some(delay)
@@ -1699,7 +1699,9 @@ async fn enforce_pre_auth_rate_limit(
             Some(d) => d,
             None => {
                 if let Some((slot, timeout)) = deadline_slot {
-                    slot.get_or_insert_with(|| tokio::time::Instant::now() + timeout);
+                    slot.get_or_insert_with(|| {
+                        upstream::deadline_after(tokio::time::Instant::now(), timeout)
+                    });
                 }
                 Box::pin(c.check_exact_pre_auth(client_ip, headers)).await
             }
@@ -2050,8 +2052,9 @@ async fn dispatch_request<'a>(
                 .and_then(|rl| rl.local().claim_path());
             let (hdrs, rl_claim_identity) = if auth.has_async_io() || rl_claim_path.is_some() {
                 let dl = auth.has_async_io().then(|| {
-                    *endpoint_deadline
-                        .get_or_insert_with(|| tokio::time::Instant::now() + endpoint.timeout)
+                    *endpoint_deadline.get_or_insert_with(|| {
+                        upstream::deadline_after(tokio::time::Instant::now(), endpoint.timeout)
+                    })
                 });
                 match Box::pin(authenticate_out_of_line(
                     auth,
@@ -2107,7 +2110,10 @@ async fn dispatch_request<'a>(
                             Some(d) => d,
                             None => {
                                 endpoint_deadline.get_or_insert_with(|| {
-                                    tokio::time::Instant::now() + endpoint.timeout
+                                    upstream::deadline_after(
+                                        tokio::time::Instant::now(),
+                                        endpoint.timeout,
+                                    )
                                 });
                                 Box::pin(c.check_exact_identity(key)).await
                             }
@@ -2234,8 +2240,9 @@ async fn dispatch_request<'a>(
                 return (resp, matched_ep);
             }
             initial_miss_or_stale => {
-                let dl = *endpoint_deadline
-                    .get_or_insert_with(|| tokio::time::Instant::now() + endpoint.timeout);
+                let dl = *endpoint_deadline.get_or_insert_with(|| {
+                    upstream::deadline_after(tokio::time::Instant::now(), endpoint.timeout)
+                });
                 match Box::pin(resolve_cache_miss_or_stale(
                     state,
                     endpoint,
@@ -2281,14 +2288,14 @@ async fn dispatch_request<'a>(
             .headers
             .get(CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<usize>().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
     } else {
         None
     };
 
     // Always enforce fast pre-flight 413 BEFORE deciding whether to buffer for mirroring
     if let Some(cl) = parsed_content_length {
-        if cl > max_body {
+        if cl > max_body as u64 {
             return (
                 error_json(
                     StatusCode::PAYLOAD_TOO_LARGE,
@@ -2299,8 +2306,8 @@ async fn dispatch_request<'a>(
         }
     }
 
-    let endpoint_deadline =
-        endpoint_deadline.unwrap_or_else(|| tokio::time::Instant::now() + endpoint.timeout);
+    let endpoint_deadline = endpoint_deadline
+        .unwrap_or_else(|| upstream::deadline_after(tokio::time::Instant::now(), endpoint.timeout));
 
     // Never pre-buffer streaming gRPC requests without Content-Length (prevents bidi stream deadlock)
     // or request bodies larger than MAX_MIRROR_BODY_BYTES (prevents mirror RAM amplification).
@@ -2310,7 +2317,7 @@ async fn dispatch_request<'a>(
             && parsed_content_length.is_none()
             && is_grpc_content_type(&parts.headers);
         let mirror_body_too_large =
-            parsed_content_length.is_some_and(|cl| cl > MAX_MIRROR_BODY_BYTES);
+            parsed_content_length.is_some_and(|cl| cl > MAX_MIRROR_BODY_BYTES as u64);
         if client_upgrade.is_none()
             && !is_unbounded_grpc_stream
             && !mirror_body_too_large
@@ -2424,7 +2431,8 @@ async fn dispatch_request<'a>(
         },
     }
 
-    let outer_safety_deadline = endpoint_deadline + Duration::from_millis(50);
+    let outer_safety_deadline =
+        upstream::deadline_after(endpoint_deadline, Duration::from_millis(50));
     let exec_result = tokio::time::timeout_at(outer_safety_deadline, async {
         match prepared_body {
             PreparedReqBody::Passthrough(req_body) => {
@@ -2855,8 +2863,9 @@ fn spawn_swr_background_refresh(
             return;
         }
 
-        let refresh_deadline = tokio::time::Instant::now() + endpoint.timeout;
-        let outer_deadline = refresh_deadline + Duration::from_millis(50);
+        let refresh_deadline =
+            upstream::deadline_after(tokio::time::Instant::now(), endpoint.timeout);
+        let outer_deadline = upstream::deadline_after(refresh_deadline, Duration::from_millis(50));
         let max_body = endpoint.max_body_bytes;
         let param_refs: SmallVec<[(&str, &str); 4]> = params
             .iter()

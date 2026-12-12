@@ -242,10 +242,36 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                 }
             }
 
-            let ep_timeout = ann
-                .get("axle.io/timeout")
-                .and_then(|v| crate::config::duration::parse_duration(v.trim()).ok())
-                .filter(|d| !d.is_zero());
+            let ep_timeout = parse_kube_timeout_value(
+                ann.get("axle.io/timeout").map(String::as_str),
+                "Ingress",
+                ns,
+                name,
+                "axle.io/timeout",
+            );
+            let ep_max_body_bytes = match ann.get("axle.io/max-body-bytes") {
+                Some(raw) => match crate::config::size::parse_byte_size(raw) {
+                    Ok(sz) if sz > 0 => Some(sz),
+                    Ok(_) => {
+                        warn!(
+                            ingress = %format!("{ns}/{name}"),
+                            value = %raw,
+                            "ignoring axle.io/max-body-bytes annotation (must be > 0); using controller default"
+                        );
+                        None
+                    }
+                    Err(reason) => {
+                        warn!(
+                            ingress = %format!("{ns}/{name}"),
+                            value = %raw,
+                            reason = %reason,
+                            "ignoring invalid axle.io/max-body-bytes annotation; using controller default"
+                        );
+                        None
+                    }
+                },
+                None => None,
+            };
             let ep_rate_limit = parse_ingress_rate_limit(ann);
             let ep_cors = parse_ingress_cors(ann);
 
@@ -321,6 +347,7 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                         path_type,
                         method: "ANY".to_string(),
                         timeout: ep_timeout,
+                        max_body_bytes: ep_max_body_bytes,
                         cors: ep_cors.clone(),
                         output_encoding: OutputEncoding::NoOp,
                         input_headers: Some(vec!["*".to_string()]),
@@ -601,18 +628,22 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                         }
                     };
 
-                    let ep_timeout = rule
-                        .timeouts
-                        .as_ref()
-                        .and_then(|t| t.request.as_deref())
-                        .and_then(|s| crate::config::duration::parse_duration(s.trim()).ok())
-                        .filter(|d| !d.is_zero());
-                    let backend_timeout = rule
-                        .timeouts
-                        .as_ref()
-                        .and_then(|t| t.backend_request.as_deref())
-                        .and_then(|s| crate::config::duration::parse_duration(s.trim()).ok())
-                        .filter(|d| !d.is_zero());
+                    let ep_timeout = parse_kube_timeout_value(
+                        rule.timeouts.as_ref().and_then(|t| t.request.as_deref()),
+                        "HTTPRoute",
+                        route_ns,
+                        route_name,
+                        "timeouts.request",
+                    );
+                    let backend_timeout = parse_kube_timeout_value(
+                        rule.timeouts
+                            .as_ref()
+                            .and_then(|t| t.backend_request.as_deref()),
+                        "HTTPRoute",
+                        route_ns,
+                        route_name,
+                        "timeouts.backendRequest",
+                    );
 
                     let Some((resolved_backend, static_status, resolved_mirror)) =
                         resolve_rule_backends_and_mirror(
@@ -2612,6 +2643,47 @@ fn lcm_capped(a: u64, b: u64, cap: u64) -> u64 {
     (a / g).saturating_mul(b).clamp(1, cap)
 }
 
+fn parse_kube_timeout_value(
+    raw: Option<&str>,
+    kind: &str,
+    ns: &str,
+    name: &str,
+    field: &str,
+) -> Option<Duration> {
+    let raw = raw?;
+    match crate::config::duration::parse_duration(raw.trim()) {
+        Ok(d) if !d.is_zero() && d <= crate::config::duration::MAX_SAFE_DURATION => Some(d),
+        Ok(d) if d.is_zero() => {
+            warn!(
+                resource = %format!("{kind}/{ns}/{name}"),
+                field,
+                value = %raw,
+                "ignoring zero timeout (must be > 0); using controller default"
+            );
+            None
+        }
+        Ok(_) => {
+            warn!(
+                resource = %format!("{kind}/{ns}/{name}"),
+                field,
+                value = %raw,
+                "ignoring timeout exceeding maximum safe duration (365d); using controller default"
+            );
+            None
+        }
+        Err(reason) => {
+            warn!(
+                resource = %format!("{kind}/{ns}/{name}"),
+                field,
+                value = %raw,
+                reason = %reason,
+                "ignoring invalid timeout; using controller default"
+            );
+            None
+        }
+    }
+}
+
 fn parse_ingress_rate_limit(ann: &BTreeMap<String, String>) -> Option<RateLimitConfig> {
     let rps: f64 = ann
         .get("axle.io/rate-limit-rps")?
@@ -3072,5 +3144,180 @@ mod tests {
                             .any(|c| c["type"] == "Accepted" && c["status"] == "False")
                     })
         }));
+    }
+
+    #[test]
+    fn ingress_max_body_bytes_annotation_and_server_defaults() {
+        let mut snap = KubeSnapshot::default();
+        snap.services.insert(
+            ResourceKey::new("app", "svc"),
+            Service {
+                metadata: ObjectMeta {
+                    name: Some("svc".into()),
+                    namespace: Some("app".into()),
+                    ..Default::default()
+                },
+                spec: Some(ServiceSpec {
+                    cluster_ip: Some("10.96.0.10".into()),
+                    ports: vec![ServicePort {
+                        name: Some("http".into()),
+                        port: 80,
+                        target_port: Some(IntOrString::Int(8080)),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+            },
+        );
+        let mut slice_labels = BTreeMap::new();
+        slice_labels.insert("kubernetes.io/service-name".into(), "svc".into());
+        snap.endpoint_slices.insert(
+            ResourceKey::new("app", "svc-slice"),
+            EndpointSlice {
+                metadata: ObjectMeta {
+                    name: Some("svc-slice".into()),
+                    namespace: Some("app".into()),
+                    labels: slice_labels,
+                    ..Default::default()
+                },
+                address_type: "IPv4".into(),
+                endpoints: vec![EndpointSliceEndpoint {
+                    addresses: vec!["10.244.0.10".into()],
+                    conditions: Some(EndpointConditions {
+                        ready: Some(true),
+                        serving: Some(true),
+                        terminating: Some(false),
+                    }),
+                }],
+                ports: vec![EndpointSlicePort {
+                    name: Some("http".into()),
+                    port: Some(8080),
+                    protocol: Some("TCP".into()),
+                    app_protocol: None,
+                }],
+            },
+        );
+
+        let make_ing = |name: &str, host: &str, max_body: Option<&str>, timeout: Option<&str>| {
+            let mut annotations = BTreeMap::new();
+            if let Some(v) = max_body {
+                annotations.insert("axle.io/max-body-bytes".to_string(), v.to_string());
+            }
+            if let Some(t) = timeout {
+                annotations.insert("axle.io/timeout".to_string(), t.to_string());
+            }
+            Ingress {
+                metadata: ObjectMeta {
+                    name: Some(name.into()),
+                    namespace: Some("app".into()),
+                    annotations,
+                    ..Default::default()
+                },
+                spec: Some(IngressSpec {
+                    ingress_class_name: Some("axle".into()),
+                    rules: vec![IngressRule {
+                        host: Some(host.into()),
+                        http: Some(HttpIngressRuleValue {
+                            paths: vec![HttpIngressPath {
+                                path: Some("/".into()),
+                                path_type: "Prefix".into(),
+                                backend: IngressBackend {
+                                    service: Some(IngressServiceBackend {
+                                        name: "svc".into(),
+                                        port: Some(ServiceBackendPort {
+                                            number: Some(80),
+                                            name: None,
+                                        }),
+                                    }),
+                                },
+                            }],
+                        }),
+                    }],
+                    ..Default::default()
+                }),
+            }
+        };
+
+        snap.ingresses.insert(
+            ResourceKey::new("app", "a-large"),
+            make_ing("a-large", "photos.example.com", Some("512m"), Some("5m")),
+        );
+        snap.ingresses.insert(
+            ResourceKey::new("app", "b-zero"),
+            make_ing("b-zero", "zero.example.com", Some("0"), Some("0s")),
+        );
+        snap.ingresses.insert(
+            ResourceKey::new("app", "c-bad"),
+            make_ing(
+                "c-bad",
+                "bad.example.com",
+                Some("not-a-size"),
+                Some("1000y"),
+            ),
+        );
+
+        let mut ctrl = KubeControllerConfig {
+            mode: KubeMode::Ingress,
+            ..Default::default()
+        };
+        ctrl.server.timeout = Duration::from_secs(60);
+        ctrl.server.connect_timeout = Some(Duration::from_secs(5));
+        ctrl.server.max_body_bytes = 10 * 1024 * 1024;
+        ctrl.server.idle_timeout = Duration::from_secs(3600);
+        ctrl.server.write_timeout = Duration::from_secs(120);
+
+        let out = translate_snapshot(&snap, &ctrl);
+        assert_eq!(out.config.server.timeout, Duration::from_secs(60));
+        assert_eq!(
+            out.config.server.connect_timeout,
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(out.config.server.max_body_bytes, 10 * 1024 * 1024);
+        assert_eq!(out.config.server.idle_timeout, Duration::from_secs(3600));
+        assert_eq!(out.config.server.write_timeout, Duration::from_secs(120));
+
+        assert_eq!(out.config.endpoints.len(), 3);
+        let by_host = |h: &str| {
+            out.config
+                .endpoints
+                .iter()
+                .find(|ep| ep.hosts.iter().any(|eh| eh == h))
+                .expect("endpoint must exist")
+        };
+        assert_eq!(
+            by_host("photos.example.com").max_body_bytes,
+            Some(512 * 1024 * 1024)
+        );
+        assert_eq!(
+            by_host("photos.example.com").timeout,
+            Some(Duration::from_secs(300))
+        );
+        assert_eq!(by_host("zero.example.com").max_body_bytes, None);
+        assert_eq!(by_host("zero.example.com").timeout, None);
+        assert_eq!(by_host("bad.example.com").max_body_bytes, None);
+        assert_eq!(by_host("bad.example.com").timeout, None);
+
+        // Must compile cleanly into a valid GatewayState (invalid annotations must never fail reload)
+        let state = crate::proxy::GatewayState::from_config(&out.config)
+            .expect("translated config must compile");
+        assert_eq!(state.config.endpoints.len(), 3);
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            let mut snap64 = KubeSnapshot {
+                services: snap.services,
+                endpoint_slices: snap.endpoint_slices,
+                ..Default::default()
+            };
+            snap64.ingresses.insert(
+                ResourceKey::new("app", "huge"),
+                make_ing("huge", "huge.example.com", Some("10g"), None),
+            );
+            let out64 = translate_snapshot(&snap64, &ctrl);
+            assert_eq!(
+                out64.config.endpoints[0].max_body_bytes,
+                Some(10 * 1024 * 1024 * 1024)
+            );
+        }
     }
 }
