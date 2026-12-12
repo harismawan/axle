@@ -11,6 +11,11 @@ const SECS_PER_WEEK: u64 = 604_800;
 const SECS_PER_MONTH: u64 = 2_630_016;
 const SECS_PER_YEAR: u64 = 31_557_600;
 
+/// Maximum cross-platform safe timeout/idle duration (365 days).
+/// Prevents `Instant::now() + dur` overflow panics on platforms with narrower monotonic clocks
+/// (e.g. 32-bit Linux, macOS, FreeBSD, Windows) and keeps `as_millis()` well within `u64`.
+pub const MAX_SAFE_DURATION: Duration = Duration::from_secs(365 * SECS_PER_DAY);
+
 /// Parse a human-readable duration string (e.g. `"50ms"`, `"3s"`, `"1m 30s"`, `"12h"`).
 pub fn parse_duration(input: &str) -> Result<Duration, String> {
     let mut s = input.trim();

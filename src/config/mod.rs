@@ -1,5 +1,6 @@
 pub mod compiled;
 pub mod duration;
+pub mod size;
 pub mod validate;
 
 use duration as duration_serde;

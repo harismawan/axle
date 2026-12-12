@@ -192,6 +192,16 @@ pub(crate) fn acquire_backend_permit<'a>(
     }
 }
 
+/// Compute a deadline from `base + dur` without ever panicking on `Instant` overflow.
+#[inline]
+pub(crate) fn deadline_after(base: tokio::time::Instant, dur: Duration) -> tokio::time::Instant {
+    let bounded = dur.min(crate::config::duration::MAX_SAFE_DURATION);
+    base.checked_add(bounded).unwrap_or_else(|| {
+        base.checked_add(Duration::from_secs(86_400))
+            .unwrap_or(base)
+    })
+}
+
 /// Compute the per-attempt deadline bounded by `endpoint_deadline`, returning `None` if already expired.
 #[inline]
 pub(crate) fn compute_attempt_deadline(
@@ -204,7 +214,7 @@ pub(crate) fn compute_attempt_deadline(
         if attempt_start >= endpoint_deadline {
             return None;
         }
-        Some((attempt_start + backend_timeout).min(endpoint_deadline))
+        Some(deadline_after(attempt_start, backend_timeout).min(endpoint_deadline))
     } else {
         Some(endpoint_deadline)
     }

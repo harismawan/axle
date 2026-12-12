@@ -1682,3 +1682,332 @@ async fn k8s_gateway_fase3_header_query_matching_request_mirror_and_grpcroute() 
     let _ = stop_tx.send(true);
     let _ = srv_tx.send(());
 }
+
+#[tokio::test]
+async fn k8s_controller_enforces_custom_server_limits_and_max_body_annotation() {
+    // Echo backend that reads request body and optionally delays response headers via `/slow`
+    let pod_addr = spawn_pod(|req: Request<Incoming>| async move {
+        let path = req.uri().path().to_string();
+        if path == "/slow" {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        let body = req.into_body().collect().await.unwrap().to_bytes();
+        Response::builder()
+            .status(StatusCode::OK)
+            .body(Full::new(Bytes::from(format!("len={}", body.len()))))
+            .unwrap()
+    })
+    .await;
+
+    let api = MockKubeApi::new();
+    api.set_list(
+        "/api/v1/services",
+        vec![json!({
+            "metadata": { "name": "upload-svc", "namespace": "app" },
+            "spec": { "ports": [{ "name": "http", "port": 80, "targetPort": pod_addr.port() }] }
+        })],
+        "1",
+    );
+    api.set_list(
+        "/apis/discovery.k8s.io/v1/endpointslices",
+        vec![json!({
+            "metadata": {
+                "name": "upload-svc-1",
+                "namespace": "app",
+                "labels": { "kubernetes.io/service-name": "upload-svc" }
+            },
+            "addressType": "IPv4",
+            "endpoints": [{ "addresses": ["127.0.0.1"], "conditions": { "ready": true } }],
+            "ports": [{ "name": "http", "port": pod_addr.port() }]
+        })],
+        "1",
+    );
+    api.set_list("/api/v1/secrets", vec![], "1");
+    api.set_list(
+        "/apis/networking.k8s.io/v1/ingressclasses",
+        vec![json!({
+            "metadata": { "name": "axle" },
+            "spec": { "controller": "axle.io/ingress-controller" }
+        })],
+        "1",
+    );
+    api.set_list(
+        "/apis/networking.k8s.io/v1/ingresses",
+        vec![
+            // 1. Default Ingress: inherits controller server.max_body_bytes (256B) and server.timeout (2s)
+            json!({
+                "metadata": { "name": "default-limits", "namespace": "app" },
+                "spec": {
+                    "ingressClassName": "axle",
+                    "rules": [{
+                        "host": "default.example.com",
+                        "http": { "paths": [{
+                            "path": "/",
+                            "pathType": "Prefix",
+                            "backend": { "service": { "name": "upload-svc", "port": { "number": 80 } } }
+                        }] }
+                    }]
+                }
+            }),
+            // 2. Large-upload Ingress: overrides max_body_bytes to 2k
+            json!({
+                "metadata": {
+                    "name": "large-upload",
+                    "namespace": "app",
+                    "annotations": { "axle.io/max-body-bytes": "2k" }
+                },
+                "spec": {
+                    "ingressClassName": "axle",
+                    "rules": [{
+                        "host": "upload.example.com",
+                        "http": { "paths": [{
+                            "path": "/",
+                            "pathType": "Prefix",
+                            "backend": { "service": { "name": "upload-svc", "port": { "number": 80 } } }
+                        }] }
+                    }]
+                }
+            }),
+            // 3. Tight-timeout Ingress: overrides controller server.timeout (2s) down to 50ms
+            json!({
+                "metadata": {
+                    "name": "tight-timeout",
+                    "namespace": "app",
+                    "annotations": { "axle.io/timeout": "50ms" }
+                },
+                "spec": {
+                    "ingressClassName": "axle",
+                    "rules": [{
+                        "host": "tight.example.com",
+                        "http": { "paths": [{
+                            "path": "/",
+                            "pathType": "Prefix",
+                            "backend": { "service": { "name": "upload-svc", "port": { "number": 80 } } }
+                        }] }
+                    }]
+                }
+            }),
+        ],
+        "1",
+    );
+
+    let api_url = Arc::clone(&api).start().await;
+    let kube_client = test_kube_client(api_url);
+
+    let mut cfg = KubeControllerConfig {
+        mode: KubeMode::Ingress,
+        leader_election: false,
+        reconcile_debounce: Duration::from_millis(20),
+        ..Default::default()
+    };
+    cfg.server.timeout = Duration::from_secs(2);
+    cfg.server.connect_timeout = Some(Duration::from_secs(1));
+    cfg.server.max_body_bytes = 256;
+    cfg.server.idle_timeout = Duration::from_secs(120);
+    cfg.server.write_timeout = Duration::from_secs(90);
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let handles = spawn_kube_reconciler(kube_client, cfg, stop_rx);
+    let (gw_addr, srv_tx) = spawn_http_gw_listener(&handles.state_holder).await;
+
+    let client = reqwest::Client::new();
+    // Wait until controller reports ready
+    let mut ready = false;
+    for _ in 0..40 {
+        let r = client
+            .get(format!("http://{gw_addr}/__ready"))
+            .send()
+            .await
+            .unwrap();
+        if r.status() == 200 {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(ready, "controller did not become ready");
+
+    // Verify all controller server limit overrides are live in the reconciled GatewayState
+    {
+        let live_srv = &handles.state_holder.load().config.server;
+        assert_eq!(live_srv.timeout, Duration::from_secs(2));
+        assert_eq!(live_srv.connect_timeout, Some(Duration::from_secs(1)));
+        assert_eq!(live_srv.max_body_bytes, 256);
+        assert_eq!(live_srv.idle_timeout, Duration::from_secs(120));
+        assert_eq!(live_srv.write_timeout, Duration::from_secs(90));
+    }
+
+    // 1. Default Ingress: 128B passes (200), 512B exceeds controller 256B cap (413)
+    let r_small = client
+        .post(format!("http://{gw_addr}/upload"))
+        .header("Host", "default.example.com")
+        .body(vec![b'a'; 128])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_small.status(), 200);
+    assert_eq!(r_small.text().await.unwrap(), "len=128");
+
+    let r_too_big = client
+        .post(format!("http://{gw_addr}/upload"))
+        .header("Host", "default.example.com")
+        .body(vec![b'a'; 512])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_too_big.status(), 413);
+
+    // 1b. Chunked streaming upload (no Content-Length) exercises LimitedStreamBody 413 path
+    let chunked_512 = reqwest::Body::wrap(StreamBody::new(futures_util::stream::iter(vec![
+        Ok::<_, std::io::Error>(Frame::data(Bytes::from(vec![b'c'; 200]))),
+        Ok::<_, std::io::Error>(Frame::data(Bytes::from(vec![b'c'; 312]))),
+    ])));
+    let r_chunked_default_413 = client
+        .post(format!("http://{gw_addr}/upload"))
+        .header("Host", "default.example.com")
+        .body(chunked_512)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_chunked_default_413.status(), 413);
+
+    // 2. Large-upload Ingress (`axle.io/max-body-bytes: 2k`): 512B passes (200), 4096B rejected (413)
+    let r_override_ok = client
+        .post(format!("http://{gw_addr}/upload"))
+        .header("Host", "upload.example.com")
+        .body(vec![b'b'; 512])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_override_ok.status(), 200);
+    assert_eq!(r_override_ok.text().await.unwrap(), "len=512");
+
+    let r_override_big = client
+        .post(format!("http://{gw_addr}/upload"))
+        .header("Host", "upload.example.com")
+        .body(vec![b'b'; 4096])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_override_big.status(), 413);
+
+    // 2b. Chunked streaming upload exceeding `axle.io/max-body-bytes: 2k` -> 413
+    let chunked_3k = reqwest::Body::wrap(StreamBody::new(futures_util::stream::iter(vec![
+        Ok::<_, std::io::Error>(Frame::data(Bytes::from(vec![b'd'; 1500]))),
+        Ok::<_, std::io::Error>(Frame::data(Bytes::from(vec![b'd'; 1600]))),
+    ])));
+    let r_chunked_override_413 = client
+        .post(format!("http://{gw_addr}/upload"))
+        .header("Host", "upload.example.com")
+        .body(chunked_3k)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_chunked_override_413.status(), 413);
+
+    // 2c. Live WATCH MODIFIED hot-swap: emit invalid `"0"` on `default-limits` FIRST, then raise
+    //     `upload.example.com` to 8k SECOND on the same watch stream so observing `8k` live
+    //     strictly proves the `"0"` update was already reconciled and fell back to 256B.
+    api.emit_watch(
+        "/apis/networking.k8s.io/v1/ingresses",
+        json!({
+            "type": "MODIFIED",
+            "object": {
+                "metadata": {
+                    "name": "default-limits",
+                    "namespace": "app",
+                    "annotations": { "axle.io/max-body-bytes": "0" }
+                },
+                "spec": {
+                    "ingressClassName": "axle",
+                    "rules": [{
+                        "host": "default.example.com",
+                        "http": { "paths": [{
+                            "path": "/",
+                            "pathType": "Prefix",
+                            "backend": { "service": { "name": "upload-svc", "port": { "number": 80 } } }
+                        }] }
+                    }]
+                }
+            }
+        }),
+    );
+    api.emit_watch(
+        "/apis/networking.k8s.io/v1/ingresses",
+        json!({
+            "type": "MODIFIED",
+            "object": {
+                "metadata": {
+                    "name": "large-upload",
+                    "namespace": "app",
+                    "annotations": { "axle.io/max-body-bytes": "8k" }
+                },
+                "spec": {
+                    "ingressClassName": "axle",
+                    "rules": [{
+                        "host": "upload.example.com",
+                        "http": { "paths": [{
+                            "path": "/",
+                            "pathType": "Prefix",
+                            "backend": { "service": { "name": "upload-svc", "port": { "number": 80 } } }
+                        }] }
+                    }]
+                }
+            }
+        }),
+    );
+
+    let mut swapped = false;
+    for _ in 0..40 {
+        let r = client
+            .post(format!("http://{gw_addr}/upload"))
+            .header("Host", "upload.example.com")
+            .body(vec![b'e'; 4096])
+            .send()
+            .await
+            .unwrap();
+        if r.status() == 200 && r.text().await.unwrap() == "len=4096" {
+            swapped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        swapped,
+        "live WATCH MODIFIED must hot-swap axle.io/max-body-bytes to 8k"
+    );
+
+    let r_invalid_fallback = client
+        .post(format!("http://{gw_addr}/upload"))
+        .header("Host", "default.example.com")
+        .body(vec![b'f'; 512])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r_invalid_fallback.status(),
+        413,
+        "invalid axle.io/max-body-bytes=0 must fall back to controller 256B default"
+    );
+
+    // 3. Timeout: default Ingress inherits controller 2s timeout (400ms slow backend -> 200),
+    //    while tight-timeout Ingress (`axle.io/timeout: 50ms`) returns 504.
+    let r_slow_ok = client
+        .get(format!("http://{gw_addr}/slow"))
+        .header("Host", "default.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_slow_ok.status(), 200);
+
+    let r_slow_timeout = client
+        .get(format!("http://{gw_addr}/slow"))
+        .header("Host", "tight.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_slow_timeout.status(), 504);
+
+    let _ = stop_tx.send(true);
+    let _ = srv_tx.send(());
+}
