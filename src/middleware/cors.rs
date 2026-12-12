@@ -2,7 +2,7 @@ use crate::config::{ConfigError, CorsConfig};
 use http::header::{
     HeaderMap, HeaderValue, ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS,
     ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS,
-    ACCESS_CONTROL_MAX_AGE, ORIGIN, VARY,
+    ACCESS_CONTROL_MAX_AGE, ORIGIN,
 };
 use std::collections::HashSet;
 
@@ -19,17 +19,11 @@ pub struct CompiledCors {
 /// Append `Vary: Origin` if `Vary` does not already list `*` or `Origin`.
 #[inline]
 fn ensure_vary_origin(resp_headers: &mut HeaderMap) {
-    for val in resp_headers.get_all(VARY) {
-        if let Ok(s) = val.to_str() {
-            for token in s.split(',') {
-                let t = token.trim();
-                if t == "*" || t.eq_ignore_ascii_case("origin") {
-                    return;
-                }
-            }
-        }
-    }
-    resp_headers.append(VARY, HeaderValue::from_static("Origin"));
+    crate::middleware::compression::ensure_vary_token(
+        resp_headers,
+        "origin",
+        HeaderValue::from_static("Origin"),
+    );
 }
 
 impl CompiledCors {
@@ -144,6 +138,7 @@ impl CompiledCors {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http::header::VARY;
     use std::time::Duration;
 
     fn strict_cors() -> CompiledCors {

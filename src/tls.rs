@@ -12,11 +12,43 @@ use tokio_rustls::TlsAcceptor;
 
 static INIT_TLS_CRYPTO: Once = Once::new();
 
-fn ensure_ring_provider() {
+/// Install the process-wide `rustls` ring `CryptoProvider` once (idempotent).
+pub(crate) fn ensure_crypto_provider() {
     #[allow(deprecated)]
     INIT_TLS_CRYPTO.call_once(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
+}
+
+/// Load one or more PEM-encoded CA certificates from `path` into a `RootCertStore`.
+pub(crate) fn load_root_cert_store(path: &str, label: &str) -> io::Result<rustls::RootCertStore> {
+    let ca_file = File::open(path)
+        .map_err(|e| io::Error::new(e.kind(), format!("failed to open {label} '{path}': {e}")))?;
+    let mut root_store = rustls::RootCertStore::empty();
+    let mut added = 0usize;
+    for cert_res in CertificateDer::pem_reader_iter(ca_file) {
+        let cert = cert_res.map_err(|e| {
+            let io_err = pem_to_io(e);
+            io::Error::new(
+                io_err.kind(),
+                format!("failed to parse PEM certs in {label} '{path}': {io_err}"),
+            )
+        })?;
+        root_store.add(cert).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid CA cert in {label} '{path}': {e}"),
+            )
+        })?;
+        added += 1;
+    }
+    if added == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("no CA certificates found in {label} '{path}'"),
+        ));
+    }
+    Ok(root_store)
 }
 
 fn pem_to_io(e: pem::Error) -> io::Error {
@@ -50,7 +82,7 @@ impl SniCertResolver {
     /// Useful for starting an HTTPS listener in Kubernetes controller mode before the first
     /// TLS `Secret` is synced without ever downgrading the HTTPS port to cleartext HTTP.
     pub fn empty() -> Self {
-        ensure_ring_provider();
+        ensure_crypto_provider();
         Self {
             exact: HashMap::new(),
             wildcards: HashMap::new(),
@@ -60,7 +92,7 @@ impl SniCertResolver {
 
     /// Build a resolver from in-memory PEM certificate/key entries.
     pub fn from_pem_entries(entries: &[PemCertEntry]) -> io::Result<Self> {
-        ensure_ring_provider();
+        ensure_crypto_provider();
 
         let mut parsed = Vec::with_capacity(entries.len());
         for (idx, entry) in entries.iter().enumerate() {
@@ -246,7 +278,7 @@ fn parse_certified_key_from_pem(
 
 /// Build a `TlsAcceptor` from a `TlsConfig` (supports both legacy single cert and multi-cert SNI).
 pub fn build_tls_acceptor(tls: &TlsConfig) -> io::Result<TlsAcceptor> {
-    ensure_ring_provider();
+    ensure_crypto_provider();
 
     let has_legacy = !tls.cert_path.trim().is_empty() && !tls.key_path.trim().is_empty();
     let mut parsed: Vec<(&[String], bool, Arc<CertifiedKey>)> =
@@ -283,34 +315,11 @@ pub fn build_tls_acceptor_with_resolver(
     resolver: Arc<SniCertResolver>,
     client_auth: Option<&crate::config::ClientAuthConfig>,
 ) -> io::Result<TlsAcceptor> {
-    ensure_ring_provider();
+    ensure_crypto_provider();
 
     let mut server_cfg = match client_auth {
         Some(ca) if ca.mode != ClientAuthMode::None => {
-            let ca_file = File::open(&ca.ca_file).map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    format!("failed to open client_auth.ca_file '{}': {e}", ca.ca_file),
-                )
-            })?;
-            let mut root_store = rustls::RootCertStore::empty();
-            let mut added = 0usize;
-            for cert_res in CertificateDer::pem_reader_iter(ca_file) {
-                let cert = cert_res.map_err(pem_to_io)?;
-                root_store.add(cert).map_err(|e| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("invalid CA cert in '{}': {e}", ca.ca_file),
-                    )
-                })?;
-                added += 1;
-            }
-            if added == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("no CA certificates found in '{}'", ca.ca_file),
-                ));
-            }
+            let root_store = load_root_cert_store(&ca.ca_file, "client_auth.ca_file")?;
 
             let mut verifier_builder =
                 rustls::server::WebPkiClientVerifier::builder(Arc::new(root_store));

@@ -1,8 +1,7 @@
-use crate::cluster::events::{ClusterEvent, EventBus};
+use crate::cluster::events::{ClusterEvent, ClusterEventSink, EventBus};
 use crate::config::CircuitBreakerConfig;
-use arc_swap::ArcSwapOption;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const STATE_CLOSED: u8 = 0;
@@ -48,31 +47,6 @@ const fn next_gen(gen: u32) -> u32 {
     gen.wrapping_add(1) & GEN_MASK
 }
 
-struct ClusterSink {
-    id: String,
-    target: SinkTarget,
-}
-
-enum SinkTarget {
-    Bus(Weak<EventBus>),
-    #[cfg(test)]
-    Test(Arc<dyn Fn(ClusterEvent) + Send + Sync>),
-}
-
-impl ClusterSink {
-    fn emit(&self, ev: ClusterEvent) {
-        match &self.target {
-            SinkTarget::Bus(weak) => {
-                if let Some(bus) = weak.upgrade() {
-                    bus.emit(ev);
-                }
-            }
-            #[cfg(test)]
-            SinkTarget::Test(f) => f(ev),
-        }
-    }
-}
-
 /// Lock-free generation-aware atomic circuit breaker (Closed -> Open -> HalfOpen -> Closed).
 ///
 /// Packs the 2-bit state, 22-bit generation counter, and 40-bit payload (consecutive error count
@@ -86,7 +60,7 @@ pub struct CircuitBreaker {
     timeout_ms: u64,
     epoch: Instant,
     state_and_data: AtomicU64,
-    cluster_sink: ArcSwapOption<ClusterSink>,
+    cluster_sink: ClusterEventSink,
 }
 
 /// RAII guard for an acquired circuit breaker slot.
@@ -155,7 +129,7 @@ impl CircuitBreaker {
             timeout_ms,
             epoch: Instant::now(),
             state_and_data: AtomicU64::new(pack_state(STATE_CLOSED, 0, 0)),
-            cluster_sink: ArcSwapOption::empty(),
+            cluster_sink: ClusterEventSink::empty(),
         }
     }
 
@@ -165,49 +139,35 @@ impl CircuitBreaker {
     /// a `Weak` reference to `bus` so breakers held in old reload state never prevent
     /// `ClusterHandle` shutdown.
     pub fn attach_cluster(&self, bus: &Arc<EventBus>, id: String) {
-        self.cluster_sink.store(Some(Arc::new(ClusterSink {
-            id,
-            target: SinkTarget::Bus(Arc::downgrade(bus)),
-        })));
+        self.cluster_sink.attach(id, bus);
     }
 
     /// Detach this breaker from any previously attached cluster event bus.
     pub fn detach_cluster(&self) {
-        self.cluster_sink.store(None);
+        self.cluster_sink.detach();
     }
 
     /// Returns `true` if a cluster event sink is currently attached to this breaker.
     pub fn has_cluster_sink(&self) -> bool {
-        self.cluster_sink.load().is_some()
+        self.cluster_sink.is_attached()
     }
 
     #[cfg(test)]
     fn attach_test_sink(&self, id: String, sink: impl Fn(ClusterEvent) + Send + Sync + 'static) {
-        self.cluster_sink.store(Some(Arc::new(ClusterSink {
-            id,
-            target: SinkTarget::Test(Arc::new(sink)),
-        })));
+        self.cluster_sink.attach_test(id, sink);
     }
 
     #[inline]
     fn emit_open(&self) {
-        let guard = self.cluster_sink.load();
-        if let Some(sink) = guard.as_deref() {
-            sink.emit(ClusterEvent::CbOpen {
-                id: sink.id.clone(),
-                timeout_ms: self.timeout_ms,
-            });
-        }
+        let timeout_ms = self.timeout_ms;
+        self.cluster_sink
+            .emit_with(|id| ClusterEvent::CbOpen { id, timeout_ms });
     }
 
     #[inline]
     fn emit_close(&self) {
-        let guard = self.cluster_sink.load();
-        if let Some(sink) = guard.as_deref() {
-            sink.emit(ClusterEvent::CbClose {
-                id: sink.id.clone(),
-            });
-        }
+        self.cluster_sink
+            .emit_with(|id| ClusterEvent::CbClose { id });
     }
 
     /// Offset by `timeout_ms` so `now - (timeout_ms - remaining)` in `force_open_for`
@@ -294,33 +254,8 @@ impl CircuitBreaker {
         let now = self.now_ms();
         let ts = unpack_payload(cur);
 
-        if state == STATE_OPEN {
-            if now.saturating_sub(ts) >= self.timeout_ms {
-                let next_g = next_gen(gen);
-                // Single atomic CAS transitions Open -> HalfOpen and records probe start timestamp
-                if self
-                    .state_and_data
-                    .compare_exchange(
-                        cur,
-                        pack_state(STATE_HALF_OPEN, next_g, now),
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
-                    .is_ok()
-                {
-                    return Some(CircuitPermit {
-                        breaker: self,
-                        gen: next_g,
-                        half_open_probe_ts: Some(now),
-                        finished: false,
-                    });
-                }
-            }
-            return None;
-        }
-
-        // STATE_HALF_OPEN safety net: if an existing probe has been stuck longer than
-        // timeout_ms, allow strictly one replacement probe via a single CAS.
+        // Both STATE_OPEN (cooldown elapsed) and STATE_HALF_OPEN (stuck-probe safety net)
+        // admit strictly one probe via a single atomic CAS once `timeout_ms` has elapsed.
         if now.saturating_sub(ts) >= self.timeout_ms {
             let next_g = next_gen(gen);
             if self

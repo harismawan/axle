@@ -1,3 +1,5 @@
+use crate::config::compiled::normalize_k8s_prefix;
+use crate::config::validate::{canonical_route_protocols, is_valid_path_prefix, RouteConflictKey};
 use crate::config::{
     normalize_route_host, BackendConfig, CorsConfig, EndpointConfig, GatewayConfig, HeaderMatch,
     HostEntry, ListenerProtocol, MirrorConfig, OutputEncoding, PathType, QueryParamMatch,
@@ -5,9 +7,10 @@ use crate::config::{
 };
 use crate::k8s::client::percent_encode_component;
 use crate::k8s::types::{
-    EndpointSlice, Gateway, GatewayClass, GrpcRoute, GrpcRouteFilter, HttpHeaderMatch,
-    HttpQueryParamMatch, HttpRequestMirrorFilter, HttpRoute, HttpRouteFilter, Ingress,
-    IngressBackend, IngressClass, IntOrString, ReferenceGrant, ResourceKey, Secret, Service,
+    EndpointSlice, Gateway, GatewayClass, GrpcRoute, GrpcRouteFilter, HttpHeaderFilter,
+    HttpHeaderMatch, HttpPathModifier, HttpQueryParamMatch, HttpRequestMirrorFilter, HttpRoute,
+    HttpRouteFilter, Ingress, IngressBackend, IngressClass, IntOrString, ParentReference,
+    ReferenceGrant, ResourceKey, Secret, Service,
 };
 use crate::k8s::{KubeControllerConfig, KubeMode};
 use crate::tls::PemCertEntry;
@@ -55,22 +58,46 @@ pub(crate) const TRANSITION_TIME_PLACEHOLDER: &str = "__AXLE_TRANSITION_TIME__";
 
 const MAX_INGRESS_RETRIES: u32 = 10;
 
-type SeenRouteKey = (
-    Option<ListenerProtocol>,
-    Option<String>,
-    String,
-    bool,
-    String,
-    Vec<(String, String)>,
-    Vec<(String, String)>,
-);
+/// Metadata distinguishing `HTTPRoute` vs `GRPCRoute` for shared Gateway API lifecycle helpers.
+struct RouteKindMeta {
+    kind: &'static str,
+    plural: &'static str,
+    accepted_msg: &'static str,
+    rejected_msg: &'static str,
+    invalid_rules_msg: &'static str,
+}
+
+const HTTP_ROUTE_META: RouteKindMeta = RouteKindMeta {
+    kind: "HTTPRoute",
+    plural: "httproutes",
+    accepted_msg: "Route accepted by Axle",
+    rejected_msg: "Route did not attach to listener",
+    invalid_rules_msg:
+        "One or more HTTPRoute rules contain unsupported or invalid matchers/filters",
+};
+
+const GRPC_ROUTE_META: RouteKindMeta = RouteKindMeta {
+    kind: "GRPCRoute",
+    plural: "grpcroutes",
+    accepted_msg: "GRPCRoute accepted by Axle",
+    rejected_msg: "GRPCRoute did not attach to listener",
+    invalid_rules_msg:
+        "One or more GRPCRoute rules contain unsupported or invalid matchers/filters",
+};
+
+struct GatewayRouteAttachment {
+    matched_any_owned_parent: bool,
+    parent_statuses: Vec<serde_json::Value>,
+    attached_listeners: Vec<(ResourceKey, String)>,
+    protocol_scopes: Vec<(ListenerProtocol, Vec<String>)>,
+}
 
 /// Compile a full [`KubeSnapshot`] deterministically into an Axle [`GatewayConfig`],
 /// in-memory SNI [`PemCertEntry`] list, and Kubernetes `.status` updates.
 pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) -> TranslatedState {
     let mut endpoints: Vec<EndpointConfig> = Vec::new();
     let mut default_backend: Option<BackendConfig> = None;
-    let mut seen_routes: HashSet<SeenRouteKey> = HashSet::new();
+    let mut seen_routes: HashSet<RouteConflictKey> = HashSet::new();
     let mut pem_certs: Vec<PemCertEntry> = Vec::new();
     let mut seen_tls_hosts: HashSet<String> = HashSet::new();
     let mut has_default_cert = false;
@@ -292,34 +319,16 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                         hosts: ep_hosts,
                         path: raw_path.to_string(),
                         path_type,
-                        listener_protocol: None,
                         method: "ANY".to_string(),
-                        match_headers: Vec::new(),
-                        match_query_params: Vec::new(),
                         timeout: ep_timeout,
-                        max_body_bytes: None,
-                        access_log: None,
-                        compression: None,
                         cors: ep_cors.clone(),
                         output_encoding: OutputEncoding::NoOp,
                         input_headers: Some(vec!["*".to_string()]),
                         input_query_strings: Some(vec!["*".to_string()]),
-                        request_headers: HashMap::new(),
-                        add_request_headers: HashMap::new(),
-                        remove_request_headers: Vec::new(),
-                        response_headers: HashMap::new(),
-                        set_response_headers: HashMap::new(),
-                        remove_response_headers: Vec::new(),
-                        cache_ttl: None,
-                        cache_max_bytes: None,
-                        cache_stale_while_revalidate: None,
                         rate_limit: ep_rate_limit.clone(),
-                        auth: None,
-                        authorization: None,
-                        redirect: None,
                         static_status,
-                        mirror: None,
                         backends,
+                        ..Default::default()
                     });
                 }
             }
@@ -549,164 +558,18 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
             let route_name = route.metadata.name.as_deref().unwrap_or("");
             let route_gen = route.metadata.generation.unwrap_or(1);
 
-            let mut parent_statuses: Vec<serde_json::Value> = Vec::new();
-            let mut matched_any_owned_parent = false;
-            let mut attached_listeners: Vec<(ResourceKey, String)> = Vec::new();
-
-            // Track attached hostnames separately per listener protocol (HTTP vs HTTPS)
-            let mut http_hosts: Vec<String> = Vec::new();
-            let mut http_unscoped = false;
-            let mut https_hosts: Vec<String> = Vec::new();
-            let mut https_unscoped = false;
-
-            for parent_ref in &route.spec.parent_refs {
-                let p_group = parent_ref
-                    .group
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("gateway.networking.k8s.io");
-                let p_kind = parent_ref
-                    .kind
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("Gateway");
-                if p_group != "gateway.networking.k8s.io" || p_kind != "Gateway" {
-                    continue;
-                }
-                let p_ns = parent_ref
-                    .namespace
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(route_ns);
-                let gw_key = ResourceKey::new(p_ns, &parent_ref.name);
-                let Some(gw) = owned_gateways_map.get(&gw_key) else {
-                    continue;
-                };
-                matched_any_owned_parent = true;
-
-                let mut accepted = false;
-                let mut reason = "NoMatchingParent";
-                let mut listener_matched = false;
-
-                for listener in &gw.spec.listeners {
-                    if let Some(sec) = parent_ref.section_name.as_deref().filter(|s| !s.is_empty())
-                    {
-                        if listener.name != sec {
-                            continue;
-                        }
-                    }
-                    if let Some(port) = parent_ref.port {
-                        if listener.port != port {
-                            continue;
-                        }
-                    }
-                    let (l_accepted, _) = gw_listener_accepted
-                        .get(&(gw_key.clone(), listener.name.clone()))
-                        .copied()
-                        .unwrap_or((false, "UnsupportedProtocol"));
-                    if !l_accepted {
-                        continue;
-                    }
-                    listener_matched = true;
-
-                    if !listener_allows_route_ns(listener, p_ns, route_ns)
-                        || !listener_allows_route_kind(listener, "HTTPRoute")
-                    {
-                        reason = "NotAllowedByListeners";
-                        continue;
-                    }
-
-                    let is_https = listener.protocol.eq_ignore_ascii_case("HTTPS");
-                    match intersect_hostnames(listener.hostname.as_deref(), &route.spec.hostnames) {
-                        HostIntersection::Unscoped => {
-                            accepted = true;
-                            if is_https {
-                                https_unscoped = true;
-                            } else {
-                                http_unscoped = true;
-                            }
-                            attached_listeners.push((gw_key.clone(), listener.name.clone()));
-                        }
-                        HostIntersection::Matched(hs) => {
-                            accepted = true;
-                            let target = if is_https {
-                                &mut https_hosts
-                            } else {
-                                &mut http_hosts
-                            };
-                            for h in hs {
-                                if !target.contains(&h) {
-                                    target.push(h);
-                                }
-                            }
-                            attached_listeners.push((gw_key.clone(), listener.name.clone()));
-                        }
-                        HostIntersection::None => {
-                            if reason == "NoMatchingParent" {
-                                reason = "NoMatchingListenerHostname";
-                            }
-                        }
-                    }
-                }
-
-                if !listener_matched {
-                    reason = "NoMatchingParent";
-                }
-                if accepted {
-                    reason = "Accepted";
-                }
-
-                let mut parent_ref_json = serde_json::json!({
-                    "group": "gateway.networking.k8s.io",
-                    "kind": "Gateway",
-                    "namespace": p_ns,
-                    "name": parent_ref.name,
-                });
-                if let Some(sec) = parent_ref.section_name.as_deref().filter(|s| !s.is_empty()) {
-                    parent_ref_json["sectionName"] = serde_json::json!(sec);
-                }
-                if let Some(port) = parent_ref.port {
-                    parent_ref_json["port"] = serde_json::json!(port);
-                }
-                parent_statuses.push(serde_json::json!({
-                    "parentRef": parent_ref_json,
-                    "controllerName": ctrl.controller_name,
-                    "conditions": [
-                        {
-                            "type": "Accepted",
-                            "status": if accepted { "True" } else { "False" },
-                            "observedGeneration": route_gen,
-                            "reason": reason,
-                            "message": if accepted { "Route accepted by Axle" } else { "Route did not attach to listener" },
-                            "lastTransitionTime": TRANSITION_TIME_PLACEHOLDER
-                        }
-                    ]
-                }));
-            }
-
-            if !matched_any_owned_parent {
+            let attachment = attach_route_to_gateways(
+                &HTTP_ROUTE_META,
+                route_ns,
+                route_gen,
+                &route.spec.parent_refs,
+                &route.spec.hostnames,
+                &owned_gateways_map,
+                &gw_listener_accepted,
+                &ctrl.controller_name,
+            );
+            if !attachment.matched_any_owned_parent {
                 continue;
-            }
-
-            // Build protocol-scoped host sets to emit routes for
-            let mut protocol_scopes: Vec<(ListenerProtocol, Vec<String>)> = Vec::new();
-            if http_unscoped || !http_hosts.is_empty() {
-                let hs = if http_unscoped {
-                    Vec::new()
-                } else {
-                    http_hosts.sort();
-                    http_hosts
-                };
-                protocol_scopes.push((ListenerProtocol::Http, hs));
-            }
-            if https_unscoped || !https_hosts.is_empty() {
-                let hs = if https_unscoped {
-                    Vec::new()
-                } else {
-                    https_hosts.sort();
-                    https_hosts
-                };
-                protocol_scopes.push((ListenerProtocol::Https, hs));
             }
 
             let mut all_refs_resolved = true;
@@ -714,7 +577,7 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
             let mut rule_validation_error: Option<&'static str> = None;
             let mut staged_endpoints: Vec<EndpointConfig> = Vec::new();
 
-            if !protocol_scopes.is_empty() {
+            if !attachment.protocol_scopes.is_empty() {
                 for rule in &route.spec.rules {
                     // Fail closed on unsupported per-backendRef filters
                     if rule.backend_refs.iter().any(|b| !b.filters.is_empty()) {
@@ -751,10 +614,8 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                         .and_then(|s| crate::config::duration::parse_duration(s.trim()).ok())
                         .filter(|d| !d.is_zero());
 
-                    let (resolved_backend, static_status) = if parsed_filters.redirect.is_some() {
-                        (None, None)
-                    } else {
-                        match resolve_route_backend(
+                    let Some((resolved_backend, static_status, resolved_mirror)) =
+                        resolve_rule_backends_and_mirror(
                             snapshot,
                             &slices_by_svc,
                             "HTTPRoute",
@@ -763,65 +624,12 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                             backend_timeout,
                             &parsed_filters,
                             false,
-                        ) {
-                            Ok((b, warn_reason)) => {
-                                if let Some(r) = warn_reason {
-                                    record_ref_error(
-                                        &mut all_refs_resolved,
-                                        &mut ref_error_reason,
-                                        r,
-                                    );
-                                }
-                                (Some(b), None)
-                            }
-                            Err(BackendResolveErr::AllZeroWeight) => (None, Some(500)),
-                            Err(BackendResolveErr::NoReadyEndpoints) => (None, Some(503)),
-                            Err(BackendResolveErr::MixedProtocols) => {
-                                rule_validation_error.get_or_insert("UnsupportedValue");
-                                continue;
-                            }
-                            Err(BackendResolveErr::StatusReason(reason)) => {
-                                record_ref_error(
-                                    &mut all_refs_resolved,
-                                    &mut ref_error_reason,
-                                    reason,
-                                );
-                                (None, Some(500))
-                            }
-                        }
-                    };
-
-                    // Always evaluate mirror backendRef for ResolvedRefs status even if primary is 503
-                    let resolved_mirror = match &parsed_filters.mirror {
-                        Some((m_filter, pct)) => match resolve_mirror_filter(
-                            snapshot,
-                            &slices_by_svc,
-                            "HTTPRoute",
-                            route_ns,
-                            m_filter,
-                            *pct,
-                            backend_timeout,
-                            &parsed_filters,
-                            false,
-                        ) {
-                            Ok(mc) if static_status.is_none() => Some(mc),
-                            Ok(_)
-                            | Err(BackendResolveErr::NoReadyEndpoints)
-                            | Err(BackendResolveErr::AllZeroWeight) => None,
-                            Err(BackendResolveErr::MixedProtocols) => {
-                                rule_validation_error.get_or_insert("UnsupportedValue");
-                                None
-                            }
-                            Err(BackendResolveErr::StatusReason(reason)) => {
-                                record_ref_error(
-                                    &mut all_refs_resolved,
-                                    &mut ref_error_reason,
-                                    reason,
-                                );
-                                None
-                            }
-                        },
-                        None => None,
+                            &mut all_refs_resolved,
+                            &mut ref_error_reason,
+                            &mut rule_validation_error,
+                        )
+                    else {
+                        continue;
                     };
 
                     // Per Gateway API spec: empty `matches` defaults to `PathPrefix "/"`
@@ -934,23 +742,13 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                         let mut backend_opt = resolved_backend.clone();
                         let mut mirror_opt = resolved_mirror.clone();
                         if let Some(ref mut b) = backend_opt {
-                            if let Some(rep_prefix) = &parsed_filters.rewrite_replace_prefix {
-                                b.strip_prefix = Some(raw_path.to_string());
-                                b.add_prefix = Some(rep_prefix.clone());
-                            } else if let Some(rep_full) = &parsed_filters.rewrite_replace_full {
-                                b.url_pattern = Some(rep_full.clone());
-                            }
+                            apply_path_rewrite(b, raw_path, &parsed_filters);
                         }
                         if let Some(ref mut mc) = mirror_opt {
-                            if let Some(rep_prefix) = &parsed_filters.rewrite_replace_prefix {
-                                mc.backend.strip_prefix = Some(raw_path.to_string());
-                                mc.backend.add_prefix = Some(rep_prefix.clone());
-                            } else if let Some(rep_full) = &parsed_filters.rewrite_replace_full {
-                                mc.backend.url_pattern = Some(rep_full.clone());
-                            }
+                            apply_path_rewrite(&mut mc.backend, raw_path, &parsed_filters);
                         }
 
-                        for (proto, effective_hosts) in &protocol_scopes {
+                        for (proto, effective_hosts) in &attachment.protocol_scopes {
                             staged_endpoints.push(EndpointConfig {
                                 hosts: effective_hosts.clone(),
                                 path: raw_path.to_string(),
@@ -960,10 +758,6 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                                 match_headers: match_headers.clone(),
                                 match_query_params: match_query_params.clone(),
                                 timeout: ep_timeout,
-                                max_body_bytes: None,
-                                access_log: None,
-                                compression: None,
-                                cors: None,
                                 output_encoding: OutputEncoding::NoOp,
                                 input_headers: Some(vec!["*".to_string()]),
                                 input_query_strings: Some(vec!["*".to_string()]),
@@ -973,110 +767,34 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                                 response_headers: parsed_filters.resp_add_headers.clone(),
                                 set_response_headers: parsed_filters.resp_set_headers.clone(),
                                 remove_response_headers: parsed_filters.resp_remove_headers.clone(),
-                                cache_ttl: None,
-                                cache_max_bytes: None,
-                                cache_stale_while_revalidate: None,
-                                rate_limit: None,
-                                auth: None,
-                                authorization: None,
                                 redirect: parsed_filters.redirect.clone(),
                                 static_status,
                                 mirror: mirror_opt.clone(),
                                 backends: backend_opt.clone().into_iter().collect(),
+                                ..Default::default()
                             });
                         }
                     }
                 }
             }
 
-            // Atomic commit: only install endpoints and count attachedRoutes when ALL rules passed validation
-            if rule_validation_error.is_none() {
-                let unique_listeners: std::collections::BTreeSet<_> =
-                    attached_listeners.into_iter().collect();
-                for key in unique_listeners {
-                    *gw_listener_attached.entry(key).or_insert(0) += 1;
-                }
-                for mut ep in staged_endpoints {
-                    if !claim_route_keys(
-                        &mut seen_routes,
-                        ep.listener_protocol,
-                        &mut ep.hosts,
-                        &ep.method,
-                        ep.path_type,
-                        &ep.path,
-                        &ep.match_headers,
-                        &ep.match_query_params,
-                    ) {
-                        warn!(
-                            httproute = %format!("{route_ns}/{route_name}"),
-                            protocol = ?ep.listener_protocol,
-                            method = %ep.method,
-                            path = %ep.path,
-                            "duplicate HTTPRoute conflicted with higher-precedence route; skipping"
-                        );
-                        continue;
-                    }
-                    endpoints.push(ep);
-                }
-            }
-
-            // Attach ResolvedRefs (and update Accepted only if it was previously True,
-            // preserving earlier parent rejection reasons like NotAllowedByListeners)
-            for ps in &mut parent_statuses {
-                if let Some(conds) = ps.get_mut("conditions").and_then(|c| c.as_array_mut()) {
-                    if let Some(err_reason) = rule_validation_error {
-                        if let Some(acc) = conds.iter_mut().find(|c| c["type"] == "Accepted") {
-                            if acc["status"] == "True" {
-                                acc["status"] = serde_json::json!("False");
-                                acc["reason"] = serde_json::json!(err_reason);
-                                acc["message"] = serde_json::json!(
-                                    "One or more HTTPRoute rules contain unsupported or invalid matchers/filters"
-                                );
-                            }
-                        }
-                    }
-                    conds.push(serde_json::json!({
-                        "type": "ResolvedRefs",
-                        "status": if all_refs_resolved { "True" } else { "False" },
-                        "observedGeneration": route_gen,
-                        "reason": ref_error_reason,
-                        "message": if all_refs_resolved { "All backend references resolved" } else { "One or more backend references failed to resolve" },
-                        "lastTransitionTime": TRANSITION_TIME_PLACEHOLDER
-                    }));
-                }
-            }
-
-            if !route_name.is_empty() && !parent_statuses.is_empty() {
-                // Preserve existing parent statuses owned by OTHER Gateway controllers
-                let mut merged_parents: Vec<serde_json::Value> = route
-                    .status
-                    .as_ref()
-                    .map(|st| {
-                        st.parents
-                            .iter()
-                            .filter(|p| {
-                                p.get("controllerName").and_then(|v| v.as_str())
-                                    != Some(ctrl.controller_name.as_str())
-                            })
-                            .cloned()
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                merged_parents.extend(parent_statuses);
-
-                let enc_ns = percent_encode_component(route_ns);
-                let enc_name = percent_encode_component(route_name);
-                status_patches.push(StatusPatch {
-                    status_path: format!(
-                        "/apis/gateway.networking.k8s.io/v1/namespaces/{enc_ns}/httproutes/{enc_name}/status"
-                    ),
-                    body: serde_json::json!({
-                        "status": {
-                            "parents": merged_parents
-                        }
-                    }),
-                });
-            }
+            commit_route_and_emit_status(
+                &HTTP_ROUTE_META,
+                route_ns,
+                route_name,
+                route_gen,
+                route.status.as_ref().map(|s| s.parents.as_slice()),
+                attachment,
+                rule_validation_error,
+                all_refs_resolved,
+                ref_error_reason,
+                staged_endpoints,
+                &mut seen_routes,
+                &mut endpoints,
+                &mut gw_listener_attached,
+                &ctrl.controller_name,
+                &mut status_patches,
+            );
         }
 
         // Translate GRPCRoutes (`gateway.networking.k8s.io/v1`, oldest first per Gateway API tie-breaking)
@@ -1096,161 +814,18 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
             let route_name = route.metadata.name.as_deref().unwrap_or("");
             let route_gen = route.metadata.generation.unwrap_or(1);
 
-            let mut matched_any_owned_parent = false;
-            let mut parent_statuses: Vec<serde_json::Value> = Vec::new();
-            let mut attached_listeners: Vec<(ResourceKey, String)> = Vec::new();
-            let mut http_hosts: Vec<String> = Vec::new();
-            let mut http_unscoped = false;
-            let mut https_hosts: Vec<String> = Vec::new();
-            let mut https_unscoped = false;
-
-            for parent_ref in &route.spec.parent_refs {
-                let p_group = parent_ref
-                    .group
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("gateway.networking.k8s.io");
-                let p_kind = parent_ref
-                    .kind
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("Gateway");
-                if p_group != "gateway.networking.k8s.io" || p_kind != "Gateway" {
-                    continue;
-                }
-                let p_ns = parent_ref
-                    .namespace
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(route_ns);
-                let gw_key = ResourceKey::new(p_ns, &parent_ref.name);
-                let Some(gw) = owned_gateways_map.get(&gw_key) else {
-                    continue;
-                };
-                matched_any_owned_parent = true;
-
-                let mut accepted = false;
-                let mut reason = "NoMatchingParent";
-                let mut listener_matched = false;
-
-                for listener in &gw.spec.listeners {
-                    if let Some(sec) = parent_ref.section_name.as_deref().filter(|s| !s.is_empty())
-                    {
-                        if listener.name != sec {
-                            continue;
-                        }
-                    }
-                    if let Some(port) = parent_ref.port {
-                        if listener.port != port {
-                            continue;
-                        }
-                    }
-                    let (l_accepted, _) = gw_listener_accepted
-                        .get(&(gw_key.clone(), listener.name.clone()))
-                        .copied()
-                        .unwrap_or((false, "UnsupportedProtocol"));
-                    if !l_accepted {
-                        continue;
-                    }
-                    listener_matched = true;
-
-                    if !listener_allows_route_ns(listener, p_ns, route_ns)
-                        || !listener_allows_route_kind(listener, "GRPCRoute")
-                    {
-                        reason = "NotAllowedByListeners";
-                        continue;
-                    }
-
-                    let is_https = listener.protocol.eq_ignore_ascii_case("HTTPS");
-                    match intersect_hostnames(listener.hostname.as_deref(), &route.spec.hostnames) {
-                        HostIntersection::Unscoped => {
-                            accepted = true;
-                            if is_https {
-                                https_unscoped = true;
-                            } else {
-                                http_unscoped = true;
-                            }
-                            attached_listeners.push((gw_key.clone(), listener.name.clone()));
-                        }
-                        HostIntersection::Matched(hs) => {
-                            accepted = true;
-                            let target = if is_https {
-                                &mut https_hosts
-                            } else {
-                                &mut http_hosts
-                            };
-                            for h in hs {
-                                if !target.contains(&h) {
-                                    target.push(h);
-                                }
-                            }
-                            attached_listeners.push((gw_key.clone(), listener.name.clone()));
-                        }
-                        HostIntersection::None => {
-                            if reason == "NoMatchingParent" {
-                                reason = "NoMatchingListenerHostname";
-                            }
-                        }
-                    }
-                }
-
-                if !listener_matched {
-                    reason = "NoMatchingParent";
-                }
-                if accepted {
-                    reason = "Accepted";
-                }
-
-                let mut parent_ref_json = serde_json::json!({
-                    "group": "gateway.networking.k8s.io",
-                    "kind": "Gateway",
-                    "namespace": p_ns,
-                    "name": parent_ref.name,
-                });
-                if let Some(sec) = parent_ref.section_name.as_deref().filter(|s| !s.is_empty()) {
-                    parent_ref_json["sectionName"] = serde_json::json!(sec);
-                }
-                if let Some(port) = parent_ref.port {
-                    parent_ref_json["port"] = serde_json::json!(port);
-                }
-                parent_statuses.push(serde_json::json!({
-                    "parentRef": parent_ref_json,
-                    "controllerName": ctrl.controller_name,
-                    "conditions": [
-                        {
-                            "type": "Accepted",
-                            "status": if accepted { "True" } else { "False" },
-                            "observedGeneration": route_gen,
-                            "reason": reason,
-                            "message": if accepted { "GRPCRoute accepted by Axle" } else { "GRPCRoute did not attach to listener" },
-                            "lastTransitionTime": TRANSITION_TIME_PLACEHOLDER
-                        }
-                    ]
-                }));
-            }
-
-            if !matched_any_owned_parent {
+            let attachment = attach_route_to_gateways(
+                &GRPC_ROUTE_META,
+                route_ns,
+                route_gen,
+                &route.spec.parent_refs,
+                &route.spec.hostnames,
+                &owned_gateways_map,
+                &gw_listener_accepted,
+                &ctrl.controller_name,
+            );
+            if !attachment.matched_any_owned_parent {
                 continue;
-            }
-
-            let mut protocol_scopes: Vec<(ListenerProtocol, Vec<String>)> = Vec::new();
-            if http_unscoped || !http_hosts.is_empty() {
-                let hs = if http_unscoped {
-                    Vec::new()
-                } else {
-                    http_hosts.sort();
-                    http_hosts
-                };
-                protocol_scopes.push((ListenerProtocol::Http, hs));
-            }
-            if https_unscoped || !https_hosts.is_empty() {
-                let hs = if https_unscoped {
-                    Vec::new()
-                } else {
-                    https_hosts.sort();
-                    https_hosts
-                };
-                protocol_scopes.push((ListenerProtocol::Https, hs));
             }
 
             let mut all_refs_resolved = true;
@@ -1258,7 +833,7 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
             let mut rule_validation_error: Option<&'static str> = None;
             let mut staged_endpoints: Vec<EndpointConfig> = Vec::new();
 
-            if !protocol_scopes.is_empty() {
+            if !attachment.protocol_scopes.is_empty() {
                 for rule in &route.spec.rules {
                     // Fail closed on unsupported per-backendRef filters
                     if rule.backend_refs.iter().any(|b| !b.filters.is_empty()) {
@@ -1282,64 +857,22 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                         }
                     };
 
-                    let (resolved_backend, static_status) = match resolve_route_backend(
-                        snapshot,
-                        &slices_by_svc,
-                        "GRPCRoute",
-                        route_ns,
-                        &rule.backend_refs,
-                        None,
-                        &parsed_filters,
-                        true,
-                    ) {
-                        Ok((b, warn_reason)) => {
-                            if let Some(r) = warn_reason {
-                                record_ref_error(&mut all_refs_resolved, &mut ref_error_reason, r);
-                            }
-                            (Some(b), None)
-                        }
-                        Err(BackendResolveErr::AllZeroWeight) => (None, Some(500)),
-                        Err(BackendResolveErr::NoReadyEndpoints) => (None, Some(503)),
-                        Err(BackendResolveErr::MixedProtocols) => {
-                            rule_validation_error.get_or_insert("UnsupportedValue");
-                            continue;
-                        }
-                        Err(BackendResolveErr::StatusReason(reason)) => {
-                            record_ref_error(&mut all_refs_resolved, &mut ref_error_reason, reason);
-                            (None, Some(500))
-                        }
-                    };
-
-                    let resolved_mirror = match &parsed_filters.mirror {
-                        Some((m_filter, pct)) => match resolve_mirror_filter(
+                    let Some((resolved_backend, static_status, resolved_mirror)) =
+                        resolve_rule_backends_and_mirror(
                             snapshot,
                             &slices_by_svc,
                             "GRPCRoute",
                             route_ns,
-                            m_filter,
-                            *pct,
+                            &rule.backend_refs,
                             None,
                             &parsed_filters,
                             true,
-                        ) {
-                            Ok(mc) if static_status.is_none() => Some(mc),
-                            Ok(_)
-                            | Err(BackendResolveErr::NoReadyEndpoints)
-                            | Err(BackendResolveErr::AllZeroWeight) => None,
-                            Err(BackendResolveErr::MixedProtocols) => {
-                                rule_validation_error.get_or_insert("UnsupportedValue");
-                                None
-                            }
-                            Err(BackendResolveErr::StatusReason(reason)) => {
-                                record_ref_error(
-                                    &mut all_refs_resolved,
-                                    &mut ref_error_reason,
-                                    reason,
-                                );
-                                None
-                            }
-                        },
-                        None => None,
+                            &mut all_refs_resolved,
+                            &mut ref_error_reason,
+                            &mut rule_validation_error,
+                        )
+                    else {
+                        continue;
                     };
 
                     let default_matches = [crate::k8s::types::GrpcRouteMatch::default()];
@@ -1409,7 +942,7 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                             }
                         };
 
-                        for (proto, effective_hosts) in &protocol_scopes {
+                        for (proto, effective_hosts) in &attachment.protocol_scopes {
                             staged_endpoints.push(EndpointConfig {
                                 hosts: effective_hosts.clone(),
                                 path: grpc_path.clone(),
@@ -1417,12 +950,6 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                                 listener_protocol: Some(*proto),
                                 method: "POST".to_string(),
                                 match_headers: match_headers.clone(),
-                                match_query_params: Vec::new(),
-                                timeout: None,
-                                max_body_bytes: None,
-                                access_log: None,
-                                compression: None,
-                                cors: None,
                                 output_encoding: OutputEncoding::NoOp,
                                 input_headers: Some(vec!["*".to_string()]),
                                 input_query_strings: Some(vec!["*".to_string()]),
@@ -1432,105 +959,33 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                                 response_headers: parsed_filters.resp_add_headers.clone(),
                                 set_response_headers: parsed_filters.resp_set_headers.clone(),
                                 remove_response_headers: parsed_filters.resp_remove_headers.clone(),
-                                cache_ttl: None,
-                                cache_max_bytes: None,
-                                cache_stale_while_revalidate: None,
-                                rate_limit: None,
-                                auth: None,
-                                authorization: None,
-                                redirect: None,
                                 static_status,
                                 mirror: resolved_mirror.clone(),
                                 backends: resolved_backend.clone().into_iter().collect(),
+                                ..Default::default()
                             });
                         }
                     }
                 }
             }
 
-            if rule_validation_error.is_none() {
-                let unique_listeners: std::collections::BTreeSet<_> =
-                    attached_listeners.into_iter().collect();
-                for key in unique_listeners {
-                    *gw_listener_attached.entry(key).or_insert(0) += 1;
-                }
-                for mut ep in staged_endpoints {
-                    if !claim_route_keys(
-                        &mut seen_routes,
-                        ep.listener_protocol,
-                        &mut ep.hosts,
-                        &ep.method,
-                        ep.path_type,
-                        &ep.path,
-                        &ep.match_headers,
-                        &ep.match_query_params,
-                    ) {
-                        warn!(
-                            grpcroute = %format!("{route_ns}/{route_name}"),
-                            protocol = ?ep.listener_protocol,
-                            path = %ep.path,
-                            "duplicate GRPCRoute conflicted with higher-precedence route; skipping"
-                        );
-                        continue;
-                    }
-                    endpoints.push(ep);
-                }
-            }
-
-            for ps in &mut parent_statuses {
-                if let Some(conds) = ps.get_mut("conditions").and_then(|c| c.as_array_mut()) {
-                    if let Some(err_reason) = rule_validation_error {
-                        if let Some(acc) = conds.iter_mut().find(|c| c["type"] == "Accepted") {
-                            if acc["status"] == "True" {
-                                acc["status"] = serde_json::json!("False");
-                                acc["reason"] = serde_json::json!(err_reason);
-                                acc["message"] = serde_json::json!(
-                                    "One or more GRPCRoute rules contain unsupported or invalid matchers/filters"
-                                );
-                            }
-                        }
-                    }
-                    conds.push(serde_json::json!({
-                        "type": "ResolvedRefs",
-                        "status": if all_refs_resolved { "True" } else { "False" },
-                        "observedGeneration": route_gen,
-                        "reason": ref_error_reason,
-                        "message": if all_refs_resolved { "All backend references resolved" } else { "One or more backend references failed to resolve" },
-                        "lastTransitionTime": TRANSITION_TIME_PLACEHOLDER
-                    }));
-                }
-            }
-
-            if !route_name.is_empty() && !parent_statuses.is_empty() {
-                let mut merged_parents: Vec<serde_json::Value> = route
-                    .status
-                    .as_ref()
-                    .map(|st| {
-                        st.parents
-                            .iter()
-                            .filter(|p| {
-                                p.get("controllerName").and_then(|v| v.as_str())
-                                    != Some(ctrl.controller_name.as_str())
-                            })
-                            .cloned()
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                merged_parents.extend(parent_statuses);
-
-                let enc_ns = percent_encode_component(route_ns);
-                let enc_name = percent_encode_component(route_name);
-                status_patches.push(StatusPatch {
-                    status_path: format!(
-                        "/apis/gateway.networking.k8s.io/v1/namespaces/{enc_ns}/grpcroutes/{enc_name}/status"
-                    ),
-                    body: serde_json::json!({
-                        "status": {
-                            "parents": merged_parents
-                        }
-                    }),
-                });
-            }
+            commit_route_and_emit_status(
+                &GRPC_ROUTE_META,
+                route_ns,
+                route_name,
+                route_gen,
+                route.status.as_ref().map(|s| s.parents.as_slice()),
+                attachment,
+                rule_validation_error,
+                all_refs_resolved,
+                ref_error_reason,
+                staged_endpoints,
+                &mut seen_routes,
+                &mut endpoints,
+                &mut gw_listener_attached,
+                &ctrl.controller_name,
+                &mut status_patches,
+            );
         }
 
         // Emit Gateway `.status` patches with addresses + per-listener conditions & attachedRoutes
@@ -1699,6 +1154,373 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn attach_route_to_gateways(
+    meta: &RouteKindMeta,
+    route_ns: &str,
+    route_gen: i64,
+    parent_refs: &[ParentReference],
+    route_hostnames: &[String],
+    owned_gateways_map: &HashMap<ResourceKey, &Gateway>,
+    gw_listener_accepted: &HashMap<(ResourceKey, String), (bool, &'static str)>,
+    controller_name: &str,
+) -> GatewayRouteAttachment {
+    let mut parent_statuses: Vec<serde_json::Value> = Vec::new();
+    let mut matched_any_owned_parent = false;
+    let mut attached_listeners: Vec<(ResourceKey, String)> = Vec::new();
+    let mut http_hosts: Vec<String> = Vec::new();
+    let mut http_unscoped = false;
+    let mut https_hosts: Vec<String> = Vec::new();
+    let mut https_unscoped = false;
+
+    for parent_ref in parent_refs {
+        let p_group = parent_ref
+            .group
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("gateway.networking.k8s.io");
+        let p_kind = parent_ref
+            .kind
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Gateway");
+        if p_group != "gateway.networking.k8s.io" || p_kind != "Gateway" {
+            continue;
+        }
+        let p_ns = parent_ref
+            .namespace
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(route_ns);
+        let gw_key = ResourceKey::new(p_ns, &parent_ref.name);
+        let Some(gw) = owned_gateways_map.get(&gw_key) else {
+            continue;
+        };
+        matched_any_owned_parent = true;
+
+        let mut accepted = false;
+        let mut reason = "NoMatchingParent";
+        let mut listener_matched = false;
+
+        for listener in &gw.spec.listeners {
+            if let Some(sec) = parent_ref.section_name.as_deref().filter(|s| !s.is_empty()) {
+                if listener.name != sec {
+                    continue;
+                }
+            }
+            if let Some(port) = parent_ref.port {
+                if listener.port != port {
+                    continue;
+                }
+            }
+            let (l_accepted, _) = gw_listener_accepted
+                .get(&(gw_key.clone(), listener.name.clone()))
+                .copied()
+                .unwrap_or((false, "UnsupportedProtocol"));
+            if !l_accepted {
+                continue;
+            }
+            listener_matched = true;
+
+            if !listener_allows_route_ns(listener, p_ns, route_ns)
+                || !listener_allows_route_kind(listener, meta.kind)
+            {
+                reason = "NotAllowedByListeners";
+                continue;
+            }
+
+            let is_https = listener.protocol.eq_ignore_ascii_case("HTTPS");
+            match intersect_hostnames(listener.hostname.as_deref(), route_hostnames) {
+                HostIntersection::Unscoped => {
+                    accepted = true;
+                    if is_https {
+                        https_unscoped = true;
+                    } else {
+                        http_unscoped = true;
+                    }
+                    attached_listeners.push((gw_key.clone(), listener.name.clone()));
+                }
+                HostIntersection::Matched(hs) => {
+                    accepted = true;
+                    let target = if is_https {
+                        &mut https_hosts
+                    } else {
+                        &mut http_hosts
+                    };
+                    for h in hs {
+                        if !target.contains(&h) {
+                            target.push(h);
+                        }
+                    }
+                    attached_listeners.push((gw_key.clone(), listener.name.clone()));
+                }
+                HostIntersection::None => {
+                    if reason == "NoMatchingParent" {
+                        reason = "NoMatchingListenerHostname";
+                    }
+                }
+            }
+        }
+
+        if !listener_matched {
+            reason = "NoMatchingParent";
+        }
+        if accepted {
+            reason = "Accepted";
+        }
+
+        let mut parent_ref_json = serde_json::json!({
+            "group": "gateway.networking.k8s.io",
+            "kind": "Gateway",
+            "namespace": p_ns,
+            "name": parent_ref.name,
+        });
+        if let Some(sec) = parent_ref.section_name.as_deref().filter(|s| !s.is_empty()) {
+            parent_ref_json["sectionName"] = serde_json::json!(sec);
+        }
+        if let Some(port) = parent_ref.port {
+            parent_ref_json["port"] = serde_json::json!(port);
+        }
+        parent_statuses.push(serde_json::json!({
+            "parentRef": parent_ref_json,
+            "controllerName": controller_name,
+            "conditions": [
+                {
+                    "type": "Accepted",
+                    "status": if accepted { "True" } else { "False" },
+                    "observedGeneration": route_gen,
+                    "reason": reason,
+                    "message": if accepted { meta.accepted_msg } else { meta.rejected_msg },
+                    "lastTransitionTime": TRANSITION_TIME_PLACEHOLDER
+                }
+            ]
+        }));
+    }
+
+    let mut protocol_scopes: Vec<(ListenerProtocol, Vec<String>)> = Vec::new();
+    if http_unscoped || !http_hosts.is_empty() {
+        let hs = if http_unscoped {
+            Vec::new()
+        } else {
+            http_hosts.sort();
+            http_hosts
+        };
+        protocol_scopes.push((ListenerProtocol::Http, hs));
+    }
+    if https_unscoped || !https_hosts.is_empty() {
+        let hs = if https_unscoped {
+            Vec::new()
+        } else {
+            https_hosts.sort();
+            https_hosts
+        };
+        protocol_scopes.push((ListenerProtocol::Https, hs));
+    }
+
+    GatewayRouteAttachment {
+        matched_any_owned_parent,
+        parent_statuses,
+        attached_listeners,
+        protocol_scopes,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_rule_backends_and_mirror(
+    snapshot: &KubeSnapshot,
+    slices_by_svc: &HashMap<(String, String), Vec<&EndpointSlice>>,
+    route_kind: &str,
+    route_ns: &str,
+    backend_refs: &[crate::k8s::types::HttpBackendRef],
+    backend_timeout: Option<Duration>,
+    parsed_filters: &ParsedRouteFilters,
+    force_grpc: bool,
+    all_refs_resolved: &mut bool,
+    ref_error_reason: &mut &'static str,
+    rule_validation_error: &mut Option<&'static str>,
+) -> Option<(Option<BackendConfig>, Option<u16>, Option<MirrorConfig>)> {
+    let (resolved_backend, static_status) = if parsed_filters.redirect.is_some() {
+        (None, None)
+    } else {
+        match resolve_route_backend(
+            snapshot,
+            slices_by_svc,
+            route_kind,
+            route_ns,
+            backend_refs,
+            backend_timeout,
+            parsed_filters,
+            force_grpc,
+        ) {
+            Ok((b, warn_reason)) => {
+                if let Some(r) = warn_reason {
+                    record_ref_error(all_refs_resolved, ref_error_reason, r);
+                }
+                (Some(b), None)
+            }
+            Err(BackendResolveErr::AllZeroWeight) => (None, Some(500)),
+            Err(BackendResolveErr::NoReadyEndpoints) => (None, Some(503)),
+            Err(BackendResolveErr::MixedProtocols) => {
+                rule_validation_error.get_or_insert("UnsupportedValue");
+                return None;
+            }
+            Err(BackendResolveErr::StatusReason(reason)) => {
+                record_ref_error(all_refs_resolved, ref_error_reason, reason);
+                (None, Some(500))
+            }
+        }
+    };
+
+    // Always evaluate mirror backendRef for ResolvedRefs status even if primary is 503.
+    let resolved_mirror = match &parsed_filters.mirror {
+        Some((m_filter, pct)) => match resolve_mirror_filter(
+            snapshot,
+            slices_by_svc,
+            route_kind,
+            route_ns,
+            m_filter,
+            *pct,
+            backend_timeout,
+            parsed_filters,
+            force_grpc,
+        ) {
+            Ok(mc) if static_status.is_none() => Some(mc),
+            Ok(_)
+            | Err(BackendResolveErr::NoReadyEndpoints)
+            | Err(BackendResolveErr::AllZeroWeight) => None,
+            Err(BackendResolveErr::MixedProtocols) => {
+                rule_validation_error.get_or_insert("UnsupportedValue");
+                None
+            }
+            Err(BackendResolveErr::StatusReason(reason)) => {
+                record_ref_error(all_refs_resolved, ref_error_reason, reason);
+                None
+            }
+        },
+        None => None,
+    };
+
+    Some((resolved_backend, static_status, resolved_mirror))
+}
+
+fn apply_path_rewrite(
+    backend: &mut BackendConfig,
+    raw_path: &str,
+    parsed_filters: &ParsedRouteFilters,
+) {
+    if let Some(rep_prefix) = &parsed_filters.rewrite_replace_prefix {
+        backend.strip_prefix = Some(raw_path.to_string());
+        backend.add_prefix = Some(rep_prefix.clone());
+    } else if let Some(rep_full) = &parsed_filters.rewrite_replace_full {
+        backend.url_pattern = Some(rep_full.clone());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_route_and_emit_status(
+    meta: &RouteKindMeta,
+    route_ns: &str,
+    route_name: &str,
+    route_gen: i64,
+    existing_parents: Option<&[serde_json::Value]>,
+    mut attachment: GatewayRouteAttachment,
+    rule_validation_error: Option<&'static str>,
+    all_refs_resolved: bool,
+    ref_error_reason: &'static str,
+    staged_endpoints: Vec<EndpointConfig>,
+    seen_routes: &mut HashSet<RouteConflictKey>,
+    endpoints: &mut Vec<EndpointConfig>,
+    gw_listener_attached: &mut HashMap<(ResourceKey, String), usize>,
+    controller_name: &str,
+    status_patches: &mut Vec<StatusPatch>,
+) {
+    // Atomic commit: only install endpoints and count attachedRoutes when ALL rules passed validation.
+    if rule_validation_error.is_none() {
+        let unique_listeners: std::collections::BTreeSet<_> =
+            attachment.attached_listeners.into_iter().collect();
+        for key in unique_listeners {
+            *gw_listener_attached.entry(key).or_insert(0) += 1;
+        }
+        for mut ep in staged_endpoints {
+            if !claim_route_keys(
+                seen_routes,
+                ep.listener_protocol,
+                &mut ep.hosts,
+                &ep.method,
+                ep.path_type,
+                &ep.path,
+                &ep.match_headers,
+                &ep.match_query_params,
+            ) {
+                warn!(
+                    route_kind = meta.kind,
+                    route = %format!("{route_ns}/{route_name}"),
+                    protocol = ?ep.listener_protocol,
+                    method = %ep.method,
+                    path = %ep.path,
+                    "duplicate route conflicted with higher-precedence route; skipping"
+                );
+                continue;
+            }
+            endpoints.push(ep);
+        }
+    }
+
+    // Attach ResolvedRefs (and update Accepted only if it was previously True,
+    // preserving earlier parent rejection reasons like NotAllowedByListeners).
+    for ps in &mut attachment.parent_statuses {
+        if let Some(conds) = ps.get_mut("conditions").and_then(|c| c.as_array_mut()) {
+            if let Some(err_reason) = rule_validation_error {
+                if let Some(acc) = conds.iter_mut().find(|c| c["type"] == "Accepted") {
+                    if acc["status"] == "True" {
+                        acc["status"] = serde_json::json!("False");
+                        acc["reason"] = serde_json::json!(err_reason);
+                        acc["message"] = serde_json::json!(meta.invalid_rules_msg);
+                    }
+                }
+            }
+            conds.push(serde_json::json!({
+                "type": "ResolvedRefs",
+                "status": if all_refs_resolved { "True" } else { "False" },
+                "observedGeneration": route_gen,
+                "reason": ref_error_reason,
+                "message": if all_refs_resolved { "All backend references resolved" } else { "One or more backend references failed to resolve" },
+                "lastTransitionTime": TRANSITION_TIME_PLACEHOLDER
+            }));
+        }
+    }
+
+    if !route_name.is_empty() && !attachment.parent_statuses.is_empty() {
+        // Preserve existing parent statuses owned by OTHER Gateway controllers.
+        let mut merged_parents: Vec<serde_json::Value> = existing_parents
+            .map(|parents| {
+                parents
+                    .iter()
+                    .filter(|p| {
+                        p.get("controllerName").and_then(|v| v.as_str()) != Some(controller_name)
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        merged_parents.extend(attachment.parent_statuses);
+
+        let enc_ns = percent_encode_component(route_ns);
+        let enc_name = percent_encode_component(route_name);
+        status_patches.push(StatusPatch {
+            status_path: format!(
+                "/apis/gateway.networking.k8s.io/v1/namespaces/{enc_ns}/{}/{enc_name}/status",
+                meta.plural
+            ),
+            body: serde_json::json!({
+                "status": {
+                    "parents": merged_parents
+                }
+            }),
+        });
+    }
+}
+
 fn is_core_group(g: &str) -> bool {
     g.is_empty() || g.eq_ignore_ascii_case("core")
 }
@@ -1707,12 +1529,7 @@ fn is_core_group(g: &str) -> bool {
 /// Prevents SSRF via authority injection (`@host`), query/fragment smuggling, template brace
 /// interpretation, and CRLF / control-byte injection.
 fn is_valid_kube_path_value(p: &str) -> bool {
-    p.starts_with('/')
-        && !p.contains('?')
-        && !p.contains('#')
-        && !p.contains('{')
-        && !p.contains('}')
-        && !p.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    is_valid_path_prefix(p) && !p.contains('{') && !p.contains('}')
 }
 
 fn is_forbidden_modifier_header(lower_name: &str) -> bool {
@@ -1751,7 +1568,7 @@ fn sort_meta_key(meta: &crate::k8s::types::ObjectMeta) -> (&str, &str, &str) {
 
 #[allow(clippy::too_many_arguments)]
 fn claim_route_keys(
-    seen: &mut HashSet<SeenRouteKey>,
+    seen: &mut HashSet<RouteConflictKey>,
     proto: Option<ListenerProtocol>,
     hosts: &mut Vec<String>,
     method: &str,
@@ -1761,13 +1578,8 @@ fn claim_route_keys(
     match_query_params: &[QueryParamMatch],
 ) -> bool {
     let is_prefix = path_type == PathType::Prefix;
-    let norm_path = if is_prefix && raw_path.len() > 1 {
-        let trimmed = raw_path.trim_end_matches('/');
-        if trimmed.is_empty() {
-            "/".to_string()
-        } else {
-            trimmed.to_string()
-        }
+    let norm_path = if is_prefix {
+        normalize_k8s_prefix(raw_path)
     } else {
         raw_path.to_string()
     };
@@ -1785,35 +1597,23 @@ fn claim_route_keys(
     norm_qps.sort();
 
     // An unscoped (`proto = None`) route claims both HTTP and HTTPS slots so Ingress vs Gateway conflicts are caught
-    let protos: &[Option<ListenerProtocol>] = match proto {
-        Some(p) => &[Some(p)],
-        None => &[Some(ListenerProtocol::Http), Some(ListenerProtocol::Https)],
+    let protos = canonical_route_protocols(proto);
+    let make_key = |host: Option<String>, protocol: ListenerProtocol| RouteConflictKey {
+        host,
+        protocol,
+        method: method.to_string(),
+        is_prefix,
+        path: norm_path.clone(),
+        match_headers: norm_hdrs.clone(),
+        match_query_params: norm_qps.clone(),
     };
 
     if hosts.is_empty() {
-        for &p in protos {
-            if seen.contains(&(
-                p,
-                None,
-                method.to_string(),
-                is_prefix,
-                norm_path.clone(),
-                norm_hdrs.clone(),
-                norm_qps.clone(),
-            )) {
-                return false;
-            }
+        if protos.iter().any(|&p| seen.contains(&make_key(None, p))) {
+            return false;
         }
         for &p in protos {
-            seen.insert((
-                p,
-                None,
-                method.to_string(),
-                is_prefix,
-                norm_path.clone(),
-                norm_hdrs.clone(),
-                norm_qps.clone(),
-            ));
+            seen.insert(make_key(None, p));
         }
         true
     } else {
@@ -1821,28 +1621,12 @@ fn claim_route_keys(
         // traffic for non-conflicting sibling hosts on the same multi-host route.
         let mut retained_hosts = Vec::with_capacity(hosts.len());
         for h in hosts.iter() {
-            let conflicted = protos.iter().any(|&p| {
-                seen.contains(&(
-                    p,
-                    Some(h.clone()),
-                    method.to_string(),
-                    is_prefix,
-                    norm_path.clone(),
-                    norm_hdrs.clone(),
-                    norm_qps.clone(),
-                ))
-            });
+            let conflicted = protos
+                .iter()
+                .any(|&p| seen.contains(&make_key(Some(h.clone()), p)));
             if !conflicted {
                 for &p in protos {
-                    seen.insert((
-                        p,
-                        Some(h.clone()),
-                        method.to_string(),
-                        is_prefix,
-                        norm_path.clone(),
-                        norm_hdrs.clone(),
-                        norm_qps.clone(),
-                    ));
+                    seen.insert(make_key(Some(h.clone()), p));
                 }
                 retained_hosts.push(h.clone());
             }
@@ -2353,35 +2137,12 @@ fn resolve_ingress_backend(
 
     Ok(BackendConfig {
         hosts: resolved.urls.into_iter().map(HostEntry::Url).collect(),
-        lb_strategy: Default::default(),
-        discovery: None,
-        url_pattern: None,
         strip_prefix,
         add_prefix,
-        method: None,
-        timeout: None,
-        group: None,
-        target: None,
-        is_collection: false,
-        allow: Vec::new(),
-        deny: Vec::new(),
-        mapping: HashMap::new(),
-        extra_headers: HashMap::new(),
-        remove_request_headers: Vec::new(),
-        on_error: Default::default(),
-        fallback: None,
         retries,
-        retry_backoff: Duration::from_millis(50),
-        retry_non_idempotent: false,
-        retry_on_status: Vec::new(),
-        retry_budget: None,
-        circuit_breaker: None,
         http2_only: resolved.http2_only,
-        tls: None,
-        host_header: None,
         preserve_host,
-        health_check: None,
-        outlier_detection: None,
+        ..Default::default()
     })
 }
 
@@ -2420,76 +2181,99 @@ fn parse_mirror_percentage(m: &HttpRequestMirrorFilter) -> Result<f64, &'static 
     Ok(100.0)
 }
 
+fn apply_header_modifier(
+    modifier: Option<&HttpHeaderFilter>,
+    set_dst: &mut HashMap<String, String>,
+    add_dst: &mut HashMap<String, String>,
+    remove_dst: &mut Vec<String>,
+) -> Result<(), &'static str> {
+    let Some(m) = modifier else {
+        return Ok(());
+    };
+    for h in &m.set {
+        let (k, v) = validate_header_kv(&h.name, &h.value).ok_or("UnsupportedValue")?;
+        set_dst.insert(k, v);
+    }
+    for h in &m.add {
+        let (k, v) = validate_header_kv(&h.name, &h.value).ok_or("UnsupportedValue")?;
+        add_dst
+            .entry(k)
+            .and_modify(|existing| {
+                existing.push(',');
+                existing.push_str(&v);
+            })
+            .or_insert(v);
+    }
+    for r in &m.remove {
+        let k = validate_header_name_only(r).ok_or("UnsupportedValue")?;
+        if !remove_dst.contains(&k) {
+            remove_dst.push(k);
+        }
+    }
+    Ok(())
+}
+
+fn parse_request_mirror_filter(
+    mirror_slot: &mut Option<(HttpRequestMirrorFilter, f64)>,
+    raw: Option<&HttpRequestMirrorFilter>,
+    forbid_with_redirect: bool,
+) -> Result<(), &'static str> {
+    if forbid_with_redirect || mirror_slot.is_some() {
+        return Err("IncompatibleFilters");
+    }
+    let Some(rm) = raw else {
+        return Err("UnsupportedValue");
+    };
+    if rm.backend_ref.name.trim().is_empty() {
+        return Err("UnsupportedValue");
+    }
+    let pct = parse_mirror_percentage(rm)?;
+    *mirror_slot = Some((rm.clone(), pct));
+    Ok(())
+}
+
+fn parse_path_modifier(
+    modifier: &HttpPathModifier,
+) -> Result<(Option<String>, Option<String>), &'static str> {
+    if modifier.modifier_type == "ReplaceFullPath" {
+        let val = modifier
+            .replace_full_path
+            .as_deref()
+            .filter(|s| is_valid_kube_path_value(s))
+            .ok_or("UnsupportedValue")?;
+        Ok((Some(val.to_string()), None))
+    } else if modifier.modifier_type == "ReplacePrefixMatch" {
+        let val = modifier
+            .replace_prefix_match
+            .as_deref()
+            .filter(|s| is_valid_kube_path_value(s))
+            .ok_or("UnsupportedValue")?;
+        Ok((None, Some(val.to_string())))
+    } else {
+        Err("UnsupportedValue")
+    }
+}
+
 fn parse_grpc_route_filters(
     filters: &[GrpcRouteFilter],
 ) -> Result<ParsedRouteFilters, &'static str> {
     let mut out = ParsedRouteFilters::default();
     for f in filters {
         match f.filter_type.as_str() {
-            "RequestHeaderModifier" => {
-                if let Some(m) = &f.request_header_modifier {
-                    for h in &m.set {
-                        let (k, v) =
-                            validate_header_kv(&h.name, &h.value).ok_or("UnsupportedValue")?;
-                        out.req_set_headers.insert(k, v);
-                    }
-                    for h in &m.add {
-                        let (k, v) =
-                            validate_header_kv(&h.name, &h.value).ok_or("UnsupportedValue")?;
-                        out.req_add_headers
-                            .entry(k)
-                            .and_modify(|existing| {
-                                existing.push(',');
-                                existing.push_str(&v);
-                            })
-                            .or_insert(v);
-                    }
-                    for r in &m.remove {
-                        let k = validate_header_name_only(r).ok_or("UnsupportedValue")?;
-                        if !out.req_remove_headers.contains(&k) {
-                            out.req_remove_headers.push(k);
-                        }
-                    }
-                }
-            }
-            "ResponseHeaderModifier" => {
-                if let Some(m) = &f.response_header_modifier {
-                    for h in &m.set {
-                        let (k, v) =
-                            validate_header_kv(&h.name, &h.value).ok_or("UnsupportedValue")?;
-                        out.resp_set_headers.insert(k, v);
-                    }
-                    for h in &m.add {
-                        let (k, v) =
-                            validate_header_kv(&h.name, &h.value).ok_or("UnsupportedValue")?;
-                        out.resp_add_headers
-                            .entry(k)
-                            .and_modify(|existing| {
-                                existing.push(',');
-                                existing.push_str(&v);
-                            })
-                            .or_insert(v);
-                    }
-                    for r in &m.remove {
-                        let k = validate_header_name_only(r).ok_or("UnsupportedValue")?;
-                        if !out.resp_remove_headers.contains(&k) {
-                            out.resp_remove_headers.push(k);
-                        }
-                    }
-                }
-            }
+            "RequestHeaderModifier" => apply_header_modifier(
+                f.request_header_modifier.as_ref(),
+                &mut out.req_set_headers,
+                &mut out.req_add_headers,
+                &mut out.req_remove_headers,
+            )?,
+            "ResponseHeaderModifier" => apply_header_modifier(
+                f.response_header_modifier.as_ref(),
+                &mut out.resp_set_headers,
+                &mut out.resp_add_headers,
+                &mut out.resp_remove_headers,
+            )?,
             "RequestMirror" => {
-                if out.mirror.is_some() {
-                    return Err("IncompatibleFilters");
-                }
-                let Some(rm) = &f.request_mirror else {
-                    return Err("UnsupportedValue");
-                };
-                if rm.backend_ref.name.trim().is_empty() {
-                    return Err("UnsupportedValue");
-                }
-                let pct = parse_mirror_percentage(rm)?;
-                out.mirror = Some((rm.clone(), pct));
+                parse_request_mirror_filter(&mut out.mirror, f.request_mirror.as_ref(), false)?
             }
             _ => return Err("UnsupportedValue"),
         }
@@ -2506,58 +2290,18 @@ fn parse_http_route_filters(
 
     for f in filters {
         match f.filter_type.as_str() {
-            "RequestHeaderModifier" => {
-                if let Some(m) = &f.request_header_modifier {
-                    for h in &m.set {
-                        let (k, v) =
-                            validate_header_kv(&h.name, &h.value).ok_or("UnsupportedValue")?;
-                        out.req_set_headers.insert(k, v);
-                    }
-                    for h in &m.add {
-                        let (k, v) =
-                            validate_header_kv(&h.name, &h.value).ok_or("UnsupportedValue")?;
-                        out.req_add_headers
-                            .entry(k)
-                            .and_modify(|existing| {
-                                existing.push(',');
-                                existing.push_str(&v);
-                            })
-                            .or_insert(v);
-                    }
-                    for r in &m.remove {
-                        let k = validate_header_name_only(r).ok_or("UnsupportedValue")?;
-                        if !out.req_remove_headers.contains(&k) {
-                            out.req_remove_headers.push(k);
-                        }
-                    }
-                }
-            }
-            "ResponseHeaderModifier" => {
-                if let Some(m) = &f.response_header_modifier {
-                    for h in &m.set {
-                        let (k, v) =
-                            validate_header_kv(&h.name, &h.value).ok_or("UnsupportedValue")?;
-                        out.resp_set_headers.insert(k, v);
-                    }
-                    for h in &m.add {
-                        let (k, v) =
-                            validate_header_kv(&h.name, &h.value).ok_or("UnsupportedValue")?;
-                        out.resp_add_headers
-                            .entry(k)
-                            .and_modify(|existing| {
-                                existing.push(',');
-                                existing.push_str(&v);
-                            })
-                            .or_insert(v);
-                    }
-                    for r in &m.remove {
-                        let k = validate_header_name_only(r).ok_or("UnsupportedValue")?;
-                        if !out.resp_remove_headers.contains(&k) {
-                            out.resp_remove_headers.push(k);
-                        }
-                    }
-                }
-            }
+            "RequestHeaderModifier" => apply_header_modifier(
+                f.request_header_modifier.as_ref(),
+                &mut out.req_set_headers,
+                &mut out.req_add_headers,
+                &mut out.req_remove_headers,
+            )?,
+            "ResponseHeaderModifier" => apply_header_modifier(
+                f.response_header_modifier.as_ref(),
+                &mut out.resp_set_headers,
+                &mut out.resp_add_headers,
+                &mut out.resp_remove_headers,
+            )?,
             "RequestRedirect" => {
                 if saw_redirect || saw_rewrite {
                     return Err("IncompatibleFilters");
@@ -2587,23 +2331,7 @@ fn parse_http_route_filters(
                 }
                 let (path, replace_prefix) = match &rr.path {
                     None => (None, None),
-                    Some(p) if p.modifier_type == "ReplaceFullPath" => {
-                        let val = p
-                            .replace_full_path
-                            .as_deref()
-                            .filter(|s| is_valid_kube_path_value(s))
-                            .ok_or("UnsupportedValue")?;
-                        (Some(val.to_string()), None)
-                    }
-                    Some(p) if p.modifier_type == "ReplacePrefixMatch" => {
-                        let val = p
-                            .replace_prefix_match
-                            .as_deref()
-                            .filter(|s| is_valid_kube_path_value(s))
-                            .ok_or("UnsupportedValue")?;
-                        (None, Some(val.to_string()))
-                    }
-                    Some(_) => return Err("UnsupportedValue"),
+                    Some(p) => parse_path_modifier(p)?,
                 };
                 let status_code = match rr.status_code {
                     None => 302,
@@ -2635,38 +2363,16 @@ fn parse_http_route_filters(
                     out.rewrite_hostname = Some(norm);
                 }
                 if let Some(p) = &rw.path {
-                    if p.modifier_type == "ReplaceFullPath" {
-                        let val = p
-                            .replace_full_path
-                            .as_deref()
-                            .filter(|s| is_valid_kube_path_value(s))
-                            .ok_or("UnsupportedValue")?;
-                        out.rewrite_replace_full = Some(val.to_string());
-                    } else if p.modifier_type == "ReplacePrefixMatch" {
-                        let val = p
-                            .replace_prefix_match
-                            .as_deref()
-                            .filter(|s| is_valid_kube_path_value(s))
-                            .ok_or("UnsupportedValue")?;
-                        out.rewrite_replace_prefix = Some(val.to_string());
-                    } else {
-                        return Err("UnsupportedValue");
-                    }
+                    let (full, prefix) = parse_path_modifier(p)?;
+                    out.rewrite_replace_full = full;
+                    out.rewrite_replace_prefix = prefix;
                 }
             }
-            "RequestMirror" => {
-                if saw_redirect || out.mirror.is_some() {
-                    return Err("IncompatibleFilters");
-                }
-                let Some(rm) = &f.request_mirror else {
-                    return Err("UnsupportedValue");
-                };
-                if rm.backend_ref.name.trim().is_empty() {
-                    return Err("UnsupportedValue");
-                }
-                let pct = parse_mirror_percentage(rm)?;
-                out.mirror = Some((rm.clone(), pct));
-            }
+            "RequestMirror" => parse_request_mirror_filter(
+                &mut out.mirror,
+                f.request_mirror.as_ref(),
+                saw_redirect,
+            )?,
             // Fail closed on unknown / unsupported filters (e.g. ExtensionRef auth/WAF)
             _ => return Err("UnsupportedValue"),
         }
@@ -2675,6 +2381,50 @@ fn parse_http_route_filters(
         return Err("IncompatibleFilters");
     }
     Ok(out)
+}
+
+struct ServiceBackendRef<'a> {
+    group: Option<&'a str>,
+    kind: Option<&'a str>,
+    namespace: Option<&'a str>,
+    name: &'a str,
+    port: Option<u16>,
+}
+
+fn resolve_gateway_service_ref(
+    snapshot: &KubeSnapshot,
+    slices_by_svc: &HashMap<(String, String), Vec<&EndpointSlice>>,
+    route_kind: &str,
+    route_ns: &str,
+    bref: ServiceBackendRef<'_>,
+) -> Result<ResolvedServiceEndpoints, BackendResolveErr> {
+    let group = bref.group.unwrap_or("");
+    let kind = bref.kind.filter(|s| !s.is_empty()).unwrap_or("Service");
+    if !is_core_group(group) || kind != "Service" {
+        return Err(BackendResolveErr::StatusReason("InvalidKind"));
+    }
+    let target_ns = bref.namespace.filter(|s| !s.is_empty()).unwrap_or(route_ns);
+    if !is_ref_permitted(
+        snapshot,
+        "gateway.networking.k8s.io",
+        route_kind,
+        route_ns,
+        "",
+        "Service",
+        target_ns,
+        bref.name,
+    ) {
+        return Err(BackendResolveErr::StatusReason("RefNotPermitted"));
+    }
+    resolve_service_endpoints(
+        snapshot,
+        slices_by_svc,
+        target_ns,
+        bref.name,
+        bref.port.map(i32::from),
+        None,
+        None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2690,40 +2440,18 @@ fn resolve_mirror_filter(
     force_grpc: bool,
 ) -> Result<MirrorConfig, BackendResolveErr> {
     let bref = &mirror_filter.backend_ref;
-    let group = bref.group.as_deref().unwrap_or("");
-    let kind = bref
-        .kind
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Service");
-    if !is_core_group(group) || kind != "Service" {
-        return Err(BackendResolveErr::StatusReason("InvalidKind"));
-    }
-    let target_ns = bref
-        .namespace
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(route_ns);
-    if !is_ref_permitted(
-        snapshot,
-        "gateway.networking.k8s.io",
-        route_kind,
-        route_ns,
-        "",
-        "Service",
-        target_ns,
-        &bref.name,
-    ) {
-        return Err(BackendResolveErr::StatusReason("RefNotPermitted"));
-    }
-    let resolved = resolve_service_endpoints(
+    let resolved = resolve_gateway_service_ref(
         snapshot,
         slices_by_svc,
-        target_ns,
-        &bref.name,
-        bref.port.map(i32::from),
-        None,
-        None,
+        route_kind,
+        route_ns,
+        ServiceBackendRef {
+            group: bref.group.as_deref(),
+            kind: bref.kind.as_deref(),
+            namespace: bref.namespace.as_deref(),
+            name: &bref.name,
+            port: bref.port,
+        },
     )?;
     let (host_header, preserve_host) = match &filters.rewrite_hostname {
         Some(hh) => (Some(hh.clone()), false),
@@ -2732,35 +2460,11 @@ fn resolve_mirror_filter(
     Ok(MirrorConfig {
         backend: BackendConfig {
             hosts: resolved.urls.into_iter().map(HostEntry::Url).collect(),
-            lb_strategy: Default::default(),
-            discovery: None,
-            url_pattern: None,
-            strip_prefix: None,
-            add_prefix: None,
-            method: None,
             timeout: backend_timeout,
-            group: None,
-            target: None,
-            is_collection: false,
-            allow: Vec::new(),
-            deny: Vec::new(),
-            mapping: HashMap::new(),
-            extra_headers: HashMap::new(),
-            remove_request_headers: Vec::new(),
-            on_error: Default::default(),
-            fallback: None,
-            retries: 0,
-            retry_backoff: Duration::from_millis(50),
-            retry_non_idempotent: false,
-            retry_on_status: Vec::new(),
-            retry_budget: None,
-            circuit_breaker: None,
             http2_only: force_grpc || resolved.http2_only,
-            tls: None,
             host_header,
             preserve_host,
-            health_check: None,
-            outlier_detection: None,
+            ..Default::default()
         },
         percentage,
     })
@@ -2792,43 +2496,19 @@ fn resolve_route_backend(
     };
 
     for bref in backend_refs {
-        let group = bref.group.as_deref().unwrap_or("");
-        let kind = bref
-            .kind
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Service");
-        if !is_core_group(group) || kind != "Service" {
-            record_local_ref_err(&mut ref_err, "InvalidKind");
-            continue;
-        }
-        let target_ns = bref
-            .namespace
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(route_ns);
-        if !is_ref_permitted(
-            snapshot,
-            "gateway.networking.k8s.io",
-            route_kind,
-            route_ns,
-            "",
-            "Service",
-            target_ns,
-            &bref.name,
-        ) {
-            record_local_ref_err(&mut ref_err, "RefNotPermitted");
-            continue;
-        }
         let weight = bref.weight.unwrap_or(1);
-        match resolve_service_endpoints(
+        match resolve_gateway_service_ref(
             snapshot,
             slices_by_svc,
-            target_ns,
-            &bref.name,
-            bref.port.map(i32::from),
-            None,
-            None,
+            route_kind,
+            route_ns,
+            ServiceBackendRef {
+                group: bref.group.as_deref(),
+                kind: bref.kind.as_deref(),
+                namespace: bref.namespace.as_deref(),
+                name: &bref.name,
+                port: bref.port,
+            },
         ) {
             Ok(resolved) => {
                 if weight > 0 {
@@ -2908,35 +2588,11 @@ fn resolve_route_backend(
     Ok((
         BackendConfig {
             hosts,
-            lb_strategy: Default::default(),
-            discovery: None,
-            url_pattern: None,
-            strip_prefix: None,
-            add_prefix: None,
-            method: None,
             timeout: backend_timeout,
-            group: None,
-            target: None,
-            is_collection: false,
-            allow: Vec::new(),
-            deny: Vec::new(),
-            mapping: HashMap::new(),
-            extra_headers: HashMap::new(),
-            remove_request_headers: Vec::new(),
-            on_error: Default::default(),
-            fallback: None,
-            retries: 0,
-            retry_backoff: Duration::from_millis(50),
-            retry_non_idempotent: false,
-            retry_on_status: Vec::new(),
-            retry_budget: None,
-            circuit_breaker: None,
             http2_only: all_http2,
-            tls: None,
             host_header,
             preserve_host,
-            health_check: None,
-            outlier_detection: None,
+            ..Default::default()
         },
         ref_err,
     ))
@@ -2976,14 +2632,10 @@ fn parse_ingress_rate_limit(ann: &BTreeMap<String, String>) -> Option<RateLimitC
         _ => RateLimitStrategy::Ip,
     };
     Some(RateLimitConfig {
-        disabled: false,
         per_second: rps,
         burst,
         strategy,
-        header: None,
-        claim: None,
-        overflow_multiplier: 10,
-        cluster_mode: None,
+        ..Default::default()
     })
 }
 
@@ -3001,24 +2653,8 @@ fn parse_ingress_cors(ann: &BTreeMap<String, String>) -> Option<CorsConfig> {
         return None;
     }
     Some(CorsConfig {
-        disabled: false,
         allow_origins,
-        allow_methods: vec![
-            "GET".into(),
-            "POST".into(),
-            "PUT".into(),
-            "PATCH".into(),
-            "DELETE".into(),
-            "OPTIONS".into(),
-        ],
-        allow_headers: vec![
-            "Authorization".into(),
-            "Content-Type".into(),
-            "X-API-Key".into(),
-        ],
-        expose_headers: Vec::new(),
-        allow_credentials: false,
-        max_age: Duration::from_secs(43200),
+        ..Default::default()
     })
 }
 

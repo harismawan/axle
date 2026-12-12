@@ -16,7 +16,7 @@ use std::fmt;
 use std::fs::File;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Once};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use tracing::warn;
 
@@ -170,7 +170,22 @@ impl Body for UpstreamBody {
 
 pub type UpstreamClient = Client<HttpsConnector<HttpConnector>, UpstreamBody>;
 
-static INIT_CRYPTO: Once = Once::new();
+fn finish_https_connector(
+    connector_builder: hyper_rustls::HttpsConnectorBuilder<
+        hyper_rustls::builderstates::WantsProtocols1,
+    >,
+    http: HttpConnector,
+    http2_only: bool,
+) -> HttpsConnector<HttpConnector> {
+    if http2_only {
+        connector_builder.enable_http2().wrap_connector(http)
+    } else {
+        connector_builder
+            .enable_http1()
+            .enable_http2()
+            .wrap_connector(http)
+    }
+}
 
 pub fn build_upstream_client(cfg: &ServerConfig) -> UpstreamClient {
     build_upstream_client_inner(cfg, false)
@@ -215,10 +230,7 @@ fn apply_upstream_client_options(
 }
 
 fn build_upstream_client_inner(cfg: &ServerConfig, http2_only: bool) -> UpstreamClient {
-    #[allow(deprecated)]
-    INIT_CRYPTO.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
+    crate::tls::ensure_crypto_provider();
 
     let mut http = HttpConnector::new();
     let mut builder = Client::builder(TokioExecutor::new());
@@ -227,14 +239,7 @@ fn build_upstream_client_inner(cfg: &ServerConfig, http2_only: bool) -> Upstream
     let https_builder = hyper_rustls::HttpsConnectorBuilder::new()
         .with_webpki_roots()
         .https_or_http();
-    let https = if http2_only {
-        https_builder.enable_http2().wrap_connector(http)
-    } else {
-        https_builder
-            .enable_http1()
-            .enable_http2()
-            .wrap_connector(http)
-    };
+    let https = finish_https_connector(https_builder, http, http2_only);
 
     builder.build(https)
 }
@@ -287,10 +292,7 @@ pub fn build_custom_upstream_client(
     tls: &BackendTlsConfig,
     http2_only: bool,
 ) -> Result<UpstreamClient, ConfigError> {
-    #[allow(deprecated)]
-    INIT_CRYPTO.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
+    crate::tls::ensure_crypto_provider();
 
     let wants_auth = if tls.insecure_skip_verify {
         warn!(
@@ -301,30 +303,8 @@ pub fn build_custom_upstream_client(
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
     } else if let Some(ca_path) = &tls.ca_file {
-        let f = File::open(ca_path).map_err(|e| {
-            ConfigError::Compile(format!(
-                "failed to open backend tls.ca_file '{ca_path}': {e}"
-            ))
-        })?;
-        let certs: Vec<_> = CertificateDer::pem_reader_iter(f)
-            .collect::<Result<_, _>>()
-            .map_err(|e| {
-                ConfigError::Compile(format!(
-                    "failed to parse PEM certs in backend tls.ca_file '{ca_path}': {e}"
-                ))
-            })?;
-        if certs.is_empty() {
-            return Err(ConfigError::Compile(format!(
-                "no CA certificates found in backend tls.ca_file '{ca_path}'"
-            )));
-        }
-        let mut roots = rustls::RootCertStore::empty();
-        let (added, ignored) = roots.add_parsable_certificates(certs);
-        if added == 0 || ignored > 0 {
-            return Err(ConfigError::Compile(format!(
-                "invalid CA certificate(s) in backend tls.ca_file '{ca_path}' (valid={added}, invalid={ignored})"
-            )));
-        }
+        let roots = crate::tls::load_root_cert_store(ca_path, "backend tls.ca_file")
+            .map_err(|e| ConfigError::Compile(e.to_string()))?;
         rustls::ClientConfig::builder().with_root_certificates(roots)
     } else {
         rustls::ClientConfig::builder().with_webpki_roots()
@@ -387,14 +367,7 @@ pub fn build_custom_upstream_client(
         connector_builder
     };
 
-    let https = if http2_only {
-        connector_builder.enable_http2().wrap_connector(http)
-    } else {
-        connector_builder
-            .enable_http1()
-            .enable_http2()
-            .wrap_connector(http)
-    };
+    let https = finish_https_connector(connector_builder, http, http2_only);
 
     Ok(builder.build(https))
 }

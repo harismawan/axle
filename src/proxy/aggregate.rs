@@ -1,17 +1,12 @@
-use crate::config::compiled::{
-    CompiledBackend, CompiledEndpoint, CompiledMapping, FieldTree, HostOverride, ResolveUriError,
-};
+use crate::config::compiled::{CompiledBackend, CompiledEndpoint, CompiledMapping, FieldTree};
 use crate::config::ErrorStrategy;
 use crate::metrics::Metrics;
-use crate::proxy::client::{
-    is_forwarding_header, is_hop_by_hop_header, parse_connection_headers, UpstreamBody,
-    UpstreamClient,
-};
+use crate::proxy::client::{parse_connection_headers, UpstreamBody, UpstreamClient};
+use crate::proxy::upstream::{self, UpstreamHeaderCtx};
 use bytes::Bytes;
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use http::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE, HOST};
+use http::header::{HeaderMap, HeaderName, HeaderValue};
 use http::{Method, Request, StatusCode};
-use http_body_util::BodyExt;
 use serde_json::{Map, Value};
 use std::sync::atomic::Ordering;
 
@@ -74,11 +69,7 @@ pub async fn execute_aggregate(
     // Single-backend fast path: direct `.await` avoids `FuturesUnordered` allocation
     if endpoint.backends.len() == 1 {
         let backend = &endpoint.backends[0];
-        let b_client = backend.client.as_deref().unwrap_or(if backend.http2_only {
-            h2_client
-        } else {
-            client
-        });
+        let b_client = backend.select_client(client, h2_client);
         let needs_transform = backend.needs_json_transform();
 
         if !needs_transform {
@@ -117,24 +108,7 @@ pub async fn execute_aggregate(
                         req_headers,
                     ),
                 }),
-                Err(err) => {
-                    if let Some(fb) = &backend.fallback {
-                        let bytes = encode_json_presized(fb, 256)?;
-                        return Ok(AggregatedResponse {
-                            status: StatusCode::OK,
-                            body: bytes,
-                            upstream_cacheable: false,
-                        });
-                    }
-                    if backend.on_error == ErrorStrategy::Ignore {
-                        return Ok(AggregatedResponse {
-                            status: StatusCode::OK,
-                            body: Bytes::from_static(b"{}"),
-                            upstream_cacheable: false,
-                        });
-                    }
-                    Err(err)
-                }
+                Err(err) => resolve_single_backend_error(backend, err, false),
             };
         }
 
@@ -173,25 +147,7 @@ pub async fn execute_aggregate(
                     ),
                 })
             }
-            Err(err) => {
-                if let Some(fb) = &backend.fallback {
-                    let final_val = wrap_group(fb.clone(), backend.group.as_deref());
-                    let body = encode_json_presized(&final_val, 256)?;
-                    return Ok(AggregatedResponse {
-                        status: StatusCode::OK,
-                        body,
-                        upstream_cacheable: false,
-                    });
-                }
-                if backend.on_error == ErrorStrategy::Ignore {
-                    return Ok(AggregatedResponse {
-                        status: StatusCode::OK,
-                        body: Bytes::from_static(b"{}"),
-                        upstream_cacheable: false,
-                    });
-                }
-                Err(err)
-            }
+            Err(err) => resolve_single_backend_error(backend, err, true),
         };
     }
 
@@ -200,14 +156,8 @@ pub async fn execute_aggregate(
     if endpoint.backends.len() == 2 {
         let b0 = &endpoint.backends[0];
         let b1 = &endpoint.backends[1];
-        let c0 = b0
-            .client
-            .as_deref()
-            .unwrap_or(if b0.http2_only { h2_client } else { client });
-        let c1 = b1
-            .client
-            .as_deref()
-            .unwrap_or(if b1.http2_only { h2_client } else { client });
+        let c0 = b0.select_client(client, h2_client);
+        let c1 = b1.select_client(client, h2_client);
 
         let f0 = call_and_transform_backend(
             c0,
@@ -273,41 +223,13 @@ pub async fn execute_aggregate(
             }
         };
 
-        let mut merged = Map::with_capacity(8);
-        let mut estimated_bytes = 64usize;
-        let mut all_cacheable = true;
-
-        for (backend, res) in [(b0, r0), (b1, r1)] {
-            match res {
-                Ok((_status, val, raw_len, upstream_hdrs)) => {
-                    estimated_bytes = estimated_bytes.saturating_add(raw_len);
-                    if !crate::proxy::is_response_cacheable_for_endpoint(
-                        &upstream_hdrs,
-                        endpoint,
-                        req_id_header,
-                        req_headers,
-                    ) {
-                        all_cacheable = false;
-                    }
-                    merge_value(&mut merged, val, backend.group.as_deref());
-                }
-                Err(err) => {
-                    all_cacheable = false;
-                    if let Some(fb) = &backend.fallback {
-                        merge_value(&mut merged, fb.clone(), backend.group.as_deref());
-                    } else if backend.on_error == ErrorStrategy::Fail {
-                        return Err(err);
-                    }
-                }
-            }
-        }
-
-        let body = encode_json_presized(&Value::Object(merged), estimated_bytes)?;
-        return Ok(AggregatedResponse {
-            status: StatusCode::OK,
-            body,
-            upstream_cacheable: all_cacheable,
-        });
+        return merge_backend_results(
+            endpoint,
+            req_id_header,
+            req_headers,
+            8,
+            [(b0, r0), (b1, r1)],
+        );
     }
 
     // Multi-backend parallel fan-out (3+ backends) with short-circuit on fatal backend errors
@@ -317,11 +239,7 @@ pub async fn execute_aggregate(
         .iter()
         .enumerate()
         .map(|(idx, backend)| async move {
-            let b_client = backend.client.as_deref().unwrap_or(if backend.http2_only {
-                h2_client
-            } else {
-                client
-            });
+            let b_client = backend.select_client(client, h2_client);
             let res = call_and_transform_backend(
                 b_client,
                 metrics,
@@ -361,12 +279,61 @@ pub async fn execute_aggregate(
         }
     }
 
-    let mut merged = Map::with_capacity(backend_count * 4);
+    merge_backend_results(
+        endpoint,
+        req_id_header,
+        req_headers,
+        backend_count * 4,
+        endpoint
+            .backends
+            .iter()
+            .zip(slots)
+            .map(|(b, s)| (b, s.expect("all backends completed"))),
+    )
+}
+
+fn resolve_single_backend_error(
+    backend: &CompiledBackend,
+    err: BackendCallError,
+    wrap_with_group: bool,
+) -> Result<AggregatedResponse, BackendCallError> {
+    if let Some(fb) = &backend.fallback {
+        let body = if wrap_with_group {
+            let final_val = wrap_group(fb.clone(), backend.group.as_deref());
+            encode_json_presized(&final_val, 256)?
+        } else {
+            encode_json_presized(fb, 256)?
+        };
+        return Ok(AggregatedResponse {
+            status: StatusCode::OK,
+            body,
+            upstream_cacheable: false,
+        });
+    }
+    if backend.on_error == ErrorStrategy::Ignore {
+        return Ok(AggregatedResponse {
+            status: StatusCode::OK,
+            body: Bytes::from_static(b"{}"),
+            upstream_cacheable: false,
+        });
+    }
+    Err(err)
+}
+
+#[inline]
+fn merge_backend_results<'a>(
+    endpoint: &CompiledEndpoint,
+    req_id_header: &HeaderName,
+    req_headers: &HeaderMap,
+    capacity_hint: usize,
+    items: impl IntoIterator<Item = (&'a CompiledBackend, TransformedBackendResult)>,
+) -> Result<AggregatedResponse, BackendCallError> {
+    let mut merged = Map::with_capacity(capacity_hint);
     let mut estimated_bytes = 64usize;
     let mut all_cacheable = true;
 
-    for (backend, slot) in endpoint.backends.iter().zip(slots) {
-        match slot.expect("all backends completed") {
+    for (backend, res) in items {
+        match res {
             Ok((_status, val, raw_len, upstream_hdrs)) => {
                 estimated_bytes = estimated_bytes.saturating_add(raw_len);
                 if !crate::proxy::is_response_cacheable_for_endpoint(
@@ -504,33 +471,7 @@ async fn call_backend_raw(
     endpoint_deadline: tokio::time::Instant,
     tracing_enabled: bool,
 ) -> Result<(StatusCode, Bytes, HeaderMap), BackendCallError> {
-    // If pre-upstream work (auth/body read) already exhausted the endpoint budget,
-    // fail without acquiring or blaming the backend's circuit breaker / outlier detector.
-    if (backend.circuit_breaker.is_some() || backend.health_pool.is_some())
-        && tokio::time::Instant::now() >= endpoint_deadline
-    {
-        return Err(BackendCallError {
-            status: StatusCode::GATEWAY_TIMEOUT,
-            message: "endpoint timeout exceeded".into(),
-        });
-    }
-
-    let mut cb_permit = if let Some(cb) = &backend.circuit_breaker {
-        match cb.acquire() {
-            Some(p) => Some(p),
-            None => {
-                metrics
-                    .circuit_open_rejections
-                    .fetch_add(1, Ordering::Relaxed);
-                return Err(BackendCallError {
-                    status: StatusCode::SERVICE_UNAVAILABLE,
-                    message: "upstream circuit breaker is open".into(),
-                });
-            }
-        }
-    } else {
-        None
-    };
+    let mut cb_permit = upstream::acquire_backend_permit(backend, metrics, endpoint_deadline)?;
 
     let method = backend.method_override.as_ref().unwrap_or(req_method);
 
@@ -565,168 +506,63 @@ async fn call_backend_raw(
     }
 
     for attempt in 0..max_attempts {
-        let attempt_deadline = if need_inner_timeout {
-            let attempt_start = tokio::time::Instant::now();
-            if attempt_start >= endpoint_deadline {
-                if last_err.is_none() {
-                    last_err = Some(BackendCallError {
-                        status: StatusCode::GATEWAY_TIMEOUT,
-                        message: "upstream request timed out".into(),
-                    });
-                }
-                break;
+        let Some(attempt_deadline) = upstream::compute_attempt_deadline(
+            need_inner_timeout,
+            backend.timeout,
+            endpoint_deadline,
+        ) else {
+            if last_err.is_none() {
+                last_err = Some(BackendCallError {
+                    status: StatusCode::GATEWAY_TIMEOUT,
+                    message: "upstream request timed out".into(),
+                });
             }
-            (attempt_start + backend.timeout).min(endpoint_deadline)
-        } else {
-            endpoint_deadline
+            break;
         };
 
-        let (target_uri, host_slot, host_in_flight) = backend
-            .resolve_uri_with_slot(
-                start_host_idx,
-                attempt,
-                req_path,
-                params,
-                filtered_query,
-                prev_host_slot.as_deref(),
-            )
-            .map_err(|e| match e {
-                ResolveUriError::NoAvailableHosts => BackendCallError {
-                    status: StatusCode::SERVICE_UNAVAILABLE,
-                    message: "no upstream hosts available from discovery".into(),
-                },
-                ResolveUriError::InvalidUri(err) => BackendCallError {
-                    status: StatusCode::BAD_GATEWAY,
-                    message: format!("invalid upstream URI: {err}"),
-                },
-            })?;
+        let (target_uri, host_slot, host_in_flight) = upstream::resolve_attempt_uri(
+            backend,
+            start_host_idx,
+            attempt,
+            req_path,
+            params,
+            filtered_query,
+            prev_host_slot.as_deref(),
+        )?;
 
         let mut upstream_req = Request::new(UpstreamBody::full(req_body.clone()));
         *upstream_req.method_mut() = method.clone();
         *upstream_req.uri_mut() = target_uri;
-        let out_hdrs = upstream_req.headers_mut();
-        out_hdrs.reserve(
-            (if scan_req_headers {
-                req_headers.len()
-            } else {
-                0
-            }) + forwarding_headers.len()
-                + propagated_headers.len()
-                + backend.extra_headers.len()
-                + 2,
+        // In JSON aggregation mode, never forward client Accept-Encoding upstream
+        // so backends always return uncompressed JSON that Axle can parse/transform.
+        upstream::populate_upstream_headers::<false, true, false>(
+            upstream_req.headers_mut(),
+            &UpstreamHeaderCtx {
+                endpoint,
+                backend,
+                req_headers,
+                req_authority,
+                conn_nominated: &conn_nominated,
+                forwarding_headers,
+                propagated_headers,
+                claim_headers,
+                is_ws: false,
+                has_body: !req_body.is_empty(),
+            },
         );
 
-        if scan_req_headers {
-            for (name, value) in req_headers {
-                let lower = name.as_str();
-                // In JSON aggregation mode, never forward client Accept-Encoding upstream
-                // so backends always return uncompressed JSON that Axle can parse/transform.
-                if !is_hop_by_hop_header(lower)
-                    && !is_forwarding_header(lower)
-                    && lower != "accept-encoding"
-                    && !conn_nominated.iter().any(|h| h == name)
-                    && endpoint.input_headers.allows(name)
-                    && !backend.removes_request_header(name)
-                {
-                    out_hdrs.append(name.clone(), value.clone());
-                }
-            }
-        }
-
-        if !req_body.is_empty() && !backend.removes_request_header(&CONTENT_TYPE) {
-            if let Some(ct) = req_headers.get(CONTENT_TYPE) {
-                out_hdrs.insert(CONTENT_TYPE, ct.clone());
-            }
-        }
-
-        // Always strip every configured JWT claim target header even if absent from the token
-        if !out_hdrs.is_empty() {
-            for hdr_name in claim_headers {
-                out_hdrs.remove(hdr_name);
-            }
-        }
-
-        // Gateway-controlled proxy forwarding headers (never client-supplied)
-        for (name, value) in forwarding_headers {
-            out_hdrs.insert(name.clone(), value.clone());
-        }
-
-        // Gateway-controlled propagated JWT claims and correlation ID
-        for (name, value) in propagated_headers {
-            out_hdrs.insert(name.clone(), value.clone());
-        }
-
-        // Gateway-controlled backend static extra headers override any client values
-        for (name, value) in &backend.extra_headers {
-            out_hdrs.insert(name.clone(), value.clone());
-        }
-        // Gateway API RequestHeaderModifier.add headers append to existing client values
-        for (name, value) in &backend.add_headers {
-            out_hdrs.append(name.clone(), value.clone());
-        }
-
-        // Per-backend Host override (default leaves Host unset so hyper derives it from upstream URI)
-        match &backend.host_override {
-            HostOverride::Default => {}
-            HostOverride::Fixed(hv) => {
-                out_hdrs.insert(HOST, hv.clone());
-            }
-            HostOverride::Preserve => {
-                if let Some(hv) = req_headers.get(HOST) {
-                    out_hdrs.insert(HOST, hv.clone());
-                } else if let Some(auth) = req_authority {
-                    if let Ok(hv) = HeaderValue::from_str(auth.as_str()) {
-                        out_hdrs.insert(HOST, hv);
-                    }
-                }
-            }
-        }
-
         metrics.inc_backend_request();
-        let attempt_span = if tracing_enabled {
-            let server_addr = upstream_req
-                .uri()
-                .authority()
-                .map(|a| a.as_str())
-                .unwrap_or("");
-            let span_name = format!("upstream {method}");
-            let span = tracing::info_span!(
-                "upstream_attempt",
-                otel.name = %span_name,
-                otel.kind = "client",
-                server.address = server_addr,
-                retry.attempt = attempt as i64,
-                outcome = tracing::field::Empty,
-                http.response.status_code = tracing::field::Empty,
-            );
-            crate::telemetry::inject_span_context(&span, upstream_req.headers_mut());
-            Some(span)
-        } else {
-            None
-        };
+        let attempt_span =
+            upstream::start_upstream_span(tracing_enabled, method, &mut upstream_req, attempt);
         let call_start = std::time::Instant::now();
 
-        let resp_res = if need_inner_timeout {
-            match tokio::time::timeout_at(attempt_deadline, client.request(upstream_req)).await {
-                Ok(r) => r.map_err(|e| {
-                    (
-                        StatusCode::BAD_GATEWAY,
-                        format!("upstream request failed: {e}"),
-                    )
-                }),
-                Err(_) => Err((
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "upstream request timed out".into(),
-                )),
-            }
-        } else {
-            client.request(upstream_req).await.map_err(|e| {
-                (
-                    StatusCode::BAD_GATEWAY,
-                    format!("upstream request failed: {e}"),
-                )
-            })
-        };
+        let resp_res = upstream::send_upstream_request(
+            client,
+            upstream_req,
+            need_inner_timeout,
+            attempt_deadline,
+        )
+        .await;
 
         let resp = match resp_res {
             Ok(r) => r,
@@ -748,28 +584,18 @@ async fn call_backend_raw(
                 backend.record_passive_outcome(host_slot.as_deref(), true);
                 last_err = Some(BackendCallError { status, message });
                 drop(host_in_flight);
-                if attempt + 1 < max_attempts {
-                    if let Some(delay) = crate::proxy::retry_delay_within_deadline(
-                        backend.retry_backoff,
-                        attempt + 1,
-                        endpoint_deadline,
-                    ) {
-                        if backend
-                            .retry_budget
-                            .as_ref()
-                            .is_none_or(|rb| rb.try_acquire_retry())
-                        {
-                            prev_host_slot = host_slot;
-                            metrics.backend_retries.fetch_add(1, Ordering::Relaxed);
-                            if !delay.is_zero() {
-                                tokio::time::sleep(delay).await;
-                            }
-                            continue;
-                        }
-                        metrics
-                            .retry_budget_exhausted
-                            .fetch_add(1, Ordering::Relaxed);
+                if let Some(delay) = upstream::try_acquire_retry_delay(
+                    backend,
+                    metrics,
+                    attempt,
+                    max_attempts,
+                    endpoint_deadline,
+                ) {
+                    prev_host_slot = host_slot;
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
                     }
+                    continue;
                 }
                 break;
             }
@@ -809,31 +635,21 @@ async fn call_backend_raw(
                 status: err_status,
                 message: format!("upstream returned status {}", status.as_u16()),
             };
-            if attempt + 1 < max_attempts {
-                if let Some(delay) = crate::proxy::retry_delay_within_deadline(
-                    backend.retry_backoff,
-                    attempt + 1,
-                    endpoint_deadline,
-                ) {
-                    if backend
-                        .retry_budget
-                        .as_ref()
-                        .is_none_or(|rb| rb.try_acquire_retry())
-                    {
-                        last_err = Some(call_err);
-                        drop(host_in_flight);
-                        drop(resp);
-                        prev_host_slot = host_slot;
-                        metrics.backend_retries.fetch_add(1, Ordering::Relaxed);
-                        if !delay.is_zero() {
-                            tokio::time::sleep(delay).await;
-                        }
-                        continue;
-                    }
-                    metrics
-                        .retry_budget_exhausted
-                        .fetch_add(1, Ordering::Relaxed);
+            if let Some(delay) = upstream::try_acquire_retry_delay(
+                backend,
+                metrics,
+                attempt,
+                max_attempts,
+                endpoint_deadline,
+            ) {
+                last_err = Some(call_err);
+                drop(host_in_flight);
+                drop(resp);
+                prev_host_slot = host_slot;
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
                 }
+                continue;
             }
             if !status.is_server_error() {
                 if let Some(permit) = cb_permit.take() {
@@ -853,11 +669,13 @@ async fn call_backend_raw(
             backend
                 .metrics
                 .record(call_start.elapsed().as_micros() as u64);
-            metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
-            backend.record_passive_outcome(host_slot.as_deref(), true);
-            if let Some(permit) = cb_permit.take() {
-                permit.record_failure();
-            }
+            upstream::record_backend_status_outcome(
+                backend,
+                metrics,
+                host_slot.as_deref(),
+                &mut cb_permit,
+                true,
+            );
             return Err(BackendCallError {
                 status: StatusCode::BAD_GATEWAY,
                 message: format!("upstream returned status {}", status.as_u16()),
@@ -871,10 +689,13 @@ async fn call_backend_raw(
             backend
                 .metrics
                 .record(call_start.elapsed().as_micros() as u64);
-            backend.record_passive_outcome(host_slot.as_deref(), false);
-            if let Some(permit) = cb_permit.take() {
-                permit.record_success();
-            }
+            upstream::record_backend_status_outcome(
+                backend,
+                metrics,
+                host_slot.as_deref(),
+                &mut cb_permit,
+                false,
+            );
             return Err(BackendCallError {
                 status,
                 message: format!("upstream returned status {}", status.as_u16()),
@@ -940,109 +761,49 @@ async fn call_backend_raw(
                 backend.record_passive_outcome(host_slot.as_deref(), true);
                 last_err = Some(err);
                 drop(host_in_flight);
-                if attempt + 1 < max_attempts {
-                    if let Some(delay) = crate::proxy::retry_delay_within_deadline(
-                        backend.retry_backoff,
-                        attempt + 1,
-                        endpoint_deadline,
-                    ) {
-                        if backend
-                            .retry_budget
-                            .as_ref()
-                            .is_none_or(|rb| rb.try_acquire_retry())
-                        {
-                            prev_host_slot = host_slot;
-                            metrics.backend_retries.fetch_add(1, Ordering::Relaxed);
-                            if !delay.is_zero() {
-                                tokio::time::sleep(delay).await;
-                            }
-                            continue;
-                        }
-                        metrics
-                            .retry_budget_exhausted
-                            .fetch_add(1, Ordering::Relaxed);
+                if let Some(delay) = upstream::try_acquire_retry_delay(
+                    backend,
+                    metrics,
+                    attempt,
+                    max_attempts,
+                    endpoint_deadline,
+                ) {
+                    prev_host_slot = host_slot;
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
                     }
+                    continue;
                 }
                 break;
             }
         };
 
-        backend.record_passive_outcome(host_slot.as_deref(), false);
-        if let Some(permit) = cb_permit.take() {
-            permit.record_success();
-        }
+        upstream::record_backend_status_outcome(
+            backend,
+            metrics,
+            host_slot.as_deref(),
+            &mut cb_permit,
+            false,
+        );
         return Ok((status, body_bytes, resp_parts.headers));
     }
 
-    if let Some(permit) = cb_permit.take() {
-        if last_err
-            .as_ref()
-            .is_some_and(|e| !e.status.is_server_error())
-        {
-            permit.record_success();
-        } else {
-            permit.record_failure();
-        }
-    }
-
-    Err(last_err.unwrap_or_else(|| BackendCallError {
-        status: StatusCode::BAD_GATEWAY,
-        message: "upstream request failed".into(),
-    }))
+    Err(upstream::settle_cb_on_exhaustion(cb_permit, last_err))
 }
 
 /// Zero-copy fast path for single-frame bodies; falls back to bounded `Vec<u8>` for multi-frame bodies.
-pub async fn read_limited_body<B>(mut body: B, max_bytes: usize) -> Result<Bytes, BodyReadError>
+pub async fn read_limited_body<B>(body: B, max_bytes: usize) -> Result<Bytes, BodyReadError>
 where
     B: hyper::body::Body<Data = Bytes> + Unpin,
     B::Error: std::fmt::Display,
 {
-    let mut first: Option<Bytes> = None;
-    let mut collected: Option<Vec<u8>> = None;
-
-    while let Some(frame) = body.frame().await {
-        let frame =
-            frame.map_err(|e| BodyReadError::Io(format!("error reading upstream body: {e}")))?;
-        let Ok(data) = frame.into_data() else {
-            continue;
-        };
-        if data.is_empty() {
-            continue;
-        }
-
-        if let Some(buf) = &mut collected {
-            if buf.len() + data.len() > max_bytes {
-                return Err(BodyReadError::TooLarge);
-            }
-            buf.extend_from_slice(&data);
-        } else if let Some(prev) = first.take() {
-            if prev.len() + data.len() > max_bytes {
-                return Err(BodyReadError::TooLarge);
-            }
-            // Cap pre-allocation from untrusted Content-Length hints to prevent memory amplification DoS.
-            const MAX_BODY_PREALLOC_BYTES: usize = 64 * 1024;
-            let hint_cap = (body.size_hint().lower() as usize)
-                .min(max_bytes)
-                .min(MAX_BODY_PREALLOC_BYTES);
-            let mut buf = Vec::with_capacity((prev.len() + data.len()).max(hint_cap));
-            buf.extend_from_slice(&prev);
-            buf.extend_from_slice(&data);
-            collected = Some(buf);
-        } else {
-            if data.len() > max_bytes {
-                return Err(BodyReadError::TooLarge);
-            }
-            first = Some(data);
-        }
-    }
-
-    if let Some(buf) = collected {
-        Ok(Bytes::from(buf))
-    } else if let Some(single) = first {
-        Ok(single)
-    } else {
-        Ok(Bytes::new())
-    }
+    upstream::read_limited_body_mapped(
+        body,
+        max_bytes,
+        || BodyReadError::TooLarge,
+        |e| BodyReadError::Io(format!("error reading upstream body: {e}")),
+    )
+    .await
 }
 
 /// Apply response transformations: target extraction -> is_collection -> allow/deny -> mapping.

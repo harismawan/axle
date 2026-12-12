@@ -53,7 +53,7 @@ fn with_lowercased_host<R>(host: &str, f: impl FnOnce(&str) -> Option<R>) -> Opt
 }
 
 enum ValidatedHost<'a> {
-    Ipv6(&'a str),
+    Ipv6 { raw: &'a str, inner: &'a str },
     Dns { host: &'a str, has_upper: bool },
 }
 
@@ -113,7 +113,10 @@ fn validate_request_host_bytes(bytes: &[u8]) -> Option<ValidatedHost<'_>> {
                 return None;
             }
         }
-        return Some(ValidatedHost::Ipv6(&raw[1..close]));
+        return Some(ValidatedHost::Ipv6 {
+            raw,
+            inner: &raw[1..close],
+        });
     }
 
     // Single-pass RFC 1123 / IPv4 syntax validation, optional `:port` check, and uppercase detection.
@@ -204,7 +207,7 @@ fn validate_request_host_parts(raw: &str) -> Option<ValidatedHost<'_>> {
 #[inline]
 pub(crate) fn with_normalized_host<R>(raw: &str, f: impl FnOnce(&str) -> Option<R>) -> Option<R> {
     match validate_request_host_parts(raw)? {
-        ValidatedHost::Ipv6(inner) => with_canonical_ipv6(inner, f),
+        ValidatedHost::Ipv6 { inner, .. } => with_canonical_ipv6(inner, f),
         ValidatedHost::Dns { host, has_upper } => {
             if !has_upper {
                 f(host)
@@ -222,15 +225,27 @@ pub(crate) fn is_valid_request_host(raw: &str) -> bool {
     is_valid_request_host_bytes(raw.as_bytes())
 }
 
+/// Byte-slice validation returning the original `&str` without a redundant UTF-8 pre-scan on
+/// `HeaderValue` bytes for the common DNS/IPv4 ASCII host case.
+#[inline]
+pub(crate) fn validate_request_host_bytes_str(raw: &[u8]) -> Option<&str> {
+    match validate_request_host_bytes(raw)? {
+        ValidatedHost::Dns { .. } => {
+            // SAFETY: Every byte in `raw` was verified pure ASCII (DNS/IPv4 labels + optional `:digits`).
+            Some(unsafe { std::str::from_utf8_unchecked(raw) })
+        }
+        ValidatedHost::Ipv6 { raw, inner } => {
+            inner.parse::<Ipv6Addr>().ok()?;
+            Some(raw)
+        }
+    }
+}
+
 /// Byte-slice variant of [`is_valid_request_host`] avoiding a redundant UTF-8 pre-scan on
 /// `HeaderValue` bytes for the common DNS/IPv4 ASCII host case.
 #[inline]
 pub(crate) fn is_valid_request_host_bytes(raw: &[u8]) -> bool {
-    match validate_request_host_bytes(raw) {
-        Some(ValidatedHost::Dns { .. }) => true,
-        Some(ValidatedHost::Ipv6(inner)) => inner.parse::<Ipv6Addr>().is_ok(),
-        None => false,
-    }
+    validate_request_host_bytes_str(raw).is_some()
 }
 
 #[inline]
@@ -444,13 +459,12 @@ impl PrefixMap {
 
     /// Walk all normalized segment-boundary prefixes of `path` from longest to shortest,
     /// pruning any prefix with `len <= min_len_exclusive`.
-    #[inline]
-    fn find<'a>(
+    #[inline(always)]
+    fn find_with<'a>(
         &'a self,
         path: &str,
-        headers: Option<&HeaderMap>,
-        query: Option<&str>,
         min_len_exclusive: usize,
+        mut pick: impl FnMut(&'a RouteSlot) -> Option<&'a Arc<CompiledEndpoint>>,
     ) -> Option<(usize, &'a Arc<CompiledEndpoint>)> {
         if self.routes.is_empty() || !path.starts_with('/') || path.len() <= min_len_exclusive {
             return None;
@@ -459,7 +473,7 @@ impl PrefixMap {
         // 1. Exact path itself if it is normalized (does not end with '/', except handled by "/" last)
         if path.len() > 1 && bytes[path.len() - 1] != b'/' {
             if let Some(slot) = self.routes.get(path) {
-                if let Some(ep) = slot.select(headers, query) {
+                if let Some(ep) = pick(slot) {
                     return Some((path.len(), ep));
                 }
             }
@@ -472,7 +486,7 @@ impl PrefixMap {
             if bytes[i] == b'/' && bytes[i - 1] != b'/' {
                 let candidate = &path[..i];
                 if let Some(slot) = self.routes.get(candidate) {
-                    if let Some(ep) = slot.select(headers, query) {
+                    if let Some(ep) = pick(slot) {
                         return Some((i, ep));
                     }
                 }
@@ -481,7 +495,7 @@ impl PrefixMap {
         // 3. Root prefix "/"
         if min_len_exclusive < 1 {
             if let Some(slot) = self.routes.get("/") {
-                if let Some(ep) = slot.select(headers, query) {
+                if let Some(ep) = pick(slot) {
                     return Some((1, ep));
                 }
             }
@@ -490,36 +504,25 @@ impl PrefixMap {
     }
 
     #[inline]
+    fn find<'a>(
+        &'a self,
+        path: &str,
+        headers: Option<&HeaderMap>,
+        query: Option<&str>,
+        min_len_exclusive: usize,
+    ) -> Option<(usize, &'a Arc<CompiledEndpoint>)> {
+        self.find_with(path, min_len_exclusive, |slot| slot.select(headers, query))
+    }
+
+    #[inline]
     fn find_any<'a>(
         &'a self,
         path: &str,
         min_len_exclusive: usize,
     ) -> Option<(usize, &'a Arc<CompiledEndpoint>)> {
-        if self.routes.is_empty() || !path.starts_with('/') || path.len() <= min_len_exclusive {
-            return None;
-        }
-        let bytes = path.as_bytes();
-        if path.len() > 1 && bytes[path.len() - 1] != b'/' {
-            if let Some(slot) = self.routes.get(path) {
-                return Some((path.len(), slot.unscoped_or_first()));
-            }
-        }
-        for i in (1..path.len()).rev() {
-            if i <= min_len_exclusive {
-                return None;
-            }
-            if bytes[i] == b'/' && bytes[i - 1] != b'/' {
-                if let Some(slot) = self.routes.get(&path[..i]) {
-                    return Some((i, slot.unscoped_or_first()));
-                }
-            }
-        }
-        if min_len_exclusive < 1 {
-            if let Some(slot) = self.routes.get("/") {
-                return Some((1, slot.unscoped_or_first()));
-            }
-        }
-        None
+        self.find_with(path, min_len_exclusive, |slot| {
+            Some(slot.unscoped_or_first())
+        })
     }
 }
 
@@ -1135,10 +1138,17 @@ impl RouterTable {
         })
     }
 
-    fn host_is_configured(&self, raw_host: &str) -> bool {
+    #[inline]
+    fn find_host_tier<'a, R>(
+        &'a self,
+        raw_host: &str,
+        mut f: impl FnMut(&'a MethodRouter) -> Option<R>,
+    ) -> Option<R> {
         with_normalized_host(raw_host, |h| {
-            if self.exact_hosts.contains_key(h) {
-                return Some(true);
+            if let Some(mr) = self.exact_hosts.get(h) {
+                if let Some(res) = f(mr) {
+                    return Some(res);
+                }
             }
             if !self.wildcard_hosts.is_empty() && !h.starts_with('[') {
                 let mut rest = h;
@@ -1150,17 +1160,22 @@ impl RouterTable {
                     if suffix.len() < self.min_wildcard_suffix_len {
                         break;
                     }
-                    if suffix.len() <= self.max_wildcard_suffix_len
-                        && self.wildcard_hosts.contains_key(suffix)
-                    {
-                        return Some(true);
+                    if suffix.len() <= self.max_wildcard_suffix_len {
+                        if let Some(mr) = self.wildcard_hosts.get(suffix) {
+                            if let Some(res) = f(mr) {
+                                return Some(res);
+                            }
+                        }
                     }
                     rest = suffix;
                 }
             }
-            Some(false)
+            None
         })
-        .unwrap_or(false)
+    }
+
+    fn host_is_configured(&self, raw_host: &str) -> bool {
+        self.find_host_tier(raw_host, |_| Some(())).is_some()
     }
 
     #[inline]
@@ -1171,34 +1186,7 @@ impl RouterTable {
     ) -> Option<R> {
         if self.has_host_routes {
             if let Some(raw_host) = host {
-                if let Some(res) = with_normalized_host(raw_host, |h| {
-                    if let Some(mr) = self.exact_hosts.get(h) {
-                        if let Some(res) = f(mr) {
-                            return Some(res);
-                        }
-                    }
-                    if !self.wildcard_hosts.is_empty() && !h.starts_with('[') {
-                        let mut rest = h;
-                        while let Some(dot_idx) = rest.find('.') {
-                            if dot_idx == 0 {
-                                break;
-                            }
-                            let suffix = &rest[dot_idx + 1..];
-                            if suffix.len() < self.min_wildcard_suffix_len {
-                                break;
-                            }
-                            if suffix.len() <= self.max_wildcard_suffix_len {
-                                if let Some(mr) = self.wildcard_hosts.get(suffix) {
-                                    if let Some(res) = f(mr) {
-                                        return Some(res);
-                                    }
-                                }
-                            }
-                            rest = suffix;
-                        }
-                    }
-                    None
-                }) {
+                if let Some(res) = self.find_host_tier(raw_host, &mut f) {
                     return Some(res);
                 }
             }

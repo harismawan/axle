@@ -45,20 +45,34 @@ fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
         && haystack.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
 }
 
-/// Append `Vary: Accept-Encoding` if `Vary` does not already list `*` or `Accept-Encoding`.
+/// Append `canonical` to `Vary` if `Vary` does not already list `*` or `token_lower`.
 #[inline]
-pub fn ensure_vary_accept_encoding(resp_headers: &mut HeaderMap) {
+pub(crate) fn ensure_vary_token(
+    resp_headers: &mut HeaderMap,
+    token_lower: &str,
+    canonical: HeaderValue,
+) {
     for val in resp_headers.get_all(VARY) {
         if let Ok(s) = val.to_str() {
             for token in s.split(',') {
                 let t = token.trim();
-                if t == "*" || t.eq_ignore_ascii_case("accept-encoding") {
+                if t == "*" || t.eq_ignore_ascii_case(token_lower) {
                     return;
                 }
             }
         }
     }
-    resp_headers.append(VARY, HeaderValue::from_static("Accept-Encoding"));
+    resp_headers.append(VARY, canonical);
+}
+
+/// Append `Vary: Accept-Encoding` if `Vary` does not already list `*` or `Accept-Encoding`.
+#[inline]
+pub fn ensure_vary_accept_encoding(resp_headers: &mut HeaderMap) {
+    ensure_vary_token(
+        resp_headers,
+        "accept-encoding",
+        HeaderValue::from_static("Accept-Encoding"),
+    );
 }
 
 /// Weaken a strong `ETag` (`"abc"` -> `W/"abc"`) when applying a content-coding (RFC 9110 §8.8.3.3).
@@ -278,27 +292,44 @@ impl CompiledCompression {
         }
     }
 
+    /// Check compression eligibility, advertise `Vary: Accept-Encoding` whenever eligible,
+    /// and negotiate the client's preferred encoding.
+    #[inline]
+    pub(crate) fn prepare_compression(
+        &self,
+        body_len: usize,
+        req_headers: &HeaderMap,
+        resp_headers: &mut HeaderMap,
+    ) -> Option<Encoding> {
+        if !self.should_compress(body_len, resp_headers) {
+            return None;
+        }
+        // Always advertise Vary: Accept-Encoding when response is eligible for compression,
+        // even if the client did not send Accept-Encoding or compressed output was not smaller.
+        ensure_vary_accept_encoding(resp_headers);
+        self.negotiate(req_headers)
+    }
+
+    /// Update response headers (`Content-Encoding`, drop `Content-Length`, weaken strong `ETag`)
+    /// after applying content-coding `enc`.
+    #[inline]
+    pub(crate) fn apply_compressed_headers(resp_headers: &mut HeaderMap, enc: Encoding) {
+        resp_headers.insert(CONTENT_ENCODING, enc.header_value());
+        resp_headers.remove(CONTENT_LENGTH);
+        weaken_strong_etag(resp_headers);
+    }
+
     pub fn compress_body(
         &self,
         req_headers: &HeaderMap,
         resp_headers: &mut HeaderMap,
         body: Bytes,
     ) -> Bytes {
-        if !self.should_compress(body.len(), resp_headers) {
-            return body;
-        }
-        // Always advertise Vary: Accept-Encoding when response is eligible for compression,
-        // even if the client did not send Accept-Encoding or compressed output was not smaller.
-        ensure_vary_accept_encoding(resp_headers);
-
-        let Some(enc) = self.negotiate(req_headers) else {
+        let Some(enc) = self.prepare_compression(body.len(), req_headers, resp_headers) else {
             return body;
         };
-
         if let Some(out) = self.compress_bytes(enc, &body) {
-            resp_headers.insert(CONTENT_ENCODING, enc.header_value());
-            resp_headers.remove(CONTENT_LENGTH);
-            weaken_strong_etag(resp_headers);
+            Self::apply_compressed_headers(resp_headers, enc);
             out
         } else {
             body
@@ -311,19 +342,11 @@ impl CompiledCompression {
         resp_headers: &mut HeaderMap,
         body: Bytes,
     ) -> Bytes {
-        if !self.should_compress(body.len(), resp_headers) {
-            return body;
-        }
-        ensure_vary_accept_encoding(resp_headers);
-
-        let Some(enc) = self.negotiate(req_headers) else {
+        let Some(enc) = self.prepare_compression(body.len(), req_headers, resp_headers) else {
             return body;
         };
-
         if let Some(out) = Self::compress_bytes_async(enc, body.clone()).await {
-            resp_headers.insert(CONTENT_ENCODING, enc.header_value());
-            resp_headers.remove(CONTENT_LENGTH);
-            weaken_strong_etag(resp_headers);
+            Self::apply_compressed_headers(resp_headers, enc);
             out
         } else {
             body

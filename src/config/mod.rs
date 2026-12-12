@@ -354,6 +354,58 @@ impl Default for ServerConfig {
     }
 }
 
+macro_rules! for_each_restart_required_server_field {
+    ($cb:ident) => {
+        $cb!(
+            listen => "server.listen",
+            http_listen => "server.http_listen",
+            admin_listen => "server.admin_listen",
+            proxy_protocol => "server.proxy_protocol",
+            max_connections => "server.max_connections",
+            header_read_timeout => "server.header_read_timeout",
+            tls_handshake_timeout => "server.tls_handshake_timeout",
+            http2_keep_alive_interval => "server.http2_keep_alive_interval",
+            http2_keep_alive_timeout => "server.http2_keep_alive_timeout",
+            idle_timeout => "server.idle_timeout",
+            write_timeout => "server.write_timeout",
+            tcp_nodelay => "server.tcp_nodelay",
+            shutdown_timeout => "server.shutdown_timeout",
+        );
+    };
+}
+
+impl ServerConfig {
+    /// Preserve startup-immutable listener/connection fields from `prev` across live reloads.
+    pub(crate) fn preserve_restart_required(&mut self, prev: &ServerConfig) {
+        macro_rules! copy_fields {
+            ($($field:ident => $_name:literal),* $(,)?) => {
+                $(self.$field = prev.$field.clone();)*
+            };
+        }
+        for_each_restart_required_server_field!(copy_fields);
+    }
+
+    /// Return config keys of listener/connection fields that differ between `self` and `other`
+    /// and require a full process restart to take effect.
+    pub fn diff_restart_required(&self, other: &ServerConfig) -> Vec<&'static str> {
+        let mut changed = Vec::new();
+        macro_rules! diff_fields {
+            ($($field:ident => $name:literal),* $(,)?) => {
+                $(
+                    if self.$field != other.$field {
+                        changed.push($name);
+                    }
+                )*
+            };
+        }
+        for_each_restart_required_server_field!(diff_fields);
+        if self.tls.is_some() != other.tls.is_some() {
+            changed.push("server.tls (enabled/disabled)");
+        }
+        changed
+    }
+}
+
 fn default_request_id_header() -> String {
     "X-Request-Id".to_string()
 }
@@ -802,6 +854,20 @@ fn default_cors_max_age() -> Duration {
     Duration::from_secs(12 * 3600)
 }
 
+impl Default for CorsConfig {
+    fn default() -> Self {
+        Self {
+            disabled: false,
+            allow_origins: default_allow_all(),
+            allow_methods: default_cors_methods(),
+            allow_headers: default_cors_headers(),
+            expose_headers: Vec::new(),
+            allow_credentials: false,
+            max_age: default_cors_max_age(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RateLimitConfig {
@@ -834,6 +900,21 @@ pub struct RateLimitConfig {
 
 fn default_overflow_multiplier() -> u32 {
     10
+}
+
+impl Default for RateLimitConfig {
+    fn default() -> Self {
+        Self {
+            disabled: false,
+            per_second: 0.0,
+            burst: None,
+            strategy: RateLimitStrategy::default(),
+            header: None,
+            claim: None,
+            overflow_multiplier: default_overflow_multiplier(),
+            cluster_mode: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
@@ -1280,6 +1361,44 @@ fn default_method() -> String {
     "GET".to_string()
 }
 
+impl Default for EndpointConfig {
+    fn default() -> Self {
+        Self {
+            hosts: Vec::new(),
+            path: String::new(),
+            path_type: PathType::default(),
+            listener_protocol: None,
+            method: default_method(),
+            match_headers: Vec::new(),
+            match_query_params: Vec::new(),
+            timeout: None,
+            max_body_bytes: None,
+            access_log: None,
+            compression: None,
+            cors: None,
+            output_encoding: OutputEncoding::default(),
+            input_headers: None,
+            input_query_strings: None,
+            request_headers: HashMap::new(),
+            add_request_headers: HashMap::new(),
+            remove_request_headers: Vec::new(),
+            response_headers: HashMap::new(),
+            set_response_headers: HashMap::new(),
+            remove_response_headers: Vec::new(),
+            cache_ttl: None,
+            cache_max_bytes: None,
+            cache_stale_while_revalidate: None,
+            rate_limit: None,
+            auth: None,
+            authorization: None,
+            redirect: None,
+            static_status: None,
+            mirror: None,
+            backends: Vec::new(),
+        }
+    }
+}
+
 /// Validate and normalize a configured endpoint host/subdomain pattern.
 ///
 /// Accepts:
@@ -1666,6 +1785,43 @@ pub struct BackendConfig {
 
 fn default_retry_backoff() -> Duration {
     Duration::from_millis(50)
+}
+
+impl Default for BackendConfig {
+    fn default() -> Self {
+        Self {
+            hosts: Vec::new(),
+            lb_strategy: LbStrategy::default(),
+            discovery: None,
+            url_pattern: None,
+            strip_prefix: None,
+            add_prefix: None,
+            method: None,
+            timeout: None,
+            group: None,
+            target: None,
+            is_collection: false,
+            allow: Vec::new(),
+            deny: Vec::new(),
+            mapping: HashMap::new(),
+            extra_headers: HashMap::new(),
+            remove_request_headers: Vec::new(),
+            on_error: ErrorStrategy::default(),
+            fallback: None,
+            retries: 0,
+            retry_backoff: default_retry_backoff(),
+            retry_non_idempotent: false,
+            retry_on_status: Vec::new(),
+            retry_budget: None,
+            circuit_breaker: None,
+            http2_only: false,
+            tls: None,
+            host_header: None,
+            preserve_host: false,
+            health_check: None,
+            outlier_detection: None,
+        }
+    }
 }
 
 /// Interpolate `${VAR}` and `${VAR:-default}` placeholders using process environment variables.

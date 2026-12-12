@@ -545,9 +545,27 @@ impl ResponseCache {
     /// Coordinate concurrent misses for `key` via per-cache singleflight.
     /// Bounded to `self.max_entries` distinct in-flight keys; beyond that returns `CoalesceRole::Bypass`.
     pub fn begin_coalesce(self: &Arc<Self>, key: &str) -> CoalesceRole {
-        // Fast check: if a leader is already active for this key, always coalesce onto it.
-        if let Some(rx) = self.in_flight.get(key) {
-            return CoalesceRole::Waiter(rx.clone());
+        self.try_claim_leader::<true>(key)
+    }
+
+    /// Claim leadership for a background stale-while-revalidate refresh without blocking.
+    /// Reuses the same singleflight `in_flight` map as `begin_coalesce` so at most one refresh
+    /// ever runs per key at a time. Returns `None` if a refresh is already active or cap is full.
+    pub fn try_begin_background_refresh(self: &Arc<Self>, key: &str) -> Option<InFlightLeader> {
+        match self.try_claim_leader::<false>(key) {
+            CoalesceRole::Leader(leader) => Some(leader),
+            CoalesceRole::Waiter(_) | CoalesceRole::Bypass => None,
+        }
+    }
+
+    fn try_claim_leader<const RETURN_WAITER: bool>(self: &Arc<Self>, key: &str) -> CoalesceRole {
+        if RETURN_WAITER {
+            // Fast check: if a leader is already active for this key, always coalesce onto it.
+            if let Some(rx) = self.in_flight.get(key) {
+                return CoalesceRole::Waiter(rx.clone());
+            }
+        } else if self.in_flight.contains_key(key) {
+            return CoalesceRole::Bypass;
         }
 
         // Fast reject without acquiring shard write lock if in-flight cap is already full.
@@ -558,7 +576,13 @@ impl ResponseCache {
         self.in_flight.with_entry(key.to_string(), |entry| {
             use std::collections::hash_map::Entry;
             match entry {
-                Entry::Occupied(occ) => CoalesceRole::Waiter(occ.get().clone()),
+                Entry::Occupied(occ) => {
+                    if RETURN_WAITER {
+                        CoalesceRole::Waiter(occ.get().clone())
+                    } else {
+                        CoalesceRole::Bypass
+                    }
+                }
                 Entry::Vacant(vac) => {
                     if !atomic_try_add_bounded(&self.in_flight_count, 1, self.max_entries) {
                         return CoalesceRole::Bypass;
@@ -566,37 +590,6 @@ impl ResponseCache {
                     let (tx, rx) = watch::channel(None);
                     vac.insert(rx);
                     CoalesceRole::Leader(InFlightLeader {
-                        cache: Arc::clone(self),
-                        key: key.to_string(),
-                        tx: Some(tx),
-                        finished: false,
-                    })
-                }
-            }
-        })
-    }
-
-    /// Claim leadership for a background stale-while-revalidate refresh without blocking.
-    /// Reuses the same singleflight `in_flight` map as `begin_coalesce` so at most one refresh
-    /// ever runs per key at a time. Returns `None` if a refresh is already active or cap is full.
-    pub fn try_begin_background_refresh(self: &Arc<Self>, key: &str) -> Option<InFlightLeader> {
-        if self.in_flight.contains_key(key) {
-            return None;
-        }
-        if self.in_flight_count.load(Ordering::Relaxed) >= self.max_entries {
-            return None;
-        }
-        self.in_flight.with_entry(key.to_string(), |entry| {
-            use std::collections::hash_map::Entry;
-            match entry {
-                Entry::Occupied(_) => None,
-                Entry::Vacant(vac) => {
-                    if !atomic_try_add_bounded(&self.in_flight_count, 1, self.max_entries) {
-                        return None;
-                    }
-                    let (tx, rx) = watch::channel(None);
-                    vac.insert(rx);
-                    Some(InFlightLeader {
                         cache: Arc::clone(self),
                         key: key.to_string(),
                         tx: Some(tx),

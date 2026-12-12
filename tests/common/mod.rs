@@ -11,14 +11,20 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
+use rcgen::{
+    BasicConstraints, Certificate, CertificateParams, DistinguishedName, DnType, IsCa, Issuer,
+    KeyPair,
+};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
+use tokio_rustls::TlsConnector;
 
-/// Spawn a lightweight mock HTTP/1.1+HTTP/2 upstream server bound to an ephemeral loopback port.
-pub async fn spawn_mock_server<F, Fut>(handler: F) -> String
+/// Spawn a lightweight mock HTTP/1.1+HTTP/2 upstream server bound to an ephemeral loopback port
+/// and return its `SocketAddr`.
+pub async fn spawn_mock_server_addr<F, Fut>(handler: F) -> SocketAddr
 where
     F: Fn(Request<Incoming>) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = Response<Full<Bytes>>> + Send + 'static,
@@ -46,7 +52,40 @@ where
         }
     });
 
+    addr
+}
+
+/// Spawn a lightweight mock HTTP/1.1+HTTP/2 upstream server bound to an ephemeral loopback port
+/// and return its base URL (`http://127.0.0.1:<port>`).
+pub async fn spawn_mock_server<F, Fut>(handler: F) -> String
+where
+    F: Fn(Request<Incoming>) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Response<Full<Bytes>>> + Send + 'static,
+{
+    let addr = spawn_mock_server_addr(handler).await;
     format!("http://{addr}")
+}
+
+/// Start an Axle gateway from an already-constructed `GatewayConfig` bound to an ephemeral loopback port.
+pub async fn start_gateway_from_config(
+    cfg: &GatewayConfig,
+) -> (String, oneshot::Sender<()>, Arc<ArcSwap<GatewayState>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+
+    let state = GatewayState::from_config(cfg).expect("gateway state");
+    let holder = Arc::new(ArcSwap::from_pointee(state));
+    let holder_ret = Arc::clone(&holder);
+
+    let (tx, rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = serve_with_listener(listener, holder, None, async {
+            let _ = rx.await;
+        })
+        .await;
+    });
+
+    (format!("http://{addr}"), tx, holder_ret)
 }
 
 /// Start an Axle gateway bound directly to an already-listening `TcpListener` (no port TOCTOU race
@@ -61,22 +100,97 @@ pub async fn start_gateway(yaml: &str) -> (String, oneshot::Sender<()>) {
 pub async fn start_gateway_with_holder(
     yaml: &str,
 ) -> (String, oneshot::Sender<()>, Arc<ArcSwap<GatewayState>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr: SocketAddr = listener.local_addr().unwrap();
+    let cfg = GatewayConfig::from_yaml_str(yaml).expect("valid test config");
+    start_gateway_from_config(&cfg).await
+}
 
-    let patched = yaml.replace("127.0.0.1:0", &addr.to_string());
-    let cfg = GatewayConfig::from_yaml_str(&patched).unwrap();
-    let state = GatewayState::from_config(&cfg).unwrap();
-    let holder = Arc::new(ArcSwap::from_pointee(state));
-    let holder_ret = Arc::clone(&holder);
+#[derive(Debug)]
+struct NoVerifyCertVerifier;
 
-    let (tx, rx) = oneshot::channel::<()>();
-    tokio::spawn(async move {
-        let _ = serve_with_listener(listener, holder, None, async {
-            let _ = rx.await;
-        })
-        .await;
-    });
+impl rustls::client::danger::ServerCertVerifier for NoVerifyCertVerifier {
+    fn verify_server_cert(
+        &self,
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &[rustls::pki_types::CertificateDer<'_>],
+        _: &rustls::pki_types::ServerName<'_>,
+        _: &[u8],
+        _: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
 
-    (format!("http://{addr}"), tx, holder_ret)
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _: &[u8],
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        #[allow(deprecated)]
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Build a test-only `tokio_rustls::TlsConnector` that accepts any server certificate.
+pub fn build_insecure_tls_connector() -> TlsConnector {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let client_cfg = Arc::new(
+        rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoVerifyCertVerifier))
+            .with_no_client_auth(),
+    );
+    TlsConnector::from(client_cfg)
+}
+
+/// Self-signed test CA helper for generating CA + signed server/client certificates with `rcgen`.
+pub struct TestCa {
+    pub cert: Certificate,
+    pub issuer: Issuer<'static, KeyPair>,
+}
+
+impl TestCa {
+    pub fn generate(cn: &str) -> Self {
+        let mut params = CertificateParams::default();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, cn);
+        params.distinguished_name = dn;
+        let key = KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let issuer = Issuer::new(params, key);
+        Self { cert, issuer }
+    }
+
+    pub fn sign_leaf(&self, cn: Option<&str>, sans: Vec<String>) -> (Certificate, KeyPair) {
+        let mut params = CertificateParams::new(sans).unwrap();
+        if let Some(cn) = cn {
+            let mut dn = DistinguishedName::new();
+            dn.push(DnType::CommonName, cn);
+            params.distinguished_name = dn;
+        }
+        let key = KeyPair::generate().unwrap();
+        let cert = params.signed_by(&key, &self.issuer).unwrap();
+        (cert, key)
+    }
+
+    pub fn sign_leaf_pem_bundle(&self, cn: &str, sans: Vec<String>) -> String {
+        let (cert, key) = self.sign_leaf(Some(cn), sans);
+        format!("{}\n{}", cert.pem(), key.serialize_pem())
+    }
 }

@@ -651,50 +651,7 @@ pub fn diff_restart_required_server_fields(
     old: &ServerConfig,
     new: &ServerConfig,
 ) -> Vec<&'static str> {
-    let mut changed = Vec::new();
-    if old.listen != new.listen {
-        changed.push("server.listen");
-    }
-    if old.http_listen != new.http_listen {
-        changed.push("server.http_listen");
-    }
-    if old.admin_listen != new.admin_listen {
-        changed.push("server.admin_listen");
-    }
-    if old.proxy_protocol != new.proxy_protocol {
-        changed.push("server.proxy_protocol");
-    }
-    if old.max_connections != new.max_connections {
-        changed.push("server.max_connections");
-    }
-    if old.header_read_timeout != new.header_read_timeout {
-        changed.push("server.header_read_timeout");
-    }
-    if old.tls_handshake_timeout != new.tls_handshake_timeout {
-        changed.push("server.tls_handshake_timeout");
-    }
-    if old.http2_keep_alive_interval != new.http2_keep_alive_interval {
-        changed.push("server.http2_keep_alive_interval");
-    }
-    if old.http2_keep_alive_timeout != new.http2_keep_alive_timeout {
-        changed.push("server.http2_keep_alive_timeout");
-    }
-    if old.idle_timeout != new.idle_timeout {
-        changed.push("server.idle_timeout");
-    }
-    if old.write_timeout != new.write_timeout {
-        changed.push("server.write_timeout");
-    }
-    if old.tcp_nodelay != new.tcp_nodelay {
-        changed.push("server.tcp_nodelay");
-    }
-    if old.shutdown_timeout != new.shutdown_timeout {
-        changed.push("server.shutdown_timeout");
-    }
-    if old.tls.is_some() != new.tls.is_some() {
-        changed.push("server.tls (enabled/disabled)");
-    }
-    changed
+    old.diff_restart_required(new)
 }
 
 /// Reload YAML configuration from disk into an existing `ArcSwap<GatewayState>` without downtime.
@@ -1221,6 +1178,13 @@ async fn serve_listener_inner(
     tokio::pin!(shutdown);
 
     let mut active_tasks = tokio::task::JoinSet::new();
+    let begin_shutdown = |reason: &'static str| {
+        if matches!(mode, ListenerMode::Public { .. }) {
+            state_holder.load().metrics.set_draining();
+        }
+        info!("{reason}");
+        let _ = shutdown_tx.send(true);
+    };
 
     loop {
         // Reap finished connection tasks opportunistically
@@ -1229,11 +1193,7 @@ async fn serve_listener_inner(
         // Enforce server.max_connections before accepting new sockets
         let permit = tokio::select! {
             _ = &mut shutdown => {
-                if matches!(mode, ListenerMode::Public { .. }) {
-                    state_holder.load().metrics.set_draining();
-                }
-                info!("shutdown signal received, draining connections...");
-                let _ = shutdown_tx.send(true);
+                begin_shutdown("shutdown signal received, draining connections...");
                 break;
             }
             p = Arc::clone(&conn_semaphore).acquire_owned() => {
@@ -1247,11 +1207,7 @@ async fn serve_listener_inner(
         tokio::select! {
             _ = &mut shutdown => {
                 drop(permit);
-                if matches!(mode, ListenerMode::Public { .. }) {
-                    state_holder.load().metrics.set_draining();
-                }
-                info!("shutdown signal received, draining connections...");
-                let _ = shutdown_tx.send(true);
+                begin_shutdown("shutdown signal received, draining connections...");
                 break;
             }
             accepted = listener.accept() => {
@@ -1269,11 +1225,7 @@ async fn serve_listener_inner(
                         );
                         tokio::select! {
                             _ = &mut shutdown => {
-                                if matches!(mode, ListenerMode::Public { .. }) {
-                                    state_holder.load().metrics.set_draining();
-                                }
-                                info!("shutdown signal received during accept backoff, draining...");
-                                let _ = shutdown_tx.send(true);
+                                begin_shutdown("shutdown signal received during accept backoff, draining...");
                                 break;
                             }
                             _ = tokio::time::sleep(accept_backoff) => {}

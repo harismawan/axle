@@ -1,18 +1,17 @@
+mod common;
+
 use arc_swap::ArcSwap;
 use axle::cluster::store::RedisStore;
 use axle::config::{ClusterRedisConfig, GatewayConfig};
 use axle::metrics::Metrics;
 use axle::proxy::GatewayState;
-use axle::server::{reload_state_from_config, serve_with_listener};
+use axle::server::reload_state_from_config;
 use bytes::Bytes;
+use common::spawn_mock_server;
 use futures_util::StreamExt;
 use http::header::CONTENT_TYPE;
-use http::{Request, Response, StatusCode};
+use http::{Response, StatusCode};
 use http_body_util::Full;
-use hyper::body::Incoming;
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -43,36 +42,6 @@ fn unique_prefix() -> String {
     let hi = RandomState::new().hash_one(seq);
     let lo = RandomState::new().hash_one(seq.wrapping_add(1));
     format!("axletest:{hi:016x}{lo:016x}:")
-}
-
-/// Spawn a lightweight mock HTTP/1.1 upstream server and return its base URL.
-async fn spawn_mock_server<F, Fut>(handler: F) -> String
-where
-    F: Fn(Request<Incoming>) -> Fut + Send + Sync + 'static,
-    Fut: std::future::Future<Output = Response<Full<Bytes>>> + Send + 'static,
-{
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let handler = Arc::new(handler);
-
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            let h = Arc::clone(&handler);
-            tokio::spawn(async move {
-                let io = TokioIo::new(stream);
-                let svc = service_fn(move |req| {
-                    let h = Arc::clone(&h);
-                    async move { Ok::<_, std::convert::Infallible>(h(req).await) }
-                });
-                let _ = http1::Builder::new().serve_connection(io, svc).await;
-            });
-        }
-    });
-
-    format!("http://{addr}")
 }
 
 /// Spawn a mock upstream server that always responds `200 OK` with `{"ok":true}`.
@@ -122,30 +91,16 @@ async fn wait_for_redis_keys(
 async fn start_gateway_from_config(
     cfg: &GatewayConfig,
 ) -> (String, Arc<ArcSwap<GatewayState>>, oneshot::Sender<()>) {
-    let state = GatewayState::from_config(cfg).expect("gateway state");
-    let holder = Arc::new(ArcSwap::from_pointee(state));
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr: SocketAddr = listener.local_addr().unwrap();
-    let (tx, rx) = oneshot::channel::<()>();
-
-    let holder_clone = Arc::clone(&holder);
-    tokio::spawn(async move {
-        let _ = serve_with_listener(listener, holder_clone, None, async move {
-            let _ = rx.await;
-        })
-        .await;
-    });
-
-    (format!("http://{addr}"), holder, tx)
+    let (url, tx, holder) = common::start_gateway_from_config(cfg).await;
+    (url, holder, tx)
 }
 
 /// Start an Axle gateway on an ephemeral local port and return `(base_url, holder, shutdown_tx)`.
 async fn start_gateway_with_holder(
     yaml: &str,
 ) -> (String, Arc<ArcSwap<GatewayState>>, oneshot::Sender<()>) {
-    let cfg = GatewayConfig::from_yaml_str(yaml).expect("valid test config");
-    start_gateway_from_config(&cfg).await
+    let (url, tx, holder) = common::start_gateway_with_holder(yaml).await;
+    (url, holder, tx)
 }
 
 #[tokio::test]

@@ -154,13 +154,126 @@ impl BackendMetrics {
     }
 }
 
+struct StatusClassCounters {
+    s1xx: AtomicU64,
+    s2xx: AtomicU64,
+    s3xx: AtomicU64,
+    s4xx: AtomicU64,
+    s5xx: AtomicU64,
+}
+
+impl StatusClassCounters {
+    fn new() -> Self {
+        Self {
+            s1xx: AtomicU64::new(0),
+            s2xx: AtomicU64::new(0),
+            s3xx: AtomicU64::new(0),
+            s4xx: AtomicU64::new(0),
+            s5xx: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn record(&self, status: u16) {
+        match status {
+            100..=199 => {
+                self.s1xx.fetch_add(1, Ordering::Relaxed);
+            }
+            200..=299 => {
+                self.s2xx.fetch_add(1, Ordering::Relaxed);
+            }
+            300..=399 => {
+                self.s3xx.fetch_add(1, Ordering::Relaxed);
+            }
+            400..=499 => {
+                self.s4xx.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {
+                self.s5xx.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn add_into(&self, acc: &mut [u64; 5]) {
+        acc[0] += self.s1xx.load(Ordering::Relaxed);
+        acc[1] += self.s2xx.load(Ordering::Relaxed);
+        acc[2] += self.s3xx.load(Ordering::Relaxed);
+        acc[3] += self.s4xx.load(Ordering::Relaxed);
+        acc[4] += self.s5xx.load(Ordering::Relaxed);
+    }
+}
+
+fn inc_labeled_counter(map: &ShardedMap<&'static str, AtomicU64>, label: &'static str) {
+    if let Some(counter) = map.get(label) {
+        counter.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    map.or_insert_with_and(
+        label,
+        || AtomicU64::new(0),
+        |c| {
+            c.fetch_add(1, Ordering::Relaxed);
+        },
+    );
+}
+
+fn write_labeled_counters(
+    out: &mut String,
+    map: &ShardedMap<&'static str, AtomicU64>,
+    metric: &str,
+    label_key: &str,
+    help: &str,
+) {
+    if map.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "# HELP {metric} {help}");
+    let _ = writeln!(out, "# TYPE {metric} counter");
+    let mut entries: Vec<(&'static str, u64)> = Vec::new();
+    map.for_each(|k, v| entries.push((*k, v.load(Ordering::Relaxed))));
+    entries.sort_by_key(|(k, _)| *k);
+    for (label, count) in entries {
+        let _ = writeln!(out, "{metric}{{{label_key}=\"{label}\"}} {count}");
+    }
+}
+
+fn write_prometheus_histogram(
+    out: &mut String,
+    metric: &str,
+    labels: Option<&str>,
+    bounds_secs: &[f64],
+    buckets: &[u64],
+    sum_sec: f64,
+) {
+    let mut cum = 0u64;
+    let num_bounds = bounds_secs.len();
+    match labels {
+        Some(lbl) => {
+            for (i, &bound) in bounds_secs.iter().enumerate() {
+                cum += buckets[i];
+                let _ = writeln!(out, "{metric}_bucket{{{lbl},le=\"{bound}\"}} {cum}");
+            }
+            cum += buckets[num_bounds];
+            let _ = writeln!(out, "{metric}_bucket{{{lbl},le=\"+Inf\"}} {cum}");
+            let _ = writeln!(out, "{metric}_sum{{{lbl}}} {sum_sec:.6}");
+            let _ = writeln!(out, "{metric}_count{{{lbl}}} {cum}");
+        }
+        None => {
+            for (i, &bound) in bounds_secs.iter().enumerate() {
+                cum += buckets[i];
+                let _ = writeln!(out, "{metric}_bucket{{le=\"{bound}\"}} {cum}");
+            }
+            cum += buckets[num_bounds];
+            let _ = writeln!(out, "{metric}_bucket{{le=\"+Inf\"}} {cum}");
+            let _ = writeln!(out, "{metric}_sum {sum_sec:.6}");
+            let _ = writeln!(out, "{metric}_count {cum}");
+        }
+    }
+}
+
 #[repr(align(64))]
 struct EndpointShard {
-    status_1xx: AtomicU64,
-    status_2xx: AtomicU64,
-    status_3xx: AtomicU64,
-    status_4xx: AtomicU64,
-    status_5xx: AtomicU64,
+    statuses: StatusClassCounters,
     latency_sum_us: AtomicU64,
     latency_buckets: AlignedBuckets,
 }
@@ -168,11 +281,7 @@ struct EndpointShard {
 impl EndpointShard {
     fn new(num_buckets: usize) -> Self {
         Self {
-            status_1xx: AtomicU64::new(0),
-            status_2xx: AtomicU64::new(0),
-            status_3xx: AtomicU64::new(0),
-            status_4xx: AtomicU64::new(0),
-            status_5xx: AtomicU64::new(0),
+            statuses: StatusClassCounters::new(),
             latency_sum_us: AtomicU64::new(0),
             latency_buckets: AlignedBuckets::new(num_buckets),
         }
@@ -206,42 +315,23 @@ impl EndpointMetrics {
         bucket: usize,
     ) {
         let s = &self.shards[shard_idx];
-        match status {
-            100..=199 => {
-                s.status_1xx.fetch_add(1, Ordering::Relaxed);
-            }
-            200..=299 => {
-                s.status_2xx.fetch_add(1, Ordering::Relaxed);
-            }
-            300..=399 => {
-                s.status_3xx.fetch_add(1, Ordering::Relaxed);
-            }
-            400..=499 => {
-                s.status_4xx.fetch_add(1, Ordering::Relaxed);
-            }
-            _ => {
-                s.status_5xx.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+        s.statuses.record(status);
         s.latency_sum_us.fetch_add(elapsed_us, Ordering::Relaxed);
         s.latency_buckets.inc(bucket);
     }
 
-    fn totals(&self) -> (u64, u64, u64, u64, u64, u64, Vec<u64>) {
-        let (mut s1, mut s2, mut s3, mut s4, mut s5, mut lat) = (0, 0, 0, 0, 0, 0);
+    fn totals(&self) -> ([u64; 5], u64, Vec<u64>) {
+        let mut status_totals = [0u64; 5];
+        let mut lat = 0u64;
         let mut buckets = vec![0u64; self.num_buckets];
         for s in &self.shards {
-            s1 += s.status_1xx.load(Ordering::Relaxed);
-            s2 += s.status_2xx.load(Ordering::Relaxed);
-            s3 += s.status_3xx.load(Ordering::Relaxed);
-            s4 += s.status_4xx.load(Ordering::Relaxed);
-            s5 += s.status_5xx.load(Ordering::Relaxed);
+            s.statuses.add_into(&mut status_totals);
             lat += s.latency_sum_us.load(Ordering::Relaxed);
             for (i, b) in buckets.iter_mut().enumerate() {
                 *b += s.latency_buckets.load(i);
             }
         }
-        (s1, s2, s3, s4, s5, lat, buckets)
+        (status_totals, lat, buckets)
     }
 }
 
@@ -255,11 +345,7 @@ impl Default for EndpointMetrics {
 struct HotMetricsShard {
     requests_total: AtomicU64,
     in_flight: AtomicI64,
-    status_1xx: AtomicU64,
-    status_2xx: AtomicU64,
-    status_3xx: AtomicU64,
-    status_4xx: AtomicU64,
-    status_5xx: AtomicU64,
+    statuses: StatusClassCounters,
     cache_hits: AtomicU64,
     cache_misses: AtomicU64,
     cache_stale: AtomicU64,
@@ -274,11 +360,7 @@ impl HotMetricsShard {
         Self {
             requests_total: AtomicU64::new(0),
             in_flight: AtomicI64::new(0),
-            status_1xx: AtomicU64::new(0),
-            status_2xx: AtomicU64::new(0),
-            status_3xx: AtomicU64::new(0),
-            status_4xx: AtomicU64::new(0),
-            status_5xx: AtomicU64::new(0),
+            statuses: StatusClassCounters::new(),
             cache_hits: AtomicU64::new(0),
             cache_misses: AtomicU64::new(0),
             cache_stale: AtomicU64::new(0),
@@ -453,23 +535,7 @@ impl Metrics {
     ) {
         let shard_idx = current_shard();
         let s = &self.shards[shard_idx];
-        match status {
-            100..=199 => {
-                s.status_1xx.fetch_add(1, Ordering::Relaxed);
-            }
-            200..=299 => {
-                s.status_2xx.fetch_add(1, Ordering::Relaxed);
-            }
-            300..=399 => {
-                s.status_3xx.fetch_add(1, Ordering::Relaxed);
-            }
-            400..=499 => {
-                s.status_4xx.fetch_add(1, Ordering::Relaxed);
-            }
-            _ => {
-                s.status_5xx.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+        s.statuses.record(status);
 
         s.latency_sum_us.fetch_add(elapsed_us, Ordering::Relaxed);
         let idx = bucket_index_us(&self.bounds_us, elapsed_us);
@@ -547,17 +613,7 @@ impl Metrics {
 
     #[inline]
     pub fn inc_cluster_redis_error(&self, op: &'static str) {
-        if let Some(counter) = self.cluster_redis_errors.get(op) {
-            counter.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        self.cluster_redis_errors.or_insert_with_and(
-            op,
-            || AtomicU64::new(0),
-            |c| {
-                c.fetch_add(1, Ordering::Relaxed);
-            },
-        );
+        inc_labeled_counter(&self.cluster_redis_errors, op);
     }
 
     #[inline]
@@ -568,17 +624,7 @@ impl Metrics {
 
     #[inline]
     pub fn inc_cluster_fallback(&self, component: &'static str) {
-        if let Some(counter) = self.cluster_fallbacks.get(component) {
-            counter.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        self.cluster_fallbacks.or_insert_with_and(
-            component,
-            || AtomicU64::new(0),
-            |c| {
-                c.fetch_add(1, Ordering::Relaxed);
-            },
-        );
+        inc_labeled_counter(&self.cluster_fallbacks, component);
     }
 
     #[inline]
@@ -602,62 +648,36 @@ impl Metrics {
         out.push_str("# TYPE axle_cluster_redis_up gauge\n");
         let _ = writeln!(out, "axle_cluster_redis_up {up}");
 
-        if !self.cluster_redis_errors.is_empty() {
-            out.push_str(
-                "# HELP axle_cluster_redis_errors_total Total Redis command errors and timeouts by operation.\n",
-            );
-            out.push_str("# TYPE axle_cluster_redis_errors_total counter\n");
-            let mut entries: Vec<(&'static str, u64)> = Vec::new();
-            self.cluster_redis_errors
-                .for_each(|k, v| entries.push((*k, v.load(Ordering::Relaxed))));
-            entries.sort_by_key(|(op, _)| *op);
-            for (op, count) in entries {
-                let _ = writeln!(
-                    out,
-                    "axle_cluster_redis_errors_total{{op=\"{op}\"}} {count}"
-                );
-            }
-        }
+        write_labeled_counters(
+            out,
+            &self.cluster_redis_errors,
+            "axle_cluster_redis_errors_total",
+            "op",
+            "Total Redis command errors and timeouts by operation.",
+        );
 
         let (sum_us, buckets) = self.cluster_redis_latency.snapshot();
         let sum_sec = sum_us as f64 / 1_000_000.0;
-        let num_bounds = self.bounds_secs.len();
         out.push_str(
             "# HELP axle_cluster_redis_latency_seconds Cluster Redis command latency histogram.\n",
         );
         out.push_str("# TYPE axle_cluster_redis_latency_seconds histogram\n");
-        let mut cumulative = 0u64;
-        for (i, &bound) in self.bounds_secs.iter().enumerate() {
-            cumulative += buckets[i];
-            let _ = writeln!(
-                out,
-                "axle_cluster_redis_latency_seconds_bucket{{le=\"{bound}\"}} {cumulative}"
-            );
-        }
-        cumulative += buckets[num_bounds];
-        let _ = writeln!(
+        write_prometheus_histogram(
             out,
-            "axle_cluster_redis_latency_seconds_bucket{{le=\"+Inf\"}} {cumulative}"
+            "axle_cluster_redis_latency_seconds",
+            None,
+            &self.bounds_secs,
+            &buckets,
+            sum_sec,
         );
-        let _ = writeln!(out, "axle_cluster_redis_latency_seconds_sum {sum_sec:.6}");
-        let _ = writeln!(out, "axle_cluster_redis_latency_seconds_count {cumulative}");
 
-        if !self.cluster_fallbacks.is_empty() {
-            out.push_str(
-                "# HELP axle_cluster_fallback_total Total cluster operations that fell back to local state by component.\n",
-            );
-            out.push_str("# TYPE axle_cluster_fallback_total counter\n");
-            let mut entries: Vec<(&'static str, u64)> = Vec::new();
-            self.cluster_fallbacks
-                .for_each(|k, v| entries.push((*k, v.load(Ordering::Relaxed))));
-            entries.sort_by_key(|(c, _)| *c);
-            for (component, count) in entries {
-                let _ = writeln!(
-                    out,
-                    "axle_cluster_fallback_total{{component=\"{component}\"}} {count}"
-                );
-            }
-        }
+        write_labeled_counters(
+            out,
+            &self.cluster_fallbacks,
+            "axle_cluster_fallback_total",
+            "component",
+            "Total cluster operations that fell back to local state by component.",
+        );
 
         let l2_hits = self.cache_hits_l2.0.load(Ordering::Relaxed);
         out.push_str("# HELP axle_cache_l2_hits_total Total L2 shared response cache hits.\n");
@@ -679,11 +699,7 @@ impl Metrics {
 
         let mut total = 0u64;
         let mut in_flight = 0i64;
-        let mut s1 = 0u64;
-        let mut s2 = 0u64;
-        let mut s3 = 0u64;
-        let mut s4 = 0u64;
-        let mut s5 = 0u64;
+        let mut status_totals = [0u64; 5];
         let mut ch = 0u64;
         let mut cm = 0u64;
         let mut cs = 0u64;
@@ -695,11 +711,7 @@ impl Metrics {
         for s in &self.shards {
             total += s.requests_total.load(Ordering::Relaxed);
             in_flight += s.in_flight.load(Ordering::Relaxed);
-            s1 += s.status_1xx.load(Ordering::Relaxed);
-            s2 += s.status_2xx.load(Ordering::Relaxed);
-            s3 += s.status_3xx.load(Ordering::Relaxed);
-            s4 += s.status_4xx.load(Ordering::Relaxed);
-            s5 += s.status_5xx.load(Ordering::Relaxed);
+            s.statuses.add_into(&mut status_totals);
             ch += s.cache_hits.load(Ordering::Relaxed);
             cm += s.cache_misses.load(Ordering::Relaxed);
             cs += s.cache_stale.load(Ordering::Relaxed);
@@ -710,6 +722,7 @@ impl Metrics {
                 *b += s.latency_buckets.load(i);
             }
         }
+        let [s1, s2, s3, s4, s5] = status_totals;
         let in_flight = in_flight.max(0);
 
         let rl = self.rate_limited.load(Ordering::Relaxed);
@@ -801,21 +814,14 @@ impl Metrics {
             "# HELP axle_request_duration_seconds End-to-end request latency histogram.\n",
         );
         out.push_str("# TYPE axle_request_duration_seconds histogram\n");
-        let mut cumulative = 0u64;
-        for (i, &sec) in self.bounds_secs.iter().enumerate() {
-            cumulative += buckets[i];
-            let _ = writeln!(
-                out,
-                "axle_request_duration_seconds_bucket{{le=\"{sec}\"}} {cumulative}"
-            );
-        }
-        cumulative += buckets[num_bounds];
-        let _ = writeln!(
-            out,
-            "axle_request_duration_seconds_bucket{{le=\"+Inf\"}} {cumulative}"
+        write_prometheus_histogram(
+            &mut out,
+            "axle_request_duration_seconds",
+            None,
+            &self.bounds_secs,
+            &buckets,
+            sum_sec,
         );
-        let _ = writeln!(out, "axle_request_duration_seconds_sum {sum_sec:.6}");
-        let _ = writeln!(out, "axle_request_duration_seconds_count {cumulative}");
 
         // Per-endpoint counters, legacy cumulative sum, and proper per-endpoint histograms
         if !self.per_endpoint.is_empty() {
@@ -830,39 +836,18 @@ impl Metrics {
             entries.sort_by(|a, b| a.0.cmp(&b.0));
 
             let mut ep_snapshots = Vec::with_capacity(entries.len());
+            const CLASSES: [&str; 5] = ["1xx", "2xx", "3xx", "4xx", "5xx"];
 
             for (ep_key, em) in &entries {
                 let escaped = escape_prom_label(ep_key);
-                let (e1, e2, e3, e4, e5, lat_us, ep_buckets) = em.totals();
-                if e1 > 0 {
-                    let _ = writeln!(
-                        out,
-                        "axle_endpoint_requests_total{{endpoint=\"{escaped}\",class=\"1xx\"}} {e1}"
-                    );
-                }
-                if e2 > 0 {
-                    let _ = writeln!(
-                        out,
-                        "axle_endpoint_requests_total{{endpoint=\"{escaped}\",class=\"2xx\"}} {e2}"
-                    );
-                }
-                if e3 > 0 {
-                    let _ = writeln!(
-                        out,
-                        "axle_endpoint_requests_total{{endpoint=\"{escaped}\",class=\"3xx\"}} {e3}"
-                    );
-                }
-                if e4 > 0 {
-                    let _ = writeln!(
-                        out,
-                        "axle_endpoint_requests_total{{endpoint=\"{escaped}\",class=\"4xx\"}} {e4}"
-                    );
-                }
-                if e5 > 0 {
-                    let _ = writeln!(
-                        out,
-                        "axle_endpoint_requests_total{{endpoint=\"{escaped}\",class=\"5xx\"}} {e5}"
-                    );
+                let (ep_statuses, lat_us, ep_buckets) = em.totals();
+                for (cls, count) in CLASSES.iter().zip(ep_statuses) {
+                    if count > 0 {
+                        let _ = writeln!(
+                            out,
+                            "axle_endpoint_requests_total{{endpoint=\"{escaped}\",class=\"{cls}\"}} {count}"
+                        );
+                    }
                 }
                 ep_snapshots.push((escaped, lat_us as f64 / 1_000_000.0, ep_buckets));
             }
@@ -881,26 +866,14 @@ impl Metrics {
             );
             out.push_str("# TYPE axle_endpoint_request_duration_seconds histogram\n");
             for (escaped, sec, ep_buckets) in &ep_snapshots {
-                let mut cum = 0u64;
-                for (i, &bound) in self.bounds_secs.iter().enumerate() {
-                    cum += ep_buckets[i];
-                    let _ = writeln!(
-                        out,
-                        "axle_endpoint_request_duration_seconds_bucket{{endpoint=\"{escaped}\",le=\"{bound}\"}} {cum}"
-                    );
-                }
-                cum += ep_buckets[num_bounds];
-                let _ = writeln!(
-                    out,
-                    "axle_endpoint_request_duration_seconds_bucket{{endpoint=\"{escaped}\",le=\"+Inf\"}} {cum}"
-                );
-                let _ = writeln!(
-                    out,
-                    "axle_endpoint_request_duration_seconds_sum{{endpoint=\"{escaped}\"}} {sec:.6}"
-                );
-                let _ = writeln!(
-                    out,
-                    "axle_endpoint_request_duration_seconds_count{{endpoint=\"{escaped}\"}} {cum}"
+                let lbl = format!("endpoint=\"{escaped}\"");
+                write_prometheus_histogram(
+                    &mut out,
+                    "axle_endpoint_request_duration_seconds",
+                    Some(&lbl),
+                    &self.bounds_secs,
+                    ep_buckets,
+                    *sec,
                 );
             }
         }
@@ -926,26 +899,14 @@ impl Metrics {
                 };
                 let (sum_us, b_buckets) = bm.snapshot();
                 let sec = sum_us as f64 / 1_000_000.0;
-                let mut cum = 0u64;
-                for (i, &bound) in self.bounds_secs.iter().enumerate() {
-                    cum += b_buckets[i];
-                    let _ = writeln!(
-                        out,
-                        "axle_backend_request_duration_seconds_bucket{{endpoint=\"{escaped}\",backend=\"{b_label}\",le=\"{bound}\"}} {cum}"
-                    );
-                }
-                cum += b_buckets[num_bounds];
-                let _ = writeln!(
-                    out,
-                    "axle_backend_request_duration_seconds_bucket{{endpoint=\"{escaped}\",backend=\"{b_label}\",le=\"+Inf\"}} {cum}"
-                );
-                let _ = writeln!(
-                    out,
-                    "axle_backend_request_duration_seconds_sum{{endpoint=\"{escaped}\",backend=\"{b_label}\"}} {sec:.6}"
-                );
-                let _ = writeln!(
-                    out,
-                    "axle_backend_request_duration_seconds_count{{endpoint=\"{escaped}\",backend=\"{b_label}\"}} {cum}"
+                let lbl = format!("endpoint=\"{escaped}\",backend=\"{b_label}\"");
+                write_prometheus_histogram(
+                    &mut out,
+                    "axle_backend_request_duration_seconds",
+                    Some(&lbl),
+                    &self.bounds_secs,
+                    &b_buckets,
+                    sec,
                 );
             }
         }

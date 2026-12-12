@@ -7,7 +7,7 @@ pub mod store;
 
 pub use cache::{ClusterCache, L2Entry};
 pub use events::{ClusterEvent, EventBus};
-pub use ids::id_hash;
+pub use ids::{id_hash, id_hash_with_hosts};
 pub use introspection::ClusterIntrospectionCache;
 pub use rate_limit::ClusterRateLimiter;
 pub use store::{GcraReply, GcraRequest, RedisStore, Unavailable};
