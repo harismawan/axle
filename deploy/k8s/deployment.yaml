@@ -50,7 +50,7 @@ spec:
       containers:
         - name: axle
           # Pin to a released version tag (or digest) via kustomization.yaml; never use latest.
-          image: ghcr.io/harismawan/axle:0.1.0
+          image: ghcr.io/harismawan/axle:0.1.1
           imagePullPolicy: IfNotPresent
           args:
             - "run"

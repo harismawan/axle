@@ -16,7 +16,7 @@ resources:
 # Pin the released image tag (or digest) here when deploying:
 images:
   - name: ghcr.io/harismawan/axle
-    newTag: "0.1.0"
+    newTag: "0.1.1"
 
 # Tip: For automatic rolling restarts whenever axle.yaml changes, replace configmap.yaml
 # in an overlay with a kustomize configMapGenerator (which appends a content hash suffix):

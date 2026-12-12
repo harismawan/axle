@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-12
+
+### Added
+- Kubernetes controller server limit CLI flags in `axle kube`: `--default-timeout`, `--connect-timeout`, `--max-body-bytes` (binary units `b`/`k`/`m`/`g`/`t`), `--idle-timeout` (also governs WebSocket tunnel idle timeouts), and `--write-timeout` (PR #27).
+- Per-Ingress `axle.io/max-body-bytes` annotation for `spec.rules` paths with fault-isolated fallback to controller defaults on zero/invalid values (PR #27).
+- Shared binary byte-size parser (`src/config/size.rs`) with checked overflow handling and 32-bit portability (PR #27).
+
+### Changed
+- Deduplicated shared proxy, upstream, cluster, config, router, metrics, TLS, and Kubernetes translator code paths with zero performance regression (PR #26).
+- Optimized proxy hot path without weakening security hardening (PR #25).
+
+### Fixed
+- Hardened security, proxy, router port validation, cluster, and Kubernetes control-plane edge cases (PR #25).
+- Bounded CLI, Ingress `axle.io/timeout`, and Gateway API `HTTPRoute` timeouts to `MAX_SAFE_DURATION` (`365d`) with checked deadline arithmetic to prevent cross-platform `Instant` overflow panics, and parsed pre-flight `Content-Length` as `u64` (PR #27).
+- Deflaked Redis cluster batched rate-limit settle test with RTT slack (PR #24).
+
 ## [0.1.0] - 2026-12-11
 
 ### Added
