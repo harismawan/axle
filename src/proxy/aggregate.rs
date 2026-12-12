@@ -66,6 +66,7 @@ pub async fn execute_aggregate(
     params: &[(&str, &str)],
     filtered_query: Option<&str>,
     req_body: &Bytes,
+    req_id_header: &HeaderName,
     max_body_bytes: usize,
     endpoint_deadline: tokio::time::Instant,
     tracing_enabled: bool,
@@ -109,7 +110,12 @@ pub async fn execute_aggregate(
                     } else {
                         body
                     },
-                    upstream_cacheable: crate::proxy::is_response_cacheable(&upstream_hdrs),
+                    upstream_cacheable: crate::proxy::is_response_cacheable_for_endpoint(
+                        &upstream_hdrs,
+                        endpoint,
+                        req_id_header,
+                        req_headers,
+                    ),
                 }),
                 Err(err) => {
                     if let Some(fb) = &backend.fallback {
@@ -159,7 +165,12 @@ pub async fn execute_aggregate(
                 Ok(AggregatedResponse {
                     status,
                     body,
-                    upstream_cacheable: crate::proxy::is_response_cacheable(&upstream_hdrs),
+                    upstream_cacheable: crate::proxy::is_response_cacheable_for_endpoint(
+                        &upstream_hdrs,
+                        endpoint,
+                        req_id_header,
+                        req_headers,
+                    ),
                 })
             }
             Err(err) => {
@@ -270,7 +281,12 @@ pub async fn execute_aggregate(
             match res {
                 Ok((_status, val, raw_len, upstream_hdrs)) => {
                     estimated_bytes = estimated_bytes.saturating_add(raw_len);
-                    if !crate::proxy::is_response_cacheable(&upstream_hdrs) {
+                    if !crate::proxy::is_response_cacheable_for_endpoint(
+                        &upstream_hdrs,
+                        endpoint,
+                        req_id_header,
+                        req_headers,
+                    ) {
                         all_cacheable = false;
                     }
                     merge_value(&mut merged, val, backend.group.as_deref());
@@ -353,7 +369,12 @@ pub async fn execute_aggregate(
         match slot.expect("all backends completed") {
             Ok((_status, val, raw_len, upstream_hdrs)) => {
                 estimated_bytes = estimated_bytes.saturating_add(raw_len);
-                if !crate::proxy::is_response_cacheable(&upstream_hdrs) {
+                if !crate::proxy::is_response_cacheable_for_endpoint(
+                    &upstream_hdrs,
+                    endpoint,
+                    req_id_header,
+                    req_headers,
+                ) {
                     all_cacheable = false;
                 }
                 merge_value(&mut merged, val, backend.group.as_deref());
@@ -585,7 +606,14 @@ async fn call_backend_raw(
         *upstream_req.uri_mut() = target_uri;
         let out_hdrs = upstream_req.headers_mut();
         out_hdrs.reserve(
-            forwarding_headers.len() + propagated_headers.len() + backend.extra_headers.len() + 2,
+            (if scan_req_headers {
+                req_headers.len()
+            } else {
+                0
+            }) + forwarding_headers.len()
+                + propagated_headers.len()
+                + backend.extra_headers.len()
+                + 2,
         );
 
         if scan_req_headers {
@@ -605,7 +633,7 @@ async fn call_backend_raw(
             }
         }
 
-        if !req_body.is_empty() {
+        if !req_body.is_empty() && !backend.removes_request_header(&CONTENT_TYPE) {
             if let Some(ct) = req_headers.get(CONTENT_TYPE) {
                 out_hdrs.insert(CONTENT_TYPE, ct.clone());
             }
@@ -631,6 +659,10 @@ async fn call_backend_raw(
         // Gateway-controlled backend static extra headers override any client values
         for (name, value) in &backend.extra_headers {
             out_hdrs.insert(name.clone(), value.clone());
+        }
+        // Gateway API RequestHeaderModifier.add headers append to existing client values
+        for (name, value) in &backend.add_headers {
+            out_hdrs.append(name.clone(), value.clone());
         }
 
         // Per-backend Host override (default leaves Host unset so hyper derives it from upstream URI)
@@ -987,7 +1019,12 @@ where
             if prev.len() + data.len() > max_bytes {
                 return Err(BodyReadError::TooLarge);
             }
-            let mut buf = Vec::with_capacity(prev.len() + data.len());
+            // Cap pre-allocation from untrusted Content-Length hints to prevent memory amplification DoS.
+            const MAX_BODY_PREALLOC_BYTES: usize = 64 * 1024;
+            let hint_cap = (body.size_hint().lower() as usize)
+                .min(max_bytes)
+                .min(MAX_BODY_PREALLOC_BYTES);
+            let mut buf = Vec::with_capacity((prev.len() + data.len()).max(hint_cap));
             buf.extend_from_slice(&prev);
             buf.extend_from_slice(&data);
             collected = Some(buf);
@@ -1069,9 +1106,7 @@ fn apply_allow_value(val: &mut Value, tree: &FieldTree) {
         Value::Object(sub_map) => apply_allow(sub_map, tree),
         Value::Array(items) => {
             for item in items.iter_mut() {
-                if let Value::Object(sub_map) = item {
-                    apply_allow(sub_map, tree);
-                }
+                apply_allow_value(item, tree);
             }
         }
         _ => {}
@@ -1093,9 +1128,7 @@ fn apply_deny_value(val: &mut Value, tree: &FieldTree) {
         Value::Object(sub_map) => apply_deny(sub_map, tree),
         Value::Array(items) => {
             for item in items.iter_mut() {
-                if let Value::Object(sub_map) = item {
-                    apply_deny(sub_map, tree);
-                }
+                apply_deny_value(item, tree);
             }
         }
         _ => {}

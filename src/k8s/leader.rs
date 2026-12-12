@@ -69,8 +69,24 @@ pub async fn run_leader_election(
         }
 
         let rpc_start = Instant::now();
+        let rpc_deadline = tokio::time::Instant::now() + LEASE_RPC_TIMEOUT;
+        let lease_expiry_sleep = async {
+            match lease_deadline {
+                Some(dl) => {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    tokio::time::sleep(rem).await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
         let attempt = tokio::select! {
             _ = shutdown.changed() => break,
+            _ = lease_expiry_sleep => {
+                // Step down strictly before the Lease expires on the API server to prevent split-brain.
+                lease_deadline = None;
+                set_leader(false);
+                continue;
+            }
             res = try_acquire_or_renew(
                 &client,
                 &collection_path,
@@ -79,6 +95,7 @@ pub async fn run_leader_election(
                 &lease_name,
                 &holder_identity,
                 &mut observed,
+                rpc_deadline,
             ) => res,
         };
 
@@ -111,9 +128,14 @@ pub async fn run_leader_election(
             }
         }
 
+        // Bound inter-attempt sleep so we never sleep past `lease_deadline` while still leader.
+        let sleep_dur = match lease_deadline {
+            Some(dl) => RENEW_INTERVAL.min(dl.saturating_duration_since(Instant::now())),
+            None => RENEW_INTERVAL,
+        };
         tokio::select! {
             _ = shutdown.changed() => break,
-            _ = tokio::time::sleep(RENEW_INTERVAL) => {}
+            _ = tokio::time::sleep(sleep_dur) => {}
         }
     }
 
@@ -142,6 +164,7 @@ async fn release_lease(client: &KubeClient, item_path: &str, holder_identity: &s
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn try_acquire_or_renew(
     client: &KubeClient,
     collection_path: &str,
@@ -150,11 +173,22 @@ async fn try_acquire_or_renew(
     lease_name: &str,
     holder_identity: &str,
     observed: &mut Option<(String, String, i32, Instant)>,
+    rpc_deadline: tokio::time::Instant,
 ) -> Result<bool, KubeError> {
+    let remaining = || -> Result<Duration, KubeError> {
+        let now = tokio::time::Instant::now();
+        if now >= rpc_deadline {
+            Err(KubeError::Http(
+                "leader election RPC budget exceeded".into(),
+            ))
+        } else {
+            Ok(rpc_deadline.saturating_duration_since(now))
+        }
+    };
     let now_rfc3339 = format_rfc3339_utc(SystemTime::now());
 
     match client
-        .get_json_with_timeout::<Lease>(item_path, LEASE_RPC_TIMEOUT)
+        .get_json_with_timeout::<Lease>(item_path, remaining()?)
         .await
     {
         Ok(mut lease) => {
@@ -171,7 +205,7 @@ async fn try_acquire_or_renew(
                 spec.renew_time = Some(now_rfc3339.clone());
                 spec.lease_duration_seconds = Some(LEASE_DURATION_SECS);
                 match client
-                    .put_json_with_timeout::<Lease, Lease>(item_path, &lease, LEASE_RPC_TIMEOUT)
+                    .put_json_with_timeout::<Lease, Lease>(item_path, &lease, remaining()?)
                     .await
                 {
                     Ok(_) => {
@@ -225,7 +259,7 @@ async fn try_acquire_or_renew(
                 spec.renew_time = Some(now_rfc3339.clone());
                 spec.lease_transitions = Some(next_transitions);
                 match client
-                    .put_json_with_timeout::<Lease, Lease>(item_path, &lease, LEASE_RPC_TIMEOUT)
+                    .put_json_with_timeout::<Lease, Lease>(item_path, &lease, remaining()?)
                     .await
                 {
                     Ok(_) => {
@@ -266,11 +300,7 @@ async fn try_acquire_or_renew(
                 }),
             };
             match client
-                .post_json_with_timeout::<Lease, Lease>(
-                    collection_path,
-                    &new_lease,
-                    LEASE_RPC_TIMEOUT,
-                )
+                .post_json_with_timeout::<Lease, Lease>(collection_path, &new_lease, remaining()?)
                 .await
             {
                 Ok(_) => {

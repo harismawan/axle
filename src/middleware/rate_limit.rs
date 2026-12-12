@@ -5,7 +5,7 @@ use http::header::{HeaderMap, HeaderName};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -112,18 +112,22 @@ struct BucketBatch {
 struct AtomicIpBucket {
     tat_ns: AtomicU64,
     /// Coarse last-activity timestamp in milliseconds (updated at most once per second in production
-    /// to avoid division and cache-line bouncing).
-    last_seen_ms: AtomicU32,
+    /// to avoid division and cache-line bouncing). Uses `u64` to avoid 24.85-day `u32` wraparound.
+    last_seen_ms: AtomicU64,
+    /// Fast lock-free indicator of whether `batch` has any non-zero/dirty state (avoids locking
+    /// `batch` across 100k buckets during local-mode sweeps).
+    has_batch_state: AtomicBool,
     /// Cluster batched-mode unreported count & dirty flag (never touched on local/exact paths).
     batch: Mutex<BucketBatch>,
 }
 
 impl AtomicIpBucket {
     #[inline]
-    fn new(now_ms: u32) -> Self {
+    fn new(now_ms: u64) -> Self {
         Self {
             tat_ns: AtomicU64::new(0),
-            last_seen_ms: AtomicU32::new(now_ms),
+            last_seen_ms: AtomicU64::new(now_ms),
+            has_batch_state: AtomicBool::new(false),
             batch: Mutex::new(BucketBatch::default()),
         }
     }
@@ -132,7 +136,7 @@ impl AtomicIpBucket {
     fn try_acquire(
         &self,
         now_ns: u64,
-        now_coarse_ms: u32,
+        now_coarse_ms: u64,
         interval_ns: u64,
         burst_window_ns: u64,
         limit_u32: u32,
@@ -162,11 +166,12 @@ impl AtomicIpBucket {
         if needs_queue {
             batch.in_dirty = true;
         }
+        self.has_batch_state.store(true, Ordering::Release);
         (flush_now, needs_queue)
     }
 
     #[inline]
-    fn apply_shared_debt(&self, target_tat: u64, now_coarse_ms: u32) {
+    fn apply_shared_debt(&self, target_tat: u64, now_coarse_ms: u64) {
         if self.tat_ns.fetch_max(target_tat, Ordering::AcqRel) < target_tat {
             self.last_seen_ms.store(now_coarse_ms, Ordering::Relaxed);
         }
@@ -174,26 +179,25 @@ impl AtomicIpBucket {
 }
 
 #[inline]
-fn duration_to_ns_and_coarse_ms(elapsed: Duration, coarse_1s: bool) -> (u64, u32) {
+fn duration_to_ns_and_coarse_ms(elapsed: Duration, coarse_1s: bool) -> (u64, u64) {
     let secs = elapsed.as_secs();
     let now_ns = secs
         .saturating_mul(1_000_000_000)
         .saturating_add(elapsed.subsec_nanos() as u64);
     let now_ms = if coarse_1s {
-        (secs as u32).wrapping_mul(1000)
+        secs.saturating_mul(1000)
     } else {
-        (secs as u32)
-            .wrapping_mul(1000)
-            .wrapping_add(elapsed.subsec_millis())
+        secs.saturating_mul(1000)
+            .saturating_add(elapsed.subsec_millis() as u64)
     };
     (now_ns, now_ms)
 }
 
-/// Signed wrap-safe freshness check: concurrent writers may advance `last_seen_ms`
-/// past `now_ms` during a background sweep, yielding a negative delta that must be kept.
+/// Saturating freshness check: concurrent writers may advance `last_seen_ms`
+/// past `now_ms` during a background sweep (`saturating_sub` yields 0 -> kept).
 #[inline]
-fn is_bucket_fresh(now_ms: u32, last_seen_ms: u32, stale_after_ms: u32) -> bool {
-    (now_ms.wrapping_sub(last_seen_ms) as i32) < (stale_after_ms as i32)
+fn is_bucket_fresh(now_ms: u64, last_seen_ms: u64, stale_after_ms: u64) -> bool {
+    now_ms.saturating_sub(last_seen_ms) < stale_after_ms
 }
 
 #[inline]
@@ -204,20 +208,24 @@ fn gcra_try_acquire(
     burst_window_ns: u64,
     limit_u32: u32,
 ) -> RateLimitDecision {
-    let limit_ns = now_ns.saturating_add(burst_window_ns);
+    // Perform limit/TAT comparisons in u128 so extreme low rates or large burst*interval
+    // products never saturate `limit_ns` to `u64::MAX` and accidentally fail open.
+    let limit_ns = (now_ns as u128) + (burst_window_ns as u128);
     let mut tat = tat_atomic.load(Ordering::Relaxed);
     loop {
-        let base = tat.max(now_ns);
-        let new_tat = base.saturating_add(interval_ns);
+        let base = tat.max(now_ns) as u128;
+        let new_tat = base + (interval_ns as u128);
         if new_tat > limit_ns {
-            let wait_ns = new_tat.saturating_sub(limit_ns);
+            let wait_ns = (new_tat - limit_ns).min(u64::MAX as u128) as u64;
             return RateLimitDecision {
                 allowed: false,
                 limit: limit_u32,
                 retry_after_ms: wait_ns.div_ceil(1_000_000).max(1),
             };
         }
-        match tat_atomic.compare_exchange_weak(tat, new_tat, Ordering::Relaxed, Ordering::Relaxed) {
+        let next_tat = new_tat.min(u64::MAX as u128) as u64;
+        match tat_atomic.compare_exchange_weak(tat, next_tat, Ordering::Relaxed, Ordering::Relaxed)
+        {
             Ok(_) => {
                 return RateLimitDecision {
                     allowed: true,
@@ -336,7 +344,7 @@ struct BoundedKeyTable<K: Eq + std::hash::Hash + Send + Sync + 'static> {
     limit_u32: u32,
     max_buckets: usize,
     sweep_interval_ms: u64,
-    stale_after_ms: u32,
+    stale_after_ms: u64,
     coarse_last_seen: bool,
     epoch: Instant,
     last_sweep_ms: AtomicU64,
@@ -370,7 +378,9 @@ impl<K: Eq + std::hash::Hash + Copy + Send + Sync + 'static> BoundedKeyTable<K> 
         let interval_ns = (1_000_000_000.0 / rate).round().clamp(1.0, u64::MAX as f64) as u64;
         let burst_window_ns = interval_ns.saturating_mul(burst);
         let limit_u32 = burst.min(u32::MAX as u64) as u32;
-        let stale_after_ms = stale_after.as_millis().clamp(1, i32::MAX as u128) as u32;
+        let stale_after_ms = u64::try_from(stale_after.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
         let coarse_last_seen = stale_after >= Duration::from_secs(2);
         Self {
             interval_ns,
@@ -470,18 +480,20 @@ impl<K: Eq + std::hash::Hash + Copy + Send + Sync + 'static> BoundedKeyTable<K> 
                             );
                             buckets_bg.retain(|_, v| {
                                 if !batched_bg.load(Ordering::Acquire) {
-                                    let mut b = v.batch.lock();
-                                    b.unreported = 0;
-                                    b.earliest_unreported = None;
-                                    b.in_dirty = false;
-                                    drop(b);
+                                    if v.has_batch_state.load(Ordering::Acquire) {
+                                        let mut b = v.batch.lock();
+                                        b.unreported = 0;
+                                        b.earliest_unreported = None;
+                                        b.in_dirty = false;
+                                        v.has_batch_state.store(false, Ordering::Release);
+                                    }
                                     return is_bucket_fresh(
                                         sweep_now_ms,
                                         v.last_seen_ms.load(Ordering::Relaxed),
                                         stale_ms,
                                     );
                                 }
-                                let pinned = {
+                                let pinned = v.has_batch_state.load(Ordering::Acquire) && {
                                     let b = v.batch.lock();
                                     b.unreported > 0 || b.in_dirty
                                 };
@@ -497,18 +509,20 @@ impl<K: Eq + std::hash::Hash + Copy + Send + Sync + 'static> BoundedKeyTable<K> 
                         let _guard = SweepGuard(Arc::clone(&self.sweeping));
                         self.buckets.retain(|_, v| {
                             if !batched_active.load(Ordering::Acquire) {
-                                let mut b = v.batch.lock();
-                                b.unreported = 0;
-                                b.earliest_unreported = None;
-                                b.in_dirty = false;
-                                drop(b);
+                                if v.has_batch_state.load(Ordering::Acquire) {
+                                    let mut b = v.batch.lock();
+                                    b.unreported = 0;
+                                    b.earliest_unreported = None;
+                                    b.in_dirty = false;
+                                    v.has_batch_state.store(false, Ordering::Release);
+                                }
                                 return is_bucket_fresh(
                                     now_coarse_ms,
                                     v.last_seen_ms.load(Ordering::Relaxed),
                                     stale_ms,
                                 );
                             }
-                            let pinned = {
+                            let pinned = v.has_batch_state.load(Ordering::Acquire) && {
                                 let b = v.batch.lock();
                                 b.unreported > 0 || b.in_dirty
                             };
@@ -530,18 +544,20 @@ impl<K: Eq + std::hash::Hash + Copy + Send + Sync + 'static> BoundedKeyTable<K> 
                         #[cfg(not(test))]
                         let _ = k;
                         if !batched_active.load(Ordering::Acquire) {
-                            let mut b = v.batch.lock();
-                            b.unreported = 0;
-                            b.earliest_unreported = None;
-                            b.in_dirty = false;
-                            drop(b);
+                            if v.has_batch_state.load(Ordering::Acquire) {
+                                let mut b = v.batch.lock();
+                                b.unreported = 0;
+                                b.earliest_unreported = None;
+                                b.in_dirty = false;
+                                v.has_batch_state.store(false, Ordering::Release);
+                            }
                             return is_bucket_fresh(
                                 now_coarse_ms,
                                 v.last_seen_ms.load(Ordering::Relaxed),
                                 stale_ms,
                             );
                         }
-                        let pinned = {
+                        let pinned = v.has_batch_state.load(Ordering::Acquire) && {
                             let b = v.batch.lock();
                             b.unreported > 0 || b.in_dirty
                         };
@@ -624,6 +640,7 @@ impl<K: Eq + std::hash::Hash + Copy + Send + Sync + 'static> BoundedKeyTable<K> 
                     b.in_dirty = false;
                     let count = std::mem::replace(&mut b.unreported, 0);
                     let earliest = b.earliest_unreported.take();
+                    entry.has_batch_state.store(false, Ordering::Release);
                     (count, earliest)
                 }
             } else {
@@ -1126,6 +1143,18 @@ impl RateLimiter {
             });
             f(ip, count, earliest);
         });
+    }
+
+    /// Drain and discard any unreported batched admission counts and dirty-bucket pins,
+    /// returning `true` if at least one non-zero count was present.
+    pub fn clear_unreported_if_any(&self) -> bool {
+        let mut had_any = false;
+        self.drain_unreported_identities_with_earliest(&mut |_, count, _| {
+            if count > 0 {
+                had_any = true;
+            }
+        });
+        had_any
     }
 
     /// Swap unreported admission counters and earliest-admission timestamps to 0/None for all
@@ -1688,6 +1717,7 @@ mod tests {
                 b.unreported = 1;
                 b.earliest_unreported = Some(Instant::now());
                 b.in_dirty = true;
+                entry.has_batch_state.store(true, Ordering::Release);
             }
             table.dirty.lock().push(key_c);
         }
@@ -1863,6 +1893,7 @@ mod tests {
                     b.unreported = 1;
                     b.earliest_unreported = Some(Instant::now());
                     b.in_dirty = true;
+                    entry.has_batch_state.store(true, Ordering::Release);
                 }
                 table.dirty.lock().push(key);
             }
@@ -1951,6 +1982,7 @@ mod tests {
                 b.unreported = 1;
                 b.earliest_unreported = Some(Instant::now());
                 b.in_dirty = true;
+                entry.has_batch_state.store(true, Ordering::Release);
             }
             table.dirty.lock().push(key_b);
         }
@@ -2040,8 +2072,8 @@ mod tests {
     }
 
     #[test]
-    fn bucket_freshness_keeps_concurrent_newer_timestamps_and_handles_u32_wrap() {
-        let stale_ms = 60_000;
+    fn bucket_freshness_keeps_concurrent_newer_timestamps_and_handles_long_uptimes() {
+        let stale_ms = 60_000u64;
         // Normal fresh & stale checks
         assert!(is_bucket_fresh(10_000, 10_000, stale_ms));
         assert!(is_bucket_fresh(69_999, 10_000, stale_ms));
@@ -2051,10 +2083,15 @@ mod tests {
         assert!(is_bucket_fresh(10_000, 11_000, stale_ms));
         assert!(is_bucket_fresh(10_000, 12_000, stale_ms));
 
-        // Wraparound across u32::MAX (49.7 days uptime)
-        let near_max = u32::MAX - 500;
-        let wrapped = 500u32;
-        assert!(is_bucket_fresh(wrapped, near_max, stale_ms));
-        assert!(is_bucket_fresh(near_max, wrapped, stale_ms));
+        // Idle for >24.85 days (2^31 ms) and >49.7 days (2^32 ms): must be evicted, never wrap.
+        let past_25_days = (1u64 << 31) + 100_000;
+        assert!(!is_bucket_fresh(past_25_days, 10_000, stale_ms));
+        let past_50_days = (u32::MAX as u64) + 100_000;
+        assert!(!is_bucket_fresh(past_50_days, 10_000, stale_ms));
+        assert!(is_bucket_fresh(
+            past_50_days,
+            past_50_days - 1_000,
+            stale_ms
+        ));
     }
 }

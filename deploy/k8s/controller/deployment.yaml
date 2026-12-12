@@ -7,6 +7,12 @@ metadata:
     app.kubernetes.io/name: axle-controller
 spec:
   replicas: 2
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   selector:
     matchLabels:
       app.kubernetes.io/name: axle-controller
@@ -14,8 +20,27 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: axle-controller
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: "/__metrics"
     spec:
       serviceAccountName: axle-controller
+      # Comfortably above lifecycle.preStop.sleep (5s) + graceful drain + Lease release
+      terminationGracePeriodSeconds: 30
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: axle-controller
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: axle-controller
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -54,6 +79,18 @@ spec:
             - name: admin
               containerPort: 9090
               protocol: TCP
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
+          startupProbe:
+            httpGet:
+              path: /__health
+              port: admin
+            initialDelaySeconds: 2
+            periodSeconds: 3
+            timeoutSeconds: 2
+            failureThreshold: 10
           livenessProbe:
             httpGet:
               path: /__health
@@ -74,10 +111,10 @@ spec:
           resources:
             requests:
               cpu: 100m
-              memory: 32Mi
+              memory: 128Mi
             limits:
               cpu: "2"
-              memory: 256Mi
+              memory: 512Mi
 ---
 apiVersion: v1
 kind: Service

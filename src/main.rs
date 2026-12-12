@@ -506,10 +506,14 @@ async fn shutdown_signal() {
 
     #[cfg(unix)]
     let terminate = async {
-        if let Ok(mut sig) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            sig.recv().await;
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(err) => {
+                error!(error = %err, "failed to install SIGTERM handler; falling back to Ctrl+C only");
+                std::future::pending::<()>().await;
+            }
         }
     };
 
@@ -536,18 +540,31 @@ fn spawn_sighup_reloader(
 
         while sighup.recv().await.is_some() {
             info!(config = %config_path.display(), "SIGHUP received, reloading configuration...");
-            match reload_state_from_file_with_tls(&holder, Some(&tls_holder), &config_path) {
-                Ok(_) => {
+            let holder_bg = Arc::clone(&holder);
+            let tls_bg = Arc::clone(&tls_holder);
+            let path_bg = config_path.clone();
+            let reload_res = tokio::task::spawn_blocking(move || {
+                reload_state_from_file_with_tls(&holder_bg, Some(&tls_bg), &path_bg)
+            })
+            .await;
+            match reload_res {
+                Ok(Ok(_)) => {
                     let loaded = holder.load();
                     info!(
                         endpoints = loaded.config.endpoints.len(),
                         "configuration reloaded successfully (zero downtime)"
                     );
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     error!(
                         error = %err,
                         "configuration reload failed; keeping previous active configuration"
+                    );
+                }
+                Err(err) => {
+                    error!(
+                        error = %err,
+                        "configuration reload worker panicked; keeping previous active configuration"
                     );
                 }
             }
@@ -567,6 +584,12 @@ async fn main() -> ExitCode {
         Commands::Check { config } => match GatewayConfig::from_file(&config) {
             Ok(cfg) => match GatewayState::from_config_for_check(&cfg) {
                 Ok(_) => {
+                    if let Some(tls_cfg) = &cfg.server.tls {
+                        if let Err(e) = build_tls_acceptor(tls_cfg) {
+                            eprintln!("TLS ERROR: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
                     println!(
                         "OK: '{}' is valid ({} endpoints, listen={})",
                         config.display(),
@@ -607,7 +630,7 @@ async fn main() -> ExitCode {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("ERROR: {e}");
-                    telemetry_guard.shutdown();
+                    let _ = tokio::task::spawn_blocking(move || telemetry_guard.shutdown()).await;
                     return ExitCode::FAILURE;
                 }
             };
@@ -617,7 +640,8 @@ async fn main() -> ExitCode {
                     Ok(a) => Some(a),
                     Err(e) => {
                         eprintln!("TLS ERROR: {e}");
-                        telemetry_guard.shutdown();
+                        let _ =
+                            tokio::task::spawn_blocking(move || telemetry_guard.shutdown()).await;
                         return ExitCode::FAILURE;
                     }
                 },
@@ -631,7 +655,7 @@ async fn main() -> ExitCode {
             spawn_sighup_reloader(Arc::clone(&holder), Arc::clone(&tls_holder), config);
 
             let run_res = run_server_with_tls_holder(holder, tls_holder, shutdown_signal()).await;
-            telemetry_guard.shutdown();
+            let _ = tokio::task::spawn_blocking(move || telemetry_guard.shutdown()).await;
 
             if let Err(e) = run_res {
                 eprintln!("SERVER ERROR: {e}");
@@ -692,7 +716,8 @@ async fn main() -> ExitCode {
                     Ok(c) => c,
                     Err(e) => {
                         eprintln!("K8S CONFIG ERROR: {e}");
-                        telemetry_guard.shutdown();
+                        let _ =
+                            tokio::task::spawn_blocking(move || telemetry_guard.shutdown()).await;
                         return ExitCode::FAILURE;
                     }
                 };
@@ -713,7 +738,7 @@ async fn main() -> ExitCode {
                 shutdown_signal(),
             )
             .await;
-            telemetry_guard.shutdown();
+            let _ = tokio::task::spawn_blocking(move || telemetry_guard.shutdown()).await;
 
             if let Err(e) = res {
                 eprintln!("K8S CONTROLLER ERROR: {e}");

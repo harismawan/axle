@@ -127,6 +127,7 @@ impl ClusterIntrospectionCache {
             return;
         }
         let Some(write_guard) = self.store.try_acquire_detached_write() else {
+            self.metrics.inc_cluster_fallback("introspection");
             return;
         };
         let Some(encoded) = encode_value(active, claims) else {

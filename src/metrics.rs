@@ -33,6 +33,22 @@ fn bucket_index_us(bounds_us: &[u64], elapsed_us: u64) -> usize {
     bounds_us.len()
 }
 
+/// Escape a Prometheus text exposition 0.0.4 label value (`\`, `"`, `\n`); strips `\r`
+/// because `\r` is not a valid escape sequence in the Prometheus 0.0.4 text format.
+pub fn escape_prom_label(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn resolve_bucket_bounds(custom_secs: &[f64]) -> (Arc<[f64]>, Arc<[u64]>) {
     let secs: Vec<f64> = if custom_secs.is_empty() {
         DEFAULT_LATENCY_BUCKETS_SECS.to_vec()
@@ -41,10 +57,13 @@ fn resolve_bucket_bounds(custom_secs: &[f64]) -> (Arc<[f64]>, Arc<[u64]>) {
     };
     let us: Vec<u64> = secs
         .iter()
-        .map(|&s| (s * 1_000_000.0).round().clamp(1.0, u64::MAX as f64) as u64)
+        .map(|&s| (s * 1_000_000.0).ceil().clamp(1.0, u64::MAX as f64) as u64)
         .collect();
     (Arc::from(secs), Arc::from(us))
 }
+
+#[repr(align(64))]
+struct CachePadded<T>(T);
 
 #[repr(align(64))]
 struct BucketLine([AtomicU64; 8]);
@@ -137,7 +156,7 @@ impl BackendMetrics {
 
 #[repr(align(64))]
 struct EndpointShard {
-    requests: AtomicU64,
+    status_1xx: AtomicU64,
     status_2xx: AtomicU64,
     status_3xx: AtomicU64,
     status_4xx: AtomicU64,
@@ -149,7 +168,7 @@ struct EndpointShard {
 impl EndpointShard {
     fn new(num_buckets: usize) -> Self {
         Self {
-            requests: AtomicU64::new(0),
+            status_1xx: AtomicU64::new(0),
             status_2xx: AtomicU64::new(0),
             status_3xx: AtomicU64::new(0),
             status_4xx: AtomicU64::new(0),
@@ -187,8 +206,10 @@ impl EndpointMetrics {
         bucket: usize,
     ) {
         let s = &self.shards[shard_idx];
-        s.requests.fetch_add(1, Ordering::Relaxed);
         match status {
+            100..=199 => {
+                s.status_1xx.fetch_add(1, Ordering::Relaxed);
+            }
             200..=299 => {
                 s.status_2xx.fetch_add(1, Ordering::Relaxed);
             }
@@ -206,10 +227,11 @@ impl EndpointMetrics {
         s.latency_buckets.inc(bucket);
     }
 
-    fn totals(&self) -> (u64, u64, u64, u64, u64, Vec<u64>) {
-        let (mut s2, mut s3, mut s4, mut s5, mut lat) = (0, 0, 0, 0, 0);
+    fn totals(&self) -> (u64, u64, u64, u64, u64, u64, Vec<u64>) {
+        let (mut s1, mut s2, mut s3, mut s4, mut s5, mut lat) = (0, 0, 0, 0, 0, 0);
         let mut buckets = vec![0u64; self.num_buckets];
         for s in &self.shards {
+            s1 += s.status_1xx.load(Ordering::Relaxed);
             s2 += s.status_2xx.load(Ordering::Relaxed);
             s3 += s.status_3xx.load(Ordering::Relaxed);
             s4 += s.status_4xx.load(Ordering::Relaxed);
@@ -219,7 +241,7 @@ impl EndpointMetrics {
                 *b += s.latency_buckets.load(i);
             }
         }
-        (s2, s3, s4, s5, lat, buckets)
+        (s1, s2, s3, s4, s5, lat, buckets)
     }
 }
 
@@ -233,6 +255,7 @@ impl Default for EndpointMetrics {
 struct HotMetricsShard {
     requests_total: AtomicU64,
     in_flight: AtomicI64,
+    status_1xx: AtomicU64,
     status_2xx: AtomicU64,
     status_3xx: AtomicU64,
     status_4xx: AtomicU64,
@@ -251,6 +274,7 @@ impl HotMetricsShard {
         Self {
             requests_total: AtomicU64::new(0),
             in_flight: AtomicI64::new(0),
+            status_1xx: AtomicU64::new(0),
             status_2xx: AtomicU64::new(0),
             status_3xx: AtomicU64::new(0),
             status_4xx: AtomicU64::new(0),
@@ -280,7 +304,7 @@ pub struct Metrics {
     pub retry_budget_exhausted: AtomicU64,
     pub backend_errors: AtomicU64,
     pub config_reloads: AtomicU64,
-    active_connections: AtomicUsize,
+    active_connections: CachePadded<AtomicUsize>,
     draining: AtomicBool,
     ready: AtomicBool,
     per_endpoint: ShardedMap<String, Arc<EndpointMetrics>>,
@@ -289,8 +313,8 @@ pub struct Metrics {
     cluster_redis_errors: ShardedMap<&'static str, AtomicU64>,
     cluster_redis_latency: BackendMetrics,
     cluster_fallbacks: ShardedMap<&'static str, AtomicU64>,
-    cache_hits_l2: AtomicU64,
-    cluster_events_dropped: AtomicU64,
+    cache_hits_l2: CachePadded<AtomicU64>,
+    cluster_events_dropped: CachePadded<AtomicU64>,
 }
 
 impl Metrics {
@@ -315,7 +339,7 @@ impl Metrics {
             retry_budget_exhausted: AtomicU64::new(0),
             backend_errors: AtomicU64::new(0),
             config_reloads: AtomicU64::new(0),
-            active_connections: AtomicUsize::new(0),
+            active_connections: CachePadded(AtomicUsize::new(0)),
             draining: AtomicBool::new(false),
             ready: AtomicBool::new(true),
             per_endpoint: ShardedMap::with_capacity(64),
@@ -324,8 +348,8 @@ impl Metrics {
             cluster_redis_errors: ShardedMap::new(),
             cluster_redis_latency,
             cluster_fallbacks: ShardedMap::new(),
-            cache_hits_l2: AtomicU64::new(0),
-            cluster_events_dropped: AtomicU64::new(0),
+            cache_hits_l2: CachePadded(AtomicU64::new(0)),
+            cluster_events_dropped: CachePadded(AtomicU64::new(0)),
         }
     }
 
@@ -382,7 +406,8 @@ impl Metrics {
         self.shards
             .iter()
             .map(|s| s.in_flight.load(Ordering::Relaxed))
-            .sum()
+            .sum::<i64>()
+            .max(0)
     }
 
     pub fn register_endpoint(&self, method: &str, path: &str) -> Arc<EndpointMetrics> {
@@ -429,6 +454,9 @@ impl Metrics {
         let shard_idx = current_shard();
         let s = &self.shards[shard_idx];
         match status {
+            100..=199 => {
+                s.status_1xx.fetch_add(1, Ordering::Relaxed);
+            }
             200..=299 => {
                 s.status_2xx.fetch_add(1, Ordering::Relaxed);
             }
@@ -459,17 +487,17 @@ impl Metrics {
 
     #[inline]
     pub fn inc_active_connection(&self) {
-        self.active_connections.fetch_add(1, Ordering::Relaxed);
+        self.active_connections.0.fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
     pub fn dec_active_connection(&self) {
-        self.active_connections.fetch_sub(1, Ordering::Relaxed);
+        self.active_connections.0.fetch_sub(1, Ordering::Relaxed);
     }
 
     #[inline]
     pub fn active_connections(&self) -> usize {
-        self.active_connections.load(Ordering::Relaxed)
+        self.active_connections.0.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -555,12 +583,14 @@ impl Metrics {
 
     #[inline]
     pub fn inc_cache_hit_l2(&self) {
-        self.cache_hits_l2.fetch_add(1, Ordering::Relaxed);
+        self.cache_hits_l2.0.fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
     pub fn inc_cluster_event_dropped(&self) {
-        self.cluster_events_dropped.fetch_add(1, Ordering::Relaxed);
+        self.cluster_events_dropped
+            .0
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Append cluster-mode Prometheus series. Callers invoke this only when a `ClusterHandle` is active.
@@ -629,12 +659,12 @@ impl Metrics {
             }
         }
 
-        let l2_hits = self.cache_hits_l2.load(Ordering::Relaxed);
+        let l2_hits = self.cache_hits_l2.0.load(Ordering::Relaxed);
         out.push_str("# HELP axle_cache_l2_hits_total Total L2 shared response cache hits.\n");
         out.push_str("# TYPE axle_cache_l2_hits_total counter\n");
         let _ = writeln!(out, "axle_cache_l2_hits_total {l2_hits}");
 
-        let dropped = self.cluster_events_dropped.load(Ordering::Relaxed);
+        let dropped = self.cluster_events_dropped.0.load(Ordering::Relaxed);
         out.push_str(
             "# HELP axle_cluster_events_dropped_total Total cluster pub/sub events dropped.\n",
         );
@@ -649,6 +679,7 @@ impl Metrics {
 
         let mut total = 0u64;
         let mut in_flight = 0i64;
+        let mut s1 = 0u64;
         let mut s2 = 0u64;
         let mut s3 = 0u64;
         let mut s4 = 0u64;
@@ -664,6 +695,7 @@ impl Metrics {
         for s in &self.shards {
             total += s.requests_total.load(Ordering::Relaxed);
             in_flight += s.in_flight.load(Ordering::Relaxed);
+            s1 += s.status_1xx.load(Ordering::Relaxed);
             s2 += s.status_2xx.load(Ordering::Relaxed);
             s3 += s.status_3xx.load(Ordering::Relaxed);
             s4 += s.status_4xx.load(Ordering::Relaxed);
@@ -678,6 +710,7 @@ impl Metrics {
                 *b += s.latency_buckets.load(i);
             }
         }
+        let in_flight = in_flight.max(0);
 
         let rl = self.rate_limited.load(Ordering::Relaxed);
         let rl_ov = self.rate_limit_overflow.load(Ordering::Relaxed);
@@ -687,7 +720,7 @@ impl Metrics {
         let rbudget = self.retry_budget_exhausted.load(Ordering::Relaxed);
         let berr = self.backend_errors.load(Ordering::Relaxed);
         let reloads = self.config_reloads.load(Ordering::Relaxed);
-        let active_conns = self.active_connections.load(Ordering::Relaxed);
+        let active_conns = self.active_connections.0.load(Ordering::Relaxed);
         let sum_sec = lat_sum_us as f64 / 1_000_000.0;
 
         out.push_str("# HELP axle_uptime_seconds Gateway process uptime in seconds.\n");
@@ -712,6 +745,7 @@ impl Metrics {
 
         out.push_str("# HELP axle_http_responses_total HTTP responses grouped by status class.\n");
         out.push_str("# TYPE axle_http_responses_total counter\n");
+        let _ = writeln!(out, "axle_http_responses_total{{class=\"1xx\"}} {s1}");
         let _ = writeln!(out, "axle_http_responses_total{{class=\"2xx\"}} {s2}");
         let _ = writeln!(out, "axle_http_responses_total{{class=\"3xx\"}} {s3}");
         let _ = writeln!(out, "axle_http_responses_total{{class=\"4xx\"}} {s4}");
@@ -798,8 +832,14 @@ impl Metrics {
             let mut ep_snapshots = Vec::with_capacity(entries.len());
 
             for (ep_key, em) in &entries {
-                let escaped = ep_key.replace('\\', "\\\\").replace('"', "\\\"");
-                let (e2, e3, e4, e5, lat_us, ep_buckets) = em.totals();
+                let escaped = escape_prom_label(ep_key);
+                let (e1, e2, e3, e4, e5, lat_us, ep_buckets) = em.totals();
+                if e1 > 0 {
+                    let _ = writeln!(
+                        out,
+                        "axle_endpoint_requests_total{{endpoint=\"{escaped}\",class=\"1xx\"}} {e1}"
+                    );
+                }
                 if e2 > 0 {
                     let _ = writeln!(
                         out,
@@ -878,7 +918,12 @@ impl Metrics {
             entries.sort_by(|a, b| a.0.cmp(&b.0));
 
             for ((ep_key, b_idx), bm) in &entries {
-                let escaped = ep_key.replace('\\', "\\\\").replace('"', "\\\"");
+                let escaped = escape_prom_label(ep_key);
+                let b_label = if *b_idx == usize::MAX {
+                    std::borrow::Cow::Borrowed("mirror")
+                } else {
+                    std::borrow::Cow::Owned(b_idx.to_string())
+                };
                 let (sum_us, b_buckets) = bm.snapshot();
                 let sec = sum_us as f64 / 1_000_000.0;
                 let mut cum = 0u64;
@@ -886,21 +931,21 @@ impl Metrics {
                     cum += b_buckets[i];
                     let _ = writeln!(
                         out,
-                        "axle_backend_request_duration_seconds_bucket{{endpoint=\"{escaped}\",backend=\"{b_idx}\",le=\"{bound}\"}} {cum}"
+                        "axle_backend_request_duration_seconds_bucket{{endpoint=\"{escaped}\",backend=\"{b_label}\",le=\"{bound}\"}} {cum}"
                     );
                 }
                 cum += b_buckets[num_bounds];
                 let _ = writeln!(
                     out,
-                    "axle_backend_request_duration_seconds_bucket{{endpoint=\"{escaped}\",backend=\"{b_idx}\",le=\"+Inf\"}} {cum}"
+                    "axle_backend_request_duration_seconds_bucket{{endpoint=\"{escaped}\",backend=\"{b_label}\",le=\"+Inf\"}} {cum}"
                 );
                 let _ = writeln!(
                     out,
-                    "axle_backend_request_duration_seconds_sum{{endpoint=\"{escaped}\",backend=\"{b_idx}\"}} {sec:.6}"
+                    "axle_backend_request_duration_seconds_sum{{endpoint=\"{escaped}\",backend=\"{b_label}\"}} {sec:.6}"
                 );
                 let _ = writeln!(
                     out,
-                    "axle_backend_request_duration_seconds_count{{endpoint=\"{escaped}\",backend=\"{b_idx}\"}} {cum}"
+                    "axle_backend_request_duration_seconds_count{{endpoint=\"{escaped}\",backend=\"{b_label}\"}} {cum}"
                 );
             }
         }
