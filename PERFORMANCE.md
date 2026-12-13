@@ -27,14 +27,14 @@ All six proxies/gateways were benchmarked on the same 8-core Intel Core i5-13400
 | Mock upstreams | 2 instances of `examples/mock_upstream` (HTTP/1.1 + HTTP/2) pinned to cores `2` and `3` |
 | Load generator | `oha 1.17.0` pinned to cores `4-7`, `100` concurrent connections, `1s` warmup + `4s` measured |
 | Containers | Official images run with `--network=host --security-opt seccomp=unconfined --cpuset-cpus=0-1` (host network stack, zero NAT/seccomp overhead), access logs disabled, upstream keepalive pool `256` |
-| Versions | **Axle (PGO release build via `scripts/build_pgo.sh`, fat LTO)**, **NGINX `1.31.11`** (`nginx:alpine`), **Kong `3.9.5`** (`kong:3.9`, `KONG_DATABASE=off`), **Traefik `3.8.2`** (`traefik:v3`, Go 1.27.5), **KrakenD `2.13.11`** (`krakend:2.13`, Go 1.26.8), **Tyk `5.8.20`** (`tykio/tyk-gateway:v5.8`, with local Redis 8 on core `3`) |
+| Versions | **Axle `0.1.3`** (official PGO + fat LTO release build via `scripts/build_pgo.sh`), **NGINX `1.31.11`** (`nginx:alpine`), **Kong `3.9.5`** (`kong:3.9`, `KONG_DATABASE=off`), **Traefik `3.8.2`** (`traefik:v3`, Go 1.27.5), **KrakenD `2.13.11`** (`krakend:2.13`, Go 1.26.8), **Tyk `5.8.20`** (`tykio/tyk-gateway:v5.8`, with local Redis 8 on core `3`) |
 | Protocol | **3 interleaved rounds** with rotating execution order; tables report medians. Every request in every run returned the expected status code (`100.00%` OK). Direct upstream baseline (no gateway): **215,921 req/s** (`p50: 0.46 ms`, `p99: 0.56 ms`). |
 
 ### Core Reverse Proxy & Gateway Scenarios
 
 Values are median **requests per second**, with **p99 latency in ms** in parentheses.
 
-| Scenario | Axle (PGO) | NGINX 1.31 | Kong 3.9 | Traefik 3.8 | KrakenD 2.13 | Tyk 5.8 |
+| Scenario | Axle 0.1.3 | NGINX 1.31 | Kong 3.9 | Traefik 3.8 | KrakenD 2.13 | Tyk 5.8 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | HTTP/1.1 Passthrough (2-UP LB) | **189,048** (0.90) | 159,721 (1.00) | 63,826 (3.21) | 47,551 (7.94) | 32,551 (8.03) | 20,160 (14.89) |
 | Large Payload (~4 KiB JSON) | **178,017** (0.91) | 147,761 (1.02) | 46,194 (4.61) | 44,289 (8.05) | 26,873 (11.53) | 18,373 (15.84) |
@@ -56,7 +56,7 @@ Values are median **requests per second**, with **p99 latency in ms** in parenth
 
 Values are median **requests per second**, with **p99 latency in ms** in parentheses.
 
-| Scenario | Axle (PGO) | Kong 3.9 | KrakenD 2.13 | Tyk 5.8 | Axle Speedup |
+| Scenario | Axle 0.1.3 | Kong 3.9 | KrakenD 2.13 | Tyk 5.8 | Axle Speedup |
 | --- | ---: | ---: | ---: | ---: | --- |
 | JSON Transform (`target` + `allow` + rename) | **159,869** (0.88) | *N/A* | 41,228 (7.65) | *N/A* | **3.88×** vs KrakenD |
 | 2-Backend Parallel Fan-Out & Aggregation | **106,182** (1.40) | *N/A* | 21,035 (11.19) | *N/A* | **5.05×** vs KrakenD |
@@ -66,7 +66,7 @@ Values are median **requests per second**, with **p99 latency in ms** in parenth
 
 Measured from `/proc/<pid>/stat` (`utime + stime` summed across master and all workers) divided by completed requests, and total `VmRSS` after the benchmark suite.
 
-| Metric | Axle (PGO) | NGINX 1.31 | Kong 3.9 | Traefik 3.8 | KrakenD 2.13 | Tyk 5.8 |
+| Metric | Axle 0.1.3 | NGINX 1.31 | Kong 3.9 | Traefik 3.8 | KrakenD 2.13 | Tyk 5.8 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | CPU — HTTP/1.1 Passthrough | **7.04 µs** | 8.60 µs | 26.43 µs | 36.01 µs | 53.47 µs | 84.89 µs |
 | CPU — Gzip Compression (~4 KiB) | **20.94 µs** | 48.86 µs | 37.83 µs | 52.31 µs | *EE only* | *N/A* |
