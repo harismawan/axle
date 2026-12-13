@@ -334,6 +334,43 @@ impl CompiledCompression {
         true
     }
 
+    /// Zero-allocation variant of `should_compress` for static files where `Content-Type` and
+    /// optional `Cache-Control` are already known without constructing a temporary `HeaderMap`.
+    #[inline]
+    pub fn should_compress_static(
+        &self,
+        body_len: usize,
+        content_type: &HeaderValue,
+        cache_control: Option<&HeaderValue>,
+    ) -> bool {
+        if !self.enabled || body_len < self.min_bytes {
+            return false;
+        }
+        if let Some(cc) = cache_control.and_then(|v| v.to_str().ok()) {
+            if cc
+                .split(',')
+                .any(|d| d.trim().eq_ignore_ascii_case("no-transform"))
+            {
+                return false;
+            }
+        }
+        if let Ok(ct) = content_type.to_str() {
+            if (starts_with_ignore_ascii_case(ct, "image/")
+                && !starts_with_ignore_ascii_case(ct, "image/svg+xml"))
+                || starts_with_ignore_ascii_case(ct, "video/")
+                || starts_with_ignore_ascii_case(ct, "audio/")
+                || starts_with_ignore_ascii_case(ct, "font/woff2")
+                || starts_with_ignore_ascii_case(ct, "font/woff")
+                || starts_with_ignore_ascii_case(ct, "application/zip")
+                || starts_with_ignore_ascii_case(ct, "application/gzip")
+                || starts_with_ignore_ascii_case(ct, "application/octet-stream")
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Compress raw bytes using `enc`, returning `Some(compressed)` only if strictly smaller.
     #[inline]
     pub fn compress_bytes(&self, enc: Encoding, input: &[u8]) -> Option<Bytes> {

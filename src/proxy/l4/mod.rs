@@ -41,7 +41,7 @@ struct RunningUdpPort {
 }
 
 #[cfg(target_os = "linux")]
-enum L4WorkerCmd {
+pub(crate) enum L4WorkerCmd {
     ServeTcp {
         socket: std::net::TcpListener,
         targets: Arc<ArcSwap<TcpTargetSet>>,
@@ -55,6 +55,104 @@ enum L4WorkerCmd {
         per_worker_port_cap: usize,
         stop_rx: watch::Receiver<bool>,
     },
+}
+
+/// Run the per-worker L4 TCP/UDP command dispatcher on a `current_thread` Tokio runtime.
+/// Shared by both `L4WorkerPool` (standalone `L4Manager::new`) and `run_server_thread_per_core`'s
+/// existing `axle-worker-*` threads (eliminating duplicate OS threads and mimalloc arenas).
+#[cfg(target_os = "linux")]
+pub(crate) async fn run_l4_worker_dispatcher(
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<L4WorkerCmd>,
+    num_workers: usize,
+    mut pool_stop_rx: watch::Receiver<bool>,
+) {
+    let num_workers = num_workers.max(1);
+    let per_worker_tcp_cap =
+        (L4_MAX_TCP_CONNECTIONS / num_workers).clamp(64, L4_MAX_TCP_CONNECTIONS);
+    let per_worker_udp_cap = (L4_MAX_UDP_SESSIONS / num_workers).clamp(64, L4_MAX_UDP_SESSIONS);
+    let tcp_sem = Arc::new(Semaphore::new(per_worker_tcp_cap));
+    let udp_sem = Arc::new(Semaphore::new(per_worker_udp_cap));
+    let mut tasks = tokio::task::JoinSet::new();
+
+    loop {
+        if *pool_stop_rx.borrow() {
+            break;
+        }
+        let cmd = tokio::select! {
+            _ = pool_stop_rx.changed() => break,
+            maybe = rx.recv() => match maybe {
+                Some(c) => c,
+                None => break,
+            },
+        };
+        // Reap finished listener tasks opportunistically.
+        while tasks.try_join_next().is_some() {}
+        match cmd {
+            L4WorkerCmd::ServeTcp {
+                socket,
+                targets,
+                stop_rx,
+            } => {
+                let sem = Arc::clone(&tcp_sem);
+                tasks.spawn(async move {
+                    match tokio::net::TcpListener::from_std(socket) {
+                        Ok(l) => {
+                            if let Err(e) =
+                                tcp::serve_tcp_proxy_listener(l, targets, sem, stop_rx).await
+                            {
+                                warn!(error = %e, "L4 TCP worker listener failed");
+                            }
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "L4 TCP worker socket conversion failed");
+                        }
+                    }
+                });
+            }
+            L4WorkerCmd::ServeUdp {
+                socket,
+                targets,
+                target_gen,
+                resolved_cache,
+                per_worker_port_cap,
+                stop_rx,
+            } => {
+                let sem = Arc::clone(&udp_sem);
+                tasks.spawn(async move {
+                    match tokio::net::UdpSocket::from_std(socket) {
+                        Ok(s) => {
+                            if let Err(e) = udp::serve_udp_proxy_listener(
+                                s,
+                                targets,
+                                target_gen,
+                                resolved_cache,
+                                sem,
+                                per_worker_port_cap,
+                                stop_rx,
+                            )
+                            .await
+                            {
+                                warn!(error = %e, "L4 UDP worker listener failed");
+                            }
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "L4 UDP worker socket conversion failed");
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    // Give listener tasks a brief window to exit cleanly on `stop_rx`, then abort any stragglers
+    // (e.g. if an external worker shut down due to a sibling L7 listener error before `L4Manager`
+    // signaled per-port `stop_tx`).
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(250), async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await;
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
 }
 
 #[cfg(target_os = "linux")]
@@ -78,16 +176,13 @@ struct L4WorkerPool {
 impl L4WorkerPool {
     fn start(num_workers: usize) -> Self {
         let num_workers = num_workers.max(1);
-        let per_worker_tcp_cap =
-            (L4_MAX_TCP_CONNECTIONS / num_workers).clamp(64, L4_MAX_TCP_CONNECTIONS);
-        let per_worker_udp_cap = (L4_MAX_UDP_SESSIONS / num_workers).clamp(64, L4_MAX_UDP_SESSIONS);
         let (pool_stop_tx, _) = watch::channel(false);
         let mut senders = Vec::with_capacity(num_workers);
         let mut handles = Vec::with_capacity(num_workers);
 
         for worker_idx in 0..num_workers {
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<L4WorkerCmd>();
-            let mut pool_stop_rx = pool_stop_tx.subscribe();
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<L4WorkerCmd>();
+            let pool_stop_rx = pool_stop_tx.subscribe();
             let handle = std::thread::Builder::new()
                 .name(format!("axle-l4-{worker_idx}"))
                 .spawn(move || {
@@ -98,86 +193,7 @@ impl L4WorkerPool {
                         warn!(worker = worker_idx, "failed to build L4 worker runtime");
                         return;
                     };
-                    rt.block_on(async move {
-                        let tcp_sem = Arc::new(Semaphore::new(per_worker_tcp_cap));
-                        let udp_sem = Arc::new(Semaphore::new(per_worker_udp_cap));
-                        let mut tasks = tokio::task::JoinSet::new();
-
-                        loop {
-                            if *pool_stop_rx.borrow() {
-                                break;
-                            }
-                            let cmd = tokio::select! {
-                                _ = pool_stop_rx.changed() => break,
-                                maybe = rx.recv() => match maybe {
-                                    Some(c) => c,
-                                    None => break,
-                                },
-                            };
-                            // Reap finished listener tasks opportunistically.
-                            while tasks.try_join_next().is_some() {}
-                            match cmd {
-                                L4WorkerCmd::ServeTcp {
-                                    socket,
-                                    targets,
-                                    stop_rx,
-                                } => {
-                                    let sem = Arc::clone(&tcp_sem);
-                                    tasks.spawn(async move {
-                                        match tokio::net::TcpListener::from_std(socket) {
-                                            Ok(l) => {
-                                                if let Err(e) = tcp::serve_tcp_proxy_listener(
-                                                    l, targets, sem, stop_rx,
-                                                )
-                                                .await
-                                                {
-                                                    warn!(error = %e, "L4 TCP worker listener failed");
-                                                }
-                                            }
-                                            Err(e) => {
-                                                warn!(error = %e, "L4 TCP worker socket conversion failed");
-                                            }
-                                        }
-                                    });
-                                }
-                                L4WorkerCmd::ServeUdp {
-                                    socket,
-                                    targets,
-                                    target_gen,
-                                    resolved_cache,
-                                    per_worker_port_cap,
-                                    stop_rx,
-                                } => {
-                                    let sem = Arc::clone(&udp_sem);
-                                    tasks.spawn(async move {
-                                        match tokio::net::UdpSocket::from_std(socket) {
-                                            Ok(s) => {
-                                                if let Err(e) = udp::serve_udp_proxy_listener(
-                                                    s,
-                                                    targets,
-                                                    target_gen,
-                                                    resolved_cache,
-                                                    sem,
-                                                    per_worker_port_cap,
-                                                    stop_rx,
-                                                )
-                                                .await
-                                                {
-                                                    warn!(error = %e, "L4 UDP worker listener failed");
-                                                }
-                                            }
-                                            Err(e) => {
-                                                warn!(error = %e, "L4 UDP worker socket conversion failed");
-                                            }
-                                        }
-                                    });
-                                }
-                            }
-                        }
-
-                        // Drain remaining listener tasks (their stop_rx was already signaled).
-                        while tasks.join_next().await.is_some() {}
-                    });
+                    rt.block_on(run_l4_worker_dispatcher(rx, num_workers, pool_stop_rx));
                 });
             match handle {
                 Ok(h) => {
@@ -226,6 +242,8 @@ pub struct L4Manager {
     #[cfg(target_os = "linux")]
     num_workers: usize,
     #[cfg(target_os = "linux")]
+    external_senders: Mutex<Option<Vec<tokio::sync::mpsc::UnboundedSender<L4WorkerCmd>>>>,
+    #[cfg(target_os = "linux")]
     pool: Mutex<Option<L4WorkerPool>>,
     tcp_sem: Arc<Semaphore>,
     udp_sem: Arc<Semaphore>,
@@ -253,6 +271,30 @@ impl L4Manager {
             #[cfg(target_os = "linux")]
             num_workers: num_workers.max(1),
             #[cfg(target_os = "linux")]
+            external_senders: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            pool: Mutex::new(None),
+            tcp_sem: Arc::new(Semaphore::new(L4_MAX_TCP_CONNECTIONS)),
+            udp_sem: Arc::new(Semaphore::new(L4_MAX_UDP_SESSIONS)),
+            tcp: Mutex::new(HashMap::new()),
+            udp: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Attach to pre-existing thread-per-core worker runtimes (e.g. `run_server_thread_per_core`'s
+    /// `axle-worker-*` threads) so L7, HTTP/3, and L4 share one worker thread per core with zero
+    /// duplicate OS threads or allocator arenas.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_external_workers(
+        bind_ip: IpAddr,
+        senders: Vec<tokio::sync::mpsc::UnboundedSender<L4WorkerCmd>>,
+    ) -> Self {
+        let num_workers = senders.len().max(1);
+        Self {
+            bind_ip,
+            shutting_down: AtomicBool::new(false),
+            num_workers,
+            external_senders: Mutex::new(Some(senders)),
             pool: Mutex::new(None),
             tcp_sem: Arc::new(Semaphore::new(L4_MAX_TCP_CONNECTIONS)),
             udp_sem: Arc::new(Semaphore::new(L4_MAX_UDP_SESSIONS)),
@@ -314,6 +356,9 @@ impl L4Manager {
     fn ensure_worker_senders(&self) -> Vec<tokio::sync::mpsc::UnboundedSender<L4WorkerCmd>> {
         if self.num_workers <= 1 || self.shutting_down.load(Ordering::Acquire) {
             return Vec::new();
+        }
+        if let Some(ext) = self.external_senders.lock().as_ref() {
+            return ext.clone();
         }
         let mut guard = self.pool.lock();
         if self.shutting_down.load(Ordering::Acquire) {
@@ -637,8 +682,11 @@ impl L4Manager {
         }
         drop(udp);
         #[cfg(target_os = "linux")]
-        if let Some(pool) = self.pool.lock().as_ref() {
-            pool.signal_stop();
+        {
+            let _ = self.external_senders.lock().take();
+            if let Some(pool) = self.pool.lock().as_ref() {
+                pool.signal_stop();
+            }
         }
     }
 

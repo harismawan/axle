@@ -828,7 +828,30 @@ struct StandaloneL4Guard {
 
 impl StandaloneL4Guard {
     fn start(bind_ip: std::net::IpAddr, state_holder: Arc<ArcSwap<GatewayState>>) -> Self {
-        let manager = Arc::new(crate::proxy::l4::L4Manager::new(bind_ip));
+        Self::start_with_manager(
+            Arc::new(crate::proxy::l4::L4Manager::new(bind_ip)),
+            state_holder,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn start_with_workers(
+        bind_ip: std::net::IpAddr,
+        senders: Vec<tokio::sync::mpsc::UnboundedSender<crate::proxy::l4::L4WorkerCmd>>,
+        state_holder: Arc<ArcSwap<GatewayState>>,
+    ) -> Self {
+        Self::start_with_manager(
+            Arc::new(crate::proxy::l4::L4Manager::with_external_workers(
+                bind_ip, senders,
+            )),
+            state_holder,
+        )
+    }
+
+    fn start_with_manager(
+        manager: Arc<crate::proxy::l4::L4Manager>,
+        state_holder: Arc<ArcSwap<GatewayState>>,
+    ) -> Self {
         let initial = state_holder.load_full();
         manager.reconcile_config(&initial.config.l4);
         let watch_mgr = Arc::clone(&manager);
@@ -1436,7 +1459,18 @@ pub async fn run_server_thread_per_core(
             })
         });
 
-        let l4_guard = StandaloneL4Guard::start(bound_pub_addr.ip(), Arc::clone(&state_holder));
+        let mut l4_senders = Vec::with_capacity(num_workers);
+        let mut l4_receivers = Vec::with_capacity(num_workers);
+        for _ in 0..num_workers {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<crate::proxy::l4::L4WorkerCmd>();
+            l4_senders.push(tx);
+            l4_receivers.push(rx);
+        }
+        let l4_guard = StandaloneL4Guard::start_with_workers(
+            bound_pub_addr.ip(),
+            l4_senders,
+            Arc::clone(&state_holder),
+        );
         let mut worker_handles = Vec::with_capacity(num_workers);
         for worker_idx in 0..num_workers {
             let pub_std = pub_listeners.remove(0);
@@ -1451,6 +1485,7 @@ pub async fn run_server_thread_per_core(
                 None
             };
             let h3_cfg = http3_initial_cfg.clone();
+            let l4_rx = l4_receivers.remove(0);
             let w_holder = Arc::clone(&state_holder);
             let w_tls = Arc::clone(&tls_holder);
             let w_stop = stop_tx.subscribe();
@@ -1553,6 +1588,13 @@ pub async fn run_server_thread_per_core(
                                 res
                             };
 
+                            let l4_stop = local_stop_tx.subscribe();
+                            let l4_fut = crate::proxy::l4::run_l4_worker_dispatcher(
+                                l4_rx,
+                                num_workers,
+                                l4_stop,
+                            );
+
                             let res = if let Some(h_std) = http_std {
                                 let http_l = TcpListener::from_std(h_std)?;
                                 let mut h_stop = local_stop_tx.subscribe();
@@ -1580,11 +1622,11 @@ pub async fn run_server_thread_per_core(
                                     }
                                     res
                                 };
-                                let (pub_res, http_res, h3_res) =
-                                    tokio::join!(pub_fut, http_fut, h3_fut);
+                                let (pub_res, http_res, h3_res, ()) =
+                                    tokio::join!(pub_fut, http_fut, h3_fut, l4_fut);
                                 pub_res.and(http_res).and(h3_res)
                             } else {
-                                let (pub_res, h3_res) = tokio::join!(pub_fut, h3_fut);
+                                let (pub_res, h3_res, ()) = tokio::join!(pub_fut, h3_fut, l4_fut);
                                 pub_res.and(h3_res)
                             };
                             fwd_task.abort();

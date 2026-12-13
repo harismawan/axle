@@ -16,6 +16,8 @@ const UDP_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 pub const UDP_PER_PORT_MAX_SESSIONS: usize = 512;
 const UDP_RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 const UDP_DNS_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+/// Maximum number of UDP datagrams drained per readiness wakeup / `recvmmsg` syscall.
+const UDP_RECV_BATCH: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UdpTargetSet {
@@ -172,6 +174,140 @@ async fn bind_and_connect_any(candidates: &[SocketAddr]) -> Option<UdpSocket> {
     None
 }
 
+#[cfg(target_os = "linux")]
+struct LinuxUdpBatch {
+    bufs: Vec<Vec<u8>>,
+    addrs: Vec<libc::sockaddr_storage>,
+    lens: [usize; UDP_RECV_BATCH],
+    namelens: [usize; UDP_RECV_BATCH],
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxUdpBatch {
+    fn new() -> Self {
+        let bufs = (0..UDP_RECV_BATCH)
+            .map(|_| vec![0u8; UDP_MAX_PACKET_SIZE])
+            .collect();
+        // SAFETY: `sockaddr_storage` is a C POD struct valid when zeroed.
+        let addrs = vec![unsafe { std::mem::zeroed() }; UDP_RECV_BATCH];
+        Self {
+            bufs,
+            addrs,
+            lens: [0; UDP_RECV_BATCH],
+            namelens: [0; UDP_RECV_BATCH],
+        }
+    }
+
+    fn try_recv_batch(&mut self, sock: &UdpSocket) -> std::io::Result<usize> {
+        use std::os::fd::AsRawFd;
+
+        // Build `iovec` and `mmsghdr` arrays on the stack inside this synchronous call so
+        // `LinuxUdpBatch` holds no raw pointers across `.await` points and is naturally `Send`.
+        // SAFETY: `iovec` and `mmsghdr` are C POD structs valid when zeroed.
+        let mut iovs: [libc::iovec; UDP_RECV_BATCH] = unsafe { std::mem::zeroed() };
+        let mut hdrs: [libc::mmsghdr; UDP_RECV_BATCH] = unsafe { std::mem::zeroed() };
+        for i in 0..UDP_RECV_BATCH {
+            iovs[i].iov_base = self.bufs[i].as_mut_ptr().cast();
+            iovs[i].iov_len = UDP_MAX_PACKET_SIZE;
+            hdrs[i].msg_hdr.msg_name = (&mut self.addrs[i] as *mut libc::sockaddr_storage).cast();
+            hdrs[i].msg_hdr.msg_namelen =
+                std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            hdrs[i].msg_hdr.msg_iov = &mut iovs[i];
+            hdrs[i].msg_hdr.msg_iovlen = 1;
+        }
+
+        let fd = sock.as_raw_fd();
+        let mut got = 0usize;
+        let res = sock.try_io(tokio::io::Interest::READABLE, || {
+            // SAFETY: `hdrs` points to `UDP_RECV_BATCH` valid `mmsghdr` structs whose `iovec`
+            // and `sockaddr_storage` pointers remain valid for the duration of the syscall.
+            let rc = unsafe {
+                libc::recvmmsg(
+                    fd,
+                    hdrs.as_mut_ptr(),
+                    UDP_RECV_BATCH as libc::c_uint,
+                    libc::MSG_DONTWAIT as _,
+                    std::ptr::null_mut(),
+                )
+            };
+            if rc < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                let n = rc as usize;
+                if n < UDP_RECV_BATCH {
+                    // Kernel hit EAGAIN internally after filling `n < UDP_RECV_BATCH` packets.
+                    // Return `WouldBlock` to `try_io` so Tokio clears pre-syscall `READABLE`
+                    // readiness race-free, avoiding a wasted second `recvmmsg` wakeup.
+                    got = n;
+                    Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+                } else {
+                    Ok(n)
+                }
+            }
+        });
+        let count = match res {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && got > 0 => got,
+            Err(e) => return Err(e),
+        };
+        for i in 0..count {
+            self.lens[i] = (hdrs[i].msg_len as usize).min(UDP_MAX_PACKET_SIZE);
+            self.namelens[i] = hdrs[i].msg_hdr.msg_namelen as usize;
+        }
+        Ok(count)
+    }
+
+    #[inline]
+    fn packet(&self, idx: usize) -> Option<(&[u8], SocketAddr)> {
+        let len = self.lens[idx];
+        let namelen = self.namelens[idx];
+        let peer = sockaddr_storage_to_socket_addr(&self.addrs[idx], namelen)?;
+        Some((&self.bufs[idx][..len], peer))
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+fn sockaddr_storage_to_socket_addr(
+    storage: &libc::sockaddr_storage,
+    namelen: usize,
+) -> Option<SocketAddr> {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
+
+    match i32::from(storage.ss_family) {
+        libc::AF_INET => {
+            if namelen < std::mem::size_of::<libc::sockaddr_in>() {
+                return None;
+            }
+            // SAFETY: `ss_family == AF_INET` and `namelen >= size_of::<sockaddr_in>()`.
+            let sin: libc::sockaddr_in = unsafe {
+                std::ptr::read_unaligned(storage as *const _ as *const libc::sockaddr_in)
+            };
+            let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+            let port = u16::from_be(sin.sin_port);
+            Some(SocketAddr::V4(SocketAddrV4::new(ip, port)))
+        }
+        libc::AF_INET6 => {
+            if namelen < std::mem::size_of::<libc::sockaddr_in6>() {
+                return None;
+            }
+            // SAFETY: `ss_family == AF_INET6` and `namelen >= size_of::<sockaddr_in6>()`.
+            let sin6: libc::sockaddr_in6 = unsafe {
+                std::ptr::read_unaligned(storage as *const _ as *const libc::sockaddr_in6)
+            };
+            let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+            let port = u16::from_be(sin6.sin6_port);
+            Some(SocketAddr::V6(SocketAddrV6::new(
+                ip,
+                port,
+                sin6.sin6_flowinfo,
+                sin6.sin6_scope_id,
+            )))
+        }
+        _ => None,
+    }
+}
+
 /// Bind a single UDP listener (with `AddrInUse` retry backoff) and serve it on the current runtime.
 pub async fn run_udp_proxy_listener(
     bind_addr: SocketAddr,
@@ -215,8 +351,216 @@ pub async fn run_udp_proxy_listener(
     res
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn forward_udp_packet(
+    pkt: &[u8],
+    peer_addr: SocketAddr,
+    now_ms: u64,
+    cur_gen: u64,
+    local_addr: SocketAddr,
+    started: Instant,
+    front: &Arc<UdpSocket>,
+    targets: &Arc<ArcSwap<UdpTargetSet>>,
+    resolved_cache: &ResolvedUdpCache,
+    global_session_sem: &Arc<Semaphore>,
+    per_worker_port_cap: usize,
+    sessions: &Arc<Mutex<HashMap<SocketAddr, Arc<UdpSession>>>>,
+    rr: &AtomicUsize,
+    shutdown: &watch::Receiver<bool>,
+) {
+    let existing = {
+        let mut map = sessions.lock();
+        match map.get(&peer_addr) {
+            Some(s) if !s.task.is_finished() => {
+                if s.target_gen.load(Ordering::Relaxed) == cur_gen {
+                    // Fast path: target set unchanged since session creation/last check.
+                    s.last_activity_ms.store(now_ms, Ordering::Relaxed);
+                    Some(Arc::clone(s))
+                } else {
+                    let snap = targets.load();
+                    if snap.servers.iter().any(|srv| srv == &s.target_addr) {
+                        s.target_gen.store(cur_gen, Ordering::Relaxed);
+                        s.last_activity_ms.store(now_ms, Ordering::Relaxed);
+                        Some(Arc::clone(s))
+                    } else {
+                        map.remove(&peer_addr);
+                        None
+                    }
+                }
+            }
+            Some(_) => {
+                // Return pump died; recreate session.
+                map.remove(&peer_addr);
+                None
+            }
+            None => None,
+        }
+    };
+
+    let session = if let Some(s) = existing {
+        s
+    } else {
+        let snap = targets.load();
+        let Some(target_addr) = snap.select(peer_addr, rr) else {
+            debug!(peer = %peer_addr, listen = %local_addr, "L4 UDP: no upstream targets");
+            return;
+        };
+        let target_addr_owned = target_addr.to_string();
+        drop(snap);
+
+        // Non-blocking target lookup: literal SocketAddr parses inline; hostnames read cached DNS.
+        let candidates: Vec<SocketAddr> = if let Ok(addr) = target_addr_owned.parse::<SocketAddr>()
+        {
+            vec![addr]
+        } else {
+            let cache = resolved_cache.load();
+            match cache.get(&target_addr_owned) {
+                Some(addrs) if !addrs.is_empty() => addrs.clone(),
+                _ => {
+                    debug!(target = %target_addr_owned, "L4 UDP upstream hostname not yet resolved");
+                    return;
+                }
+            }
+        };
+
+        // Enforce per-port and global UDP session caps BEFORE binding a new socket.
+        // Prefer evicting unverified (no upstream reply yet) sessions before established ones.
+        let global_permit = match global_session_sem.clone().try_acquire_owned() {
+            Ok(p) => {
+                let mut map = sessions.lock();
+                if map.len() >= per_worker_port_cap {
+                    if let Some(evict_key) = pick_eviction_candidate(&map) {
+                        map.remove(&evict_key);
+                    }
+                }
+                p
+            }
+            Err(_) => {
+                let evicted = {
+                    let mut map = sessions.lock();
+                    if let Some(evict_key) = pick_unverified_eviction_candidate(&map) {
+                        map.remove(&evict_key);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !evicted {
+                    debug!(peer = %peer_addr, listen = %local_addr, "L4 UDP global session cap reached; dropping packet");
+                    return;
+                }
+                match global_session_sem.clone().try_acquire_owned() {
+                    Ok(p) => p,
+                    Err(_) => return,
+                }
+            }
+        };
+
+        let Some(upstream_sock) = bind_and_connect_any(&candidates).await else {
+            debug!(target = %target_addr_owned, "L4 UDP failed to bind/connect to any resolved address");
+            return;
+        };
+        let upstream = Arc::new(upstream_sock);
+        let last_activity_ms = Arc::new(AtomicU64::new(now_ms));
+        let reply_seen = Arc::new(AtomicBool::new(false));
+
+        // Spawn return-path pump (upstream -> client) with batched non-blocking drain.
+        let pump_front = Arc::clone(front);
+        let pump_upstream = Arc::clone(&upstream);
+        let pump_last = Arc::clone(&last_activity_ms);
+        let pump_reply_seen = Arc::clone(&reply_seen);
+        let pump_sessions = Arc::clone(sessions);
+        let mut pump_shutdown = shutdown.clone();
+        let task = tokio::spawn(async move {
+            let mut rbuf = vec![0u8; UDP_MAX_PACKET_SIZE];
+            loop {
+                let ready_res = tokio::select! {
+                    biased;
+                    _ = pump_shutdown.changed() => break,
+                    r = pump_upstream.readable() => r,
+                };
+                if let Err(e) = ready_res {
+                    debug!(peer = %peer_addr, error = %e, "L4 UDP upstream readable failed");
+                    break;
+                }
+                let mut drained_any = false;
+                let mut fatal = false;
+                for _ in 0..UDP_RECV_BATCH {
+                    match pump_upstream.try_recv(&mut rbuf) {
+                        Ok(rn) => {
+                            drained_any = true;
+                            match pump_front.try_send_to(&rbuf[..rn], peer_addr) {
+                                Ok(_) => {}
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                    if let Err(se) =
+                                        pump_front.send_to(&rbuf[..rn], peer_addr).await
+                                    {
+                                        debug!(peer = %peer_addr, error = %se, "L4 UDP send_to client failed");
+                                    }
+                                }
+                                Err(e) => {
+                                    debug!(peer = %peer_addr, error = %e, "L4 UDP send_to client failed");
+                                }
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                            debug!(peer = %peer_addr, error = %e, "L4 UDP transient upstream ICMP error");
+                            continue;
+                        }
+                        Err(e) => {
+                            debug!(peer = %peer_addr, error = %e, "L4 UDP upstream recv failed");
+                            fatal = true;
+                            break;
+                        }
+                    }
+                }
+                if drained_any {
+                    pump_reply_seen.store(true, Ordering::Relaxed);
+                    pump_last.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+                }
+                if fatal {
+                    break;
+                }
+            }
+            // Evict our own session entry so a finished pump never leaves a zombie entry.
+            let mut map = pump_sessions.lock();
+            if map
+                .get(&peer_addr)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.upstream, &pump_upstream))
+            {
+                map.remove(&peer_addr);
+            }
+        });
+
+        let new_session = Arc::new(UdpSession {
+            target_addr: target_addr_owned,
+            target_gen: AtomicU64::new(cur_gen),
+            upstream,
+            last_activity_ms,
+            reply_seen,
+            _global_permit: global_permit,
+            task,
+        });
+        sessions.lock().insert(peer_addr, Arc::clone(&new_session));
+        new_session
+    };
+
+    match session.upstream.try_send(pkt) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            if let Err(se) = session.upstream.send(pkt).await {
+                debug!(peer = %peer_addr, error = %se, "L4 UDP forward to upstream failed");
+            }
+        }
+        Err(e) => {
+            debug!(peer = %peer_addr, error = %e, "L4 UDP forward to upstream failed");
+        }
+    }
+}
+
 /// Serve an already-bound `UdpSocket` (either single-listener fallback or a per-core
-/// `SO_REUSEPORT` worker socket) with a shard-local session table.
+/// `SO_REUSEPORT` worker socket) with a shard-local session table and batched `recvmmsg` on Linux.
 pub async fn serve_udp_proxy_listener(
     front_sock: UdpSocket,
     targets: Arc<ArcSwap<UdpTargetSet>>,
@@ -260,188 +604,97 @@ pub async fn serve_udp_proxy_listener(
         }
     });
 
+    #[cfg(target_os = "linux")]
+    let mut batch = LinuxUdpBatch::new();
+    #[cfg(not(target_os = "linux"))]
     let mut buf = vec![0u8; UDP_MAX_PACKET_SIZE];
+
     loop {
         if *shutdown.borrow() {
             break;
         }
-        let recv_res = tokio::select! {
+        let ready_res = tokio::select! {
+            biased;
             _ = shutdown.changed() => {
                 debug!(listen = %local_addr, "L4 UDP proxy listener stopping");
                 break;
             }
-            res = front.recv_from(&mut buf) => res,
+            res = front.readable() => res,
         };
-
-        let (n, peer_addr) = match recv_res {
-            Ok(pair) => pair,
-            Err(e) => {
-                warn!(listen = %local_addr, error = %e, "L4 UDP recv_from error");
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                continue;
-            }
-        };
+        if let Err(e) = ready_res {
+            warn!(listen = %local_addr, error = %e, "L4 UDP readable error");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            continue;
+        }
 
         let now_ms = started.elapsed().as_millis() as u64;
         let cur_gen = target_gen.load(Ordering::Acquire);
-        let existing = {
-            let mut map = sessions.lock();
-            match map.get(&peer_addr) {
-                Some(s) if !s.task.is_finished() => {
-                    if s.target_gen.load(Ordering::Relaxed) == cur_gen {
-                        // Fast path: target set unchanged since session creation/last check.
-                        s.last_activity_ms.store(now_ms, Ordering::Relaxed);
-                        Some(Arc::clone(s))
-                    } else {
-                        let snap = targets.load();
-                        if snap.servers.iter().any(|srv| srv == &s.target_addr) {
-                            s.target_gen.store(cur_gen, Ordering::Relaxed);
-                            s.last_activity_ms.store(now_ms, Ordering::Relaxed);
-                            Some(Arc::clone(s))
-                        } else {
-                            map.remove(&peer_addr);
-                            None
+
+        #[cfg(target_os = "linux")]
+        {
+            match batch.try_recv_batch(&front) {
+                Ok(count) => {
+                    for idx in 0..count {
+                        if let Some((pkt, peer_addr)) = batch.packet(idx) {
+                            forward_udp_packet(
+                                pkt,
+                                peer_addr,
+                                now_ms,
+                                cur_gen,
+                                local_addr,
+                                started,
+                                &front,
+                                &targets,
+                                &resolved_cache,
+                                &global_session_sem,
+                                per_worker_port_cap,
+                                &sessions,
+                                &rr,
+                                &shutdown,
+                            )
+                            .await;
                         }
                     }
                 }
-                Some(_) => {
-                    // Return pump died; recreate session.
-                    map.remove(&peer_addr);
-                    None
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => {
+                    warn!(listen = %local_addr, error = %e, "L4 UDP recvmmsg error");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                None => None,
             }
-        };
+        }
 
-        let session = if let Some(s) = existing {
-            s
-        } else {
-            let snap = targets.load();
-            let Some(target_addr) = snap.select(peer_addr, &rr) else {
-                debug!(peer = %peer_addr, listen = %local_addr, "L4 UDP: no upstream targets");
-                continue;
-            };
-            let target_addr_owned = target_addr.to_string();
-            drop(snap);
-
-            // Non-blocking target lookup: literal SocketAddr parses inline; hostnames read cached DNS.
-            let candidates: Vec<SocketAddr> = if let Ok(addr) =
-                target_addr_owned.parse::<SocketAddr>()
-            {
-                vec![addr]
-            } else {
-                let cache = resolved_cache.load();
-                match cache.get(&target_addr_owned) {
-                    Some(addrs) if !addrs.is_empty() => addrs.clone(),
-                    _ => {
-                        debug!(target = %target_addr_owned, "L4 UDP upstream hostname not yet resolved");
-                        continue;
+        #[cfg(not(target_os = "linux"))]
+        {
+            for _ in 0..UDP_RECV_BATCH {
+                match front.try_recv_from(&mut buf) {
+                    Ok((n, peer_addr)) => {
+                        forward_udp_packet(
+                            &buf[..n],
+                            peer_addr,
+                            now_ms,
+                            cur_gen,
+                            local_addr,
+                            started,
+                            &front,
+                            &targets,
+                            &resolved_cache,
+                            &global_session_sem,
+                            per_worker_port_cap,
+                            &sessions,
+                            &rr,
+                            &shutdown,
+                        )
+                        .await;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) => {
+                        warn!(listen = %local_addr, error = %e, "L4 UDP recv_from error");
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        break;
                     }
                 }
-            };
-
-            // Enforce per-port and global UDP session caps BEFORE binding a new socket.
-            // Prefer evicting unverified (no upstream reply yet) sessions before established ones.
-            let global_permit = match global_session_sem.clone().try_acquire_owned() {
-                Ok(p) => {
-                    let mut map = sessions.lock();
-                    if map.len() >= per_worker_port_cap {
-                        if let Some(evict_key) = pick_eviction_candidate(&map) {
-                            map.remove(&evict_key);
-                        }
-                    }
-                    p
-                }
-                Err(_) => {
-                    // Global cap reached: evict an unverified session on this port if possible
-                    // so established sessions on other ports aren't starved by a spoofed flood.
-                    let evicted = {
-                        let mut map = sessions.lock();
-                        if let Some(evict_key) = pick_unverified_eviction_candidate(&map) {
-                            map.remove(&evict_key);
-                            true
-                        } else {
-                            false
-                        }
-                    };
-                    if !evicted {
-                        debug!(peer = %peer_addr, listen = %local_addr, "L4 UDP global session cap reached; dropping packet");
-                        continue;
-                    }
-                    match global_session_sem.clone().try_acquire_owned() {
-                        Ok(p) => p,
-                        Err(_) => continue,
-                    }
-                }
-            };
-
-            let Some(upstream_sock) = bind_and_connect_any(&candidates).await else {
-                debug!(target = %target_addr_owned, "L4 UDP failed to bind/connect to any resolved address");
-                continue;
-            };
-            let upstream = Arc::new(upstream_sock);
-            let last_activity_ms = Arc::new(AtomicU64::new(now_ms));
-            let reply_seen = Arc::new(AtomicBool::new(false));
-
-            // Spawn return-path pump (upstream -> client)
-            let pump_front = Arc::clone(&front);
-            let pump_upstream = Arc::clone(&upstream);
-            let pump_last = Arc::clone(&last_activity_ms);
-            let pump_reply_seen = Arc::clone(&reply_seen);
-            let pump_sessions = Arc::clone(&sessions);
-            let mut pump_shutdown = shutdown.clone();
-            let task = tokio::spawn(async move {
-                let mut rbuf = vec![0u8; UDP_MAX_PACKET_SIZE];
-                loop {
-                    let res = tokio::select! {
-                        _ = pump_shutdown.changed() => break,
-                        r = pump_upstream.recv(&mut rbuf) => r,
-                    };
-                    match res {
-                        Ok(rn) => {
-                            pump_reply_seen.store(true, Ordering::Relaxed);
-                            pump_last
-                                .store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
-                            if let Err(e) = pump_front.send_to(&rbuf[..rn], peer_addr).await {
-                                debug!(peer = %peer_addr, error = %e, "L4 UDP send_to client failed");
-                            }
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
-                            // Transient ICMP Port Unreachable (e.g. upstream restart); keep session alive.
-                            debug!(peer = %peer_addr, error = %e, "L4 UDP transient upstream ICMP error");
-                            continue;
-                        }
-                        Err(e) => {
-                            debug!(peer = %peer_addr, error = %e, "L4 UDP upstream recv failed");
-                            break;
-                        }
-                    }
-                }
-                // Evict our own session entry so a finished pump never leaves a zombie entry.
-                let mut map = pump_sessions.lock();
-                if map
-                    .get(&peer_addr)
-                    .is_some_and(|entry| Arc::ptr_eq(&entry.upstream, &pump_upstream))
-                {
-                    map.remove(&peer_addr);
-                }
-            });
-
-            let new_session = Arc::new(UdpSession {
-                target_addr: target_addr_owned,
-                target_gen: AtomicU64::new(cur_gen),
-                upstream,
-                last_activity_ms,
-                reply_seen,
-                _global_permit: global_permit,
-                task,
-            });
-            sessions.lock().insert(peer_addr, Arc::clone(&new_session));
-            new_session
-        };
-
-        if let Err(e) = session.upstream.send(&buf[..n]).await {
-            debug!(peer = %peer_addr, error = %e, "L4 UDP forward to upstream failed");
+            }
         }
     }
 

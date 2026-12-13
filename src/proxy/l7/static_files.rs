@@ -24,7 +24,7 @@ use crate::sharded_map::ShardedMap;
 use bytes::{Bytes, BytesMut};
 use http::header::{
     HeaderMap, HeaderValue, ALLOW, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE,
-    ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED,
+    ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, VARY,
 };
 use http::{Method, Response, StatusCode};
 use hyper::body::{Body, Frame, SizeHint};
@@ -107,6 +107,7 @@ impl FileFingerprint {
 struct CachedStaticFile {
     fp: FileFingerprint,
     bytes: Bytes,
+    content_length: HeaderValue,
     etag: HeaderValue,
     weak_etag: HeaderValue,
     last_modified: Option<HeaderValue>,
@@ -608,20 +609,8 @@ impl CompiledStaticFiles {
 
         let sub_path = strip_mount_prefix(raw_path, &self.mount_prefix);
 
-        let decoded = match decode_and_validate_subpath(sub_path, self.allow_hidden) {
-            Ok(d) => d,
-            Err(SubpathReject::BadRequest) => {
-                return static_error(StatusCode::BAD_REQUEST, "invalid request path", is_head);
-            }
-            Err(SubpathReject::Hidden) => {
-                return static_error(StatusCode::NOT_FOUND, "not found", is_head);
-            }
-        };
-
-        let under_immutable_prefix = self.matches_immutable_prefix(&decoded.normalized_url);
-
-        // Compute ordered Accept-Encoding preference list up front so a single `spawn_blocking`
-        // call can resolve target + stat + best available `.br`/`.gz` sidecar together.
+        // Compute ordered Accept-Encoding preference list up front so both the zero-alloc route
+        // fast path and the blocking resolution path select the best `.br`/`.gz` sidecar.
         let sidecar_encs: SmallVec<[Encoding; 2]> = if self.precompressed {
             if let Some(comp) = compression {
                 comp.negotiate_ordered(req_headers)
@@ -632,85 +621,139 @@ impl CompiledStaticFiles {
             SmallVec::new()
         };
 
-        // Fast path: reuse recently stat-validated route metadata ONLY when the target file bytes
-        // are also hot in `mem_cache.entries` (so a disk `open()` NEVER skips containment/symlink
-        // verification, and uncached/`> 1 MiB` files always re-verify on disk).
-        let cached_fast_route = self.mem_cache.as_ref().and_then(|c| {
-            let cached_route = c.get_fresh_route(&decoded.normalized_url)?;
-            let sidecar = sidecar_encs.iter().find_map(|&want| {
-                cached_route
-                    .sidecars
-                    .iter()
-                    .find(|(enc, _, _)| *enc == want)
-                    .cloned()
-            });
-            let hit_in_entries = match &sidecar {
-                Some((_, sc_path, sc_fp)) => c.get_fresh(sc_path, *sc_fp).is_some(),
-                None => c.get_fresh(&cached_route.path, cached_route.fp).is_some(),
-            };
-            hit_in_entries.then_some(ResolvedStaticTarget {
-                path: cached_route.path,
-                fp: cached_route.fp,
-                is_spa_fallback: cached_route.is_spa_fallback,
-                sidecar,
-            })
-        });
-
-        let resolved = if let Some(r) = cached_fast_route {
-            r
-        } else {
-            let root = Arc::clone(&self.canonical_root);
-            let index = self.index.clone();
-            let spa_fallback = if under_immutable_prefix {
-                None
-            } else {
-                self.spa_fallback.clone()
-            };
-            let allow_hidden = self.allow_hidden;
-            let rel_path = decoded.rel_path;
-            let trailing_slash = decoded.trailing_slash;
-            let probe_sidecars = self.precompressed;
-
-            let (r, all_sidecars) = match tokio::task::spawn_blocking(move || {
-                resolve_static_target_sync(
-                    &root,
-                    &rel_path,
-                    trailing_slash,
-                    index.as_deref().map(PathBuf::as_path),
-                    spa_fallback.as_deref().map(PathBuf::as_path),
-                    allow_hidden,
-                    probe_sidecars,
-                    &sidecar_encs,
-                )
-            })
-            .await
-            {
-                Ok(Some(res)) => res,
-                Ok(None) => return static_error(StatusCode::NOT_FOUND, "not found", is_head),
-                Err(_) => {
-                    return static_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "failed to resolve static file",
-                        is_head,
-                    );
-                }
-            };
-            // Only cache non-SPA routes whose primary file fits inside `mem_cache.entries`.
-            if let Some(cache) = &self.mem_cache {
-                if !r.is_spa_fallback && r.fp.len <= MAX_MEM_CACHE_ENTRY_BYTES as u64 {
-                    cache.insert_route(
-                        decoded.normalized_url.clone(),
-                        CachedRouteEntry {
-                            path: r.path.clone(),
-                            fp: r.fp,
-                            is_spa_fallback: false,
-                            sidecars: all_sidecars,
-                            checked_at: std::time::Instant::now(),
+        // Zero-allocation hot path: for clean ASCII paths (no `%`, `//`, `\`, `.`, `..`), look up
+        // `mem_cache.routes` directly using `&str` and verify the file bytes are also hot in
+        // `mem_cache.entries` — avoiding `PathBuf`/`String`/`Vec` allocations completely.
+        let mut fast_url_hit: Option<(&str, ResolvedStaticTarget)> = None;
+        if let (Some(cache), Some(clean_url)) = (
+            self.mem_cache.as_ref(),
+            fast_validate_clean_subpath(sub_path, self.allow_hidden),
+        ) {
+            if let Some(cached_route) = cache.get_fresh_route(clean_url) {
+                let sidecar = sidecar_encs.iter().find_map(|&want| {
+                    cached_route
+                        .sidecars
+                        .iter()
+                        .find(|(enc, _, _)| *enc == want)
+                        .cloned()
+                });
+                let hit_in_entries = match &sidecar {
+                    Some((_, sc_path, sc_fp)) => cache.get_fresh(sc_path, *sc_fp).is_some(),
+                    None => cache
+                        .get_fresh(&cached_route.path, cached_route.fp)
+                        .is_some(),
+                };
+                if hit_in_entries {
+                    fast_url_hit = Some((
+                        clean_url,
+                        ResolvedStaticTarget {
+                            path: cached_route.path,
+                            fp: cached_route.fp,
+                            is_spa_fallback: cached_route.is_spa_fallback,
+                            sidecar,
                         },
-                    );
+                    ));
                 }
             }
-            r
+        }
+
+        let owned_normalized_url: String;
+        let (url_key, under_immutable_prefix, resolved) = if let Some((clean_url, r)) = fast_url_hit
+        {
+            (clean_url, self.matches_immutable_prefix(clean_url), r)
+        } else {
+            let decoded = match decode_and_validate_subpath(sub_path, self.allow_hidden) {
+                Ok(d) => d,
+                Err(SubpathReject::BadRequest) => {
+                    return static_error(StatusCode::BAD_REQUEST, "invalid request path", is_head);
+                }
+                Err(SubpathReject::Hidden) => {
+                    return static_error(StatusCode::NOT_FOUND, "not found", is_head);
+                }
+            };
+            let under_imm = self.matches_immutable_prefix(&decoded.normalized_url);
+
+            // Second chance route hit for percent-encoded / multi-slash paths (still requires
+            // an `entries` hit so disk opens never skip containment verification).
+            let cached_fast_route = self.mem_cache.as_ref().and_then(|c| {
+                let cached_route = c.get_fresh_route(&decoded.normalized_url)?;
+                let sidecar = sidecar_encs.iter().find_map(|&want| {
+                    cached_route
+                        .sidecars
+                        .iter()
+                        .find(|(enc, _, _)| *enc == want)
+                        .cloned()
+                });
+                let hit_in_entries = match &sidecar {
+                    Some((_, sc_path, sc_fp)) => c.get_fresh(sc_path, *sc_fp).is_some(),
+                    None => c.get_fresh(&cached_route.path, cached_route.fp).is_some(),
+                };
+                hit_in_entries.then_some(ResolvedStaticTarget {
+                    path: cached_route.path,
+                    fp: cached_route.fp,
+                    is_spa_fallback: cached_route.is_spa_fallback,
+                    sidecar,
+                })
+            });
+
+            let r = if let Some(r) = cached_fast_route {
+                r
+            } else {
+                let root = Arc::clone(&self.canonical_root);
+                let index = self.index.clone();
+                let spa_fallback = if under_imm {
+                    None
+                } else {
+                    self.spa_fallback.clone()
+                };
+                let allow_hidden = self.allow_hidden;
+                let rel_path = decoded.rel_path;
+                let trailing_slash = decoded.trailing_slash;
+                let probe_sidecars = self.precompressed;
+
+                let (r, all_sidecars) = match tokio::task::spawn_blocking(move || {
+                    resolve_static_target_sync(
+                        &root,
+                        &rel_path,
+                        trailing_slash,
+                        index.as_deref().map(PathBuf::as_path),
+                        spa_fallback.as_deref().map(PathBuf::as_path),
+                        allow_hidden,
+                        probe_sidecars,
+                        &sidecar_encs,
+                    )
+                })
+                .await
+                {
+                    Ok(Some(res)) => res,
+                    Ok(None) => return static_error(StatusCode::NOT_FOUND, "not found", is_head),
+                    Err(_) => {
+                        return static_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "failed to resolve static file",
+                            is_head,
+                        );
+                    }
+                };
+                // Only cache non-SPA routes whose primary file fits inside `mem_cache.entries`.
+                if let Some(cache) = &self.mem_cache {
+                    if !r.is_spa_fallback && r.fp.len <= MAX_MEM_CACHE_ENTRY_BYTES as u64 {
+                        cache.insert_route(
+                            decoded.normalized_url.clone(),
+                            CachedRouteEntry {
+                                path: r.path.clone(),
+                                fp: r.fp,
+                                is_spa_fallback: false,
+                                sidecars: all_sidecars,
+                                checked_at: std::time::Instant::now(),
+                            },
+                        );
+                    }
+                }
+                r
+            };
+            owned_normalized_url = decoded.normalized_url;
+            (owned_normalized_url.as_str(), under_imm, r)
         };
 
         let content_type = mime_type_for_path(&resolved.path);
@@ -734,7 +777,7 @@ impl CompiledStaticFiles {
                     sidecar_path,
                     sidecar_fp,
                     resolved.fp,
-                    &decoded.normalized_url,
+                    url_key,
                     content_type.clone(),
                     cache_control,
                     req_headers,
@@ -752,7 +795,7 @@ impl CompiledStaticFiles {
                 .serve_buffered(
                     resolved.path,
                     resolved.fp,
-                    &decoded.normalized_url,
+                    url_key,
                     content_type,
                     cache_control,
                     req_headers,
@@ -820,9 +863,11 @@ impl CompiledStaticFiles {
                             }
                         }
                         let (etag, weak) = actual_fp.etag_headers();
+                        let content_length = HeaderValue::from(raw.len());
                         let entry = CachedStaticFile {
                             fp: actual_fp,
                             bytes: raw,
+                            content_length,
                             etag,
                             weak_etag: weak,
                             last_modified: actual_fp.last_modified_header(),
@@ -866,27 +911,25 @@ impl CompiledStaticFiles {
                 },
             };
 
-            let mut builder = Response::builder()
-                .status(StatusCode::OK)
-                .header(CONTENT_TYPE, content_type)
-                .header(CONTENT_ENCODING, enc.header_value())
-                .header(ETAG, cached.weak_etag.clone())
-                .header(CONTENT_LENGTH, cached.bytes.len().to_string());
-            if let Some(lm) = &last_modified {
-                builder = builder.header(LAST_MODIFIED, lm.clone());
-            }
-            if let Some(cc) = cache_control {
-                builder = builder.header(CACHE_CONTROL, cc.clone());
-            }
             let body = if is_head {
                 full_body(Bytes::new())
             } else {
                 full_body(cached.bytes.clone())
             };
-            let mut resp = builder.body(body).unwrap_or_else(|_| {
-                static_error(StatusCode::INTERNAL_SERVER_ERROR, "response error", is_head)
-            });
-            ensure_vary_accept_encoding(resp.headers_mut());
+            let mut resp = Response::new(body);
+            let headers = resp.headers_mut();
+            headers.reserve(7);
+            headers.insert(CONTENT_TYPE, content_type);
+            headers.insert(CONTENT_ENCODING, enc.header_value());
+            headers.insert(ETAG, cached.weak_etag.clone());
+            headers.insert(CONTENT_LENGTH, cached.content_length.clone());
+            if let Some(lm) = last_modified {
+                headers.insert(LAST_MODIFIED, lm);
+            }
+            if let Some(cc) = cache_control {
+                headers.insert(CACHE_CONTROL, cc.clone());
+            }
+            headers.insert(VARY, HeaderValue::from_static("Accept-Encoding"));
             return Some(resp);
         }
 
@@ -956,9 +999,11 @@ impl CompiledStaticFiles {
                     }
                     let (etag, weak_etag) = actual_fp.etag_headers();
                     let last_modified = actual_fp.last_modified_header();
+                    let content_length = HeaderValue::from(raw.len());
                     let entry = CachedStaticFile {
                         fp: actual_fp,
                         bytes: raw,
+                        content_length,
                         etag,
                         weak_etag,
                         last_modified,
@@ -1006,14 +1051,9 @@ impl CompiledStaticFiles {
             },
         };
 
-        let mut probe_headers = HeaderMap::new();
-        probe_headers.insert(CONTENT_TYPE, content_type.clone());
-        if let Some(cc) = cache_control {
-            probe_headers.insert(CACHE_CONTROL, cc.clone());
-        }
-
-        let eligible_for_compression =
-            compression.is_some_and(|c| c.should_compress(cached.bytes.len(), &probe_headers));
+        let eligible_for_compression = compression.is_some_and(|c| {
+            c.should_compress_static(cached.bytes.len(), &content_type, cache_control)
+        });
         let vary_accept_encoding = self.precompressed || eligible_for_compression;
         let chosen_enc = if eligible_for_compression {
             compression.and_then(|c| c.negotiate(req_headers))
@@ -1101,33 +1141,34 @@ impl CompiledStaticFiles {
         } else {
             cached.etag.clone()
         };
-
-        let content_len = final_bytes.len();
-        let mut builder = Response::builder()
-            .status(StatusCode::OK)
-            .header(CONTENT_TYPE, content_type)
-            .header(ETAG, etag_hdr)
-            .header(CONTENT_LENGTH, content_len.to_string());
-        if let Some(lm) = &cached.last_modified {
-            builder = builder.header(LAST_MODIFIED, lm.clone());
-        }
-        if let Some(cc) = cache_control {
-            builder = builder.header(CACHE_CONTROL, cc.clone());
-        }
-        if let Some(enc) = applied_enc {
-            builder = builder.header(CONTENT_ENCODING, enc.header_value());
-        }
+        let content_len_hdr = if applied_enc.is_some() {
+            HeaderValue::from(final_bytes.len())
+        } else {
+            cached.content_length.clone()
+        };
 
         let body = if is_head {
             full_body(Bytes::new())
         } else {
             full_body(final_bytes)
         };
-        let mut resp = builder.body(body).unwrap_or_else(|_| {
-            static_error(StatusCode::INTERNAL_SERVER_ERROR, "response error", is_head)
-        });
+        let mut resp = Response::new(body);
+        let headers = resp.headers_mut();
+        headers.reserve(7);
+        headers.insert(CONTENT_TYPE, content_type);
+        headers.insert(ETAG, etag_hdr);
+        headers.insert(CONTENT_LENGTH, content_len_hdr);
+        if let Some(lm) = &cached.last_modified {
+            headers.insert(LAST_MODIFIED, lm.clone());
+        }
+        if let Some(cc) = cache_control {
+            headers.insert(CACHE_CONTROL, cc.clone());
+        }
+        if let Some(enc) = applied_enc {
+            headers.insert(CONTENT_ENCODING, enc.header_value());
+        }
         if vary_accept_encoding {
-            ensure_vary_accept_encoding(resp.headers_mut());
+            headers.insert(VARY, HeaderValue::from_static("Accept-Encoding"));
         }
         resp
     }
@@ -1598,6 +1639,52 @@ fn hex_val(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
+}
+
+/// Zero-allocation check for clean ASCII subpaths (no `%`, `//`, `\`, `:`, control bytes, `.`,
+/// `..`, or dotfiles when `!allow_hidden`). Returns `Some(sub_path)` when `sub_path` is already
+/// identical to `decoded.normalized_url`, allowing a zero-alloc `routes` cache lookup.
+#[inline]
+fn fast_validate_clean_subpath(sub_path: &str, allow_hidden: bool) -> Option<&str> {
+    let bytes = sub_path.as_bytes();
+    if bytes.is_empty() || bytes[0] != b'/' {
+        return None;
+    }
+    let mut prev_slash = true;
+    let mut seg_start = 1usize;
+    for (i, &b) in bytes.iter().enumerate().skip(1) {
+        if b == b'/' {
+            if prev_slash {
+                return None; // double slash `//`
+            }
+            let seg = &bytes[seg_start..i];
+            if seg == b"." || seg == b".." || (!allow_hidden && seg[0] == b'.') {
+                return None;
+            }
+            #[cfg(windows)]
+            if seg.ends_with(b".") || seg.ends_with(b" ") {
+                return None;
+            }
+            prev_slash = true;
+            seg_start = i + 1;
+        } else {
+            if !(0x20..0x7f).contains(&b) || b == b'%' || b == b'\\' || b == b':' {
+                return None;
+            }
+            prev_slash = false;
+        }
+    }
+    if seg_start < bytes.len() {
+        let seg = &bytes[seg_start..];
+        if seg == b"." || seg == b".." || (!allow_hidden && seg[0] == b'.') {
+            return None;
+        }
+        #[cfg(windows)]
+        if seg.ends_with(b".") || seg.ends_with(b" ") {
+            return None;
+        }
+    }
+    Some(sub_path)
 }
 
 fn decode_and_validate_subpath(

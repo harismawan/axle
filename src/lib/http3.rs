@@ -19,7 +19,6 @@ use parking_lot::Mutex;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch, Semaphore};
@@ -99,6 +98,35 @@ const H3_FORBIDDEN_RESPONSE_HEADERS: [HeaderName; 6] = [
     HeaderName::from_static("keep-alive"),
     HeaderName::from_static("proxy-connection"),
 ];
+
+/// Poll `fut` once immediately before allocating/registering a Tokio timer wheel entry.
+/// On hot QUIC streams where request headers or send window space are already ready, this
+/// eliminates two timer wheel insert/remove operations per HTTP/3 request.
+#[inline]
+async fn timeout_fast<F: Future>(dur: Duration, fut: F) -> Result<F::Output, ()> {
+    tokio::pin!(fut);
+    let ready = std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+        std::task::Poll::Ready(v) => std::task::Poll::Ready(Some(v)),
+        std::task::Poll::Pending => std::task::Poll::Ready(None),
+    })
+    .await;
+    if let Some(v) = ready {
+        return Ok(v);
+    }
+    tokio::time::timeout(dur, fut).await.map_err(|_| ())
+}
+
+/// Shared immutable per-connection context cloned once per stream via a single `Arc` increment.
+struct H3ConnCtx {
+    state_holder: Arc<ArcSwap<GatewayState>>,
+    peer_addr: SocketAddr,
+    peer_ip_header: http::HeaderValue,
+    #[cfg(feature = "pangolin")]
+    negotiated_sni: Option<Arc<str>>,
+    client_cert: Option<ClientCertIdentity>,
+    serve_ops: bool,
+    header_read_timeout: Duration,
+}
 
 #[inline]
 fn request_may_have_body(parts: &http::request::Parts) -> bool {
@@ -324,7 +352,7 @@ async fn serve_h3_connection(
     drop(hs_permit);
 
     let peer_addr = conn.remote_address();
-    let peer_ip_header = Arc::new(ip_to_header_value(peer_addr.ip()));
+    let peer_ip_header = ip_to_header_value(peer_addr.ip());
 
     #[cfg(feature = "pangolin")]
     let negotiated_sni: Option<Arc<str>> = conn
@@ -333,7 +361,7 @@ async fn serve_h3_connection(
         .and_then(|hd| hd.server_name)
         .map(Arc::<str>::from);
 
-    let client_cert: Option<Arc<ClientCertIdentity>> = conn
+    let client_cert: Option<ClientCertIdentity> = conn
         .peer_identity()
         .and_then(|id| {
             id.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
@@ -343,8 +371,18 @@ async fn serve_h3_connection(
             certs
                 .first()
                 .and_then(|der| ClientCertIdentity::from_der(der.as_ref()))
-        })
-        .map(Arc::new);
+        });
+
+    let ctx = Arc::new(H3ConnCtx {
+        state_holder,
+        peer_addr,
+        peer_ip_header,
+        #[cfg(feature = "pangolin")]
+        negotiated_sni,
+        client_cert,
+        serve_ops,
+        header_read_timeout,
+    });
 
     let mut h3_conn: h3::server::Connection<h3_quinn::Connection, Bytes> =
         match h3::server::builder()
@@ -359,7 +397,7 @@ async fn serve_h3_connection(
             }
         };
 
-    let metrics = Arc::clone(&state_holder.load().metrics);
+    let metrics = Arc::clone(&ctx.state_holder.load().metrics);
     metrics.inc_active_connection();
     struct H3ConnGuard(Arc<crate::metrics::Metrics>);
     impl Drop for H3ConnGuard {
@@ -369,7 +407,6 @@ async fn serve_h3_connection(
     }
     let _conn_guard = H3ConnGuard(metrics);
 
-    let active_streams = Arc::new(AtomicUsize::new(0));
     let mut stream_tasks: JoinSet<()> = JoinSet::new();
     let mut shutting_down = *conn_stop_rx.borrow();
     if shutting_down {
@@ -381,13 +418,13 @@ async fn serve_h3_connection(
     tokio::pin!(idle_sleep);
 
     loop {
-        // Reap finished stream tasks; record activity without resetting the Tokio timer wheel on
-        // every stream (the idle timer is lazily re-armed only when it actually fires).
+        // Reap finished stream tasks; record `Instant::now()` only when transitioning to empty so
+        // steady bursts incur zero `clock_gettime` calls and zero timer-wheel resets.
         let mut reaped = false;
         while stream_tasks.try_join_next().is_some() {
             reaped = true;
         }
-        if reaped {
+        if reaped && stream_tasks.is_empty() {
             last_activity = tokio::time::Instant::now();
         }
 
@@ -399,35 +436,44 @@ async fn serve_h3_connection(
                 break;
             }
             tokio::select! {
+                biased;
+                Some(_) = stream_tasks.join_next() => {}
                 accept_res = h3_conn.accept() => {
                     match accept_res {
                         Ok(Some(resolver)) => {
-                            spawn_h3_stream(
-                                &mut stream_tasks,
-                                resolver,
-                                &state_holder,
-                                peer_addr,
-                                &peer_ip_header,
-                                #[cfg(feature = "pangolin")]
-                                negotiated_sni.clone(),
-                                client_cert.clone(),
-                                serve_ops,
-                                header_read_timeout,
-                                Arc::clone(&active_streams),
-                            );
+                            let c = Arc::clone(&ctx);
+                            stream_tasks.spawn(handle_h3_stream(resolver, c));
                         }
                         Ok(None) | Err(_) => break,
                     }
                 }
-                Some(_) = stream_tasks.join_next() => {}
             }
             continue;
         }
 
         tokio::select! {
+            biased;
             _ = conn_stop_rx.changed() => {
                 shutting_down = true;
                 let _ = h3_conn.shutdown(0).await;
+            }
+            accept_res = h3_conn.accept() => {
+                match accept_res {
+                    Ok(Some(resolver)) => {
+                        let c = Arc::clone(&ctx);
+                        stream_tasks.spawn(handle_h3_stream(resolver, c));
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        debug!(peer = %peer_addr, error = %e, "HTTP/3 connection closed");
+                        break;
+                    }
+                }
+            }
+            Some(_) = stream_tasks.join_next(), if !stream_tasks.is_empty() => {
+                if stream_tasks.is_empty() {
+                    last_activity = tokio::time::Instant::now();
+                }
             }
             _ = &mut idle_sleep => {
                 let mut reaped = false;
@@ -438,7 +484,7 @@ async fn serve_h3_connection(
                 if reaped {
                     last_activity = now;
                 }
-                if active_streams.load(Ordering::Acquire) == 0 && stream_tasks.is_empty() {
+                if stream_tasks.is_empty() {
                     let deadline = last_activity + idle_timeout;
                     if now >= deadline {
                         debug!(peer = %peer_addr, "HTTP/3 connection idle timeout reached; closing");
@@ -450,34 +496,6 @@ async fn serve_h3_connection(
                     idle_sleep.as_mut().reset(now + idle_timeout);
                 }
             }
-            Some(_) = stream_tasks.join_next(), if !stream_tasks.is_empty() => {
-                last_activity = tokio::time::Instant::now();
-            }
-            accept_res = h3_conn.accept() => {
-                match accept_res {
-                    Ok(Some(resolver)) => {
-                        last_activity = tokio::time::Instant::now();
-                        spawn_h3_stream(
-                            &mut stream_tasks,
-                            resolver,
-                            &state_holder,
-                            peer_addr,
-                            &peer_ip_header,
-                            #[cfg(feature = "pangolin")]
-                            negotiated_sni.clone(),
-                            client_cert.clone(),
-                            serve_ops,
-                            header_read_timeout,
-                            Arc::clone(&active_streams),
-                        );
-                    }
-                    Ok(None) => break,
-                    Err(e) => {
-                        debug!(peer = %peer_addr, error = %e, "HTTP/3 connection closed");
-                        break;
-                    }
-                }
-            }
         }
     }
 
@@ -485,64 +503,19 @@ async fn serve_h3_connection(
     while stream_tasks.join_next().await.is_some() {}
 }
 
-#[allow(clippy::too_many_arguments)]
-fn spawn_h3_stream(
-    stream_tasks: &mut JoinSet<()>,
-    resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
-    state_holder: &Arc<ArcSwap<GatewayState>>,
-    peer_addr: SocketAddr,
-    peer_ip_header: &Arc<http::HeaderValue>,
-    #[cfg(feature = "pangolin")] negotiated_sni: Option<Arc<str>>,
-    client_cert: Option<Arc<ClientCertIdentity>>,
-    serve_ops: bool,
-    header_read_timeout: Duration,
-    active_streams: Arc<AtomicUsize>,
-) {
-    active_streams.fetch_add(1, Ordering::AcqRel);
-    let st_holder = Arc::clone(state_holder);
-    let peer_ip_hdr = Arc::clone(peer_ip_header);
-    stream_tasks.spawn(async move {
-        struct StreamGuard(Arc<AtomicUsize>);
-        impl Drop for StreamGuard {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::AcqRel);
-            }
-        }
-        let _guard = StreamGuard(active_streams);
-        handle_h3_stream(
-            resolver,
-            st_holder,
-            peer_addr,
-            peer_ip_hdr,
-            #[cfg(feature = "pangolin")]
-            negotiated_sni,
-            client_cert,
-            serve_ops,
-            header_read_timeout,
-        )
-        .await;
-    });
-}
-
-#[allow(clippy::too_many_arguments)]
 async fn handle_h3_stream(
     resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
-    state_holder: Arc<ArcSwap<GatewayState>>,
-    peer_addr: SocketAddr,
-    peer_ip_header: Arc<http::HeaderValue>,
-    #[cfg(feature = "pangolin")] negotiated_sni: Option<Arc<str>>,
-    client_cert: Option<Arc<ClientCertIdentity>>,
-    serve_ops: bool,
-    header_read_timeout: Duration,
+    ctx: Arc<H3ConnCtx>,
 ) {
+    let peer_addr = ctx.peer_addr;
     let (req, stream) =
-        match tokio::time::timeout(header_read_timeout, resolver.resolve_request()).await {
+        match timeout_fast(ctx.header_read_timeout, resolver.resolve_request()).await {
             Ok(Ok(pair)) => pair,
             Ok(Err(e)) => {
                 debug!(peer = %peer_addr, error = %e, "failed to resolve HTTP/3 request");
                 return;
             }
-            Err(_) => {
+            Err(()) => {
                 debug!(peer = %peer_addr, "HTTP/3 request header read timed out");
                 return;
             }
@@ -590,7 +563,9 @@ async fn handle_h3_stream(
         IncomingReqBody::Buffered(Bytes::new())
     };
 
-    let state = state_holder.load_full();
+    // Use `load_full()` rather than holding an `arc_swap::Guard` across `.await` so multiplexed
+    // HTTP/3 streams never exhaust `arc_swap`'s 8 per-thread fast debt slots.
+    let state = ctx.state_holder.load_full();
     let write_timeout = state.config.server.write_timeout;
     let is_head = parts.method == http::Method::HEAD;
 
@@ -599,13 +574,14 @@ async fn handle_h3_stream(
         parts,
         req_body,
         peer_addr,
-        &peer_ip_header,
+        &ctx.peer_ip_header,
         #[cfg(feature = "pangolin")]
-        negotiated_sni.as_deref(),
-        client_cert.as_deref(),
-        serve_ops,
+        ctx.negotiated_sni.as_deref(),
+        ctx.client_cert.as_ref(),
+        ctx.serve_ops,
     )
     .await;
+    drop(state);
 
     // Strip forbidden HTTP/1.1 hop-by-hop headers in-place to avoid allocating/cloning a HeaderMap.
     let (mut resp_parts, mut resp_body) = resp.into_parts();
@@ -614,10 +590,10 @@ async fn handle_h3_stream(
     }
     let head = Response::from_parts(resp_parts, ());
 
-    // Fast path for buffered `Full` bodies and `HEAD` responses: coalesce `send_response`,
-    // `send_data`, and `finish` under a single write timeout timer.
+    // Fast path for buffered `Full` bodies and `HEAD` responses: poll immediately without
+    // registering a Tokio timer wheel entry unless QUIC flow-control actually blocks.
     if is_head {
-        let _ = tokio::time::timeout(write_timeout, async {
+        let _ = timeout_fast(write_timeout, async {
             if send_stream.send_response(head).await.is_ok() {
                 let _ = send_stream.finish().await;
             }
@@ -625,13 +601,12 @@ async fn handle_h3_stream(
         .await;
         return;
     }
-    if let crate::proxy::l7::ProxyBody::Full(full) = resp_body {
-        let data = full
-            .collect()
-            .await
-            .map(http_body_util::Collected::to_bytes)
-            .unwrap_or_default();
-        let _ = tokio::time::timeout(write_timeout, async {
+    if let crate::proxy::l7::ProxyBody::Full(mut full) = resp_body {
+        let data = match full.frame().await {
+            Some(Ok(frame)) => frame.into_data().unwrap_or_default(),
+            _ => Bytes::new(),
+        };
+        let _ = timeout_fast(write_timeout, async {
             if send_stream.send_response(head).await.is_err() {
                 return;
             }
@@ -644,13 +619,13 @@ async fn handle_h3_stream(
         return;
     }
 
-    match tokio::time::timeout(write_timeout, send_stream.send_response(head)).await {
+    match timeout_fast(write_timeout, send_stream.send_response(head)).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
             debug!(peer = %peer_addr, error = %e, "failed to send HTTP/3 response headers");
             return;
         }
-        Err(_) => {
+        Err(()) => {
             debug!(peer = %peer_addr, "HTTP/3 response header write timed out");
             return;
         }

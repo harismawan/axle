@@ -536,6 +536,7 @@ pub fn build_quinn_server_config_from_rustls(
     transport.max_concurrent_uni_streams(settings.max_concurrent_uni_streams.into());
     transport.receive_window(settings.receive_window.into());
     transport.stream_receive_window(settings.stream_receive_window.into());
+    transport.datagram_receive_buffer_size(None);
 
     let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
     server_cfg.transport_config(Arc::new(transport));

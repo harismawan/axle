@@ -97,14 +97,15 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "==> [PGO 1/3] Building mock_upstream and instrumented axle binary..."
+echo "==> [PGO 1/3] Building mock_upstream, perf_test (H3 trainer), and instrumented axle binary..."
 echo "    llvm-profdata: $LLVM_PROFDATA"
 if [[ -n "$EXTRA_RUSTFLAGS" ]]; then
-  RUSTFLAGS="$EXTRA_RUSTFLAGS" cargo build "${CARGO_ARGS[@]}" --example mock_upstream
+  RUSTFLAGS="$EXTRA_RUSTFLAGS" cargo build "${CARGO_ARGS[@]}" --example mock_upstream --example perf_test
 else
-  cargo build "${CARGO_ARGS[@]}" --example mock_upstream
+  cargo build "${CARGO_ARGS[@]}" --example mock_upstream --example perf_test
 fi
 MOCK_BIN="$BIN_DIR/examples/mock_upstream"
+PERF_BIN="$BIN_DIR/examples/perf_test"
 
 GEN_FLAGS="-Cprofile-generate=$PGO_DIR"
 [[ -n "$EXTRA_RUSTFLAGS" ]] && GEN_FLAGS="$EXTRA_RUSTFLAGS $GEN_FLAGS"
@@ -114,9 +115,10 @@ cp "$BIN_DIR/axle" "$AXLE_GEN"
 chmod 0755 "$AXLE_GEN"
 
 echo "==> [PGO 2/3] Running representative training workload (${TRAIN_DURATION}s/scenario)..."
-python3 - "$AXLE_GEN" "$MOCK_BIN" "$TMP_DIR" "$PGO_DIR" "$TRAIN_DURATION" <<'PYEOF'
+python3 - "$AXLE_GEN" "$MOCK_BIN" "$PERF_BIN" "$TMP_DIR" "$PGO_DIR" "$TRAIN_DURATION" <<'PYEOF'
 import base64
 import concurrent.futures
+import gzip
 import hashlib
 import hmac
 import http.client
@@ -129,12 +131,13 @@ import subprocess
 import sys
 import time
 
-axle_bin, mock_bin, tmpdir, pgo_dir, dur_s = (
+axle_bin, mock_bin, perf_bin, tmpdir, pgo_dir, dur_s = (
     sys.argv[1],
     sys.argv[2],
     sys.argv[3],
     sys.argv[4],
-    float(sys.argv[5]),
+    sys.argv[5],
+    float(sys.argv[6]),
 )
 
 _USED_PORTS = set()
@@ -192,12 +195,16 @@ static_dir = os.path.join(tmpdir, "www")
 os.makedirs(os.path.join(static_dir, "assets"), exist_ok=True)
 with open(os.path.join(static_dir, "index.html"), "w") as f:
     f.write("<!doctype html><html><body><h1>Axle PGO SPA</h1></body></html>")
-with open(os.path.join(static_dir, "assets", "app.js"), "w") as f:
-    f.write("export const render = (x) => `<div>${x}</div>`;\n" * 80)
+js_bytes = ("export const render = (x) => `<div>${x}</div>`;\n" * 80).encode()
+with open(os.path.join(static_dir, "assets", "app.js"), "wb") as f:
+    f.write(js_bytes)
+with open(os.path.join(static_dir, "assets", "app.js.gz"), "wb") as f:
+    f.write(gzip.compress(js_bytes, compresslevel=6))
 
 cfg_path = os.path.join(tmpdir, "axle-pgo.yaml")
 tls_block = f"""  listen: "127.0.0.1:{tp}"
   http_listen: "127.0.0.1:{hp}"
+  http3: true
   tls:
     certificates:
       - cert_path: "{cert}"
@@ -328,6 +335,7 @@ endpoints:
       root: "{static_dir}"
       index: "index.html"
       spa_fallback: "index.html"
+      precompressed: true
       cache_control: "no-cache"
       immutable_cache_control: "public, max-age=31536000, immutable"
       immutable_prefixes: ["/assets/"]
@@ -455,6 +463,28 @@ try:
 
     for path, hdrs, use_tls in scenarios:
         drive_http(tp if use_tls else hp, path, hdrs, tls=use_tls)
+
+    if has_tls and os.path.exists(perf_bin):
+        h3_res = subprocess.run(
+            [
+                perf_bin,
+                "--h3-load",
+                f"127.0.0.1:{tp}",
+                "app.example.com",
+                "/bench/noop",
+                "--duration",
+                f"{int(max(1, dur_s))}s",
+                "--concurrency",
+                "32",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=max(30, int(dur_s) * 5),
+        )
+        if h3_res.returncode != 0:
+            raise RuntimeError(
+                f"HTTP/3 PGO training failed (exit {h3_res.returncode}): {h3_res.stderr.strip()}"
+            )
 
     # Train L4 TCP & L4 UDP SO_REUSEPORT hot paths
     drive_http(l4_tcp_p, "/ping", {}, tls=False)

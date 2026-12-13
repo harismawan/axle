@@ -4,31 +4,31 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Semaphore};
 use tracing::{debug, info, warn};
 
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+/// Idle timeout check interval (30s) and threshold (20 ticks = 600s).
+const TCP_IDLE_TICK: Duration = Duration::from_secs(30);
+const TCP_IDLE_MAX_TICKS: u32 = 20;
 /// Copy buffer size per direction (32 KiB cuts syscalls 4x vs Tokio's 8 KiB default on bulk streams).
 const TCP_COPY_BUF_BYTES: usize = 32 * 1024;
 
 struct IdleTrackedTcp<T> {
     inner: T,
-    started: Instant,
-    last_activity_ms: Arc<AtomicU64>,
+    activity: Arc<AtomicBool>,
 }
 
 impl<T> IdleTrackedTcp<T> {
     #[inline]
     fn touch(&self) {
-        self.last_activity_ms
-            .store(self.started.elapsed().as_millis() as u64, Ordering::Relaxed);
+        self.activity.store(true, Ordering::Relaxed);
     }
 }
 
@@ -212,29 +212,29 @@ pub async fn serve_tcp_proxy_listener(
                         }
                     }
 
-                    let started = Instant::now();
-                    let last_activity_ms = Arc::new(AtomicU64::new(0));
+                    let activity = Arc::new(AtomicBool::new(false));
                     let mut in_io = IdleTrackedTcp {
                         inner: inbound,
-                        started,
-                        last_activity_ms: Arc::clone(&last_activity_ms),
+                        activity: Arc::clone(&activity),
                     };
                     let mut out_io = IdleTrackedTcp {
                         inner: outbound,
-                        started,
-                        last_activity_ms: Arc::clone(&last_activity_ms),
+                        activity: Arc::clone(&activity),
                     };
-                    let idle_ms = TCP_IDLE_TIMEOUT.as_millis() as u64;
                     let idle_watch = async {
-                        let mut tick = tokio::time::interval(Duration::from_secs(30));
+                        let mut tick = tokio::time::interval(TCP_IDLE_TICK);
                         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                         tick.tick().await;
+                        let mut idle_ticks = 0u32;
                         loop {
                             tick.tick().await;
-                            let now_ms = started.elapsed().as_millis() as u64;
-                            let last = last_activity_ms.load(Ordering::Relaxed);
-                            if now_ms.saturating_sub(last) >= idle_ms {
-                                break;
+                            if activity.swap(false, Ordering::Relaxed) {
+                                idle_ticks = 0;
+                            } else {
+                                idle_ticks += 1;
+                                if idle_ticks >= TCP_IDLE_MAX_TICKS {
+                                    break;
+                                }
                             }
                         }
                     };
