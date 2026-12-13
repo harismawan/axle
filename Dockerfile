@@ -24,6 +24,7 @@ RUN set -eu; \
 # Build actual application binary (with optional Profile-Guided Optimization)
 COPY src ./src
 COPY examples/mock_upstream.rs ./examples/mock_upstream.rs
+COPY examples/perf_test.rs ./examples/perf_test.rs
 COPY scripts/build_pgo.sh ./scripts/build_pgo.sh
 RUN set -eu; \
     touch src/lib.rs src/main.rs; \

@@ -9,6 +9,7 @@ scripts
 tests
 examples
 !examples/mock_upstream.rs
+!examples/perf_test.rs
 *.md
 axle.yaml
 deny.toml
