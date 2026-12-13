@@ -19,7 +19,7 @@ use crate::middleware::cors::CompiledCors;
 use crate::middleware::health::{HostHealthPool, HostInFlightGuard, HostSlot, WeightedSchedule};
 use crate::middleware::rate_limit::{EffectiveRateLimiter, RateLimiter};
 use crate::middleware::trusted_proxy::TrustedProxies;
-use crate::proxy::client::{build_custom_upstream_client, UpstreamClient};
+use crate::proxy::l7::client::{build_custom_upstream_client, UpstreamClient};
 use http::header::{HeaderName, HeaderValue};
 use http::{Method, StatusCode, Uri};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1318,6 +1318,96 @@ impl CompiledBackend {
         )
     }
 
+    /// Resolve the upstream URI for a sticky-cookie route, returning `(ResolvedTarget, Option<host_idx>)`.
+    /// - On `attempt == 0` with `pinned_idx == Some(p)`, routes directly to host `p` (honoring
+    ///   health/outlier availability when `health_pool` is active, falling back to `start_idx` LB).
+    /// - On `attempt > 0` without `health_pool`, steps round-robin away from `pinned_idx` so
+    ///   retries never land back on the dead pinned host.
+    #[cfg(feature = "pangolin")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_uri_for_sticky(
+        &self,
+        pinned_idx: Option<usize>,
+        start_idx: usize,
+        attempt: u32,
+        incoming_path: &str,
+        params: &[(&str, &str)],
+        extra_query: Option<&str>,
+        avoid_slot: Option<&HostSlot>,
+    ) -> Result<(ResolvedTarget, Option<usize>), ResolveUriError> {
+        let non_empty_query = extra_query.filter(|q| !q.is_empty());
+        if let Some(pool) = &self.health_pool {
+            if attempt == 0 {
+                if let Some(p) = pinned_idx {
+                    if let Some(target_host) = self.hosts.get(p) {
+                        let snap = pool.hosts.load();
+                        let now_ms = pool.now_ms();
+                        if let Some(slot) = snap
+                            .iter()
+                            .find(|s| s.host == *target_host && s.is_available(now_ms))
+                        {
+                            let guard = pool.tracks_in_flight().then(|| slot.acquire_in_flight());
+                            let uri = if non_empty_query.is_none() {
+                                if let Some(u) = &slot.static_uri {
+                                    u.clone()
+                                } else {
+                                    self.build_uri_for_host(
+                                        &slot.host,
+                                        incoming_path,
+                                        params,
+                                        None,
+                                    )?
+                                }
+                            } else {
+                                self.build_uri_for_host(
+                                    &slot.host,
+                                    incoming_path,
+                                    params,
+                                    non_empty_query,
+                                )?
+                            };
+                            return Ok(((uri, Some(Arc::clone(slot)), guard), Some(p)));
+                        }
+                    }
+                }
+            }
+            let resolved = self.resolve_uri_from_pool(
+                start_idx,
+                attempt,
+                incoming_path,
+                params,
+                extra_query,
+                avoid_slot,
+            )?;
+            let selected_idx = resolved
+                .1
+                .as_deref()
+                .and_then(|s| self.hosts.iter().position(|h| h == &s.host));
+            return Ok((resolved, selected_idx));
+        }
+
+        let len = self.hosts.len();
+        let idx = if len <= 1 {
+            0
+        } else if let Some(p) = pinned_idx.filter(|&p| p < len) {
+            if attempt == 0 {
+                p
+            } else {
+                (p + attempt as usize) % len
+            }
+        } else {
+            self.host_index_for_attempt(start_idx, attempt)
+        };
+        if non_empty_query.is_none() {
+            if let Some(uris) = &self.static_uris {
+                return Ok(((uris[idx].clone(), None, None), Some(idx)));
+            }
+        }
+        let uri =
+            self.build_uri_for_host(&self.hosts[idx], incoming_path, params, non_empty_query)?;
+        Ok(((uri, None, None), Some(idx)))
+    }
+
     /// Assemble and parse the full upstream `Uri` via a stack `SmallStr<256>` (single allocation
     /// and single parse; zero-copy `Uri::try_from(String)` on spill). Rejects non-`'/'` passthrough
     /// paths to prevent authority injection.
@@ -1732,6 +1822,146 @@ impl CompiledMirror {
     }
 }
 
+/// Ordered Traefik/Pangolin path rewrite operation evaluated in exact middleware chain order.
+#[cfg(feature = "pangolin")]
+#[derive(Debug, Clone)]
+pub enum CompiledPathOp {
+    StripPrefix(Vec<String>),
+    AddPrefix(String),
+    ReplacePathRegex {
+        regex: crate::pangolin::regex::SimpleRegex,
+        replacement: String,
+    },
+}
+
+/// Pre-compiled cookie-based sticky session config (`loadBalancer.sticky.cookie`) with precomputed
+/// host hashes so no SHA-256 work occurs per request.
+#[cfg(feature = "pangolin")]
+#[derive(Debug, Clone)]
+pub struct CompiledStickyCookie {
+    pub name: String,
+    pub secure: bool,
+    pub http_only: bool,
+    /// `(host_url, 16-char sha256 hex hash)` aligned 1:1 with `backend.hosts`.
+    pub host_hashes: Vec<(String, String)>,
+}
+
+#[cfg(feature = "pangolin")]
+impl CompiledStickyCookie {
+    pub fn compile(name: String, secure: bool, http_only: bool, hosts: &[String]) -> Self {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
+
+        let host_hashes = hosts
+            .iter()
+            .map(|h| {
+                let digest = Sha256::digest(h.as_bytes());
+                let mut hex = String::with_capacity(16);
+                for b in &digest[..8] {
+                    let _ = write!(hex, "{b:02x}");
+                }
+                (h.clone(), hex)
+            })
+            .collect();
+        Self {
+            name,
+            secure,
+            http_only,
+            host_hashes,
+        }
+    }
+
+    pub fn find_host_index_by_cookie(&self, cookie_val: &str) -> Option<usize> {
+        self.host_hashes
+            .iter()
+            .position(|(_, hash)| hash == cookie_val)
+    }
+
+    pub fn build_set_cookie_for_index(&self, host_idx: usize) -> Option<HeaderValue> {
+        let (_, hash) = self.host_hashes.get(host_idx)?;
+        let mut val = format!("{}={hash}; Path=/", self.name);
+        if self.http_only {
+            val.push_str("; HttpOnly");
+        }
+        if self.secure {
+            val.push_str("; Secure");
+        }
+        HeaderValue::from_str(&val).ok()
+    }
+}
+
+/// Optional Pangolin/Traefik per-endpoint extensions (boxed so non-Pangolin endpoints pay only 8 bytes).
+#[cfg(feature = "pangolin")]
+#[derive(Clone, Default)]
+pub struct CompiledPangolinEndpoint {
+    pub badger: Option<Arc<crate::middleware::badger::CompiledBadger>>,
+    pub pass_tls_client_cert: bool,
+    pub require_client_cert: bool,
+    pub path_ops: Vec<CompiledPathOp>,
+    pub sticky_cookie: Option<CompiledStickyCookie>,
+    pub noop_service: bool,
+}
+
+#[cfg(feature = "pangolin")]
+impl CompiledPangolinEndpoint {
+    /// Execute all configured path rewrite operations in exact Traefik middleware order,
+    /// always normalizing empty or non-leading-slash outputs to start with `'/'`.
+    pub fn apply_path_ops(&self, path: &str) -> Option<String> {
+        if self.path_ops.is_empty() {
+            return None;
+        }
+        let mut cur = path.to_string();
+        let mut changed = false;
+        for op in &self.path_ops {
+            match op {
+                CompiledPathOp::StripPrefix(prefixes) => {
+                    for prefix in prefixes {
+                        if crate::pangolin::rule::matches_path_prefix(&cur, prefix) {
+                            let stripped = &cur[prefix.trim_end_matches('/').len()..];
+                            cur = if stripped.is_empty() {
+                                "/".to_string()
+                            } else if stripped.starts_with('/') {
+                                stripped.to_string()
+                            } else {
+                                format!("/{stripped}")
+                            };
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+                CompiledPathOp::AddPrefix(prefix) => {
+                    let p = prefix.trim().trim_end_matches('/');
+                    if !p.is_empty() {
+                        let lead = if p.starts_with('/') { "" } else { "/" };
+                        if cur == "/" {
+                            cur = format!("{lead}{p}/");
+                        } else if cur.starts_with('/') {
+                            cur = format!("{lead}{p}{cur}");
+                        } else {
+                            cur = format!("{lead}{p}/{cur}");
+                        }
+                        changed = true;
+                    }
+                }
+                CompiledPathOp::ReplacePathRegex { regex, replacement } => {
+                    if let Some(replaced) = regex.replace_all(&cur, replacement) {
+                        cur = if replaced.is_empty() {
+                            "/".to_string()
+                        } else if replaced.starts_with('/') {
+                            replaced
+                        } else {
+                            format!("/{replaced}")
+                        };
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed.then_some(cur)
+    }
+}
+
 pub struct CompiledEndpoint {
     /// Canonical sorted lowercase host/subdomain patterns (`[]` matches any host as default fallback).
     pub hosts: Vec<String>,
@@ -1776,6 +2006,8 @@ pub struct CompiledEndpoint {
     pub mirror: Option<Arc<CompiledMirror>>,
     pub backends: Vec<CompiledBackend>,
     pub metrics: Arc<EndpointMetrics>,
+    #[cfg(feature = "pangolin")]
+    pub pangolin: Option<Box<CompiledPangolinEndpoint>>,
     catch_all_params: HashSet<String>,
 }
 
@@ -2991,8 +3223,25 @@ impl CompiledEndpoint {
             mirror,
             backends,
             metrics,
+            #[cfg(feature = "pangolin")]
+            pangolin: None,
             catch_all_params,
         })
+    }
+}
+
+#[cfg(feature = "pangolin")]
+impl CompiledGateway {
+    /// Attach compiled Pangolin per-endpoint extensions (Badger, regex path rewrites, sticky
+    /// cookies, mTLS header pass-through, noop service) to each freshly compiled endpoint.
+    pub fn attach_pangolin_extras(&mut self, extras: Vec<Option<CompiledPangolinEndpoint>>) {
+        for (ep_arc, extra) in self.endpoints.iter_mut().zip(extras) {
+            if let Some(p) = extra {
+                if let Some(ep) = Arc::get_mut(ep_arc) {
+                    ep.pangolin = Some(Box::new(p));
+                }
+            }
+        }
     }
 }
 

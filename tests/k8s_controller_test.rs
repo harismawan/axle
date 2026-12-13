@@ -6,7 +6,7 @@ use arc_swap::ArcSwap;
 use axle::k8s::client::{KubeClient, KubeClientConfig};
 use axle::k8s::controller::spawn_kube_reconciler;
 use axle::k8s::{KubeControllerConfig, KubeMode};
-use axle::proxy::GatewayState;
+use axle::proxy::l7::GatewayState;
 use axle::server::{serve_with_listener, serve_with_listener_and_tls_holder, TlsAcceptorHolder};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;

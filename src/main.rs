@@ -1,6 +1,6 @@
 use arc_swap::ArcSwap;
 use axle::config::GatewayConfig;
-use axle::proxy::GatewayState;
+use axle::proxy::l7::GatewayState;
 use axle::server::{
     build_tls_acceptor, reload_state_from_file_with_tls, run_server_thread_per_core,
     TlsAcceptorHolder,
@@ -19,19 +19,65 @@ static GLOBAL: MiMalloc = MiMalloc;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const TOP_USAGE: &str = "\
-High-performance stateless YAML-configured API Gateway & Kubernetes Ingress/Gateway Controller
+High-performance stateless YAML-configured API Gateway, Kubernetes Controller & Pangolin Edge Proxy
 
 Usage: axle <COMMAND>
 
 Commands:
-  run    Start the API gateway server (supports SIGHUP zero-downtime config reload)
-  check  Validate configuration syntax, routes, and backend definitions (dry run)
-  kube   Run as an embedded Kubernetes Ingress & Gateway API controller
-  help   Print this message or the help of the given subcommand
+  run       Start the API gateway server (supports SIGHUP zero-downtime config reload)
+  check     Validate configuration syntax, routes, and backend definitions (dry run)
+  kube      Run as an embedded Kubernetes Ingress & Gateway API controller
+  pangolin  Run as a full drop-in Traefik replacement for Pangolin DMZ
+  help      Print this message or the help of the given subcommand
 
 Options:
   -h, --help     Print help
   -V, --version  Print version";
+
+#[cfg(feature = "pangolin")]
+const PANGOLIN_USAGE: &str = "\
+Run Axle as a full drop-in Traefik replacement in a Pangolin DMZ
+
+Usage: axle pangolin [OPTIONS]
+
+Options:
+  --endpoint <URL>                      Pangolin traefik-config HTTP endpoint [default: $PANGOLIN_ENDPOINT or http://pangolin:3001/api/v1/traefik-config]
+  --poll-interval <DURATION>            Config polling interval [default: 5s]
+  --config-token <TOKEN>                Optional Bearer token for traefik-config [default: $TRAEFIK_CONFIG_TOKEN]
+  --api-base-url <URL>                  Pangolin API base URL for Badger auth [default: derived from --endpoint]
+  --dynamic-config <PATH>               Optional Traefik-format dynamic_config.yml (dashboard routes, middlewares, TCP transports)
+  --dashboard-domain <DOMAIN>           Auto-generate Pangolin dashboard routes without dynamic_config.yml [default: $PANGOLIN_DASHBOARD_DOMAIN]
+  --dashboard-next-url <URL>            Pangolin Next.js upstream URL [default: http://pangolin:3002]
+  --dashboard-api-url <URL>             Pangolin API/WS upstream URL [default: http://pangolin:3000]
+  --listen <IP:PORT>                    Primary HTTPS listener [default: 0.0.0.0:443]
+  --http-listen <IP:PORT>               Plain-HTTP listener (redirects + ACME HTTP-01) [default: 0.0.0.0:80]
+  --no-tls                              Run HTTP-only on --listen (disables TLS & ACME)
+  --admin-listen <IP:PORT>              Optional dedicated listener for /__health, /__ready, /__metrics
+  --http-entrypoint <NAME>              Traefik HTTP entryPoint name [default: web]
+  --https-entrypoint <NAME>             Traefik HTTPS entryPoint name [default: websecure]
+  --acme-email <EMAIL>                  Let's Encrypt registration email [default: $ACME_EMAIL]
+  --acme-storage <DIR>                  Directory for ACME account & certificates [default: $ACME_STORAGE or /letsencrypt]
+  --acme-directory <URL>                ACME v2 directory URL [default: Let's Encrypt production]
+  --acme-staging                        Use Let's Encrypt staging directory URL
+  --acme-disable                        Disable built-in ACME client (use --static-cert/--static-key)
+  --acme-cf-api-token <TOKEN>           Cloudflare API token for DNS-01 wildcard certs [default: $CF_DNS_API_TOKEN]
+  --acme-dns-hook <PATH>                External DNS-01 hook executable (present/cleanup <fqdn> <value>)
+  --import-traefik-acme <PATH>          Import existing certs from Traefik acme.json [default: <acme-storage>/acme.json]
+  --static-cert <PATH>                  Optional static/wildcard TLS certificate PEM file
+  --static-key <PATH>                   Optional static/wildcard TLS private key PEM file
+  --verify-upstream-tls                 Verify upstream HTTPS certificates (default skips self-signed like Traefik)
+  --trust-ips <CIDR,...>                Extra trusted proxy CIDRs for Badger real-IP extraction
+  --disable-default-cf-ips              Disable Badger's built-in Cloudflare IP trust list
+  --disable-raw-resources               Disable dynamic L4 raw TCP/UDP proxy listeners
+  --l4-bind-ip <IP>                     Bind IP for dynamic L4 TCP/UDP listeners [default: 0.0.0.0]
+  --default-timeout <DURATION>          Default upstream timeout [default: 30m]
+  --connect-timeout <DURATION>          Upstream TCP connect timeout [default: 10s]
+  --max-body-bytes <SIZE>               Max request body size [default: 10g]
+  --idle-timeout <DURATION>             Keep-alive and WebSocket idle timeout [default: 5m]
+  --write-timeout <DURATION>            Slow-reader response write timeout [default: 5m]
+  --log-level <LEVEL>                   Log level (trace|debug|info|warn|error) [default: info]
+  --log-format <pretty|json>            Log format [default: json]
+  -h, --help                            Print help";
 
 #[cfg(feature = "k8s")]
 const KUBE_USAGE: &str = "\
@@ -77,6 +123,48 @@ enum Commands {
     },
     #[cfg(feature = "k8s")]
     Kube(Box<KubeCliArgs>),
+    #[cfg(feature = "pangolin")]
+    Pangolin(Box<PangolinCliArgs>),
+}
+
+#[cfg(feature = "pangolin")]
+#[derive(Debug, PartialEq, Eq)]
+struct PangolinCliArgs {
+    endpoint: String,
+    poll_interval: std::time::Duration,
+    config_token: Option<String>,
+    api_base_url: Option<String>,
+    dynamic_config: Option<PathBuf>,
+    dashboard_domain: Option<String>,
+    dashboard_next_url: String,
+    dashboard_api_url: String,
+    listen: String,
+    http_listen: Option<String>,
+    no_tls: bool,
+    admin_listen: Option<String>,
+    http_entrypoint: String,
+    https_entrypoint: String,
+    acme_email: String,
+    acme_storage: PathBuf,
+    acme_directory: String,
+    acme_disable: bool,
+    acme_cf_api_token: Option<String>,
+    acme_dns_hook: Option<PathBuf>,
+    import_traefik_acme: Option<PathBuf>,
+    static_cert: Option<PathBuf>,
+    static_key: Option<PathBuf>,
+    insecure_skip_verify: bool,
+    trust_ips: Vec<String>,
+    disable_default_cf_ips: bool,
+    allow_raw_resources: bool,
+    l4_bind_ip: std::net::IpAddr,
+    default_timeout: std::time::Duration,
+    connect_timeout: std::time::Duration,
+    max_body_bytes: usize,
+    idle_timeout: std::time::Duration,
+    write_timeout: std::time::Duration,
+    log_level: String,
+    log_format: String,
 }
 
 #[cfg(feature = "k8s")]
@@ -184,7 +272,7 @@ fn parse_config_flag(
     Ok(config)
 }
 
-#[cfg(feature = "k8s")]
+#[cfg(any(feature = "k8s", feature = "pangolin"))]
 fn parse_positive_kube_duration(flag: &str, raw: &str) -> Result<std::time::Duration, i32> {
     match axle::config::duration::parse_duration(raw) {
         Ok(d) if !d.is_zero() && d <= axle::config::duration::MAX_SAFE_DURATION => Ok(d),
@@ -506,6 +594,296 @@ fn parse_kube_flags(mut args: impl Iterator<Item = OsString>) -> Result<KubeCliA
     })
 }
 
+#[cfg(feature = "pangolin")]
+fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<PangolinCliArgs, i32> {
+    let mut endpoint = std::env::var("PANGOLIN_ENDPOINT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "http://pangolin:3001/api/v1/traefik-config".to_string());
+    let mut poll_interval = std::time::Duration::from_secs(5);
+    let mut config_token = std::env::var("TRAEFIK_CONFIG_TOKEN")
+        .ok()
+        .or_else(|| std::env::var("PANGOLIN_CONFIG_TOKEN").ok())
+        .filter(|s| !s.trim().is_empty());
+    let mut api_base_url = None;
+    let mut dynamic_config = None;
+    let mut dashboard_domain = std::env::var("PANGOLIN_DASHBOARD_DOMAIN")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let mut dashboard_next_url = "http://pangolin:3002".to_string();
+    let mut dashboard_api_url = "http://pangolin:3000".to_string();
+    let mut listen = "0.0.0.0:443".to_string();
+    let mut http_listen: Option<String> = Some("0.0.0.0:80".to_string());
+    let mut no_tls = false;
+    let mut admin_listen = None;
+    let mut http_entrypoint = "web".to_string();
+    let mut https_entrypoint = "websecure".to_string();
+    let mut acme_email = std::env::var("ACME_EMAIL").unwrap_or_default();
+    let mut acme_storage = PathBuf::from(
+        std::env::var("ACME_STORAGE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "/letsencrypt".to_string()),
+    );
+    let mut acme_directory = axle::acme::client::LETS_ENCRYPT_PRODUCTION.to_string();
+    let mut acme_disable = false;
+    let mut acme_cf_api_token = std::env::var("CF_DNS_API_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let mut acme_dns_hook = None;
+    let mut import_traefik_acme = None;
+    let mut static_cert = None;
+    let mut static_key = None;
+    let mut insecure_skip_verify = true;
+    let mut trust_ips = Vec::new();
+    let mut disable_default_cf_ips = false;
+    let mut allow_raw_resources = true;
+    let mut l4_bind_ip: std::net::IpAddr = "0.0.0.0".parse().unwrap();
+    let mut default_timeout = std::time::Duration::from_secs(30 * 60);
+    let mut connect_timeout = std::time::Duration::from_secs(10);
+    #[cfg(target_pointer_width = "64")]
+    let mut max_body_bytes: usize = 10 * 1024 * 1024 * 1024; // 10 GiB
+    #[cfg(not(target_pointer_width = "64"))]
+    let mut max_body_bytes: usize = 1024 * 1024 * 1024; // 1 GiB
+    let mut idle_timeout = std::time::Duration::from_secs(300);
+    let mut write_timeout = std::time::Duration::from_secs(300);
+    let mut log_level = "info".to_string();
+    let mut log_format = "json".to_string();
+
+    while let Some(arg) = args.next() {
+        if arg == "-h" || arg == "--help" {
+            println!("{PANGOLIN_USAGE}");
+            return Err(0);
+        }
+        if arg == "--no-tls" {
+            no_tls = true;
+            acme_disable = true;
+            http_listen = None;
+            continue;
+        }
+        if arg == "--acme-staging" {
+            acme_directory = axle::acme::client::LETS_ENCRYPT_STAGING.to_string();
+            continue;
+        }
+        if arg == "--acme-disable" {
+            acme_disable = true;
+            continue;
+        }
+        if arg == "--verify-upstream-tls" {
+            insecure_skip_verify = false;
+            continue;
+        }
+        if arg == "--disable-default-cf-ips" {
+            disable_default_cf_ips = true;
+            continue;
+        }
+        if arg == "--disable-raw-resources" {
+            allow_raw_resources = false;
+            continue;
+        }
+
+        let s = arg.to_string_lossy();
+        let (flag, inline_val) = match s.split_once('=') {
+            Some((k, v)) => (k, Some(v.to_string())),
+            None => (s.as_ref(), None),
+        };
+        let mut next_val = |name: &str| -> Result<String, i32> {
+            if let Some(v) = inline_val.clone() {
+                return Ok(v);
+            }
+            match args.next() {
+                Some(v) => Ok(v.to_string_lossy().into_owned()),
+                None => {
+                    eprintln!("error: a value is required for '{name}'");
+                    Err(2)
+                }
+            }
+        };
+
+        match flag {
+            "--endpoint" => endpoint = next_val("--endpoint")?,
+            "--poll-interval" => {
+                let v = next_val("--poll-interval")?;
+                poll_interval = parse_positive_kube_duration("--poll-interval", &v)?;
+            }
+            "--config-token" => config_token = Some(next_val("--config-token")?),
+            "--api-base-url" => api_base_url = Some(next_val("--api-base-url")?),
+            "--dynamic-config" => {
+                dynamic_config = Some(PathBuf::from(next_val("--dynamic-config")?))
+            }
+            "--dashboard-domain" => dashboard_domain = Some(next_val("--dashboard-domain")?),
+            "--dashboard-next-url" => dashboard_next_url = next_val("--dashboard-next-url")?,
+            "--dashboard-api-url" => dashboard_api_url = next_val("--dashboard-api-url")?,
+            "--listen" => listen = next_val("--listen")?,
+            "--http-listen" => {
+                let v = next_val("--http-listen")?;
+                http_listen = if v.is_empty() || v.eq_ignore_ascii_case("none") {
+                    None
+                } else {
+                    Some(v)
+                };
+            }
+            "--admin-listen" => admin_listen = Some(next_val("--admin-listen")?),
+            "--http-entrypoint" => http_entrypoint = next_val("--http-entrypoint")?,
+            "--https-entrypoint" => https_entrypoint = next_val("--https-entrypoint")?,
+            "--acme-email" => acme_email = next_val("--acme-email")?,
+            "--acme-storage" => acme_storage = PathBuf::from(next_val("--acme-storage")?),
+            "--acme-directory" => acme_directory = next_val("--acme-directory")?,
+            "--acme-cf-api-token" => acme_cf_api_token = Some(next_val("--acme-cf-api-token")?),
+            "--acme-dns-hook" => acme_dns_hook = Some(PathBuf::from(next_val("--acme-dns-hook")?)),
+            "--import-traefik-acme" => {
+                import_traefik_acme = Some(PathBuf::from(next_val("--import-traefik-acme")?))
+            }
+            "--static-cert" => static_cert = Some(PathBuf::from(next_val("--static-cert")?)),
+            "--static-key" => static_key = Some(PathBuf::from(next_val("--static-key")?)),
+            "--trust-ips" => {
+                let v = next_val("--trust-ips")?;
+                trust_ips.extend(
+                    v.split(',')
+                        .map(|x| x.trim().to_string())
+                        .filter(|x| !x.is_empty()),
+                );
+            }
+            "--l4-bind-ip" => {
+                let v = next_val("--l4-bind-ip")?;
+                l4_bind_ip = v.parse().map_err(|_| {
+                    eprintln!("error: invalid --l4-bind-ip '{v}'");
+                    2
+                })?;
+            }
+            "--default-timeout" => {
+                let v = next_val("--default-timeout")?;
+                default_timeout = parse_positive_kube_duration("--default-timeout", &v)?;
+            }
+            "--connect-timeout" => {
+                let v = next_val("--connect-timeout")?;
+                connect_timeout = parse_positive_kube_duration("--connect-timeout", &v)?;
+            }
+            "--max-body-bytes" => {
+                let v = next_val("--max-body-bytes")?;
+                let parsed = axle::config::size::parse_byte_size(&v).map_err(|msg| {
+                    eprintln!("error: invalid --max-body-bytes '{v}': {msg}");
+                    2
+                })?;
+                if parsed == 0 {
+                    eprintln!("error: --max-body-bytes must be greater than 0");
+                    return Err(2);
+                }
+                max_body_bytes = parsed;
+            }
+            "--idle-timeout" => {
+                let v = next_val("--idle-timeout")?;
+                idle_timeout = parse_positive_kube_duration("--idle-timeout", &v)?;
+            }
+            "--write-timeout" => {
+                let v = next_val("--write-timeout")?;
+                write_timeout = parse_positive_kube_duration("--write-timeout", &v)?;
+            }
+            "--log-level" => log_level = next_val("--log-level")?,
+            "--log-format" => log_format = next_val("--log-format")?,
+            other => {
+                eprintln!("error: unrecognized flag '{other}' for 'axle pangolin'");
+                return Err(2);
+            }
+        }
+    }
+
+    // Validate listener socket addresses and reject collisions (exempting ephemeral port 0)
+    let parsed_listen: std::net::SocketAddr = listen.parse().map_err(|_| {
+        eprintln!("error: invalid --listen address '{listen}'");
+        2
+    })?;
+    let parsed_http_listen: Option<std::net::SocketAddr> = match &http_listen {
+        Some(addr) => {
+            let sa: std::net::SocketAddr = addr.parse().map_err(|_| {
+                eprintln!("error: invalid --http-listen address '{addr}'");
+                2
+            })?;
+            if sa.port() != 0 && sa == parsed_listen {
+                eprintln!("error: --http-listen '{addr}' must not collide with --listen");
+                return Err(2);
+            }
+            Some(sa)
+        }
+        None => None,
+    };
+    if let Some(addr) = &admin_listen {
+        let sa: std::net::SocketAddr = addr.parse().map_err(|_| {
+            eprintln!("error: invalid --admin-listen address '{addr}'");
+            2
+        })?;
+        if sa.port() != 0 && (sa == parsed_listen || parsed_http_listen == Some(sa)) {
+            eprintln!(
+                "error: --admin-listen '{addr}' must not collide with --listen/--http-listen"
+            );
+            return Err(2);
+        }
+    }
+    if static_cert.is_some() != static_key.is_some() {
+        eprintln!("error: --static-cert and --static-key must be provided together");
+        return Err(2);
+    }
+    for cidr in &trust_ips {
+        let valid =
+            cidr.parse::<ipnet::IpNet>().is_ok() || cidr.parse::<std::net::IpAddr>().is_ok();
+        if !valid {
+            eprintln!("error: invalid IP/CIDR '{cidr}' in --trust-ips");
+            return Err(2);
+        }
+    }
+    if !matches!(
+        log_level.to_ascii_lowercase().as_str(),
+        "trace" | "debug" | "info" | "warn" | "error"
+    ) {
+        eprintln!(
+            "error: invalid --log-level '{log_level}' (expected trace, debug, info, warn, or error)"
+        );
+        return Err(2);
+    }
+    if !matches!(log_format.to_ascii_lowercase().as_str(), "json" | "pretty") {
+        eprintln!("error: invalid --log-format '{log_format}' (expected 'json' or 'pretty')");
+        return Err(2);
+    }
+
+    Ok(PangolinCliArgs {
+        endpoint,
+        poll_interval,
+        config_token,
+        api_base_url,
+        dynamic_config,
+        dashboard_domain,
+        dashboard_next_url,
+        dashboard_api_url,
+        listen,
+        http_listen,
+        no_tls,
+        admin_listen,
+        http_entrypoint,
+        https_entrypoint,
+        acme_email,
+        acme_storage,
+        acme_directory,
+        acme_disable,
+        acme_cf_api_token,
+        acme_dns_hook,
+        import_traefik_acme,
+        static_cert,
+        static_key,
+        insecure_skip_verify,
+        trust_ips,
+        disable_default_cf_ips,
+        allow_raw_resources,
+        l4_bind_ip,
+        default_timeout,
+        connect_timeout,
+        max_body_bytes,
+        idle_timeout,
+        write_timeout,
+        log_level,
+        log_format,
+    })
+}
+
 fn parse_cli_from(mut args: impl Iterator<Item = OsString>) -> Result<Commands, i32> {
     let Some(first) = args.next() else {
         eprintln!("{TOP_USAGE}");
@@ -538,6 +916,11 @@ fn parse_cli_from(mut args: impl Iterator<Item = OsString>) -> Result<Commands, 
                 println!("{KUBE_USAGE}");
                 return Err(0);
             }
+            #[cfg(feature = "pangolin")]
+            Some(sub) if sub == "pangolin" => {
+                println!("{PANGOLIN_USAGE}");
+                return Err(0);
+            }
             Some(other) => {
                 eprintln!(
                     "error: unrecognized subcommand '{}'\n\nFor more information, try '--help'.",
@@ -556,6 +939,10 @@ fn parse_cli_from(mut args: impl Iterator<Item = OsString>) -> Result<Commands, 
     #[cfg(feature = "k8s")]
     if first == "kube" {
         return parse_kube_flags(args).map(|k| Commands::Kube(Box::new(k)));
+    }
+    #[cfg(feature = "pangolin")]
+    if first == "pangolin" {
+        return parse_pangolin_flags(args).map(|p| Commands::Pangolin(Box::new(p)));
     }
     eprintln!(
         "error: unrecognized subcommand '{}'\n\nFor more information, try '--help'.",
@@ -837,6 +1224,102 @@ async fn main() -> ExitCode {
 
             ExitCode::SUCCESS
         }
+        #[cfg(feature = "pangolin")]
+        Commands::Pangolin(cli) => {
+            let log_cfg = axle::config::LoggingConfig {
+                level: cli.log_level,
+                format: if cli.log_format.eq_ignore_ascii_case("pretty") {
+                    axle::config::LogFormat::Pretty
+                } else {
+                    axle::config::LogFormat::Json
+                },
+            };
+            let tracing_cfg = axle::config::TracingConfig::default();
+            let telemetry_guard =
+                match init_logging_and_tracing(&log_cfg, &tracing_cfg, "axle-pangolin") {
+                    Ok(g) => g,
+                    Err(e) => {
+                        eprintln!("LOGGING ERROR: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+
+            let dns_provider = if let Some(tok) = cli.acme_cf_api_token {
+                Some(axle::acme::dns::Dns01Provider::Cloudflare { api_token: tok })
+            } else {
+                cli.acme_dns_hook
+                    .map(|cmd| axle::acme::dns::Dns01Provider::Hook { command: cmd })
+            };
+
+            let api_base_url = cli
+                .api_base_url
+                .unwrap_or_else(|| axle::pangolin::controller::derive_api_base_url(&cli.endpoint));
+
+            let server = axle::config::ServerConfig {
+                listen: cli.listen,
+                http_listen: if cli.no_tls { None } else { cli.http_listen },
+                admin_listen: cli.admin_listen,
+                timeout: cli.default_timeout,
+                connect_timeout: Some(cli.connect_timeout),
+                max_body_bytes: cli.max_body_bytes,
+                idle_timeout: cli.idle_timeout,
+                write_timeout: cli.write_timeout,
+                ..Default::default()
+            };
+
+            let ctrl_cfg = axle::pangolin::controller::PangolinControllerConfig {
+                endpoint: cli.endpoint,
+                poll_interval: cli.poll_interval,
+                config_token: cli.config_token,
+                api_base_url,
+                dynamic_config_path: cli.dynamic_config,
+                dashboard_domain: cli.dashboard_domain,
+                dashboard_next_url: cli.dashboard_next_url,
+                dashboard_api_url: cli.dashboard_api_url,
+                http_entrypoint: cli.http_entrypoint,
+                https_entrypoint: cli.https_entrypoint,
+                insecure_skip_verify: cli.insecure_skip_verify,
+                trust_ips: cli.trust_ips,
+                disable_default_cf_ips: cli.disable_default_cf_ips,
+                allow_raw_resources: cli.allow_raw_resources,
+                l4_bind_ip: cli.l4_bind_ip,
+                server,
+                tls_enabled: !cli.no_tls,
+                acme: axle::acme::manager::AcmeManagerConfig {
+                    enabled: !cli.no_tls && !cli.acme_disable,
+                    tls_enabled: !cli.no_tls,
+                    email: cli.acme_email,
+                    directory_url: cli.acme_directory,
+                    storage_dir: cli.acme_storage,
+                    dns_provider,
+                    static_cert_path: cli.static_cert,
+                    static_key_path: cli.static_key,
+                    import_traefik_acme: cli.import_traefik_acme,
+                },
+            };
+
+            info!(
+                endpoint = %ctrl_cfg.endpoint,
+                listen = %ctrl_cfg.server.listen,
+                http_listen = ?ctrl_cfg.server.http_listen,
+                tls = ctrl_cfg.tls_enabled,
+                acme = ctrl_cfg.acme.enabled,
+                raw_resources = ctrl_cfg.allow_raw_resources,
+                "starting Axle Pangolin DMZ edge proxy"
+            );
+
+            let res =
+                axle::pangolin::controller::run_pangolin_controller(ctrl_cfg, shutdown_signal())
+                    .await;
+            let _ = tokio::task::spawn_blocking(move || telemetry_guard.shutdown()).await;
+
+            if let Err(e) = res {
+                eprintln!("PANGOLIN CONTROLLER ERROR: {e}");
+                return ExitCode::FAILURE;
+            }
+
+            ExitCode::SUCCESS
+        }
     }
 }
 
@@ -1021,6 +1504,66 @@ mod tests {
             Err(2)
         );
         assert_eq!(parse_cli_from(os(&["help", "kube"])), Err(0));
+    }
+
+    #[cfg(feature = "pangolin")]
+    #[test]
+    fn cli_parses_and_validates_pangolin_flags() {
+        let parsed = parse_cli_from(os(&[
+            "pangolin",
+            "--endpoint=http://127.0.0.1:3001/api/v1/traefik-config",
+            "--listen=127.0.0.1:8443",
+            "--http-listen=127.0.0.1:8080",
+            "--admin-listen=127.0.0.1:9090",
+            "--trust-ips=10.0.0.0/8,192.168.1.1",
+            "--log-format=pretty",
+        ]))
+        .expect("valid pangolin CLI flags");
+        match parsed {
+            Commands::Pangolin(p) => {
+                assert_eq!(p.listen, "127.0.0.1:8443");
+                assert_eq!(p.http_listen.as_deref(), Some("127.0.0.1:8080"));
+                assert_eq!(p.admin_listen.as_deref(), Some("127.0.0.1:9090"));
+                assert_eq!(p.trust_ips, vec!["10.0.0.0/8", "192.168.1.1"]);
+                assert_eq!(p.log_format, "pretty");
+            }
+            other => panic!("expected Pangolin, got {other:?}"),
+        }
+
+        for bad in [
+            &["pangolin", "--listen=not-an-addr"][..],
+            &[
+                "pangolin",
+                "--listen=127.0.0.1:8080",
+                "--http-listen=127.0.0.1:8080",
+            ][..],
+            &[
+                "pangolin",
+                "--listen=127.0.0.1:8080",
+                "--admin-listen=127.0.0.1:8080",
+            ][..],
+            &["pangolin", "--static-cert=/tmp/a.crt"][..],
+            &["pangolin", "--static-key=/tmp/a.key"][..],
+            &["pangolin", "--trust-ips=bad-cidr"][..],
+            &["pangolin", "--max-body-bytes=0"][..],
+            &["pangolin", "--log-level=verbose"][..],
+            &["pangolin", "--log-format=text"][..],
+            &["pangolin", "--log-format=xml"][..],
+        ] {
+            assert_eq!(
+                parse_cli_from(os(bad)),
+                Err(2),
+                "expected failure for {bad:?}"
+            );
+        }
+        // Ephemeral port 0 listeners must not falsely collide
+        assert!(parse_cli_from(os(&[
+            "pangolin",
+            "--listen=127.0.0.1:0",
+            "--http-listen=127.0.0.1:0",
+            "--admin-listen=127.0.0.1:0",
+        ]))
+        .is_ok());
     }
 
     #[cfg(unix)]

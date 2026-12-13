@@ -1260,12 +1260,24 @@ impl RouterTable {
     }
 }
 
+/// Priority-ordered Traefik v3 dynamic route entry (used by `axle pangolin`).
+#[cfg(feature = "pangolin")]
+pub struct CompiledTraefikRoute {
+    pub name: String,
+    pub rule: crate::pangolin::rule::TraefikRule,
+    pub priority: i64,
+    pub listener_protocol: Option<ListenerProtocol>,
+    pub endpoint: Arc<CompiledEndpoint>,
+}
+
 /// Zero-allocation radix-tree router supporting host/subdomain routing with method + path partitioning,
 /// plus optional HTTP vs HTTPS listener protocol isolation (zero extra memory when unused).
 pub struct Router {
     http: RouterTable,
     https: Option<RouterTable>,
     default_backend: Option<Arc<CompiledEndpoint>>,
+    #[cfg(feature = "pangolin")]
+    traefik_routes: Vec<CompiledTraefikRoute>,
 }
 
 pub struct RouteMatch<'a> {
@@ -1291,6 +1303,8 @@ impl Router {
                 http,
                 https: None,
                 default_backend,
+                #[cfg(feature = "pangolin")]
+                traefik_routes: Vec::new(),
             });
         }
 
@@ -1308,7 +1322,65 @@ impl Router {
             http,
             https: Some(https),
             default_backend,
+            #[cfg(feature = "pangolin")]
+            traefik_routes: Vec::new(),
         })
+    }
+
+    /// Build a router backed by priority-sorted Traefik v3 rules (used by `axle pangolin`).
+    #[cfg(feature = "pangolin")]
+    pub fn build_traefik(mut routes: Vec<CompiledTraefikRoute>) -> Self {
+        routes.sort_by(|a, b| {
+            b.priority
+                .cmp(&a.priority)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        Self {
+            http: RouterTable::build(std::iter::empty()).expect("empty RouterTable must build"),
+            https: None,
+            default_backend: None,
+            traefik_routes: routes,
+        }
+    }
+
+    /// Returns true when this router uses Traefik v3 dynamic rule evaluation.
+    #[cfg(feature = "pangolin")]
+    #[inline]
+    pub fn has_traefik_routes(&self) -> bool {
+        !self.traefik_routes.is_empty()
+    }
+
+    /// Match an incoming request against Traefik v3 dynamic rules (honoring priority, listener
+    /// protocol, Host/HostRegexp, Path/PathPrefix/PathRegexp, ClientIP, Headers, Method, Query).
+    #[cfg(feature = "pangolin")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_traefik_route<'a>(
+        &'a self,
+        is_tls: bool,
+        host: Option<&str>,
+        method: &Method,
+        path: &'a str,
+        headers: &HeaderMap,
+        query: Option<&str>,
+        client_ip: std::net::IpAddr,
+    ) -> Option<RouteMatch<'a>> {
+        for r in &self.traefik_routes {
+            match r.listener_protocol {
+                Some(ListenerProtocol::Https) if !is_tls => continue,
+                Some(ListenerProtocol::Http) if is_tls => continue,
+                _ => {}
+            }
+            if r.rule
+                .matches(host, method, path, headers, query, client_ip)
+            {
+                return Some(RouteMatch {
+                    endpoint: &r.endpoint,
+                    params: SmallVec::new(),
+                    head_fallback_to_get: false,
+                });
+            }
+        }
+        None
     }
 
     #[inline]
@@ -1323,6 +1395,10 @@ impl Router {
     /// Returns `true` when at least one route has host/subdomain scoping configured.
     #[inline]
     pub fn has_host_routes(&self) -> bool {
+        #[cfg(feature = "pangolin")]
+        if !self.traefik_routes.is_empty() {
+            return true;
+        }
         self.http.has_host_routes || self.https.as_ref().is_some_and(|t| t.has_host_routes)
     }
 
@@ -1339,6 +1415,13 @@ impl Router {
 
     /// Returns `true` when `raw_host` matches any configured exact or wildcard host tier.
     pub fn host_is_configured(&self, raw_host: &str) -> bool {
+        #[cfg(feature = "pangolin")]
+        if !self.traefik_routes.is_empty() {
+            return self
+                .traefik_routes
+                .iter()
+                .any(|r| r.rule.matches_host_only(raw_host));
+        }
         self.http.host_is_configured(raw_host)
             || self
                 .https

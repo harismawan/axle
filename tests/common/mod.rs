@@ -2,7 +2,7 @@
 
 use arc_swap::ArcSwap;
 use axle::config::GatewayConfig;
-use axle::proxy::GatewayState;
+use axle::proxy::l7::GatewayState;
 use axle::server::serve_with_listener;
 use bytes::Bytes;
 use http::{Request, Response};

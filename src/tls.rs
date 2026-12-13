@@ -367,6 +367,260 @@ pub fn build_tls_acceptor_with_resolver(
     Ok(TlsAcceptor::from(Arc::new(server_cfg)))
 }
 
+/// Fail-closed client certificate verifier used when a `RequireAndVerifyClientCert` mTLS host
+/// has an unreadable or invalid CA bundle: rejects every handshake for that host while keeping
+/// all other valid mTLS hosts operational.
+#[cfg(feature = "pangolin")]
+#[derive(Debug)]
+struct RejectAllClientCertVerifier;
+
+#[cfg(feature = "pangolin")]
+impl rustls::server::danger::ClientCertVerifier for RejectAllClientCertVerifier {
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        Err(rustls::Error::General(
+            "mTLS CA bundle for this host is invalid; failing closed".to_string(),
+        ))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General(
+            "mTLS CA bundle for this host is invalid; failing closed".to_string(),
+        ))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General(
+            "mTLS CA bundle for this host is invalid; failing closed".to_string(),
+        ))
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        #[allow(deprecated)]
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Per-SNI-host TLS `ServerConfig` selector for dynamic per-resource mTLS (Pangolin `tls.options`).
+/// Policy hash sentinel for `default_config` (no per-host mTLS verification).
+#[cfg(feature = "pangolin")]
+pub const DEFAULT_MTLS_POLICY_HASH: u64 = 0;
+
+/// Policy hash sentinel for `RejectAllClientCertVerifier` (fail-closed broken/missing CA).
+#[cfg(feature = "pangolin")]
+const REJECT_ALL_MTLS_POLICY_HASH: u64 = 1;
+
+#[cfg(feature = "pangolin")]
+fn compute_mtls_policy_hash(cert_ders: &[Vec<u8>], require_cert: bool) -> u64 {
+    use sha2::{Digest, Sha256};
+
+    let mut sorted: Vec<&[u8]> = cert_ders.iter().map(Vec::as_slice).collect();
+    sorted.sort_unstable();
+    let mut hasher = Sha256::new();
+    hasher.update([u8::from(require_cert)]);
+    for der in sorted {
+        hasher.update((der.len() as u64).to_be_bytes());
+        hasher.update(der);
+    }
+    let digest = hasher.finalize();
+    let h = u64::from_be_bytes(digest[..8].try_into().unwrap());
+    // Reserve 0 (default/no-mTLS) and 1 (reject-all) so valid CA policies never collide.
+    if h <= 1 {
+        h + 2
+    } else {
+        h
+    }
+}
+
+/// Per-SNI TLS configuration table supporting Pangolin per-resource mTLS (`tls.options`).
+///
+/// Hosts listed in `exact_mtls` / `wildcard_mtls` negotiate client certificates against their
+/// resource-specific CA bundle; all other hosts fall back to `default_config` (no client auth).
+/// Each entry also stores a deterministic `u64` policy fingerprint so persistent keep-alive / H2
+/// connections are forced to re-handshake (`421`) if a host's mTLS CA or policy changes live,
+/// while surviving unrelated ACME server-certificate renewals.
+#[cfg(feature = "pangolin")]
+pub struct PerHostTlsConfig {
+    default_config: Arc<rustls::ServerConfig>,
+    exact_mtls: HashMap<String, (Arc<rustls::ServerConfig>, u64)>,
+    wildcard_mtls: HashMap<String, (Arc<rustls::ServerConfig>, u64)>,
+}
+
+#[cfg(feature = "pangolin")]
+impl PerHostTlsConfig {
+    /// Build a per-host mTLS config map sharing the same `SniCertResolver`, isolating errors per
+    /// host so a single broken CA bundle fails closed for that host without disabling mTLS on
+    /// other healthy hosts.
+    pub fn build_fail_closed(
+        resolver: Arc<SniCertResolver>,
+        host_mtls: &[(String, Vec<String>, bool)],
+    ) -> Self {
+        ensure_crypto_provider();
+
+        let resolver_dyn: Arc<dyn ResolvesServerCert> = resolver;
+        let mut default_cfg = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::clone(&resolver_dyn));
+        default_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let default_config = Arc::new(default_cfg);
+
+        let mut exact_mtls = HashMap::new();
+        let mut wildcard_mtls = HashMap::new();
+
+        for (host_pat, ca_entries, require_cert) in host_mtls {
+            let norm = host_pat.trim().trim_end_matches('.').to_ascii_lowercase();
+            if norm.is_empty() {
+                continue;
+            }
+
+            let verifier_res: Result<
+                (Arc<dyn rustls::server::danger::ClientCertVerifier>, u64),
+                String,
+            > = (|| {
+                let mut root_store = rustls::RootCertStore::empty();
+                let mut cert_ders = Vec::new();
+                for entry in ca_entries {
+                    let pem_bytes = if entry.contains("-----BEGIN ") {
+                        entry.as_bytes().to_vec()
+                    } else {
+                        std::fs::read(entry)
+                            .map_err(|e| format!("failed to read mTLS CA file '{entry}': {e}"))?
+                    };
+                    for cert_res in CertificateDer::pem_slice_iter(&pem_bytes) {
+                        let cert = cert_res.map_err(|e| format!("invalid PEM in mTLS CA: {e}"))?;
+                        cert_ders.push(cert.as_ref().to_vec());
+                        root_store
+                            .add(cert)
+                            .map_err(|e| format!("invalid mTLS CA cert: {e}"))?;
+                    }
+                }
+                if cert_ders.is_empty() {
+                    return Err("no CA certificates loaded".to_string());
+                }
+                let policy_hash = compute_mtls_policy_hash(&cert_ders, *require_cert);
+                let mut vb = rustls::server::WebPkiClientVerifier::builder(Arc::new(root_store));
+                if !require_cert {
+                    vb = vb.allow_unauthenticated();
+                }
+                let verifier = vb
+                    .build()
+                    .map_err(|e| format!("failed to build WebPkiClientVerifier: {e}"))?;
+                Ok((verifier, policy_hash))
+            })();
+
+            let (verifier, policy_hash): (
+                Arc<dyn rustls::server::danger::ClientCertVerifier>,
+                u64,
+            ) = match verifier_res {
+                Ok(pair) => pair,
+                Err(e) => {
+                    tracing::warn!(
+                        host = %host_pat,
+                        require = *require_cert,
+                        error = %e,
+                        "mTLS CA bundle invalid for host; installing fail-closed verifier"
+                    );
+                    if *require_cert {
+                        (
+                            Arc::new(RejectAllClientCertVerifier),
+                            REJECT_ALL_MTLS_POLICY_HASH,
+                        )
+                    } else {
+                        continue;
+                    }
+                }
+            };
+
+            let mut host_cfg = rustls::ServerConfig::builder()
+                .with_client_cert_verifier(verifier)
+                .with_cert_resolver(Arc::clone(&resolver_dyn));
+            host_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+            let arc_cfg = Arc::new(host_cfg);
+
+            if let Some(suffix) = norm.strip_prefix("*.") {
+                wildcard_mtls.insert(suffix.to_string(), (arc_cfg, policy_hash));
+            } else {
+                exact_mtls.insert(norm, (arc_cfg, policy_hash));
+            }
+        }
+
+        Self {
+            default_config,
+            exact_mtls,
+            wildcard_mtls,
+        }
+    }
+
+    pub fn resolve_server_config_with_policy(
+        &self,
+        sni_or_host: Option<&str>,
+    ) -> (Arc<rustls::ServerConfig>, u64) {
+        if let Some(raw) = sni_or_host {
+            // Strip optional `:port` (when called with HTTP Host header) before trailing FQDN dot.
+            let stripped = if raw.starts_with('[') {
+                raw.find(']').map(|i| &raw[..=i]).unwrap_or(raw)
+            } else {
+                raw.rsplit_once(':').map(|(h, _)| h).unwrap_or(raw)
+            };
+            let lower = stripped.trim().trim_end_matches('.').to_ascii_lowercase();
+            if let Some((cfg, policy)) = self.exact_mtls.get(&lower) {
+                return (Arc::clone(cfg), *policy);
+            }
+            if !self.wildcard_mtls.is_empty() {
+                if let Some(dot) = lower.find('.') {
+                    if dot > 0 {
+                        let suffix = &lower[dot + 1..];
+                        if let Some((cfg, policy)) = self.wildcard_mtls.get(suffix) {
+                            return (Arc::clone(cfg), *policy);
+                        }
+                    }
+                }
+            }
+        }
+        (Arc::clone(&self.default_config), DEFAULT_MTLS_POLICY_HASH)
+    }
+
+    pub fn resolve_server_config(&self, sni_or_host: Option<&str>) -> Arc<rustls::ServerConfig> {
+        self.resolve_server_config_with_policy(sni_or_host).0
+    }
+
+    pub fn policy_hash_for_host(&self, sni_or_host: Option<&str>) -> u64 {
+        self.resolve_server_config_with_policy(sni_or_host).1
+    }
+
+    /// Returns `true` if `negotiated_sni` and HTTP `req_host` resolve to the exact same TLS
+    /// `ServerConfig` (prevents SNI/Host domain-fronting and cross-tenant mTLS CA bypasses).
+    pub fn configs_match(&self, negotiated_sni: Option<&str>, req_host: Option<&str>) -> bool {
+        let a = self.resolve_server_config(negotiated_sni);
+        let b = self.resolve_server_config(req_host);
+        Arc::ptr_eq(&a, &b)
+    }
+
+    pub fn has_mtls_hosts(&self) -> bool {
+        !self.exact_mtls.is_empty() || !self.wildcard_mtls.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

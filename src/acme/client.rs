@@ -1,0 +1,530 @@
+//! Pure-Rust RFC 8555 ACME v2 client supporting HTTP-01 and DNS-01 challenges
+//! over Axle's existing `hyper` + `rustls` `UpstreamClient`.
+
+use crate::acme::challenge::AcmeChallengeStore;
+use crate::acme::crypto::P256Key;
+use crate::acme::dns::Dns01Provider;
+use crate::proxy::l7::aggregate::read_limited_body;
+use crate::proxy::l7::client::{UpstreamBody, UpstreamClient};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL;
+use base64::Engine as _;
+use bytes::Bytes;
+use http::header::{HeaderMap, HeaderValue, CONTENT_TYPE, LOCATION, USER_AGENT};
+use http::{Method, Request, StatusCode};
+use parking_lot::Mutex;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::time::Duration;
+use tracing::{debug, info};
+
+pub const LETS_ENCRYPT_PRODUCTION: &str = "https://acme-v02.api.letsencrypt.org/directory";
+pub const LETS_ENCRYPT_STAGING: &str = "https://acme-staging-v02.api.letsencrypt.org/directory";
+
+const ACME_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_ACME_BODY_BYTES: usize = 2 * 1024 * 1024;
+const AUTHZ_POLL_ATTEMPTS: usize = 30;
+const AUTHZ_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const DNS_PROPAGATION_WAIT: Duration = Duration::from_secs(12);
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AcmeDirectory {
+    #[serde(rename = "newNonce")]
+    pub new_nonce: String,
+    #[serde(rename = "newAccount")]
+    pub new_account: String,
+    #[serde(rename = "newOrder")]
+    pub new_order: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct OrderResponse {
+    status: String,
+    #[serde(default)]
+    authorizations: Vec<String>,
+    #[serde(default)]
+    finalize: String,
+    #[serde(default)]
+    certificate: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthzResponse {
+    status: String,
+    identifier: Identifier,
+    #[serde(default)]
+    wildcard: bool,
+    #[serde(default)]
+    challenges: Vec<Challenge>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Identifier {
+    value: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Challenge {
+    #[serde(rename = "type")]
+    challenge_type: String,
+    url: String,
+    token: String,
+    #[serde(default)]
+    status: String,
+}
+
+struct AcmeHttpResp {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Bytes,
+}
+
+pub struct AcmeClient {
+    http: UpstreamClient,
+    directory_url: String,
+    directory: AcmeDirectory,
+    account_key: P256Key,
+    account_kid: String,
+    cached_nonce: Mutex<Option<String>>,
+}
+
+impl AcmeClient {
+    /// Initialize an ACME v2 client, fetch the directory, and register or reuse the account `kid`.
+    pub async fn init(
+        http: UpstreamClient,
+        directory_url: &str,
+        email: &str,
+        account_key: P256Key,
+        existing_kid: Option<String>,
+    ) -> Result<Self, String> {
+        let dir_resp = raw_get(&http, directory_url).await?;
+        if !dir_resp.status.is_success() {
+            return Err(format!(
+                "ACME directory '{directory_url}' returned HTTP {}",
+                dir_resp.status
+            ));
+        }
+        let directory: AcmeDirectory = serde_json::from_slice(&dir_resp.body)
+            .map_err(|e| format!("failed to parse ACME directory JSON: {e}"))?;
+
+        let mut client = Self {
+            http,
+            directory_url: directory_url.to_string(),
+            directory,
+            account_key,
+            account_kid: existing_kid.unwrap_or_default(),
+            cached_nonce: Mutex::new(None),
+        };
+
+        if client.account_kid.is_empty() {
+            let contact = if email.trim().is_empty() {
+                vec![]
+            } else {
+                vec![format!("mailto:{}", email.trim())]
+            };
+            let payload = serde_json::json!({
+                "termsOfServiceAgreed": true,
+                "contact": contact,
+            });
+            let url = client.directory.new_account.clone();
+            let resp = client.jws_post(&url, Some(&payload), true).await?;
+            if !resp.status.is_success() {
+                return Err(format!(
+                    "ACME newAccount failed ({}): {}",
+                    resp.status,
+                    String::from_utf8_lossy(&resp.body)
+                ));
+            }
+            let kid = resp
+                .headers
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(String::from)
+                .ok_or_else(|| "ACME newAccount response missing Location header".to_string())?;
+            client.account_kid = kid;
+            info!(
+                directory = %client.directory_url,
+                kid = %client.account_kid,
+                "registered ACME v2 account"
+            );
+        }
+
+        Ok(client)
+    }
+
+    pub fn account_kid(&self) -> &str {
+        &self.account_kid
+    }
+
+    pub fn account_thumbprint(&self) -> String {
+        self.account_key.jwk_thumbprint()
+    }
+
+    pub fn directory_url(&self) -> &str {
+        &self.directory_url
+    }
+
+    /// Issue a certificate covering `domains` (e.g. `["app.example.com"]` or
+    /// `["*.example.com", "example.com"]`) returning `(cert_chain_pem, leaf_key_pem)`.
+    pub async fn issue_certificate(
+        &self,
+        domains: &[String],
+        challenge_store: &AcmeChallengeStore,
+        dns_provider: Option<&Dns01Provider>,
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
+        if domains.is_empty() {
+            return Err("cannot issue ACME certificate for empty domain list".to_string());
+        }
+
+        let identifiers: Vec<serde_json::Value> = domains
+            .iter()
+            .map(|d| serde_json::json!({ "type": "dns", "value": d }))
+            .collect();
+        let order_payload = serde_json::json!({ "identifiers": identifiers });
+        let order_resp = self
+            .jws_post(&self.directory.new_order, Some(&order_payload), false)
+            .await?;
+        if !order_resp.status.is_success() {
+            return Err(format!(
+                "ACME newOrder failed ({}): {}",
+                order_resp.status,
+                String::from_utf8_lossy(&order_resp.body)
+            ));
+        }
+        let order_url = order_resp
+            .headers
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(String::from)
+            .ok_or_else(|| "ACME newOrder response missing Location header".to_string())?;
+        let mut order: OrderResponse = serde_json::from_slice(&order_resp.body)
+            .map_err(|e| format!("failed to parse ACME newOrder JSON: {e}"))?;
+
+        let thumbprint = self.account_key.jwk_thumbprint();
+
+        // Fulfill each authorization challenge
+        for authz_url in &order.authorizations {
+            let authz_resp = self.jws_post(authz_url, None, false).await?;
+            if !authz_resp.status.is_success() {
+                return Err(format!(
+                    "ACME authz fetch failed ({}): {}",
+                    authz_resp.status,
+                    String::from_utf8_lossy(&authz_resp.body)
+                ));
+            }
+            let authz: AuthzResponse = serde_json::from_slice(&authz_resp.body)
+                .map_err(|e| format!("failed to parse ACME authz JSON: {e}"))?;
+            if authz.status == "valid" {
+                continue;
+            }
+
+            let is_wildcard = authz.wildcard
+                || domains.iter().any(|d| {
+                    d.starts_with("*.")
+                        && d.trim_start_matches("*.")
+                            .eq_ignore_ascii_case(&authz.identifier.value)
+                });
+
+            // Prefer DNS-01 whenever the authorization is a wildcard OR a DNS-01 provider
+            // is explicitly configured (supporting port-80-blocked environments).
+            let prefer_dns = is_wildcard || dns_provider.is_some();
+
+            if prefer_dns {
+                let dns = dns_provider.ok_or_else(|| {
+                    format!(
+                        "domain '{}' requires DNS-01 challenge (wildcard), but no DNS-01 provider is configured (set --acme-cf-api-token / CF_DNS_API_TOKEN or --acme-dns-hook)",
+                        authz.identifier.value
+                    )
+                })?;
+                let chal = authz
+                    .challenges
+                    .iter()
+                    .find(|c| c.challenge_type == "dns-01")
+                    .ok_or_else(|| {
+                        format!(
+                            "ACME server offered no dns-01 challenge for '{}'",
+                            authz.identifier.value
+                        )
+                    })?;
+                let key_auth = format!("{}.{thumbprint}", chal.token);
+                let txt_value = BASE64_URL.encode(Sha256::digest(key_auth.as_bytes()));
+                let handle = dns
+                    .present(&self.http, &authz.identifier.value, &txt_value)
+                    .await?;
+
+                tokio::time::sleep(DNS_PROPAGATION_WAIT).await;
+                let res = self.trigger_and_poll_authz(&chal.url, authz_url).await;
+                dns.cleanup(&self.http, handle).await;
+                res?;
+            } else {
+                let chal = authz
+                    .challenges
+                    .iter()
+                    .find(|c| c.challenge_type == "http-01")
+                    .ok_or_else(|| {
+                        format!(
+                            "ACME server offered no http-01 challenge for '{}'",
+                            authz.identifier.value
+                        )
+                    })?;
+                let key_auth = format!("{}.{thumbprint}", chal.token);
+                challenge_store.insert(chal.token.clone(), key_auth);
+                let res = self.trigger_and_poll_authz(&chal.url, authz_url).await;
+                challenge_store.remove(&chal.token);
+                res?;
+            }
+        }
+
+        // Generate fresh leaf ECDSA P-256 key & CSR
+        let leaf_key = P256Key::generate()?;
+        let csr_der = leaf_key.build_csr_der(domains)?;
+        let finalize_payload = serde_json::json!({
+            "csr": BASE64_URL.encode(&csr_der),
+        });
+        let fin_resp = self
+            .jws_post(&order.finalize, Some(&finalize_payload), false)
+            .await?;
+        if !fin_resp.status.is_success() {
+            return Err(format!(
+                "ACME finalize failed ({}): {}",
+                fin_resp.status,
+                String::from_utf8_lossy(&fin_resp.body)
+            ));
+        }
+
+        // Poll order until status == "valid" and certificate URL is present
+        for _ in 0..AUTHZ_POLL_ATTEMPTS {
+            let poll_resp = self.jws_post(&order_url, None, false).await?;
+            if poll_resp.status.is_success() {
+                if let Ok(o) = serde_json::from_slice::<OrderResponse>(&poll_resp.body) {
+                    order = o;
+                    if order.status == "valid" && order.certificate.is_some() {
+                        break;
+                    }
+                    if order.status == "invalid" {
+                        return Err(format!(
+                            "ACME order became invalid for {:?}: {}",
+                            domains,
+                            String::from_utf8_lossy(&poll_resp.body)
+                        ));
+                    }
+                }
+            }
+            tokio::time::sleep(AUTHZ_POLL_INTERVAL).await;
+        }
+
+        let cert_url = order
+            .certificate
+            .ok_or_else(|| format!("ACME order did not yield certificate URL for {domains:?}"))?;
+        let cert_resp = self.jws_post(&cert_url, None, false).await?;
+        if !cert_resp.status.is_success() {
+            return Err(format!(
+                "ACME certificate download failed ({}): {}",
+                cert_resp.status,
+                String::from_utf8_lossy(&cert_resp.body)
+            ));
+        }
+
+        info!(domains = ?domains, "issued ACME v2 TLS certificate");
+        Ok((
+            cert_resp.body.to_vec(),
+            leaf_key.to_pkcs8_pem().into_bytes(),
+        ))
+    }
+
+    async fn trigger_and_poll_authz(
+        &self,
+        challenge_url: &str,
+        authz_url: &str,
+    ) -> Result<(), String> {
+        let empty_obj = serde_json::json!({});
+        let trig = self
+            .jws_post(challenge_url, Some(&empty_obj), false)
+            .await?;
+        if !trig.status.is_success() {
+            return Err(format!(
+                "ACME challenge trigger failed ({}): {}",
+                trig.status,
+                String::from_utf8_lossy(&trig.body)
+            ));
+        }
+
+        for _ in 0..AUTHZ_POLL_ATTEMPTS {
+            tokio::time::sleep(AUTHZ_POLL_INTERVAL).await;
+            let resp = self.jws_post(authz_url, None, false).await?;
+            if !resp.status.is_success() {
+                continue;
+            }
+            let authz: AuthzResponse = serde_json::from_slice(&resp.body)
+                .map_err(|e| format!("failed to parse polled ACME authz JSON: {e}"))?;
+            debug!(
+                domain = %authz.identifier.value,
+                status = %authz.status,
+                "polled ACME authorization"
+            );
+            match authz.status.as_str() {
+                "valid" => return Ok(()),
+                "invalid" | "deactivated" | "expired" | "revoked" => {
+                    let details = authz
+                        .challenges
+                        .iter()
+                        .map(|c| format!("{}:{}", c.challenge_type, c.status))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(format!(
+                        "ACME authorization failed for '{}' (status={}, challenges=[{}]): {}",
+                        authz.identifier.value,
+                        authz.status,
+                        details,
+                        String::from_utf8_lossy(&resp.body)
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Err("ACME authorization polling timed out".to_string())
+    }
+
+    async fn take_or_fetch_nonce(&self) -> Result<String, String> {
+        if let Some(n) = self.cached_nonce.lock().take() {
+            return Ok(n);
+        }
+        let req = Request::builder()
+            .method(Method::HEAD)
+            .uri(&self.directory.new_nonce)
+            .header(USER_AGENT, HeaderValue::from_static("axle-acme/1.0"))
+            .body(UpstreamBody::empty())
+            .map_err(|e| format!("failed to build ACME newNonce request: {e}"))?;
+        let resp = tokio::time::timeout(ACME_HTTP_TIMEOUT, self.http.request(req))
+            .await
+            .map_err(|_| "ACME newNonce timed out".to_string())?
+            .map_err(|e| format!("ACME newNonce transport error: {e}"))?;
+        resp.headers()
+            .get("replay-nonce")
+            .and_then(|v| v.to_str().ok())
+            .map(String::from)
+            .ok_or_else(|| "ACME newNonce response missing Replay-Nonce header".to_string())
+    }
+
+    fn save_nonce(&self, headers: &HeaderMap) {
+        if let Some(n) = headers.get("replay-nonce").and_then(|v| v.to_str().ok()) {
+            *self.cached_nonce.lock() = Some(n.to_string());
+        }
+    }
+
+    async fn jws_post(
+        &self,
+        url: &str,
+        payload: Option<&serde_json::Value>,
+        use_jwk: bool,
+    ) -> Result<AcmeHttpResp, String> {
+        for attempt in 0..2 {
+            let nonce = self.take_or_fetch_nonce().await?;
+            let protected_json = if use_jwk {
+                serde_json::json!({
+                    "alg": "ES256",
+                    "jwk": self.account_key.jwk_json(),
+                    "nonce": nonce,
+                    "url": url,
+                })
+            } else {
+                serde_json::json!({
+                    "alg": "ES256",
+                    "kid": self.account_kid,
+                    "nonce": nonce,
+                    "url": url,
+                })
+            };
+            let protected_b64 = BASE64_URL.encode(
+                serde_json::to_vec(&protected_json)
+                    .map_err(|e| format!("failed to serialize JWS protected header: {e}"))?,
+            );
+            let payload_b64 = match payload {
+                Some(p) => BASE64_URL.encode(
+                    serde_json::to_vec(p)
+                        .map_err(|e| format!("failed to serialize JWS payload: {e}"))?,
+                ),
+                None => String::new(), // POST-as-GET per RFC 8555 §6.3
+            };
+            let signing_input = format!("{protected_b64}.{payload_b64}");
+            let sig = self.account_key.sign_es256(signing_input.as_bytes())?;
+            let sig_b64 = BASE64_URL.encode(sig);
+
+            let jws_body = serde_json::json!({
+                "protected": protected_b64,
+                "payload": payload_b64,
+                "signature": sig_b64,
+            });
+            let body_bytes = serde_json::to_vec(&jws_body).unwrap();
+
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(url)
+                .header(
+                    CONTENT_TYPE,
+                    HeaderValue::from_static("application/jose+json"),
+                )
+                .header(USER_AGENT, HeaderValue::from_static("axle-acme/1.0"))
+                .body(UpstreamBody::full(Bytes::from(body_bytes)))
+                .map_err(|e| format!("failed to build ACME POST request: {e}"))?;
+
+            let deadline = tokio::time::Instant::now() + ACME_HTTP_TIMEOUT;
+            let resp = tokio::time::timeout_at(deadline, self.http.request(req))
+                .await
+                .map_err(|_| format!("ACME POST '{url}' timed out"))?
+                .map_err(|e| format!("ACME POST '{url}' transport error: {e}"))?;
+            let status = resp.status();
+            let headers = resp.headers().clone();
+            self.save_nonce(&headers);
+            let body = tokio::time::timeout_at(
+                deadline,
+                read_limited_body(resp.into_body(), MAX_ACME_BODY_BYTES),
+            )
+            .await
+            .map_err(|_| format!("ACME POST '{url}' body read timed out"))?
+            .map_err(|e| format!("ACME response body error: {e:?}"))?;
+
+            // RFC 8555 §6.5: retry once on badNonce using the fresh Replay-Nonce header.
+            if attempt == 0
+                && status == StatusCode::BAD_REQUEST
+                && String::from_utf8_lossy(&body).contains("badNonce")
+            {
+                debug!(url = %url, "ACME server returned badNonce; retrying with fresh nonce");
+                continue;
+            }
+            return Ok(AcmeHttpResp {
+                status,
+                headers,
+                body,
+            });
+        }
+        unreachable!()
+    }
+}
+
+async fn raw_get(http: &UpstreamClient, url: &str) -> Result<AcmeHttpResp, String> {
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(url)
+        .header(USER_AGENT, HeaderValue::from_static("axle-acme/1.0"))
+        .body(UpstreamBody::empty())
+        .map_err(|e| format!("failed to build GET '{url}': {e}"))?;
+    let deadline = tokio::time::Instant::now() + ACME_HTTP_TIMEOUT;
+    let resp = tokio::time::timeout_at(deadline, http.request(req))
+        .await
+        .map_err(|_| format!("ACME GET '{url}' timed out"))?
+        .map_err(|e| format!("ACME GET '{url}' transport error: {e}"))?;
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let body = tokio::time::timeout_at(
+        deadline,
+        read_limited_body(resp.into_body(), MAX_ACME_BODY_BYTES),
+    )
+    .await
+    .map_err(|_| format!("ACME GET '{url}' body read timed out"))?
+    .map_err(|e| format!("ACME GET body error: {e:?}"))?;
+    Ok(AcmeHttpResp {
+        status,
+        headers,
+        body,
+    })
+}

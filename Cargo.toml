@@ -7,9 +7,11 @@ publish = false
 description = "High-performance stateless YAML-configured API Gateway"
 
 [features]
-default = ["k8s"]
+default = ["k8s", "pangolin"]
 # Zero-dependency pure-Rust Kubernetes Ingress & Gateway API control plane (`axle kube`)
 k8s = []
+# Zero-dependency pure-Rust Pangolin DMZ Traefik replacement (`axle pangolin`)
+pangolin = []
 
 [dependencies]
 # Async runtime & HTTP stack (direct hyper 1.x for minimal overhead)

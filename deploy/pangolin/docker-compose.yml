@@ -1,0 +1,53 @@
+# Drop-in replacement for the `traefik` service in Pangolin's docker-compose.yml.
+#
+# Replace only the `traefik:` service block in your existing Pangolin stack with
+# the `axle:` service below — Pangolin, Gerbil, Newt, PostgreSQL, and Redis stay
+# 100% unchanged, and existing `./config/traefik/dynamic_config.yml` and
+# `./config/letsencrypt/acme.json` work out of the box.
+
+services:
+  axle:
+    image: ghcr.io/harismawan/axle:latest
+    container_name: axle
+    restart: unless-stopped
+    # Shares the WireGuard network namespace with Gerbil (ports 80/443 and any raw
+    # TCP/UDP resource ports are published on the `gerbil` service, identical to Traefik).
+    network_mode: service:gerbil
+    # Default drop-in: matches Traefik's UID 0 so Axle can immediately bind ports 80/443
+    # and read existing 0600 root:root `./config/letsencrypt/acme.json` on first migration.
+    # To run as non-root (UID 65532, distroless default): remove `user: "0:0"`, add
+    # `sysctls: ["net.ipv4.ip_unprivileged_port_start=0"]` to the `gerbil` service, and run
+    # `chown -R 65532:65532 ./config/letsencrypt`.
+    user: "0:0"
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      pangolin:
+        condition: service_healthy
+    environment:
+      # Optional: if your Pangolin config.yml sets `traefik.config_token`
+      # TRAEFIK_CONFIG_TOKEN: "replace-with-token"
+      ACME_EMAIL: "you@example.com"
+      # Optional: enable DNS-01 for wildcard certificates (`*.example.com`)
+      # CF_DNS_API_TOKEN: "replace-with-cloudflare-dns-token"
+    command:
+      - pangolin
+      - --endpoint=http://pangolin:3001/api/v1/traefik-config
+      - --poll-interval=5s
+      # Reuse Pangolin's existing dynamic_config.yml (dashboard routes + pp-transport-v1/v2),
+      # OR omit --dynamic-config and pass --dashboard-domain=pangolin.example.com instead.
+      - --dynamic-config=/etc/traefik/dynamic_config.yml
+      - --listen=0.0.0.0:443
+      - --http-listen=0.0.0.0:80
+      - --admin-listen=127.0.0.1:9090
+      - --acme-storage=/letsencrypt
+    volumes:
+      - ./config/traefik:/etc/traefik:ro
+      # Reuses existing Traefik acme.json automatically on first boot (zero LE rate-limit hits)
+      # and stores Axle's renewed ACME account/certs here.
+      - ./config/letsencrypt:/letsencrypt

@@ -5,8 +5,8 @@ use crate::config::{
 };
 use crate::middleware::circuit_breaker::CircuitBreaker;
 use crate::middleware::rate_limit::IdentityBucketKey;
-use crate::proxy::aggregate::{read_limited_body, BodyReadError};
-use crate::proxy::client::{UpstreamBody, UpstreamClient};
+use crate::proxy::l7::aggregate::{read_limited_body, BodyReadError};
+use crate::proxy::l7::client::{UpstreamBody, UpstreamClient};
 use crate::sharded_map::ShardedMap;
 use arc_swap::ArcSwap;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -313,6 +313,10 @@ pub struct ClientCertIdentity {
     pub dns_sans_lower: Vec<String>,
     pub subject_header: HeaderValue,
     pub san_header: Option<HeaderValue>,
+    /// Pre-formatted Traefik `X-Forwarded-Tls-Client-Cert-Info` header value
+    /// (`passTLSClientCert` middleware format used by Pangolin mTLS).
+    #[cfg(feature = "pangolin")]
+    pub traefik_cert_info: Option<HeaderValue>,
 }
 
 impl ClientCertIdentity {
@@ -379,20 +383,144 @@ impl ClientCertIdentity {
                 }
             }
         }
-        let subject_header = HeaderValue::from_str(&subject).ok()?;
+        let subject_header = HeaderValue::from_str(&subject)
+            .or_else(|_| HeaderValue::from_str(&percent_encode_header_bytes(&subject)))
+            .ok()?;
         let san_header = if sans.is_empty() {
             None
         } else {
-            Some(HeaderValue::from_str(&sans.join(",")).ok()?)
+            let joined = sans.join(",");
+            HeaderValue::from_str(&joined)
+                .or_else(|_| HeaderValue::from_str(&percent_encode_header_bytes(&joined)))
+                .ok()
         };
+        #[cfg(feature = "pangolin")]
+        let traefik_cert_info = Self::format_traefik_cert_info(&cert, &sans);
         Some(Self {
             subject,
             sans,
             dns_sans_lower,
             subject_header,
             san_header,
+            #[cfg(feature = "pangolin")]
+            traefik_cert_info,
         })
     }
+
+    #[cfg(feature = "pangolin")]
+    fn format_traefik_cert_info(
+        cert: &x509_cert::Certificate,
+        sans: &[String],
+    ) -> Option<HeaderValue> {
+        let escape_quoted = |s: &str| -> String {
+            let mut out = String::with_capacity(s.len());
+            for ch in s.chars() {
+                if ch == '\\' || ch == '"' {
+                    out.push('\\');
+                }
+                out.push(ch);
+            }
+            out
+        };
+
+        // Traefik `passTLSClientCert` encodes each cert entry as URL-escaped string:
+        // `Subject="CN=...,O=...",NB="...",NA="...",SN="<decimal>",Issuer="...",SAN="..."`
+        let tbs = cert.tbs_certificate();
+        let format_dn = |name: &x509_cert::name::Name| -> String {
+            const ALLOWED_PREFIXES: &[&str] = &[
+                "CN=",
+                "O=",
+                "OU=",
+                "C=",
+                "L=",
+                "ST=",
+                "SERIALNUMBER=",
+                "DC=",
+            ];
+            let mut parts = Vec::new();
+            for rdn in name.as_ref().iter() {
+                for atv in rdn.as_ref().iter() {
+                    let s = format!("{atv}");
+                    if ALLOWED_PREFIXES.iter().any(|p| {
+                        s.as_bytes()
+                            .get(..p.len())
+                            .is_some_and(|pre| pre.eq_ignore_ascii_case(p.as_bytes()))
+                    }) {
+                        parts.push(s);
+                    }
+                }
+            }
+            escape_quoted(&parts.join(","))
+        };
+        let subj = format_dn(tbs.subject());
+        let iss = format_dn(tbs.issuer());
+        let nb = tbs.validity().not_before.to_unix_duration().as_secs();
+        let na = tbs.validity().not_after.to_unix_duration().as_secs();
+        // Traefik uses Go's `big.Int.String()` (unsigned base-10 decimal) for SN.
+        let sn = be_bytes_to_decimal(tbs.serial_number().as_bytes());
+        let mut fields = Vec::with_capacity(6);
+        if !subj.is_empty() {
+            fields.push(format!("Subject=\"{subj}\""));
+        }
+        fields.push(format!("NB=\"{nb}\""));
+        fields.push(format!("NA=\"{na}\""));
+        if !sn.is_empty() {
+            fields.push(format!("SN=\"{sn}\""));
+        }
+        if !iss.is_empty() {
+            fields.push(format!("Issuer=\"{iss}\""));
+        }
+        if !sans.is_empty() {
+            let escaped_sans = escape_quoted(&sans.join(","));
+            fields.push(format!("SAN=\"{escaped_sans}\""));
+        }
+        let raw = fields.join(",");
+        let encoded = crate::middleware::badger::percent_encode_component(&raw);
+        HeaderValue::from_str(&encoded).ok()
+    }
+}
+
+/// Percent-encode any non-visible-ASCII bytes so valid UTF-8 client certificate subjects/SANs
+/// (e.g. `O=Über GmbH`, `L=東京`) can always be represented in HTTP headers without rejecting the cert.
+fn percent_encode_header_bytes(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if (0x20..=0x7e).contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Convert a big-endian unsigned integer byte slice (X.509 serial number) to base-10 decimal.
+#[cfg(feature = "pangolin")]
+fn be_bytes_to_decimal(bytes: &[u8]) -> String {
+    let mut digits: Vec<u8> = vec![0];
+    for &b in bytes {
+        let mut carry = b as u32;
+        for d in &mut digits {
+            let v = (*d as u32) * 256 + carry;
+            *d = (v % 10) as u8;
+            carry = v / 10;
+        }
+        while carry > 0 {
+            digits.push((carry % 10) as u8);
+            carry /= 10;
+        }
+    }
+    while digits.len() > 1 && *digits.last().unwrap() == 0 {
+        digits.pop();
+    }
+    digits
+        .into_iter()
+        .rev()
+        .map(|d| (b'0' + d) as char)
+        .collect()
 }
 
 struct CompiledMtls {
@@ -1678,7 +1806,7 @@ impl CompiledJwt {
 mod tests {
     use super::*;
     use crate::config::ServerConfig;
-    use crate::proxy::client::build_upstream_client;
+    use crate::proxy::l7::client::build_upstream_client;
     use jsonwebtoken::{EncodingKey, Header};
     use serde::Serialize;
 
