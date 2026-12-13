@@ -97,6 +97,7 @@ jobs:
           sbom: true
           build-args: |
             ENABLE_K8S=true
+            ENABLE_PGO=true
             VERSION=${{ needs.verify-tag.outputs.version }}
             REVISION=${{ github.sha }}
             CREATED=${{ needs.verify-tag.outputs.created }}
@@ -113,6 +114,7 @@ jobs:
           sbom: true
           build-args: |
             ENABLE_K8S=false
+            ENABLE_PGO=true
             VERSION=${{ needs.verify-tag.outputs.version }}
             REVISION=${{ github.sha }}
             CREATED=${{ needs.verify-tag.outputs.created }}
@@ -284,7 +286,6 @@ jobs:
           RUST_ALPINE_IMAGE: rust:1.100-alpine@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915
         run: |
           set -euo pipefail
-          UPPER_TARGET="$(printf '%s' "$TARGET" | tr '[:lower:]-' '[:upper:]_')"
           LOWER_TARGET="$(printf '%s' "$TARGET" | tr '-' '_')"
           mkdir -p dist "$RUNNER_TEMP/cargo-target"
           docker run --rm \
@@ -293,15 +294,13 @@ jobs:
             -v "$RUNNER_TEMP/cargo-target:/target" \
             -w /src \
             -e CARGO_TARGET_DIR=/target \
-            -e "CARGO_TARGET_${UPPER_TARGET}_RUSTFLAGS=-C target-feature=+crt-static" \
             -e "CPPFLAGS_${LOWER_TARGET}=-DMI_LIBC_MUSL=1" \
             "$RUST_ALPINE_IMAGE" \
             sh -eu -c "
-              apk add --no-cache musl-dev gcc linux-headers
-              cargo build --release --locked --bin axle --target '$TARGET'
-              cp '/target/$TARGET/release/axle' /dist/axle
-              cargo build --release --locked --no-default-features --bin axle --target '$TARGET'
-              cp '/target/$TARGET/release/axle' /dist/axle-standalone
+              apk add --no-cache bash musl-dev gcc linux-headers python3 openssl
+              rustup component add llvm-tools
+              CARGO_TARGET='$TARGET' EXTRA_RUSTFLAGS='-C target-feature=+crt-static' TRAIN_DURATION=2 OUT_BIN=/dist/axle bash /src/scripts/build_pgo.sh
+              CARGO_TARGET='$TARGET' EXTRA_RUSTFLAGS='-C target-feature=+crt-static' NO_DEFAULT_FEATURES=1 TRAIN_DURATION=2 OUT_BIN=/dist/axle-standalone bash /src/scripts/build_pgo.sh
               chown $(id -u):$(id -g) /dist/axle /dist/axle-standalone
             "
       - name: Install Rust toolchain (macOS)
@@ -310,6 +309,7 @@ jobs:
         with:
           toolchain: "1.100"
           targets: ${{ matrix.target }}
+          components: llvm-tools
       - name: Cache Cargo artifacts (macOS)
         if: matrix.build_mode == 'native'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -319,14 +319,20 @@ jobs:
         if: matrix.build_mode == 'native'
         env:
           TARGET: ${{ matrix.target }}
+          CAN_RUN: ${{ matrix.can_run }}
           MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
           set -euo pipefail
           mkdir -p dist
-          cargo build --release --locked --bin axle --target "$TARGET"
-          cp "target/${TARGET}/release/axle" dist/axle
-          cargo build --release --locked --no-default-features --bin axle --target "$TARGET"
-          cp "target/${TARGET}/release/axle" dist/axle-standalone
+          if [ "$CAN_RUN" = "true" ]; then
+            CARGO_TARGET="$TARGET" TRAIN_DURATION=2 OUT_BIN=dist/axle bash scripts/build_pgo.sh
+            CARGO_TARGET="$TARGET" NO_DEFAULT_FEATURES=1 TRAIN_DURATION=2 OUT_BIN=dist/axle-standalone bash scripts/build_pgo.sh
+          else
+            cargo build --release --locked --bin axle --target "$TARGET"
+            cp "target/${TARGET}/release/axle" dist/axle
+            cargo build --release --locked --no-default-features --bin axle --target "$TARGET"
+            cp "target/${TARGET}/release/axle" dist/axle-standalone
+          fi
       - name: Verify binaries (full & standalone)
         env:
           TARGET: ${{ matrix.target }}

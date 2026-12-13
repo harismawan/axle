@@ -119,7 +119,8 @@ impl ConnActivity {
     #[inline]
     fn begin_request(self: &Arc<Self>, is_h2: bool) -> RequestActivityGuard {
         self.in_flight.fetch_add(1, Ordering::AcqRel);
-        if !self.seen_first.swap(true, Ordering::AcqRel) {
+        if !self.seen_first.load(Ordering::Relaxed) && !self.seen_first.swap(true, Ordering::AcqRel)
+        {
             self.first_notify.notify_waiters();
         }
         let tracker = if !is_h2 {
@@ -363,11 +364,9 @@ impl<B: Body + Unpin> Body for TrackedBody<B> {
                 }
             }
             Poll::Ready(None) | Poll::Ready(Some(Err(_))) => {
-                // End-of-stream or stream error: clear pending write and release in-flight counter
+                // End-of-stream or stream error: drop guard (which clears pending write and releases in-flight counter)
                 this.waiting_drain = false;
-                if let Some(g) = this.guard.take() {
-                    g.clear_pending_write();
-                }
+                let _ = this.guard.take();
             }
             Poll::Pending => {}
         }
@@ -1014,6 +1013,362 @@ pub async fn run_server_with_tls_holder(
     }
 }
 
+#[cfg(target_os = "linux")]
+fn bind_reuseport_std_listener(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let domain = Domain::for_address(addr);
+    let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    sock.set_reuse_address(true)?;
+    sock.set_reuse_port(true)?;
+    sock.set_nonblocking(true)?;
+    sock.bind(&addr.into())?;
+    sock.listen(4096)?;
+    Ok(sock.into())
+}
+
+/// Thread-per-core Linux runner using `SO_REUSEPORT` + per-worker `current_thread` Tokio runtimes.
+///
+/// Each worker thread owns its own accept socket, `epoll` reactor, timer wheel, and lock-free
+/// thread-local HTTP/1.1 upstream connection pool — eliminating Tokio work-stealing, cross-core
+/// cache bouncing, and pool mutex contention. Falls back to `run_server_with_tls_holder` on
+/// non-Linux platforms or when binding ephemeral port `0`.
+pub async fn run_server_thread_per_core(
+    state_holder: Arc<ArcSwap<GatewayState>>,
+    tls_holder: TlsAcceptorHolder,
+    shutdown: impl Future<Output = ()>,
+) -> std::io::Result<()> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        run_server_with_tls_holder(state_holder, tls_holder, shutdown).await
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let snapshot = state_holder.load();
+        let listen_addr: SocketAddr = snapshot.config.server.listen.parse().map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "invalid server.listen '{}': {e}",
+                    snapshot.config.server.listen
+                ),
+            )
+        })?;
+
+        let http_addr: Option<SocketAddr> = match &snapshot.config.server.http_listen {
+            Some(http_str) => Some(http_str.parse().map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("invalid server.http_listen '{http_str}': {e}"),
+                )
+            })?),
+            None => None,
+        };
+
+        let admin_addr: Option<SocketAddr> = match &snapshot.config.server.admin_listen {
+            Some(admin_str) => Some(admin_str.parse().map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("invalid server.admin_listen '{admin_str}': {e}"),
+                )
+            })?),
+            None => None,
+        };
+
+        // Ephemeral port 0 cannot be shared across independent SO_REUSEPORT sockets reliably.
+        if listen_addr.port() == 0 || http_addr.is_some_and(|a| a.port() == 0) {
+            drop(snapshot);
+            return run_server_with_tls_holder(state_holder, tls_holder, shutdown).await;
+        }
+
+        let available = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .max(1);
+        let env_workers = std::env::var("TOKIO_WORKER_THREADS").ok();
+        let num_workers = resolve_worker_count(env_workers.as_deref(), available);
+
+        let mut pub_listeners = Vec::with_capacity(num_workers);
+        for _ in 0..num_workers {
+            pub_listeners.push(bind_reuseport_std_listener(listen_addr)?);
+        }
+
+        let mut http_listeners =
+            Vec::with_capacity(if http_addr.is_some() { num_workers } else { 0 });
+        if let Some(ha) = http_addr {
+            for _ in 0..num_workers {
+                http_listeners.push(bind_reuseport_std_listener(ha)?);
+            }
+            info!(
+                http_listen = %ha,
+                https_redirect = snapshot.config.https_redirect.is_some(),
+                workers = num_workers,
+                "axle plain-HTTP SO_REUSEPORT listeners bound alongside TLS listener"
+            );
+        }
+
+        let admin_listener = match admin_addr {
+            Some(aa) => {
+                let l = TcpListener::bind(aa).await?;
+                info!(
+                    admin_listen = %aa,
+                    "axle admin listener bound for /__health and /__metrics"
+                );
+                Some(l)
+            }
+            None => {
+                let non_loopback_http = http_addr.is_some_and(|a| !a.ip().is_loopback());
+                if snapshot.config.server.metrics_enabled
+                    && (!listen_addr.ip().is_loopback() || non_loopback_http)
+                {
+                    warn!(
+                        listen = %listen_addr,
+                        "metrics endpoint /__metrics is exposed on a non-loopback address; set server.admin_listen to isolate operational endpoints"
+                    );
+                }
+                None
+            }
+        };
+
+        let tls_enabled = tls_holder.load().is_some();
+        let max_connections = snapshot.config.server.max_connections;
+        let mtls_required = snapshot
+            .config
+            .server
+            .tls
+            .as_ref()
+            .and_then(|t| t.client_auth.as_ref())
+            .is_some_and(|ca| ca.mode == ClientAuthMode::Required);
+
+        info!(
+            gateway = %snapshot.config.name,
+            listen = %listen_addr,
+            tls = tls_enabled,
+            workers = num_workers,
+            proxy_protocol = snapshot.config.server.proxy_protocol,
+            max_connections,
+            endpoints = snapshot.config.endpoints.len(),
+            "axle gateway listening (thread-per-core SO_REUSEPORT)"
+        );
+        drop(snapshot);
+
+        let serve_ops = admin_listener.is_none();
+        let http_serve_ops = serve_ops && !mtls_required;
+        // Divide connection budget across workers (min 1 per worker) to avoid cross-core Semaphore contention.
+        let per_worker_max_conns = (max_connections / num_workers).max(1);
+        let (stop_tx, _) = watch::channel(false);
+        let (worker_exit_tx, mut worker_exit_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(usize, std::io::Result<()>)>();
+
+        struct WorkerExitGuard {
+            worker_idx: usize,
+            tx: tokio::sync::mpsc::UnboundedSender<(usize, std::io::Result<()>)>,
+            result: Option<std::io::Result<()>>,
+        }
+        impl Drop for WorkerExitGuard {
+            fn drop(&mut self) {
+                let res = self.result.take().unwrap_or_else(|| {
+                    Err(std::io::Error::other(format!(
+                        "axle worker {} panicked",
+                        self.worker_idx
+                    )))
+                });
+                let _ = self.tx.send((self.worker_idx, res));
+            }
+        }
+
+        let mut admin_task = admin_listener.map(|admin_l| {
+            let mut stop_rx_admin = stop_tx.subscribe();
+            let admin_holder = Arc::clone(&state_holder);
+            tokio::spawn(async move {
+                serve_admin_with_listener(admin_l, admin_holder, async move {
+                    let _ = stop_rx_admin.changed().await;
+                })
+                .await
+            })
+        });
+
+        let mut worker_handles = Vec::with_capacity(num_workers);
+        for worker_idx in 0..num_workers {
+            let pub_std = pub_listeners.remove(0);
+            let http_std = if !http_listeners.is_empty() {
+                Some(http_listeners.remove(0))
+            } else {
+                None
+            };
+            let w_holder = Arc::clone(&state_holder);
+            let w_tls = Arc::clone(&tls_holder);
+            let mut w_stop = stop_tx.subscribe();
+            let w_exit_tx = worker_exit_tx.clone();
+
+            let handle = std::thread::Builder::new()
+                .name(format!("axle-worker-{worker_idx}"))
+                .spawn(move || -> std::io::Result<()> {
+                    let mut exit_guard = WorkerExitGuard {
+                        worker_idx,
+                        tx: w_exit_tx,
+                        result: None,
+                    };
+                    crate::proxy::fast_http1::set_thread_per_core_mode(true);
+                    let res = (|| -> std::io::Result<()> {
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()?;
+                        rt.block_on(async move {
+                            let pub_l = TcpListener::from_std(pub_std)?;
+                            let w_sem = Arc::new(Semaphore::new(per_worker_max_conns));
+                            if let Some(h_std) = http_std {
+                                let http_l = TcpListener::from_std(h_std)?;
+                                let mut h_stop = w_stop.clone();
+                                let h_holder = Arc::clone(&w_holder);
+                                let no_tls = Arc::new(ArcSwap::from_pointee(None));
+                                let h_sem = Arc::clone(&w_sem);
+                                let (pub_res, http_res) = tokio::join!(
+                                    serve_listener_inner(
+                                        pub_l,
+                                        w_holder,
+                                        w_tls,
+                                        ListenerMode::Public { serve_ops },
+                                        w_sem,
+                                        async move {
+                                            let _ = w_stop.changed().await;
+                                        },
+                                    ),
+                                    serve_listener_inner(
+                                        http_l,
+                                        h_holder,
+                                        no_tls,
+                                        ListenerMode::Public {
+                                            serve_ops: http_serve_ops,
+                                        },
+                                        h_sem,
+                                        async move {
+                                            let _ = h_stop.changed().await;
+                                        },
+                                    )
+                                );
+                                pub_res.and(http_res)
+                            } else {
+                                serve_listener_inner(
+                                    pub_l,
+                                    w_holder,
+                                    w_tls,
+                                    ListenerMode::Public { serve_ops },
+                                    w_sem,
+                                    async move {
+                                        let _ = w_stop.changed().await;
+                                    },
+                                )
+                                .await
+                            }
+                        })
+                    })();
+                    exit_guard.result = Some(match &res {
+                        Ok(()) => Ok(()),
+                        Err(e) => Err(std::io::Error::new(e.kind(), e.to_string())),
+                    });
+                    res
+                })?;
+            worker_handles.push(handle);
+        }
+        drop(worker_exit_tx);
+
+        let mut first_err: Option<std::io::Error> = None;
+        tokio::select! {
+            _ = shutdown => {}
+            Some((worker_idx, res)) = worker_exit_rx.recv() => {
+                match res {
+                    Ok(()) => {
+                        error!(worker = worker_idx, "axle worker exited unexpectedly");
+                        first_err = Some(std::io::Error::other(format!(
+                            "axle worker {worker_idx} exited unexpectedly"
+                        )));
+                    }
+                    Err(e) => {
+                        error!(worker = worker_idx, error = %e, "axle worker exited with error");
+                        first_err = Some(e);
+                    }
+                }
+            }
+            admin_res = async {
+                match admin_task.as_mut() {
+                    Some(task) => task.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                admin_task = None;
+                match admin_res {
+                    Ok(Ok(())) => {
+                        error!("admin listener exited unexpectedly");
+                        first_err = Some(std::io::Error::other("admin listener exited unexpectedly"));
+                    }
+                    Ok(Err(e)) => {
+                        error!(error = %e, "admin listener exited with error");
+                        first_err = Some(e);
+                    }
+                    Err(e) => {
+                        error!(error = %e, "admin listener task failed");
+                        first_err = Some(std::io::Error::other(format!("admin listener task failed: {e}")));
+                    }
+                }
+            }
+        }
+        let _ = stop_tx.send(true);
+
+        if let Some(task) = admin_task {
+            match task.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    error!(error = %e, "admin listener exited with error");
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+                Err(e) => {
+                    error!(error = %e, "admin listener task failed");
+                    if first_err.is_none() {
+                        first_err = Some(std::io::Error::other(format!(
+                            "admin listener task failed: {e}"
+                        )));
+                    }
+                }
+            }
+        }
+
+        let join_res = tokio::task::spawn_blocking(move || {
+            let mut err: Option<std::io::Error> = None;
+            for h in worker_handles {
+                match h.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        if err.is_none() {
+                            err = Some(e);
+                        }
+                    }
+                    Err(_) => {
+                        if err.is_none() {
+                            err = Some(std::io::Error::other("axle worker thread panicked"));
+                        }
+                    }
+                }
+            }
+            err
+        })
+        .await;
+
+        if let Ok(Some(e)) = join_res {
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+        }
+
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
+
 pub async fn serve_with_listener(
     listener: TcpListener,
     state_holder: Arc<ArcSwap<GatewayState>>,
@@ -1338,6 +1693,18 @@ async fn serve_listener_inner(
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn resolve_worker_count(env_val: Option<&str>, available: usize) -> usize {
+    if let Some(raw) = env_val {
+        if let Ok(n) = raw.trim().parse::<usize>() {
+            if n > 0 {
+                return n;
+            }
+        }
+    }
+    available.max(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1417,5 +1784,15 @@ mod tests {
 
         drop(g2);
         drop(g1);
+    }
+
+    #[test]
+    fn resolve_worker_count_honors_tokio_worker_threads_override() {
+        assert_eq!(resolve_worker_count(None, 8), 8);
+        assert_eq!(resolve_worker_count(Some("2"), 8), 2);
+        assert_eq!(resolve_worker_count(Some(" 4 "), 8), 4);
+        assert_eq!(resolve_worker_count(Some("0"), 8), 8);
+        assert_eq!(resolve_worker_count(Some("invalid"), 8), 8);
+        assert_eq!(resolve_worker_count(None, 0), 1);
     }
 }

@@ -2,6 +2,7 @@ use crate::config::compiled::{CompiledBackend, CompiledEndpoint, CompiledMapping
 use crate::config::ErrorStrategy;
 use crate::metrics::Metrics;
 use crate::proxy::client::{parse_connection_headers, UpstreamBody, UpstreamClient};
+use crate::proxy::fast_http1::{execute_fast_http1_attempt, FastH1Body, FastPoolHandle};
 use crate::proxy::upstream::{self, UpstreamHeaderCtx};
 use bytes::Bytes;
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -50,7 +51,9 @@ type TransformedBackendResult = Result<(StatusCode, Value, usize, HeaderMap), Ba
 pub async fn execute_aggregate(
     client: &UpstreamClient,
     h2_client: &UpstreamClient,
+    fast_pool: Option<&FastPoolHandle>,
     metrics: &Metrics,
+    metrics_enabled: bool,
     endpoint: &CompiledEndpoint,
     req_method: &Method,
     req_path: &str,
@@ -75,7 +78,9 @@ pub async fn execute_aggregate(
         if !needs_transform {
             let res = call_backend_raw(
                 b_client,
+                fast_pool,
                 metrics,
+                metrics_enabled,
                 endpoint,
                 backend,
                 req_method,
@@ -114,7 +119,9 @@ pub async fn execute_aggregate(
 
         let res = call_and_transform_backend(
             b_client,
+            fast_pool,
             metrics,
+            metrics_enabled,
             endpoint,
             backend,
             req_method,
@@ -161,7 +168,9 @@ pub async fn execute_aggregate(
 
         let f0 = call_and_transform_backend(
             c0,
+            fast_pool,
             metrics,
+            metrics_enabled,
             endpoint,
             b0,
             req_method,
@@ -179,7 +188,9 @@ pub async fn execute_aggregate(
         );
         let f1 = call_and_transform_backend(
             c1,
+            fast_pool,
             metrics,
+            metrics_enabled,
             endpoint,
             b1,
             req_method,
@@ -242,7 +253,9 @@ pub async fn execute_aggregate(
             let b_client = backend.select_client(client, h2_client);
             let res = call_and_transform_backend(
                 b_client,
+                fast_pool,
                 metrics,
+                metrics_enabled,
                 endpoint,
                 backend,
                 req_method,
@@ -402,7 +415,9 @@ fn merge_value(merged: &mut Map<String, Value>, val: Value, group: Option<&str>)
 #[allow(clippy::too_many_arguments)]
 async fn call_and_transform_backend(
     client: &UpstreamClient,
+    fast_pool: Option<&FastPoolHandle>,
     metrics: &Metrics,
+    metrics_enabled: bool,
     endpoint: &CompiledEndpoint,
     backend: &CompiledBackend,
     req_method: &Method,
@@ -420,7 +435,9 @@ async fn call_and_transform_backend(
 ) -> Result<(StatusCode, Value, usize, HeaderMap), BackendCallError> {
     let (status, body_bytes, upstream_hdrs) = call_backend_raw(
         client,
+        fast_pool,
         metrics,
+        metrics_enabled,
         endpoint,
         backend,
         req_method,
@@ -455,7 +472,9 @@ async fn call_and_transform_backend(
 #[allow(clippy::too_many_arguments)]
 async fn call_backend_raw(
     client: &UpstreamClient,
+    fast_pool: Option<&FastPoolHandle>,
     metrics: &Metrics,
+    metrics_enabled: bool,
     endpoint: &CompiledEndpoint,
     backend: &CompiledBackend,
     req_method: &Method,
@@ -529,6 +548,169 @@ async fn call_backend_raw(
             filtered_query,
             prev_host_slot.as_deref(),
         )?;
+
+        if let Some(pool) = fast_pool.filter(|_| {
+            backend.client.is_none()
+                && !backend.http2_only
+                && !tracing_enabled
+                && target_uri.scheme_str() == Some("http")
+        }) {
+            if let Some(authority) = target_uri.authority().map(|a| a.as_str()) {
+                let header_ctx = UpstreamHeaderCtx {
+                    endpoint,
+                    backend,
+                    req_headers,
+                    req_authority,
+                    conn_nominated: &conn_nominated,
+                    forwarding_headers,
+                    propagated_headers,
+                    claim_headers,
+                    is_ws: false,
+                    has_body: !req_body.is_empty(),
+                };
+                if metrics_enabled {
+                    metrics.inc_backend_request();
+                }
+                let call_start = metrics_enabled.then(std::time::Instant::now);
+                let body_opt = if req_body.is_empty() {
+                    None
+                } else {
+                    Some(req_body)
+                };
+
+                let fast_res = execute_fast_http1_attempt(
+                    authority,
+                    method,
+                    &target_uri,
+                    &header_ctx,
+                    body_opt,
+                    pool,
+                    true,
+                    false,
+                    true,
+                    max_body_bytes,
+                    host_in_flight,
+                    need_inner_timeout,
+                    attempt_deadline,
+                )
+                .await;
+
+                match fast_res {
+                    Ok(fresp) => {
+                        if let Some(cs) = call_start {
+                            backend.metrics.record(cs.elapsed().as_micros() as u64);
+                        }
+                        let status = fresp.status;
+                        if backend.should_retry_status(status) {
+                            if status.is_server_error() {
+                                metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+                                backend.record_passive_outcome(host_slot.as_deref(), true);
+                            } else {
+                                backend.record_passive_outcome(host_slot.as_deref(), false);
+                            }
+                            let err_status = if status.is_server_error() {
+                                StatusCode::BAD_GATEWAY
+                            } else {
+                                status
+                            };
+                            let call_err = BackendCallError {
+                                status: err_status,
+                                message: format!("upstream returned status {}", status.as_u16()),
+                            };
+                            if let Some(delay) = upstream::try_acquire_retry_delay(
+                                backend,
+                                metrics,
+                                attempt,
+                                max_attempts,
+                                endpoint_deadline,
+                            ) {
+                                last_err = Some(call_err);
+                                prev_host_slot = host_slot;
+                                if !delay.is_zero() {
+                                    tokio::time::sleep(delay).await;
+                                }
+                                continue;
+                            }
+                            if !status.is_server_error() {
+                                if let Some(permit) = cb_permit.take() {
+                                    permit.record_success();
+                                }
+                                return Err(call_err);
+                            }
+                            last_err = Some(call_err);
+                            break;
+                        }
+                        if status.is_server_error() {
+                            upstream::record_backend_status_outcome(
+                                backend,
+                                metrics,
+                                host_slot.as_deref(),
+                                &mut cb_permit,
+                                true,
+                            );
+                            return Err(BackendCallError {
+                                status: StatusCode::BAD_GATEWAY,
+                                message: format!("upstream returned status {}", status.as_u16()),
+                            });
+                        }
+                        if !status.is_success() {
+                            upstream::record_backend_status_outcome(
+                                backend,
+                                metrics,
+                                host_slot.as_deref(),
+                                &mut cb_permit,
+                                false,
+                            );
+                            return Err(BackendCallError {
+                                status,
+                                message: format!("upstream returned status {}", status.as_u16()),
+                            });
+                        }
+                        let body_bytes = match fresp.body {
+                            FastH1Body::Buffered(b) => b,
+                            FastH1Body::Stream(_) => Bytes::new(),
+                        };
+                        upstream::record_backend_status_outcome(
+                            backend,
+                            metrics,
+                            host_slot.as_deref(),
+                            &mut cb_permit,
+                            false,
+                        );
+                        return Ok((status, body_bytes, fresp.headers));
+                    }
+                    Err((status, message, is_backend_fault)) => {
+                        if let Some(cs) = call_start {
+                            backend.metrics.record(cs.elapsed().as_micros() as u64);
+                        }
+                        if !is_backend_fault {
+                            backend.record_passive_outcome(host_slot.as_deref(), false);
+                            if let Some(permit) = cb_permit.take() {
+                                permit.disarm_non_failure();
+                            }
+                            return Err(BackendCallError { status, message });
+                        }
+                        metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+                        backend.record_passive_outcome(host_slot.as_deref(), true);
+                        last_err = Some(BackendCallError { status, message });
+                        if let Some(delay) = upstream::try_acquire_retry_delay(
+                            backend,
+                            metrics,
+                            attempt,
+                            max_attempts,
+                            endpoint_deadline,
+                        ) {
+                            prev_host_slot = host_slot;
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
 
         let mut upstream_req = Request::new(UpstreamBody::full(req_body.clone()));
         *upstream_req.method_mut() = method.clone();
