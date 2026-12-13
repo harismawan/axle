@@ -3,6 +3,7 @@
 FROM rust:1.100-trixie@sha256:6dcfb310c01d394058c01a3ab1ce8aea6a6c2b837ec4a8d0ce388251d7abcfc5 AS builder
 
 ARG ENABLE_K8S=true
+ARG ENABLE_PGO=false
 
 WORKDIR /app
 
@@ -20,11 +21,21 @@ RUN set -eu; \
     fi; \
     rm -rf src
 
-# Build actual application binary
+# Build actual application binary (with optional Profile-Guided Optimization)
 COPY src ./src
+COPY examples/mock_upstream.rs ./examples/mock_upstream.rs
+COPY scripts/build_pgo.sh ./scripts/build_pgo.sh
 RUN set -eu; \
     touch src/lib.rs src/main.rs; \
-    if [ "$ENABLE_K8S" = "false" ] || [ "$ENABLE_K8S" = "0" ]; then \
+    if [ "$ENABLE_PGO" = "true" ] || [ "$ENABLE_PGO" = "1" ]; then \
+        apt-get update && apt-get install -y --no-install-recommends python3 openssl && rm -rf /var/lib/apt/lists/*; \
+        rustup component add llvm-tools; \
+        if [ "$ENABLE_K8S" = "false" ] || [ "$ENABLE_K8S" = "0" ]; then \
+            NO_DEFAULT_FEATURES=1 TRAIN_DURATION=2 bash ./scripts/build_pgo.sh; \
+        else \
+            NO_DEFAULT_FEATURES=0 TRAIN_DURATION=2 bash ./scripts/build_pgo.sh; \
+        fi; \
+    elif [ "$ENABLE_K8S" = "false" ] || [ "$ENABLE_K8S" = "0" ]; then \
         cargo build --release --bin axle --locked --no-default-features; \
     else \
         cargo build --release --bin axle --locked; \

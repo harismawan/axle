@@ -5,8 +5,10 @@
 target
 deploy
 scripts
+!scripts/build_pgo.sh
 tests
 examples
+!examples/mock_upstream.rs
 *.md
 axle.yaml
 deny.toml

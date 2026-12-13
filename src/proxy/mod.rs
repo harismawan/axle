@@ -1,5 +1,6 @@
 pub mod aggregate;
 pub mod client;
+pub(crate) mod fast_http1;
 pub mod passthrough;
 pub(crate) mod upstream;
 
@@ -24,6 +25,7 @@ use crate::proxy::client::{
     is_forwarding_header, is_hop_by_hop_header, parse_connection_headers, UpstreamBody,
     UpstreamClient,
 };
+use crate::proxy::fast_http1::{FastHttp1Stream, FastPoolConfig, FastPoolHandle, ProxyBodyError};
 use crate::proxy::passthrough::{
     execute_passthrough, is_websocket_upgrade, PassthroughBody, PassthroughReqBody, WsTunnelTracker,
 };
@@ -59,23 +61,30 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 fn poll_tracked_stream(
     tracked: &mut (Incoming, HostInFlightGuard),
     cx: &mut Context<'_>,
-) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
-    Pin::new(&mut tracked.0).poll_frame(cx)
+) -> Poll<Option<Result<Frame<Bytes>, ProxyBodyError>>> {
+    match Pin::new(&mut tracked.0).poll_frame(cx) {
+        Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
+        Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(ProxyBodyError::Hyper(e)))),
+        Poll::Ready(None) => Poll::Ready(None),
+        Poll::Pending => Poll::Pending,
+    }
 }
 
 /// Zero-allocation response body (avoids `BoxBody` heap allocation & vtable dispatch).
-/// `StreamTracked` boxes its inner pair so `size_of::<ProxyBody>()` remains identical to the
-/// 2-variant baseline for default `round_robin` streaming.
+/// `StreamTracked` and `FastStream` box their inner state so `size_of::<ProxyBody>()` remains
+/// identical to the 2-variant baseline.
 pub enum ProxyBody {
     Full(Full<Bytes>),
     Stream(Incoming),
     /// Streaming upstream body holding an RAII `HostInFlightGuard` for `least_connections` LB.
     StreamTracked(Box<(Incoming, HostInFlightGuard)>),
+    /// Direct thread-local HTTP/1.1 streaming body (recycles socket to pool on EOF).
+    FastStream(Box<FastHttp1Stream>),
 }
 
 impl Body for ProxyBody {
     type Data = Bytes;
-    type Error = hyper::Error;
+    type Error = ProxyBodyError;
 
     #[inline]
     fn poll_frame(
@@ -89,8 +98,14 @@ impl Body for ProxyBody {
                 Poll::Ready(None) => Poll::Ready(None),
                 Poll::Pending => Poll::Pending,
             },
-            Self::Stream(incoming) => Pin::new(incoming).poll_frame(cx),
+            Self::Stream(incoming) => match Pin::new(incoming).poll_frame(cx) {
+                Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
+                Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(ProxyBodyError::Hyper(e)))),
+                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            },
             Self::StreamTracked(tracked) => poll_tracked_stream(tracked, cx),
+            Self::FastStream(stream) => Pin::new(&mut **stream).poll_frame(cx),
         }
     }
 
@@ -100,6 +115,7 @@ impl Body for ProxyBody {
             Self::Full(full) => full.is_end_stream(),
             Self::Stream(incoming) => incoming.is_end_stream(),
             Self::StreamTracked(tracked) => tracked.0.is_end_stream(),
+            Self::FastStream(stream) => stream.is_end_stream(),
         }
     }
 
@@ -109,6 +125,7 @@ impl Body for ProxyBody {
             Self::Full(full) => full.size_hint(),
             Self::Stream(incoming) => incoming.size_hint(),
             Self::StreamTracked(tracked) => tracked.0.size_hint(),
+            Self::FastStream(stream) => stream.size_hint(),
         }
     }
 }
@@ -276,6 +293,7 @@ pub struct GatewayState {
     pub router: Router,
     pub client: UpstreamClient,
     pub h2_client: UpstreamClient,
+    pub(crate) fast_pool: FastPoolHandle,
     pub metrics: Arc<Metrics>,
     pub cluster: Option<Arc<ClusterHandle>>,
     mirror_semaphore: Arc<tokio::sync::Semaphore>,
@@ -400,22 +418,39 @@ impl GatewayState {
             compiled.activate_cluster(cluster.as_ref());
         }
 
+        let build_fast_pool = || {
+            FastPoolHandle::new(FastPoolConfig {
+                max_idle_per_host: compiled.server.pool_max_idle_per_host,
+                idle_timeout: compiled.server.pool_idle_timeout,
+                connect_timeout: compiled
+                    .server
+                    .connect_timeout
+                    .unwrap_or(compiled.server.timeout),
+                tcp_nodelay: compiled.server.tcp_nodelay,
+                tcp_keepalive: compiled.server.upstream_tcp_keepalive,
+            })
+        };
         let pool_fingerprint = PoolConfigFingerprint::from_server(&compiled.server);
-        let (client, h2_client, default_pools_reused) = match prev {
-            Some(p) if p.pool_fingerprint == pool_fingerprint => {
-                (p.client.clone(), p.h2_client.clone(), true)
-            }
+        let (client, h2_client, fast_pool, default_pools_reused) = match prev {
+            Some(p) if p.pool_fingerprint == pool_fingerprint => (
+                p.client.clone(),
+                p.h2_client.clone(),
+                p.fast_pool.clone(),
+                true,
+            ),
             Some(_) => {
                 resets.push("upstream_connection_pools".to_string());
                 (
                     client::build_upstream_client(&compiled.server),
                     client::build_upstream_client_h2c(&compiled.server),
+                    build_fast_pool(),
                     false,
                 )
             }
             None => (
                 client::build_upstream_client(&compiled.server),
                 client::build_upstream_client_h2c(&compiled.server),
+                build_fast_pool(),
                 false,
             ),
         };
@@ -524,6 +559,7 @@ impl GatewayState {
             router,
             client,
             h2_client,
+            fast_pool,
             metrics,
             cluster,
             mirror_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_MIRROR_REQUESTS)),
@@ -582,12 +618,14 @@ fn generate_request_id_header() -> HeaderValue {
 
 /// RAII guard ensuring `in_flight` is always decremented even if a client disconnects mid-request
 /// and hyper drops the service future before `finish_request` runs.
-struct InFlightGuard<'a>(&'a Metrics);
+struct InFlightGuard<'a>(Option<&'a Metrics>);
 
 impl Drop for InFlightGuard<'_> {
     #[inline]
     fn drop(&mut self) {
-        self.0.dec_in_flight();
+        if let Some(m) = self.0 {
+            m.dec_in_flight();
+        }
     }
 }
 
@@ -952,7 +990,12 @@ pub async fn handle_request_with_conn_ctx(
     ws_tracker: Option<&WsTunnelTracker>,
     check_ws_upgrade: bool,
 ) -> Result<Response<ProxyBody>, std::convert::Infallible> {
-    let start = Instant::now();
+    let metrics_enabled = state.config.server.metrics_enabled;
+    let start = if metrics_enabled || state.config.server.access_log {
+        Some(Instant::now())
+    } else {
+        None
+    };
 
     // Built-in operational endpoints are served on the public listener only when no dedicated
     // admin listener was started (captured at listener startup so SIGHUP cannot orphan /__health).
@@ -962,8 +1005,12 @@ pub async fn handle_request_with_conn_ctx(
         }
     }
 
-    state.metrics.inc_request_start();
-    let _in_flight_guard = InFlightGuard(&state.metrics);
+    let _in_flight_guard = if metrics_enabled {
+        state.metrics.inc_request_start();
+        InFlightGuard(Some(&state.metrics))
+    } else {
+        InFlightGuard(None)
+    };
 
     // Resolve real client IP honoring trusted_proxies (disabled on PROXY protocol LOCAL/UNKNOWN)
     let peer_ip = peer_addr.ip();
@@ -1374,20 +1421,25 @@ fn extract_validated_request_host(
 fn finish_request(
     state: &GatewayState,
     status: u16,
-    start: Instant,
+    start: Option<Instant>,
     endpoint: Option<&CompiledEndpoint>,
     client_ip: IpAddr,
     parts: &http::request::Parts,
     request_id: &HeaderValue,
 ) {
-    let elapsed_us = start.elapsed().as_micros() as u64;
-    state
-        .metrics
-        .record_response(status, elapsed_us, endpoint.map(|e| e.metrics.as_ref()));
-
+    let metrics_enabled = state.config.server.metrics_enabled;
     let log_enabled = endpoint
         .map(|e| e.access_log)
         .unwrap_or(state.config.server.access_log);
+    if !metrics_enabled && !log_enabled {
+        return;
+    }
+    let elapsed_us = start.map_or(0, |s| s.elapsed().as_micros() as u64);
+    if metrics_enabled {
+        state
+            .metrics
+            .record_response(status, elapsed_us, endpoint.map(|e| e.metrics.as_ref()));
+    }
     if log_enabled {
         let rid = request_id.to_str().unwrap_or("-");
         let host_str = extract_request_host(parts).unwrap_or("-");
@@ -2440,7 +2492,9 @@ async fn dispatch_request<'a>(
                     endpoint.backends[0].select_client(&state.client, &state.h2_client);
                 let res = execute_passthrough(
                     upstream_client,
+                    Some(&state.fast_pool),
                     &state.metrics,
+                    state.config.server.metrics_enabled,
                     endpoint,
                     upstream_method,
                     path,
@@ -2486,7 +2540,9 @@ async fn dispatch_request<'a>(
                 let res = execute_aggregate(
                     &state.client,
                     &state.h2_client,
+                    Some(&state.fast_pool),
                     &state.metrics,
+                    state.config.server.metrics_enabled,
                     endpoint,
                     upstream_method,
                     path,
@@ -2847,6 +2903,8 @@ fn spawn_swr_background_refresh(
     // Capture only owned/Arc handles (NEVER Arc<GatewayState>, so GatewayState drops cleanly on reload).
     let client = state.client.clone();
     let h2_client = state.h2_client.clone();
+    let fast_pool = state.fast_pool.clone();
+    let metrics_enabled = state.config.server.metrics_enabled;
     let metrics = Arc::clone(&state.metrics);
     let req_id_header = state.config.request_id_header.clone();
     let tracing_enabled = state.config.tracing_enabled;
@@ -2878,7 +2936,9 @@ fn spawn_swr_background_refresh(
                     let upstream_client = endpoint.backends[0].select_client(&client, &h2_client);
                     let res = execute_passthrough(
                         upstream_client,
+                        Some(&fast_pool),
                         &metrics,
+                        metrics_enabled,
                         &endpoint,
                         &upstream_method,
                         &req_path,
@@ -2917,7 +2977,9 @@ fn spawn_swr_background_refresh(
                     let res = execute_aggregate(
                         &client,
                         &h2_client,
+                        Some(&fast_pool),
                         &metrics,
+                        metrics_enabled,
                         &endpoint,
                         &upstream_method,
                         &req_path,

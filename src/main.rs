@@ -2,7 +2,7 @@ use arc_swap::ArcSwap;
 use axle::config::GatewayConfig;
 use axle::proxy::GatewayState;
 use axle::server::{
-    build_tls_acceptor, reload_state_from_file_with_tls, run_server_with_tls_holder,
+    build_tls_acceptor, reload_state_from_file_with_tls, run_server_thread_per_core,
     TlsAcceptorHolder,
 };
 use axle::telemetry::init_logging_and_tracing;
@@ -641,7 +641,8 @@ fn spawn_sighup_reloader(
     });
 }
 
-#[tokio::main]
+#[cfg_attr(target_os = "linux", tokio::main(worker_threads = 1))]
+#[cfg_attr(not(target_os = "linux"), tokio::main)]
 async fn main() -> ExitCode {
     let command = match parse_cli() {
         Ok(cmd) => cmd,
@@ -723,7 +724,7 @@ async fn main() -> ExitCode {
             #[cfg(unix)]
             spawn_sighup_reloader(Arc::clone(&holder), Arc::clone(&tls_holder), config);
 
-            let run_res = run_server_with_tls_holder(holder, tls_holder, shutdown_signal()).await;
+            let run_res = run_server_thread_per_core(holder, tls_holder, shutdown_signal()).await;
             let _ = tokio::task::spawn_blocking(move || telemetry_guard.shutdown()).await;
 
             if let Err(e) = run_res {

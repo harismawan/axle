@@ -1,0 +1,1315 @@
+//! Direct thread-local HTTP/1.1 keep-alive upstream pool & fast-path transport.
+//!
+//! Bypasses `hyper_util::client::legacy::Client`'s global `Mutex` pool, per-connection
+//! background `tokio::spawn` task, and `mpsc`/`oneshot` channels for plain `http://`
+//! HTTP/1.1 upstreams:
+//! - Drives `TcpStream` writes and reads directly inside the request future on the same task.
+//! - Pools idle connections + reusable `BytesMut` read/write buffers in a `thread_local!`
+//!   map keyed by `authority` (zero locks, zero cross-core cache bouncing, zero alloc lookup).
+//! - Serializes common upstream requests directly into `write_buf` without allocating a
+//!   `HeaderMap` (and reuses a thread-local scratch `HeaderMap` when full header rules apply).
+//! - Parses response headers with SIMD-accelerated `httparse` and strips hop-by-hop headers
+//!   in a single pass.
+//! - Supports `Content-Length` (inline buffered fast path <= 256 KiB and streaming > 256 KiB),
+//!   `Transfer-Encoding: chunked` (with trailer forwarding), close-delimited streams (SSE),
+//!   `1xx` interim responses, and transparent single-retry on stale keep-alive sockets.
+
+use crate::config::compiled::HostOverride;
+use crate::middleware::health::HostInFlightGuard;
+use crate::proxy::client::is_hop_by_hop_header;
+use crate::proxy::upstream::{populate_upstream_headers, UpstreamHeaderCtx};
+use bytes::{BufMut, Bytes, BytesMut};
+use http::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_LENGTH, HOST};
+use http::{Method, StatusCode, Uri};
+use hyper::body::{Body, Frame, SizeHint};
+use parking_lot::Mutex;
+use smallvec::SmallVec;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::fmt;
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
+use tokio::net::TcpStream;
+
+const MAX_RESP_HEADER_BYTES: usize = 64 * 1024;
+const INLINE_BODY_MAX_BYTES: usize = 256 * 1024;
+const INITIAL_WRITE_CAP: usize = 4096;
+const INITIAL_READ_CAP: usize = 8192;
+const MAX_RETAINED_BUF_CAP: usize = 64 * 1024;
+const MAX_POOLED_HOSTS: usize = 256;
+
+#[derive(Debug)]
+pub enum ProxyBodyError {
+    Hyper(hyper::Error),
+    Io(io::Error),
+}
+
+impl fmt::Display for ProxyBodyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Hyper(e) => write!(f, "{e}"),
+            Self::Io(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for ProxyBodyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Hyper(e) => Some(e),
+            Self::Io(e) => Some(e),
+        }
+    }
+}
+
+impl From<hyper::Error> for ProxyBodyError {
+    #[inline]
+    fn from(e: hyper::Error) -> Self {
+        Self::Hyper(e)
+    }
+}
+
+impl From<io::Error> for ProxyBodyError {
+    #[inline]
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+/// Runtime pool settings passed from `CompiledGateway` to `fast_http1`.
+#[derive(Clone, Copy)]
+pub struct FastPoolConfig {
+    pub max_idle_per_host: usize,
+    pub idle_timeout: Duration,
+    pub connect_timeout: Duration,
+    pub tcp_nodelay: bool,
+    pub tcp_keepalive: Option<Duration>,
+}
+
+static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Shareable handle to the fast HTTP/1.1 connection pool (preserved across SIGHUP reload
+/// whenever pool settings are unchanged).
+///
+/// - On thread-per-core worker threads (`set_thread_per_core_mode(true)`), uses a pure
+///   `thread_local! RefCell` pool with zero locks and zero atomic RMWs.
+/// - On multi-thread Tokio runtimes (e.g. integration tests), uses a lightweight
+///   `parking_lot::Mutex` pool so idle connections are shared across worker threads.
+#[derive(Clone)]
+pub struct FastPoolHandle {
+    id: u64,
+    pub cfg: FastPoolConfig,
+    shared: Arc<Mutex<FastH1Pool>>,
+}
+
+impl FastPoolHandle {
+    pub fn new(cfg: FastPoolConfig) -> Self {
+        Self {
+            id: NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed),
+            cfg,
+            shared: Arc::new(Mutex::new(FastH1Pool::new())),
+        }
+    }
+
+    #[inline]
+    fn pop(&self, authority: &str) -> Option<PooledH1Conn> {
+        if is_thread_per_core() {
+            FAST_H1_POOL.with(|p| {
+                let mut pool = p.borrow_mut();
+                if pool.generation != self.id {
+                    pool.hosts.clear();
+                    pool.generation = self.id;
+                    return None;
+                }
+                pool.pop(authority, self.cfg.idle_timeout)
+            })
+        } else {
+            self.shared.lock().pop(authority, self.cfg.idle_timeout)
+        }
+    }
+
+    #[inline]
+    fn push(&self, authority: &str, conn: PooledH1Conn) {
+        if self.cfg.max_idle_per_host == 0 {
+            return;
+        }
+        if is_thread_per_core() {
+            FAST_H1_POOL.with(|p| {
+                let mut pool = p.borrow_mut();
+                if pool.generation != self.id {
+                    pool.hosts.clear();
+                    pool.generation = self.id;
+                }
+                pool.push(authority, conn, self.cfg.max_idle_per_host);
+            });
+        } else {
+            self.shared
+                .lock()
+                .push(authority, conn, self.cfg.max_idle_per_host);
+        }
+    }
+}
+
+struct PooledH1Conn {
+    stream: TcpStream,
+    write_buf: BytesMut,
+    read_buf: BytesMut,
+    idle_since: Instant,
+}
+
+impl PooledH1Conn {
+    fn new(stream: TcpStream) -> Self {
+        Self {
+            stream,
+            write_buf: BytesMut::with_capacity(INITIAL_WRITE_CAP),
+            read_buf: BytesMut::with_capacity(INITIAL_READ_CAP),
+            idle_since: Instant::now(),
+        }
+    }
+
+    #[inline]
+    fn reset_for_pool(&mut self) {
+        self.write_buf.clear();
+        if self.write_buf.capacity() > MAX_RETAINED_BUF_CAP {
+            self.write_buf = BytesMut::with_capacity(INITIAL_WRITE_CAP);
+        }
+        self.read_buf.clear();
+        if self.read_buf.capacity() > MAX_RETAINED_BUF_CAP {
+            self.read_buf = BytesMut::with_capacity(INITIAL_READ_CAP);
+        }
+        self.idle_since = Instant::now();
+    }
+}
+
+struct FastH1Pool {
+    generation: u64,
+    hosts: HashMap<Box<str>, Vec<PooledH1Conn>>,
+}
+
+impl FastH1Pool {
+    fn new() -> Self {
+        Self {
+            generation: 0,
+            hosts: HashMap::with_capacity(16),
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self, authority: &str, idle_timeout: Duration) -> Option<PooledH1Conn> {
+        let bucket = self.hosts.get_mut(authority)?;
+        while let Some(conn) = bucket.pop() {
+            if conn.idle_since.elapsed() <= idle_timeout {
+                return Some(conn);
+            }
+            // Expired connection is dropped here
+        }
+        None
+    }
+
+    #[inline]
+    fn push(&mut self, authority: &str, mut conn: PooledH1Conn, max_idle_per_host: usize) {
+        if max_idle_per_host == 0 {
+            return;
+        }
+        conn.reset_for_pool();
+        if let Some(bucket) = self.hosts.get_mut(authority) {
+            if bucket.len() < max_idle_per_host {
+                bucket.push(conn);
+            }
+            return;
+        }
+        if self.hosts.len() >= MAX_POOLED_HOSTS {
+            // Evict empty buckets first; if still full, drop conn rather than growing unboundedly
+            self.hosts.retain(|_, v| !v.is_empty());
+            if self.hosts.len() >= MAX_POOLED_HOSTS {
+                return;
+            }
+        }
+        let mut v = Vec::with_capacity(max_idle_per_host.min(16));
+        v.push(conn);
+        self.hosts.insert(authority.into(), v);
+    }
+}
+
+thread_local! {
+    static THREAD_PER_CORE: Cell<bool> = const { Cell::new(false) };
+    static FAST_H1_POOL: RefCell<FastH1Pool> = RefCell::new(FastH1Pool::new());
+    static SCRATCH_REQ_HEADERS: RefCell<HeaderMap> = RefCell::new(HeaderMap::with_capacity(16));
+}
+
+#[inline]
+pub(crate) fn set_thread_per_core_mode(enabled: bool) {
+    THREAD_PER_CORE.with(|c| c.set(enabled));
+}
+
+#[inline]
+fn is_thread_per_core() -> bool {
+    THREAD_PER_CORE.with(Cell::get)
+}
+
+/// Clear all thread-local pooled connections (useful in tests or shutdown).
+#[allow(dead_code)]
+pub(crate) fn clear_thread_pool() {
+    FAST_H1_POOL.with(|p| p.borrow_mut().hosts.clear());
+}
+
+async fn connect_fresh(
+    authority: &str,
+    cfg: &FastPoolConfig,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<PooledH1Conn, (StatusCode, String)> {
+    let connect_fut = async {
+        // Fast path: numeric IP:port (avoids DNS resolver threadpool hop completely)
+        if let Ok(sock_addr) = authority.parse::<SocketAddr>() {
+            TcpStream::connect(sock_addr).await
+        } else if let Some((host, port_str)) = authority.rsplit_once(':') {
+            let port: u16 = port_str.parse().unwrap_or(80);
+            let host = host.trim_start_matches('[').trim_end_matches(']');
+            TcpStream::connect((host, port)).await
+        } else {
+            let host = authority.trim_start_matches('[').trim_end_matches(']');
+            TcpStream::connect((host, 80u16)).await
+        }
+    };
+
+    let now = tokio::time::Instant::now();
+    let conn_deadline = crate::proxy::upstream::deadline_after(now, cfg.connect_timeout);
+    let eff_deadline = match deadline {
+        Some(dl) => dl.min(conn_deadline),
+        None => conn_deadline,
+    };
+
+    let stream = match tokio::time::timeout_at(eff_deadline, connect_fut).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                format!("upstream connect failed: {e}"),
+            ));
+        }
+        Err(_) => {
+            return Err((
+                StatusCode::GATEWAY_TIMEOUT,
+                "upstream connect timed out".into(),
+            ));
+        }
+    };
+
+    let _ = stream.set_nodelay(cfg.tcp_nodelay);
+    if let Some(ka) = cfg.tcp_keepalive.filter(|d| !d.is_zero()) {
+        let sock_ref = socket2::SockRef::from(&stream);
+        let tcp_ka = socket2::TcpKeepalive::new().with_time(ka);
+        let _ = sock_ref.set_tcp_keepalive(&tcp_ka);
+    }
+
+    Ok(PooledH1Conn::new(stream))
+}
+
+#[inline]
+fn write_header_line(buf: &mut BytesMut, name: &[u8], val: &[u8]) {
+    buf.put_slice(name);
+    buf.put_slice(b": ");
+    buf.put_slice(val);
+    buf.put_slice(b"\r\n");
+}
+
+#[inline]
+fn write_usize_ascii(buf: &mut BytesMut, mut n: usize) {
+    if n == 0 {
+        buf.put_u8(b'0');
+        return;
+    }
+    let mut tmp = [0u8; 20];
+    let mut i = tmp.len();
+    while n > 0 {
+        i -= 1;
+        tmp[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    buf.put_slice(&tmp[i..]);
+}
+
+/// Serialize HTTP/1.1 request line, headers, and optional buffered body into `buf`.
+fn serialize_request(
+    buf: &mut BytesMut,
+    method: &Method,
+    target_uri: &Uri,
+    authority: &str,
+    ctx: &UpstreamHeaderCtx<'_>,
+    body: Option<&Bytes>,
+    strip_accept_encoding: bool,
+) {
+    buf.clear();
+
+    // Request line: `METHOD /path?query HTTP/1.1\r\n`
+    buf.put_slice(method.as_str().as_bytes());
+    buf.put_u8(b' ');
+    let pq = target_uri
+        .path_and_query()
+        .map(|p| p.as_str())
+        .unwrap_or("/");
+    buf.put_slice(pq.as_bytes());
+    buf.put_slice(b" HTTP/1.1\r\n");
+
+    let body_len = body.map_or(0, Bytes::len);
+    let need_cl = body_len > 0 || matches!(*method, Method::POST | Method::PUT | Method::PATCH);
+
+    let scan_req_headers = !ctx.endpoint.input_headers.is_none();
+    let simple_fast = !scan_req_headers
+        && !ctx.has_body
+        && ctx.backend.extra_headers.is_empty()
+        && ctx.backend.add_headers.is_empty();
+
+    if simple_fast {
+        // Ultra-fast path: zero HeaderMap allocation!
+        // Emit Host header according to backend.host_override
+        match &ctx.backend.host_override {
+            HostOverride::Default => write_header_line(buf, b"host", authority.as_bytes()),
+            HostOverride::Fixed(hv) => write_header_line(buf, b"host", hv.as_bytes()),
+            HostOverride::Preserve => {
+                if let Some(hv) = ctx.req_headers.get(HOST) {
+                    write_header_line(buf, b"host", hv.as_bytes());
+                } else if let Some(auth) = ctx.req_authority {
+                    write_header_line(buf, b"host", auth.as_str().as_bytes());
+                } else {
+                    write_header_line(buf, b"host", authority.as_bytes());
+                }
+            }
+        }
+
+        // Emit forwarding headers (skip any overridden by propagated_headers)
+        for (name, val) in ctx.forwarding_headers {
+            if !ctx.propagated_headers.iter().any(|(pn, _)| pn == name) {
+                write_header_line(buf, name.as_str().as_bytes(), val.as_bytes());
+            }
+        }
+        for (name, val) in ctx.propagated_headers {
+            write_header_line(buf, name.as_str().as_bytes(), val.as_bytes());
+        }
+        if need_cl {
+            buf.put_slice(b"content-length: ");
+            write_usize_ascii(buf, body_len);
+            buf.put_slice(b"\r\n");
+        }
+        buf.put_slice(b"\r\n");
+    } else {
+        // General path: reuse thread-local HeaderMap with exact `populate_upstream_headers` semantics
+        SCRATCH_REQ_HEADERS.with(|cell| {
+            let mut hdrs = cell.borrow_mut();
+            hdrs.clear();
+            if strip_accept_encoding {
+                populate_upstream_headers::<false, true, false>(&mut hdrs, ctx);
+            } else {
+                populate_upstream_headers::<false, false, true>(&mut hdrs, ctx);
+            }
+            if !hdrs.contains_key(HOST) {
+                write_header_line(buf, b"host", authority.as_bytes());
+            }
+            let mut wrote_cl = false;
+            for (name, val) in hdrs.iter() {
+                if name == CONTENT_LENGTH {
+                    wrote_cl = true;
+                }
+                write_header_line(buf, name.as_str().as_bytes(), val.as_bytes());
+            }
+            if need_cl && !wrote_cl {
+                buf.put_slice(b"content-length: ");
+                write_usize_ascii(buf, body_len);
+                buf.put_slice(b"\r\n");
+            }
+            buf.put_slice(b"\r\n");
+            hdrs.clear();
+        });
+    }
+
+    if let Some(b) = body {
+        if !b.is_empty() {
+            buf.put_slice(b);
+        }
+    }
+}
+
+/// Parsed HTTP/1.1 response header metadata.
+struct ParsedRespHead {
+    status: StatusCode,
+    headers: HeaderMap,
+    content_length: Option<usize>,
+    is_chunked: bool,
+    conn_close: bool,
+}
+
+#[inline]
+fn is_stripped_resp_header(lower_name: &[u8], preserve_cl: bool) -> bool {
+    if lower_name == b"content-length" {
+        return !preserve_cl;
+    }
+    lower_name == b"host" || is_hop_by_hop_header(std::str::from_utf8(lower_name).unwrap_or(""))
+}
+
+fn parse_response_head(
+    raw_headers: &[httparse::Header<'_>],
+    code: u16,
+    version: u8,
+    preserve_content_length: bool,
+) -> Result<ParsedRespHead, (StatusCode, String)> {
+    let status = StatusCode::from_u16(code).map_err(|_| {
+        (
+            StatusCode::BAD_GATEWAY,
+            format!("invalid upstream status code: {code}"),
+        )
+    })?;
+
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    let mut saw_conn_close = false;
+    let mut saw_conn_keep_alive = false;
+    let mut nominated: SmallVec<[HeaderName; 4]> = SmallVec::new();
+
+    // Pass 1: inspect framing and Connection-nominated hop-by-hop headers (zero alloc for common case)
+    for h in raw_headers {
+        let name_bytes = h.name.as_bytes();
+        if name_bytes.eq_ignore_ascii_case(b"content-length") {
+            let s = std::str::from_utf8(h.value)
+                .map_err(|_| {
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        "invalid upstream content-length".into(),
+                    )
+                })?
+                .trim();
+            // RFC 9112 §6.3: comma-separated identical values or multiple identical headers
+            for part in s.split(',') {
+                let parsed: usize = part.trim().parse().map_err(|_| {
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        "invalid upstream content-length".into(),
+                    )
+                })?;
+                if let Some(prev) = content_length {
+                    if prev != parsed {
+                        return Err((
+                            StatusCode::BAD_GATEWAY,
+                            "conflicting upstream content-length headers".into(),
+                        ));
+                    }
+                } else {
+                    content_length = Some(parsed);
+                }
+            }
+        } else if name_bytes.eq_ignore_ascii_case(b"transfer-encoding") {
+            if let Ok(s) = std::str::from_utf8(h.value) {
+                for tok in s.split(',') {
+                    if tok.trim().eq_ignore_ascii_case("chunked") {
+                        is_chunked = true;
+                    }
+                }
+            }
+        } else if name_bytes.eq_ignore_ascii_case(b"connection") {
+            if let Ok(s) = std::str::from_utf8(h.value) {
+                for tok in s.split(',') {
+                    let t = tok.trim();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    if t.eq_ignore_ascii_case("close") {
+                        saw_conn_close = true;
+                    } else if t.eq_ignore_ascii_case("keep-alive") {
+                        saw_conn_keep_alive = true;
+                    } else if let Ok(hn) = HeaderName::from_bytes(t.as_bytes()) {
+                        nominated.push(hn);
+                    }
+                }
+            }
+        }
+    }
+
+    // RFC 9112 §6.3: Transfer-Encoding overrides Content-Length
+    if is_chunked {
+        content_length = None;
+    }
+
+    let conn_close = if version == 0 {
+        !saw_conn_keep_alive || saw_conn_close
+    } else {
+        saw_conn_close
+    };
+
+    // Pass 2: copy kept response headers directly into pre-sized HeaderMap
+    let mut headers = HeaderMap::with_capacity(raw_headers.len() + 2);
+    let keep_cl = preserve_content_length && !is_chunked;
+    for h in raw_headers {
+        let Ok(hn) = HeaderName::from_bytes(h.name.as_bytes()) else {
+            continue;
+        };
+        if is_stripped_resp_header(hn.as_str().as_bytes(), keep_cl) {
+            continue;
+        }
+        if !nominated.is_empty() && nominated.contains(&hn) {
+            continue;
+        }
+        let hv = HeaderValue::from_bytes(h.value).map_err(|_| {
+            (
+                StatusCode::BAD_GATEWAY,
+                "invalid upstream header value".into(),
+            )
+        })?;
+        headers.append(hn, hv);
+    }
+
+    Ok(ParsedRespHead {
+        status,
+        headers,
+        content_length,
+        is_chunked,
+        conn_close,
+    })
+}
+
+fn try_parse_head(
+    buf: &[u8],
+    preserve_content_length: bool,
+) -> Result<Option<(usize, ParsedRespHead)>, (StatusCode, String)> {
+    let mut stack_hdrs = [httparse::EMPTY_HEADER; 64];
+    let mut resp = httparse::Response::new(&mut stack_hdrs);
+    match resp.parse(buf) {
+        Ok(httparse::Status::Complete(n)) => {
+            let code = resp.code.unwrap_or(502);
+            let ver = resp.version.unwrap_or(1);
+            let parsed = parse_response_head(resp.headers, code, ver, preserve_content_length)?;
+            Ok(Some((n, parsed)))
+        }
+        Ok(httparse::Status::Partial) => Ok(None),
+        Err(httparse::Error::TooManyHeaders) => {
+            let mut heap_hdrs = vec![httparse::EMPTY_HEADER; 256];
+            let mut resp2 = httparse::Response::new(&mut heap_hdrs);
+            match resp2.parse(buf) {
+                Ok(httparse::Status::Complete(n)) => {
+                    let code = resp2.code.unwrap_or(502);
+                    let ver = resp2.version.unwrap_or(1);
+                    let parsed =
+                        parse_response_head(resp2.headers, code, ver, preserve_content_length)?;
+                    Ok(Some((n, parsed)))
+                }
+                Ok(httparse::Status::Partial) => Ok(None),
+                Err(e) => Err((
+                    StatusCode::BAD_GATEWAY,
+                    format!("malformed upstream HTTP response: {e}"),
+                )),
+            }
+        }
+        Err(e) => Err((
+            StatusCode::BAD_GATEWAY,
+            format!("malformed upstream HTTP response: {e}"),
+        )),
+    }
+}
+
+/// Output of `execute_fast_http1`: either an inline buffered body (pooled socket already
+/// returned!) or a streaming `FastHttp1Stream` that returns the socket to the pool on EOF.
+pub(crate) enum FastH1Body {
+    Buffered(Bytes),
+    Stream(Box<FastHttp1Stream>),
+}
+
+pub(crate) struct FastH1Response {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: FastH1Body,
+}
+
+#[inline]
+fn status_has_no_body(method: &Method, status: StatusCode) -> bool {
+    *method == Method::HEAD
+        || status == StatusCode::NO_CONTENT
+        || status == StatusCode::NOT_MODIFIED
+        || status.is_informational()
+}
+
+/// Execute a single HTTP/1.1 upstream attempt directly on a pooled socket.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_fast_http1_attempt(
+    authority: &str,
+    method: &Method,
+    target_uri: &Uri,
+    header_ctx: &UpstreamHeaderCtx<'_>,
+    req_body: Option<&Bytes>,
+    pool: &FastPoolHandle,
+    buffer_for_cache: bool,
+    preserve_content_length: bool,
+    strip_accept_encoding: bool,
+    max_body_bytes: usize,
+    host_in_flight: Option<HostInFlightGuard>,
+    need_inner_timeout: bool,
+    attempt_deadline: tokio::time::Instant,
+) -> Result<FastH1Response, (StatusCode, String, bool)> {
+    // Result Err third bool = `is_backend_fault` (false when local max_body_bytes exceeded)
+    let fut = execute_fast_http1_inner(
+        authority,
+        method,
+        target_uri,
+        header_ctx,
+        req_body,
+        pool,
+        buffer_for_cache,
+        preserve_content_length,
+        strip_accept_encoding,
+        max_body_bytes,
+        host_in_flight,
+        if need_inner_timeout {
+            Some(attempt_deadline)
+        } else {
+            None
+        },
+    );
+
+    if need_inner_timeout {
+        match tokio::time::timeout_at(attempt_deadline, fut).await {
+            Ok(res) => res,
+            Err(_) => Err((
+                StatusCode::GATEWAY_TIMEOUT,
+                "upstream request timed out".into(),
+                true,
+            )),
+        }
+    } else {
+        fut.await
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_fast_http1_inner(
+    authority: &str,
+    method: &Method,
+    target_uri: &Uri,
+    header_ctx: &UpstreamHeaderCtx<'_>,
+    req_body: Option<&Bytes>,
+    pool: &FastPoolHandle,
+    buffer_for_cache: bool,
+    preserve_content_length: bool,
+    strip_accept_encoding: bool,
+    max_body_bytes: usize,
+    host_in_flight: Option<HostInFlightGuard>,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<FastH1Response, (StatusCode, String, bool)> {
+    // Allow at most 1 transparent reconnect if a reused idle keep-alive socket was closed by upstream
+    let mut allow_stale_retry = true;
+
+    let (mut conn, head) = loop {
+        let (mut conn, reused) = match pool.pop(authority) {
+            Some(c) => (c, true),
+            None => (
+                connect_fresh(authority, &pool.cfg, deadline)
+                    .await
+                    .map_err(|(s, m)| (s, m, true))?,
+                false,
+            ),
+        };
+
+        serialize_request(
+            &mut conn.write_buf,
+            method,
+            target_uri,
+            authority,
+            header_ctx,
+            req_body,
+            strip_accept_encoding,
+        );
+
+        if let Err(e) = conn.stream.write_all(&conn.write_buf).await {
+            if reused && allow_stale_retry {
+                allow_stale_retry = false;
+                continue;
+            }
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                format!("upstream write failed: {e}"),
+                true,
+            ));
+        }
+
+        // Read response headers (skipping any 1xx interim responses)
+        conn.read_buf.clear();
+        let mut stale_eof = false;
+        let head = loop {
+            if !conn.read_buf.is_empty() {
+                match try_parse_head(&conn.read_buf, preserve_content_length)
+                    .map_err(|(s, m)| (s, m, true))?
+                {
+                    Some((header_len, parsed)) => {
+                        let _ = conn.read_buf.split_to(header_len);
+                        if parsed.status.is_informational()
+                            && parsed.status != StatusCode::SWITCHING_PROTOCOLS
+                        {
+                            // Skip 100 Continue / 103 Early Hints and parse next response head
+                            continue;
+                        }
+                        break parsed;
+                    }
+                    None => {
+                        if conn.read_buf.len() >= MAX_RESP_HEADER_BYTES {
+                            return Err((
+                                StatusCode::BAD_GATEWAY,
+                                "upstream response headers exceeded 64 KiB".into(),
+                                true,
+                            ));
+                        }
+                    }
+                }
+            }
+
+            if conn.read_buf.capacity() - conn.read_buf.len() < 4096 {
+                conn.read_buf.reserve(8192);
+            }
+            match conn.stream.read_buf(&mut conn.read_buf).await {
+                Ok(0) => {
+                    if conn.read_buf.is_empty() && reused && allow_stale_retry {
+                        stale_eof = true;
+                        break ParsedRespHead {
+                            status: StatusCode::BAD_GATEWAY,
+                            headers: HeaderMap::new(),
+                            content_length: None,
+                            is_chunked: false,
+                            conn_close: true,
+                        };
+                    }
+                    return Err((
+                        StatusCode::BAD_GATEWAY,
+                        "upstream closed connection before sending response".into(),
+                        true,
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    if conn.read_buf.is_empty() && reused && allow_stale_retry {
+                        stale_eof = true;
+                        break ParsedRespHead {
+                            status: StatusCode::BAD_GATEWAY,
+                            headers: HeaderMap::new(),
+                            content_length: None,
+                            is_chunked: false,
+                            conn_close: true,
+                        };
+                    }
+                    return Err((
+                        StatusCode::BAD_GATEWAY,
+                        format!("upstream read failed: {e}"),
+                        true,
+                    ));
+                }
+            }
+        };
+
+        if stale_eof {
+            allow_stale_retry = false;
+            continue;
+        }
+        break (conn, head);
+    };
+
+    // Case 1: Responses with no body (HEAD, 204, 304, Content-Length: 0)
+    if status_has_no_body(method, head.status) || head.content_length == Some(0) {
+        if !head.conn_close && conn.read_buf.is_empty() {
+            pool.push(authority, conn);
+        }
+        drop(host_in_flight);
+        return Ok(FastH1Response {
+            status: head.status,
+            headers: head.headers,
+            body: FastH1Body::Buffered(Bytes::new()),
+        });
+    }
+
+    // Case 2: Known Content-Length fitting inline fast path (<= 256 KiB) or buffering for cache
+    if let Some(cl) = head.content_length {
+        if buffer_for_cache && cl > max_body_bytes {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                "upstream response exceeded max_body_bytes".into(),
+                false,
+            ));
+        }
+        if buffer_for_cache || cl <= INLINE_BODY_MAX_BYTES {
+            if conn.read_buf.len() < cl {
+                conn.read_buf.reserve(cl - conn.read_buf.len());
+                while conn.read_buf.len() < cl {
+                    match conn.stream.read_buf(&mut conn.read_buf).await {
+                        Ok(0) => {
+                            return Err((
+                                StatusCode::BAD_GATEWAY,
+                                "upstream closed connection prematurely".into(),
+                                true,
+                            ));
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            return Err((
+                                StatusCode::BAD_GATEWAY,
+                                format!("upstream body read failed: {e}"),
+                                true,
+                            ));
+                        }
+                    }
+                }
+            }
+            let body = conn.read_buf.split_to(cl).freeze();
+            if !head.conn_close && conn.read_buf.is_empty() {
+                pool.push(authority, conn);
+            }
+            drop(host_in_flight);
+            return Ok(FastH1Response {
+                status: head.status,
+                headers: head.headers,
+                body: FastH1Body::Buffered(body),
+            });
+        }
+
+        // Large Content-Length streaming (> 256 KiB, !buffer_for_cache)
+        return Ok(FastH1Response {
+            status: head.status,
+            headers: head.headers,
+            body: FastH1Body::Stream(Box::new(FastHttp1Stream {
+                conn: Some(conn),
+                authority: authority.into(),
+                pool: pool.clone(),
+                conn_close: head.conn_close,
+                mode: StreamMode::Fixed { remaining: cl },
+                _host_in_flight: host_in_flight,
+            })),
+        });
+    }
+
+    // Case 3: Chunked response
+    if head.is_chunked {
+        if buffer_for_cache {
+            let body = read_chunked_buffered(&mut conn, max_body_bytes).await?;
+            if !head.conn_close && conn.read_buf.is_empty() {
+                pool.push(authority, conn);
+            }
+            drop(host_in_flight);
+            return Ok(FastH1Response {
+                status: head.status,
+                headers: head.headers,
+                body: FastH1Body::Buffered(body),
+            });
+        }
+
+        return Ok(FastH1Response {
+            status: head.status,
+            headers: head.headers,
+            body: FastH1Body::Stream(Box::new(FastHttp1Stream {
+                conn: Some(conn),
+                authority: authority.into(),
+                pool: pool.clone(),
+                conn_close: head.conn_close,
+                mode: StreamMode::Chunked(ChunkState::SizeLine),
+                _host_in_flight: host_in_flight,
+            })),
+        });
+    }
+
+    // Case 4: Close-delimited response (no Content-Length and not chunked)
+    if buffer_for_cache {
+        let mut out = BytesMut::new();
+        if !conn.read_buf.is_empty() {
+            if conn.read_buf.len() > max_body_bytes {
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    "upstream response exceeded max_body_bytes".into(),
+                    false,
+                ));
+            }
+            out.extend_from_slice(&conn.read_buf);
+            conn.read_buf.clear();
+        }
+        loop {
+            match conn.stream.read_buf(&mut conn.read_buf).await {
+                Ok(0) => break,
+                Ok(_) => {
+                    if out.len() + conn.read_buf.len() > max_body_bytes {
+                        return Err((
+                            StatusCode::BAD_GATEWAY,
+                            "upstream response exceeded max_body_bytes".into(),
+                            false,
+                        ));
+                    }
+                    out.extend_from_slice(&conn.read_buf);
+                    conn.read_buf.clear();
+                }
+                Err(e) => {
+                    return Err((
+                        StatusCode::BAD_GATEWAY,
+                        format!("upstream body read failed: {e}"),
+                        true,
+                    ));
+                }
+            }
+        }
+        drop(host_in_flight);
+        return Ok(FastH1Response {
+            status: head.status,
+            headers: head.headers,
+            body: FastH1Body::Buffered(out.freeze()),
+        });
+    }
+
+    Ok(FastH1Response {
+        status: head.status,
+        headers: head.headers,
+        body: FastH1Body::Stream(Box::new(FastHttp1Stream {
+            conn: Some(conn),
+            authority: authority.into(),
+            pool: pool.clone(),
+            conn_close: true,
+            mode: StreamMode::UntilEof,
+            _host_in_flight: host_in_flight,
+        })),
+    })
+}
+
+async fn read_chunked_buffered(
+    conn: &mut PooledH1Conn,
+    max_body_bytes: usize,
+) -> Result<Bytes, (StatusCode, String, bool)> {
+    let mut out = BytesMut::new();
+    let mut state = ChunkState::SizeLine;
+    loop {
+        match step_chunked(&mut conn.read_buf, &mut state) {
+            ChunkStep::Data(chunk) => {
+                if out.len() + chunk.len() > max_body_bytes {
+                    return Err((
+                        StatusCode::BAD_GATEWAY,
+                        "upstream response exceeded max_body_bytes".into(),
+                        false,
+                    ));
+                }
+                out.extend_from_slice(&chunk);
+            }
+            ChunkStep::Eof(_) => return Ok(out.freeze()),
+            ChunkStep::NeedMore => {
+                if conn.read_buf.capacity() - conn.read_buf.len() < 4096 {
+                    conn.read_buf.reserve(8192);
+                }
+                match conn.stream.read_buf(&mut conn.read_buf).await {
+                    Ok(0) => {
+                        return Err((
+                            StatusCode::BAD_GATEWAY,
+                            "upstream closed connection mid-chunk".into(),
+                            true,
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        return Err((
+                            StatusCode::BAD_GATEWAY,
+                            format!("upstream chunk read failed: {e}"),
+                            true,
+                        ));
+                    }
+                }
+            }
+            ChunkStep::Err(msg) => {
+                return Err((StatusCode::BAD_GATEWAY, msg.into(), true));
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+enum ChunkState {
+    SizeLine,
+    Data { remaining: usize },
+    DataCrlf,
+    Trailers,
+    Done,
+}
+
+enum ChunkStep {
+    Data(Bytes),
+    Eof(Option<HeaderMap>),
+    NeedMore,
+    Err(&'static str),
+}
+
+fn find_crlf(buf: &[u8]) -> Option<usize> {
+    buf.windows(2).position(|w| w == b"\r\n")
+}
+
+fn step_chunked(buf: &mut BytesMut, state: &mut ChunkState) -> ChunkStep {
+    loop {
+        match state {
+            ChunkState::SizeLine => {
+                let Some(pos) = find_crlf(buf) else {
+                    if buf.len() > 4096 {
+                        return ChunkStep::Err("chunk size line too long");
+                    }
+                    return ChunkStep::NeedMore;
+                };
+                let line = buf.split_to(pos + 2);
+                let size_str = match std::str::from_utf8(&line[..pos]) {
+                    Ok(s) => s.split(';').next().unwrap_or("").trim(),
+                    Err(_) => return ChunkStep::Err("invalid chunk size encoding"),
+                };
+                let Ok(size) = usize::from_str_radix(size_str, 16) else {
+                    return ChunkStep::Err("invalid hex chunk size");
+                };
+                if size == 0 {
+                    *state = ChunkState::Trailers;
+                } else {
+                    *state = ChunkState::Data { remaining: size };
+                }
+            }
+            ChunkState::Data { remaining } => {
+                if buf.is_empty() {
+                    return ChunkStep::NeedMore;
+                }
+                let take = (*remaining).min(buf.len());
+                let chunk = buf.split_to(take).freeze();
+                *remaining -= take;
+                if *remaining == 0 {
+                    *state = ChunkState::DataCrlf;
+                }
+                return ChunkStep::Data(chunk);
+            }
+            ChunkState::DataCrlf => {
+                if buf.len() < 2 {
+                    return ChunkStep::NeedMore;
+                }
+                if &buf[..2] != b"\r\n" {
+                    return ChunkStep::Err("missing CRLF after chunk data");
+                }
+                let _ = buf.split_to(2);
+                *state = ChunkState::SizeLine;
+            }
+            ChunkState::Trailers => {
+                // Empty trailer section: immediate `\r\n`
+                if buf.len() < 2 {
+                    return ChunkStep::NeedMore;
+                }
+                if &buf[..2] == b"\r\n" {
+                    let _ = buf.split_to(2);
+                    *state = ChunkState::Done;
+                    return ChunkStep::Eof(None);
+                }
+                // Non-empty trailers end with `\r\n\r\n`
+                let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    if buf.len() > MAX_RESP_HEADER_BYTES {
+                        return ChunkStep::Err("chunk trailers exceeded limit");
+                    }
+                    return ChunkStep::NeedMore;
+                };
+                let raw = buf.split_to(end + 4);
+                let mut hdrs = [httparse::EMPTY_HEADER; 32];
+                let trailers = match httparse::parse_headers(&raw, &mut hdrs) {
+                    Ok(httparse::Status::Complete((_, parsed))) if !parsed.is_empty() => {
+                        let mut map = HeaderMap::with_capacity(parsed.len());
+                        for h in parsed {
+                            if let (Ok(n), Ok(v)) = (
+                                HeaderName::from_bytes(h.name.as_bytes()),
+                                HeaderValue::from_bytes(h.value),
+                            ) {
+                                map.append(n, v);
+                            }
+                        }
+                        if map.is_empty() {
+                            None
+                        } else {
+                            Some(map)
+                        }
+                    }
+                    _ => None,
+                };
+                *state = ChunkState::Done;
+                return ChunkStep::Eof(trailers);
+            }
+            ChunkState::Done => return ChunkStep::Eof(None),
+        }
+    }
+}
+
+enum StreamMode {
+    Fixed { remaining: usize },
+    Chunked(ChunkState),
+    UntilEof,
+    Done,
+}
+
+/// Zero-spawn streaming response body backed directly by a `PooledH1Conn`.
+/// Returns the socket to the thread-local pool cleanly upon reaching EOF.
+pub struct FastHttp1Stream {
+    conn: Option<PooledH1Conn>,
+    authority: Box<str>,
+    pool: FastPoolHandle,
+    conn_close: bool,
+    mode: StreamMode,
+    _host_in_flight: Option<HostInFlightGuard>,
+}
+
+impl FastHttp1Stream {
+    fn finish_and_recycle(&mut self) {
+        self.mode = StreamMode::Done;
+        if let Some(conn) = self.conn.take() {
+            if !self.conn_close && conn.read_buf.is_empty() {
+                self.pool.push(&self.authority, conn);
+            }
+        }
+        self._host_in_flight = None;
+    }
+
+    fn poll_read_more(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        let Some(conn) = self.conn.as_mut() else {
+            return Poll::Ready(Ok(0));
+        };
+        if conn.read_buf.capacity() - conn.read_buf.len() < 4096 {
+            conn.read_buf.reserve(8192);
+        }
+        let spare = conn.read_buf.spare_capacity_mut();
+        let max_len = spare.len().min(16384);
+        let mut rbuf = ReadBuf::uninit(&mut spare[..max_len]);
+        match Pin::new(&mut conn.stream).poll_read(cx, &mut rbuf) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(())) => {
+                let n = rbuf.filled().len();
+                // SAFETY: `poll_read` initialized `n` bytes of `spare`.
+                unsafe {
+                    let new_len = conn.read_buf.len() + n;
+                    conn.read_buf.set_len(new_len);
+                }
+                Poll::Ready(Ok(n))
+            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+        }
+    }
+}
+
+impl Body for FastHttp1Stream {
+    type Data = Bytes;
+    type Error = ProxyBodyError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        loop {
+            match &mut this.mode {
+                StreamMode::Done => return Poll::Ready(None),
+                StreamMode::Fixed { remaining } => {
+                    if *remaining == 0 {
+                        this.finish_and_recycle();
+                        return Poll::Ready(None);
+                    }
+                    if let Some(conn) = this.conn.as_mut() {
+                        if !conn.read_buf.is_empty() {
+                            let take = (*remaining).min(conn.read_buf.len());
+                            let data = conn.read_buf.split_to(take).freeze();
+                            *remaining -= take;
+                            if *remaining == 0 {
+                                this.finish_and_recycle();
+                            }
+                            return Poll::Ready(Some(Ok(Frame::data(data))));
+                        }
+                    }
+                    match this.poll_read_more(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Ok(0)) => {
+                            this.conn = None;
+                            this.mode = StreamMode::Done;
+                            return Poll::Ready(Some(Err(ProxyBodyError::Io(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "upstream closed before content-length",
+                            )))));
+                        }
+                        Poll::Ready(Ok(_)) => continue,
+                        Poll::Ready(Err(e)) => {
+                            this.conn = None;
+                            this.mode = StreamMode::Done;
+                            return Poll::Ready(Some(Err(ProxyBodyError::Io(e))));
+                        }
+                    }
+                }
+                StreamMode::Chunked(cstate) => {
+                    let step = match this.conn.as_mut() {
+                        Some(conn) => step_chunked(&mut conn.read_buf, cstate),
+                        None => ChunkStep::Eof(None),
+                    };
+                    match step {
+                        ChunkStep::Data(data) => {
+                            return Poll::Ready(Some(Ok(Frame::data(data))));
+                        }
+                        ChunkStep::Eof(trailers) => {
+                            this.finish_and_recycle();
+                            if let Some(t) = trailers {
+                                return Poll::Ready(Some(Ok(Frame::trailers(t))));
+                            }
+                            return Poll::Ready(None);
+                        }
+                        ChunkStep::NeedMore => match this.poll_read_more(cx) {
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(Ok(0)) => {
+                                this.conn = None;
+                                this.mode = StreamMode::Done;
+                                return Poll::Ready(Some(Err(ProxyBodyError::Io(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "upstream closed mid-chunk",
+                                )))));
+                            }
+                            Poll::Ready(Ok(_)) => continue,
+                            Poll::Ready(Err(e)) => {
+                                this.conn = None;
+                                this.mode = StreamMode::Done;
+                                return Poll::Ready(Some(Err(ProxyBodyError::Io(e))));
+                            }
+                        },
+                        ChunkStep::Err(msg) => {
+                            this.conn = None;
+                            this.mode = StreamMode::Done;
+                            return Poll::Ready(Some(Err(ProxyBodyError::Io(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                msg,
+                            )))));
+                        }
+                    }
+                }
+                StreamMode::UntilEof => {
+                    if let Some(conn) = this.conn.as_mut() {
+                        if !conn.read_buf.is_empty() {
+                            let data = conn.read_buf.split().freeze();
+                            return Poll::Ready(Some(Ok(Frame::data(data))));
+                        }
+                    }
+                    match this.poll_read_more(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Ok(0)) => {
+                            this.finish_and_recycle();
+                            return Poll::Ready(None);
+                        }
+                        Poll::Ready(Ok(_)) => continue,
+                        Poll::Ready(Err(e)) => {
+                            this.conn = None;
+                            this.mode = StreamMode::Done;
+                            return Poll::Ready(Some(Err(ProxyBodyError::Io(e))));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        matches!(self.mode, StreamMode::Done)
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self.mode {
+            StreamMode::Done => SizeHint::with_exact(0),
+            StreamMode::Fixed { remaining } => SizeHint::with_exact(remaining as u64),
+            StreamMode::Chunked(_) | StreamMode::UntilEof => SizeHint::default(),
+        }
+    }
+}

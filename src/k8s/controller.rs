@@ -9,7 +9,7 @@ use crate::k8s::types::{
 };
 use crate::k8s::{KubeControllerConfig, KubeMode};
 use crate::proxy::GatewayState;
-use crate::server::{run_server_with_tls_holder, TlsAcceptorHolder};
+use crate::server::{run_server_thread_per_core, TlsAcceptorHolder};
 use crate::tls::{build_tls_acceptor_with_resolver, SniCertResolver};
 use arc_swap::ArcSwap;
 use parking_lot::RwLock;
@@ -51,7 +51,7 @@ pub async fn run_kube_controller(
     let _stop_guard = ShutdownOnDrop(stop_tx.clone());
     let mut handles = spawn_kube_reconciler(client, cfg, stop_rx);
 
-    let res = run_server_with_tls_holder(
+    let res = run_server_thread_per_core(
         Arc::clone(&handles.state_holder),
         Arc::clone(&handles.tls_holder),
         async move {

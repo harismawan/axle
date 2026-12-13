@@ -6,6 +6,7 @@ use crate::proxy::client::{
     parse_connection_headers, UpstreamBody, UpstreamClient, BODY_ERR_CLIENT_ABORT, BODY_ERR_NONE,
     BODY_ERR_TOO_LARGE,
 };
+use crate::proxy::fast_http1::{execute_fast_http1_attempt, FastH1Body, FastPoolHandle};
 use crate::proxy::upstream::{self, UpstreamHeaderCtx};
 use crate::proxy::{full_body, ProxyBody};
 use bytes::Bytes;
@@ -231,7 +232,9 @@ fn check_client_body_error(
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_passthrough(
     client: &UpstreamClient,
+    fast_pool: Option<&FastPoolHandle>,
     metrics: &Metrics,
+    metrics_enabled: bool,
     endpoint: &CompiledEndpoint,
     req_method: &Method,
     req_path: &str,
@@ -322,6 +325,147 @@ pub async fn execute_passthrough(
             prev_host_slot.as_deref(),
         )?;
 
+        // Fast-path direct thread-local HTTP/1.1 keep-alive transport (zero Mutex, zero spawn,
+        // zero mpsc/oneshot channel hop, zero HeaderMap alloc on common passthrough routes).
+        if let Some(pool) = fast_pool.filter(|_| {
+            backend.client.is_none()
+                && !backend.http2_only
+                && !is_ws
+                && !is_streamed
+                && !tracing_enabled
+                && target_uri.scheme_str() == Some("http")
+        }) {
+            if let Some(authority) = target_uri.authority().map(|a| a.as_str()) {
+                let header_ctx = UpstreamHeaderCtx {
+                    endpoint,
+                    backend,
+                    req_headers,
+                    req_authority,
+                    conn_nominated: &conn_nominated,
+                    forwarding_headers,
+                    propagated_headers,
+                    claim_headers,
+                    is_ws: false,
+                    has_body,
+                };
+                if metrics_enabled {
+                    metrics.inc_backend_request();
+                }
+                let call_start = metrics_enabled.then(std::time::Instant::now);
+
+                let fast_res = execute_fast_http1_attempt(
+                    authority,
+                    method,
+                    &target_uri,
+                    &header_ctx,
+                    buffered_body.as_ref(),
+                    pool,
+                    buffer_for_cache,
+                    preserve_content_length,
+                    false,
+                    max_body_bytes,
+                    host_in_flight,
+                    need_inner_timeout,
+                    attempt_deadline,
+                )
+                .await;
+
+                match fast_res {
+                    Ok(fresp) => {
+                        if let Some(cs) = call_start {
+                            backend.metrics.record(cs.elapsed().as_micros() as u64);
+                        }
+                        let status = fresp.status;
+                        if backend.should_retry_status(status) {
+                            if let Some(delay) = upstream::try_acquire_retry_delay(
+                                backend,
+                                metrics,
+                                attempt,
+                                max_attempts,
+                                endpoint_deadline,
+                            ) {
+                                if status.is_server_error() {
+                                    metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+                                    backend.record_passive_outcome(host_slot.as_deref(), true);
+                                } else {
+                                    backend.record_passive_outcome(host_slot.as_deref(), false);
+                                }
+                                last_err = Some(BackendCallError {
+                                    status,
+                                    message: format!(
+                                        "upstream returned status {}",
+                                        status.as_u16()
+                                    ),
+                                });
+                                drop(fresp);
+                                prev_host_slot = host_slot;
+                                if !delay.is_zero() {
+                                    tokio::time::sleep(delay).await;
+                                }
+                                continue;
+                            }
+                        }
+
+                        upstream::record_backend_status_outcome(
+                            backend,
+                            metrics,
+                            host_slot.as_deref(),
+                            &mut cb_permit,
+                            status.is_server_error(),
+                        );
+
+                        let body = match fresp.body {
+                            FastH1Body::Buffered(b) => {
+                                if buffer_for_cache {
+                                    PassthroughBody::Buffered(b)
+                                } else {
+                                    PassthroughBody::Stream(full_body(b))
+                                }
+                            }
+                            FastH1Body::Stream(s) => {
+                                PassthroughBody::Stream(ProxyBody::FastStream(s))
+                            }
+                        };
+                        return Ok(PassthroughResponse {
+                            status,
+                            headers: fresp.headers,
+                            body,
+                        });
+                    }
+                    Err((status, message, is_backend_fault)) => {
+                        if let Some(cs) = call_start {
+                            backend.metrics.record(cs.elapsed().as_micros() as u64);
+                        }
+                        if is_backend_fault {
+                            metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+                            backend.record_passive_outcome(host_slot.as_deref(), true);
+                            last_err = Some(BackendCallError { status, message });
+                            if let Some(delay) = upstream::try_acquire_retry_delay(
+                                backend,
+                                metrics,
+                                attempt,
+                                max_attempts,
+                                endpoint_deadline,
+                            ) {
+                                prev_host_slot = host_slot;
+                                if !delay.is_zero() {
+                                    tokio::time::sleep(delay).await;
+                                }
+                                continue;
+                            }
+                            break;
+                        } else {
+                            backend.record_passive_outcome(host_slot.as_deref(), false);
+                            if let Some(permit) = cb_permit.take() {
+                                permit.disarm_non_failure();
+                            }
+                            return Err(BackendCallError { status, message });
+                        }
+                    }
+                }
+            }
+        }
+
         let out_body = match streamed_body.take() {
             Some(incoming) => UpstreamBody::stream(
                 incoming,
@@ -352,10 +496,12 @@ pub async fn execute_passthrough(
             },
         );
 
-        metrics.inc_backend_request();
+        if metrics_enabled {
+            metrics.inc_backend_request();
+        }
         let attempt_span =
             upstream::start_upstream_span(tracing_enabled, method, &mut upstream_req, attempt);
-        let call_start = std::time::Instant::now();
+        let call_start = metrics_enabled.then(std::time::Instant::now);
 
         let resp_res = upstream::send_upstream_request(
             client,
@@ -389,9 +535,9 @@ pub async fn execute_passthrough(
                     );
                 }
                 metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
-                backend
-                    .metrics
-                    .record(call_start.elapsed().as_micros() as u64);
+                if let Some(cs) = call_start {
+                    backend.metrics.record(cs.elapsed().as_micros() as u64);
+                }
                 backend.record_passive_outcome(host_slot.as_deref(), true);
                 last_err = Some(BackendCallError { status, message });
                 drop(host_in_flight);
@@ -436,9 +582,9 @@ pub async fn execute_passthrough(
             span.record("outcome", outcome);
         }
 
-        backend
-            .metrics
-            .record(call_start.elapsed().as_micros() as u64);
+        if let Some(cs) = call_start {
+            backend.metrics.record(cs.elapsed().as_micros() as u64);
+        }
 
         if backend.should_retry_status(status) {
             if let Some(delay) = upstream::try_acquire_retry_delay(
