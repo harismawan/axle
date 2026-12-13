@@ -358,7 +358,7 @@ pub fn parse_cert_metadata(cert_pem: &[u8], key_pem: &[u8]) -> Result<StoredCert
     // Eagerly validate key PEM & cert/key match so corrupt files can never poison SniCertResolver
     let key = PrivateKeyDer::from_pem_slice(key_pem)
         .map_err(|e| format!("invalid private key PEM: {e}"))?;
-    let signing_key = rustls::crypto::ring::sign::any_supported_type(&key)
+    let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
         .map_err(|e| format!("unsupported private key: {e}"))?;
     let ck = CertifiedKey::new(certs.clone(), signing_key);
     ck.keys_match()

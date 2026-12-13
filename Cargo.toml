@@ -17,7 +17,7 @@ pangolin = []
 # Async runtime & HTTP stack (direct hyper 1.x for minimal overhead)
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "io-util"] }
 # Constrained to 1.13.x: per-stream HTTP/2 write_timeout reset (ConnExecutor + PENDING_H2_STREAM
-# in src/server.rs) relies on hyper 1.13 calling service.call() immediately followed by
+# in src/lib/server.rs) relies on hyper 1.13 calling service.call() immediately followed by
 # exec.execute_h2stream() synchronously with no .await in between (proto/h2/server.rs:312-319).
 # Guarded by integration tests:
 #   - test_h2_stalled_stream_reset_without_killing_quiet_sse_stream
@@ -25,9 +25,12 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal
 #   - test_h2_sole_stalled_stream_reset_within_write_timeout_and_releases_slot
 hyper = { version = "~1.13", features = ["server", "client", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "client-legacy", "http1", "http2"] }
-hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "ring", "webpki-roots", "tls12"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "tls12"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "aws-lc-rs", "webpki-roots", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
 http = "1"
 http-body-util = "0.1"
 httparse = "1"
@@ -69,7 +72,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "regis
 tracing-opentelemetry = { version = "0.34", default-features = false }
 opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "rt-tokio"] }
-opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "grpc-tonic", "tls-ring", "tls-webpki-roots", "http-proto"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "grpc-tonic", "tls-aws-lc", "tls-webpki-roots", "http-proto"] }
 opentelemetry-http = { version = "0.33", default-features = false }
 
 [dev-dependencies]

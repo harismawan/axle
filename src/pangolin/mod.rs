@@ -1,3 +1,4 @@
+pub mod access_log;
 pub mod controller;
 pub mod regex;
 pub mod rule;

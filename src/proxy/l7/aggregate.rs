@@ -565,7 +565,8 @@ async fn call_backend_raw(
                     forwarding_headers,
                     propagated_headers,
                     claim_headers,
-                    is_ws: false,
+                    forward_ws_headers: false,
+                    emit_h1_upgrade: false,
                     has_body: !req_body.is_empty(),
                 };
                 if metrics_enabled {
@@ -728,7 +729,8 @@ async fn call_backend_raw(
                 forwarding_headers,
                 propagated_headers,
                 claim_headers,
-                is_ws: false,
+                forward_ws_headers: false,
+                emit_h1_upgrade: false,
                 has_body: !req_body.is_empty(),
             },
         );

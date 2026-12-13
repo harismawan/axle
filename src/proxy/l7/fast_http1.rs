@@ -243,6 +243,7 @@ thread_local! {
     static SCRATCH_REQ_HEADERS: RefCell<HeaderMap> = RefCell::new(HeaderMap::with_capacity(16));
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[inline]
 pub(crate) fn set_thread_per_core_mode(enabled: bool) {
     THREAD_PER_CORE.with(|c| c.set(enabled));
@@ -1562,7 +1563,8 @@ endpoints:
             claim_headers: &[],
             conn_nominated: &[],
             has_body: false,
-            is_ws: false,
+            forward_ws_headers: false,
+            emit_h1_upgrade: false,
         };
         let dl = tokio::time::Instant::now() + Duration::from_secs(2);
 

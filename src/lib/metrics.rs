@@ -386,6 +386,7 @@ pub struct Metrics {
     pub retry_budget_exhausted: AtomicU64,
     pub backend_errors: AtomicU64,
     pub config_reloads: AtomicU64,
+    access_log_dropped: parking_lot::Mutex<Option<Arc<AtomicU64>>>,
     active_connections: CachePadded<AtomicUsize>,
     draining: AtomicBool,
     ready: AtomicBool,
@@ -421,6 +422,7 @@ impl Metrics {
             retry_budget_exhausted: AtomicU64::new(0),
             backend_errors: AtomicU64::new(0),
             config_reloads: AtomicU64::new(0),
+            access_log_dropped: parking_lot::Mutex::new(None),
             active_connections: CachePadded(AtomicUsize::new(0)),
             draining: AtomicBool::new(false),
             ready: AtomicBool::new(true),
@@ -475,6 +477,10 @@ impl Metrics {
         self.shards[current_shard()]
             .cache_coalesced
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn set_access_log_dropped_counter(&self, counter: Arc<AtomicU64>) {
+        *self.access_log_dropped.lock() = Some(counter);
     }
 
     #[inline]
@@ -733,6 +739,11 @@ impl Metrics {
         let rbudget = self.retry_budget_exhausted.load(Ordering::Relaxed);
         let berr = self.backend_errors.load(Ordering::Relaxed);
         let reloads = self.config_reloads.load(Ordering::Relaxed);
+        let access_log_dropped = self
+            .access_log_dropped
+            .lock()
+            .as_ref()
+            .map(|c| c.load(Ordering::Relaxed));
         let active_conns = self.active_connections.0.load(Ordering::Relaxed);
         let sum_sec = lat_sum_us as f64 / 1_000_000.0;
 
@@ -743,6 +754,12 @@ impl Metrics {
         out.push_str("# HELP axle_config_reloads_total Total successful hot config reloads.\n");
         out.push_str("# TYPE axle_config_reloads_total counter\n");
         let _ = writeln!(out, "axle_config_reloads_total {reloads}");
+
+        if let Some(dropped) = access_log_dropped {
+            out.push_str("# HELP axle_access_log_dropped_total Total access log lines dropped due to full channel or I/O errors.\n");
+            out.push_str("# TYPE axle_access_log_dropped_total counter\n");
+            let _ = writeln!(out, "axle_access_log_dropped_total {dropped}");
+        }
 
         out.push_str("# HELP axle_http_requests_total Total HTTP requests processed.\n");
         out.push_str("# TYPE axle_http_requests_total counter\n");

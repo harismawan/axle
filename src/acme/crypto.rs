@@ -387,8 +387,7 @@ fn p256_public_from_scalar(d: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
 }
 
 fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
-    #[allow(deprecated)]
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
         .secure_random
         .fill(buf)
         .map_err(|_| "OS CSPRNG fill failed".to_string())
@@ -678,7 +677,7 @@ impl P256Key {
         pub_y: [u8; 32],
     ) -> Result<Self, String> {
         let key_der = PrivateKeyDer::Pkcs8(pkcs8_der.clone().into());
-        let signing_key = rustls::crypto::ring::sign::any_ecdsa_type(&key_der)
+        let signing_key = rustls::crypto::aws_lc_rs::sign::any_ecdsa_type(&key_der)
             .map_err(|e| format!("rustls failed to load generated P-256 key: {e}"))?;
         Ok(Self {
             pkcs8_der,

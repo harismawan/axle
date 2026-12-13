@@ -2,6 +2,7 @@
 //! and YAML (from Pangolin `dynamic_config.yml`).
 
 use crate::middleware::badger::BadgerConfig;
+use crate::middleware::crowdsec::CrowdSecConfig;
 use serde::Deserialize;
 use std::collections::HashMap;
 
@@ -162,6 +163,8 @@ pub struct TraefikHttpMiddleware {
     #[serde(default)]
     pub redirect_scheme: Option<TraefikRedirectScheme>,
     #[serde(default)]
+    pub redirect_regex: Option<TraefikRedirectRegex>,
+    #[serde(default)]
     pub headers: Option<TraefikHeadersMiddleware>,
     #[serde(default)]
     pub strip_prefix: Option<TraefikStripPrefix>,
@@ -182,6 +185,12 @@ pub struct TraefikHttpMiddleware {
 pub struct TraefikPluginMiddleware {
     #[serde(default)]
     pub badger: Option<BadgerConfig>,
+    #[serde(default)]
+    pub crowdsec: Option<CrowdSecConfig>,
+    /// Capture any unrecognized plugin keys (e.g. `plugin.bouncer:`) so the translator can
+    /// warn operators and fail closed when referenced as an injected entrypoint middleware.
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -197,11 +206,44 @@ pub struct TraefikRedirectScheme {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct TraefikRedirectRegex {
+    #[serde(default)]
+    pub regex: String,
+    #[serde(default)]
+    pub replacement: String,
+    #[serde(default)]
+    pub permanent: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TraefikHeadersMiddleware {
     #[serde(default)]
     pub custom_request_headers: HashMap<String, String>,
     #[serde(default)]
     pub custom_response_headers: HashMap<String, String>,
+    #[serde(default)]
+    pub content_type_nosniff: Option<bool>,
+    #[serde(default)]
+    pub frame_deny: Option<bool>,
+    #[serde(default)]
+    pub custom_frame_options_value: Option<String>,
+    #[serde(default)]
+    pub referrer_policy: Option<String>,
+    #[serde(default)]
+    pub sts_seconds: Option<u64>,
+    #[serde(default)]
+    pub sts_include_subdomains: Option<bool>,
+    #[serde(default)]
+    pub sts_preload: Option<bool>,
+    #[serde(default, alias = "forceSTSHeader")]
+    pub force_sts_header: Option<bool>,
+    #[serde(default)]
+    pub browser_xss_filter: Option<bool>,
+    #[serde(default)]
+    pub content_security_policy: Option<String>,
+    #[serde(default)]
+    pub permissions_policy: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -358,6 +400,10 @@ pub struct TraefikTlsConfig {
 pub struct TraefikTlsOption {
     #[serde(default)]
     pub client_auth: Option<TraefikClientAuth>,
+    #[serde(default)]
+    pub min_version: Option<String>,
+    #[serde(default)]
+    pub curve_preferences: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

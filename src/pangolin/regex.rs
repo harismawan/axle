@@ -706,6 +706,29 @@ impl SimpleRegex {
     /// Replace all non-overlapping matches in `haystack` (matching Traefik Go `ReplaceAllString`)
     /// supporting `$0`..`$15`, `${1}`..`${15}`, and `$$`. Returns `None` if nothing matched.
     pub fn replace_all(&self, haystack: &str, replacement: &str) -> Option<String> {
+        self.replace_all_with_source(haystack, haystack, None, replacement)
+    }
+
+    /// Match against `match_haystack` (e.g. `%2F`-decoded path) while slicing unmatched segments
+    /// and capture groups (`$1..$N`) from `source_haystack` using `byte_map` (length
+    /// `match_haystack.len() + 1`), preserving raw encodings such as `%2F` in captured remainders.
+    pub fn replace_all_mapped(
+        &self,
+        match_haystack: &str,
+        source_haystack: &str,
+        byte_map: &[usize],
+        replacement: &str,
+    ) -> Option<String> {
+        self.replace_all_with_source(match_haystack, source_haystack, Some(byte_map), replacement)
+    }
+
+    fn replace_all_with_source(
+        &self,
+        haystack: &str,
+        source: &str,
+        byte_map: Option<&[usize]>,
+        replacement: &str,
+    ) -> Option<String> {
         let chars: Vec<(usize, char)> = haystack.char_indices().collect();
         let stride = chars.len() + 1;
         let total_states = self.prog.len().saturating_mul(stride);
@@ -719,6 +742,7 @@ impl SimpleRegex {
         let mut search_ci = 0usize;
         let mut matched_any = false;
         let mut last_match_nonempty = false;
+        let map_off = |off: usize| byte_map.map_or(off, |m| m[off]);
 
         while search_ci <= chars.len() && remaining_steps > 0 {
             let Some(caps) = self.captures_from_chars_with_buf(
@@ -751,8 +775,16 @@ impl SimpleRegex {
                 continue;
             }
             matched_any = true;
-            out.push_str(&haystack[last_byte_end..m_start]);
-            expand_replacement(haystack, replacement, &caps, &mut out);
+            out.push_str(&source[map_off(last_byte_end)..map_off(m_start)]);
+            if let Some(map) = byte_map {
+                let mapped_caps: Vec<Option<(usize, usize)>> = caps
+                    .iter()
+                    .map(|c| c.map(|(s, e)| (map[s], map[e])))
+                    .collect();
+                expand_replacement(source, replacement, &mapped_caps, &mut out);
+            } else {
+                expand_replacement(source, replacement, &caps, &mut out);
+            }
             last_byte_end = m_end;
 
             let end_ci = chars
@@ -773,7 +805,7 @@ impl SimpleRegex {
         if !matched_any {
             return None;
         }
-        out.push_str(&haystack[last_byte_end..]);
+        out.push_str(&source[map_off(last_byte_end)..]);
         Some(out)
     }
 

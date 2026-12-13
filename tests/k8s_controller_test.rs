@@ -262,7 +262,7 @@ fn json_resp(status: StatusCode, val: Value) -> Response<MockBody> {
 async fn k8s_ingress_end_to_end_sni_tls_live_endpointslice_update_and_status() {
     use rustls::pki_types::ServerName;
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let pod_a = spawn_pod(|req| async move {
         let p = req.uri().path().to_string();
@@ -965,7 +965,7 @@ users:
 #[allow(deprecated)]
 #[tokio::test]
 async fn k8s_gateway_dual_http_https_isolation_poison_pill_zero_ready_and_readiness() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let pod_app = spawn_pod(|req| async move {
         let body = format!("pod-app:{}", req.uri().path());

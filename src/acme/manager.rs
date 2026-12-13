@@ -9,7 +9,8 @@ use crate::acme::storage::{parse_cert_metadata, AcmeStorage, StoredAccountMeta, 
 use crate::proxy::l7::client::UpstreamClient;
 use crate::server::TlsAcceptorHolder;
 use crate::tls::{
-    build_tls_acceptor_with_resolver, PemCertEntry, PerHostTlsConfig, SniCertResolver,
+    build_tls_acceptor_with_resolver_and_options, PemCertEntry, PerHostTlsConfig, SniCertResolver,
+    TlsServerOptions,
 };
 use parking_lot::RwLock;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -67,6 +68,7 @@ pub struct AcmeManager {
     certs: RwLock<BTreeMap<String, StoredCert>>,
     desired_orders: RwLock<BTreeSet<DesiredCertOrder>>,
     host_mtls: RwLock<Vec<(String, Vec<String>, bool)>>,
+    tls_options: RwLock<TlsServerOptions>,
     notify: Notify,
     on_tls_updated: RwLock<Option<PerHostTlsCallback>>,
 }
@@ -129,6 +131,7 @@ impl AcmeManager {
             certs: RwLock::new(initial_certs),
             desired_orders: RwLock::new(BTreeSet::new()),
             host_mtls: RwLock::new(Vec::new()),
+            tls_options: RwLock::new(TlsServerOptions::default()),
             notify: Notify::new(),
             on_tls_updated: RwLock::new(None),
         });
@@ -151,6 +154,17 @@ impl AcmeManager {
         orders: BTreeSet<DesiredCertOrder>,
         mtls_hosts: Vec<(String, Vec<String>, bool)>,
     ) {
+        self.update_desired_with_options(orders, mtls_hosts, None);
+    }
+
+    /// Update desired TLS domains, per-host mTLS CA map, and optional default `TlsServerOptions`
+    /// (`minVersion` / `curvePreferences` from Traefik `tls.options.default`).
+    pub fn update_desired_with_options(
+        &self,
+        orders: BTreeSet<DesiredCertOrder>,
+        mtls_hosts: Vec<(String, Vec<String>, bool)>,
+        tls_options: Option<TlsServerOptions>,
+    ) {
         if !self.cfg.tls_enabled {
             return;
         }
@@ -163,6 +177,17 @@ impl AcmeManager {
                 false
             }
         };
+        let opts_changed = if let Some(new_opts) = tls_options {
+            let mut guard = self.tls_options.write();
+            if *guard != new_opts {
+                *guard = new_opts;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let orders_changed = {
             let mut guard = self.desired_orders.write();
             if *guard != orders {
@@ -172,7 +197,7 @@ impl AcmeManager {
                 false
             }
         };
-        if mtls_changed {
+        if mtls_changed || opts_changed {
             self.rebuild_tls_acceptor();
         }
         if orders_changed && self.cfg.enabled {
@@ -293,12 +318,16 @@ impl AcmeManager {
             }
         };
 
-        if let Ok(acceptor) = build_tls_acceptor_with_resolver(Arc::clone(&resolver), None) {
+        let tls_opts = self.tls_options.read().clone();
+        if let Ok(acceptor) =
+            build_tls_acceptor_with_resolver_and_options(Arc::clone(&resolver), None, &tls_opts)
+        {
             self.tls_holder.store(Arc::new(Some(acceptor)));
         }
 
         let per_host = if !mtls_guard.is_empty() {
-            let ph = PerHostTlsConfig::build_fail_closed(resolver, &mtls_guard);
+            let ph =
+                PerHostTlsConfig::build_fail_closed_with_options(resolver, &mtls_guard, &tls_opts);
             ph.has_mtls_hosts().then(|| Arc::new(ph))
         } else {
             None

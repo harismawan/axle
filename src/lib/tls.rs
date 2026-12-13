@@ -1,5 +1,5 @@
 use crate::config::{normalize_route_host, ClientAuthMode, TlsConfig};
-use rustls::crypto::ring::sign::any_supported_type;
+use rustls::crypto::aws_lc_rs::sign::any_supported_type;
 use rustls::pki_types::pem::{self, PemObject};
 use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
@@ -12,12 +12,104 @@ use tokio_rustls::TlsAcceptor;
 
 static INIT_TLS_CRYPTO: Once = Once::new();
 
-/// Install the process-wide `rustls` ring `CryptoProvider` once (idempotent).
+/// Install the process-wide `rustls` AWS-LC `CryptoProvider` (with post-quantum `X25519MLKEM768`
+/// preferred by default) once (idempotent).
 pub(crate) fn ensure_crypto_provider() {
-    #[allow(deprecated)]
     INIT_TLS_CRYPTO.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
+}
+
+/// Optional server TLS protocol version and key-exchange curve policy (from `server.tls` or
+/// Traefik `tls.options.default`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TlsServerOptions {
+    /// When `true`, enforce TLS 1.3 only (`minVersion: VersionTLS13` / `"1.3"`).
+    /// When `false`, allow TLS 1.3 and TLS 1.2 (`rustls::ALL_VERSIONS`).
+    pub min_tls13: bool,
+    /// Optional ordered key-exchange group preferences (e.g. `X25519MLKEM768`,
+    /// `SecP256r1MLKEM768`, `X25519`, `CurveP256`, `CurveP384`). When empty, uses the
+    /// `aws-lc-rs` default (`X25519MLKEM768` first, followed by X25519/P-256/P-384).
+    pub curve_preferences: Vec<String>,
+}
+
+/// Parse a Traefik or YAML TLS minimum version string (`"VersionTLS13"`, `"1.3"`,
+/// `"VersionTLS12"`, `"1.2"`). Returns `Ok(true)` for TLS 1.3 only, `Ok(false)` for TLS 1.2+.
+pub fn parse_tls_min_version_is_13(raw: &str) -> Result<bool, String> {
+    let norm = raw.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "versiontls13" | "tls13" | "tls1.3" | "1.3" => Ok(true),
+        "versiontls12" | "tls12" | "tls1.2" | "1.2" | "" => Ok(false),
+        other => Err(format!(
+            "unsupported TLS min_version '{other}' (expected VersionTLS12/1.2 or VersionTLS13/1.3)"
+        )),
+    }
+}
+
+/// Returns `true` when `name` matches a TLS key-exchange curve or post-quantum hybrid group
+/// supported by Axle's `aws-lc-rs` provider.
+pub fn is_supported_kx_group(name: &str) -> bool {
+    resolve_kx_group(name).is_some()
+}
+
+fn resolve_kx_group(name: &str) -> Option<&'static dyn rustls::crypto::SupportedKxGroup> {
+    use rustls::crypto::aws_lc_rs::kx_group;
+    match name.trim().to_ascii_lowercase().as_str() {
+        "x25519mlkem768" => Some(kx_group::X25519MLKEM768),
+        "secp256r1mlkem768" | "p256mlkem768" => Some(kx_group::SECP256R1MLKEM768),
+        "mlkem768" => Some(kx_group::MLKEM768),
+        "mlkem1024" => Some(kx_group::MLKEM1024),
+        "x25519" => Some(kx_group::X25519),
+        "curvep256" | "p256" | "secp256r1" => Some(kx_group::SECP256R1),
+        "curvep384" | "p384" | "secp384r1" => Some(kx_group::SECP384R1),
+        _ => None,
+    }
+}
+
+fn build_server_config_builder(
+    opts: &TlsServerOptions,
+) -> io::Result<rustls::ConfigBuilder<rustls::ServerConfig, rustls::WantsVerifier>> {
+    ensure_crypto_provider();
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    if !opts.curve_preferences.is_empty() {
+        let mut kx_groups = Vec::with_capacity(opts.curve_preferences.len());
+        for raw in &opts.curve_preferences {
+            if let Some(grp) = resolve_kx_group(raw) {
+                if !kx_groups
+                    .iter()
+                    .any(|g: &&dyn rustls::crypto::SupportedKxGroup| g.name() == grp.name())
+                {
+                    kx_groups.push(grp);
+                }
+            } else {
+                tracing::debug!(
+                    curve = %raw,
+                    "skipping unsupported TLS curvePreference not provided by rustls/aws-lc-rs"
+                );
+            }
+        }
+        if !kx_groups.is_empty() {
+            provider.kx_groups = kx_groups;
+        } else {
+            tracing::warn!(
+                curves = ?opts.curve_preferences,
+                "none of the configured TLS curve_preferences are supported by rustls/aws-lc-rs; falling back to defaults"
+            );
+        }
+    }
+    let versions: &[&'static rustls::SupportedProtocolVersion] = if opts.min_tls13 {
+        &[&rustls::version::TLS13]
+    } else {
+        rustls::ALL_VERSIONS
+    };
+    rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(versions)
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("failed to configure TLS protocol versions: {e}"),
+            )
+        })
 }
 
 /// Load one or more PEM-encoded CA certificates from `path` into a `RootCertStore`.
@@ -307,7 +399,16 @@ pub fn build_tls_acceptor(tls: &TlsConfig) -> io::Result<TlsAcceptor> {
     }
 
     let resolver = Arc::new(SniCertResolver::from_certified_keys(&parsed)?);
-    build_tls_acceptor_with_resolver(resolver, tls.client_auth.as_ref())
+    let min_tls13 = match tls.min_version.as_deref() {
+        Some(v) => parse_tls_min_version_is_13(v)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
+        None => false,
+    };
+    let tls_opts = TlsServerOptions {
+        min_tls13,
+        curve_preferences: tls.curve_preferences.clone(),
+    };
+    build_tls_acceptor_with_resolver_and_options(resolver, tls.client_auth.as_ref(), &tls_opts)
 }
 
 /// Build a `TlsAcceptor` from an already-constructed `SniCertResolver` and optional client mTLS config.
@@ -315,7 +416,20 @@ pub fn build_tls_acceptor_with_resolver(
     resolver: Arc<SniCertResolver>,
     client_auth: Option<&crate::config::ClientAuthConfig>,
 ) -> io::Result<TlsAcceptor> {
-    ensure_crypto_provider();
+    build_tls_acceptor_with_resolver_and_options(
+        resolver,
+        client_auth,
+        &TlsServerOptions::default(),
+    )
+}
+
+/// Build a `TlsAcceptor` with explicit `TlsServerOptions` (`minVersion` / `curvePreferences`).
+pub fn build_tls_acceptor_with_resolver_and_options(
+    resolver: Arc<SniCertResolver>,
+    client_auth: Option<&crate::config::ClientAuthConfig>,
+    opts: &TlsServerOptions,
+) -> io::Result<TlsAcceptor> {
+    let builder = build_server_config_builder(opts)?;
 
     let mut server_cfg = match client_auth {
         Some(ca) if ca.mode != ClientAuthMode::None => {
@@ -354,17 +468,78 @@ pub fn build_tls_acceptor_with_resolver(
                 )
             })?;
 
-            rustls::ServerConfig::builder()
+            builder
                 .with_client_cert_verifier(verifier)
                 .with_cert_resolver(resolver)
         }
-        _ => rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(resolver),
+        _ => builder.with_no_client_auth().with_cert_resolver(resolver),
     };
 
     server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(TlsAcceptor::from(Arc::new(server_cfg)))
+}
+
+/// Tunable QUIC transport parameters derived from `ServerConfig`.
+#[derive(Debug, Clone, Copy)]
+pub struct QuicTransportSettings {
+    pub idle_timeout: std::time::Duration,
+    pub keep_alive_interval: Option<std::time::Duration>,
+    pub max_concurrent_bidi_streams: u32,
+    pub max_concurrent_uni_streams: u32,
+    pub receive_window: u32,
+    pub stream_receive_window: u32,
+}
+
+impl QuicTransportSettings {
+    pub fn from_server_config(cfg: &crate::config::ServerConfig) -> Self {
+        let keep_alive_interval = cfg
+            .http3_keep_alive_interval
+            .filter(|d| !d.is_zero() && *d < cfg.idle_timeout);
+        Self {
+            idle_timeout: cfg.idle_timeout,
+            keep_alive_interval,
+            max_concurrent_bidi_streams: cfg.http3_max_concurrent_bidi_streams.max(1),
+            max_concurrent_uni_streams: cfg.http3_max_concurrent_uni_streams.max(3),
+            receive_window: cfg.http3_receive_window.max(64 * 1024),
+            stream_receive_window: cfg.http3_stream_receive_window.max(16 * 1024),
+        }
+    }
+}
+
+/// Derive a QUIC (`quinn::ServerConfig`) for HTTP/3 from an existing `rustls::ServerConfig`
+/// (reusing its exact `SniCertResolver` and optional client mTLS verifier while setting ALPN to `h3`
+/// and disabling 0-RTT early data to prevent replay attacks on non-idempotent requests).
+pub fn build_quinn_server_config_from_rustls(
+    base: &rustls::ServerConfig,
+    settings: QuicTransportSettings,
+) -> io::Result<Arc<quinn::ServerConfig>> {
+    ensure_crypto_provider();
+    let mut quic_tls = base.clone();
+    quic_tls.max_early_data_size = 0;
+    quic_tls.alpn_protocols = vec![b"h3".to_vec()];
+
+    let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(quic_tls))
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("failed to build QUIC TLS config: {e}"),
+            )
+        })?;
+
+    let mut transport = quinn::TransportConfig::default();
+    if let Ok(idle) = quinn::IdleTimeout::try_from(settings.idle_timeout) {
+        transport.max_idle_timeout(Some(idle));
+    }
+    // Keep server-side keep-alive disabled by default so idle connections expire via max_idle_timeout.
+    transport.keep_alive_interval(settings.keep_alive_interval);
+    transport.max_concurrent_bidi_streams(settings.max_concurrent_bidi_streams.into());
+    transport.max_concurrent_uni_streams(settings.max_concurrent_uni_streams.into());
+    transport.receive_window(settings.receive_window.into());
+    transport.stream_receive_window(settings.stream_receive_window.into());
+
+    let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
+    server_cfg.transport_config(Arc::new(transport));
+    Ok(Arc::new(server_cfg))
 }
 
 /// Fail-closed client certificate verifier used when a `RequireAndVerifyClientCert` mTLS host
@@ -414,8 +589,7 @@ impl rustls::server::danger::ClientCertVerifier for RejectAllClientCertVerifier 
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        #[allow(deprecated)]
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -475,10 +649,20 @@ impl PerHostTlsConfig {
         resolver: Arc<SniCertResolver>,
         host_mtls: &[(String, Vec<String>, bool)],
     ) -> Self {
+        Self::build_fail_closed_with_options(resolver, host_mtls, &TlsServerOptions::default())
+    }
+
+    pub fn build_fail_closed_with_options(
+        resolver: Arc<SniCertResolver>,
+        host_mtls: &[(String, Vec<String>, bool)],
+        tls_opts: &TlsServerOptions,
+    ) -> Self {
         ensure_crypto_provider();
 
         let resolver_dyn: Arc<dyn ResolvesServerCert> = resolver;
-        let mut default_cfg = rustls::ServerConfig::builder()
+        let default_builder = build_server_config_builder(tls_opts)
+            .unwrap_or_else(|_| rustls::ServerConfig::builder());
+        let mut default_cfg = default_builder
             .with_no_client_auth()
             .with_cert_resolver(Arc::clone(&resolver_dyn));
         default_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
@@ -551,7 +735,9 @@ impl PerHostTlsConfig {
                 }
             };
 
-            let mut host_cfg = rustls::ServerConfig::builder()
+            let host_builder = build_server_config_builder(tls_opts)
+                .unwrap_or_else(|_| rustls::ServerConfig::builder());
+            let mut host_cfg = host_builder
                 .with_client_cert_verifier(verifier)
                 .with_cert_resolver(Arc::clone(&resolver_dyn));
             host_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];

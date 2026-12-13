@@ -5,6 +5,8 @@ pub mod cache;
 pub mod circuit_breaker;
 pub mod compression;
 pub mod cors;
+#[cfg(feature = "pangolin")]
+pub mod crowdsec;
 pub mod health;
 pub mod rate_limit;
 pub mod trusted_proxy;

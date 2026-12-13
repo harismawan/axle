@@ -9,7 +9,8 @@ use crate::acme::manager::{AcmeManager, AcmeManagerConfig};
 use crate::config::ServerConfig;
 use crate::pangolin::traefik_types::TraefikDynamicConfig;
 use crate::pangolin::translator::{
-    synthesize_dashboard_config, translate_pangolin_configs, TranslatorOptions,
+    synthesize_dashboard_config, translate_pangolin_configs, translate_pangolin_configs_with_cache,
+    TranslatorOptions,
 };
 use crate::proxy::l4::L4Manager;
 use crate::proxy::l7::aggregate::read_limited_body;
@@ -44,6 +45,10 @@ pub struct PangolinControllerConfig {
     pub dashboard_api_url: String,
     pub http_entrypoint: String,
     pub https_entrypoint: String,
+    pub web_middlewares: Vec<String>,
+    pub websecure_middlewares: Vec<String>,
+    pub allow_encoded_slash: bool,
+    pub access_log_file: Option<PathBuf>,
     pub insecure_skip_verify: bool,
     pub trust_ips: Vec<String>,
     pub disable_default_cf_ips: bool,
@@ -107,6 +112,9 @@ pub async fn run_pangolin_controller(
     .await;
 
     handles.l4_manager.shutdown_all();
+    if let Some(pg_log) = handles.state_holder.load().pangolin_access_log.clone() {
+        let _ = tokio::task::spawn_blocking(move || pg_log.flush_and_shutdown()).await;
+    }
     res
 }
 
@@ -134,10 +142,31 @@ pub fn spawn_pangolin_reconciler(
     )?;
     let l4_manager = Arc::new(L4Manager::new(cfg.l4_bind_ip));
 
+    if cfg.allow_encoded_slash {
+        warn!(
+            "--allow-encoded-slash is enabled: Traefik rules match %2F-decoded paths; ensure upstream backends do not perform conflicting double-decoding"
+        );
+    }
+
+    let pangolin_access_log = match &cfg.access_log_file {
+        Some(path) => {
+            let log = crate::pangolin::access_log::PangolinAccessLog::spawn(
+                path.clone(),
+                cfg.http_entrypoint.clone(),
+                cfg.https_entrypoint.clone(),
+            )?;
+            info!(path = %path.display(), "enabled Traefik-format JSON access log writer");
+            Some(log)
+        }
+        None => None,
+    };
+
     let translator_opts = TranslatorOptions {
         server: cfg.server.clone(),
         http_entrypoint: cfg.http_entrypoint.clone(),
         https_entrypoint: cfg.https_entrypoint.clone(),
+        web_middlewares: cfg.web_middlewares.clone(),
+        websecure_middlewares: cfg.websecure_middlewares.clone(),
         api_base_url: cfg.api_base_url.clone(),
         insecure_skip_verify: cfg.insecure_skip_verify,
         trust_ips: cfg.trust_ips.clone(),
@@ -169,13 +198,15 @@ pub fn spawn_pangolin_reconciler(
         translate_pangolin_configs(&initial_file_cfg, &empty_http_cfg, &translator_opts);
 
     if tls_mode {
-        let has_initial_mtls = !initial_translated.mtls_hosts.is_empty();
-        acme_manager.update_desired(
+        let has_initial_tls_changes = !initial_translated.mtls_hosts.is_empty()
+            || initial_translated.default_tls_options != crate::tls::TlsServerOptions::default();
+        acme_manager.update_desired_with_options(
             initial_translated.cert_orders.clone(),
             initial_translated.mtls_hosts.clone(),
+            Some(initial_translated.default_tls_options.clone()),
         );
-        // `update_desired` already rebuilds when `mtls_hosts` changed from empty; avoid duplicate rebuild.
-        if !has_initial_mtls {
+        // `update_desired_with_options` already rebuilds when mTLS or TLS options changed; avoid duplicate rebuild.
+        if !has_initial_tls_changes {
             acme_manager.rebuild_tls_acceptor();
         }
     }
@@ -183,6 +214,8 @@ pub fn spawn_pangolin_reconciler(
     // Start any static L4 TCP/UDP listeners defined in `dynamic_config.yml` immediately on boot.
     l4_manager.reconcile(&initial_translated.l4_state);
     let initial_l4_state = initial_translated.l4_state;
+    let initial_crowdsecs = initial_translated.compiled_crowdsecs;
+    let initial_key_files = collect_crowdsec_key_files(&initial_file_cfg, &empty_http_cfg);
 
     let mut initial_state = GatewayState::from_pangolin(
         &initial_translated.gateway_config,
@@ -194,6 +227,13 @@ pub fn spawn_pangolin_reconciler(
     )
     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
     initial_state.config.startup_tls_enabled = tls_mode;
+    initial_state.config.allow_encoded_slash = cfg.allow_encoded_slash;
+    if let Some(ref pg_log) = pangolin_access_log {
+        initial_state
+            .metrics
+            .set_access_log_dropped_counter(pg_log.dropped_counter());
+    }
+    initial_state.pangolin_access_log = pangolin_access_log;
     initial_state.metrics.set_ready(false);
 
     let state_holder = Arc::new(ArcSwap::from_pointee(initial_state));
@@ -220,6 +260,8 @@ pub fn spawn_pangolin_reconciler(
     tokio::spawn(async move {
         let mut last_hash: Option<[u8; 32]> = None;
         let mut last_l4_state = initial_l4_state;
+        let mut last_crowdsecs = initial_crowdsecs;
+        let mut last_key_files = initial_key_files;
         let mut interval = tokio::time::interval(cfg.poll_interval.max(Duration::from_millis(200)));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -288,12 +330,34 @@ pub fn spawn_pangolin_reconciler(
                 None => None,
             };
 
+            // Hash any referenced `crowdsecLapiKeyFile` contents into the config digest so key
+            // rotations trigger reconciliation automatically without touching dynamic_config.yml.
+            let key_file_digests: Vec<Option<Vec<u8>>> = if last_key_files.is_empty() {
+                Vec::new()
+            } else {
+                let paths = last_key_files.clone();
+                tokio::task::spawn_blocking(move || {
+                    paths
+                        .into_iter()
+                        .map(|p| std::fs::read(&p).ok())
+                        .collect::<Vec<_>>()
+                })
+                .await
+                .unwrap_or_default()
+            };
+
             let mut hasher = Sha256::new();
             if let Some(ref sb) = static_bytes {
                 hasher.update(sb);
             }
             hasher.update(b"\x00");
             hasher.update(&polled_bytes);
+            for kf in &key_file_digests {
+                hasher.update(b"\x00");
+                if let Some(bytes) = kf {
+                    hasher.update(bytes);
+                }
+            }
             let digest: [u8; 32] = hasher.finalize().into();
 
             if last_hash == Some(digest) {
@@ -326,7 +390,26 @@ pub fn spawn_pangolin_reconciler(
                     continue;
                 }
             };
-            let translated = translate_pangolin_configs(&file_cfg, &http_cfg, &translator_opts);
+            let next_key_files = collect_crowdsec_key_files(&file_cfg, &http_cfg);
+            let prev_cs_clone = last_crowdsecs.clone();
+            let opts_clone = translator_opts.clone();
+            let translated = match tokio::task::spawn_blocking(move || {
+                translate_pangolin_configs_with_cache(
+                    &file_cfg,
+                    &http_cfg,
+                    &opts_clone,
+                    Some(&prev_cs_clone),
+                )
+            })
+            .await
+            {
+                Ok(t) => t,
+                Err(e) => {
+                    warn!(error = %e, "blocking Pangolin config translation failed; keeping previous snapshot");
+                    worker_l4.reconcile(&last_l4_state);
+                    continue;
+                }
+            };
             let route_count = translated.route_specs.len();
             let tcp_count = translated.l4_state.tcp_ports.len();
             let udp_count = translated.l4_state.udp_ports.len();
@@ -344,13 +427,20 @@ pub fn spawn_pangolin_reconciler(
             ) {
                 Ok(mut next_state) => {
                     next_state.config.startup_tls_enabled = tls_mode;
+                    next_state.config.allow_encoded_slash = cfg.allow_encoded_slash;
                     let metrics_ref = Arc::clone(&next_state.metrics);
                     // Commit TLS/mTLS & L4 listeners, publish live state, THEN mark /__ready
                     if tls_mode {
-                        worker_acme.update_desired(translated.cert_orders, translated.mtls_hosts);
+                        worker_acme.update_desired_with_options(
+                            translated.cert_orders,
+                            translated.mtls_hosts,
+                            Some(translated.default_tls_options),
+                        );
                     }
                     worker_l4.reconcile(&translated.l4_state);
                     last_l4_state = translated.l4_state;
+                    last_crowdsecs = translated.compiled_crowdsecs;
+                    last_key_files = next_key_files;
                     worker_state.store(Arc::new(next_state));
                     metrics_ref.set_ready(true);
                     last_hash = Some(digest);
@@ -449,4 +539,24 @@ async fn fetch_pangolin_config(
     .map_err(|e| format!("Pangolin config body read error: {e:?}"))?;
 
     Ok(body.to_vec())
+}
+
+fn collect_crowdsec_key_files(
+    file_cfg: &TraefikDynamicConfig,
+    http_cfg: &TraefikDynamicConfig,
+) -> Vec<PathBuf> {
+    let mut set = std::collections::BTreeSet::new();
+    for cfg in [file_cfg, http_cfg] {
+        if let Some(http) = &cfg.http {
+            for mw in http.middlewares.values() {
+                if let Some(cs) = mw.plugin.as_ref().and_then(|p| p.crowdsec.as_ref()) {
+                    let p = cs.crowdsec_lapi_key_file.trim();
+                    if !p.is_empty() {
+                        set.insert(PathBuf::from(p));
+                    }
+                }
+            }
+        }
+    }
+    set.into_iter().collect()
 }

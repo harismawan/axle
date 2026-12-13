@@ -52,9 +52,15 @@ Options:
   --listen <IP:PORT>                    Primary HTTPS listener [default: 0.0.0.0:443]
   --http-listen <IP:PORT>               Plain-HTTP listener (redirects + ACME HTTP-01) [default: 0.0.0.0:80]
   --no-tls                              Run HTTP-only on --listen (disables TLS & ACME)
+  --http3                               Enable HTTP/3 (QUIC) on --listen UDP port and advertise Alt-Svc
+  --http3-advertised-port <PORT>        Override UDP port advertised in Alt-Svc header
   --admin-listen <IP:PORT>              Optional dedicated listener for /__health, /__ready, /__metrics
   --http-entrypoint <NAME>              Traefik HTTP entryPoint name [default: web]
   --https-entrypoint <NAME>             Traefik HTTPS entryPoint name [default: websecure]
+  --web-middlewares <NAME,...>          Middlewares prepended to every HTTP entryPoint router
+  --websecure-middlewares <NAME,...>    Middlewares prepended to every HTTPS entryPoint router (e.g. crowdsec@file)
+  --allow-encoded-slash                 Allow %2F/%2f in request paths (matches Traefik allowEncodedSlash; still blocks .. traversal)
+  --access-log-file <PATH>              Write Traefik-format JSON Lines access logs for CrowdSec log parser
   --acme-email <EMAIL>                  Let's Encrypt registration email [default: $ACME_EMAIL]
   --acme-storage <DIR>                  Directory for ACME account & certificates [default: $ACME_STORAGE or /letsencrypt]
   --acme-directory <URL>                ACME v2 directory URL [default: Let's Encrypt production]
@@ -89,6 +95,8 @@ Options:
   --mode <auto|ingress|gateway>         Control-plane watch mode [default: auto]
   --listen <IP:PORT>                    Primary listener (HTTPS when --tls or --http-listen is set) [default: 0.0.0.0:8080]
   --tls                                 Enable TLS SNI termination on --listen (implied when --http-listen is set)
+  --http3                               Enable HTTP/3 (QUIC) on --listen UDP port (implies --tls)
+  --http3-advertised-port <PORT>        Override UDP port advertised in Alt-Svc header
   --http-listen <IP:PORT>               Optional plain-HTTP listener alongside TLS --listen
   --admin-listen <IP:PORT>              Optional dedicated listener for /__health, /__ready, /__metrics
   --https-redirect                      Redirect plain-HTTP requests to HTTPS (308, ACME excluded)
@@ -141,9 +149,15 @@ struct PangolinCliArgs {
     listen: String,
     http_listen: Option<String>,
     no_tls: bool,
+    http3: bool,
+    http3_advertised_port: Option<u16>,
     admin_listen: Option<String>,
     http_entrypoint: String,
     https_entrypoint: String,
+    web_middlewares: Vec<String>,
+    websecure_middlewares: Vec<String>,
+    allow_encoded_slash: bool,
+    access_log_file: Option<PathBuf>,
     acme_email: String,
     acme_storage: PathBuf,
     acme_directory: String,
@@ -173,6 +187,8 @@ struct KubeCliArgs {
     mode: axle::k8s::KubeMode,
     listen: String,
     tls: bool,
+    http3: bool,
+    http3_advertised_port: Option<u16>,
     http_listen: Option<String>,
     admin_listen: Option<String>,
     https_redirect: bool,
@@ -296,6 +312,8 @@ fn parse_kube_flags(mut args: impl Iterator<Item = OsString>) -> Result<KubeCliA
     let mut mode = axle::k8s::KubeMode::Auto;
     let mut listen = "0.0.0.0:8080".to_string();
     let mut tls = false;
+    let mut http3 = false;
+    let mut http3_advertised_port = None;
     let mut http_listen = None;
     let mut admin_listen = None;
     let mut https_redirect = false;
@@ -325,6 +343,11 @@ fn parse_kube_flags(mut args: impl Iterator<Item = OsString>) -> Result<KubeCliA
             return Err(0);
         }
         if arg == "--tls" {
+            tls = true;
+            continue;
+        }
+        if arg == "--http3" {
+            http3 = true;
             tls = true;
             continue;
         }
@@ -387,6 +410,18 @@ fn parse_kube_flags(mut args: impl Iterator<Item = OsString>) -> Result<KubeCliA
                 };
             }
             "--listen" => listen = next_val("--listen")?,
+            "--http3-advertised-port" => {
+                let v = next_val("--http3-advertised-port")?;
+                let p: u16 = v.parse().map_err(|_| {
+                    eprintln!("error: invalid --http3-advertised-port '{v}'");
+                    2
+                })?;
+                if p == 0 {
+                    eprintln!("error: --http3-advertised-port must be 1..=65535");
+                    return Err(2);
+                }
+                http3_advertised_port = Some(p);
+            }
             "--http-listen" => http_listen = Some(next_val("--http-listen")?),
             "--admin-listen" => admin_listen = Some(next_val("--admin-listen")?),
             "--https-redirect-port" => {
@@ -569,6 +604,8 @@ fn parse_kube_flags(mut args: impl Iterator<Item = OsString>) -> Result<KubeCliA
         mode,
         listen,
         tls,
+        http3,
+        http3_advertised_port,
         http_listen,
         admin_listen,
         https_redirect,
@@ -615,9 +652,15 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
     let mut listen = "0.0.0.0:443".to_string();
     let mut http_listen: Option<String> = Some("0.0.0.0:80".to_string());
     let mut no_tls = false;
+    let mut http3 = false;
+    let mut http3_advertised_port = None;
     let mut admin_listen = None;
     let mut http_entrypoint = "web".to_string();
     let mut https_entrypoint = "websecure".to_string();
+    let mut web_middlewares = Vec::new();
+    let mut websecure_middlewares = Vec::new();
+    let mut allow_encoded_slash = false;
+    let mut access_log_file = None;
     let mut acme_email = std::env::var("ACME_EMAIL").unwrap_or_default();
     let mut acme_storage = PathBuf::from(
         std::env::var("ACME_STORAGE")
@@ -661,6 +704,10 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
             http_listen = None;
             continue;
         }
+        if arg == "--http3" {
+            http3 = true;
+            continue;
+        }
         if arg == "--acme-staging" {
             acme_directory = axle::acme::client::LETS_ENCRYPT_STAGING.to_string();
             continue;
@@ -679,6 +726,10 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
         }
         if arg == "--disable-raw-resources" {
             allow_raw_resources = false;
+            continue;
+        }
+        if arg == "--allow-encoded-slash" {
+            allow_encoded_slash = true;
             continue;
         }
 
@@ -715,6 +766,18 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
             "--dashboard-next-url" => dashboard_next_url = next_val("--dashboard-next-url")?,
             "--dashboard-api-url" => dashboard_api_url = next_val("--dashboard-api-url")?,
             "--listen" => listen = next_val("--listen")?,
+            "--http3-advertised-port" => {
+                let v = next_val("--http3-advertised-port")?;
+                let p: u16 = v.parse().map_err(|_| {
+                    eprintln!("error: invalid --http3-advertised-port '{v}'");
+                    2
+                })?;
+                if p == 0 {
+                    eprintln!("error: --http3-advertised-port must be 1..=65535");
+                    return Err(2);
+                }
+                http3_advertised_port = Some(p);
+            }
             "--http-listen" => {
                 let v = next_val("--http-listen")?;
                 http_listen = if v.is_empty() || v.eq_ignore_ascii_case("none") {
@@ -726,6 +789,25 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
             "--admin-listen" => admin_listen = Some(next_val("--admin-listen")?),
             "--http-entrypoint" => http_entrypoint = next_val("--http-entrypoint")?,
             "--https-entrypoint" => https_entrypoint = next_val("--https-entrypoint")?,
+            "--web-middlewares" => {
+                let v = next_val("--web-middlewares")?;
+                web_middlewares.extend(
+                    v.split(',')
+                        .map(|x| x.trim().to_string())
+                        .filter(|x| !x.is_empty()),
+                );
+            }
+            "--websecure-middlewares" => {
+                let v = next_val("--websecure-middlewares")?;
+                websecure_middlewares.extend(
+                    v.split(',')
+                        .map(|x| x.trim().to_string())
+                        .filter(|x| !x.is_empty()),
+                );
+            }
+            "--access-log-file" => {
+                access_log_file = Some(PathBuf::from(next_val("--access-log-file")?));
+            }
             "--acme-email" => acme_email = next_val("--acme-email")?,
             "--acme-storage" => acme_storage = PathBuf::from(next_val("--acme-storage")?),
             "--acme-directory" => acme_directory = next_val("--acme-directory")?,
@@ -857,9 +939,15 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
         listen,
         http_listen,
         no_tls,
+        http3,
+        http3_advertised_port,
         admin_listen,
         http_entrypoint,
         https_entrypoint,
+        web_middlewares,
+        websecure_middlewares,
+        allow_encoded_slash,
+        access_log_file,
         acme_email,
         acme_storage,
         acme_directory,
@@ -1159,6 +1247,8 @@ async fn main() -> ExitCode {
                 ctrl_cfg.lease_name = name;
             }
             ctrl_cfg.server.listen = cli.listen;
+            ctrl_cfg.server.http3 = cli.http3;
+            ctrl_cfg.server.http3_advertised_port = cli.http3_advertised_port;
             ctrl_cfg.server.http_listen = cli.http_listen;
             ctrl_cfg.server.admin_listen = cli.admin_listen;
             ctrl_cfg.server.proxy_protocol = cli.proxy_protocol;
@@ -1264,6 +1354,8 @@ async fn main() -> ExitCode {
                 max_body_bytes: cli.max_body_bytes,
                 idle_timeout: cli.idle_timeout,
                 write_timeout: cli.write_timeout,
+                http3: cli.http3 && !cli.no_tls,
+                http3_advertised_port: cli.http3_advertised_port,
                 ..Default::default()
             };
 
@@ -1278,6 +1370,10 @@ async fn main() -> ExitCode {
                 dashboard_api_url: cli.dashboard_api_url,
                 http_entrypoint: cli.http_entrypoint,
                 https_entrypoint: cli.https_entrypoint,
+                web_middlewares: cli.web_middlewares,
+                websecure_middlewares: cli.websecure_middlewares,
+                allow_encoded_slash: cli.allow_encoded_slash,
+                access_log_file: cli.access_log_file,
                 insecure_skip_verify: cli.insecure_skip_verify,
                 trust_ips: cli.trust_ips,
                 disable_default_cf_ips: cli.disable_default_cf_ips,

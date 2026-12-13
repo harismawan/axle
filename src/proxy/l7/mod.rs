@@ -6,8 +6,8 @@ pub(crate) mod upstream;
 
 use crate::cluster::ClusterHandle;
 use crate::config::compiled::{
-    validate_request_path, validate_route_param, CompiledEndpoint, CompiledGateway, CompiledMirror,
-    HeaderFilter, HostOverride, PoolConfigFingerprint,
+    validate_request_path_with_options, validate_route_param, CompiledEndpoint, CompiledGateway,
+    CompiledMirror, HeaderFilter, HostOverride, PoolConfigFingerprint,
 };
 use crate::config::{ConfigError, GatewayConfig, OutputEncoding};
 use crate::metrics::{escape_prom_label, Metrics};
@@ -29,15 +29,16 @@ use crate::proxy::l7::fast_http1::{
     FastHttp1Stream, FastPoolConfig, FastPoolHandle, ProxyBodyError,
 };
 use crate::proxy::l7::passthrough::{
-    execute_passthrough, is_websocket_upgrade, PassthroughBody, PassthroughReqBody, WsTunnelTracker,
+    execute_passthrough, is_h2_websocket_connect, is_websocket_upgrade, PassthroughBody,
+    PassthroughReqBody, WsTunnelTracker, WsUpgradeMode,
 };
 use crate::proxy::l7::upstream::UpstreamHeaderCtx;
 use crate::router::{RouteMatch, Router};
 use bytes::Bytes;
 use http::header::{
-    HeaderMap, HeaderName, HeaderValue, ACCESS_CONTROL_REQUEST_METHOD, ALLOW, CACHE_CONTROL,
-    CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION, ORIGIN, RETRY_AFTER, SET_COOKIE, VARY,
-    WWW_AUTHENTICATE,
+    HeaderMap, HeaderName, HeaderValue, ACCESS_CONTROL_REQUEST_METHOD, ALLOW, ALT_SVC,
+    CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION, ORIGIN, RETRY_AFTER, SET_COOKIE,
+    VARY, WWW_AUTHENTICATE,
 };
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -294,6 +295,7 @@ pub struct GatewayState {
     pub config: CompiledGateway,
     pub router: Router,
     pub client: UpstreamClient,
+    pub h1_client: UpstreamClient,
     pub h2_client: UpstreamClient,
     pub(crate) fast_pool: FastPoolHandle,
     pub metrics: Arc<Metrics>,
@@ -302,10 +304,14 @@ pub struct GatewayState {
     pool_fingerprint: PoolConfigFingerprint,
     pool_bg_tasks: std::collections::HashMap<PoolBgTaskKey, Arc<BackgroundTaskGuard>>,
     swr_lifecycle: SwrLifecycle,
+    /// Runtime `Alt-Svc` header populated when the HTTP/3 UDP listener binds (supports `:0` ports).
+    pub bound_http3_alt_svc: Arc<arc_swap::ArcSwap<Option<HeaderValue>>>,
     #[cfg(feature = "pangolin")]
     pub acme_challenges: Option<Arc<crate::acme::challenge::AcmeChallengeStore>>,
     #[cfg(feature = "pangolin")]
     pub per_host_tls: Option<Arc<arc_swap::ArcSwap<Option<Arc<crate::tls::PerHostTlsConfig>>>>>,
+    #[cfg(feature = "pangolin")]
+    pub pangolin_access_log: Option<Arc<crate::pangolin::access_log::PangolinAccessLog>>,
 }
 
 impl GatewayState {
@@ -404,6 +410,7 @@ impl GatewayState {
                 compiled.active_mtls_required = p.config.active_mtls_required;
             }
             compiled.server.preserve_restart_required(&p.config.server);
+            compiled.alt_svc_header = p.config.alt_svc_header.clone();
         }
         if cluster_reset {
             resets.push("cluster".to_string());
@@ -437,9 +444,10 @@ impl GatewayState {
             })
         };
         let pool_fingerprint = PoolConfigFingerprint::from_server(&compiled.server);
-        let (client, h2_client, fast_pool, default_pools_reused) = match prev {
+        let (client, h1_client, h2_client, fast_pool, default_pools_reused) = match prev {
             Some(p) if p.pool_fingerprint == pool_fingerprint => (
                 p.client.clone(),
+                p.h1_client.clone(),
                 p.h2_client.clone(),
                 p.fast_pool.clone(),
                 true,
@@ -448,6 +456,7 @@ impl GatewayState {
                 resets.push("upstream_connection_pools".to_string());
                 (
                     client::build_upstream_client(&compiled.server),
+                    client::build_upstream_client_http1_only(&compiled.server),
                     client::build_upstream_client_h2c(&compiled.server),
                     build_fast_pool(),
                     false,
@@ -455,6 +464,7 @@ impl GatewayState {
             }
             None => (
                 client::build_upstream_client(&compiled.server),
+                client::build_upstream_client_http1_only(&compiled.server),
                 client::build_upstream_client_h2c(&compiled.server),
                 build_fast_pool(),
                 false,
@@ -564,6 +574,7 @@ impl GatewayState {
             config: compiled,
             router,
             client,
+            h1_client,
             h2_client,
             fast_pool,
             metrics,
@@ -572,10 +583,15 @@ impl GatewayState {
             pool_fingerprint,
             pool_bg_tasks,
             swr_lifecycle: SwrLifecycle::new(),
+            bound_http3_alt_svc: prev
+                .map(|p| Arc::clone(&p.bound_http3_alt_svc))
+                .unwrap_or_else(|| Arc::new(arc_swap::ArcSwap::from_pointee(None))),
             #[cfg(feature = "pangolin")]
             acme_challenges: prev.and_then(|p| p.acme_challenges.clone()),
             #[cfg(feature = "pangolin")]
             per_host_tls: prev.and_then(|p| p.per_host_tls.clone()),
+            #[cfg(feature = "pangolin")]
+            pangolin_access_log: prev.and_then(|p| p.pangolin_access_log.clone()),
         })
     }
 
@@ -1099,6 +1115,75 @@ pub async fn handle_request_with_tls_sni(
     .await
 }
 
+/// Incoming request body abstraction unifying HTTP/1.1 & HTTP/2 (`Incoming`),
+/// pre-buffered bodies (e.g. WAF-inspected or bodyless HTTP/3 requests), and
+/// streaming HTTP/3 QUIC request bodies (`Channel`).
+pub enum IncomingReqBody {
+    Incoming(Incoming),
+    Buffered(Bytes),
+    Channel(passthrough::BodyFrameRx),
+    PrefixedStream(Box<(Bytes, Incoming)>),
+    PrefixedChannel(Box<(Bytes, passthrough::BodyFrameRx)>),
+}
+
+impl IncomingReqBody {
+    #[inline]
+    pub fn is_end_stream(&self) -> bool {
+        match self {
+            Self::Incoming(i) => i.is_end_stream(),
+            Self::Buffered(b) => b.is_empty(),
+            Self::Channel(_) | Self::PrefixedStream(_) | Self::PrefixedChannel(_) => false,
+        }
+    }
+
+    #[inline]
+    pub fn into_passthrough(self) -> PassthroughReqBody {
+        match self {
+            Self::Incoming(i) => PassthroughReqBody::Stream(i),
+            Self::Buffered(b) if b.is_empty() => PassthroughReqBody::Empty,
+            Self::Buffered(b) => PassthroughReqBody::Buffered(b),
+            Self::Channel(rx) => PassthroughReqBody::Channel(rx),
+            Self::PrefixedStream(b) => PassthroughReqBody::PrefixedStream(b),
+            Self::PrefixedChannel(b) => PassthroughReqBody::PrefixedChannel(b),
+        }
+    }
+}
+
+/// Request entry point for HTTP/3 (QUIC) streams. Shares the exact same L7 routing, auth,
+/// middleware, passthrough, aggregation, caching, and metrics pipeline as HTTP/1.1 & HTTP/2.
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_h3_request(
+    state: &GatewayState,
+    parts: http::request::Parts,
+    body: IncomingReqBody,
+    peer_addr: SocketAddr,
+    peer_ip_header: &HeaderValue,
+    #[cfg(feature = "pangolin")] negotiated_sni: Option<&str>,
+    client_cert: Option<&ClientCertIdentity>,
+    serve_ops: bool,
+) -> Result<Response<ProxyBody>, std::convert::Infallible> {
+    handle_request_parts(
+        state,
+        parts,
+        body,
+        peer_addr,
+        peer_ip_header,
+        true,
+        true,
+        #[cfg(feature = "pangolin")]
+        negotiated_sni,
+        #[cfg(feature = "pangolin")]
+        crate::tls::DEFAULT_MTLS_POLICY_HASH,
+        client_cert,
+        serve_ops,
+        true,
+        None,
+        WsUpgradeMode::None,
+        None,
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_request_impl(
     state: &GatewayState,
@@ -1114,8 +1199,73 @@ async fn handle_request_impl(
     ws_tracker: Option<&WsTunnelTracker>,
     check_ws_upgrade: bool,
 ) -> Result<Response<ProxyBody>, std::convert::Infallible> {
+    // Capture WebSocket upgrade handle on HTTP/1.1 GET upgrades (RFC 6455) OR HTTP/2 Extended
+    // CONNECT with `:protocol = websocket` (RFC 8441).
+    let (client_upgrade, ws_mode) = if check_ws_upgrade {
+        if req.method() == Method::GET
+            && req.version() == http::Version::HTTP_11
+            && is_websocket_upgrade(req.headers())
+        {
+            (Some(hyper::upgrade::on(&mut req)), WsUpgradeMode::Http1)
+        } else if is_h2_websocket_connect(req.method(), req.version(), req.extensions()) {
+            (
+                Some(hyper::upgrade::on(&mut req)),
+                WsUpgradeMode::Http2Connect,
+            )
+        } else {
+            (None, WsUpgradeMode::None)
+        }
+    } else {
+        (None, WsUpgradeMode::None)
+    };
+
+    let (parts, body) = req.into_parts();
+    handle_request_parts(
+        state,
+        parts,
+        IncomingReqBody::Incoming(body),
+        peer_addr,
+        peer_ip_header,
+        is_tls,
+        false,
+        #[cfg(feature = "pangolin")]
+        negotiated_sni,
+        #[cfg(feature = "pangolin")]
+        handshake_mtls_policy,
+        client_cert,
+        serve_ops,
+        allow_l7_proxy_trust,
+        client_upgrade,
+        ws_mode,
+        ws_tracker,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_request_parts(
+    state: &GatewayState,
+    parts: http::request::Parts,
+    body: IncomingReqBody,
+    peer_addr: SocketAddr,
+    peer_ip_header: &HeaderValue,
+    is_tls: bool,
+    is_h3: bool,
+    #[cfg(feature = "pangolin")] negotiated_sni: Option<&str>,
+    #[cfg(feature = "pangolin")] handshake_mtls_policy: u64,
+    client_cert: Option<&ClientCertIdentity>,
+    serve_ops: bool,
+    allow_l7_proxy_trust: bool,
+    client_upgrade: Option<OnUpgrade>,
+    ws_mode: WsUpgradeMode,
+    ws_tracker: Option<&WsTunnelTracker>,
+) -> Result<Response<ProxyBody>, std::convert::Infallible> {
     let metrics_enabled = state.config.server.metrics_enabled;
-    let start = if metrics_enabled || state.config.any_access_log {
+    #[cfg(feature = "pangolin")]
+    let has_pangolin_log = state.pangolin_access_log.is_some();
+    #[cfg(not(feature = "pangolin"))]
+    let has_pangolin_log = false;
+    let start = if metrics_enabled || state.config.any_access_log || has_pangolin_log {
         Some(Instant::now())
     } else {
         None
@@ -1124,7 +1274,7 @@ async fn handle_request_impl(
     // Built-in operational endpoints are served on the public listener only when no dedicated
     // admin listener was started (captured at listener startup so SIGHUP cannot orphan /__health).
     if serve_ops {
-        if let Some(resp) = try_serve_operational(state, req.method(), req.uri().path()) {
+        if let Some(resp) = try_serve_operational(state, &parts.method, parts.uri.path()) {
             return Ok(resp);
         }
     }
@@ -1143,32 +1293,18 @@ async fn handle_request_impl(
         state
             .config
             .trusted_proxies
-            .resolve_client_ip(peer_ip, req.headers())
+            .resolve_client_ip(peer_ip, &parts.headers)
     } else {
         peer_ip
     };
 
     // Extract or generate correlation Request ID
     let req_id_header = &state.config.request_id_header;
-    let request_id_val = match req.headers().get(req_id_header) {
+    let request_id_val = match parts.headers.get(req_id_header) {
         Some(existing) => existing.clone(),
         None => generate_request_id_header(),
     };
 
-    // Capture WebSocket upgrade handle only on HTTP/1.1 GET upgrade requests (RFC 6455).
-    // When invoked from `serve_connection_bounded`, `check_ws_upgrade` is already false unless
-    // `UPGRADE` was seen on an HTTP/1.1 GET, avoiding a redundant `HeaderMap` lookup.
-    let client_upgrade = if check_ws_upgrade
-        && req.method() == Method::GET
-        && req.version() == http::Version::HTTP_11
-        && is_websocket_upgrade(req.headers())
-    {
-        Some(hyper::upgrade::on(&mut req))
-    } else {
-        None
-    };
-
-    let (parts, body) = req.into_parts();
     let path = parts.uri.path();
 
     // When plain HTTP arrives while HTTPS redirect or required listener mTLS is active, validate
@@ -1191,17 +1327,25 @@ async fn handle_request_impl(
             finish_request(
                 state,
                 resp.status().as_u16(),
+                resp.headers(),
                 start,
                 ep,
+                peer_addr,
                 client_ip,
+                is_tls,
                 &parts,
                 &request_id_val,
             );
             resp
         };
 
+    #[cfg(feature = "pangolin")]
+    let allow_encoded_slash = state.config.allow_encoded_slash;
+    #[cfg(not(feature = "pangolin"))]
+    let allow_encoded_slash = false;
+
     if (!is_tls && (https_redirect_cfg.is_some() || listener_mtls_required))
-        && validate_request_path(path).is_err()
+        && validate_request_path_with_options(path, allow_encoded_slash).is_err()
     {
         return Ok(finish_early(
             error_json(StatusCode::BAD_REQUEST, "invalid request path"),
@@ -1274,7 +1418,7 @@ async fn handle_request_impl(
     // `PathPrefix` / `Path` rules or Badger auth and reach upstream path normalization.
     #[cfg(feature = "pangolin")]
     if state.router.has_traefik_routes() {
-        if let Err(msg) = validate_request_path(path) {
+        if let Err(msg) = validate_request_path_with_options(path, allow_encoded_slash) {
             return Ok(finish_early(error_json(StatusCode::BAD_REQUEST, msg), None));
         }
     }
@@ -1404,13 +1548,18 @@ async fn handle_request_impl(
         } else {
             None
         };
+        let routing_method = if ws_mode == WsUpgradeMode::Http2Connect {
+            &Method::GET
+        } else {
+            &parts.method
+        };
         let pre_matched = {
             #[cfg(feature = "pangolin")]
             if state.router.has_traefik_routes() {
                 state.router.find_traefik_route(
                     is_tls,
                     req_host,
-                    &parts.method,
+                    routing_method,
                     path,
                     &parts.headers,
                     parts.uri.query(),
@@ -1420,7 +1569,7 @@ async fn handle_request_impl(
                 state.router.find_for_request(
                     is_tls,
                     req_host,
-                    &parts.method,
+                    routing_method,
                     path,
                     &parts.headers,
                     parts.uri.query(),
@@ -1430,7 +1579,7 @@ async fn handle_request_impl(
             state.router.find_for_request(
                 is_tls,
                 req_host,
-                &parts.method,
+                routing_method,
                 path,
                 &parts.headers,
                 parts.uri.query(),
@@ -1509,6 +1658,7 @@ async fn handle_request_impl(
             is_tls,
             client_cert,
             client_upgrade,
+            ws_mode,
             ws_tracker,
             req_id_header,
             &request_id_val,
@@ -1531,6 +1681,7 @@ async fn handle_request_impl(
             is_tls,
             client_cert,
             client_upgrade,
+            ws_mode,
             ws_tracker,
             req_id_header,
             &request_id_val,
@@ -1538,10 +1689,36 @@ async fn handle_request_impl(
         .await
     };
 
-    // Attach correlation ID & effective CORS headers (per-endpoint or global fallback)
+    // Attach correlation ID, Alt-Svc (when HTTP/3 is active on HTTPS TCP), & effective CORS headers
     if !resp.headers().contains_key(req_id_header) {
         resp.headers_mut()
             .insert(req_id_header.clone(), request_id_val.clone());
+    }
+    if is_tls && !is_h3 {
+        // Suppress Alt-Svc for hosts using per-host mTLS until per-SNI QUIC verifiers are supported
+        // so clients stay on HTTP/2 TCP instead of hitting 421 Misdirected Request over H3.
+        #[cfg(feature = "pangolin")]
+        let host_has_per_host_mtls = state.per_host_tls.as_ref().is_some_and(|ph_holder| {
+            let guard = ph_holder.load();
+            guard.as_ref().as_ref().is_some_and(|ph| {
+                ph.has_mtls_hosts()
+                    && ph.policy_hash_for_host(validated_host)
+                        != crate::tls::DEFAULT_MTLS_POLICY_HASH
+            })
+        });
+        #[cfg(not(feature = "pangolin"))]
+        let host_has_per_host_mtls = false;
+
+        if !host_has_per_host_mtls && !resp.headers().contains_key(ALT_SVC) {
+            let bound_guard = state.bound_http3_alt_svc.load();
+            let effective_alt_svc = bound_guard
+                .as_ref()
+                .as_ref()
+                .or(state.config.alt_svc_header.as_ref());
+            if let Some(alt_svc) = effective_alt_svc {
+                resp.headers_mut().insert(ALT_SVC, alt_svc.clone());
+            }
+        }
     }
     let effective_cors = match &matched_ep {
         Some(ep) => ep.cors.as_ref(),
@@ -1567,9 +1744,12 @@ async fn handle_request_impl(
     finish_request(
         state,
         resp.status().as_u16(),
+        resp.headers(),
         start,
         matched_ep.as_deref(),
+        peer_addr,
         client_ip,
+        is_tls,
         &parts,
         &request_id_val,
     );
@@ -1628,9 +1808,12 @@ fn extract_validated_request_host(
 fn finish_request(
     state: &GatewayState,
     status: u16,
+    resp_headers: &HeaderMap,
     start: Option<Instant>,
     endpoint: Option<&CompiledEndpoint>,
+    peer_addr: SocketAddr,
     client_ip: IpAddr,
+    is_tls: bool,
     parts: &http::request::Parts,
     request_id: &HeaderValue,
 ) {
@@ -1638,10 +1821,15 @@ fn finish_request(
     let log_enabled = endpoint
         .map(|e| e.access_log)
         .unwrap_or(state.config.server.access_log);
-    if !metrics_enabled && !log_enabled {
+    #[cfg(feature = "pangolin")]
+    let pangolin_log = state.pangolin_access_log.as_deref();
+    #[cfg(not(feature = "pangolin"))]
+    let pangolin_log: Option<()> = None;
+    if !metrics_enabled && !log_enabled && pangolin_log.is_none() {
         return;
     }
-    let elapsed_us = start.map_or(0, |s| s.elapsed().as_micros() as u64);
+    let elapsed_ns = start.map_or(0, |s| s.elapsed().as_nanos() as u64);
+    let elapsed_us = elapsed_ns / 1_000;
     if metrics_enabled {
         state
             .metrics
@@ -1661,6 +1849,24 @@ fn finish_request(
             "http_request"
         );
     }
+    #[cfg(feature = "pangolin")]
+    if let Some(pg_log) = pangolin_log {
+        let router_name = endpoint
+            .and_then(|e| e.pangolin.as_deref())
+            .map(|p| p.router_name.as_str());
+        pg_log.record(
+            peer_addr,
+            client_ip,
+            is_tls,
+            parts,
+            status,
+            resp_headers,
+            elapsed_ns,
+            router_name,
+        );
+    }
+    #[cfg(not(feature = "pangolin"))]
+    let _ = (resp_headers, peer_addr, is_tls);
 }
 
 /// Stack-allocated fixed buffer implementing `fmt::Write` to avoid heap `String` formatting.
@@ -2085,24 +2291,112 @@ fn finalize_buffered_response(
     resp
 }
 
+async fn read_channel_body(
+    mut rx: tokio::sync::mpsc::Receiver<Result<Frame<Bytes>, String>>,
+    max_body: usize,
+) -> Result<Bytes, StatusCode> {
+    let mut out = Vec::new();
+    while let Some(frame_res) = rx.recv().await {
+        let frame = frame_res.map_err(|_| StatusCode::BAD_REQUEST)?;
+        if let Ok(data) = frame.into_data() {
+            if out.len().saturating_add(data.len()) > max_body {
+                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+            }
+            out.extend_from_slice(&data);
+        }
+    }
+    Ok(Bytes::from(out))
+}
+
 #[inline]
 async fn read_incoming_body_bounded(
-    incoming_body: Incoming,
+    incoming_body: IncomingReqBody,
     max_body: usize,
     endpoint_deadline: tokio::time::Instant,
 ) -> Result<Bytes, Response<ProxyBody>> {
-    match tokio::time::timeout_at(
-        endpoint_deadline,
-        read_incoming_body(incoming_body, max_body),
-    )
-    .await
-    {
-        Ok(Ok(b)) => Ok(b),
-        Ok(Err(status)) => Err(error_json(status, "request body too large or unreadable")),
-        Err(_) => Err(error_json(
-            StatusCode::REQUEST_TIMEOUT,
-            "request body read timed out",
-        )),
+    match incoming_body {
+        IncomingReqBody::Buffered(b) => {
+            if b.len() > max_body {
+                Err(error_json(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body too large or unreadable",
+                ))
+            } else {
+                Ok(b)
+            }
+        }
+        IncomingReqBody::Incoming(inc) => {
+            match tokio::time::timeout_at(endpoint_deadline, read_incoming_body(inc, max_body))
+                .await
+            {
+                Ok(Ok(b)) => Ok(b),
+                Ok(Err(status)) => Err(error_json(status, "request body too large or unreadable")),
+                Err(_) => Err(error_json(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "request body read timed out",
+                )),
+            }
+        }
+        IncomingReqBody::Channel(rx) => {
+            match tokio::time::timeout_at(endpoint_deadline, read_channel_body(rx, max_body)).await
+            {
+                Ok(Ok(b)) => Ok(b),
+                Ok(Err(status)) => Err(error_json(status, "request body too large or unreadable")),
+                Err(_) => Err(error_json(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "request body read timed out",
+                )),
+            }
+        }
+        IncomingReqBody::PrefixedStream(boxed) => {
+            let (prefix, inc) = *boxed;
+            if prefix.len() > max_body {
+                return Err(error_json(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body too large or unreadable",
+                ));
+            }
+            let remaining = max_body - prefix.len();
+            match tokio::time::timeout_at(endpoint_deadline, read_incoming_body(inc, remaining))
+                .await
+            {
+                Ok(Ok(rest)) => {
+                    let mut out = Vec::with_capacity(prefix.len() + rest.len());
+                    out.extend_from_slice(&prefix);
+                    out.extend_from_slice(&rest);
+                    Ok(Bytes::from(out))
+                }
+                Ok(Err(status)) => Err(error_json(status, "request body too large or unreadable")),
+                Err(_) => Err(error_json(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "request body read timed out",
+                )),
+            }
+        }
+        IncomingReqBody::PrefixedChannel(boxed) => {
+            let (prefix, rx) = *boxed;
+            if prefix.len() > max_body {
+                return Err(error_json(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body too large or unreadable",
+                ));
+            }
+            let remaining = max_body - prefix.len();
+            match tokio::time::timeout_at(endpoint_deadline, read_channel_body(rx, remaining)).await
+            {
+                Ok(Ok(rest)) => {
+                    let mut out = Vec::with_capacity(prefix.len() + rest.len());
+                    out.extend_from_slice(&prefix);
+                    out.extend_from_slice(&rest);
+                    Ok(Bytes::from(out))
+                }
+                Ok(Err(status)) => Err(error_json(status, "request body too large or unreadable")),
+                Err(_) => Err(error_json(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "request body read timed out",
+                )),
+            }
+        }
     }
 }
 
@@ -2149,7 +2443,7 @@ async fn dispatch_request<'a>(
     state: &'a GatewayState,
     pre_match: PreMatch<'a>,
     parts: &'a http::request::Parts,
-    incoming_body: Incoming,
+    #[allow(unused_mut)] mut incoming_body: IncomingReqBody,
     peer_ip: IpAddr,
     peer_ip_header: &HeaderValue,
     client_ip: IpAddr,
@@ -2158,12 +2452,18 @@ async fn dispatch_request<'a>(
     is_tls: bool,
     client_cert: Option<&ClientCertIdentity>,
     client_upgrade: Option<OnUpgrade>,
+    ws_mode: WsUpgradeMode,
     ws_tracker: Option<&WsTunnelTracker>,
     req_id_header: &HeaderName,
     request_id_val: &HeaderValue,
 ) -> (Response<ProxyBody>, Option<Arc<CompiledEndpoint>>) {
     // 1. Route matching (reuses pre-resolved match when tracing is enabled; zero extra state when disabled)
     let path = parts.uri.path();
+    let routing_method = if ws_mode == WsUpgradeMode::Http2Connect {
+        &Method::GET
+    } else {
+        &parts.method
+    };
     let matched_opt = match pre_match {
         PreMatch::Resolved(m) => m,
         PreMatch::Unresolved => {
@@ -2177,7 +2477,7 @@ async fn dispatch_request<'a>(
                 state.router.find_traefik_route(
                     is_tls,
                     req_host,
-                    &parts.method,
+                    routing_method,
                     path,
                     &parts.headers,
                     parts.uri.query(),
@@ -2187,7 +2487,7 @@ async fn dispatch_request<'a>(
                 state.router.find_for_request(
                     is_tls,
                     req_host,
-                    &parts.method,
+                    routing_method,
                     path,
                     &parts.headers,
                     parts.uri.query(),
@@ -2197,7 +2497,7 @@ async fn dispatch_request<'a>(
             state.router.find_for_request(
                 is_tls,
                 req_host,
-                &parts.method,
+                routing_method,
                 path,
                 &parts.headers,
                 parts.uri.query(),
@@ -2277,6 +2577,17 @@ async fn dispatch_request<'a>(
 
     let endpoint = matched.endpoint;
     let matched_ep = Some(Arc::clone(endpoint));
+    if ws_mode == WsUpgradeMode::Http2Connect
+        && endpoint.output_encoding != crate::config::OutputEncoding::NoOp
+    {
+        return (
+            error_json(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "WebSocket over HTTP/2 requires output_encoding: no-op",
+            ),
+            matched_ep,
+        );
+    }
     let is_head = parts.method == Method::HEAD;
     let upstream_method = if matched.head_fallback_to_get {
         &Method::GET
@@ -2292,7 +2603,11 @@ async fn dispatch_request<'a>(
     // 2. Validate route parameters (Template) or full request path (Prefix / default_backend)
     //    against path traversal, repeated slashes (`//`), and unsafe percent-encodings.
     if endpoint.needs_path_validation {
-        if let Err(msg) = validate_request_path(path) {
+        #[cfg(feature = "pangolin")]
+        let allow_encoded_slash = state.config.allow_encoded_slash;
+        #[cfg(not(feature = "pangolin"))]
+        let allow_encoded_slash = false;
+        if let Err(msg) = validate_request_path_with_options(path, allow_encoded_slash) {
             return (error_json(StatusCode::BAD_REQUEST, msg), matched_ep);
         }
     }
@@ -2441,46 +2756,61 @@ async fn dispatch_request<'a>(
     // 4d. Per-endpoint built-in HTTP redirect (Gateway API `RequestRedirect` / Traefik `redirectScheme`)
     if let Some(redirect) = &endpoint.redirect {
         let incoming_scheme = resolve_effective_scheme(parts, is_tls, is_l7_trusted);
-        let need_incoming_host = redirect.hostname.is_none()
-            || (redirect.port.is_none()
-                && redirect
-                    .scheme
-                    .as_deref()
-                    .is_none_or(|s| s == incoming_scheme));
-        let req_host = if need_incoming_host {
-            if let Some(h) = validated_host {
-                Some(h)
-            } else {
-                match extract_validated_request_host(parts) {
-                    Ok(Some(h)) => Some(h),
-                    Ok(None) if redirect.hostname.is_none() => {
-                        return (
-                            error_json(StatusCode::BAD_REQUEST, "missing Host header for redirect"),
-                            matched_ep,
-                        );
-                    }
-                    Ok(None) => None,
-                    Err(msg) => return (error_json(StatusCode::BAD_REQUEST, msg), matched_ep),
-                }
+        if redirect.is_scheme_only_self_redirect(incoming_scheme) {
+            if endpoint.backends.is_empty() {
+                return (
+                    error_json(
+                        StatusCode::LOOP_DETECTED,
+                        "redirect loop prevented: request already uses target scheme",
+                    ),
+                    matched_ep,
+                );
             }
         } else {
-            None
-        };
-        let Some(location) =
-            redirect.build_location(incoming_scheme, req_host, path, parts.uri.query())
-        else {
-            return (
-                error_json(StatusCode::BAD_REQUEST, "invalid redirect Location target"),
-                matched_ep,
-            );
-        };
-        let mut resp = Response::builder()
-            .status(redirect.status)
-            .header(LOCATION, location)
-            .body(full_body(Bytes::new()))
-            .unwrap();
-        endpoint.apply_response_headers(resp.headers_mut());
-        return (resp, matched_ep);
+            let need_incoming_host = redirect.hostname.is_none()
+                || (redirect.port.is_none()
+                    && redirect
+                        .scheme
+                        .as_deref()
+                        .is_none_or(|s| s == incoming_scheme));
+            let req_host = if need_incoming_host {
+                if let Some(h) = validated_host {
+                    Some(h)
+                } else {
+                    match extract_validated_request_host(parts) {
+                        Ok(Some(h)) => Some(h),
+                        Ok(None) if redirect.hostname.is_none() => {
+                            return (
+                                error_json(
+                                    StatusCode::BAD_REQUEST,
+                                    "missing Host header for redirect",
+                                ),
+                                matched_ep,
+                            );
+                        }
+                        Ok(None) => None,
+                        Err(msg) => return (error_json(StatusCode::BAD_REQUEST, msg), matched_ep),
+                    }
+                }
+            } else {
+                None
+            };
+            let Some(location) =
+                redirect.build_location(incoming_scheme, req_host, path, parts.uri.query())
+            else {
+                return (
+                    error_json(StatusCode::BAD_REQUEST, "invalid redirect Location target"),
+                    matched_ep,
+                );
+            };
+            let mut resp = Response::builder()
+                .status(redirect.status)
+                .header(LOCATION, location)
+                .body(full_body(Bytes::new()))
+                .unwrap();
+            endpoint.apply_response_headers(resp.headers_mut());
+            return (resp, matched_ep);
+        }
     }
 
     // 4e. Optional Pangolin middleware chain (mTLS guard -> passTLSClientCert -> Badger auth/IP -> noop@internal -> path ops).
@@ -2498,6 +2828,54 @@ async fn dispatch_request<'a>(
 
     #[cfg(feature = "pangolin")]
     if let Some(pg) = &endpoint.pangolin {
+        // CrowdSec LAPI + AppSec WAF runs FIRST (matching Traefik entrypoint middleware order).
+        // Enforce fast pre-flight Content-Length 413 BEFORE CrowdSec buffers any request body.
+        if !pg.crowdsecs.is_empty() {
+            if let Some(cl) = parts
+                .headers
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+            {
+                if cl > endpoint.max_body_bytes as u64 {
+                    return (
+                        error_json(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "request body too large or unreadable",
+                        ),
+                        matched_ep,
+                    );
+                }
+            }
+            let host_str = validated_host
+                .or_else(|| extract_request_host(parts))
+                .unwrap_or("");
+            let cs_deadline = *endpoint_deadline.get_or_insert_with(|| {
+                upstream::deadline_after(tokio::time::Instant::now(), endpoint.timeout)
+            });
+            for cs in &pg.crowdsecs {
+                match Box::pin(cs.execute(
+                    parts,
+                    incoming_body,
+                    peer_ip,
+                    host_str,
+                    &state.client,
+                    endpoint.max_body_bytes,
+                    cs_deadline,
+                ))
+                .await
+                {
+                    crate::middleware::crowdsec::CrowdSecOutcome::Allow(returned_body) => {
+                        incoming_body = returned_body;
+                    }
+                    crate::middleware::crowdsec::CrowdSecOutcome::Block(mut resp) => {
+                        endpoint.apply_response_headers(resp.headers_mut());
+                        return (resp, matched_ep);
+                    }
+                }
+            }
+        }
+
         // Defense-in-depth: reject requests to mTLS-required routes when no verified client cert is present.
         if pg.require_client_cert && client_cert.is_none() {
             state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
@@ -2613,6 +2991,42 @@ async fn dispatch_request<'a>(
             }
         }
 
+        // Traefik `redirectRegex` middleware(s): match full `scheme://host[:port]/path[?query]`.
+        // Uses Badger-sanitized query string when present so stripped auth tokens are never leaked.
+        if !pg.redirect_regexes.is_empty() {
+            let req_host_opt =
+                validated_host.or_else(|| extract_validated_request_host(parts).ok().flatten());
+            if let Some(req_host) = req_host_opt {
+                let incoming_scheme = resolve_effective_scheme(parts, is_tls, is_l7_trusted);
+                let effective_q: Option<&str> =
+                    match pangolin_ov.as_deref().and_then(|o| o.query.as_ref()) {
+                        Some(q) => q.as_deref(),
+                        None => parts.uri.query(),
+                    };
+                let pq = match effective_q {
+                    Some(q) if !q.is_empty() => std::borrow::Cow::Owned(format!("{path}?{q}")),
+                    _ => std::borrow::Cow::Borrowed(path),
+                };
+                let full_url = format!("{incoming_scheme}://{req_host}{pq}");
+                for rr in &pg.redirect_regexes {
+                    if let Some((status, location)) = rr.evaluate(&full_url, pq.as_ref()) {
+                        let mut resp = Response::builder()
+                            .status(status)
+                            .header(LOCATION, location)
+                            .body(full_body(Bytes::new()))
+                            .unwrap();
+                        if let Some(ov) = &pangolin_ov {
+                            for (k, v) in &ov.resp_headers {
+                                resp.headers_mut().append(k.clone(), v.clone());
+                            }
+                        }
+                        endpoint.apply_response_headers(resp.headers_mut());
+                        return (resp, matched_ep);
+                    }
+                }
+            }
+        }
+
         // Traefik `noop@internal` service (used by Pangolin redirect routers): returns 418 if reached.
         if pg.noop_service {
             let mut resp = Response::builder()
@@ -2629,7 +3043,9 @@ async fn dispatch_request<'a>(
         }
 
         // Apply ordered Traefik path rewrite operations (`stripPrefix`, `addPrefix`, `replacePathRegex`).
-        if let Some(rewritten) = pg.apply_path_ops(path) {
+        if let Some(rewritten) =
+            pg.apply_path_ops_with_options(path, state.config.allow_encoded_slash)
+        {
             pangolin_ov
                 .get_or_insert_with(|| {
                     Box::new(PangolinOverrides {
@@ -2826,7 +3242,7 @@ async fn dispatch_request<'a>(
                 }
                 PreparedReqBody::Passthrough(PassthroughReqBody::Buffered(req_body))
             } else {
-                PreparedReqBody::Passthrough(PassthroughReqBody::Stream(incoming_body))
+                PreparedReqBody::Passthrough(incoming_body.into_passthrough())
             }
         }
         OutputEncoding::Json => {
@@ -2902,8 +3318,16 @@ async fn dispatch_request<'a>(
     let exec_result = tokio::time::timeout_at(outer_safety_deadline, async {
         match prepared_body {
             PreparedReqBody::Passthrough(req_body) => {
-                let upstream_client =
-                    endpoint.backends[0].select_client(&state.client, &state.h2_client);
+                let is_h1_ws_upstream = client_upgrade.is_some()
+                    && !endpoint.backends[0].http2_only
+                    && (ws_mode == WsUpgradeMode::Http2Connect
+                        || (ws_mode == WsUpgradeMode::Http1
+                            && is_websocket_upgrade(effective_req_headers)));
+                let upstream_client = if is_h1_ws_upstream {
+                    endpoint.backends[0].select_ws_client(&state.h1_client)
+                } else {
+                    endpoint.backends[0].select_client(&state.client, &state.h2_client)
+                };
                 let res = execute_passthrough(
                     upstream_client,
                     Some(&state.fast_pool),
@@ -2920,6 +3344,7 @@ async fn dispatch_request<'a>(
                     filtered_query.as_deref(),
                     req_body,
                     client_upgrade,
+                    ws_mode,
                     ws_tracker,
                     is_cacheable,
                     is_head && !(is_cacheable && matched.head_fallback_to_get),
@@ -3376,6 +3801,7 @@ fn spawn_swr_background_refresh(
                         filtered_query.as_deref(),
                         PassthroughReqBody::Empty,
                         None,
+                        WsUpgradeMode::None,
                         None,
                         true,
                         is_head && upstream_method == Method::HEAD,
@@ -3651,7 +4077,8 @@ fn spawn_mirror_request(
         forwarding_headers,
         propagated_headers,
         claim_headers: endpoint.claim_header_names(),
-        is_ws: false,
+        forward_ws_headers: false,
+        emit_h1_upgrade: false,
         has_body,
     };
     upstream::populate_upstream_headers::<false, false, true>(

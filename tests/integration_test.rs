@@ -1163,6 +1163,7 @@ endpoints:
         key_path: key_path.display().to_string(),
         certificates: Vec::new(),
         client_auth: None,
+        ..Default::default()
     })
     .unwrap();
     let state = GatewayState::from_config(&cfg_v1).unwrap();
@@ -2046,6 +2047,7 @@ endpoints:
         key_path: key_path.display().to_string(),
         certificates: Vec::new(),
         client_auth: None,
+        ..Default::default()
     })
     .unwrap();
     let holder = Arc::new(ArcSwap::from_pointee(
@@ -2379,6 +2381,7 @@ endpoints:
         key_path: key_path.display().to_string(),
         certificates: Vec::new(),
         client_auth: None,
+        ..Default::default()
     })
     .unwrap();
     let tls_holder = Arc::new(ArcSwap::from_pointee(
@@ -4795,7 +4798,7 @@ async fn test_item4_upstream_tls_custom_ca_mtls_server_name_and_skip_verify() {
     use tokio_rustls::TlsAcceptor;
 
     #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     // 1. Generate a private CA + server/client leaf certs
     let ca = TestCa::generate("Axle Test CA");
@@ -5776,7 +5779,7 @@ async fn test_review_https_discovery_defaults_tls_server_name_to_dns() {
     use tokio_rustls::TlsAcceptor;
 
     #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     // Generate CA + server cert whose SAN is ONLY "localhost" (NOT 127.0.0.1 or ::1!)
     let ca = TestCa::generate("Axle Disc CA");
@@ -7173,7 +7176,7 @@ async fn test_listener_mtls_required_optional_san_header_stripping_and_sighup_ca
     };
 
     #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let echo_upstream = spawn_mock_server(|req| async move {
         let subj = req
@@ -11034,7 +11037,7 @@ endpoints:
 async fn multi_cert_sni_tls_and_sighup_rotation() {
     use rustls::pki_types::ServerName;
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let up_url = spawn_mock_server(|_req| async move {
         Response::builder()
@@ -11524,7 +11527,7 @@ endpoints:
 #[allow(deprecated)]
 #[tokio::test]
 async fn proxy_protocol_v1_v2_plain_and_tls_fail_closed() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let echo_url = spawn_mock_server(|req| async move {
         let real_ip = req
@@ -11784,4 +11787,426 @@ endpoints:
     let _ = tx_t.send(());
     let _ = std::fs::remove_file(&cert_path);
     let _ = std::fs::remove_file(&key_path);
+}
+
+#[tokio::test]
+async fn test_http2_extended_connect_websocket_rfc8441_h1_and_h2_upstreams() {
+    use base64::Engine as _;
+    use hyper::body::Incoming;
+    use hyper_util::rt::TokioExecutor;
+
+    // Helper: compute RFC 6455 Sec-WebSocket-Accept from incoming Sec-WebSocket-Key
+    fn ws_accept(key: &str) -> String {
+        // Use simple inline SHA-1 via a known test helper? Even simpler: let's compute SHA-1 cleanly.
+        let mut data = Vec::with_capacity(key.len() + 36);
+        data.extend_from_slice(key.as_bytes());
+        data.extend_from_slice(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+        let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+        let bit_len = (data.len() as u64) * 8;
+        data.push(0x80);
+        while data.len() % 64 != 56 {
+            data.push(0);
+        }
+        data.extend_from_slice(&bit_len.to_be_bytes());
+        let mut w = [0u32; 80];
+        for chunk in data.as_chunks::<64>().0 {
+            for (i, b) in chunk.as_chunks::<4>().0.iter().enumerate() {
+                w[i] = u32::from_be_bytes(*b);
+            }
+            for i in 16..80 {
+                w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e] = h;
+            for (i, &wi) in w.iter().enumerate() {
+                let (f, k) = match i {
+                    0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                    20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
+                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
+                    _ => (b ^ c ^ d, 0xCA62C1D6u32),
+                };
+                let t = a
+                    .rotate_left(5)
+                    .wrapping_add(f)
+                    .wrapping_add(e)
+                    .wrapping_add(k)
+                    .wrapping_add(wi);
+                e = d;
+                d = c;
+                c = b.rotate_left(30);
+                b = a;
+                a = t;
+            }
+            h[0] = h[0].wrapping_add(a);
+            h[1] = h[1].wrapping_add(b);
+            h[2] = h[2].wrapping_add(c);
+            h[3] = h[3].wrapping_add(d);
+            h[4] = h[4].wrapping_add(e);
+        }
+        let mut out = [0u8; 20];
+        for (i, word) in h.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        base64::engine::general_purpose::STANDARD.encode(out)
+    }
+
+    // 1. HTTP/1.1 WebSocket echo upstream (also supports `/bad-accept` returning invalid Sec-WebSocket-Accept)
+    let h1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h1_addr = h1_listener.local_addr().unwrap();
+    let h1_srv = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = h1_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(|mut req: Request<Incoming>| async move {
+                    if req.uri().path() == "/plain-200" {
+                        return Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from_static(br#"{"plain":true}"#)))
+                                .unwrap(),
+                        );
+                    }
+                    assert_eq!(req.method(), http::Method::GET);
+                    assert_eq!(
+                        req.headers()
+                            .get(http::header::UPGRADE)
+                            .and_then(|v| v.to_str().ok()),
+                        Some("websocket")
+                    );
+                    let key = req
+                        .headers()
+                        .get("sec-websocket-key")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap()
+                        .to_string();
+                    let accept = if req.uri().path() == "/bad-accept" {
+                        "INVALID-ACCEPT-VALUE".to_string()
+                    } else {
+                        ws_accept(&key)
+                    };
+                    let subproto = req.headers().get("sec-websocket-protocol").cloned();
+                    tokio::spawn(async move {
+                        if let Ok(upgraded) = hyper::upgrade::on(&mut req).await {
+                            let mut io = TokioIo::new(upgraded);
+                            let mut buf = [0u8; 64];
+                            while let Ok(n) = io.read(&mut buf).await {
+                                if n == 0 {
+                                    break;
+                                }
+                                if io.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                    let mut resp = Response::builder()
+                        .status(StatusCode::SWITCHING_PROTOCOLS)
+                        .header(http::header::CONNECTION, "Upgrade")
+                        .header(http::header::UPGRADE, "websocket")
+                        .header("sec-websocket-accept", accept);
+                    if let Some(sp) = subproto {
+                        resp = resp.header("sec-websocket-protocol", sp);
+                    }
+                    Ok::<_, std::convert::Infallible>(resp.body(Full::new(Bytes::new())).unwrap())
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    });
+
+    // 2. HTTP/2 (h2c) RFC 8441 Extended CONNECT WebSocket echo upstream
+    let h2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h2_addr = h2_listener.local_addr().unwrap();
+    let h2_srv = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = h2_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(|mut req: Request<Incoming>| async move {
+                    assert_eq!(req.method(), http::Method::CONNECT);
+                    let proto = req
+                        .extensions()
+                        .get::<hyper::ext::Protocol>()
+                        .map(|p| p.as_str().to_string());
+                    assert_eq!(proto.as_deref(), Some("websocket"));
+                    // Verify Pass-5 Finding #1: Sec-WebSocket-Version & Sec-WebSocket-Protocol
+                    // are forwarded on H2->H2 even with default input_headers, while Sec-WebSocket-Key
+                    // and HTTP/1.1 Connection/Upgrade are omitted.
+                    assert_eq!(
+                        req.headers()
+                            .get("sec-websocket-version")
+                            .and_then(|v| v.to_str().ok()),
+                        Some("13")
+                    );
+                    assert_eq!(
+                        req.headers()
+                            .get("sec-websocket-protocol")
+                            .and_then(|v| v.to_str().ok()),
+                        Some("h2.subproto")
+                    );
+                    assert!(req.headers().get("sec-websocket-key").is_none());
+                    assert!(req.headers().get(http::header::CONNECTION).is_none());
+                    assert!(req.headers().get(http::header::UPGRADE).is_none());
+                    tokio::spawn(async move {
+                        if let Ok(upgraded) = hyper::upgrade::on(&mut req).await {
+                            let mut io = TokioIo::new(upgraded);
+                            let mut buf = [0u8; 64];
+                            while let Ok(n) = io.read(&mut buf).await {
+                                if n == 0 {
+                                    break;
+                                }
+                                if io.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                    Ok::<_, std::convert::Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("x-ws-mode", "h2-native")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap(),
+                    )
+                });
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .enable_connect_protocol()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    // 3. Start Axle gateway with `/ws` (HTTP/1.1 upstream), `/bad-accept` (HTTP/1.1 upstream),
+    //    and `/ws-h2` (`http2_only: true` H2 RFC 8441 upstream)
+    let gw_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:{gw_port}"
+  idle_timeout: "350ms"
+  write_timeout: "100ms"
+endpoints:
+  - path: "/ws"
+    method: "GET"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["http://{h1_addr}"]
+  - path: "/bad-accept"
+    method: "GET"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["http://{h1_addr}"]
+  - path: "/plain-200"
+    method: "GET"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["http://{h1_addr}"]
+  - path: "/json-ep"
+    method: "GET"
+    output_encoding: "json"
+    backends:
+      - hosts: ["http://{h1_addr}"]
+        url_pattern: "/plain-200"
+  - path: "/ws-h2"
+    method: "GET"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["http://{h2_addr}"]
+        http2_only: true
+"#
+    );
+    let cfg = GatewayConfig::from_yaml_str(&yaml).unwrap();
+    let state = GatewayState::from_config(&cfg).unwrap();
+    let holder = Arc::new(ArcSwap::from_pointee(state));
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let gw_srv = tokio::spawn(async move {
+        axle::server::run_server(holder, async move {
+            let _ = stop_rx.await;
+        })
+        .await
+    });
+    for _ in 0..40 {
+        if TcpStream::connect(("127.0.0.1", gw_port)).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    // Connect a single HTTP/2 client to Axle (all cases multiplexed over ONE H2 connection!)
+    let tcp = TcpStream::connect(("127.0.0.1", gw_port)).await.unwrap();
+    let (mut sender, h2_conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tcp))
+            .await
+            .unwrap();
+    let h2_driver = tokio::spawn(async move {
+        let _ = h2_conn.await;
+    });
+
+    // Wait briefly for server's initial SETTINGS (SETTINGS_ENABLE_CONNECT_PROTOCOL=1) to arrive
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    // Case 1: TWO concurrent RFC 8441 H2 WebSocket streams -> HTTP/1.1 upstream on ONE H2 connection!
+    let mut req1 = Request::builder()
+        .method(http::Method::CONNECT)
+        .uri(format!("http://127.0.0.1:{gw_port}/ws"))
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-protocol", "chat.v1")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    req1.extensions_mut()
+        .insert(hyper::ext::Protocol::from_static("websocket"));
+
+    let mut req2 = Request::builder()
+        .method(http::Method::CONNECT)
+        .uri(format!("http://127.0.0.1:{gw_port}/ws"))
+        .header("sec-websocket-version", "13")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    req2.extensions_mut()
+        .insert(hyper::ext::Protocol::from_static("websocket"));
+
+    let mut resp1 = sender.send_request(req1).await.unwrap();
+    let mut resp2 = sender.send_request(req2).await.unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    assert_eq!(resp2.status(), StatusCode::OK);
+    assert!(resp1.headers().get(http::header::CONNECTION).is_none());
+    assert!(resp1.headers().get(http::header::UPGRADE).is_none());
+    assert!(resp1.headers().get("sec-websocket-accept").is_none());
+    assert_eq!(
+        resp1
+            .headers()
+            .get("sec-websocket-protocol")
+            .and_then(|v| v.to_str().ok()),
+        Some("chat.v1")
+    );
+
+    let mut io1 = TokioIo::new(hyper::upgrade::on(&mut resp1).await.unwrap());
+    let mut io2 = TokioIo::new(hyper::upgrade::on(&mut resp2).await.unwrap());
+    io1.write_all(b"stream-1-ping").await.unwrap();
+    io2.write_all(b"stream-2-pong").await.unwrap();
+    let mut b1 = [0u8; 13];
+    let mut b2 = [0u8; 13];
+    io1.read_exact(&mut b1).await.unwrap();
+    io2.read_exact(&mut b2).await.unwrap();
+    assert_eq!(&b1, b"stream-1-ping");
+    assert_eq!(&b2, b"stream-2-pong");
+    drop(io1);
+    drop(io2);
+
+    // Case 2: RFC 8441 H2 WebSocket -> `http2_only: true` RFC 8441 H2 upstream!
+    // Also tests Pass-5 Finding #1 (forwarding Sec-WebSocket-Version/Protocol, stripping Key)
+    // and Finding #4 (holding WS open > idle_timeout=350ms refreshes H2 connection idle timer).
+    let mut req_h2 = Request::builder()
+        .method(http::Method::CONNECT)
+        .uri(format!("http://127.0.0.1:{gw_port}/ws-h2"))
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-protocol", "h2.subproto")
+        .header("sec-websocket-key", "should-be-stripped-on-h2")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    req_h2
+        .extensions_mut()
+        .insert(hyper::ext::Protocol::from_static("websocket"));
+    let mut resp_h2 = sender.send_request(req_h2).await.unwrap();
+    assert_eq!(resp_h2.status(), StatusCode::OK);
+    assert_eq!(
+        resp_h2
+            .headers()
+            .get("x-ws-mode")
+            .and_then(|v| v.to_str().ok()),
+        Some("h2-native")
+    );
+    let mut io_h2 = TokioIo::new(hyper::upgrade::on(&mut resp_h2).await.unwrap());
+    // Keep tunnel active past server `idle_timeout` (350ms) with periodic messages.
+    for _ in 0..4 {
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        io_h2.write_all(b"h2-to-h2-echo!").await.unwrap();
+        let mut bh2 = [0u8; 14];
+        io_h2.read_exact(&mut bh2).await.unwrap();
+        assert_eq!(&bh2, b"h2-to-h2-echo!");
+    }
+    drop(io_h2);
+    // Wait 80ms after tunnel close: H2 connection MUST stay alive for a fresh idle_timeout window!
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let req_after_ws = Request::builder()
+        .method(http::Method::GET)
+        .uri(format!("http://127.0.0.1:{gw_port}/plain-200"))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp_after_ws = sender.send_request(req_after_ws).await.unwrap();
+    assert_eq!(
+        resp_after_ws.status(),
+        StatusCode::OK,
+        "H2 keep-alive connection must remain usable after a long-lived RFC 8441 WS tunnel closes"
+    );
+
+    // Case 3: Plain CONNECT (no :protocol) and wrong :protocol MUST NOT be treated as WebSocket
+    let mut req_wrong_proto = Request::builder()
+        .method(http::Method::CONNECT)
+        .uri(format!("http://127.0.0.1:{gw_port}/ws"))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    req_wrong_proto
+        .extensions_mut()
+        .insert(hyper::ext::Protocol::from_static("not-websocket"));
+    let resp_wrong = sender.send_request(req_wrong_proto).await.unwrap();
+    assert_eq!(resp_wrong.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+    // Case 4: Invalid Sec-WebSocket-Accept from HTTP/1.1 upstream -> 502 Bad Gateway
+    let mut req_bad = Request::builder()
+        .method(http::Method::CONNECT)
+        .uri(format!("http://127.0.0.1:{gw_port}/bad-accept"))
+        .header("sec-websocket-version", "13")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    req_bad
+        .extensions_mut()
+        .insert(hyper::ext::Protocol::from_static("websocket"));
+    let resp_bad = sender.send_request(req_bad).await.unwrap();
+    assert_eq!(resp_bad.status(), StatusCode::BAD_GATEWAY);
+
+    // Case 5 (Pass-5 Finding #2): H2 Extended CONNECT to a non-WS 200 OK HTTP/1.1 endpoint -> 502,
+    // and to an `output_encoding: json` endpoint -> 405 (never falsely 200 or RST_STREAM).
+    let mut req_plain = Request::builder()
+        .method(http::Method::CONNECT)
+        .uri(format!("http://127.0.0.1:{gw_port}/plain-200"))
+        .header("sec-websocket-version", "13")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    req_plain
+        .extensions_mut()
+        .insert(hyper::ext::Protocol::from_static("websocket"));
+    let resp_plain = sender.send_request(req_plain).await.unwrap();
+    assert_eq!(resp_plain.status(), StatusCode::BAD_GATEWAY);
+
+    let mut req_json = Request::builder()
+        .method(http::Method::CONNECT)
+        .uri(format!("http://127.0.0.1:{gw_port}/json-ep"))
+        .header("sec-websocket-version", "13")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    req_json
+        .extensions_mut()
+        .insert(hyper::ext::Protocol::from_static("websocket"));
+    let resp_json = sender.send_request(req_json).await.unwrap();
+    assert_eq!(resp_json.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+    drop(sender);
+    let _ = stop_tx.send(());
+    let _ = gw_srv.await;
+    h2_driver.abort();
+    h1_srv.abort();
+    h2_srv.abort();
 }
