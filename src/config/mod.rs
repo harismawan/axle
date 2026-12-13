@@ -104,6 +104,64 @@ pub struct GatewayConfig {
     pub default_backend: Option<BackendConfig>,
     #[serde(default)]
     pub endpoints: Vec<EndpointConfig>,
+    /// Optional Layer 4 raw TCP and UDP proxy listeners
+    #[serde(default)]
+    pub l4: L4Config,
+}
+
+/// Layer 4 raw TCP and UDP proxy configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct L4Config {
+    /// Raw TCP proxy listeners
+    #[serde(default)]
+    pub tcp: Vec<L4TcpProxyConfig>,
+    /// Raw UDP proxy listeners
+    #[serde(default)]
+    pub udp: Vec<L4UdpProxyConfig>,
+}
+
+impl L4Config {
+    pub fn is_empty(&self) -> bool {
+        self.tcp.is_empty() && self.udp.is_empty()
+    }
+}
+
+/// Outbound PROXY protocol header version for L4 TCP proxies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum L4ProxyProtocolVersion {
+    V1,
+    V2,
+}
+
+/// Raw TCP proxy listener definition.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct L4TcpProxyConfig {
+    /// Local socket address to listen on (e.g. `"0.0.0.0:5432"`)
+    pub listen: String,
+    /// Upstream `host:port` backend addresses
+    pub backends: Vec<String>,
+    /// Optional outbound PROXY protocol header (`"v1"` or `"v2"`)
+    #[serde(default)]
+    pub proxy_protocol: Option<L4ProxyProtocolVersion>,
+    /// Pin client IP to the same upstream backend via consistent hashing
+    #[serde(default)]
+    pub sticky_ip: bool,
+}
+
+/// Raw UDP proxy listener definition.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct L4UdpProxyConfig {
+    /// Local socket address to listen on (e.g. `"0.0.0.0:51820"`)
+    pub listen: String,
+    /// Upstream `host:port` backend addresses
+    pub backends: Vec<String>,
+    /// Pin client IP to the same upstream backend via consistent hashing
+    #[serde(default)]
+    pub sticky_ip: bool,
 }
 
 fn default_version() -> u32 {

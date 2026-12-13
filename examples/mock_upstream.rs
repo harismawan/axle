@@ -10,7 +10,7 @@ use std::env;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, UdpSocket};
 
 const PING_JSON: &[u8] = br#"{"ok":true}"#;
 const USER_JSON: &[u8] = br#"{"data":{"id":42,"name":"Budi Santoso","email":"budi@example.com","password_hash":"drop-me","address":{"city":"Jakarta","street":"Jl. Sudirman","geo":{"lat":-6.2088,"lng":106.8456}}}}"#;
@@ -66,11 +66,31 @@ impl Body for MockRespBody {
 
 #[tokio::main]
 async fn main() {
-    let listen = env::args()
-        .nth(1)
+    let args: Vec<String> = env::args().collect();
+    let listen = args
+        .get(1)
+        .cloned()
         .unwrap_or_else(|| "127.0.0.1:19001".to_string());
     let addr: SocketAddr = listen.parse().expect("valid ip:port");
     let listener = TcpListener::bind(addr).await.expect("bind mock upstream");
+
+    // Optional `--udp-echo <ip:port>` sidecar for L4 UDP proxy benchmarks (runs on same pinned core).
+    if let Some(pos) = args.iter().position(|a| a == "--udp-echo") {
+        let udp_addr: SocketAddr = args
+            .get(pos + 1)
+            .expect("missing <ip:port> after --udp-echo")
+            .parse()
+            .expect("valid udp ip:port");
+        let udp_sock = UdpSocket::bind(udp_addr).await.expect("bind mock udp echo");
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 65_535];
+            loop {
+                if let Ok((n, peer)) = udp_sock.recv_from(&mut buf).await {
+                    let _ = udp_sock.send_to(&buf[..n], peer).await;
+                }
+            }
+        });
+    }
 
     // Pre-build ~4 KiB JSON payload once (zero allocation per request)
     let large_items: Vec<serde_json::Value> = (0..40)

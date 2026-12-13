@@ -106,12 +106,13 @@ pub async fn run_pangolin_controller(
         async move {
             shutdown.await;
             let _ = stop_tx.send(true);
-            l4_for_shutdown.shutdown_all();
+            let _ = tokio::task::spawn_blocking(move || l4_for_shutdown.shutdown_all()).await;
         },
     )
     .await;
 
-    handles.l4_manager.shutdown_all();
+    let l4_final = Arc::clone(&handles.l4_manager);
+    let _ = tokio::task::spawn_blocking(move || l4_final.shutdown_all()).await;
     if let Some(pg_log) = handles.state_holder.load().pangolin_access_log.clone() {
         let _ = tokio::task::spawn_blocking(move || pg_log.flush_and_shutdown()).await;
     }

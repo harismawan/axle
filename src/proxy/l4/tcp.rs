@@ -15,6 +15,8 @@ use tracing::{debug, info, warn};
 
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+/// Copy buffer size per direction (32 KiB cuts syscalls 4x vs Tokio's 8 KiB default on bulk streams).
+const TCP_COPY_BUF_BYTES: usize = 32 * 1024;
 
 struct IdleTrackedTcp<T> {
     inner: T,
@@ -90,6 +92,36 @@ impl TcpTargetSet {
     }
 }
 
+/// Bind `count` Linux `SO_REUSEPORT` non-blocking TCP sockets for thread-per-core L4 TCP scaling.
+#[cfg(target_os = "linux")]
+pub fn bind_reuseport_tcp_sockets(
+    addr: SocketAddr,
+    count: usize,
+) -> std::io::Result<Vec<std::net::TcpListener>> {
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    let count = count.max(1);
+    let mut out = Vec::with_capacity(count);
+    let mut effective_addr = addr;
+
+    for i in 0..count {
+        let domain = Domain::for_address(effective_addr);
+        let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+        sock.set_reuse_address(true)?;
+        sock.set_reuse_port(true)?;
+        sock.set_nonblocking(true)?;
+        sock.bind(&effective_addr.into())?;
+        sock.listen(4096)?;
+        let std_l: std::net::TcpListener = sock.into();
+        if i == 0 && effective_addr.port() == 0 {
+            effective_addr = std_l.local_addr()?;
+        }
+        out.push(std_l);
+    }
+    Ok(out)
+}
+
+/// Bind a single TCP listener (with `AddrInUse` retry backoff) and serve it on the current runtime.
 pub async fn run_tcp_proxy_listener(
     bind_addr: SocketAddr,
     targets: Arc<ArcSwap<TcpTargetSet>>,
@@ -115,12 +147,26 @@ pub async fn run_tcp_proxy_listener(
     };
     let local_addr = listener.local_addr()?;
     info!(listen = %local_addr, "L4 TCP proxy listener started");
+    serve_tcp_proxy_listener(listener, targets, conn_sem, shutdown).await
+}
 
+/// Serve an already-bound `TcpListener` (either single-listener fallback or a per-core
+/// `SO_REUSEPORT` worker socket) until `shutdown` fires.
+pub async fn serve_tcp_proxy_listener(
+    listener: TcpListener,
+    targets: Arc<ArcSwap<TcpTargetSet>>,
+    conn_sem: Arc<Semaphore>,
+    mut shutdown: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    let local_addr = listener.local_addr()?;
     let rr = Arc::new(AtomicUsize::new(0));
     loop {
+        if *shutdown.borrow() {
+            break;
+        }
         let accepted = tokio::select! {
             _ = shutdown.changed() => {
-                info!(listen = %local_addr, "L4 TCP proxy listener stopping");
+                debug!(listen = %local_addr, "L4 TCP proxy listener stopping");
                 break;
             }
             res = listener.accept() => res,
@@ -198,7 +244,12 @@ pub async fn run_tcp_proxy_listener(
                         _ = idle_watch => {
                             debug!(peer = %peer_addr, target = target_addr, "closing idle L4 TCP tunnel");
                         }
-                        res = tokio::io::copy_bidirectional(&mut in_io, &mut out_io) => {
+                        res = tokio::io::copy_bidirectional_with_sizes(
+                            &mut in_io,
+                            &mut out_io,
+                            TCP_COPY_BUF_BYTES,
+                            TCP_COPY_BUF_BYTES,
+                        ) => {
                             if let Err(e) = res {
                                 debug!(peer = %peer_addr, target = target_addr, error = %e, "L4 TCP tunnel closed");
                             }

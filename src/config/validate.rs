@@ -527,8 +527,167 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         &mut errors,
     );
 
-    if cfg.endpoints.is_empty() && cfg.default_backend.is_none() {
-        errors.push("endpoints must contain at least one endpoint definition (or configure default_backend)".into());
+    if cfg.endpoints.is_empty() && cfg.default_backend.is_none() && cfg.l4.is_empty() {
+        errors.push("endpoints must contain at least one endpoint definition (or configure default_backend / l4)".into());
+    }
+
+    let parsed_http_listen = cfg
+        .server
+        .http_listen
+        .as_deref()
+        .map(str::parse::<SocketAddr>);
+
+    fn socket_addrs_overlap(a: SocketAddr, b: SocketAddr) -> bool {
+        if a.port() != b.port() {
+            return false;
+        }
+        if a.ip() == b.ip() {
+            return true;
+        }
+        // Unspecified bind (0.0.0.0 or ::) overlaps any specific address on the same port
+        // (and dual-stack [::] can overlap IPv4 on Linux with IPV6_V6ONLY=0).
+        a.ip().is_unspecified() || b.ip().is_unspecified()
+    }
+
+    fn is_valid_l4_backend(raw: &str) -> bool {
+        if raw.is_empty()
+            || raw != raw.trim()
+            || raw.contains("://")
+            || raw.contains('/')
+            || raw.chars().any(char::is_whitespace)
+        {
+            return false;
+        }
+        if let Ok(sa) = raw.parse::<SocketAddr>() {
+            return sa.port() > 0;
+        }
+        let Some((host, port_str)) = raw.rsplit_once(':') else {
+            return false;
+        };
+        if host.is_empty() || host.contains(':') {
+            return false;
+        }
+        port_str.parse::<u16>().is_ok_and(|p| p > 0)
+    }
+
+    // Validate L4 TCP and UDP proxy configurations
+    let mut seen_l4_tcp: Vec<SocketAddr> = Vec::new();
+    for (idx, tcp) in cfg.l4.tcp.iter().enumerate() {
+        let prefix = format!("l4.tcp[{idx}]");
+        match tcp.listen.parse::<SocketAddr>() {
+            Ok(addr) => {
+                if addr.port() == 0 {
+                    errors.push(format!(
+                        "{prefix}: listen address '{addr}' must specify a non-zero port"
+                    ));
+                } else {
+                    if let Some(prev) = seen_l4_tcp
+                        .iter()
+                        .copied()
+                        .find(|&p| socket_addrs_overlap(p, addr))
+                    {
+                        errors.push(format!(
+                            "{prefix}: listen address '{addr}' conflicts with previous l4.tcp listener '{prev}'"
+                        ));
+                    } else {
+                        seen_l4_tcp.push(addr);
+                    }
+                    if parsed_listen
+                        .as_ref()
+                        .is_ok_and(|&l| socket_addrs_overlap(l, addr))
+                    {
+                        errors.push(format!(
+                            "{prefix}: listen address '{addr}' conflicts with server.listen"
+                        ));
+                    }
+                    if parsed_http_listen
+                        .as_ref()
+                        .is_some_and(|r| r.as_ref().is_ok_and(|&l| socket_addrs_overlap(l, addr)))
+                    {
+                        errors.push(format!(
+                            "{prefix}: listen address '{addr}' conflicts with server.http_listen"
+                        ));
+                    }
+                    if parsed_admin_listen
+                        .as_ref()
+                        .is_some_and(|r| r.as_ref().is_ok_and(|&l| socket_addrs_overlap(l, addr)))
+                    {
+                        errors.push(format!(
+                            "{prefix}: listen address '{addr}' conflicts with server.admin_listen"
+                        ));
+                    }
+                }
+            }
+            Err(_) => {
+                errors.push(format!(
+                    "{prefix}: listen '{}' is not a valid socket address (expected ip:port)",
+                    tcp.listen
+                ));
+            }
+        }
+        if tcp.backends.is_empty() {
+            errors.push(format!("{prefix}: backends must not be empty"));
+        }
+        for (b_idx, b) in tcp.backends.iter().enumerate() {
+            if !is_valid_l4_backend(b) {
+                errors.push(format!(
+                    "{prefix}.backends[{b_idx}]: '{}' must be a valid host:port address with port > 0",
+                    b
+                ));
+            }
+        }
+    }
+
+    let mut seen_l4_udp: Vec<SocketAddr> = Vec::new();
+    for (idx, udp) in cfg.l4.udp.iter().enumerate() {
+        let prefix = format!("l4.udp[{idx}]");
+        match udp.listen.parse::<SocketAddr>() {
+            Ok(addr) => {
+                if addr.port() == 0 {
+                    errors.push(format!(
+                        "{prefix}: listen address '{addr}' must specify a non-zero port"
+                    ));
+                } else {
+                    if let Some(prev) = seen_l4_udp
+                        .iter()
+                        .copied()
+                        .find(|&p| socket_addrs_overlap(p, addr))
+                    {
+                        errors.push(format!(
+                            "{prefix}: listen address '{addr}' conflicts with previous l4.udp listener '{prev}'"
+                        ));
+                    } else {
+                        seen_l4_udp.push(addr);
+                    }
+                    if cfg.server.is_http3_enabled()
+                        && parsed_listen
+                            .as_ref()
+                            .is_ok_and(|&l| socket_addrs_overlap(l, addr))
+                    {
+                        errors.push(format!(
+                            "{prefix}: UDP listen address '{addr}' conflicts with server.http3 on server.listen"
+                        ));
+                    }
+                }
+            }
+            Err(_) => {
+                errors.push(format!(
+                    "{prefix}: listen '{}' is not a valid socket address (expected ip:port)",
+                    udp.listen
+                ));
+            }
+        }
+        if udp.backends.is_empty() {
+            errors.push(format!("{prefix}: backends must not be empty"));
+        }
+        for (b_idx, b) in udp.backends.iter().enumerate() {
+            if !is_valid_l4_backend(b) {
+                errors.push(format!(
+                    "{prefix}.backends[{b_idx}]: '{}' must be a valid host:port address with port > 0",
+                    b
+                ));
+            }
+        }
     }
 
     let mut seen_routes: HashSet<RouteConflictKey> = HashSet::new();

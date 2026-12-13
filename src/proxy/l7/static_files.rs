@@ -35,7 +35,7 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::UNIX_EPOCH;
@@ -51,6 +51,13 @@ const MAX_MEM_CACHE_ENTRY_BYTES: usize = 1024 * 1024;
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 /// Hard cap on distinct cached entries to bound map metadata overhead.
 const MAX_MEM_CACHE_ENTRIES: usize = 4_096;
+/// Maximum normalized URL key length cached in `StaticMemoryCache::routes`.
+const MAX_ROUTE_CACHE_KEY_BYTES: usize = 512;
+/// Short stat-revalidation window for hot in-memory cached static routes (avoids spawning
+/// blocking-pool threads for `canonicalize`/`stat` on every request while still picking up file
+/// updates within 1 second; only used when file bytes also hit `mem_cache.entries`, and disabled
+/// whenever `max_memory_cache_bytes == 0`).
+const STAT_REVALIDATE_TTL: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileFingerprint {
@@ -100,7 +107,6 @@ impl FileFingerprint {
 struct CachedStaticFile {
     fp: FileFingerprint,
     bytes: Bytes,
-    content_type: HeaderValue,
     etag: HeaderValue,
     weak_etag: HeaderValue,
     last_modified: Option<HeaderValue>,
@@ -174,20 +180,94 @@ impl StaticCacheBudget {
     }
 }
 
+type SidecarEntry = (Encoding, PathBuf, FileFingerprint);
+type SidecarList = SmallVec<[SidecarEntry; 2]>;
+
+#[derive(Clone)]
+struct CachedRouteEntry {
+    path: PathBuf,
+    fp: FileFingerprint,
+    is_spa_fallback: bool,
+    sidecars: SidecarList,
+    checked_at: std::time::Instant,
+}
+
 struct StaticMemoryCache {
     entries: ShardedMap<PathBuf, Arc<CachedStaticFile>>,
+    routes: ShardedMap<String, CachedRouteEntry>,
     budget: Arc<StaticCacheBudget>,
+    entry_evict_cursor: AtomicUsize,
+    route_evict_cursor: AtomicUsize,
+    route_evicting: AtomicBool,
 }
 
 impl StaticMemoryCache {
     fn new(max_bytes: usize) -> Self {
         Self {
             entries: ShardedMap::with_capacity(64),
+            routes: ShardedMap::with_capacity(64),
             budget: Arc::new(StaticCacheBudget {
                 total_bytes: AtomicUsize::new(0),
                 max_bytes,
             }),
+            entry_evict_cursor: AtomicUsize::new(0),
+            route_evict_cursor: AtomicUsize::new(0),
+            route_evicting: AtomicBool::new(false),
         }
+    }
+
+    fn get_fresh_route(&self, url_key: &str) -> Option<CachedRouteEntry> {
+        let entry = self.routes.get(url_key)?;
+        if entry.checked_at.elapsed() < STAT_REVALIDATE_TTL {
+            Some(entry.clone())
+        } else {
+            None
+        }
+    }
+
+    fn remove_route(&self, url_key: &str) {
+        let _ = self.routes.remove(url_key);
+    }
+
+    fn insert_route(&self, url_key: String, route: CachedRouteEntry) {
+        if route.is_spa_fallback || url_key.len() > MAX_ROUTE_CACHE_KEY_BYTES {
+            return;
+        }
+        if self.routes.len() >= MAX_MEM_CACHE_ENTRIES {
+            // Single-flight eviction guard so concurrent bursts never pile up write-locking shards.
+            if self
+                .route_evicting
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                struct ClearFlag<'a>(&'a AtomicBool);
+                impl Drop for ClearFlag<'_> {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _guard = ClearFlag(&self.route_evicting);
+                let start = self.route_evict_cursor.fetch_add(1, Ordering::Relaxed);
+                let removed = std::cell::Cell::new(0usize);
+                self.routes.retain_from(
+                    start,
+                    |_, v| {
+                        let cur = removed.get();
+                        if v.checked_at.elapsed() >= STAT_REVALIDATE_TTL || cur < 64 {
+                            removed.set(cur + 1);
+                            false
+                        } else {
+                            true
+                        }
+                    },
+                    || removed.get() >= 64,
+                );
+            }
+            if self.routes.len() >= MAX_MEM_CACHE_ENTRIES {
+                return;
+            }
+        }
+        self.routes.insert(url_key, route);
     }
 
     fn get_fresh(&self, path: &Path, fp: FileFingerprint) -> Option<Arc<CachedStaticFile>> {
@@ -225,6 +305,12 @@ impl StaticMemoryCache {
         let new_size = entry.bytes.len();
         if new_size > MAX_MEM_CACHE_ENTRY_BYTES || new_size > self.budget.max_bytes {
             return Arc::new(entry);
+        }
+
+        // Re-check before evicting so concurrent cold-miss stampedes never evict unrelated hot
+        // entries just to allocate a duplicate that `Entry::Occupied` would immediately drop.
+        if let Some(hit) = self.get_fresh(&path, entry.fp) {
+            return hit;
         }
 
         // Fast eviction if map or byte budget is saturated so hot bundles can always enter.
@@ -269,20 +355,43 @@ impl StaticMemoryCache {
         stored
     }
 
-    /// Evict entries until at least `needed` bytes and an entry slot are available (bounded sweep).
+    /// Evict entries across rotating shards until at least `needed` bytes and an entry slot are
+    /// freed (bounded sweep, tracking freed bytes & entry count locally so eviction never reads
+    /// stale shard lengths or starves shard 0).
     fn evict_for(&self, needed: usize) {
-        let target_bytes = self.budget.max_bytes.saturating_sub(needed);
-        let mut evicted = 0usize;
-        self.entries.retain(|_, _| {
-            let over_bytes = self.budget.total_bytes.load(Ordering::Relaxed) > target_bytes;
-            let over_entries = self.entries.len() >= MAX_MEM_CACHE_ENTRIES;
-            if (over_bytes || over_entries) && evicted < 64 {
-                evicted += 1;
-                false
-            } else {
-                true
-            }
-        });
+        let cur_bytes = self.budget.total_bytes.load(Ordering::Relaxed);
+        let needed_bytes = cur_bytes
+            .saturating_add(needed)
+            .saturating_sub(self.budget.max_bytes);
+        let approx_len = std::cell::Cell::new(self.entries.len());
+        let freed_bytes = std::cell::Cell::new(0usize);
+        let evicted = std::cell::Cell::new(0usize);
+        let start = self.entry_evict_cursor.fetch_add(1, Ordering::Relaxed);
+        self.entries.retain_from(
+            start,
+            |_, v| {
+                let ev = evicted.get();
+                let need_more_bytes = freed_bytes.get() < needed_bytes;
+                let need_more_slots = approx_len.get() >= MAX_MEM_CACHE_ENTRIES;
+                if (need_more_bytes || need_more_slots) && ev < 64 {
+                    freed_bytes.set(
+                        freed_bytes
+                            .get()
+                            .saturating_add(v.charged_bytes.load(Ordering::Relaxed)),
+                    );
+                    approx_len.set(approx_len.get().saturating_sub(1));
+                    evicted.set(ev + 1);
+                    false
+                } else {
+                    true
+                }
+            },
+            || {
+                evicted.get() >= 64
+                    || (freed_bytes.get() >= needed_bytes
+                        && approx_len.get() < MAX_MEM_CACHE_ENTRIES)
+            },
+        );
     }
 }
 
@@ -523,37 +632,85 @@ impl CompiledStaticFiles {
             SmallVec::new()
         };
 
-        let root = Arc::clone(&self.canonical_root);
-        let index = self.index.clone();
-        let spa_fallback = if under_immutable_prefix {
-            None
-        } else {
-            self.spa_fallback.clone()
-        };
-        let allow_hidden = self.allow_hidden;
-        let rel_path = decoded.rel_path;
+        // Fast path: reuse recently stat-validated route metadata ONLY when the target file bytes
+        // are also hot in `mem_cache.entries` (so a disk `open()` NEVER skips containment/symlink
+        // verification, and uncached/`> 1 MiB` files always re-verify on disk).
+        let cached_fast_route = self.mem_cache.as_ref().and_then(|c| {
+            let cached_route = c.get_fresh_route(&decoded.normalized_url)?;
+            let sidecar = sidecar_encs.iter().find_map(|&want| {
+                cached_route
+                    .sidecars
+                    .iter()
+                    .find(|(enc, _, _)| *enc == want)
+                    .cloned()
+            });
+            let hit_in_entries = match &sidecar {
+                Some((_, sc_path, sc_fp)) => c.get_fresh(sc_path, *sc_fp).is_some(),
+                None => c.get_fresh(&cached_route.path, cached_route.fp).is_some(),
+            };
+            hit_in_entries.then_some(ResolvedStaticTarget {
+                path: cached_route.path,
+                fp: cached_route.fp,
+                is_spa_fallback: cached_route.is_spa_fallback,
+                sidecar,
+            })
+        });
 
-        let resolved = match tokio::task::spawn_blocking(move || {
-            resolve_static_target_sync(
-                &root,
-                &rel_path,
-                index.as_deref().map(PathBuf::as_path),
-                spa_fallback.as_deref().map(PathBuf::as_path),
-                allow_hidden,
-                &sidecar_encs,
-            )
-        })
-        .await
-        {
-            Ok(Some(r)) => r,
-            Ok(None) => return static_error(StatusCode::NOT_FOUND, "not found", is_head),
-            Err(_) => {
-                return static_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "failed to resolve static file",
-                    is_head,
-                );
+        let resolved = if let Some(r) = cached_fast_route {
+            r
+        } else {
+            let root = Arc::clone(&self.canonical_root);
+            let index = self.index.clone();
+            let spa_fallback = if under_immutable_prefix {
+                None
+            } else {
+                self.spa_fallback.clone()
+            };
+            let allow_hidden = self.allow_hidden;
+            let rel_path = decoded.rel_path;
+            let trailing_slash = decoded.trailing_slash;
+            let probe_sidecars = self.precompressed;
+
+            let (r, all_sidecars) = match tokio::task::spawn_blocking(move || {
+                resolve_static_target_sync(
+                    &root,
+                    &rel_path,
+                    trailing_slash,
+                    index.as_deref().map(PathBuf::as_path),
+                    spa_fallback.as_deref().map(PathBuf::as_path),
+                    allow_hidden,
+                    probe_sidecars,
+                    &sidecar_encs,
+                )
+            })
+            .await
+            {
+                Ok(Some(res)) => res,
+                Ok(None) => return static_error(StatusCode::NOT_FOUND, "not found", is_head),
+                Err(_) => {
+                    return static_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "failed to resolve static file",
+                        is_head,
+                    );
+                }
+            };
+            // Only cache non-SPA routes whose primary file fits inside `mem_cache.entries`.
+            if let Some(cache) = &self.mem_cache {
+                if !r.is_spa_fallback && r.fp.len <= MAX_MEM_CACHE_ENTRY_BYTES as u64 {
+                    cache.insert_route(
+                        decoded.normalized_url.clone(),
+                        CachedRouteEntry {
+                            path: r.path.clone(),
+                            fp: r.fp,
+                            is_spa_fallback: false,
+                            sidecars: all_sidecars,
+                            checked_at: std::time::Instant::now(),
+                        },
+                    );
+                }
             }
+            r
         };
 
         let content_type = mime_type_for_path(&resolved.path);
@@ -567,20 +724,26 @@ impl CompiledStaticFiles {
             self.cache_control.as_ref()
         };
 
-        // 1. Pre-compressed sidecar path (`.br` / `.gz`, ordered by client preference)
+        // 1. Pre-compressed sidecar path (`.br` / `.gz`, ordered by client preference).
+        //    If the sidecar vanished concurrently (NotFound), fall through cleanly to serve the
+        //    uncompressed file instead of failing with 404.
         if let Some((enc, sidecar_path, sidecar_fp)) = resolved.sidecar {
-            return self
+            if let Some(resp) = self
                 .serve_precompressed_sidecar(
                     enc,
                     sidecar_path,
                     sidecar_fp,
                     resolved.fp,
-                    content_type,
+                    &decoded.normalized_url,
+                    content_type.clone(),
                     cache_control,
                     req_headers,
                     is_head,
                 )
-                .await;
+                .await
+            {
+                return resp;
+            }
         }
 
         // 2. Buffered / in-memory cached path (`<= 4 MiB`)
@@ -589,6 +752,7 @@ impl CompiledStaticFiles {
                 .serve_buffered(
                     resolved.path,
                     resolved.fp,
+                    &decoded.normalized_url,
                     content_type,
                     cache_control,
                     req_headers,
@@ -617,21 +781,22 @@ impl CompiledStaticFiles {
         sidecar_path: PathBuf,
         sidecar_fp: FileFingerprint,
         orig_fp: FileFingerprint,
+        url_key: &str,
         content_type: HeaderValue,
         cache_control: Option<&HeaderValue>,
         req_headers: &HeaderMap,
         is_head: bool,
-    ) -> Response<ProxyBody> {
+    ) -> Option<Response<ProxyBody>> {
         let (_, weak_etag) = sidecar_fp.etag_headers();
         let last_modified = orig_fp.last_modified_header();
 
         if is_not_modified(req_headers, &weak_etag, orig_fp.mtime_secs) {
-            return build_not_modified_response(
+            return Some(build_not_modified_response(
                 &weak_etag,
                 last_modified.as_ref(),
                 cache_control,
                 true,
-            );
+            ));
         }
 
         if sidecar_fp.len <= MAX_BUFFERED_STATIC_BYTES {
@@ -641,16 +806,26 @@ impl CompiledStaticFiles {
                 .and_then(|c| c.get_fresh(&sidecar_path, sidecar_fp))
             {
                 Some(hit) => hit,
-                None => match read_bounded_file(&sidecar_path).await {
+                None => match read_bounded_file(
+                    Arc::clone(&self.canonical_root),
+                    self.allow_hidden,
+                    &sidecar_path,
+                )
+                .await
+                {
                     Ok(BoundedRead::Bytes(raw, actual_fp)) => {
+                        if actual_fp != sidecar_fp {
+                            if let Some(cache) = &self.mem_cache {
+                                cache.remove_route(url_key);
+                            }
+                        }
                         let (etag, weak) = actual_fp.etag_headers();
                         let entry = CachedStaticFile {
                             fp: actual_fp,
                             bytes: raw,
-                            content_type: content_type.clone(),
                             etag,
                             weak_etag: weak,
-                            last_modified: last_modified.clone(),
+                            last_modified: actual_fp.last_modified_header(),
                             gzip: OnceCell::new(),
                             brotli: OnceCell::new(),
                             charged_bytes: AtomicUsize::new(0),
@@ -663,28 +838,30 @@ impl CompiledStaticFiles {
                         }
                     }
                     Ok(BoundedRead::Stream(file, actual_fp)) => {
-                        return build_streamed_response(
+                        return Some(build_streamed_response(
                             file,
                             actual_fp,
+                            last_modified,
                             content_type,
                             Some(enc),
                             cache_control,
                             true,
                             is_head,
-                        );
+                        ));
                     }
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {
                         if let Some(cache) = &self.mem_cache {
                             cache.remove(&sidecar_path);
+                            cache.remove_route(url_key);
                         }
-                        return static_error(StatusCode::NOT_FOUND, "not found", is_head);
+                        return None;
                     }
                     Err(_) => {
-                        return static_error(
+                        return Some(static_error(
                             StatusCode::INTERNAL_SERVER_ERROR,
                             "failed to read static file",
                             is_head,
-                        );
+                        ));
                     }
                 },
             };
@@ -695,7 +872,7 @@ impl CompiledStaticFiles {
                 .header(CONTENT_ENCODING, enc.header_value())
                 .header(ETAG, cached.weak_etag.clone())
                 .header(CONTENT_LENGTH, cached.bytes.len().to_string());
-            if let Some(lm) = &cached.last_modified {
+            if let Some(lm) = &last_modified {
                 builder = builder.header(LAST_MODIFIED, lm.clone());
             }
             if let Some(cc) = cache_control {
@@ -710,28 +887,39 @@ impl CompiledStaticFiles {
                 static_error(StatusCode::INTERNAL_SERVER_ERROR, "response error", is_head)
             });
             ensure_vary_accept_encoding(resp.headers_mut());
-            return resp;
+            return Some(resp);
         }
 
         // Large precompressed sidecar (`> 4 MiB`): open once, fstat, and stream.
-        match open_verified_file(&sidecar_path).await {
-            Ok((file, actual_fp)) => build_streamed_response(
+        match open_verified_file(
+            Arc::clone(&self.canonical_root),
+            self.allow_hidden,
+            &sidecar_path,
+        )
+        .await
+        {
+            Ok((file, actual_fp)) => Some(build_streamed_response(
                 file,
                 actual_fp,
+                last_modified,
                 content_type,
                 Some(enc),
                 cache_control,
                 true,
                 is_head,
-            ),
+            )),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                static_error(StatusCode::NOT_FOUND, "not found", is_head)
+                if let Some(cache) = &self.mem_cache {
+                    cache.remove(&sidecar_path);
+                    cache.remove_route(url_key);
+                }
+                None
             }
-            Err(_) => static_error(
+            Err(_) => Some(static_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "failed to open static file",
                 is_head,
-            ),
+            )),
         }
     }
 
@@ -740,6 +928,7 @@ impl CompiledStaticFiles {
         &self,
         target_path: PathBuf,
         fp: FileFingerprint,
+        url_key: &str,
         content_type: HeaderValue,
         cache_control: Option<&HeaderValue>,
         req_headers: &HeaderMap,
@@ -752,14 +941,24 @@ impl CompiledStaticFiles {
             .and_then(|c| c.get_fresh(&target_path, fp))
         {
             Some(hit) => hit,
-            None => match read_bounded_file(&target_path).await {
+            None => match read_bounded_file(
+                Arc::clone(&self.canonical_root),
+                self.allow_hidden,
+                &target_path,
+            )
+            .await
+            {
                 Ok(BoundedRead::Bytes(raw, actual_fp)) => {
+                    if actual_fp != fp {
+                        if let Some(cache) = &self.mem_cache {
+                            cache.remove_route(url_key);
+                        }
+                    }
                     let (etag, weak_etag) = actual_fp.etag_headers();
                     let last_modified = actual_fp.last_modified_header();
                     let entry = CachedStaticFile {
                         fp: actual_fp,
                         bytes: raw,
-                        content_type: content_type.clone(),
                         etag,
                         weak_etag,
                         last_modified,
@@ -776,9 +975,13 @@ impl CompiledStaticFiles {
                 }
                 Ok(BoundedRead::Stream(file, actual_fp)) => {
                     // File grew past 4 MiB between stat and open: switch cleanly to streaming.
+                    if let Some(cache) = &self.mem_cache {
+                        cache.remove_route(url_key);
+                    }
                     return build_streamed_response(
                         file,
                         actual_fp,
+                        None,
                         content_type,
                         None,
                         cache_control,
@@ -789,6 +992,7 @@ impl CompiledStaticFiles {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     if let Some(cache) = &self.mem_cache {
                         cache.remove(&target_path);
+                        cache.remove_route(url_key);
                     }
                     return static_error(StatusCode::NOT_FOUND, "not found", is_head);
                 }
@@ -803,7 +1007,7 @@ impl CompiledStaticFiles {
         };
 
         let mut probe_headers = HeaderMap::new();
-        probe_headers.insert(CONTENT_TYPE, cached.content_type.clone());
+        probe_headers.insert(CONTENT_TYPE, content_type.clone());
         if let Some(cc) = cache_control {
             probe_headers.insert(CACHE_CONTROL, cc.clone());
         }
@@ -842,6 +1046,8 @@ impl CompiledStaticFiles {
 
         // Coalesced memoized compression (`tokio::sync::OnceCell`): concurrent cold requests share
         // a single compression task, and stored compressed bytes are charged to `StaticCacheBudget`.
+        // Uses `get_or_try_init` so temporary budget exhaustion serves the freshly compressed bytes
+        // without permanently poisoning the `OnceCell` with `None`.
         let (final_bytes, applied_enc): (Bytes, Option<Encoding>) = match chosen_enc {
             Some(enc) => {
                 let slot = match enc {
@@ -855,24 +1061,29 @@ impl CompiledStaticFiles {
                     }
                 } else if let (Some(mem_cache), true) = (&self.mem_cache, cached.budget.is_some()) {
                     let cached_ref = &cached;
-                    let stored = slot
-                        .get_or_init(|| async {
-                            let computed = CompiledCompression::compress_bytes_async(
+                    match slot
+                        .get_or_try_init(|| async {
+                            let Some(computed) = CompiledCompression::compress_bytes_async(
                                 enc,
                                 cached_ref.bytes.clone(),
                             )
-                            .await?;
+                            .await
+                            else {
+                                return Ok::<Option<Bytes>, Bytes>(None);
+                            };
                             if mem_cache.try_charge_variant(cached_ref, computed.len()) {
-                                Some(computed)
+                                Ok(Some(computed))
                             } else {
-                                // Budget full: do not memoize; handled below if needed.
-                                None
+                                // Budget temporarily full: leave OnceCell uninitialized and serve
+                                // `computed` for this request via the Err branch.
+                                Err(computed)
                             }
                         })
-                        .await;
-                    match stored {
-                        Some(comp_bytes) => (comp_bytes.clone(), Some(enc)),
-                        None => (cached.bytes.clone(), None),
+                        .await
+                    {
+                        Ok(Some(comp_bytes)) => (comp_bytes.clone(), Some(enc)),
+                        Ok(None) => (cached.bytes.clone(), None),
+                        Err(computed) => (computed, Some(enc)),
                     }
                 } else {
                     match CompiledCompression::compress_bytes_async(enc, cached.bytes.clone()).await
@@ -894,7 +1105,7 @@ impl CompiledStaticFiles {
         let content_len = final_bytes.len();
         let mut builder = Response::builder()
             .status(StatusCode::OK)
-            .header(CONTENT_TYPE, cached.content_type.clone())
+            .header(CONTENT_TYPE, content_type)
             .header(ETAG, etag_hdr)
             .header(CONTENT_LENGTH, content_len.to_string());
         if let Some(lm) = &cached.last_modified {
@@ -942,10 +1153,17 @@ impl CompiledStaticFiles {
             );
         }
 
-        match open_verified_file(target_path).await {
+        match open_verified_file(
+            Arc::clone(&self.canonical_root),
+            self.allow_hidden,
+            target_path,
+        )
+        .await
+        {
             Ok((file, actual_fp)) => build_streamed_response(
                 file,
                 actual_fp,
+                None,
                 content_type,
                 None,
                 cache_control,
@@ -993,14 +1211,17 @@ impl CompiledStaticFiles {
 /// Resolve candidate file (or directory index, or SPA fallback) and best fresh precompressed
 /// sidecar in ONE blocking call, strictly enforcing root containment and `allow_hidden` on
 /// canonicalized symlink targets.
+#[allow(clippy::too_many_arguments)]
 fn resolve_static_target_sync(
     canonical_root: &Path,
     rel_path: &Path,
+    trailing_slash: bool,
     index: Option<&Path>,
     spa_fallback: Option<&Path>,
     allow_hidden: bool,
+    probe_sidecars: bool,
     sidecar_encs: &[Encoding],
-) -> Option<ResolvedStaticTarget> {
+) -> Option<(ResolvedStaticTarget, SidecarList)> {
     let mut is_spa_fallback = false;
     let candidate = if rel_path.as_os_str().is_empty() {
         canonical_root.to_path_buf()
@@ -1008,7 +1229,13 @@ fn resolve_static_target_sync(
         canonical_root.join(rel_path)
     };
 
-    let primary = resolve_disk_target_sync(canonical_root, &candidate, index, allow_hidden);
+    let primary = resolve_disk_target_sync(
+        canonical_root,
+        &candidate,
+        trailing_slash,
+        index,
+        allow_hidden,
+    );
     let (path, fp) = match primary {
         Some(found) => found,
         None => {
@@ -1019,32 +1246,37 @@ fn resolve_static_target_sync(
         }
     };
 
-    let mut sidecar = None;
-    for &enc in sidecar_encs {
-        let ext = match enc {
-            Encoding::Brotli => ".br",
-            Encoding::Gzip => ".gz",
-        };
-        let mut sidecar_os = path.as_os_str().to_os_string();
-        sidecar_os.push(ext);
-        let sidecar_candidate = PathBuf::from(sidecar_os);
-        if let Some((canon_sc, sc_fp)) =
-            resolve_contained_file_sync(canonical_root, &sidecar_candidate, allow_hidden)
-        {
-            // Reject stale sidecars older than the uncompressed source file.
-            if sc_fp.mtime_secs >= fp.mtime_secs {
-                sidecar = Some((enc, canon_sc, sc_fp));
-                break;
+    let mut all_sidecars: SidecarList = SmallVec::new();
+    if probe_sidecars {
+        for (enc, ext) in [(Encoding::Brotli, ".br"), (Encoding::Gzip, ".gz")] {
+            let mut sidecar_os = path.as_os_str().to_os_string();
+            sidecar_os.push(ext);
+            let sidecar_candidate = PathBuf::from(sidecar_os);
+            if let Some((canon_sc, sc_fp)) =
+                resolve_contained_file_sync(canonical_root, &sidecar_candidate, allow_hidden)
+            {
+                if (sc_fp.mtime_secs, sc_fp.mtime_nanos) >= (fp.mtime_secs, fp.mtime_nanos) {
+                    all_sidecars.push((enc, canon_sc, sc_fp));
+                }
             }
         }
     }
+    let sidecar = sidecar_encs.iter().find_map(|&want| {
+        all_sidecars
+            .iter()
+            .find(|(enc, _, _)| *enc == want)
+            .cloned()
+    });
 
-    Some(ResolvedStaticTarget {
-        path,
-        fp,
-        is_spa_fallback,
-        sidecar,
-    })
+    Some((
+        ResolvedStaticTarget {
+            path,
+            fp,
+            is_spa_fallback,
+            sidecar,
+        },
+        all_sidecars,
+    ))
 }
 
 fn is_contained_and_visible(canonical_root: &Path, canon: &Path, allow_hidden: bool) -> bool {
@@ -1066,6 +1298,7 @@ fn is_contained_and_visible(canonical_root: &Path, canon: &Path, allow_hidden: b
 fn resolve_disk_target_sync(
     canonical_root: &Path,
     candidate: &Path,
+    trailing_slash: bool,
     index: Option<&Path>,
     allow_hidden: bool,
 ) -> Option<(PathBuf, FileFingerprint)> {
@@ -1075,6 +1308,9 @@ fn resolve_disk_target_sync(
     }
     let meta = fs::metadata(&canon).ok()?;
     if meta.is_file() {
+        if trailing_slash {
+            return None;
+        }
         return Some((canon, FileFingerprint::from_meta(&meta)));
     }
     if meta.is_dir() {
@@ -1104,22 +1340,118 @@ enum BoundedRead {
     Stream(tokio::fs::File, FileFingerprint),
 }
 
-async fn open_verified_file(path: &Path) -> io::Result<(tokio::fs::File, FileFingerprint)> {
-    let file = tokio::fs::File::open(path).await?;
-    let meta = file.metadata().await?;
-    if !meta.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "target is not a regular file",
-        ));
-    }
-    Ok((file, FileFingerprint::from_meta(&meta)))
+/// Open `path` with `O_NOFOLLOW | O_NONBLOCK` (on Unix) so swapped symlinks fail immediately and
+/// swapped Unix FIFOs never block a worker thread, then verify via `fstat` (regular file) and
+/// kernel-resolved FD path containment (on Linux `/proc/self/fd/<fd>`) or `(dev, ino)` match.
+async fn open_verified_file(
+    canonical_root: Arc<PathBuf>,
+    allow_hidden: bool,
+    path: &Path,
+) -> io::Result<(tokio::fs::File, FileFingerprint)> {
+    let path_owned = path.to_path_buf();
+    let (std_file, fp) =
+        tokio::task::spawn_blocking(move || -> io::Result<(fs::File, FileFingerprint)> {
+            let mut opts = fs::OpenOptions::new();
+            opts.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            let file = opts.open(&path_owned).map_err(|e| {
+                // Map ELOOP (swapped symlink) to NotFound so callers treat it as missing/hidden.
+                #[cfg(unix)]
+                if e.raw_os_error() == Some(libc::ELOOP) {
+                    return io::Error::new(io::ErrorKind::NotFound, "symlink target rejected");
+                }
+                e
+            })?;
+            let meta = file.metadata()?;
+            if !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "target is not a regular file",
+                ));
+            }
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd;
+                use std::os::unix::fs::MetadataExt;
+                let fd_link = format!("/proc/self/fd/{}", file.as_raw_fd());
+                if let Ok(real_path) = fs::read_link(&fd_link) {
+                    if !is_contained_and_visible(&canonical_root, &real_path, allow_hidden) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            "open descriptor escaped static root",
+                        ));
+                    }
+                } else {
+                    // Fallback when /proc is unavailable: verify canonical path + (dev, ino) match.
+                    let canon = fs::canonicalize(&path_owned).map_err(|_| {
+                        io::Error::new(io::ErrorKind::NotFound, "target could not be canonicalized")
+                    })?;
+                    if !is_contained_and_visible(&canonical_root, &canon, allow_hidden) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            "open descriptor escaped static root",
+                        ));
+                    }
+                    let canon_meta = fs::metadata(&canon)?;
+                    if canon_meta.dev() != meta.dev() || canon_meta.ino() != meta.ino() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            "target replaced during open",
+                        ));
+                    }
+                }
+            }
+            #[cfg(all(unix, not(target_os = "linux")))]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let canon = fs::canonicalize(&path_owned).map_err(|_| {
+                    io::Error::new(io::ErrorKind::NotFound, "target could not be canonicalized")
+                })?;
+                if !is_contained_and_visible(&canonical_root, &canon, allow_hidden) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "open descriptor escaped static root",
+                    ));
+                }
+                let canon_meta = fs::metadata(&canon)?;
+                if canon_meta.dev() != meta.dev() || canon_meta.ino() != meta.ino() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "target replaced during open",
+                    ));
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let canon = fs::canonicalize(&path_owned).map_err(|_| {
+                    io::Error::new(io::ErrorKind::NotFound, "target could not be canonicalized")
+                })?;
+                if !is_contained_and_visible(&canonical_root, &canon, allow_hidden) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "open target escaped static root",
+                    ));
+                }
+            }
+            Ok((file, FileFingerprint::from_meta(&meta)))
+        })
+        .await
+        .map_err(|e| io::Error::other(format!("static file open task failed: {e}")))??;
+    Ok((tokio::fs::File::from_std(std_file), fp))
 }
 
 /// Open `path` once, `fstat` the open handle, and read up to `MAX_BUFFERED_STATIC_BYTES`. If the
 /// file grew past the buffer threshold, return the open handle for direct streaming instead.
-async fn read_bounded_file(path: &Path) -> io::Result<BoundedRead> {
-    let (file, fp) = open_verified_file(path).await?;
+async fn read_bounded_file(
+    canonical_root: Arc<PathBuf>,
+    allow_hidden: bool,
+    path: &Path,
+) -> io::Result<BoundedRead> {
+    let (file, fp) = open_verified_file(Arc::clone(&canonical_root), allow_hidden, path).await?;
     if fp.len > MAX_BUFFERED_STATIC_BYTES {
         return Ok(BoundedRead::Stream(file, fp));
     }
@@ -1128,7 +1460,7 @@ async fn read_bounded_file(path: &Path) -> io::Result<BoundedRead> {
     limited.read_to_end(&mut buf).await?;
     if buf.len() as u64 > MAX_BUFFERED_STATIC_BYTES {
         // File grew during read: reopen cleanly and stream from offset 0.
-        let (fresh_file, fresh_fp) = open_verified_file(path).await?;
+        let (fresh_file, fresh_fp) = open_verified_file(canonical_root, allow_hidden, path).await?;
         return Ok(BoundedRead::Stream(fresh_file, fresh_fp));
     }
     let actual_fp = FileFingerprint {
@@ -1139,9 +1471,11 @@ async fn read_bounded_file(path: &Path) -> io::Result<BoundedRead> {
     Ok(BoundedRead::Bytes(Bytes::from(buf), actual_fp))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_streamed_response(
     file: tokio::fs::File,
     fp: FileFingerprint,
+    last_modified_override: Option<HeaderValue>,
     content_type: HeaderValue,
     content_encoding: Option<Encoding>,
     cache_control: Option<&HeaderValue>,
@@ -1154,7 +1488,7 @@ fn build_streamed_response(
     } else {
         strong_etag
     };
-    let last_modified = fp.last_modified_header();
+    let last_modified = last_modified_override.or_else(|| fp.last_modified_header());
 
     let mut builder = Response::builder()
         .status(StatusCode::OK)
@@ -1249,6 +1583,7 @@ fn strip_mount_prefix<'a>(raw_path: &'a str, mount_prefix: &str) -> &'a str {
 struct DecodedSubpath {
     rel_path: PathBuf,
     normalized_url: String,
+    trailing_slash: bool,
 }
 
 enum SubpathReject {
@@ -1284,6 +1619,17 @@ fn decode_and_validate_subpath(
         if seg == "." || seg == ".." || seg.contains('/') || seg.contains('\\') {
             return Err(SubpathReject::BadRequest);
         }
+        #[cfg(windows)]
+        if seg.contains(':') || seg.ends_with('.') || seg.ends_with(' ') {
+            return Err(SubpathReject::BadRequest);
+        }
+        let mut comps = Path::new(&seg).components();
+        if !matches!(
+            (comps.next(), comps.next()),
+            (Some(Component::Normal(_)), None)
+        ) {
+            return Err(SubpathReject::BadRequest);
+        }
         if !allow_hidden && seg.starts_with('.') {
             return Err(SubpathReject::Hidden);
         }
@@ -1292,6 +1638,7 @@ fn decode_and_validate_subpath(
         normalized_url.push_str(&seg);
     }
 
+    let trailing_slash = !rel_path.as_os_str().is_empty() && sub_path.ends_with('/');
     if normalized_url.is_empty() || sub_path.ends_with('/') {
         normalized_url.push('/');
     }
@@ -1299,6 +1646,7 @@ fn decode_and_validate_subpath(
     Ok(DecodedSubpath {
         rel_path,
         normalized_url,
+        trailing_slash,
     })
 }
 

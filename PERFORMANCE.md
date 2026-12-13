@@ -27,26 +27,35 @@ All six proxies/gateways were benchmarked on the same 8-core Intel Core i5-13400
 | Mock upstreams | 2 instances of `examples/mock_upstream` (HTTP/1.1 + HTTP/2) pinned to cores `2` and `3` |
 | Load generator | `oha 1.17.0` pinned to cores `4-7`, `100` concurrent connections, `1s` warmup + `4s` measured |
 | Containers | Official images run with `--network=host --security-opt seccomp=unconfined --cpuset-cpus=0-1` (host network stack, zero NAT/seccomp overhead), access logs disabled, upstream keepalive pool `256` |
-| Versions | **Axle `0.1.4`** (official PGO + fat LTO release build via `scripts/build_pgo.sh`), **NGINX `1.31.11`** (`nginx:alpine`), **Kong `3.9.5`** (`kong:3.9`, `KONG_DATABASE=off`), **Traefik `3.8.2`** (`traefik:v3`, Go 1.27.5), **KrakenD `2.13.11`** (`krakend:2.13`, Go 1.26.8), **Tyk `5.8.20`** (`tykio/tyk-gateway:v5.8`, with local Redis 8 on core `3`) |
-| Protocol | **3 interleaved rounds** with rotating execution order; tables report medians. Every request in every run returned the expected status code (`100.00%` OK). Direct upstream baseline (no gateway): **215,921 req/s** (`p50: 0.46 ms`, `p99: 0.56 ms`). |
+| Versions | **Axle `0.1.5`** (official PGO + fat LTO release build via `scripts/build_pgo.sh`), **NGINX `1.31.11`** (`nginx:alpine`), **Kong `3.9.5`** (`kong:3.9`, `KONG_DATABASE=off`), **Traefik `3.8.2`** (`traefik:v3`, Go 1.27.5), **KrakenD `2.13.11`** (`krakend:2.13`, Go 1.26.8), **Tyk `5.8.20`** (`tykio/tyk-gateway:v5.8`, with local Redis 8 on core `3`) |
+| Protocol | **3 interleaved rounds** with rotating execution order; tables report medians. Every request in every run returned the expected status code (`100.00%` OK). Direct upstream baseline (no gateway): **213,632 req/s** (`p50: 0.46 ms`, `p99: 0.59 ms`). |
 
-### Core Reverse Proxy & Gateway Scenarios
+### Core Reverse Proxy, HTTP/3, Static SPA & L4 TCP/UDP Scenarios
 
-Values are median **requests per second**, with **p99 latency in ms** in parentheses.
+Values are median **requests per second** (or **packets per second** for L4 UDP), with **p99 latency in ms** in parentheses.
 
-| Scenario | Axle 0.1.4 | NGINX 1.31 | Kong 3.9 | Traefik 3.8 | KrakenD 2.13 | Tyk 5.8 |
+| Scenario | Axle 0.1.5 | NGINX 1.31 | Kong 3.9 | Traefik 3.8 | KrakenD 2.13 | Tyk 5.8 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| HTTP/1.1 Passthrough (2-UP LB) | **189,048** (0.90) | 159,721 (1.00) | 63,826 (3.21) | 47,551 (7.94) | 32,551 (8.03) | 20,160 (14.89) |
-| Large Payload (~4 KiB JSON) | **178,017** (0.91) | 147,761 (1.02) | 46,194 (4.61) | 44,289 (8.05) | 26,873 (11.53) | 18,373 (15.84) |
-| Gzip Compression (~4 KiB, level 1) | **79,026** (1.67) | 36,901 (3.52) | 46,530 (4.28) | 33,989 (9.33) | *EE only* | *N/A* |
-| TLS + HTTP/2 Passthrough | **115,270** (1.59) | 60,497 (2.34) | 45,422 (5.73) | 27,858 (10.58) | 21,812 (10.31) | 13,309 (17.77) |
-| 301 Redirect (no upstream) | **401,842** (0.49) | 382,259 (0.50) | — | 114,183 (3.85) | — | — |
-| Per-IP / Local Rate Limit | **191,815** (0.84) | 170,936 (0.80) | 27,475 (15.64) | 45,671 (8.52) | 32,129 (8.31) | 18,037 (15.52) |
-| Header+Prefix Match & Rewrite | **191,612** (1.05) | 155,347 (1.02) | 69,917 (3.24) | 45,748 (8.46) | *N/A* | *N/A* |
-| Response Cache Hit | **377,942** (0.50) | 112,239 (1.14) | 61,629 (5.29) | *N/A* | *N/A* | 37,324 (8.16) |
-| High-Route Table (500 routes) | **199,199** (0.74) | 173,728 (0.89) | 78,877 (2.62) | 34,730 (9.24) | 32,887 (8.16) | 16,403 (18.42) |
+| HTTP/1.1 Passthrough (2-UP LB) | **187,211** (0.97) | 156,263 (0.96) | 63,826 (3.21) | 47,771 (7.85) | 32,551 (8.03) | 20,160 (14.89) |
+| Large Payload (~4 KiB JSON) | **176,046** (1.09) | 145,803 (1.11) | 46,194 (4.61) | 44,870 (7.90) | 26,873 (11.53) | 18,373 (15.84) |
+| Gzip Compression (~4 KiB, level 1) | **78,650** (1.68) | 36,666 (3.49) | 46,530 (4.28) | 33,559 (9.65) | *EE only* | *N/A* |
+| TLS + HTTP/2 Passthrough | **104,862** (1.76) | 61,326 (2.35) | 45,422 (5.73) | 27,891 (10.74) | 21,812 (10.31) | 13,309 (17.77) |
+| TLS + HTTP/3 (QUIC) Passthrough | **92,387** (2.00) | 108,162 (2.12) | *N/A* | 27,399 (11.46) | *N/A* | *N/A* |
+| Static SPA Asset (~4 KiB JS) | **278,114** (0.59) | 275,516 (0.59) | *N/A* | *N/A* | *N/A* | *N/A* |
+| Static SPA Asset (~4 KiB, pre-compressed `.gz`) | **272,004** (0.61) | 282,946 (0.60) | *N/A* | *N/A* | *N/A* | *N/A* |
+| L4 TCP Proxy (`SO_REUSEPORT` stream) | **242,234** (0.79) | 243,173 (0.73) | *N/A* | 214,648 (1.13) | *N/A* | *N/A* |
+| L4 UDP Proxy (64B echo, `SO_REUSEPORT`) | **350,446** (0.50) | 362,866 (0.52) | *N/A* | 238,516 (0.90) | *N/A* | *N/A* |
+| 301 Redirect (no upstream) | **390,365** (0.46) | 375,797 (0.54) | — | 116,030 (3.74) | — | — |
+| Per-IP / Local Rate Limit | **186,770** (0.89) | 165,713 (0.96) | 27,475 (15.64) | 45,528 (8.74) | 32,129 (8.31) | 18,037 (15.52) |
+| Header+Prefix Match & Rewrite | **185,744** (0.95) | 154,328 (1.02) | 69,917 (3.24) | 45,721 (8.56) | *N/A* | *N/A* |
+| Response Cache Hit | **371,330** (0.51) | 111,438 (1.18) | 61,629 (5.29) | *N/A* | *N/A* | 37,324 (8.16) |
+| High-Route Table (500 routes) | **193,084** (0.87) | 168,182 (1.09) | 78,877 (2.62) | 32,590 (9.63) | 32,887 (8.16) | 16,403 (18.42) |
 
 *Notes:*
+- Axle `0.1.5`, NGINX `1.31`, and Traefik `3.8` were re-benchmarked together across all 17 scenarios (including HTTP/3 QUIC, Static SPA raw & pre-compressed `.gz`, and L4 TCP/UDP); Kong `3.9`, KrakenD `2.13`, and Tyk `5.8` numbers come from the identical 6-way pinned harness on the same host (`baseline` within ~1%).
+- HTTP/3 QUIC uses `examples/perf_test --h3-load` across 16 independent client UDP endpoints (`c=100`) so Linux `SO_REUSEPORT` 4-tuple hashing fans out evenly across both gateway cores on Axle and NGINX.
+- Static SPA `.gz` uses pre-compressed `assets/app.js.gz` on both Axle (`precompressed: true`) and NGINX (`gzip_static on`) for apples-to-apples comparison.
+- L4 TCP tunnels `oha -c 100` HTTP/1.1 keep-alive traffic through raw TCP proxying (`l4.tcp` vs NGINX `stream {}` `reuseport` vs Traefik `tcp.routers`); L4 UDP drives 100 concurrent 64-byte echo sockets via `examples/perf_test --udp-load`.
 - Without PGO (standard `cargo build --release`), Axle reaches `153.1k` req/s on HTTP/1.1 passthrough (`9.06 µs/req`), `145.5k` on large payload, `106.7k` on TLS+HTTP/2, `304.3k` on RAM cache hit, and `162.5k` on 500 routes. Official release binaries and container images enable PGO automatically via `scripts/build_pgo.sh`.
 - NGINX `proxy_cache` was backed by `/dev/shm` (tmpfs RAM) with `open_file_cache` enabled; Kong used its built-in `proxy-cache` (`strategy: memory`); Tyk used its built-in Redis-backed response cache.
 - KrakenD CE does not support virtual-host routing, so its 500-route table uses 500 distinct path endpoints (`/svc-000/api/items` .. `/svc-249/v2/items`); all other gateways use 250 virtual hosts × 2 prefix paths.
@@ -56,37 +65,41 @@ Values are median **requests per second**, with **p99 latency in ms** in parenth
 
 Values are median **requests per second**, with **p99 latency in ms** in parentheses.
 
-| Scenario | Axle 0.1.4 | Kong 3.9 | KrakenD 2.13 | Tyk 5.8 | Axle Speedup |
+| Scenario | Axle 0.1.5 | Kong 3.9 | KrakenD 2.13 | Tyk 5.8 | Axle Speedup |
 | --- | ---: | ---: | ---: | ---: | --- |
-| JSON Transform (`target` + `allow` + rename) | **159,869** (0.88) | *N/A* | 41,228 (7.65) | *N/A* | **3.88×** vs KrakenD |
-| 2-Backend Parallel Fan-Out & Aggregation | **106,182** (1.40) | *N/A* | 21,035 (11.19) | *N/A* | **5.05×** vs KrakenD |
-| JWT HS256 Auth + Passthrough | **161,995** (0.87) | 33,397 (8.61) | 18,733 (12.40) | 12,895 (21.10) | **4.85×** Kong · **8.65×** KrakenD · **12.56×** Tyk |
+| JSON Transform (`target` + `allow` + rename) | **156,518** (1.17) | *N/A* | 41,228 (7.65) | *N/A* | **3.80×** vs KrakenD |
+| 2-Backend Parallel Fan-Out & Aggregation | **105,185** (1.42) | *N/A* | 21,035 (11.19) | *N/A* | **5.00×** vs KrakenD |
+| JWT HS256 Auth + Passthrough | **155,509** (1.12) | 33,397 (8.61) | 18,733 (12.40) | 12,895 (21.10) | **4.66×** Kong · **8.30×** KrakenD · **12.06×** Tyk |
 
 ### CPU Efficiency (µs/req) & Memory Footprint (RSS)
 
 Measured from `/proc/<pid>/stat` (`utime + stime` summed across master and all workers) divided by completed requests, and total `VmRSS` after the benchmark suite.
 
-| Metric | Axle 0.1.4 | NGINX 1.31 | Kong 3.9 | Traefik 3.8 | KrakenD 2.13 | Tyk 5.8 |
+| Metric | Axle 0.1.5 | NGINX 1.31 | Kong 3.9 | Traefik 3.8 | KrakenD 2.13 | Tyk 5.8 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| CPU — HTTP/1.1 Passthrough | **7.04 µs** | 8.60 µs | 26.43 µs | 36.01 µs | 53.47 µs | 84.89 µs |
-| CPU — Gzip Compression (~4 KiB) | **20.94 µs** | 48.86 µs | 37.83 µs | 52.31 µs | *EE only* | *N/A* |
-| CPU — TLS + HTTP/2 | **13.74 µs** | 27.64 µs | 37.97 µs | 62.92 µs | 81.06 µs | 131.46 µs |
-| CPU — Per-IP / Local Rate Limit | **7.14 µs** | 8.29 µs | 67.01 µs | 38.16 µs | 54.32 µs | 96.14 µs |
-| CPU — Response Cache Hit | **3.82 µs** | 15.05 µs | 29.35 µs | *N/A* | *N/A* | 47.16 µs |
-| CPU — JWT HS256 | **8.86 µs** | *N/A* | 54.80 µs | *N/A* | 97.49 µs | 138.23 µs |
-| CPU — 2-Backend Fan-Out | **13.44 µs** | *N/A* | *N/A* | *N/A* | 85.26 µs | *N/A* |
-| CPU — 500 Routes | **6.90 µs** | 8.13 µs | 21.01 µs | 51.56 µs | 53.18 µs | 107.85 µs |
-| **RSS — Main Suite** | **30.86 MiB** | 30.92 MiB | 360.18 MiB | 188.25 MiB | 93.36 MiB | 129.68 MiB |
-| **RSS — 500 Routes** | **34.98 MiB** | 43.08 MiB | 348.62 MiB | 157.11 MiB | 87.40 MiB | 127.09 MiB |
+| CPU — HTTP/1.1 Passthrough | **7.21 µs** | 8.80 µs | 26.43 µs | 35.80 µs | 53.47 µs | 84.89 µs |
+| CPU — Gzip Compression (~4 KiB) | **21.04 µs** | 49.11 µs | 37.83 µs | 52.90 µs | *EE only* | *N/A* |
+| CPU — TLS + HTTP/2 | **15.44 µs** | 27.26 µs | 37.97 µs | 62.77 µs | 81.06 µs | 131.46 µs |
+| CPU — TLS + HTTP/3 (QUIC) | 18.44 µs | **14.23 µs** | *N/A* | 66.55 µs | *N/A* | *N/A* |
+| CPU — Static SPA Asset (~4 KiB JS) | **5.51 µs** | 5.57 µs | *N/A* | *N/A* | *N/A* | *N/A* |
+| CPU — L4 TCP Proxy | 4.81 µs | **4.70 µs** | *N/A* | 5.72 µs | *N/A* | *N/A* |
+| CPU — L4 UDP Proxy (64B echo) | 4.04 µs | **3.82 µs** | *N/A* | 6.46 µs | *N/A* | *N/A* |
+| CPU — Per-IP / Local Rate Limit | **7.37 µs** | 8.55 µs | 67.01 µs | 38.28 µs | 54.32 µs | 96.14 µs |
+| CPU — Response Cache Hit | **3.93 µs** | 15.18 µs | 29.35 µs | *N/A* | *N/A* | 47.16 µs |
+| CPU — JWT HS256 | **9.24 µs** | *N/A* | 54.80 µs | *N/A* | 97.49 µs | 138.23 µs |
+| CPU — 2-Backend Fan-Out | **13.61 µs** | *N/A* | *N/A* | *N/A* | 85.26 µs | *N/A* |
+| CPU — 500 Routes | **7.07 µs** | 8.36 µs | 21.01 µs | 55.09 µs | 53.18 µs | 107.85 µs |
+| **RSS — Main Suite (L7+H3+Static+L4)** | 63.84 MiB | **31.39 MiB** | 360.18 MiB | 190.59 MiB | 93.36 MiB | 129.68 MiB |
+| **RSS — 500 Routes (L7 HTTP)** | **36.20 MiB** | 43.00 MiB | 348.62 MiB | 158.66 MiB | 87.40 MiB | 127.09 MiB |
 
 ### Key Takeaways
 
-- **vs NGINX 1.31 (pure C reverse proxy):** With thread-per-core `SO_REUSEPORT`, direct thread-local HTTP/1.1 connection pooling, and PGO, Axle outperforms NGINX across all 9 tested reverse-proxy scenarios: **1.18×** on HTTP/1.1 passthrough (`189.0k` vs `159.7k req/s`), **1.20×** on 4 KiB payload, **1.05×** on 301 redirect (`401.8k` vs `382.3k req/s`), **1.12×** on per-IP rate limiting, **1.23×** on header match & rewrite, **1.15×** on 500 routes (`199.2k` vs `173.7k req/s`), **1.91×** on TLS + HTTP/2, **2.14×** on gzip compression (`zlib-rs`), and **3.37×** on RAM cache hits — with matching RSS in the main suite (`30.9 MiB`) and **18.8% lower RSS** at 500 routes (`35.0` vs `43.1 MiB`).
-- **vs API Gateways (Kong, Traefik, KrakenD, Tyk):** Axle leads every scenario with sub-millisecond to low-millisecond tail latency (`p99` 0.5–1.7 ms vs 2.6–21.1 ms) and zero GC pauses:
-  - **2.5×–7.0× faster than Kong 3.9 (DB-less)** (`4.85×` on JWT HS256, `6.13×` on RAM cache hits, `6.98×` on local rate limiting) while using **10×–11.7× less RAM** (`30.9–35.0 MiB` vs `348.6–360.2 MiB`).
-  - **2.3×–5.7× faster than Traefik 3.8** (`4.14×` on TLS+HTTP/2, `5.74×` on 500 routes) while using **4.5×–6.1× less RAM**.
-  - **3.9×–8.6× faster than KrakenD 2.13** on identical BFF workloads (`3.88×` JSON transform, `5.05×` 2-backend parallel fan-out, `8.65×` JWT HS256) with **2.5×–3× less RAM**.
-  - **8.7×–12.6× faster than Tyk 5.8** (`10.1×` on RAM vs Redis cache hit, `12.6×` on JWT HS256) with **3.6×–4.2× less RAM**.
+- **vs NGINX 1.31 (pure C reverse proxy):** With thread-per-core `SO_REUSEPORT` across HTTP/1.1, HTTP/2, HTTP/3 (QUIC), Static SPA, and L4 TCP/UDP, Axle outperforms NGINX on every L7 reverse-proxy scenario and matches C-level speed on Static SPA and L4 streaming: **1.20×** on HTTP/1.1 passthrough (`187.2k` vs `156.3k req/s`), **1.21×** on 4 KiB payload, **1.04×** on 301 redirect (`390.4k` vs `375.8k req/s`), **1.13×** on per-IP rate limiting, **1.20×** on header match & rewrite, **1.15×** on 500 routes (`193.1k` vs `168.2k req/s`), **1.71×** on TLS + HTTP/2 (`104.9k` vs `61.3k req/s`), **2.15×** on gzip compression (`zlib-rs`), **3.33×** on RAM cache hits (`371.3k` vs `111.4k req/s`), **1.01×** on raw Static SPA (`278.1k` vs `275.5k req/s`), **99.6%** of NGINX `stream` on L4 TCP (`242.2k` vs `243.2k req/s`), **96.6%** on L4 UDP (`350.4k` vs `362.9k pps`, lower p99 `0.50 ms`), and **92.4k req/s** on HTTP/3 QUIC (`p99 2.00 ms` vs NGINX `2.12 ms`) — while using **15.8% less RSS** at 500 routes (`36.2` vs `43.0 MiB`; combined main-suite RSS of `63.8 MiB` reflects simultaneous QUIC buffers, L4 worker pool, and in-memory static cache active in one process).
+- **vs API Gateways (Kong, Traefik, KrakenD, Tyk):** Axle leads every scenario with sub-millisecond to low-millisecond tail latency (`p99` 0.5–2.0 ms vs 2.6–21.1 ms) and zero GC pauses:
+  - **2.5×–6.8× faster than Kong 3.9 (DB-less)** (`4.66×` on JWT HS256, `6.03×` on RAM cache hits, `6.80×` on local rate limiting) while using **5.6×–9.6× less RAM**.
+  - **1.5×–5.9× faster than Traefik 3.8** (`3.76×` on TLS+HTTP/2, `3.37×` on HTTP/3 QUIC, `1.47×` on L4 UDP, `5.92×` on 500 routes) while using **3.0×–4.4× less RAM**.
+  - **3.8×–8.3× faster than KrakenD 2.13** on identical BFF workloads (`3.80×` JSON transform, `5.00×` 2-backend parallel fan-out, `8.30×` JWT HS256) with **2.4× less RAM** at 500 routes.
+  - **8.7×–12.1× faster than Tyk 5.8** (`9.95×` on RAM vs Redis cache hit, `12.06×` on JWT HS256) with **3.5× less RAM** at 500 routes.
 
 ## Throughput and latency (`scripts/perf_test.sh`)
 

@@ -818,6 +818,65 @@ pub async fn run_server(
     run_server_with_tls_holder(state_holder, tls_holder, shutdown).await
 }
 
+/// Manages standalone YAML `l4:` TCP/UDP proxy listeners (including SIGHUP hot-reload) and
+/// guarantees cleanup even on early errors or future cancellation via `Drop`.
+struct StandaloneL4Guard {
+    manager: Arc<crate::proxy::l4::L4Manager>,
+    watch_task: Option<tokio::task::JoinHandle<()>>,
+    shut_down: bool,
+}
+
+impl StandaloneL4Guard {
+    fn start(bind_ip: std::net::IpAddr, state_holder: Arc<ArcSwap<GatewayState>>) -> Self {
+        let manager = Arc::new(crate::proxy::l4::L4Manager::new(bind_ip));
+        let initial = state_holder.load_full();
+        manager.reconcile_config(&initial.config.l4);
+        let watch_mgr = Arc::clone(&manager);
+        let watch_task = tokio::spawn(async move {
+            let mut last_state = initial;
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                let cur = state_holder.load_full();
+                if !Arc::ptr_eq(&cur, &last_state) {
+                    watch_mgr.reconcile_config(&cur.config.l4);
+                    last_state = cur;
+                }
+            }
+        });
+        Self {
+            manager,
+            watch_task: Some(watch_task),
+            shut_down: false,
+        }
+    }
+
+    async fn shutdown(mut self) {
+        self.shut_down = true;
+        if let Some(task) = self.watch_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        let mgr = Arc::clone(&self.manager);
+        let _ = tokio::task::spawn_blocking(move || mgr.shutdown_all()).await;
+    }
+}
+
+impl Drop for StandaloneL4Guard {
+    fn drop(&mut self) {
+        if let Some(task) = self.watch_task.take() {
+            task.abort();
+        }
+        if !self.shut_down {
+            // Non-blocking cancellation on unexpected drop/early return: signals all L4 listeners
+            // and worker pool threads to stop immediately without risking blocking an async thread.
+            self.manager.stop_all_nonblocking();
+        }
+    }
+}
+
 pub async fn run_server_with_tls_holder(
     state_holder: Arc<ArcSwap<GatewayState>>,
     tls_holder: TlsAcceptorHolder,
@@ -963,7 +1022,8 @@ pub async fn run_server_with_tls_holder(
     };
     let shared_public_sem = Arc::new(Semaphore::new(tcp_max_conns));
 
-    if admin_listener.is_some() || http_listener.is_some() || http3_endpoint.is_some() {
+    let l4_guard = StandaloneL4Guard::start(bound_addr.ip(), Arc::clone(&state_holder));
+    let res = if admin_listener.is_some() || http_listener.is_some() || http3_endpoint.is_some() {
         let (stop_tx, stop_rx_pub) = watch::channel(false);
         let mut stop_rx_pub = stop_rx_pub;
 
@@ -978,7 +1038,7 @@ pub async fn run_server_with_tls_holder(
             })
         });
 
-        let http3_task = http3_endpoint.map(|h3_ep| {
+        let http3_task = http3_endpoint.map(|(h3_ep, shared_quic)| {
             let mut stop_rx_h3 = stop_tx.subscribe();
             let h3_holder = Arc::clone(&state_holder);
             let h3_tls = Arc::clone(&tls_holder);
@@ -986,6 +1046,7 @@ pub async fn run_server_with_tls_holder(
             tokio::spawn(async move {
                 crate::http3::serve_http3_listener(
                     h3_ep,
+                    shared_quic,
                     h3_holder,
                     h3_tls,
                     serve_ops,
@@ -1137,7 +1198,9 @@ pub async fn run_server_with_tls_holder(
             shutdown,
         )
         .await
-    }
+    };
+    l4_guard.shutdown().await;
+    res
 }
 
 #[cfg(target_os = "linux")]
@@ -1269,21 +1332,22 @@ pub async fn run_server_thread_per_core(
             .is_some_and(|ca| ca.mode == ClientAuthMode::Required);
 
         let bound_pub_addr = pub_listeners[0].local_addr()?;
-        let http3_endpoint = if http3_enabled {
+        let (mut http3_udp_sockets, http3_initial_cfg) = if http3_enabled {
             if snapshot.config.server.proxy_protocol {
                 warn!(
                     listen = %bound_pub_addr,
                     "server.http3 cannot be enabled alongside server.proxy_protocol (PROXY protocol is TCP-only and raw UDP peers would skew ClientIP/rate-limit/CrowdSec); HTTP/3 will not start"
                 );
-                None
+                (Vec::new(), None)
             } else if tls_enabled {
                 let transport_settings =
                     crate::tls::QuicTransportSettings::from_server_config(&snapshot.config.server);
-                let ep = crate::http3::bind_http3_endpoint(
-                    bound_pub_addr,
-                    &tls_holder,
-                    transport_settings,
-                )?;
+                let (initial_cfg, shared_quic) =
+                    crate::http3::build_initial_http3_config(&tls_holder, transport_settings)?;
+                let mut udp_socks = Vec::with_capacity(num_workers);
+                for _ in 0..num_workers {
+                    udp_socks.push(crate::http3::bind_reuseport_udp_socket(bound_pub_addr)?);
+                }
                 let effective_port = snapshot
                     .config
                     .server
@@ -1297,26 +1361,28 @@ pub async fn run_server_thread_per_core(
                     .store(Arc::new(alt_svc_val.clone()));
                 info!(
                     http3_listen = %bound_pub_addr,
+                    workers = num_workers,
                     alt_svc = ?alt_svc_val,
-                    "axle HTTP/3 (QUIC) listener bound alongside TLS listener"
+                    "axle HTTP/3 (QUIC) SO_REUSEPORT listeners bound alongside TLS listener"
                 );
-                Some(ep)
+                (udp_socks, Some((initial_cfg, shared_quic)))
             } else {
                 warn!(
                     listen = %bound_pub_addr,
                     "server.http3 is enabled but TLS is not configured; HTTP/3 requires TLS and will not start"
                 );
-                None
+                (Vec::new(), None)
             }
         } else {
-            None
+            (Vec::new(), None)
         };
+        let http3_active = http3_initial_cfg.is_some();
 
         info!(
             gateway = %snapshot.config.name,
             listen = %bound_pub_addr,
             tls = tls_enabled,
-            http3 = http3_endpoint.is_some(),
+            http3 = http3_active,
             workers = num_workers,
             proxy_protocol = snapshot.config.server.proxy_protocol,
             max_connections,
@@ -1327,39 +1393,20 @@ pub async fn run_server_thread_per_core(
 
         let serve_ops = admin_listener.is_none();
         let http_serve_ops = serve_ops && !mtls_required;
-        // Budget TCP workers + HTTP/3 within `max_connections` so total cap does not double.
-        let (tcp_budget, h3_budget) = if http3_endpoint.is_some() {
+        // Budget TCP workers + HTTP/3 workers within `max_connections` so total cap does not double.
+        let (tcp_budget, h3_budget) = if http3_active {
             let h3_b = (max_connections / 2).max(1);
             let tcp_b = max_connections.saturating_sub(h3_b).max(1);
             (tcp_b, h3_b)
         } else {
             (max_connections, 0)
         };
-        // Divide TCP connection budget across workers (min 1 per worker) to avoid cross-core Semaphore contention.
+        // Divide TCP and HTTP/3 connection budgets across workers (min 1 per worker) to avoid cross-core Semaphore contention.
         let per_worker_max_conns = (tcp_budget / num_workers).max(1);
+        let per_worker_h3_max_conns = (h3_budget / num_workers).max(1);
         let (stop_tx, _) = watch::channel(false);
         let (worker_exit_tx, mut worker_exit_rx) =
             tokio::sync::mpsc::unbounded_channel::<(usize, std::io::Result<()>)>();
-
-        let mut http3_task = http3_endpoint.map(|h3_ep| {
-            let mut stop_rx_h3 = stop_tx.subscribe();
-            let h3_holder = Arc::clone(&state_holder);
-            let h3_tls = Arc::clone(&tls_holder);
-            let h3_sem = Arc::new(Semaphore::new(h3_budget));
-            tokio::spawn(async move {
-                crate::http3::serve_http3_listener(
-                    h3_ep,
-                    h3_holder,
-                    h3_tls,
-                    serve_ops,
-                    h3_sem,
-                    async move {
-                        let _ = stop_rx_h3.changed().await;
-                    },
-                )
-                .await
-            })
-        });
 
         struct WorkerExitGuard {
             worker_idx: usize,
@@ -1389,6 +1436,7 @@ pub async fn run_server_thread_per_core(
             })
         });
 
+        let l4_guard = StandaloneL4Guard::start(bound_pub_addr.ip(), Arc::clone(&state_holder));
         let mut worker_handles = Vec::with_capacity(num_workers);
         for worker_idx in 0..num_workers {
             let pub_std = pub_listeners.remove(0);
@@ -1397,9 +1445,15 @@ pub async fn run_server_thread_per_core(
             } else {
                 None
             };
+            let h3_udp_std = if !http3_udp_sockets.is_empty() {
+                Some(http3_udp_sockets.remove(0))
+            } else {
+                None
+            };
+            let h3_cfg = http3_initial_cfg.clone();
             let w_holder = Arc::clone(&state_holder);
             let w_tls = Arc::clone(&tls_holder);
-            let mut w_stop = stop_tx.subscribe();
+            let w_stop = stop_tx.subscribe();
             let w_exit_tx = worker_exit_tx.clone();
 
             let handle = std::thread::Builder::new()
@@ -1418,50 +1472,123 @@ pub async fn run_server_thread_per_core(
                         rt.block_on(async move {
                             let pub_l = TcpListener::from_std(pub_std)?;
                             let w_sem = Arc::new(Semaphore::new(per_worker_max_conns));
-                            if let Some(h_std) = http_std {
-                                let http_l = TcpListener::from_std(h_std)?;
-                                let mut h_stop = w_stop.clone();
-                                let h_holder = Arc::clone(&w_holder);
-                                let no_tls = Arc::new(ArcSwap::from_pointee(None));
-                                let h_sem = Arc::clone(&w_sem);
-                                let (pub_res, http_res) = tokio::join!(
-                                    serve_listener_inner(
-                                        pub_l,
-                                        w_holder,
-                                        w_tls,
-                                        ListenerMode::Public { serve_ops },
-                                        w_sem,
+                            let h3_bound = match (h3_udp_std, h3_cfg) {
+                                (Some(udp), Some((cfg, shared_quic))) => Some((
+                                    crate::http3::bind_http3_endpoint_from_socket(udp, &cfg)?,
+                                    shared_quic,
+                                )),
+                                _ => None,
+                            };
+
+                            // Worker-local stop signal: fires when global `w_stop` fires OR when
+                            // any sibling listener (public/http/h3) exits unexpectedly so a dead
+                            // HTTP/3 listener is never silently swallowed behind `tokio::join!`.
+                            let (local_stop_tx, _) = watch::channel(false);
+                            let mut fwd_w_stop = w_stop.clone();
+                            let fwd_local_tx = local_stop_tx.clone();
+                            let fwd_task = tokio::spawn(async move {
+                                let _ = fwd_w_stop.changed().await;
+                                let _ = fwd_local_tx.send(true);
+                            });
+
+                            let h3_holder = Arc::clone(&w_holder);
+                            let h3_tls = Arc::clone(&w_tls);
+                            let h3_sem = Arc::new(Semaphore::new(per_worker_h3_max_conns));
+                            let mut h3_stop = local_stop_tx.subscribe();
+                            let h3_fail_tx = local_stop_tx.clone();
+                            let h3_global_stop = w_stop.clone();
+                            let h3_fut = async move {
+                                if let Some((ep, shared_quic)) = h3_bound {
+                                    let res = crate::http3::serve_http3_listener(
+                                        ep,
+                                        shared_quic,
+                                        h3_holder,
+                                        h3_tls,
+                                        serve_ops,
+                                        h3_sem,
                                         async move {
-                                            let _ = w_stop.changed().await;
-                                        },
-                                    ),
-                                    serve_listener_inner(
-                                        http_l,
-                                        h_holder,
-                                        no_tls,
-                                        ListenerMode::Public {
-                                            serve_ops: http_serve_ops,
-                                        },
-                                        h_sem,
-                                        async move {
-                                            let _ = h_stop.changed().await;
+                                            if !*h3_stop.borrow() {
+                                                let _ = h3_stop.changed().await;
+                                            }
                                         },
                                     )
-                                );
-                                pub_res.and(http_res)
-                            } else {
-                                serve_listener_inner(
+                                    .await;
+                                    if !*h3_global_stop.borrow() {
+                                        let _ = h3_fail_tx.send(true);
+                                        return match res {
+                                            Ok(()) => Err(std::io::Error::other(
+                                                "HTTP/3 listener exited unexpectedly",
+                                            )),
+                                            Err(e) => Err(e),
+                                        };
+                                    }
+                                    res
+                                } else {
+                                    Ok(())
+                                }
+                            };
+
+                            let w_holder_http = Arc::clone(&w_holder);
+                            let w_sem_http = Arc::clone(&w_sem);
+                            let mut pub_stop = local_stop_tx.subscribe();
+                            let pub_fail_tx = local_stop_tx.clone();
+                            let pub_global_stop = w_stop.clone();
+                            let pub_fut = async move {
+                                let res = serve_listener_inner(
                                     pub_l,
                                     w_holder,
                                     w_tls,
                                     ListenerMode::Public { serve_ops },
                                     w_sem,
                                     async move {
-                                        let _ = w_stop.changed().await;
+                                        if !*pub_stop.borrow() {
+                                            let _ = pub_stop.changed().await;
+                                        }
                                     },
                                 )
-                                .await
-                            }
+                                .await;
+                                if !*pub_global_stop.borrow() {
+                                    let _ = pub_fail_tx.send(true);
+                                }
+                                res
+                            };
+
+                            let res = if let Some(h_std) = http_std {
+                                let http_l = TcpListener::from_std(h_std)?;
+                                let mut h_stop = local_stop_tx.subscribe();
+                                let h_fail_tx = local_stop_tx.clone();
+                                let h_global_stop = w_stop.clone();
+                                let no_tls = Arc::new(ArcSwap::from_pointee(None));
+                                let http_fut = async move {
+                                    let res = serve_listener_inner(
+                                        http_l,
+                                        w_holder_http,
+                                        no_tls,
+                                        ListenerMode::Public {
+                                            serve_ops: http_serve_ops,
+                                        },
+                                        w_sem_http,
+                                        async move {
+                                            if !*h_stop.borrow() {
+                                                let _ = h_stop.changed().await;
+                                            }
+                                        },
+                                    )
+                                    .await;
+                                    if !*h_global_stop.borrow() {
+                                        let _ = h_fail_tx.send(true);
+                                    }
+                                    res
+                                };
+                                let (pub_res, http_res, h3_res) =
+                                    tokio::join!(pub_fut, http_fut, h3_fut);
+                                pub_res.and(http_res).and(h3_res)
+                            } else {
+                                let (pub_res, h3_res) = tokio::join!(pub_fut, h3_fut);
+                                pub_res.and(h3_res)
+                            };
+                            fwd_task.abort();
+                            res
                         })
                     })();
                     exit_guard.result = Some(match &res {
@@ -1491,28 +1618,6 @@ pub async fn run_server_thread_per_core(
                     }
                 }
             }
-            h3_res = async {
-                match http3_task.as_mut() {
-                    Some(task) => task.await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                http3_task = None;
-                match h3_res {
-                    Ok(Ok(())) => {
-                        error!("HTTP/3 listener exited unexpectedly");
-                        first_err = Some(std::io::Error::other("HTTP/3 listener exited unexpectedly"));
-                    }
-                    Ok(Err(e)) => {
-                        error!(error = %e, "HTTP/3 listener exited with error");
-                        first_err = Some(e);
-                    }
-                    Err(e) => {
-                        error!(error = %e, "HTTP/3 listener task failed");
-                        first_err = Some(std::io::Error::other(format!("HTTP/3 listener task failed: {e}")));
-                    }
-                }
-            }
             admin_res = async {
                 match admin_task.as_mut() {
                     Some(task) => task.await,
@@ -1537,26 +1642,7 @@ pub async fn run_server_thread_per_core(
             }
         }
         let _ = stop_tx.send(true);
-
-        if let Some(task) = http3_task {
-            match task.await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    error!(error = %e, "HTTP/3 listener exited with error");
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-                Err(e) => {
-                    error!(error = %e, "HTTP/3 listener task failed");
-                    if first_err.is_none() {
-                        first_err = Some(std::io::Error::other(format!(
-                            "HTTP/3 listener task failed: {e}"
-                        )));
-                    }
-                }
-            }
-        }
+        l4_guard.shutdown().await;
 
         if let Some(task) = admin_task {
             match task.await {
@@ -2007,8 +2093,7 @@ async fn serve_listener_inner(
     Ok(())
 }
 
-#[cfg(any(target_os = "linux", test))]
-fn resolve_worker_count(env_val: Option<&str>, available: usize) -> usize {
+pub(crate) fn resolve_worker_count(env_val: Option<&str>, available: usize) -> usize {
     if let Some(raw) = env_val {
         if let Ok(n) = raw.trim().parse::<usize>() {
             if n > 0 {

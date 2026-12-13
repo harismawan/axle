@@ -204,6 +204,7 @@ dependencies = [
  "hyper-util",
  "ipnet",
  "jsonwebtoken",
+ "libc",
  "matchit",
  "mimalloc",
  "opentelemetry",

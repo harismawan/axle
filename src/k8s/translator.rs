@@ -1176,6 +1176,7 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
         remove_response_headers: Vec::new(),
         default_backend,
         endpoints,
+        l4: Default::default(),
     };
 
     TranslatedState {

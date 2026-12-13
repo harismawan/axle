@@ -83,7 +83,16 @@ if [[ -z "$AXLE_BIN" ]]; then
   AXLE_BIN="$ROOT_DIR/target/release/axle"
 fi
 
-export AXLE_BIN MOCK_BIN TARGETS
+PERF_BIN="${PERF_BIN:-}"
+if [[ -z "$PERF_BIN" ]]; then
+  if [[ ! -x "$ROOT_DIR/target/release/examples/perf_test" ]]; then
+    echo "==> Building release perf_test (HTTP/3 load driver)..."
+    cargo build --release --example perf_test --quiet
+  fi
+  PERF_BIN="$ROOT_DIR/target/release/examples/perf_test"
+fi
+
+export AXLE_BIN MOCK_BIN PERF_BIN TARGETS
 export ROUNDS="${ROUNDS:-3}"
 export DURATION="${DURATION:-4s}"
 export WARMUP="${WARMUP:-1s}"
@@ -97,6 +106,7 @@ export DRY_RUN="${DRY_RUN:-0}"
 
 exec python3 - <<'PYEOF'
 import base64
+import gzip
 import hashlib
 import hmac
 import json
@@ -114,6 +124,7 @@ CLK_TCK = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
 
 AXLE_BIN = os.environ["AXLE_BIN"]
 MOCK_BIN = os.environ["MOCK_BIN"]
+PERF_BIN = os.environ["PERF_BIN"]
 TARGETS = [t.strip() for t in os.environ["TARGETS"].split(",") if t.strip()]
 ROUNDS = int(os.environ["ROUNDS"])
 DURATION = os.environ["DURATION"]
@@ -176,6 +187,11 @@ ALL_SCENARIOS = [
     ("large", "Large Payload (~4 KiB JSON)", 200),
     ("gzip", "Gzip Compression (~4 KiB)", 200),
     ("tls_h2", "TLS + HTTP/2 Passthrough", 200),
+    ("http3", "TLS + HTTP/3 (QUIC) Passthrough", 200),
+    ("static_raw", "Static SPA Asset (~4 KiB JS)", 200),
+    ("static_gzip", "Static SPA Asset (~4 KiB, gzip)", 200),
+    ("l4_tcp", "L4 TCP Proxy (raw byte stream)", 200),
+    ("l4_udp", "L4 UDP Proxy (64B echo pps)", 200),
     ("redirect", "301 Redirect (no upstream)", 301),
     ("ratelimit", "Per-IP / Local Rate Limit", 200),
     ("hdr_rewrite", "Header+Prefix Match & Rewrite", 200),
@@ -186,19 +202,34 @@ ALL_SCENARIOS = [
 ]
 
 SUPPORTED = {
-    "axle": {"noop", "large", "gzip", "tls_h2", "redirect", "ratelimit", "hdr_rewrite", "cached", "transform", "fanout", "jwt"},
-    "nginx": {"noop", "large", "gzip", "tls_h2", "redirect", "ratelimit", "hdr_rewrite", "cached"},
-    "traefik": {"noop", "large", "gzip", "tls_h2", "redirect", "ratelimit", "hdr_rewrite"},
+    "axle": {"noop", "large", "gzip", "tls_h2", "http3", "static_raw", "static_gzip", "l4_tcp", "l4_udp", "redirect", "ratelimit", "hdr_rewrite", "cached", "transform", "fanout", "jwt"},
+    "nginx": {"noop", "large", "gzip", "tls_h2", "http3", "static_raw", "static_gzip", "l4_tcp", "l4_udp", "redirect", "ratelimit", "hdr_rewrite", "cached"},
+    "traefik": {"noop", "large", "gzip", "tls_h2", "http3", "l4_tcp", "l4_udp", "redirect", "ratelimit", "hdr_rewrite"},
     "kong": {"noop", "large", "gzip", "tls_h2", "ratelimit", "hdr_rewrite", "cached", "jwt"},
     "krakend": {"noop", "large", "tls_h2", "ratelimit", "transform", "fanout", "jwt"},
     "tyk": {"noop", "large", "tls_h2", "ratelimit", "cached", "jwt"},
 }
 
 
+_USED_PORTS: set[int] = set()
+
+
 def free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    for _ in range(256):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as st:
+            st.bind(("127.0.0.1", 0))
+            port = st.getsockname()[1]
+        if port in _USED_PORTS:
+            continue
+        # Ensure the same port is also free for UDP (HTTP/3 QUIC / L4 UDP).
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as su:
+                su.bind(("127.0.0.1", port))
+        except OSError:
+            continue
+        _USED_PORTS.add(port)
+        return port
+    raise RuntimeError("failed to allocate free TCP+UDP port")
 
 
 def chmod_readable(path: str):
@@ -288,13 +319,14 @@ def generate_certs(tmpdir: str) -> tuple[str, str]:
 # Config generators
 # ---------------------------------------------------------------------------
 
-def write_axle_main(path: str, hp: int, tp: int, up1: int, up2: int, cert: str, key: str):
+def write_axle_main(path: str, hp: int, tp: int, l4_tcp_p: int, l4_udp_p: int, up1: int, up2: int, up_udp: int, cert: str, key: str, static_dir: str):
     cfg = f"""version: 1
 name: axle-compare-bench
 
 server:
   listen: "127.0.0.1:{tp}"
   http_listen: "127.0.0.1:{hp}"
+  http3: true
   tls:
     certificates:
       - cert_path: "{cert}"
@@ -427,6 +459,31 @@ endpoints:
     backends:
       - hosts: ["http://127.0.0.1:{up1}"]
         url_pattern: "/ping"
+
+  - path: "/bench/static"
+    path_type: "prefix"
+    method: "GET"
+    compression:
+      enabled: true
+      min_bytes: 256
+      gzip: true
+      brotli: false
+    static_files:
+      root: "{static_dir}"
+      index: "index.html"
+      spa_fallback: "index.html"
+      precompressed: true
+      cache_control: "no-cache"
+      immutable_cache_control: "public, max-age=31536000, immutable"
+      immutable_prefixes: ["/assets/"]
+
+l4:
+  tcp:
+    - listen: "127.0.0.1:{l4_tcp_p}"
+      backends: ["127.0.0.1:{up1}"]
+  udp:
+    - listen: "127.0.0.1:{l4_udp_p}"
+      backends: ["127.0.0.1:{up_udp}"]
 """
     with open(path, "w") as f:
         f.write(cfg)
@@ -454,7 +511,7 @@ def write_axle_hr(path: str, hp: int, up1: int, n_hosts: int = 250):
     chmod_readable(path)
 
 
-def write_nginx_main(path: str, hp: int, tp: int, up1: int, up2: int, cert: str, key: str):
+def write_nginx_main(path: str, hp: int, tp: int, l4_tcp_p: int, l4_udp_p: int, up1: int, up2: int, up_udp: int, cert: str, key: str, static_dir: str):
     cfg = f"""worker_processes {GW_WORKERS};
 worker_rlimit_nofile 65535;
 error_log /dev/stderr crit;
@@ -515,7 +572,9 @@ http {{
     server {{
         listen 127.0.0.1:{hp} reuseport default_server;
         listen 127.0.0.1:{tp} ssl reuseport default_server;
+        listen 127.0.0.1:{tp} quic reuseport default_server;
         http2 on;
+        http3 on;
 
         ssl_certificate     {cert};
         ssl_certificate_key {key};
@@ -536,6 +595,19 @@ http {{
             gzip_http_version 1.1;
             gzip_proxied any;
             proxy_pass http://up1/large;
+        }}
+        location /bench/static/ {{
+            alias {static_dir}/;
+            types {{ application/javascript js; text/html html; }}
+            default_type application/octet-stream;
+            gzip_static on;
+            gzip on;
+            gzip_comp_level 1;
+            gzip_min_length 256;
+            gzip_types application/javascript text/html;
+            gzip_http_version 1.1;
+            add_header Cache-Control "public, max-age=31536000, immutable";
+            try_files $uri $uri/ /index.html;
         }}
         location = /bench/ratelimited {{
             limit_req zone=ip_rl burst=1000000 nodelay;
@@ -562,6 +634,19 @@ http {{
             rewrite ^/gw/items(.*)$ /ping$1 break;
             proxy_pass http://$gw_upstream;
         }}
+    }}
+}}
+
+stream {{
+    tcp_nodelay on;
+    server {{
+        listen 127.0.0.1:{l4_tcp_p} reuseport;
+        proxy_pass 127.0.0.1:{up1};
+    }}
+    server {{
+        listen 127.0.0.1:{l4_udp_p} udp reuseport;
+        proxy_timeout 60s;
+        proxy_pass 127.0.0.1:{up_udp};
     }}
 }}
 """
@@ -598,12 +683,17 @@ def write_nginx_hr(path: str, hp: int, up1: int, n_hosts: int = 250):
     chmod_readable(path)
 
 
-def write_traefik_main(static_path: str, dyn_path: str, hp: int, tp: int, up1: int, up2: int, cert: str, key: str):
+def write_traefik_main(static_path: str, dyn_path: str, hp: int, tp: int, l4_tcp_p: int, l4_udp_p: int, up1: int, up2: int, up_udp: int, cert: str, key: str):
     static_cfg = f"""entryPoints:
   web:
     address: "127.0.0.1:{hp}"
   websecure:
     address: "127.0.0.1:{tp}"
+    http3: {{}}
+  l4tcp:
+    address: "127.0.0.1:{l4_tcp_p}"
+  l4udp:
+    address: "127.0.0.1:{l4_udp_p}/udp"
 serversTransport:
   maxIdleConnsPerHost: 256
 providers:
@@ -701,6 +791,29 @@ http:
       rule: 'HostRegexp(`^.+\\.example\\.com$`) && PathPrefix(`/gw/items`) && Header(`X-Env`, `canary`)'
       middlewares: ["rewrite-gw-items"]
       service: up2
+
+tcp:
+  routers:
+    l4-tcp-router:
+      entryPoints: ["l4tcp"]
+      rule: "HostSNI(`*`)"
+      service: l4-tcp-svc
+  services:
+    l4-tcp-svc:
+      loadBalancer:
+        servers:
+          - address: "127.0.0.1:{up1}"
+
+udp:
+  routers:
+    l4-udp-router:
+      entryPoints: ["l4udp"]
+      service: l4-udp-svc
+  services:
+    l4-udp-svc:
+      loadBalancer:
+        servers:
+          - address: "127.0.0.1:{up_udp}"
 """
     with open(static_path, "w") as f:
         f.write(static_cfg)
@@ -1149,6 +1262,8 @@ def scenario_oha_args(sc: str, hp: int, tp: int) -> tuple[str, list[str], int]:
     if sc == "large": return f"http://127.0.0.1:{hp}/bench/large", [], 200
     if sc == "gzip": return f"http://127.0.0.1:{hp}/bench/compressed", ["-H", "Accept-Encoding: gzip"], 200
     if sc == "tls_h2": return "https://app.example.com/bench/noop", ["--insecure", "--http2", "--connect-to", f"app.example.com:443:127.0.0.1:{tp}"], 200
+    if sc == "static_raw": return f"http://127.0.0.1:{hp}/bench/static/assets/app.js", ["-H", "Accept-Encoding: identity"], 200
+    if sc == "static_gzip": return f"http://127.0.0.1:{hp}/bench/static/assets/app.js", ["-H", "Accept-Encoding: gzip"], 200
     if sc == "redirect": return f"http://127.0.0.1:{hp}/gw/old/docs?p=1", ["-H", "Host: api.example.com"], 301
     if sc == "ratelimit": return f"http://127.0.0.1:{hp}/bench/ratelimited", [], 200
     if sc == "hdr_rewrite": return f"http://127.0.0.1:{hp}/gw/items", ["-H", "Host: api.example.com", "-H", "X-Env: canary"], 200
@@ -1204,6 +1319,13 @@ def verify_http(gw: str, hp: int):
         out = subprocess.check_output(["curl", "-sS", "-w", "\n%{http_code}", "-H", f"Authorization: Bearer {JWT_TOKEN}", f"http://127.0.0.1:{hp}/bench/jwt"], text=True)
         body, code = out.rsplit("\n", 1)
         assert code == "200" and '{"ok":true}' in body, f"{gw} jwt valid req failed: {code} {body}"
+    if "static_raw" in sup:
+        out = subprocess.check_output(["curl", "-sS", "-w", "\n%{http_code}", f"http://127.0.0.1:{hp}/bench/static/assets/app.js"], text=True)
+        body, code = out.rsplit("\n", 1)
+        assert code == "200" and "renderApp" in body and len(body) > 3500, f"{gw} static_raw failed: {code}"
+    if "static_gzip" in sup:
+        hdrs = subprocess.check_output(["curl", "-sS", "-D", "-", "-o", "/dev/null", "-H", "Accept-Encoding: gzip", f"http://127.0.0.1:{hp}/bench/static/assets/app.js"], text=True).lower()
+        assert "200" in hdrs.splitlines()[0] and "content-encoding: gzip" in hdrs, f"{gw} static_gzip failed:\n{hdrs}"
 
 
 def verify_tls_h2(gw: str, tp: int):
@@ -1212,6 +1334,81 @@ def verify_tls_h2(gw: str, tp: int):
         "--connect-to", f"app.example.com:443:127.0.0.1:{tp}", "https://app.example.com/bench/noop",
     ], text=True)
     assert "HTTP/2 200" in hdrs.splitlines()[0], f"{gw} tls_h2 failed: {hdrs.splitlines()[0]}"
+    if "http3" in SUPPORTED[gw]:
+        proc = subprocess.run([
+            PERF_BIN, "--h3-load", f"127.0.0.1:{tp}", "app.example.com", "/bench/noop",
+            "--duration", "300ms", "--concurrency", "4",
+        ], capture_output=True, text=True, check=True)
+        d = json.loads(proc.stdout)
+        ok = d.get("statusCodeDistribution", {}).get("200", 0)
+        assert ok > 0, f"{gw} http3 verification failed: {proc.stdout}"
+
+
+def verify_l4(gw: str, l4_tcp_p: int, l4_udp_p: int):
+    if "l4_tcp" in SUPPORTED[gw]:
+        out = subprocess.check_output(["curl", "-sS", "-w", "\n%{http_code}", f"http://127.0.0.1:{l4_tcp_p}/ping"], text=True)
+        body, code = out.rsplit("\n", 1)
+        assert code == "200" and '{"ok":true}' in body, f"{gw} l4_tcp failed: {code} {body}"
+    if "l4_udp" in SUPPORTED[gw]:
+        proc = subprocess.run([
+            PERF_BIN, "--udp-load", f"127.0.0.1:{l4_udp_p}",
+            "--duration", "300ms", "--concurrency", "4",
+        ], capture_output=True, text=True, check=True)
+        d = json.loads(proc.stdout)
+        ok = d.get("statusCodeDistribution", {}).get("200", 0)
+        assert ok > 0, f"{gw} l4_udp verification failed: {proc.stdout}"
+
+
+def run_udp_bench(udp_p: int, runner: Runner) -> dict:
+    base = [
+        "taskset", "-c", OHA_CORES, PERF_BIN,
+        "--udp-load", f"127.0.0.1:{udp_p}",
+        "--concurrency", str(CONCURRENCY),
+    ]
+    if WARMUP and WARMUP != "0s":
+        subprocess.run(base + ["--duration", WARMUP], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    pids = runner.pids()
+    t0 = read_pids_cpu_ticks(pids) if pids else 0
+    proc = subprocess.run(base + ["--duration", DURATION], capture_output=True, text=True, check=True)
+    t1 = read_pids_cpu_ticks(pids) if pids else 0
+    data = json.loads(proc.stdout)
+    s, p, codes = data["summary"], data.get("latencyPercentiles", {}), data.get("statusCodeDistribution", {})
+    total = sum(codes.values()) or 1
+    ok_cnt = codes.get("200", 0)
+    cpu_us = ((max(0, t1 - t0) / CLK_TCK) * 1e6 / ok_cnt) if (pids and ok_cnt > 0) else None
+    return {
+        "rps": s.get("requestsPerSec", 0.0),
+        "p50_ms": p.get("p50", 0.0) * 1000.0,
+        "p99_ms": p.get("p99", 0.0) * 1000.0,
+        "ok_pct": (ok_cnt / total) * 100.0,
+        "cpu_us": cpu_us,
+    }
+
+
+def run_h3_bench(tp: int, runner: Runner) -> dict:
+    base = [
+        "taskset", "-c", OHA_CORES, PERF_BIN,
+        "--h3-load", f"127.0.0.1:{tp}", "app.example.com", "/bench/noop",
+        "--concurrency", str(CONCURRENCY),
+    ]
+    if WARMUP and WARMUP != "0s":
+        subprocess.run(base + ["--duration", WARMUP], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    pids = runner.pids()
+    t0 = read_pids_cpu_ticks(pids) if pids else 0
+    proc = subprocess.run(base + ["--duration", DURATION], capture_output=True, text=True, check=True)
+    t1 = read_pids_cpu_ticks(pids) if pids else 0
+    data = json.loads(proc.stdout)
+    s, p, codes = data["summary"], data.get("latencyPercentiles", {}), data.get("statusCodeDistribution", {})
+    total = sum(codes.values()) or 1
+    ok_cnt = codes.get("200", 0)
+    cpu_us = ((max(0, t1 - t0) / CLK_TCK) * 1e6 / ok_cnt) if (pids and ok_cnt > 0) else None
+    return {
+        "rps": s.get("requestsPerSec", 0.0),
+        "p50_ms": p.get("p50", 0.0) * 1000.0,
+        "p99_ms": p.get("p99", 0.0) * 1000.0,
+        "ok_pct": (ok_cnt / total) * 100.0,
+        "cpu_us": cpu_us,
+    }
 
 
 def run_oha(url: str, extra: list[str], exp_code: int, runner: Runner | None) -> dict:
@@ -1245,12 +1442,29 @@ def main():
     active_runner = None
 
     try:
-        up1_port, up2_port, redis_port = free_port(), free_port(), free_port()
-        ports = {g: {"http": free_port(), "tls": free_port(), "hr": free_port()} for g in TARGETS}
+        up1_port, up2_port, up_udp_port, redis_port = free_port(), free_port(), free_port(), free_port()
+        ports = {g: {"http": free_port(), "tls": free_port(), "l4_tcp": free_port(), "l4_udp": free_port(), "hr": free_port()} for g in TARGETS}
         cert_path, key_path = generate_certs(tmpdir)
+        static_dir = os.path.join(tmpdir, "www")
+        os.makedirs(os.path.join(static_dir, "assets"), exist_ok=True)
+        os.chmod(static_dir, 0o755)
+        os.chmod(os.path.join(static_dir, "assets"), 0o755)
+        idx_p = os.path.join(static_dir, "index.html")
+        js_p = os.path.join(static_dir, "assets", "app.js")
+        js_gz_p = js_p + ".gz"
+        js_body = ("export function renderApp(state){return state.items.map((x,i)=>`<li data-i=\"${i}\">${x.name}:${x.value}</li>`).join('');}\n" * 32).encode()
+        with open(idx_p, "w") as f:
+            f.write('<!doctype html><html><head><title>Axle SPA</title></head><body><div id="root"></div><script type="module" src="/assets/app.js"></script></body></html>')
+        with open(js_p, "wb") as f:
+            f.write(js_body)
+        with open(js_gz_p, "wb") as f:
+            f.write(gzip.compress(js_body, compresslevel=6))
+        chmod_readable(idx_p)
+        chmod_readable(js_p)
+        chmod_readable(js_gz_p)
 
-        print(f"==> Starting pinned mock_upstream (UP1={up1_port} core {UP1_CORES}, UP2={up2_port} core {UP2_CORES})...", flush=True)
-        up1_proc = subprocess.Popen(["taskset", "-c", UP1_CORES, MOCK_BIN, f"127.0.0.1:{up1_port}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        print(f"==> Starting pinned mock_upstream (UP1={up1_port}+UDP:{up_udp_port} core {UP1_CORES}, UP2={up2_port} core {UP2_CORES})...", flush=True)
+        up1_proc = subprocess.Popen(["taskset", "-c", UP1_CORES, MOCK_BIN, f"127.0.0.1:{up1_port}", "--udp-echo", f"127.0.0.1:{up_udp_port}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         up2_proc = subprocess.Popen(["taskset", "-c", UP2_CORES, MOCK_BIN, f"127.0.0.1:{up2_port}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         wait_http_ready(f"http://127.0.0.1:{up1_port}/ping")
         wait_http_ready(f"http://127.0.0.1:{up2_port}/ping")
@@ -1270,19 +1484,19 @@ def main():
         if "axle" in TARGETS:
             cfgs["axle_main"] = os.path.join(tmpdir, "axle.yaml")
             cfgs["axle_hr"] = os.path.join(tmpdir, "axle-hr.yaml")
-            write_axle_main(cfgs["axle_main"], ports["axle"]["http"], ports["axle"]["tls"], up1_port, up2_port, cert_path, key_path)
+            write_axle_main(cfgs["axle_main"], ports["axle"]["http"], ports["axle"]["tls"], ports["axle"]["l4_tcp"], ports["axle"]["l4_udp"], up1_port, up2_port, up_udp_port, cert_path, key_path, static_dir)
             write_axle_hr(cfgs["axle_hr"], ports["axle"]["hr"], up1_port)
         if "nginx" in TARGETS:
             cfgs["nginx_main"] = os.path.join(tmpdir, "nginx.conf")
             cfgs["nginx_hr"] = os.path.join(tmpdir, "nginx-hr.conf")
-            write_nginx_main(cfgs["nginx_main"], ports["nginx"]["http"], ports["nginx"]["tls"], up1_port, up2_port, cert_path, key_path)
+            write_nginx_main(cfgs["nginx_main"], ports["nginx"]["http"], ports["nginx"]["tls"], ports["nginx"]["l4_tcp"], ports["nginx"]["l4_udp"], up1_port, up2_port, up_udp_port, cert_path, key_path, static_dir)
             write_nginx_hr(cfgs["nginx_hr"], ports["nginx"]["hr"], up1_port)
         if "traefik" in TARGETS:
             cfgs["traefik_s"] = os.path.join(tmpdir, "traefik-s.yaml")
             cfgs["traefik_d"] = os.path.join(tmpdir, "traefik-d.yaml")
             cfgs["traefik_hr_s"] = os.path.join(tmpdir, "traefik-hr-s.yaml")
             cfgs["traefik_hr_d"] = os.path.join(tmpdir, "traefik-hr-d.yaml")
-            write_traefik_main(cfgs["traefik_s"], cfgs["traefik_d"], ports["traefik"]["http"], ports["traefik"]["tls"], up1_port, up2_port, cert_path, key_path)
+            write_traefik_main(cfgs["traefik_s"], cfgs["traefik_d"], ports["traefik"]["http"], ports["traefik"]["tls"], ports["traefik"]["l4_tcp"], ports["traefik"]["l4_udp"], up1_port, up2_port, up_udp_port, cert_path, key_path)
             write_traefik_hr(cfgs["traefik_hr_s"], cfgs["traefik_hr_d"], ports["traefik"]["hr"], up1_port)
         if "kong" in TARGETS:
             cfgs["kong_main"] = os.path.join(tmpdir, "kong.yaml")
@@ -1399,6 +1613,7 @@ def main():
             verify_http(name, ports[name]["http"])
             if name not in ("krakend", "tyk"):
                 verify_tls_h2(name, ports[name]["tls"])
+            verify_l4(name, ports[name]["l4_tcp"], ports[name]["l4_udp"])
             print(f"    [OK] {name:<8} verified (ready in {boot_ms:.0f} ms)", flush=True)
             active_runner.stop()
             active_runner = None
@@ -1437,8 +1652,15 @@ def main():
                 for sc, _, code in ALL_SCENARIOS:
                     if sc not in sup or (sc == "tls_h2" and name in ("krakend", "tyk")):
                         continue
-                    url, extra, _ = scenario_oha_args(sc, ports[name]["http"], ports[name]["tls"])
-                    res = run_oha(url, extra, code, active_runner)
+                    if sc == "http3":
+                        res = run_h3_bench(ports[name]["tls"], active_runner)
+                    elif sc == "l4_tcp":
+                        res = run_oha(f"http://127.0.0.1:{ports[name]['l4_tcp']}/ping", [], 200, active_runner)
+                    elif sc == "l4_udp":
+                        res = run_udp_bench(ports[name]["l4_udp"], active_runner)
+                    else:
+                        url, extra, _ = scenario_oha_args(sc, ports[name]["http"], ports[name]["tls"])
+                        res = run_oha(url, extra, code, active_runner)
                     results["main"][name][sc].append(res)
                     cpu_s = f"{res['cpu_us']:.2f}us" if res["cpu_us"] is not None else "n/a"
                     print(f"    {name:<9} | {sc:<11} : {res['rps']:>9,.0f} req/s  p99={res['p99_ms']:.2f}ms  cpu={cpu_s:<8} ok={res['ok_pct']:.1f}%", flush=True)

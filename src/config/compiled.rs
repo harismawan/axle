@@ -3684,6 +3684,7 @@ pub struct CompiledGateway {
     pub global_cache_budget: Arc<GlobalCacheBudget>,
     pub default_backend: Option<Arc<CompiledEndpoint>>,
     pub endpoints: Vec<Arc<CompiledEndpoint>>,
+    pub l4: super::L4Config,
     pub any_access_log: bool,
     #[cfg(feature = "pangolin")]
     pub allow_encoded_slash: bool,
@@ -3895,6 +3896,7 @@ impl CompiledGateway {
                 global_cache_budget,
                 default_backend,
                 endpoints,
+                l4: cfg.l4.clone(),
                 any_access_log,
                 #[cfg(feature = "pangolin")]
                 allow_encoded_slash: false,

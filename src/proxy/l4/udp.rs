@@ -13,7 +13,7 @@ use tracing::{debug, info, warn};
 
 const UDP_MAX_PACKET_SIZE: usize = 65_535;
 const UDP_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-const UDP_PER_PORT_MAX_SESSIONS: usize = 512;
+pub const UDP_PER_PORT_MAX_SESSIONS: usize = 512;
 const UDP_RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 const UDP_DNS_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -41,6 +41,7 @@ impl UdpTargetSet {
 
 struct UdpSession {
     target_addr: String,
+    target_gen: AtomicU64,
     upstream: Arc<UdpSocket>,
     last_activity_ms: Arc<AtomicU64>,
     reply_seen: Arc<AtomicBool>,
@@ -53,6 +54,8 @@ impl Drop for UdpSession {
         self.task.abort();
     }
 }
+
+pub type ResolvedUdpCache = Arc<ArcSwap<HashMap<String, Vec<SocketAddr>>>>;
 
 async fn resolve_target_map(
     servers: &[String],
@@ -82,6 +85,76 @@ async fn resolve_target_map(
     map
 }
 
+/// Spawn a single background DNS resolver cache shared across all `SO_REUSEPORT` workers of a UDP port.
+pub async fn spawn_udp_dns_resolver(
+    targets: Arc<ArcSwap<UdpTargetSet>>,
+    mut shutdown: watch::Receiver<bool>,
+) -> (ResolvedUdpCache, tokio::task::JoinHandle<()>) {
+    let empty_prev = HashMap::new();
+    let initial_resolved = resolve_target_map(&targets.load().servers, &empty_prev).await;
+    let resolved_cache = Arc::new(ArcSwap::from_pointee(initial_resolved));
+    let resolver_cache = Arc::clone(&resolved_cache);
+    let resolver_task = tokio::spawn(async move {
+        let mut last_servers = targets.load().servers.clone();
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_refresh = Instant::now();
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                _ = tick.tick() => {
+                    let cur = targets.load().servers.clone();
+                    let prev_snap = resolver_cache.load();
+                    let any_unresolved = cur.iter().any(|srv| {
+                        srv.parse::<SocketAddr>().is_err() && !prev_snap.contains_key(srv)
+                    });
+                    if cur != last_servers
+                        || any_unresolved
+                        || last_refresh.elapsed() >= UDP_DNS_REFRESH_INTERVAL
+                    {
+                        let fresh = resolve_target_map(&cur, &prev_snap).await;
+                        resolver_cache.store(Arc::new(fresh));
+                        last_servers = cur;
+                        last_refresh = Instant::now();
+                    }
+                }
+            }
+        }
+    });
+    (resolved_cache, resolver_task)
+}
+
+/// Bind `count` Linux `SO_REUSEPORT` non-blocking UDP sockets (with 2 MiB socket buffers) so
+/// Linux 4-tuple hashing consistently routes each client flow to a dedicated worker thread.
+#[cfg(target_os = "linux")]
+pub fn bind_reuseport_udp_sockets(
+    addr: SocketAddr,
+    count: usize,
+) -> std::io::Result<Vec<std::net::UdpSocket>> {
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    let count = count.max(1);
+    let mut out = Vec::with_capacity(count);
+    let mut effective_addr = addr;
+
+    for i in 0..count {
+        let domain = Domain::for_address(effective_addr);
+        let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+        sock.set_reuse_address(true)?;
+        sock.set_reuse_port(true)?;
+        let _ = sock.set_recv_buffer_size(2 * 1024 * 1024);
+        let _ = sock.set_send_buffer_size(2 * 1024 * 1024);
+        sock.set_nonblocking(true)?;
+        sock.bind(&effective_addr.into())?;
+        let std_u: std::net::UdpSocket = sock.into();
+        if i == 0 && effective_addr.port() == 0 {
+            effective_addr = std_u.local_addr()?;
+        }
+        out.push(std_u);
+    }
+    Ok(out)
+}
+
 async fn bind_and_connect_any(candidates: &[SocketAddr]) -> Option<UdpSocket> {
     for &addr in candidates {
         let bind_ephemeral = if addr.is_ipv6() {
@@ -99,9 +172,11 @@ async fn bind_and_connect_any(candidates: &[SocketAddr]) -> Option<UdpSocket> {
     None
 }
 
+/// Bind a single UDP listener (with `AddrInUse` retry backoff) and serve it on the current runtime.
 pub async fn run_udp_proxy_listener(
     bind_addr: SocketAddr,
     targets: Arc<ArcSwap<UdpTargetSet>>,
+    target_gen: Arc<AtomicU64>,
     global_session_sem: Arc<Semaphore>,
     mut shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
@@ -122,45 +197,38 @@ pub async fn run_udp_proxy_listener(
             }
         }
     };
+    let local_addr = front_sock.local_addr()?;
+    info!(listen = %local_addr, "L4 UDP proxy listener started");
+    let (resolved_cache, resolver_task) =
+        spawn_udp_dns_resolver(Arc::clone(&targets), shutdown.clone()).await;
+    let res = serve_udp_proxy_listener(
+        front_sock,
+        targets,
+        target_gen,
+        resolved_cache,
+        global_session_sem,
+        UDP_PER_PORT_MAX_SESSIONS,
+        shutdown,
+    )
+    .await;
+    resolver_task.abort();
+    res
+}
+
+/// Serve an already-bound `UdpSocket` (either single-listener fallback or a per-core
+/// `SO_REUSEPORT` worker socket) with a shard-local session table.
+pub async fn serve_udp_proxy_listener(
+    front_sock: UdpSocket,
+    targets: Arc<ArcSwap<UdpTargetSet>>,
+    target_gen: Arc<AtomicU64>,
+    resolved_cache: ResolvedUdpCache,
+    global_session_sem: Arc<Semaphore>,
+    per_worker_port_cap: usize,
+    mut shutdown: watch::Receiver<bool>,
+) -> std::io::Result<()> {
     let front = Arc::new(front_sock);
     let local_addr = front.local_addr()?;
-    info!(listen = %local_addr, "L4 UDP proxy listener started");
-
-    // Background DNS resolver cache: resolves upstream hostnames off the hot `recv_from` loop
-    // so slow DNS or spoofed-source floods never head-of-line block active UDP sessions.
-    let empty_prev = HashMap::new();
-    let initial_resolved = resolve_target_map(&targets.load().servers, &empty_prev).await;
-    let resolved_cache = Arc::new(ArcSwap::from_pointee(initial_resolved));
-    let resolver_targets = Arc::clone(&targets);
-    let resolver_cache = Arc::clone(&resolved_cache);
-    let mut resolver_shutdown = shutdown.clone();
-    let resolver_task = tokio::spawn(async move {
-        let mut last_servers = resolver_targets.load().servers.clone();
-        let mut tick = tokio::time::interval(Duration::from_secs(2));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut last_refresh = Instant::now();
-        loop {
-            tokio::select! {
-                _ = resolver_shutdown.changed() => break,
-                _ = tick.tick() => {
-                    let cur = resolver_targets.load().servers.clone();
-                    let prev_snap = resolver_cache.load();
-                    let any_unresolved = cur.iter().any(|srv| {
-                        srv.parse::<SocketAddr>().is_err() && !prev_snap.contains_key(srv)
-                    });
-                    if cur != last_servers
-                        || any_unresolved
-                        || last_refresh.elapsed() >= UDP_DNS_REFRESH_INTERVAL
-                    {
-                        let fresh = resolve_target_map(&cur, &prev_snap).await;
-                        resolver_cache.store(Arc::new(fresh));
-                        last_servers = cur;
-                        last_refresh = Instant::now();
-                    }
-                }
-            }
-        }
-    });
+    let per_worker_port_cap = per_worker_port_cap.max(1);
 
     let started = Instant::now();
     let sessions: Arc<Mutex<HashMap<SocketAddr, Arc<UdpSession>>>> =
@@ -194,9 +262,12 @@ pub async fn run_udp_proxy_listener(
 
     let mut buf = vec![0u8; UDP_MAX_PACKET_SIZE];
     loop {
+        if *shutdown.borrow() {
+            break;
+        }
         let recv_res = tokio::select! {
             _ = shutdown.changed() => {
-                info!(listen = %local_addr, "L4 UDP proxy listener stopping");
+                debug!(listen = %local_addr, "L4 UDP proxy listener stopping");
                 break;
             }
             res = front.recv_from(&mut buf) => res,
@@ -212,19 +283,29 @@ pub async fn run_udp_proxy_listener(
         };
 
         let now_ms = started.elapsed().as_millis() as u64;
-        let snap = targets.load_full();
+        let cur_gen = target_gen.load(Ordering::Acquire);
         let existing = {
             let mut map = sessions.lock();
             match map.get(&peer_addr) {
-                Some(s)
-                    if !s.task.is_finished()
-                        && snap.servers.iter().any(|srv| srv == &s.target_addr) =>
-                {
-                    s.last_activity_ms.store(now_ms, Ordering::Relaxed);
-                    Some(Arc::clone(s))
+                Some(s) if !s.task.is_finished() => {
+                    if s.target_gen.load(Ordering::Relaxed) == cur_gen {
+                        // Fast path: target set unchanged since session creation/last check.
+                        s.last_activity_ms.store(now_ms, Ordering::Relaxed);
+                        Some(Arc::clone(s))
+                    } else {
+                        let snap = targets.load();
+                        if snap.servers.iter().any(|srv| srv == &s.target_addr) {
+                            s.target_gen.store(cur_gen, Ordering::Relaxed);
+                            s.last_activity_ms.store(now_ms, Ordering::Relaxed);
+                            Some(Arc::clone(s))
+                        } else {
+                            map.remove(&peer_addr);
+                            None
+                        }
+                    }
                 }
                 Some(_) => {
-                    // Return pump died or upstream target was hot-swapped out; recreate session.
+                    // Return pump died; recreate session.
                     map.remove(&peer_addr);
                     None
                 }
@@ -235,11 +316,13 @@ pub async fn run_udp_proxy_listener(
         let session = if let Some(s) = existing {
             s
         } else {
+            let snap = targets.load();
             let Some(target_addr) = snap.select(peer_addr, &rr) else {
                 debug!(peer = %peer_addr, listen = %local_addr, "L4 UDP: no upstream targets");
                 continue;
             };
             let target_addr_owned = target_addr.to_string();
+            drop(snap);
 
             // Non-blocking target lookup: literal SocketAddr parses inline; hostnames read cached DNS.
             let candidates: Vec<SocketAddr> = if let Ok(addr) =
@@ -262,7 +345,7 @@ pub async fn run_udp_proxy_listener(
             let global_permit = match global_session_sem.clone().try_acquire_owned() {
                 Ok(p) => {
                     let mut map = sessions.lock();
-                    if map.len() >= UDP_PER_PORT_MAX_SESSIONS {
+                    if map.len() >= per_worker_port_cap {
                         if let Some(evict_key) = pick_eviction_candidate(&map) {
                             map.remove(&evict_key);
                         }
@@ -346,6 +429,7 @@ pub async fn run_udp_proxy_listener(
 
             let new_session = Arc::new(UdpSession {
                 target_addr: target_addr_owned,
+                target_gen: AtomicU64::new(cur_gen),
                 upstream,
                 last_activity_ms,
                 reply_seen,
@@ -361,7 +445,6 @@ pub async fn run_udp_proxy_listener(
         }
     }
 
-    resolver_task.abort();
     reaper_task.abort();
     sessions.lock().clear();
     Ok(())

@@ -2,10 +2,13 @@ pub mod proxy_protocol;
 pub mod tcp;
 pub mod udp;
 
+use crate::config::{L4Config, L4ProxyProtocolVersion};
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
+use proxy_protocol::ProxyProtocolOutVersion;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tcp::{run_tcp_proxy_listener, TcpTargetSet};
 use tokio::sync::{watch, Semaphore};
@@ -32,29 +35,225 @@ struct RunningTcpPort {
 
 struct RunningUdpPort {
     targets: Arc<ArcSwap<UdpTargetSet>>,
+    target_gen: Arc<AtomicU64>,
     stop_tx: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
 }
 
-/// Dynamic L4 TCP & UDP listener manager.
+#[cfg(target_os = "linux")]
+enum L4WorkerCmd {
+    ServeTcp {
+        socket: std::net::TcpListener,
+        targets: Arc<ArcSwap<TcpTargetSet>>,
+        stop_rx: watch::Receiver<bool>,
+    },
+    ServeUdp {
+        socket: std::net::UdpSocket,
+        targets: Arc<ArcSwap<UdpTargetSet>>,
+        target_gen: Arc<AtomicU64>,
+        resolved_cache: udp::ResolvedUdpCache,
+        per_worker_port_cap: usize,
+        stop_rx: watch::Receiver<bool>,
+    },
+}
+
+#[cfg(target_os = "linux")]
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+#[cfg(target_os = "linux")]
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct L4WorkerPool {
+    pool_stop_tx: watch::Sender<bool>,
+    senders: Vec<tokio::sync::mpsc::UnboundedSender<L4WorkerCmd>>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "linux")]
+impl L4WorkerPool {
+    fn start(num_workers: usize) -> Self {
+        let num_workers = num_workers.max(1);
+        let per_worker_tcp_cap =
+            (L4_MAX_TCP_CONNECTIONS / num_workers).clamp(64, L4_MAX_TCP_CONNECTIONS);
+        let per_worker_udp_cap = (L4_MAX_UDP_SESSIONS / num_workers).clamp(64, L4_MAX_UDP_SESSIONS);
+        let (pool_stop_tx, _) = watch::channel(false);
+        let mut senders = Vec::with_capacity(num_workers);
+        let mut handles = Vec::with_capacity(num_workers);
+
+        for worker_idx in 0..num_workers {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<L4WorkerCmd>();
+            let mut pool_stop_rx = pool_stop_tx.subscribe();
+            let handle = std::thread::Builder::new()
+                .name(format!("axle-l4-{worker_idx}"))
+                .spawn(move || {
+                    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    else {
+                        warn!(worker = worker_idx, "failed to build L4 worker runtime");
+                        return;
+                    };
+                    rt.block_on(async move {
+                        let tcp_sem = Arc::new(Semaphore::new(per_worker_tcp_cap));
+                        let udp_sem = Arc::new(Semaphore::new(per_worker_udp_cap));
+                        let mut tasks = tokio::task::JoinSet::new();
+
+                        loop {
+                            if *pool_stop_rx.borrow() {
+                                break;
+                            }
+                            let cmd = tokio::select! {
+                                _ = pool_stop_rx.changed() => break,
+                                maybe = rx.recv() => match maybe {
+                                    Some(c) => c,
+                                    None => break,
+                                },
+                            };
+                            // Reap finished listener tasks opportunistically.
+                            while tasks.try_join_next().is_some() {}
+                            match cmd {
+                                L4WorkerCmd::ServeTcp {
+                                    socket,
+                                    targets,
+                                    stop_rx,
+                                } => {
+                                    let sem = Arc::clone(&tcp_sem);
+                                    tasks.spawn(async move {
+                                        match tokio::net::TcpListener::from_std(socket) {
+                                            Ok(l) => {
+                                                if let Err(e) = tcp::serve_tcp_proxy_listener(
+                                                    l, targets, sem, stop_rx,
+                                                )
+                                                .await
+                                                {
+                                                    warn!(error = %e, "L4 TCP worker listener failed");
+                                                }
+                                            }
+                                            Err(e) => {
+                                                warn!(error = %e, "L4 TCP worker socket conversion failed");
+                                            }
+                                        }
+                                    });
+                                }
+                                L4WorkerCmd::ServeUdp {
+                                    socket,
+                                    targets,
+                                    target_gen,
+                                    resolved_cache,
+                                    per_worker_port_cap,
+                                    stop_rx,
+                                } => {
+                                    let sem = Arc::clone(&udp_sem);
+                                    tasks.spawn(async move {
+                                        match tokio::net::UdpSocket::from_std(socket) {
+                                            Ok(s) => {
+                                                if let Err(e) = udp::serve_udp_proxy_listener(
+                                                    s,
+                                                    targets,
+                                                    target_gen,
+                                                    resolved_cache,
+                                                    sem,
+                                                    per_worker_port_cap,
+                                                    stop_rx,
+                                                )
+                                                .await
+                                                {
+                                                    warn!(error = %e, "L4 UDP worker listener failed");
+                                                }
+                                            }
+                                            Err(e) => {
+                                                warn!(error = %e, "L4 UDP worker socket conversion failed");
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                        }
+
+                        // Drain remaining listener tasks (their stop_rx was already signaled).
+                        while tasks.join_next().await.is_some() {}
+                    });
+                });
+            match handle {
+                Ok(h) => {
+                    senders.push(tx);
+                    handles.push(h);
+                }
+                Err(e) => {
+                    warn!(worker = worker_idx, error = %e, "failed to spawn L4 worker thread");
+                }
+            }
+        }
+
+        Self {
+            pool_stop_tx,
+            senders,
+            handles,
+        }
+    }
+
+    fn signal_stop(&self) {
+        let _ = self.pool_stop_tx.send(true);
+    }
+
+    fn shutdown(self) {
+        let _ = self.pool_stop_tx.send(true);
+        drop(self.senders);
+        for h in self.handles {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Dynamic L4 TCP & UDP listener manager with Linux thread-per-core `SO_REUSEPORT` scaling.
 ///
-/// Reconciles active raw TCP/UDP port listeners against Pangolin's dynamic config:
-/// - New ports are bound automatically without restarting Axle.
+/// Reconciles active raw TCP/UDP port listeners against standalone YAML (`l4:`) or Pangolin's
+/// dynamic config:
+/// - On Linux with `num_workers > 1`, lazily starts a single pool of `num_workers` `current_thread`
+///   worker threads (`axle-l4-0..N-1`) and binds `SO_REUSEPORT` sockets per worker for every active
+///   TCP and UDP port (0 extra threads when no L4 listeners are configured).
 /// - Existing ports hot-swap upstream targets / PROXY protocol settings via `ArcSwap` with zero
 ///   dropped connections.
 /// - Removed ports are cleanly stopped.
 pub struct L4Manager {
     bind_ip: IpAddr,
+    shutting_down: AtomicBool,
+    #[cfg(target_os = "linux")]
+    num_workers: usize,
+    #[cfg(target_os = "linux")]
+    pool: Mutex<Option<L4WorkerPool>>,
     tcp_sem: Arc<Semaphore>,
     udp_sem: Arc<Semaphore>,
-    tcp: Mutex<HashMap<u16, RunningTcpPort>>,
-    udp: Mutex<HashMap<u16, RunningUdpPort>>,
+    tcp: Mutex<HashMap<SocketAddr, RunningTcpPort>>,
+    udp: Mutex<HashMap<SocketAddr, RunningUdpPort>>,
 }
 
 impl L4Manager {
     pub fn new(bind_ip: IpAddr) -> Self {
+        let available = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .max(1);
+        let env_workers = std::env::var("TOKIO_WORKER_THREADS").ok();
+        let num_workers = crate::server::resolve_worker_count(env_workers.as_deref(), available);
+        Self::with_workers(bind_ip, num_workers)
+    }
+
+    pub fn with_workers(bind_ip: IpAddr, num_workers: usize) -> Self {
+        #[cfg(not(target_os = "linux"))]
+        let _ = num_workers;
         Self {
             bind_ip,
+            shutting_down: AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
+            num_workers: num_workers.max(1),
+            #[cfg(target_os = "linux")]
+            pool: Mutex::new(None),
             tcp_sem: Arc::new(Semaphore::new(L4_MAX_TCP_CONNECTIONS)),
             udp_sem: Arc::new(Semaphore::new(L4_MAX_UDP_SESSIONS)),
             tcp: Mutex::new(HashMap::new()),
@@ -62,48 +261,206 @@ impl L4Manager {
         }
     }
 
+    /// Reconcile port-keyed Pangolin L4 state onto `self.bind_ip`.
     pub fn reconcile(&self, desired: &L4DesiredState) {
+        let tcp = desired
+            .tcp_ports
+            .iter()
+            .map(|(&port, ts)| (SocketAddr::new(self.bind_ip, port), ts.clone()))
+            .collect();
+        let udp = desired
+            .udp_ports
+            .iter()
+            .map(|(&port, ts)| (SocketAddr::new(self.bind_ip, port), ts.clone()))
+            .collect();
+        self.reconcile_addrs(&tcp, &udp);
+    }
+
+    /// Reconcile standalone YAML `L4Config` listeners.
+    pub fn reconcile_config(&self, cfg: &L4Config) {
+        let mut tcp = HashMap::with_capacity(cfg.tcp.len());
+        for entry in &cfg.tcp {
+            if let Ok(addr) = entry.listen.parse::<SocketAddr>() {
+                let proxy_protocol = entry.proxy_protocol.map(|v| match v {
+                    L4ProxyProtocolVersion::V1 => ProxyProtocolOutVersion::V1,
+                    L4ProxyProtocolVersion::V2 => ProxyProtocolOutVersion::V2,
+                });
+                tcp.insert(
+                    addr,
+                    TcpTargetSet {
+                        servers: entry.backends.clone(),
+                        proxy_protocol,
+                        sticky_ip: entry.sticky_ip,
+                    },
+                );
+            }
+        }
+        let mut udp = HashMap::with_capacity(cfg.udp.len());
+        for entry in &cfg.udp {
+            if let Ok(addr) = entry.listen.parse::<SocketAddr>() {
+                udp.insert(
+                    addr,
+                    UdpTargetSet {
+                        servers: entry.backends.clone(),
+                        sticky_ip: entry.sticky_ip,
+                    },
+                );
+            }
+        }
+        self.reconcile_addrs(&tcp, &udp);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ensure_worker_senders(&self) -> Vec<tokio::sync::mpsc::UnboundedSender<L4WorkerCmd>> {
+        if self.num_workers <= 1 || self.shutting_down.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut guard = self.pool.lock();
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let pool = guard.get_or_insert_with(|| L4WorkerPool::start(self.num_workers));
+        pool.senders.clone()
+    }
+
+    pub fn reconcile_addrs(
+        &self,
+        desired_tcp: &HashMap<SocketAddr, TcpTargetSet>,
+        desired_udp: &HashMap<SocketAddr, UdpTargetSet>,
+    ) {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        // Fast no-op when nothing is active and nothing is desired (keeps pool lazy = 0 threads).
+        if desired_tcp.is_empty()
+            && desired_udp.is_empty()
+            && self.tcp.lock().is_empty()
+            && self.udp.lock().is_empty()
+        {
+            return;
+        }
+
         // 1. Reconcile TCP listeners
         {
             let mut map = self.tcp.lock();
-            let to_remove: Vec<u16> = map
+            if self.shutting_down.load(Ordering::Acquire) {
+                return;
+            }
+            let to_remove: Vec<SocketAddr> = map
                 .keys()
                 .copied()
-                .filter(|p| !desired.tcp_ports.contains_key(p))
+                .filter(|addr| !desired_tcp.contains_key(addr))
                 .collect();
-            for port in to_remove {
-                if let Some(running) = map.remove(&port) {
+            for addr in to_remove {
+                if let Some(running) = map.remove(&addr) {
                     let _ = running.stop_tx.send(true);
                     running.task.abort();
-                    info!(port, "stopping removed L4 TCP listener");
+                    info!(listen = %addr, "stopping removed L4 TCP listener");
                 }
             }
 
-            for (&port, target_set) in &desired.tcp_ports {
-                let alive = map.get(&port).is_some_and(|r| !r.task.is_finished());
+            for (&addr, target_set) in desired_tcp {
+                let alive = map.get(&addr).is_some_and(|r| !r.task.is_finished());
                 if alive {
-                    if let Some(running) = map.get(&port) {
+                    if let Some(running) = map.get(&addr) {
                         if running.targets.load().as_ref() != target_set {
                             running.targets.store(Arc::new(target_set.clone()));
-                            info!(port, servers = ?target_set.servers, "hot-swapped L4 TCP targets");
+                            info!(listen = %addr, servers = ?target_set.servers, "hot-swapped L4 TCP targets");
                         }
                     }
                 } else {
-                    map.remove(&port);
+                    map.remove(&addr);
                     let targets = Arc::new(ArcSwap::from_pointee(target_set.clone()));
                     let (stop_tx, stop_rx) = watch::channel(false);
-                    let addr = SocketAddr::new(self.bind_ip, port);
                     let task_targets = Arc::clone(&targets);
-                    let sem = Arc::clone(&self.tcp_sem);
-                    let task = tokio::spawn(async move {
-                        if let Err(e) =
-                            run_tcp_proxy_listener(addr, task_targets, sem, stop_rx).await
-                        {
-                            warn!(listen = %addr, error = %e, "L4 TCP listener failed");
-                        }
-                    });
+
+                    #[cfg(target_os = "linux")]
+                    let worker_senders = if addr.port() != 0 {
+                        self.ensure_worker_senders()
+                    } else {
+                        Vec::new()
+                    };
+
+                    #[cfg(target_os = "linux")]
+                    let task = if worker_senders.len() > 1 {
+                        tokio::spawn(async move {
+                            let mut stop_rx = stop_rx;
+                            let count = worker_senders.len();
+                            let sockets = {
+                                let mut attempts = 0u32;
+                                loop {
+                                    match tcp::bind_reuseport_tcp_sockets(addr, count) {
+                                        Ok(socks) => break socks,
+                                        Err(e)
+                                            if e.kind() == std::io::ErrorKind::AddrInUse
+                                                && attempts < 10 =>
+                                        {
+                                            attempts += 1;
+                                            let delay = std::time::Duration::from_millis(
+                                                50 * u64::from(attempts),
+                                            );
+                                            tokio::select! {
+                                                _ = stop_rx.changed() => return,
+                                                _ = tokio::time::sleep(delay) => {}
+                                            }
+                                        }
+                                        Err(e) => {
+                                            warn!(listen = %addr, error = %e, "L4 TCP SO_REUSEPORT bind failed");
+                                            return;
+                                        }
+                                    }
+                                }
+                            };
+                            let local_addr = sockets[0].local_addr().unwrap_or(addr);
+                            info!(
+                                listen = %local_addr,
+                                workers = count,
+                                "L4 TCP SO_REUSEPORT proxy listeners started"
+                            );
+                            let mut sent = 0usize;
+                            for (tx, sock) in worker_senders.into_iter().zip(sockets) {
+                                if tx
+                                    .send(L4WorkerCmd::ServeTcp {
+                                        socket: sock,
+                                        targets: Arc::clone(&task_targets),
+                                        stop_rx: stop_rx.clone(),
+                                    })
+                                    .is_ok()
+                                {
+                                    sent += 1;
+                                }
+                            }
+                            if sent == 0 {
+                                warn!(listen = %local_addr, "L4 TCP failed to dispatch sockets to any worker");
+                                return;
+                            }
+                            let _ = stop_rx.changed().await;
+                        })
+                    } else {
+                        let sem = Arc::clone(&self.tcp_sem);
+                        tokio::spawn(async move {
+                            if let Err(e) =
+                                run_tcp_proxy_listener(addr, task_targets, sem, stop_rx).await
+                            {
+                                warn!(listen = %addr, error = %e, "L4 TCP listener failed");
+                            }
+                        })
+                    };
+
+                    #[cfg(not(target_os = "linux"))]
+                    let task = {
+                        let sem = Arc::clone(&self.tcp_sem);
+                        tokio::spawn(async move {
+                            if let Err(e) =
+                                run_tcp_proxy_listener(addr, task_targets, sem, stop_rx).await
+                            {
+                                warn!(listen = %addr, error = %e, "L4 TCP listener failed");
+                            }
+                        })
+                    };
+
                     map.insert(
-                        port,
+                        addr,
                         RunningTcpPort {
                             targets,
                             stop_tx,
@@ -117,46 +474,143 @@ impl L4Manager {
         // 2. Reconcile UDP listeners
         {
             let mut map = self.udp.lock();
-            let to_remove: Vec<u16> = map
+            if self.shutting_down.load(Ordering::Acquire) {
+                return;
+            }
+            let to_remove: Vec<SocketAddr> = map
                 .keys()
                 .copied()
-                .filter(|p| !desired.udp_ports.contains_key(p))
+                .filter(|addr| !desired_udp.contains_key(addr))
                 .collect();
-            for port in to_remove {
-                if let Some(running) = map.remove(&port) {
+            for addr in to_remove {
+                if let Some(running) = map.remove(&addr) {
                     let _ = running.stop_tx.send(true);
                     running.task.abort();
-                    info!(port, "stopping removed L4 UDP listener");
+                    info!(listen = %addr, "stopping removed L4 UDP listener");
                 }
             }
 
-            for (&port, target_set) in &desired.udp_ports {
-                let alive = map.get(&port).is_some_and(|r| !r.task.is_finished());
+            for (&addr, target_set) in desired_udp {
+                let alive = map.get(&addr).is_some_and(|r| !r.task.is_finished());
                 if alive {
-                    if let Some(running) = map.get(&port) {
+                    if let Some(running) = map.get(&addr) {
                         if running.targets.load().as_ref() != target_set {
                             running.targets.store(Arc::new(target_set.clone()));
-                            info!(port, servers = ?target_set.servers, "hot-swapped L4 UDP targets");
+                            running.target_gen.fetch_add(1, Ordering::Release);
+                            info!(listen = %addr, servers = ?target_set.servers, "hot-swapped L4 UDP targets");
                         }
                     }
                 } else {
-                    map.remove(&port);
+                    map.remove(&addr);
                     let targets = Arc::new(ArcSwap::from_pointee(target_set.clone()));
+                    let target_gen = Arc::new(AtomicU64::new(0));
                     let (stop_tx, stop_rx) = watch::channel(false);
-                    let addr = SocketAddr::new(self.bind_ip, port);
                     let task_targets = Arc::clone(&targets);
-                    let sem = Arc::clone(&self.udp_sem);
-                    let task = tokio::spawn(async move {
-                        if let Err(e) =
-                            run_udp_proxy_listener(addr, task_targets, sem, stop_rx).await
-                        {
-                            warn!(listen = %addr, error = %e, "L4 UDP listener failed");
-                        }
-                    });
+                    let task_gen = Arc::clone(&target_gen);
+
+                    #[cfg(target_os = "linux")]
+                    let worker_senders = if addr.port() != 0 {
+                        self.ensure_worker_senders()
+                    } else {
+                        Vec::new()
+                    };
+
+                    #[cfg(target_os = "linux")]
+                    let task = if worker_senders.len() > 1 {
+                        tokio::spawn(async move {
+                            let mut stop_rx = stop_rx;
+                            let count = worker_senders.len();
+                            let sockets = {
+                                let mut attempts = 0u32;
+                                loop {
+                                    match udp::bind_reuseport_udp_sockets(addr, count) {
+                                        Ok(socks) => break socks,
+                                        Err(e)
+                                            if e.kind() == std::io::ErrorKind::AddrInUse
+                                                && attempts < 10 =>
+                                        {
+                                            attempts += 1;
+                                            let delay = std::time::Duration::from_millis(
+                                                50 * u64::from(attempts),
+                                            );
+                                            tokio::select! {
+                                                _ = stop_rx.changed() => return,
+                                                _ = tokio::time::sleep(delay) => {}
+                                            }
+                                        }
+                                        Err(e) => {
+                                            warn!(listen = %addr, error = %e, "L4 UDP SO_REUSEPORT bind failed");
+                                            return;
+                                        }
+                                    }
+                                }
+                            };
+                            let local_addr = sockets[0].local_addr().unwrap_or(addr);
+                            info!(
+                                listen = %local_addr,
+                                workers = count,
+                                "L4 UDP SO_REUSEPORT proxy listeners started"
+                            );
+                            let (resolved_cache, resolver_task) = udp::spawn_udp_dns_resolver(
+                                Arc::clone(&task_targets),
+                                stop_rx.clone(),
+                            )
+                            .await;
+                            let _resolver_guard = AbortOnDrop(resolver_task);
+                            let per_worker_port_cap = (udp::UDP_PER_PORT_MAX_SESSIONS / count)
+                                .clamp(64, udp::UDP_PER_PORT_MAX_SESSIONS);
+                            let mut sent = 0usize;
+                            for (tx, sock) in worker_senders.into_iter().zip(sockets) {
+                                if tx
+                                    .send(L4WorkerCmd::ServeUdp {
+                                        socket: sock,
+                                        targets: Arc::clone(&task_targets),
+                                        target_gen: Arc::clone(&task_gen),
+                                        resolved_cache: Arc::clone(&resolved_cache),
+                                        per_worker_port_cap,
+                                        stop_rx: stop_rx.clone(),
+                                    })
+                                    .is_ok()
+                                {
+                                    sent += 1;
+                                }
+                            }
+                            if sent == 0 {
+                                warn!(listen = %local_addr, "L4 UDP failed to dispatch sockets to any worker");
+                                return;
+                            }
+                            let _ = stop_rx.changed().await;
+                        })
+                    } else {
+                        let sem = Arc::clone(&self.udp_sem);
+                        tokio::spawn(async move {
+                            if let Err(e) =
+                                run_udp_proxy_listener(addr, task_targets, task_gen, sem, stop_rx)
+                                    .await
+                            {
+                                warn!(listen = %addr, error = %e, "L4 UDP listener failed");
+                            }
+                        })
+                    };
+
+                    #[cfg(not(target_os = "linux"))]
+                    let task = {
+                        let sem = Arc::clone(&self.udp_sem);
+                        tokio::spawn(async move {
+                            if let Err(e) =
+                                run_udp_proxy_listener(addr, task_targets, task_gen, sem, stop_rx)
+                                    .await
+                            {
+                                warn!(listen = %addr, error = %e, "L4 UDP listener failed");
+                            }
+                        })
+                    };
+
                     map.insert(
-                        port,
+                        addr,
                         RunningUdpPort {
                             targets,
+                            target_gen,
                             stop_tx,
                             task,
                         },
@@ -166,16 +620,33 @@ impl L4Manager {
         }
     }
 
-    pub fn shutdown_all(&self) {
+    /// Signal all L4 listeners and worker pool threads to stop without blocking on thread joins
+    /// (safe to call from async `Drop` paths).
+    pub fn stop_all_nonblocking(&self) {
+        self.shutting_down.store(true, Ordering::Release);
         let mut tcp = self.tcp.lock();
         for (_, r) in tcp.drain() {
             let _ = r.stop_tx.send(true);
             r.task.abort();
         }
+        drop(tcp);
         let mut udp = self.udp.lock();
         for (_, r) in udp.drain() {
             let _ = r.stop_tx.send(true);
             r.task.abort();
+        }
+        drop(udp);
+        #[cfg(target_os = "linux")]
+        if let Some(pool) = self.pool.lock().as_ref() {
+            pool.signal_stop();
+        }
+    }
+
+    pub fn shutdown_all(&self) {
+        self.stop_all_nonblocking();
+        #[cfg(target_os = "linux")]
+        if let Some(pool) = self.pool.lock().take() {
+            pool.shutdown();
         }
     }
 }
@@ -183,5 +654,147 @@ impl L4Manager {
 impl Drop for L4Manager {
     fn drop(&mut self) {
         self.shutdown_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream, UdpSocket};
+
+    #[tokio::test]
+    async fn l4_manager_thread_per_core_tcp_and_udp_echo_and_hotswap() {
+        // Reserve concrete free ports for L4 TCP & UDP listeners so SO_REUSEPORT multi-worker path runs on Linux.
+        let tcp_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let udp_port = {
+            let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            s.local_addr().unwrap().port()
+        };
+
+        // Start two TCP echo upstreams (to test hot-swap)
+        let up_tcp_1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_tcp_1_addr = up_tcp_1.local_addr().unwrap();
+        let up1_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = up_tcp_1.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    if let Ok(n) = s.read(&mut buf).await {
+                        let mut reply = b"u1:".to_vec();
+                        reply.extend_from_slice(&buf[..n]);
+                        let _ = s.write_all(&reply).await;
+                    }
+                });
+            }
+        });
+
+        let up_tcp_2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_tcp_2_addr = up_tcp_2.local_addr().unwrap();
+        let up2_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = up_tcp_2.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    if let Ok(n) = s.read(&mut buf).await {
+                        let mut reply = b"u2:".to_vec();
+                        reply.extend_from_slice(&buf[..n]);
+                        let _ = s.write_all(&reply).await;
+                    }
+                });
+            }
+        });
+
+        // Start UDP echo upstream
+        let up_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let up_udp_addr = up_udp.local_addr().unwrap();
+        let up_udp_task = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            while let Ok((n, peer)) = up_udp.recv_from(&mut buf).await {
+                let mut reply = b"pong:".to_vec();
+                reply.extend_from_slice(&buf[..n]);
+                let _ = up_udp.send_to(&reply, peer).await;
+            }
+        });
+
+        let mgr = L4Manager::with_workers(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 2);
+        let tcp_listen = SocketAddr::from(([127, 0, 0, 1], tcp_port));
+        let udp_listen = SocketAddr::from(([127, 0, 0, 1], udp_port));
+
+        let mut tcp_map = HashMap::new();
+        tcp_map.insert(
+            tcp_listen,
+            TcpTargetSet {
+                servers: vec![up_tcp_1_addr.to_string()],
+                proxy_protocol: None,
+                sticky_ip: false,
+            },
+        );
+        let mut udp_map = HashMap::new();
+        udp_map.insert(
+            udp_listen,
+            UdpTargetSet {
+                servers: vec![up_udp_addr.to_string()],
+                sticky_ip: false,
+            },
+        );
+        mgr.reconcile_addrs(&tcp_map, &udp_map);
+
+        // Wait briefly for SO_REUSEPORT workers to bind and start accepting
+        let mut tcp_ok = false;
+        for _ in 0..30 {
+            if let Ok(mut conn) = TcpStream::connect(tcp_listen).await {
+                conn.write_all(b"hello").await.unwrap();
+                let mut buf = [0u8; 32];
+                let n = conn.read(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"u1:hello");
+                tcp_ok = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(tcp_ok, "L4 TCP SO_REUSEPORT listener did not respond");
+
+        // Hot-swap TCP target to up_tcp_2
+        tcp_map.get_mut(&tcp_listen).unwrap().servers = vec![up_tcp_2_addr.to_string()];
+        mgr.reconcile_addrs(&tcp_map, &udp_map);
+        {
+            let mut conn = TcpStream::connect(tcp_listen).await.unwrap();
+            conn.write_all(b"swap").await.unwrap();
+            let mut buf = [0u8; 32];
+            let n = conn.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"u2:swap");
+        }
+
+        // Send multiple UDP echo requests across independent client sockets (hits multiple SO_REUSEPORT workers)
+        for i in 0..8u8 {
+            let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            client.connect(udp_listen).await.unwrap();
+            let msg = format!("pkt-{i}");
+            let mut got = false;
+            for _ in 0..10 {
+                client.send(msg.as_bytes()).await.unwrap();
+                let mut buf = [0u8; 64];
+                if let Ok(Ok(n)) = tokio::time::timeout(
+                    std::time::Duration::from_millis(100),
+                    client.recv(&mut buf),
+                )
+                .await
+                {
+                    assert_eq!(&buf[..n], format!("pong:pkt-{i}").as_bytes());
+                    got = true;
+                    break;
+                }
+            }
+            assert!(got, "L4 UDP SO_REUSEPORT listener did not echo pkt-{i}");
+        }
+
+        tokio::task::spawn_blocking(move || mgr.shutdown_all())
+            .await
+            .unwrap();
+        up1_task.abort();
+        up2_task.abort();
+        up_udp_task.abort();
     }
 }

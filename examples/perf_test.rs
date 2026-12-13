@@ -57,6 +57,8 @@ struct BenchArgs {
     cluster_mode: String,
     redis_url: String,
     high_route_hosts: usize,
+    h3_load: Option<(String, String, String)>,
+    udp_load: Option<String>,
 }
 
 fn parse_duration_str(s: &str) -> Duration {
@@ -90,6 +92,8 @@ fn parse_args() -> BenchArgs {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(250);
+    let mut h3_load: Option<(String, String, String)> = None;
+    let mut udp_load: Option<String> = None;
 
     let mut it = env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -106,6 +110,15 @@ fn parse_args() -> BenchArgs {
             "--cluster-mode" => cluster_mode = val(),
             "--redis-url" => redis_url = val(),
             "--high-routes" => high_route_hosts = val().parse().expect("valid high-routes"),
+            "--h3-load" => {
+                let addr = val();
+                let sni = it.next().expect("missing <sni> for --h3-load");
+                let path = it.next().expect("missing <path> for --h3-load");
+                h3_load = Some((addr, sni, path));
+            }
+            "--udp-load" => {
+                udp_load = Some(val());
+            }
             "-h" | "--help" => {
                 println!(
                     "Usage: cargo run --release --example perf_test -- [--duration 5s] [--concurrency 100] [--filter <substr>] [--axle-bin <path>] [--cluster-mode off|exact|batched] [--redis-url <url>] [--high-routes 250]"
@@ -133,6 +146,8 @@ fn parse_args() -> BenchArgs {
         cluster_mode,
         redis_url,
         high_route_hosts: high_route_hosts.max(1),
+        h3_load,
+        udp_load,
     }
 }
 
@@ -1072,6 +1087,7 @@ fn write_main_config(
     primary_up: u16,
     secondary_up: u16,
     ws_up_port: u16,
+    static_root: &Path,
     cluster_mode: &str,
     redis_url: &str,
 ) {
@@ -1266,11 +1282,28 @@ endpoints:
     output_encoding: "no-op"
     backends:
       - hosts: ["http://127.0.0.1:{ws_up_port}"]
+
+  - path: "/bench/static"
+    path_type: "prefix"
+    method: "GET"
+    compression:
+      enabled: true
+      min_bytes: 256
+      gzip: true
+      brotli: true
+    static_files:
+      root: "{}"
+      index: "index.html"
+      spa_fallback: "index.html"
+      cache_control: "no-cache"
+      immutable_cache_control: "public, max-age=31536000, immutable"
+      immutable_prefixes: ["/assets/"]
 "#,
         exact_cert.display(),
         exact_key.display(),
         wild_cert.display(),
         wild_key.display(),
+        static_root.display(),
     );
 
     if cluster_mode != "off" {
@@ -1832,9 +1865,175 @@ async fn spawn_mock_pangolin_api(
     (addr, swaps)
 }
 
+async fn run_h3_load_json(args: &BenchArgs, addr_str: &str, sni: &str, path: &str) {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let addr: SocketAddr = addr_str.parse().expect("valid socket addr for --h3-load");
+    // Create multiple independent client QUIC endpoints (distinct UDP source ports) so Linux
+    // SO_REUSEPORT 4-tuple hashing distributes HTTP/3 flows evenly across all server workers.
+    let num_eps = args.concurrency.clamp(1, 16);
+    let h3_eps: Vec<quinn::Endpoint> = (0..num_eps).map(|_| build_h3_client_endpoint()).collect();
+    let spec = BenchSpec {
+        label: "h3-load".into(),
+        expected_status: 200,
+        addr,
+        proto: BenchProto::Http3 {
+            sni: sni.to_string(),
+        },
+        method: Method::GET,
+        path: path.to_string(),
+        authority: sni.to_string(),
+        headers: Vec::new(),
+        body: Bytes::new(),
+        unique_query_key: false,
+    };
+
+    let start = Instant::now();
+    let deadline = start + args.duration;
+    let mut handles = Vec::with_capacity(args.concurrency);
+    for wid in 0..args.concurrency {
+        let s = spec.clone();
+        let ep = h3_eps[wid % num_eps].clone();
+        handles.push(tokio::spawn(async move {
+            run_h3_worker(s, ep, wid as u64, deadline).await
+        }));
+    }
+
+    let mut total = 0u64;
+    let mut ok = 0u64;
+    let mut all_lats: Vec<u64> = Vec::new();
+    for h in handles {
+        let st = h.await.unwrap();
+        total += st.total;
+        ok += st.ok;
+        all_lats.extend_from_slice(&st.latencies_ns);
+    }
+    let elapsed = start.elapsed().as_secs_f64().max(0.001);
+    let rps = total as f64 / elapsed;
+    let (p50_s, p99_s) = if all_lats.is_empty() {
+        (0.0, 0.0)
+    } else {
+        all_lats.sort_unstable();
+        let pct = |p: f64| -> f64 {
+            let idx = ((all_lats.len() as f64 * p) as usize).min(all_lats.len() - 1);
+            all_lats[idx] as f64 / 1e9
+        };
+        (pct(0.50), pct(0.99))
+    };
+    let errors = total.saturating_sub(ok);
+    let mut dist = serde_json::Map::new();
+    dist.insert("200".into(), serde_json::json!(ok));
+    if errors > 0 {
+        dist.insert("0".into(), serde_json::json!(errors));
+    }
+    let out = serde_json::json!({
+        "summary": { "requestsPerSec": rps },
+        "latencyPercentiles": { "p50": p50_s, "p99": p99_s },
+        "statusCodeDistribution": dist,
+    });
+    println!("{out}");
+}
+
+async fn run_udp_load_json(args: &BenchArgs, addr_str: &str) {
+    let addr: SocketAddr = addr_str.parse().expect("valid socket addr for --udp-load");
+    let start = Instant::now();
+    let deadline = start + args.duration;
+    let mut handles = Vec::with_capacity(args.concurrency);
+    for wid in 0..args.concurrency {
+        handles.push(tokio::spawn(async move {
+            let mut st = WorkerStats::default();
+            let Ok(sock) = tokio::net::UdpSocket::bind("127.0.0.1:0").await else {
+                return st;
+            };
+            if sock.connect(addr).await.is_err() {
+                return st;
+            }
+            let mut payload = [0u8; 64];
+            payload[..8].copy_from_slice(&(wid as u64).to_le_bytes());
+            let mut rbuf = [0u8; 128];
+            let mut seq = 0u64;
+            while Instant::now() < deadline {
+                seq += 1;
+                payload[8..16].copy_from_slice(&seq.to_le_bytes());
+                let t0 = Instant::now();
+                st.total += 1;
+                if sock.send(&payload).await.is_ok() {
+                    let pkt_deadline = Instant::now() + Duration::from_millis(250);
+                    loop {
+                        let rem = pkt_deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        match tokio::time::timeout(rem, sock.recv(&mut rbuf)).await {
+                            Ok(Ok(n)) if n == payload.len() && rbuf[..8] == payload[..8] => {
+                                let resp_seq = u64::from_le_bytes(rbuf[8..16].try_into().unwrap());
+                                if resp_seq == seq {
+                                    st.ok += 1;
+                                    if st.latencies_ns.len() < 4_000 {
+                                        st.latencies_ns.push(t0.elapsed().as_nanos() as u64);
+                                    }
+                                    break;
+                                }
+                                // Stale delayed reply from an earlier timed-out packet: drain and keep waiting.
+                                if resp_seq < seq {
+                                    continue;
+                                }
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+            }
+            st
+        }));
+    }
+
+    let mut total = 0u64;
+    let mut ok = 0u64;
+    let mut all_lats: Vec<u64> = Vec::new();
+    for h in handles {
+        let st = h.await.unwrap();
+        total += st.total;
+        ok += st.ok;
+        all_lats.extend_from_slice(&st.latencies_ns);
+    }
+    let elapsed = start.elapsed().as_secs_f64().max(0.001);
+    let rps = total as f64 / elapsed;
+    let (p50_s, p99_s) = if all_lats.is_empty() {
+        (0.0, 0.0)
+    } else {
+        all_lats.sort_unstable();
+        let pct = |p: f64| -> f64 {
+            let idx = ((all_lats.len() as f64 * p) as usize).min(all_lats.len() - 1);
+            all_lats[idx] as f64 / 1e9
+        };
+        (pct(0.50), pct(0.99))
+    };
+    let errors = total.saturating_sub(ok);
+    let mut dist = serde_json::Map::new();
+    dist.insert("200".into(), serde_json::json!(ok));
+    if errors > 0 {
+        dist.insert("0".into(), serde_json::json!(errors));
+    }
+    let out = serde_json::json!({
+        "summary": { "requestsPerSec": rps },
+        "latencyPercentiles": { "p50": p50_s, "p99": p99_s },
+        "statusCodeDistribution": dist,
+    });
+    println!("{out}");
+}
+
 #[tokio::main]
 async fn main() {
     let args = parse_args();
+    if let Some((ref addr, ref sni, ref path)) = args.h3_load {
+        run_h3_load_json(&args, addr, sni, path).await;
+        return;
+    }
+    if let Some(ref addr) = args.udp_load {
+        run_udp_load_json(&args, addr).await;
+        return;
+    }
     let root_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
 
     // Build release binaries unless AXLE_BIN was supplied.
@@ -1907,6 +2106,17 @@ async fn main() {
     let ws_up_addr = spawn_ws_echo_server(ws_stop_rx).await;
     let ws_up_port = ws_up_addr.port();
 
+    let static_root = tmp_dir.join("www");
+    let static_assets = static_root.join("assets");
+    std::fs::create_dir_all(&static_assets).expect("mkdir static assets");
+    std::fs::write(
+        static_root.join("index.html"),
+        "<!doctype html><html><head><title>Axle SPA</title></head><body><div id=\"root\"></div><script type=\"module\" src=\"/assets/app.js\"></script></body></html>",
+    )
+    .expect("write index.html");
+    let js_bundle = "export function renderApp(state){return state.items.map((x,i)=>`<li data-i=\"${i}\">${x.name}:${x.value}</li>`).join('');}\n".repeat(32);
+    std::fs::write(static_assets.join("app.js"), &js_bundle).expect("write app.js");
+
     let bench_cfg = tmp_dir.join("axle-bench.yaml");
     write_main_config(
         &bench_cfg,
@@ -1919,6 +2129,7 @@ async fn main() {
         up1_port,
         up2_port,
         ws_up_port,
+        &static_root,
         &args.cluster_mode,
         &args.redis_url,
     );
@@ -2169,6 +2380,7 @@ async fn main() {
             let ek = exact_key.clone();
             let wc = wild_cert.clone();
             let wk = wild_key.clone();
+            let sr = static_root.clone();
             let cm = args.cluster_mode.clone();
             let ru = args.redis_url.clone();
             let hup_task = tokio::spawn(async move {
@@ -2181,7 +2393,7 @@ async fn main() {
                             let tmp_cfg = cfg_p.with_extension("yaml.tmp");
                             let (p1, p2) = if flip { (up1_port, up2_port) } else { (up2_port, up1_port) };
                             flip = !flip;
-                            write_main_config(&tmp_cfg, tls_port, gw_port, &ec, &ek, &wc, &wk, p1, p2, ws_up_port, &cm, &ru);
+                            write_main_config(&tmp_cfg, tls_port, gw_port, &ec, &ek, &wc, &wk, p1, p2, ws_up_port, &sr, &cm, &ru);
                             let _ = std::fs::rename(&tmp_cfg, &cfg_p);
                             let _ = Command::new("kill")
                                 .args(["-HUP", &axle_pid.to_string()])
@@ -2624,6 +2836,58 @@ async fn main() {
     )
     .await;
     let _ = ws_stop_tx.send(true);
+
+    // 29. Static File / SPA (~4KB JS, in-memory cache + memoized gzip)
+    let static_etag = {
+        let stream = TcpStream::connect(gw_addr).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/bench/static/assets/app.js")
+            .header(HOST, "127.0.0.1")
+            .header("accept-encoding", "gzip")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        let et = resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("\"0\"")
+            .to_string();
+        let _ = resp.into_body().collect().await;
+        et
+    };
+    run_bench(
+        &args,
+        BenchSpec::h1(
+            "29. Static SPA (~4KB JS, gzip)",
+            200,
+            gw_addr,
+            "/bench/static/assets/app.js",
+        )
+        .header("accept-encoding", "gzip"),
+    )
+    .await;
+
+    // 30. Static File Conditional 304 Not Modified (If-None-Match fast path)
+    run_bench(
+        &args,
+        BenchSpec::h1(
+            "30. Static SPA Conditional (304)",
+            304,
+            gw_addr,
+            "/bench/static/assets/app.js",
+        )
+        .header("accept-encoding", "gzip")
+        .header("if-none-match", &static_etag),
+    )
+    .await;
 
     println!("==================================================================================================");
     println!("==> Main Gateway RSS: {main_rss_mib:.2} MiB");

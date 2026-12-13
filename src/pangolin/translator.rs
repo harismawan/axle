@@ -1226,6 +1226,7 @@ pub fn translate_pangolin_configs_with_cache(
         remove_response_headers: Vec::new(),
         default_backend: None,
         endpoints,
+        l4: Default::default(),
     };
 
     let compiled_crowdsecs = reg.export_crowdsec_cache();

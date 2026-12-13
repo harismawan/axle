@@ -137,10 +137,23 @@ axle_bin, mock_bin, tmpdir, pgo_dir, dur_s = (
     float(sys.argv[5]),
 )
 
+_USED_PORTS = set()
+
 def free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    for _ in range(256):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as st:
+            st.bind(("127.0.0.1", 0))
+            port = st.getsockname()[1]
+        if port in _USED_PORTS:
+            continue
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as su:
+                su.bind(("127.0.0.1", port))
+        except OSError:
+            continue
+        _USED_PORTS.add(port)
+        return port
+    raise RuntimeError("failed to allocate free TCP+UDP port")
 
 def b64u(b: bytes) -> str:
     return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
@@ -153,8 +166,11 @@ jwt_token = f"{h}.{p}.{sig}"
 
 up1 = free_port()
 up2 = free_port()
+up_udp = free_port()
 hp = free_port()
 tp = free_port()
+l4_tcp_p = free_port()
+l4_udp_p = free_port()
 hr_port = free_port()
 
 has_tls = shutil.which("openssl") is not None
@@ -171,6 +187,13 @@ if has_tls:
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
+
+static_dir = os.path.join(tmpdir, "www")
+os.makedirs(os.path.join(static_dir, "assets"), exist_ok=True)
+with open(os.path.join(static_dir, "index.html"), "w") as f:
+    f.write("<!doctype html><html><body><h1>Axle PGO SPA</h1></body></html>")
+with open(os.path.join(static_dir, "assets", "app.js"), "w") as f:
+    f.write("export const render = (x) => `<div>${x}</div>`;\n" * 80)
 
 cfg_path = os.path.join(tmpdir, "axle-pgo.yaml")
 tls_block = f"""  listen: "127.0.0.1:{tp}"
@@ -293,6 +316,29 @@ endpoints:
       - hosts: ["http://127.0.0.1:{up2}"]
         strip_prefix: "/gw/items"
         add_prefix: "/ping"
+  - path: "/bench/static"
+    path_type: "prefix"
+    method: "GET"
+    compression:
+      enabled: true
+      min_bytes: 256
+      gzip: true
+      brotli: false
+    static_files:
+      root: "{static_dir}"
+      index: "index.html"
+      spa_fallback: "index.html"
+      cache_control: "no-cache"
+      immutable_cache_control: "public, max-age=31536000, immutable"
+      immutable_prefixes: ["/assets/"]
+
+l4:
+  tcp:
+    - listen: "127.0.0.1:{l4_tcp_p}"
+      backends: ["127.0.0.1:{up1}"]
+  udp:
+    - listen: "127.0.0.1:{l4_udp_p}"
+      backends: ["127.0.0.1:{up_udp}"]
 """)
 
 hr_cfg = os.path.join(tmpdir, "axle-hr.yaml")
@@ -380,7 +426,7 @@ def drive_http(port: int, path: str, headers: dict, tls: bool = False):
 env = os.environ.copy()
 env["LLVM_PROFILE_FILE"] = os.path.join(pgo_dir, "axle-%p-%m.profraw")
 
-up1_p = subprocess.Popen([mock_bin, f"127.0.0.1:{up1}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+up1_p = subprocess.Popen([mock_bin, f"127.0.0.1:{up1}", "--udp-echo", f"127.0.0.1:{up_udp}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 up2_p = subprocess.Popen([mock_bin, f"127.0.0.1:{up2}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 axle_p = None
 hr_p = None
@@ -400,12 +446,40 @@ try:
         ("/bench/jwt", {"Authorization": f"Bearer {jwt_token}"}, False),
         ("/gw/old/docs?p=1", {"Host": "api.example.com"}, False),
         ("/gw/items", {"Host": "api.example.com", "X-Env": "canary"}, False),
+        ("/bench/static/assets/app.js", {}, False),
+        ("/bench/static/assets/app.js", {"Accept-Encoding": "gzip"}, False),
+        ("/bench/static/dashboard", {}, False),
     ]
     if has_tls:
         scenarios.append(("/bench/noop", {"Host": "app.example.com"}, True))
 
     for path, hdrs, use_tls in scenarios:
         drive_http(tp if use_tls else hp, path, hdrs, tls=use_tls)
+
+    # Train L4 TCP & L4 UDP SO_REUSEPORT hot paths
+    drive_http(l4_tcp_p, "/ping", {}, tls=False)
+
+    def drive_udp(port: int):
+        end = time.monotonic() + dur_s
+        payload = b"axle-pgo-udp-ping-payload-64-bytes-0123456789abcdef0123456789ab"
+        def udp_worker():
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.settimeout(0.25)
+            s.connect(("127.0.0.1", port))
+            try:
+                while time.monotonic() < end:
+                    try:
+                        s.send(payload)
+                        s.recv(128)
+                    except Exception:
+                        pass
+            finally:
+                s.close()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            for f in [pool.submit(udp_worker) for _ in range(8)]:
+                f.result()
+
+    drive_udp(l4_udp_p)
 
     axle_p.terminate()
     axle_p.wait(timeout=10)

@@ -75,6 +75,9 @@ opentelemetry_sdk = { version = "0.33", default-features = false, features = ["t
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "grpc-tonic", "tls-aws-lc", "tls-webpki-roots", "http-proto"] }
 opentelemetry-http = { version = "0.33", default-features = false }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["testing"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "gzip", "brotli", "rustls-no-provider"] }

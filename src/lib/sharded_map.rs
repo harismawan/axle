@@ -222,8 +222,27 @@ where
     /// Retain only entries matching `f`, locking one shard at a time.
     ///
     /// **Reentrancy:** Must not re-enter this `ShardedMap` from inside `f`.
-    pub fn retain(&self, mut f: impl FnMut(&K, &mut V) -> bool) {
-        for shard in &self.shards {
+    pub fn retain(&self, f: impl FnMut(&K, &mut V) -> bool) {
+        self.retain_from(0, f, || false);
+    }
+
+    /// Retain entries starting from `start_shard % NUM_SHARDS` and wrapping around, stopping
+    /// early between shards once `should_stop()` returns `true`.
+    ///
+    /// **Reentrancy:** Must not re-enter this `ShardedMap` from inside `f` or `should_stop`.
+    pub fn retain_from(
+        &self,
+        start_shard: usize,
+        mut f: impl FnMut(&K, &mut V) -> bool,
+        mut should_stop: impl FnMut() -> bool,
+    ) {
+        let n = self.shards.len();
+        let start = start_shard % n;
+        for offset in 0..n {
+            if should_stop() {
+                break;
+            }
+            let shard = &self.shards[(start + offset) % n];
             let guard = shard.0.write();
             let before = guard.len();
             let mut sync = LenSyncGuard {

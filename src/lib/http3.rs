@@ -15,6 +15,7 @@ use http::header::{HeaderName, CONTENT_LENGTH};
 use http::{Method, Response};
 use http_body_util::BodyExt;
 use hyper::body::Frame;
+use parking_lot::Mutex;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -25,32 +26,79 @@ use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::JoinSet;
 use tracing::{debug, warn};
 
+/// Shared QUIC `ServerConfig` cache across all thread-per-core `SO_REUSEPORT` workers so every
+/// worker starts with — and rotates to — the exact same `quinn::ServerConfig` (and QUIC
+/// `token_key`), preventing `NEW_TOKEN` decryption mismatches across workers or after TLS reload.
+pub type SharedQuicServerConfig =
+    Arc<Mutex<Option<(Arc<rustls::ServerConfig>, Arc<quinn::ServerConfig>)>>>;
+
+/// Build the initial `(rustls, quinn)` `ServerConfig` pair from `tls_holder` and wrap it in a
+/// `SharedQuicServerConfig` shared across all `SO_REUSEPORT` HTTP/3 workers.
+pub fn build_initial_http3_config(
+    tls_holder: &TlsAcceptorHolder,
+    transport_settings: QuicTransportSettings,
+) -> io::Result<(Arc<quinn::ServerConfig>, SharedQuicServerConfig)> {
+    let guard = tls_holder.load();
+    let acceptor = guard.as_ref().as_ref().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "HTTP/3 requires TLS to be enabled on the listener",
+        )
+    })?;
+    let rustls_cfg = Arc::clone(acceptor.config());
+    let quic_cfg = build_quinn_server_config_from_rustls(&rustls_cfg, transport_settings)?;
+    let shared = Arc::new(Mutex::new(Some((rustls_cfg, Arc::clone(&quic_cfg)))));
+    Ok((quic_cfg, shared))
+}
+
+/// Bind a `quinn::Endpoint` onto a pre-created non-blocking `std::net::UdpSocket` (e.g. a
+/// per-worker `SO_REUSEPORT` socket) attached to the current Tokio runtime.
+pub fn bind_http3_endpoint_from_socket(
+    socket: std::net::UdpSocket,
+    initial_cfg: &quinn::ServerConfig,
+) -> io::Result<quinn::Endpoint> {
+    quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(initial_cfg.clone()),
+        socket,
+        Arc::new(quinn::TokioRuntime),
+    )
+}
+
+/// Bind a Linux `SO_REUSEPORT` UDP socket for thread-per-core HTTP/3 scaling.
+#[cfg(target_os = "linux")]
+pub fn bind_reuseport_udp_socket(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let domain = Domain::for_address(addr);
+    let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_reuse_address(true)?;
+    sock.set_reuse_port(true)?;
+    let _ = sock.set_recv_buffer_size(2 * 1024 * 1024);
+    let _ = sock.set_send_buffer_size(2 * 1024 * 1024);
+    sock.set_nonblocking(true)?;
+    sock.bind(&addr.into())?;
+    Ok(sock.into())
+}
+
 /// Bind the UDP QUIC endpoint on `addr` using the initial TLS config from `tls_holder`.
 pub fn bind_http3_endpoint(
     addr: SocketAddr,
     tls_holder: &TlsAcceptorHolder,
     transport_settings: QuicTransportSettings,
-) -> io::Result<quinn::Endpoint> {
-    let initial_cfg = {
-        let guard = tls_holder.load();
-        let acceptor = guard.as_ref().as_ref().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "HTTP/3 requires TLS to be enabled on the listener",
-            )
-        })?;
-        build_quinn_server_config_from_rustls(acceptor.config(), transport_settings)?
-    };
-    quinn::Endpoint::server((*initial_cfg).clone(), addr)
+) -> io::Result<(quinn::Endpoint, SharedQuicServerConfig)> {
+    let (initial_cfg, shared) = build_initial_http3_config(tls_holder, transport_settings)?;
+    let ep = quinn::Endpoint::server((*initial_cfg).clone(), addr)?;
+    Ok((ep, shared))
 }
 
-#[inline]
-fn is_h3_forbidden_response_header(name: &HeaderName) -> bool {
-    matches!(
-        name.as_str(),
-        "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" | "te"
-    )
-}
+const H3_FORBIDDEN_RESPONSE_HEADERS: [HeaderName; 6] = [
+    http::header::CONNECTION,
+    http::header::TRANSFER_ENCODING,
+    http::header::UPGRADE,
+    http::header::TE,
+    HeaderName::from_static("keep-alive"),
+    HeaderName::from_static("proxy-connection"),
+];
 
 #[inline]
 fn request_may_have_body(parts: &http::request::Parts) -> bool {
@@ -77,6 +125,7 @@ fn request_may_have_body(parts: &http::request::Parts) -> bool {
 ///   `shutdown_timeout`, and only then closes the QUIC endpoint.
 pub async fn serve_http3_listener(
     endpoint: quinn::Endpoint,
+    shared_quic: SharedQuicServerConfig,
     state_holder: Arc<ArcSwap<GatewayState>>,
     tls_holder: TlsAcceptorHolder,
     serve_ops: bool,
@@ -84,9 +133,11 @@ pub async fn serve_http3_listener(
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
     let (conn_stop_tx, _) = watch::channel(false);
-    // Keep a strong Arc<rustls::ServerConfig> in the cache so pointer reuse after deallocation
-    // is impossible; `Arc::ptr_eq` is sound only while the original allocation remains alive.
-    let mut cached_quic: Option<(Arc<rustls::ServerConfig>, Arc<quinn::ServerConfig>)> = None;
+    // Pre-seed per-worker local cache from `shared_quic` so the very first connection reuses the
+    // exact `quinn::ServerConfig` (and `token_key`) bound on `endpoint`. Keeping a strong
+    // `Arc<rustls::ServerConfig>` also guarantees `Arc::ptr_eq` cannot hit address reuse.
+    let mut cached_quic: Option<(Arc<rustls::ServerConfig>, Arc<quinn::ServerConfig>)> =
+        shared_quic.lock().clone();
 
     let handshake_budget = (conn_semaphore.available_permits() / 4).clamp(16, 1024);
     let handshake_sem = Arc::new(Semaphore::new(handshake_budget));
@@ -137,6 +188,9 @@ pub async fn serve_http3_listener(
                 drop(state_snap);
 
                 // Resolve (or lazily refresh) the QUIC ServerConfig from the current TlsAcceptor.
+                // On TLS rotation, coordinate through `shared_quic` so every SO_REUSEPORT worker
+                // adopts the exact same `quinn::ServerConfig` (same `token_key`) and syncs its
+                // endpoint's server config for Retry/NEW_TOKEN decryption.
                 let quic_cfg = {
                     let guard = tls_holder.load();
                     let Some(acceptor) = guard.as_ref().as_ref() else {
@@ -148,17 +202,49 @@ pub async fn serve_http3_listener(
                         Some((cached_tls, cfg)) if Arc::ptr_eq(cached_tls, rustls_cfg) => {
                             Arc::clone(cfg)
                         }
-                        _ => match build_quinn_server_config_from_rustls(rustls_cfg, transport_settings) {
-                            Ok(new_cfg) => {
-                                cached_quic = Some((Arc::clone(rustls_cfg), Arc::clone(&new_cfg)));
-                                new_cfg
+                        _ => {
+                            let rotated = {
+                                let mut shared = shared_quic.lock();
+                                if let Some((s_tls, s_cfg)) = shared.as_ref() {
+                                    if Arc::ptr_eq(s_tls, rustls_cfg) {
+                                        Ok(Arc::clone(s_cfg))
+                                    } else {
+                                        build_quinn_server_config_from_rustls(
+                                            rustls_cfg,
+                                            transport_settings,
+                                        )
+                                        .inspect(|new_cfg| {
+                                            *shared = Some((
+                                                Arc::clone(rustls_cfg),
+                                                Arc::clone(new_cfg),
+                                            ));
+                                        })
+                                    }
+                                } else {
+                                    build_quinn_server_config_from_rustls(
+                                        rustls_cfg,
+                                        transport_settings,
+                                    )
+                                    .inspect(|new_cfg| {
+                                        *shared =
+                                            Some((Arc::clone(rustls_cfg), Arc::clone(new_cfg)));
+                                    })
+                                }
+                            };
+                            match rotated {
+                                Ok(new_cfg) => {
+                                    endpoint.set_server_config(Some((*new_cfg).clone()));
+                                    cached_quic =
+                                        Some((Arc::clone(rustls_cfg), Arc::clone(&new_cfg)));
+                                    new_cfg
+                                }
+                                Err(e) => {
+                                    warn!(error = %e, "failed to rebuild QUIC TLS config after cert rotation");
+                                    incoming.refuse();
+                                    continue;
+                                }
                             }
-                            Err(e) => {
-                                warn!(error = %e, "failed to rebuild QUIC TLS config after cert rotation");
-                                incoming.refuse();
-                                continue;
-                            }
-                        },
+                        }
                     }
                 };
 
@@ -290,19 +376,19 @@ async fn serve_h3_connection(
         let _ = h3_conn.shutdown(0).await;
     }
 
+    let mut last_activity = tokio::time::Instant::now();
     let idle_sleep = tokio::time::sleep(idle_timeout);
     tokio::pin!(idle_sleep);
 
     loop {
-        // Reap finished stream tasks; reset idle timer if the last active stream just finished.
+        // Reap finished stream tasks; record activity without resetting the Tokio timer wheel on
+        // every stream (the idle timer is lazily re-armed only when it actually fires).
         let mut reaped = false;
         while stream_tasks.try_join_next().is_some() {
             reaped = true;
         }
-        if reaped && active_streams.load(Ordering::Acquire) == 0 {
-            idle_sleep
-                .as_mut()
-                .reset(tokio::time::Instant::now() + idle_timeout);
+        if reaped {
+            last_activity = tokio::time::Instant::now();
         }
 
         if shutting_down {
@@ -348,23 +434,29 @@ async fn serve_h3_connection(
                 while stream_tasks.try_join_next().is_some() {
                     reaped = true;
                 }
-                if !reaped && active_streams.load(Ordering::Acquire) == 0 && stream_tasks.is_empty() {
-                    debug!(peer = %peer_addr, "HTTP/3 connection idle timeout reached; closing");
-                    let _ = h3_conn.shutdown(0).await;
-                    break;
+                let now = tokio::time::Instant::now();
+                if reaped {
+                    last_activity = now;
                 }
-                // A stream just completed or streams are still active; re-arm the idle timer.
-                idle_sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+                if active_streams.load(Ordering::Acquire) == 0 && stream_tasks.is_empty() {
+                    let deadline = last_activity + idle_timeout;
+                    if now >= deadline {
+                        debug!(peer = %peer_addr, "HTTP/3 connection idle timeout reached; closing");
+                        let _ = h3_conn.shutdown(0).await;
+                        break;
+                    }
+                    idle_sleep.as_mut().reset(deadline);
+                } else {
+                    idle_sleep.as_mut().reset(now + idle_timeout);
+                }
             }
             Some(_) = stream_tasks.join_next(), if !stream_tasks.is_empty() => {
-                if active_streams.load(Ordering::Acquire) == 0 {
-                    idle_sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
-                }
+                last_activity = tokio::time::Instant::now();
             }
             accept_res = h3_conn.accept() => {
                 match accept_res {
                     Ok(Some(resolver)) => {
-                        idle_sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+                        last_activity = tokio::time::Instant::now();
                         spawn_h3_stream(
                             &mut stream_tasks,
                             resolver,
@@ -515,20 +607,42 @@ async fn handle_h3_stream(
     )
     .await;
 
-    let (resp_parts, mut resp_body) = resp.into_parts();
-    let mut head_builder = Response::builder().status(resp_parts.status);
-    for (name, val) in &resp_parts.headers {
-        if !is_h3_forbidden_response_header(name) {
-            head_builder = head_builder.header(name, val);
-        }
+    // Strip forbidden HTTP/1.1 hop-by-hop headers in-place to avoid allocating/cloning a HeaderMap.
+    let (mut resp_parts, mut resp_body) = resp.into_parts();
+    for forbidden in &H3_FORBIDDEN_RESPONSE_HEADERS {
+        resp_parts.headers.remove(forbidden);
     }
-    let head = match head_builder.body(()) {
-        Ok(r) => r,
-        Err(e) => {
-            debug!(peer = %peer_addr, error = %e, "failed to build HTTP/3 response head");
-            return;
-        }
-    };
+    let head = Response::from_parts(resp_parts, ());
+
+    // Fast path for buffered `Full` bodies and `HEAD` responses: coalesce `send_response`,
+    // `send_data`, and `finish` under a single write timeout timer.
+    if is_head {
+        let _ = tokio::time::timeout(write_timeout, async {
+            if send_stream.send_response(head).await.is_ok() {
+                let _ = send_stream.finish().await;
+            }
+        })
+        .await;
+        return;
+    }
+    if let crate::proxy::l7::ProxyBody::Full(full) = resp_body {
+        let data = full
+            .collect()
+            .await
+            .map(http_body_util::Collected::to_bytes)
+            .unwrap_or_default();
+        let _ = tokio::time::timeout(write_timeout, async {
+            if send_stream.send_response(head).await.is_err() {
+                return;
+            }
+            if !data.is_empty() && send_stream.send_data(data).await.is_err() {
+                return;
+            }
+            let _ = send_stream.finish().await;
+        })
+        .await;
+        return;
+    }
 
     match tokio::time::timeout(write_timeout, send_stream.send_response(head)).await {
         Ok(Ok(())) => {}
@@ -542,53 +656,50 @@ async fn handle_h3_stream(
         }
     }
 
-    if !is_head {
-        while let Some(frame_res) = resp_body.frame().await {
-            match frame_res {
-                Ok(frame) => match frame.into_data() {
-                    Ok(data) => {
-                        if !data.is_empty() {
-                            match tokio::time::timeout(write_timeout, send_stream.send_data(data))
-                                .await
-                            {
-                                Ok(Ok(())) => {}
-                                Ok(Err(e)) => {
-                                    debug!(peer = %peer_addr, error = %e, "HTTP/3 send_data failed");
-                                    return;
-                                }
-                                Err(_) => {
-                                    debug!(peer = %peer_addr, "HTTP/3 send_data timed out");
-                                    return;
-                                }
+    while let Some(frame_res) = resp_body.frame().await {
+        match frame_res {
+            Ok(frame) => match frame.into_data() {
+                Ok(data) => {
+                    if !data.is_empty() {
+                        match tokio::time::timeout(write_timeout, send_stream.send_data(data)).await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => {
+                                debug!(peer = %peer_addr, error = %e, "HTTP/3 send_data failed");
+                                return;
+                            }
+                            Err(_) => {
+                                debug!(peer = %peer_addr, "HTTP/3 send_data timed out");
+                                return;
                             }
                         }
                     }
-                    Err(frame) => {
-                        if let Ok(trailers) = frame.into_trailers() {
-                            match tokio::time::timeout(
-                                write_timeout,
-                                send_stream.send_trailers(trailers),
-                            )
-                            .await
-                            {
-                                Ok(Ok(())) => {}
-                                Ok(Err(e)) => {
-                                    debug!(peer = %peer_addr, error = %e, "HTTP/3 send_trailers failed");
-                                    return;
-                                }
-                                Err(_) => {
-                                    debug!(peer = %peer_addr, "HTTP/3 send_trailers timed out");
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                },
-                Err(e) => {
-                    debug!(peer = %peer_addr, error = %e, "upstream body error while streaming HTTP/3 response");
-                    send_stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
-                    return;
                 }
+                Err(frame) => {
+                    if let Ok(trailers) = frame.into_trailers() {
+                        match tokio::time::timeout(
+                            write_timeout,
+                            send_stream.send_trailers(trailers),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => {
+                                debug!(peer = %peer_addr, error = %e, "HTTP/3 send_trailers failed");
+                                return;
+                            }
+                            Err(_) => {
+                                debug!(peer = %peer_addr, "HTTP/3 send_trailers timed out");
+                                return;
+                            }
+                        }
+                    }
+                }
+            },
+            Err(e) => {
+                debug!(peer = %peer_addr, error = %e, "upstream body error while streaming HTTP/3 response");
+                send_stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
+                return;
             }
         }
     }
