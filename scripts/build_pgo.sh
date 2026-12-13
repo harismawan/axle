@@ -108,7 +108,7 @@ MOCK_BIN="$BIN_DIR/examples/mock_upstream"
 
 GEN_FLAGS="-Cprofile-generate=$PGO_DIR"
 [[ -n "$EXTRA_RUSTFLAGS" ]] && GEN_FLAGS="$EXTRA_RUSTFLAGS $GEN_FLAGS"
-RUSTFLAGS="$GEN_FLAGS" cargo build "${CARGO_ARGS[@]}" "${FEATURE_ARGS[@]}" --bin axle
+RUSTFLAGS="$GEN_FLAGS" cargo build "${CARGO_ARGS[@]}" ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"} --bin axle
 AXLE_GEN="$TMP_DIR/axle-pgo-gen"
 cp "$BIN_DIR/axle" "$AXLE_GEN"
 chmod 0755 "$AXLE_GEN"
@@ -440,7 +440,7 @@ echo "==> [PGO 3/3] Rebuilding final release binary with merged profile ($(du -h
 
 USE_FLAGS="-Cprofile-use=$MERGED_PROFILE"
 [[ -n "$EXTRA_RUSTFLAGS" ]] && USE_FLAGS="$EXTRA_RUSTFLAGS $USE_FLAGS"
-RUSTFLAGS="$USE_FLAGS" cargo build "${CARGO_ARGS[@]}" "${FEATURE_ARGS[@]}" --bin axle
+RUSTFLAGS="$USE_FLAGS" cargo build "${CARGO_ARGS[@]}" ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"} --bin axle
 
 if [[ -n "$OUT_BIN" ]]; then
   mkdir -p "$(dirname "$OUT_BIN")"

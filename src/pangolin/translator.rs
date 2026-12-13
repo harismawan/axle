@@ -12,6 +12,7 @@ use crate::config::{
     ServerConfig,
 };
 use crate::middleware::badger::{BadgerConfig, CompiledBadger};
+use crate::middleware::crowdsec::CompiledCrowdSec;
 use crate::pangolin::regex::SimpleRegex;
 use crate::pangolin::rule::TraefikRule;
 use crate::pangolin::traefik_types::{
@@ -46,6 +47,8 @@ pub struct TranslatorOptions {
     pub server: ServerConfig,
     pub http_entrypoint: String,
     pub https_entrypoint: String,
+    pub web_middlewares: Vec<String>,
+    pub websecure_middlewares: Vec<String>,
     pub api_base_url: String,
     pub insecure_skip_verify: bool,
     pub trust_ips: Vec<String>,
@@ -53,13 +56,19 @@ pub struct TranslatorOptions {
     pub allow_raw_resources: bool,
 }
 
+/// Reusable CrowdSec instances keyed by `(provider_tag, middleware_name)` so unrelated
+/// Pangolin reloads preserve LAPI decision caches and consecutive-failure counters.
+pub type CrowdSecStateCache = HashMap<(String, String), Arc<CompiledCrowdSec>>;
+
 pub struct TranslatedPangolin {
     pub gateway_config: GatewayConfig,
     pub pangolin_extras: Vec<Option<CompiledPangolinEndpoint>>,
     pub route_specs: Vec<(String, TraefikRule, i64, Option<ListenerProtocol>)>,
     pub cert_orders: BTreeSet<DesiredCertOrder>,
     pub mtls_hosts: Vec<(String, Vec<String>, bool)>,
+    pub default_tls_options: crate::tls::TlsServerOptions,
     pub l4_state: L4DesiredState,
+    pub compiled_crowdsecs: CrowdSecStateCache,
 }
 
 /// Synthesize Pangolin's standard dashboard routes (`dynamic_config.yml` equivalent) when the
@@ -85,6 +94,8 @@ pub fn synthesize_dashboard_config(
                     disable_forward_auth: true,
                     ..Default::default()
                 }),
+                crowdsec: None,
+                extra: HashMap::new(),
             }),
             ..Default::default()
         },
@@ -227,12 +238,21 @@ enum BadgerResolution {
     Failed(String),
 }
 
+enum CrowdSecResolution {
+    NotCrowdSec,
+    Disabled,
+    Compiled(Arc<CompiledCrowdSec>),
+    Failed(String),
+}
+
 struct ScopedRegistry<'a> {
     file: &'a TraefikDynamicConfig,
     http: &'a TraefikDynamicConfig,
     file_badgers: HashMap<String, Result<Arc<CompiledBadger>, String>>,
     http_badgers: HashMap<String, Result<Arc<CompiledBadger>, String>>,
     default_http_badger: Result<Arc<CompiledBadger>, String>,
+    file_crowdsecs: HashMap<String, Result<Option<Arc<CompiledCrowdSec>>, String>>,
+    http_crowdsecs: HashMap<String, Result<Option<Arc<CompiledCrowdSec>>, String>>,
 }
 
 impl<'a> ScopedRegistry<'a> {
@@ -240,6 +260,7 @@ impl<'a> ScopedRegistry<'a> {
         file: &'a TraefikDynamicConfig,
         http: &'a TraefikDynamicConfig,
         opts: &TranslatorOptions,
+        prev_crowdsecs: Option<&CrowdSecStateCache>,
     ) -> Self {
         let file_badgers = file
             .http
@@ -255,13 +276,40 @@ impl<'a> ScopedRegistry<'a> {
         if let Err(ref e) = default_http_badger {
             warn!(error = %e, "failed to compile default Badger middleware; Badger-protected routes will fail closed");
         }
+        let file_crowdsecs = file
+            .http
+            .as_ref()
+            .map(|h| precompile_crowdsecs(h, ProviderScope::File, prev_crowdsecs))
+            .unwrap_or_default();
+        let http_crowdsecs = http
+            .http
+            .as_ref()
+            .map(|h| precompile_crowdsecs(h, ProviderScope::Http, prev_crowdsecs))
+            .unwrap_or_default();
         Self {
             file,
             http,
             file_badgers,
             http_badgers,
             default_http_badger,
+            file_crowdsecs,
+            http_crowdsecs,
         }
+    }
+
+    fn export_crowdsec_cache(&self) -> CrowdSecStateCache {
+        let mut out = CrowdSecStateCache::new();
+        for (name, res) in &self.file_crowdsecs {
+            if let Ok(Some(cs)) = res {
+                out.insert(("file".to_string(), name.clone()), Arc::clone(cs));
+            }
+        }
+        for (name, res) in &self.http_crowdsecs {
+            if let Ok(Some(cs)) = res {
+                out.insert(("http".to_string(), name.clone()), Arc::clone(cs));
+            }
+        }
+        out
     }
 
     fn http_section(&self, scope: ProviderScope) -> Option<&'a TraefikHttpConfig> {
@@ -315,6 +363,52 @@ impl<'a> ScopedRegistry<'a> {
                 },
                 None => BadgerResolution::NotBadger,
             },
+        }
+    }
+
+    fn resolve_crowdsec(&self, raw_ref: &str, owner: ProviderScope) -> CrowdSecResolution {
+        let lookup = |scope: ProviderScope, name: &str| match scope {
+            ProviderScope::File => self.file_crowdsecs.get(name),
+            ProviderScope::Http => self.http_crowdsecs.get(name),
+        };
+        let to_res = |entry: &Result<Option<Arc<CompiledCrowdSec>>, String>| match entry {
+            Ok(Some(cs)) => CrowdSecResolution::Compiled(Arc::clone(cs)),
+            Ok(None) => CrowdSecResolution::Disabled,
+            Err(e) => CrowdSecResolution::Failed(e.clone()),
+        };
+        match split_provider_ref(raw_ref) {
+            ProviderRef::External(n, _) => {
+                if n.eq_ignore_ascii_case("crowdsec") {
+                    CrowdSecResolution::Failed(format!(
+                        "unresolved external CrowdSec middleware '{raw_ref}'"
+                    ))
+                } else {
+                    CrowdSecResolution::NotCrowdSec
+                }
+            }
+            ProviderRef::Scoped(n, target) => match lookup(target, n) {
+                Some(entry) => to_res(entry),
+                None if n.eq_ignore_ascii_case("crowdsec") => CrowdSecResolution::Failed(format!(
+                    "CrowdSec middleware '{raw_ref}' not defined in @{} provider",
+                    target.tag()
+                )),
+                None => CrowdSecResolution::NotCrowdSec,
+            },
+            ProviderRef::Unqualified(n) => {
+                if let Some(entry) = lookup(owner, n) {
+                    return to_res(entry);
+                }
+                if let Some(entry) = lookup(Self::other_scope(owner), n) {
+                    return to_res(entry);
+                }
+                if n.eq_ignore_ascii_case("crowdsec") {
+                    CrowdSecResolution::Failed(format!(
+                        "CrowdSec middleware '{raw_ref}' not defined in any provider"
+                    ))
+                } else {
+                    CrowdSecResolution::NotCrowdSec
+                }
+            }
         }
     }
 
@@ -442,21 +536,62 @@ impl<'a> ScopedRegistry<'a> {
         names: &[String],
         owner: ProviderScope,
         depth: usize,
-    ) -> Vec<(String, ProviderScope)> {
+    ) -> (Vec<(String, ProviderScope)>, bool) {
         if depth > 8 {
-            return Vec::new();
+            return (Vec::new(), true);
         }
         let mut out = Vec::with_capacity(names.len());
+        let mut broken_chain = false;
         for raw in names {
             if let Some((mw, mw_scope)) = self.resolve_middleware(raw, owner) {
                 if let Some(chain) = &mw.chain {
-                    out.extend(self.flatten_middlewares(&chain.middlewares, mw_scope, depth + 1));
+                    if chain.middlewares.is_empty() {
+                        broken_chain = true;
+                        continue;
+                    }
+                    let (sub, sub_broken) =
+                        self.flatten_middlewares(&chain.middlewares, mw_scope, depth + 1);
+                    if sub_broken {
+                        broken_chain = true;
+                    }
+                    out.extend(sub);
                     continue;
                 }
             }
             out.push((raw.clone(), owner));
         }
-        out
+        (out, broken_chain)
+    }
+
+    fn refers_to_same_middleware(
+        &self,
+        router_ref: &str,
+        router_scope: ProviderScope,
+        cli_ref: &str,
+    ) -> bool {
+        match (
+            self.resolve_middleware(router_ref, router_scope),
+            self.resolve_middleware(cli_ref, ProviderScope::File),
+        ) {
+            (Some((mw_r, _)), Some((mw_c, _))) => std::ptr::eq(mw_r, mw_c),
+            (None, None) => {
+                fn norm(raw: &str, owner: ProviderScope) -> Option<(&str, ProviderScope)> {
+                    match split_provider_ref(raw) {
+                        ProviderRef::Scoped(n, s) => Some((n, s)),
+                        ProviderRef::Unqualified(n) => Some((n, owner)),
+                        ProviderRef::External(_, _) => None,
+                    }
+                }
+                match (
+                    norm(router_ref, router_scope),
+                    norm(cli_ref, ProviderScope::File),
+                ) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => router_ref == cli_ref,
+                }
+            }
+            _ => false,
+        }
     }
 }
 
@@ -468,7 +603,18 @@ pub fn translate_pangolin_configs(
     http_cfg: &TraefikDynamicConfig,
     opts: &TranslatorOptions,
 ) -> TranslatedPangolin {
-    let reg = ScopedRegistry::new(file_cfg, http_cfg, opts);
+    translate_pangolin_configs_with_cache(file_cfg, http_cfg, opts, None)
+}
+
+/// Same as `translate_pangolin_configs`, carrying over unchanged `CompiledCrowdSec` instances
+/// from `prev_crowdsecs` so LAPI decision caches and failure counters survive unrelated reloads.
+pub fn translate_pangolin_configs_with_cache(
+    file_cfg: &TraefikDynamicConfig,
+    http_cfg: &TraefikDynamicConfig,
+    opts: &TranslatorOptions,
+    prev_crowdsecs: Option<&CrowdSecStateCache>,
+) -> TranslatedPangolin {
+    let reg = ScopedRegistry::new(file_cfg, http_cfg, opts, prev_crowdsecs);
 
     let mut endpoints = Vec::new();
     let mut pangolin_extras = Vec::new();
@@ -525,232 +671,527 @@ pub fn translate_pangolin_configs(
                 }
             }
 
-            let flat_mws = reg.flatten_middlewares(&router.middlewares, scope, 0);
+            // When a router serves BOTH HTTP and HTTPS (`listener_protocol == None`) and the two
+            // entrypoints carry different CLI middlewares (e.g. `redirect-to-https` on `web` vs
+            // `crowdsec` on `websecure`), OR any applicable middleware (router or CLI) uses
+            // `redirectScheme` or HSTS shorthand without `forceSTSHeader`, emit two separate
+            // listener-scoped endpoints so HTTP-only redirects never panic/loop on HTTPS and HSTS
+            // is emitted on HTTPS only.
+            let is_proto_sensitive = |m: &str, s: ProviderScope| {
+                reg.resolve_middleware(m, s).is_some_and(|(mw, _)| {
+                    mw.redirect_scheme.is_some()
+                        || mw.headers.as_ref().is_some_and(|h| {
+                            h.sts_seconds.is_some_and(|secs| secs > 0)
+                                && h.force_sts_header != Some(true)
+                        })
+                })
+            };
+            let split_dual = listener_protocol.is_none()
+                && (opts.web_middlewares != opts.websecure_middlewares
+                    || reg
+                        .flatten_middlewares(&router.middlewares, scope, 0)
+                        .0
+                        .iter()
+                        .any(|(m, s)| is_proto_sensitive(m, *s))
+                    || reg
+                        .flatten_middlewares(&opts.web_middlewares, ProviderScope::File, 0)
+                        .0
+                        .iter()
+                        .any(|(m, s)| is_proto_sensitive(m, *s))
+                    || reg
+                        .flatten_middlewares(&opts.websecure_middlewares, ProviderScope::File, 0)
+                        .0
+                        .iter()
+                        .any(|(m, s)| is_proto_sensitive(m, *s)));
+            let target_protocols: Vec<Option<ListenerProtocol>> = if split_dual {
+                vec![Some(ListenerProtocol::Http), Some(ListenerProtocol::Https)]
+            } else {
+                vec![listener_protocol]
+            };
 
-            let mut badger: Option<Arc<CompiledBadger>> = None;
-            let mut badger_failed = false;
-            let mut redirect_cfg: Option<RedirectConfig> = None;
-            let mut pass_tls_client_cert = false;
-            let mut req_headers: HashMap<String, String> = HashMap::new();
-            let mut remove_req_headers: Vec<String> = Vec::new();
-            let mut set_resp_headers: HashMap<String, String> = HashMap::new();
-            let mut remove_resp_headers: Vec<String> = Vec::new();
-            let mut path_ops: Vec<CompiledPathOp> = Vec::new();
-            let mut rate_limit: Option<RateLimitConfig> = None;
-
-            for (mw_ref, mw_owner) in &flat_mws {
-                match reg.resolve_badger(mw_ref, *mw_owner) {
-                    BadgerResolution::Compiled(cb) => {
-                        badger = Some(cb);
-                        continue;
+            for effective_proto in target_protocols {
+                // Track `(middleware_ref, owner_scope, is_injected_from_cli_entrypoint)`.
+                let mut flat_mws: Vec<(String, ProviderScope, bool)> = Vec::new();
+                let mut injected_mw_failed = false;
+                let ep_mws_for_router: Vec<&str> = {
+                    let mut list = Vec::new();
+                    let on_https = effective_proto.is_none()
+                        || effective_proto == Some(ListenerProtocol::Https);
+                    let on_http = effective_proto.is_none()
+                        || effective_proto == Some(ListenerProtocol::Http);
+                    if on_https {
+                        for mw in &opts.websecure_middlewares {
+                            if !list.contains(&mw.as_str()) {
+                                list.push(mw.as_str());
+                            }
+                        }
                     }
-                    BadgerResolution::Failed(err) => {
+                    if on_http {
+                        for mw in &opts.web_middlewares {
+                            if !list.contains(&mw.as_str()) {
+                                list.push(mw.as_str());
+                            }
+                        }
+                    }
+                    list
+                };
+                // Always evaluate CLI-injected middlewares with `is_injected = true` (even if the router
+                // also references the same name) and fail closed if a chain (or any nested sub-chain)
+                // is empty or cyclic.
+                for mw in &ep_mws_for_router {
+                    let single = vec![(*mw).to_string()];
+                    let (flattened, broken_chain) =
+                        reg.flatten_middlewares(&single, ProviderScope::File, 0);
+                    if flattened.is_empty() || broken_chain {
+                        warn!(
+                            router = %router_name,
+                            provider = scope.tag(),
+                            middleware = %mw,
+                            "CLI-injected entrypoint middleware chain is empty or cyclic; failing closed with 500"
+                        );
+                        injected_mw_failed = true;
+                    } else {
+                        for (m, s) in flattened {
+                            flat_mws.push((m, s, true));
+                        }
+                    }
+                }
+                let remaining_router_mws: Vec<String> = router
+                    .middlewares
+                    .iter()
+                    .filter(|r| {
+                        !ep_mws_for_router
+                            .iter()
+                            .any(|cli_mw| reg.refers_to_same_middleware(r, scope, cli_mw))
+                    })
+                    .cloned()
+                    .collect();
+                let (router_flattened, _) =
+                    reg.flatten_middlewares(&remaining_router_mws, scope, 0);
+                for (m, s) in router_flattened {
+                    flat_mws.push((m, s, false));
+                }
+
+                let mut crowdsecs: Vec<Arc<CompiledCrowdSec>> = Vec::new();
+                let mut crowdsec_failed = false;
+                let mut badger: Option<Arc<CompiledBadger>> = None;
+                let mut badger_failed = false;
+                let mut redirect_cfg: Option<RedirectConfig> = None;
+                let mut redirect_regexes: Vec<crate::config::compiled::CompiledRedirectRegex> =
+                    Vec::new();
+                let mut pass_tls_client_cert = false;
+                let mut req_headers: HashMap<String, String> = HashMap::new();
+                let mut remove_req_headers: Vec<String> = Vec::new();
+                let mut set_resp_headers: HashMap<String, String> = HashMap::new();
+                let mut remove_resp_headers: Vec<String> = Vec::new();
+                let mut path_ops: Vec<CompiledPathOp> = Vec::new();
+                let mut rate_limit: Option<RateLimitConfig> = None;
+
+                for (mw_ref, mw_owner, is_injected) in &flat_mws {
+                    match reg.resolve_crowdsec(mw_ref, *mw_owner) {
+                        CrowdSecResolution::Compiled(cs) => {
+                            if !crowdsecs.iter().any(|existing| Arc::ptr_eq(existing, &cs)) {
+                                crowdsecs.push(cs);
+                            }
+                            continue;
+                        }
+                        CrowdSecResolution::Disabled => {
+                            continue;
+                        }
+                        CrowdSecResolution::Failed(err) => {
+                            warn!(
+                                router = %router_name,
+                                provider = scope.tag(),
+                                middleware = %mw_ref,
+                                error = %err,
+                                "CrowdSec middleware failed to compile; failing closed with 500"
+                            );
+                            crowdsec_failed = true;
+                            continue;
+                        }
+                        CrowdSecResolution::NotCrowdSec => {}
+                    }
+
+                    match reg.resolve_badger(mw_ref, *mw_owner) {
+                        BadgerResolution::Compiled(cb) => {
+                            badger = Some(cb);
+                            continue;
+                        }
+                        BadgerResolution::Failed(err) => {
+                            warn!(
+                                router = %router_name,
+                                provider = scope.tag(),
+                                middleware = %mw_ref,
+                                error = %err,
+                                "Badger middleware failed to compile; failing closed with 500"
+                            );
+                            badger_failed = true;
+                            continue;
+                        }
+                        BadgerResolution::NotBadger => {}
+                    }
+
+                    let Some((mw, _)) = reg.resolve_middleware(mw_ref, *mw_owner) else {
+                        if *is_injected {
+                            warn!(
+                                router = %router_name,
+                                provider = scope.tag(),
+                                middleware = %mw_ref,
+                                "CLI-injected entrypoint middleware could not be resolved; failing closed with 500"
+                            );
+                            injected_mw_failed = true;
+                        }
+                        continue;
+                    };
+
+                    if let Some(plugin) = &mw.plugin {
+                        if !plugin.extra.is_empty() {
+                            let mut unknown_keys: Vec<&str> =
+                                plugin.extra.keys().map(String::as_str).collect();
+                            unknown_keys.sort_unstable();
+                            warn!(
+                                router = %router_name,
+                                provider = scope.tag(),
+                                middleware = %mw_ref,
+                                plugin_keys = ?unknown_keys,
+                                "middleware uses unrecognized Traefik plugin key(s) (expected 'badger' or 'crowdsec')"
+                            );
+                            if *is_injected {
+                                injected_mw_failed = true;
+                                continue;
+                            }
+                        }
+                    }
+
+                    let has_recognized_feature = mw.redirect_scheme.is_some()
+                        || mw.redirect_regex.is_some()
+                        || mw.headers.is_some()
+                        || mw.strip_prefix.is_some()
+                        || mw.add_prefix.is_some()
+                        || mw.replace_path_regex.is_some()
+                        || mw.pass_tls_client_cert.is_some()
+                        || mw.rate_limit.is_some();
+                    if *is_injected && !has_recognized_feature {
                         warn!(
                             router = %router_name,
                             provider = scope.tag(),
                             middleware = %mw_ref,
-                            error = %err,
-                            "Badger middleware failed to compile; failing closed with 500"
+                            "CLI-injected entrypoint middleware has no recognized Axle feature; failing closed with 500"
                         );
-                        badger_failed = true;
+                        injected_mw_failed = true;
                         continue;
                     }
-                    BadgerResolution::NotBadger => {}
+
+                    if let Some(rs) = &mw.redirect_scheme {
+                        let scheme = if rs.scheme.is_empty() {
+                            "https".to_string()
+                        } else {
+                            rs.scheme.clone()
+                        };
+                        let port = rs.port.as_deref().and_then(|p| p.parse::<u16>().ok());
+                        let is_noop_same_scheme_redirect = port.is_none()
+                            && ((effective_proto == Some(ListenerProtocol::Https)
+                                && scheme.eq_ignore_ascii_case("https"))
+                                || (effective_proto == Some(ListenerProtocol::Http)
+                                    && scheme.eq_ignore_ascii_case("http")));
+                        if !is_noop_same_scheme_redirect {
+                            let status = if rs.permanent == Some(true) { 301 } else { 302 };
+                            redirect_cfg = Some(RedirectConfig {
+                                scheme: Some(scheme),
+                                hostname: None,
+                                port,
+                                path: None,
+                                replace_prefix: None,
+                                status_code: status,
+                            });
+                        }
+                    }
+
+                    if let Some(rr) = &mw.redirect_regex {
+                        if !rr.regex.is_empty() {
+                            match SimpleRegex::new(&rr.regex) {
+                                Ok(compiled) => {
+                                    let status = if rr.permanent == Some(true) {
+                                        http::StatusCode::MOVED_PERMANENTLY
+                                    } else {
+                                        http::StatusCode::FOUND
+                                    };
+                                    redirect_regexes.push(
+                                        crate::config::compiled::CompiledRedirectRegex {
+                                            regex: compiled,
+                                            replacement: rr.replacement.clone(),
+                                            status,
+                                        },
+                                    );
+                                }
+                                Err(e) => {
+                                    warn!(
+                                        router = %router_name,
+                                        provider = scope.tag(),
+                                        middleware = %mw_ref,
+                                        regex = %rr.regex,
+                                        error = %e,
+                                        "invalid redirectRegex middleware pattern"
+                                    );
+                                    if *is_injected {
+                                        injected_mw_failed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(hdrs) = &mw.headers {
+                        let mut req_keys: Vec<&String> =
+                            hdrs.custom_request_headers.keys().collect();
+                        req_keys.sort();
+                        for k in req_keys {
+                            let v = &hdrs.custom_request_headers[k];
+                            if v.is_empty() {
+                                remove_case_insensitive(&mut req_headers, k);
+                                if !remove_req_headers.iter().any(|x| x.eq_ignore_ascii_case(k)) {
+                                    remove_req_headers.push(k.clone());
+                                }
+                            } else {
+                                remove_req_headers.retain(|x| !x.eq_ignore_ascii_case(k));
+                                remove_case_insensitive(&mut req_headers, k);
+                                req_headers.insert(k.clone(), v.clone());
+                            }
+                        }
+                        // Apply Traefik shorthand security headers before explicit customResponseHeaders
+                        // so explicit overrides or deletions in customResponseHeaders win.
+                        let mut apply_shorthand_resp = |name: &str, val: String| {
+                            if http::HeaderValue::from_str(&val).is_err() {
+                                warn!(
+                                    router = %router_name,
+                                    header = name,
+                                    "skipping Traefik shorthand security header with invalid header value"
+                                );
+                                return;
+                            }
+                            remove_resp_headers.retain(|x| !x.eq_ignore_ascii_case(name));
+                            remove_case_insensitive(&mut set_resp_headers, name);
+                            set_resp_headers.insert(name.to_string(), val);
+                        };
+                        if hdrs.content_type_nosniff == Some(true) {
+                            apply_shorthand_resp("X-Content-Type-Options", "nosniff".to_string());
+                        }
+                        if let Some(ref val) = hdrs.custom_frame_options_value {
+                            if !val.trim().is_empty() {
+                                apply_shorthand_resp("X-Frame-Options", val.trim().to_string());
+                            }
+                        } else if hdrs.frame_deny == Some(true) {
+                            apply_shorthand_resp("X-Frame-Options", "DENY".to_string());
+                        }
+                        if let Some(ref val) = hdrs.referrer_policy {
+                            if !val.trim().is_empty() {
+                                apply_shorthand_resp("Referrer-Policy", val.trim().to_string());
+                            }
+                        }
+                        if let Some(secs) = hdrs.sts_seconds {
+                            let emit_hsts = effective_proto == Some(ListenerProtocol::Https)
+                                || hdrs.force_sts_header == Some(true);
+                            if secs > 0 && emit_hsts {
+                                let mut hsts = format!("max-age={secs}");
+                                if hdrs.sts_include_subdomains == Some(true) {
+                                    hsts.push_str("; includeSubDomains");
+                                }
+                                if hdrs.sts_preload == Some(true) {
+                                    hsts.push_str("; preload");
+                                }
+                                apply_shorthand_resp("Strict-Transport-Security", hsts);
+                            }
+                        }
+                        if hdrs.browser_xss_filter == Some(true) {
+                            apply_shorthand_resp("X-XSS-Protection", "1; mode=block".to_string());
+                        }
+                        if let Some(ref val) = hdrs.content_security_policy {
+                            if !val.trim().is_empty() {
+                                apply_shorthand_resp(
+                                    "Content-Security-Policy",
+                                    val.trim().to_string(),
+                                );
+                            }
+                        }
+                        if let Some(ref val) = hdrs.permissions_policy {
+                            if !val.trim().is_empty() {
+                                apply_shorthand_resp("Permissions-Policy", val.trim().to_string());
+                            }
+                        }
+
+                        let mut resp_keys: Vec<&String> =
+                            hdrs.custom_response_headers.keys().collect();
+                        resp_keys.sort();
+                        for k in resp_keys {
+                            let v = &hdrs.custom_response_headers[k];
+                            if v.is_empty() {
+                                remove_case_insensitive(&mut set_resp_headers, k);
+                                if !remove_resp_headers
+                                    .iter()
+                                    .any(|x| x.eq_ignore_ascii_case(k))
+                                {
+                                    remove_resp_headers.push(k.clone());
+                                }
+                            } else {
+                                remove_resp_headers.retain(|x| !x.eq_ignore_ascii_case(k));
+                                remove_case_insensitive(&mut set_resp_headers, k);
+                                set_resp_headers.insert(k.clone(), v.clone());
+                            }
+                        }
+                    }
+
+                    if let Some(sp) = &mw.strip_prefix {
+                        let prefixes: Vec<String> = sp
+                            .prefixes
+                            .iter()
+                            .map(|p| p.trim().to_string())
+                            .filter(|p| !p.is_empty())
+                            .collect();
+                        if !prefixes.is_empty() {
+                            path_ops.push(CompiledPathOp::StripPrefix(prefixes));
+                        }
+                    }
+
+                    if let Some(ap) = &mw.add_prefix {
+                        let p = ap.prefix.trim();
+                        if !p.is_empty() {
+                            path_ops.push(CompiledPathOp::AddPrefix(p.to_string()));
+                        }
+                    }
+
+                    if let Some(rpr) = &mw.replace_path_regex {
+                        match SimpleRegex::new(&rpr.regex) {
+                            Ok(re) => path_ops.push(CompiledPathOp::ReplacePathRegex {
+                                regex: re,
+                                replacement: rpr.replacement.clone(),
+                            }),
+                            Err(e) => warn!(
+                                router = %router_name,
+                                regex = %rpr.regex,
+                                error = %e,
+                                "invalid replacePathRegex pattern; skipping rewrite"
+                            ),
+                        }
+                    }
+
+                    if mw.pass_tls_client_cert.is_some() {
+                        pass_tls_client_cert = true;
+                    }
+
+                    if let Some(rl) = &mw.rate_limit {
+                        if rl.average > 0.0 {
+                            rate_limit = Some(RateLimitConfig {
+                                disabled: false,
+                                per_second: rl.average,
+                                burst: rl.burst,
+                                strategy: RateLimitStrategy::Ip,
+                                header: None,
+                                claim: None,
+                                overflow_multiplier: 10,
+                                cluster_mode: None,
+                            });
+                        }
+                    }
                 }
 
-                let Some((mw, _)) = reg.resolve_middleware(mw_ref, *mw_owner) else {
-                    continue;
+                let host_override = remove_case_insensitive(&mut req_headers, "host");
+                let clear_host = remove_req_headers
+                    .iter()
+                    .any(|h| h.eq_ignore_ascii_case("host"));
+
+                let clean_service = strip_provider_suffix(&router.service);
+                let is_noop_service =
+                    router.service.eq_ignore_ascii_case("noop@internal") || clean_service == "noop";
+
+                let (backends, sticky_cookie, static_status) =
+                    if badger_failed || crowdsec_failed || injected_mw_failed {
+                        redirect_cfg = None;
+                        (Vec::new(), None, Some(500))
+                    } else if redirect_cfg.is_some() || is_noop_service {
+                        (Vec::new(), None, None)
+                    } else {
+                        match reg.resolve_service(&router.service, scope) {
+                            Some((svc, svc_scope)) => build_backend_for_service(
+                                svc,
+                                svc_scope,
+                                &reg,
+                                opts,
+                                host_override.as_deref(),
+                                clear_host,
+                            ),
+                            None => {
+                                warn!(
+                                    router = %router_name,
+                                    provider = scope.tag(),
+                                    service = %router.service,
+                                    "router references unknown HTTP service; returning 503"
+                                );
+                                (Vec::new(), None, Some(503))
+                            }
+                        }
+                    };
+
+                let priority = router.priority.unwrap_or_else(|| rule.default_priority());
+                let qualified_name = format!("{}@{}", router_name, scope.tag());
+                let synthetic_path = if split_dual {
+                    match effective_proto {
+                        Some(ListenerProtocol::Http) => {
+                            format!("/__pangolin/{qualified_name}__http")
+                        }
+                        Some(ListenerProtocol::Https) => {
+                            format!("/__pangolin/{qualified_name}__https")
+                        }
+                        None => format!("/__pangolin/{qualified_name}"),
+                    }
+                } else {
+                    format!("/__pangolin/{qualified_name}")
                 };
 
-                if let Some(rs) = &mw.redirect_scheme {
-                    let scheme = if rs.scheme.is_empty() {
-                        "https".to_string()
-                    } else {
-                        rs.scheme.clone()
-                    };
-                    let port = rs.port.as_deref().and_then(|p| p.parse::<u16>().ok());
-                    let status = if rs.permanent == Some(true) { 301 } else { 302 };
-                    redirect_cfg = Some(RedirectConfig {
-                        scheme: Some(scheme),
-                        hostname: None,
-                        port,
-                        path: None,
-                        replace_prefix: None,
-                        status_code: status,
-                    });
-                }
+                let effective_static_status = if !is_noop_service
+                    && backends.is_empty()
+                    && static_status.is_none()
+                    && redirect_cfg.is_none()
+                {
+                    Some(503)
+                } else {
+                    static_status
+                };
 
-                if let Some(hdrs) = &mw.headers {
-                    let mut req_keys: Vec<&String> = hdrs.custom_request_headers.keys().collect();
-                    req_keys.sort();
-                    for k in req_keys {
-                        let v = &hdrs.custom_request_headers[k];
-                        if v.is_empty() {
-                            remove_case_insensitive(&mut req_headers, k);
-                            if !remove_req_headers.iter().any(|x| x.eq_ignore_ascii_case(k)) {
-                                remove_req_headers.push(k.clone());
-                            }
-                        } else {
-                            remove_req_headers.retain(|x| !x.eq_ignore_ascii_case(k));
-                            remove_case_insensitive(&mut req_headers, k);
-                            req_headers.insert(k.clone(), v.clone());
-                        }
-                    }
-                    let mut resp_keys: Vec<&String> = hdrs.custom_response_headers.keys().collect();
-                    resp_keys.sort();
-                    for k in resp_keys {
-                        let v = &hdrs.custom_response_headers[k];
-                        if v.is_empty() {
-                            remove_case_insensitive(&mut set_resp_headers, k);
-                            if !remove_resp_headers
-                                .iter()
-                                .any(|x| x.eq_ignore_ascii_case(k))
-                            {
-                                remove_resp_headers.push(k.clone());
-                            }
-                        } else {
-                            remove_resp_headers.retain(|x| !x.eq_ignore_ascii_case(k));
-                            remove_case_insensitive(&mut set_resp_headers, k);
-                            set_resp_headers.insert(k.clone(), v.clone());
-                        }
-                    }
-                }
+                let ep = EndpointConfig {
+                    path: synthetic_path,
+                    path_type: PathType::Exact,
+                    listener_protocol: effective_proto,
+                    method: "ANY".to_string(),
+                    output_encoding: OutputEncoding::NoOp,
+                    rate_limit,
+                    input_headers: Some(vec!["*".to_string()]),
+                    input_query_strings: Some(vec!["*".to_string()]),
+                    request_headers: req_headers,
+                    remove_request_headers: remove_req_headers,
+                    set_response_headers: set_resp_headers,
+                    remove_response_headers: remove_resp_headers,
+                    redirect: redirect_cfg,
+                    static_status: effective_static_status,
+                    backends,
+                    ..Default::default()
+                };
 
-                if let Some(sp) = &mw.strip_prefix {
-                    let prefixes: Vec<String> = sp
-                        .prefixes
-                        .iter()
-                        .map(|p| p.trim().to_string())
-                        .filter(|p| !p.is_empty())
-                        .collect();
-                    if !prefixes.is_empty() {
-                        path_ops.push(CompiledPathOp::StripPrefix(prefixes));
-                    }
-                }
+                let extra = CompiledPangolinEndpoint {
+                    router_name: qualified_name.clone(),
+                    crowdsecs,
+                    badger,
+                    pass_tls_client_cert,
+                    require_client_cert,
+                    redirect_regexes,
+                    path_ops,
+                    sticky_cookie,
+                    noop_service: is_noop_service,
+                };
 
-                if let Some(ap) = &mw.add_prefix {
-                    let p = ap.prefix.trim();
-                    if !p.is_empty() {
-                        path_ops.push(CompiledPathOp::AddPrefix(p.to_string()));
-                    }
-                }
-
-                if let Some(rpr) = &mw.replace_path_regex {
-                    match SimpleRegex::new(&rpr.regex) {
-                        Ok(re) => path_ops.push(CompiledPathOp::ReplacePathRegex {
-                            regex: re,
-                            replacement: rpr.replacement.clone(),
-                        }),
-                        Err(e) => warn!(
-                            router = %router_name,
-                            regex = %rpr.regex,
-                            error = %e,
-                            "invalid replacePathRegex pattern; skipping rewrite"
-                        ),
-                    }
-                }
-
-                if mw.pass_tls_client_cert.is_some() {
-                    pass_tls_client_cert = true;
-                }
-
-                if let Some(rl) = &mw.rate_limit {
-                    if rl.average > 0.0 {
-                        rate_limit = Some(RateLimitConfig {
-                            disabled: false,
-                            per_second: rl.average,
-                            burst: rl.burst,
-                            strategy: RateLimitStrategy::Ip,
-                            header: None,
-                            claim: None,
-                            overflow_multiplier: 10,
-                            cluster_mode: None,
-                        });
-                    }
-                }
+                endpoints.push(ep);
+                pangolin_extras.push(Some(extra));
+                route_specs.push((qualified_name, rule.clone(), priority, effective_proto));
             }
-
-            let host_override = remove_case_insensitive(&mut req_headers, "host");
-            let clear_host = remove_req_headers
-                .iter()
-                .any(|h| h.eq_ignore_ascii_case("host"));
-
-            let clean_service = strip_provider_suffix(&router.service);
-            let is_noop_service =
-                router.service.eq_ignore_ascii_case("noop@internal") || clean_service == "noop";
-
-            let (backends, sticky_cookie, static_status) = if badger_failed {
-                redirect_cfg = None;
-                (Vec::new(), None, Some(500))
-            } else if redirect_cfg.is_some() || is_noop_service {
-                (Vec::new(), None, None)
-            } else {
-                match reg.resolve_service(&router.service, scope) {
-                    Some((svc, svc_scope)) => build_backend_for_service(
-                        svc,
-                        svc_scope,
-                        &reg,
-                        opts,
-                        host_override.as_deref(),
-                        clear_host,
-                    ),
-                    None => {
-                        warn!(
-                            router = %router_name,
-                            provider = scope.tag(),
-                            service = %router.service,
-                            "router references unknown HTTP service; returning 503"
-                        );
-                        (Vec::new(), None, Some(503))
-                    }
-                }
-            };
-
-            let priority = router.priority.unwrap_or_else(|| rule.default_priority());
-            let qualified_name = format!("{}@{}", router_name, scope.tag());
-            let synthetic_path = format!("/__pangolin/{qualified_name}");
-
-            let effective_static_status = if !is_noop_service
-                && backends.is_empty()
-                && static_status.is_none()
-                && redirect_cfg.is_none()
-            {
-                Some(503)
-            } else {
-                static_status
-            };
-
-            let ep = EndpointConfig {
-                path: synthetic_path,
-                path_type: PathType::Exact,
-                listener_protocol,
-                method: "ANY".to_string(),
-                output_encoding: OutputEncoding::NoOp,
-                rate_limit,
-                input_headers: Some(vec!["*".to_string()]),
-                input_query_strings: Some(vec!["*".to_string()]),
-                request_headers: req_headers,
-                remove_request_headers: remove_req_headers,
-                set_response_headers: set_resp_headers,
-                remove_response_headers: remove_resp_headers,
-                redirect: redirect_cfg,
-                static_status: effective_static_status,
-                backends,
-                ..Default::default()
-            };
-
-            let extra = CompiledPangolinEndpoint {
-                badger,
-                pass_tls_client_cert,
-                require_client_cert,
-                path_ops,
-                sticky_cookie,
-                noop_service: is_noop_service,
-            };
-
-            endpoints.push(ep);
-            pangolin_extras.push(Some(extra));
-            route_specs.push((qualified_name, rule, priority, listener_protocol));
         }
     }
 
@@ -787,14 +1228,41 @@ pub fn translate_pangolin_configs(
         endpoints,
     };
 
+    let compiled_crowdsecs = reg.export_crowdsec_cache();
+    let default_tls_options = extract_default_tls_options(file_cfg, http_cfg);
+
     TranslatedPangolin {
         gateway_config,
         pangolin_extras,
         route_specs,
         cert_orders,
         mtls_hosts,
+        default_tls_options,
         l4_state,
+        compiled_crowdsecs,
     }
+}
+
+fn extract_default_tls_options(
+    file_cfg: &TraefikDynamicConfig,
+    http_cfg: &TraefikDynamicConfig,
+) -> crate::tls::TlsServerOptions {
+    let mut out = crate::tls::TlsServerOptions::default();
+    for cfg in [file_cfg, http_cfg] {
+        let Some(opt) = cfg.tls.as_ref().and_then(|t| t.options.get("default")) else {
+            continue;
+        };
+        if let Some(min_v) = opt.min_version.as_deref() {
+            match crate::tls::parse_tls_min_version_is_13(min_v) {
+                Ok(is_13) => out.min_tls13 = is_13,
+                Err(e) => warn!(error = %e, "ignoring invalid tls.options.default.minVersion"),
+            }
+        }
+        if !opt.curve_preferences.is_empty() {
+            out.curve_preferences = opt.curve_preferences.clone();
+        }
+    }
+    out
 }
 
 fn compile_default_badger(opts: &TranslatorOptions) -> Result<CompiledBadger, String> {
@@ -827,6 +1295,35 @@ fn precompile_badgers(
                 }
                 Err(e) => {
                     warn!(middleware = %name, error = %e, "failed to compile Badger middleware; referencing routes will fail closed");
+                    map.insert(name.clone(), Err(e));
+                }
+            }
+        }
+    }
+    map
+}
+
+fn precompile_crowdsecs(
+    http: &TraefikHttpConfig,
+    scope: ProviderScope,
+    prev_crowdsecs: Option<&CrowdSecStateCache>,
+) -> HashMap<String, Result<Option<Arc<CompiledCrowdSec>>, String>> {
+    let mut map = HashMap::new();
+    for (name, mw) in &http.middlewares {
+        if let Some(cfg) = mw.plugin.as_ref().and_then(|p| p.crowdsec.as_ref()) {
+            if let Some(prev_cs) = prev_crowdsecs
+                .and_then(|cache| cache.get(&(scope.tag().to_string(), name.clone())))
+                .filter(|existing| existing.matches_config(cfg))
+            {
+                map.insert(name.clone(), Ok(Some(Arc::clone(prev_cs))));
+                continue;
+            }
+            match CompiledCrowdSec::compile(cfg) {
+                Ok(compiled) => {
+                    map.insert(name.clone(), Ok(compiled.map(Arc::new)));
+                }
+                Err(e) => {
+                    warn!(middleware = %name, error = %e, "failed to compile CrowdSec middleware; referencing routes will fail closed");
                     map.insert(name.clone(), Err(e));
                 }
             }
@@ -1319,6 +1816,8 @@ http:
             server: ServerConfig::default(),
             http_entrypoint: "web".into(),
             https_entrypoint: "websecure".into(),
+            web_middlewares: Vec::new(),
+            websecure_middlewares: Vec::new(),
             api_base_url: "http://pangolin:3001/api/v1".into(),
             insecure_skip_verify: true,
             trust_ips: vec![],

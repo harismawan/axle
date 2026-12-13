@@ -19,7 +19,9 @@ use crate::middleware::cors::CompiledCors;
 use crate::middleware::health::{HostHealthPool, HostInFlightGuard, HostSlot, WeightedSchedule};
 use crate::middleware::rate_limit::{EffectiveRateLimiter, RateLimiter};
 use crate::middleware::trusted_proxy::TrustedProxies;
-use crate::proxy::l7::client::{build_custom_upstream_client, UpstreamClient};
+use crate::proxy::l7::client::{
+    build_custom_upstream_client_with_mode, UpstreamClient, UpstreamProtocolMode,
+};
 use http::header::{HeaderName, HeaderValue};
 use http::{Method, StatusCode, Uri};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -339,6 +341,19 @@ pub fn validate_route_param(val: &str, is_catch_all: bool) -> Result<(), &'stati
 /// Used for `PathType::Prefix`, `PathType::Exact`, `default_backend`, and `https_redirect`
 /// exclude matching where `matchit` route parameters are not present.
 pub fn validate_request_path(path: &str) -> Result<(), &'static str> {
+    validate_request_path_with_options(path, false)
+}
+
+/// Validate a full request path with optional `allow_encoded_slash` (`%2f`/`%2F`).
+/// Even when `allow_encoded_slash` is `true`, dot-segment traversals separated by either
+/// `/` or `%2f`/`%2F` (e.g. `/api/%2e%2e%2fsecret`, `/api/..%2Fadmin`), repeated slashes
+/// (including encoded empty segments like `/%2F`, `a%2F%2Fb`, `a%2F/b`), double-encoded
+/// traversal bytes (`%252e`, `%252f`, `%255c`), backslashes (`\` / `%5c`), and control/NUL
+/// bytes remain strictly rejected.
+pub fn validate_request_path_with_options(
+    path: &str,
+    allow_encoded_slash: bool,
+) -> Result<(), &'static str> {
     let bytes = path.as_bytes();
     if bytes.first() != Some(&b'/') {
         return Err("request path must start with '/'");
@@ -354,8 +369,8 @@ pub fn validate_request_path(path: &str) -> Result<(), &'static str> {
             if prev_slash {
                 return Err("repeated slashes not permitted in request path");
             }
-            if i > seg_start && is_dot_segment(&path[seg_start..i]) {
-                return Err("dot-segment traversal not permitted in request path");
+            if i > seg_start {
+                validate_path_segment(&path[seg_start..i], allow_encoded_slash, true)?;
             }
             prev_slash = true;
             seg_start = i + 1;
@@ -366,13 +381,81 @@ pub fn validate_request_path(path: &str) -> Result<(), &'static str> {
             }
         }
     }
-    if bytes.len() > seg_start && is_dot_segment(&path[seg_start..]) {
-        return Err("dot-segment traversal not permitted in request path");
+    if bytes.len() > seg_start {
+        validate_path_segment(&path[seg_start..], allow_encoded_slash, false)?;
     }
-    if has_percent && has_encoded_byte(path, |b| b == b'\\' || b == b'/' || b < 0x20 || b == 0x7f) {
-        return Err("invalid percent-encoded characters in request path");
+    if has_percent {
+        let forbidden = if allow_encoded_slash {
+            has_encoded_byte(path, |b| b == b'\\' || b < 0x20 || b == 0x7f)
+        } else {
+            has_encoded_byte(path, |b| b == b'\\' || b == b'/' || b < 0x20 || b == 0x7f)
+        };
+        if forbidden || has_double_encoded_traversal_byte(path) {
+            return Err("invalid percent-encoded characters in request path");
+        }
     }
     Ok(())
+}
+
+fn validate_path_segment(
+    seg: &str,
+    split_encoded_slash: bool,
+    followed_by_slash: bool,
+) -> Result<(), &'static str> {
+    if is_dot_segment(seg) {
+        return Err("dot-segment traversal not permitted in request path");
+    }
+    if !split_encoded_slash || !seg.contains('%') {
+        return Ok(());
+    }
+    let bytes = seg.as_bytes();
+    let mut sub_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1] == b'2'
+            && (bytes[i + 2] == b'f' || bytes[i + 2] == b'F')
+        {
+            if i == sub_start {
+                // Reject `/%2F...` and `a%2F%2Fb` (encoded repeated slashes).
+                return Err("repeated slashes not permitted in request path");
+            }
+            if is_dot_segment(&seg[sub_start..i]) {
+                return Err("dot-segment traversal not permitted in request path");
+            }
+            i += 3;
+            sub_start = i;
+            continue;
+        }
+        i += 1;
+    }
+    if sub_start == bytes.len() && followed_by_slash {
+        // Reject `a%2F/b` (encoded slash immediately followed by literal slash).
+        return Err("repeated slashes not permitted in request path");
+    }
+    if sub_start < bytes.len() && is_dot_segment(&seg[sub_start..]) {
+        return Err("dot-segment traversal not permitted in request path");
+    }
+    Ok(())
+}
+
+/// Detect double-encoded path-special bytes (`%252e`, `%252f`, `%255c`, case-insensitive)
+/// which can smuggle dot-segments or separators through backends that double-decode URLs.
+fn has_double_encoded_traversal_byte(path: &str) -> bool {
+    let b = path.as_bytes();
+    let mut i = 0usize;
+    while i + 4 < b.len() {
+        if b[i] == b'%' && b[i + 1] == b'2' && b[i + 2] == b'5' {
+            let hi = b[i + 3];
+            let lo = b[i + 4].to_ascii_lowercase();
+            if (hi == b'2' && (lo == b'e' || lo == b'f')) || (hi == b'5' && lo == b'c') {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 fn push_percent_encoded<S: StrSink>(out: &mut S, b: u8) {
@@ -910,6 +993,8 @@ pub struct CompiledBackend {
     pub http2_only: bool,
     /// Optional per-backend custom TLS client (deduplicated at compile time across identical TLS configs).
     pub client: Option<Arc<UpstreamClient>>,
+    /// Optional HTTP/1.1-only TLS client for WebSocket upgrades to HTTPS upstreams that advertise `h2`.
+    pub ws_client: Option<Arc<UpstreamClient>>,
     pub host_override: HostOverride,
     /// Optional dynamic/health-aware host pool (present when health_check, outlier_detection, or discovery is set).
     /// None on default static-host configs for zero hot-path overhead.
@@ -943,6 +1028,16 @@ impl CompiledBackend {
         self.client
             .as_deref()
             .unwrap_or(if self.http2_only { h2 } else { h1 })
+    }
+
+    /// Select an HTTP/1.1-only upstream client for WebSocket `Upgrade` requests so HTTPS
+    /// upstreams advertising `h2` ALPN cleanly negotiate HTTP/1.1.
+    #[inline]
+    pub(crate) fn select_ws_client<'a>(
+        &'a self,
+        h1_only: &'a UpstreamClient,
+    ) -> &'a UpstreamClient {
+        self.ws_client.as_deref().unwrap_or(h1_only)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1088,8 +1183,13 @@ impl CompiledBackend {
             (other, _) => other.clone(),
         };
 
-        let client = if let Some(tls_cfg) = &effective_tls {
-            let key = CustomTlsClientKey::new(server_cfg, tls_cfg, cfg.http2_only);
+        let (client, ws_client) = if let Some(tls_cfg) = &effective_tls {
+            let mode = if cfg.http2_only {
+                UpstreamProtocolMode::Http2Only
+            } else {
+                UpstreamProtocolMode::Auto
+            };
+            let key = CustomTlsClientKey::new(server_cfg, tls_cfg, mode);
             let built = reuse_or_init_dedup(
                 key,
                 prev_state.map(|p| &p.custom_tls_clients),
@@ -1097,16 +1197,38 @@ impl CompiledBackend {
                 resets,
                 || format!("endpoint {ep_metrics_key} backend[{backend_idx}] upstream_tls_client"),
                 || {
-                    Ok(Arc::new(build_custom_upstream_client(
-                        server_cfg,
-                        tls_cfg,
-                        cfg.http2_only,
+                    Ok(Arc::new(build_custom_upstream_client_with_mode(
+                        server_cfg, tls_cfg, mode,
                     )?))
                 },
             )?;
-            Some(built)
+            let ws_built = if !cfg.http2_only {
+                let ws_key =
+                    CustomTlsClientKey::new(server_cfg, tls_cfg, UpstreamProtocolMode::Http1Only);
+                Some(reuse_or_init_dedup(
+                    ws_key,
+                    prev_state.map(|p| &p.custom_tls_clients),
+                    &mut next_state.custom_tls_clients,
+                    resets,
+                    || {
+                        format!(
+                            "endpoint {ep_metrics_key} backend[{backend_idx}] upstream_ws_tls_client"
+                        )
+                    },
+                    || {
+                        Ok(Arc::new(build_custom_upstream_client_with_mode(
+                            server_cfg,
+                            tls_cfg,
+                            UpstreamProtocolMode::Http1Only,
+                        )?))
+                    },
+                )?)
+            } else {
+                None
+            };
+            (Some(built), ws_built)
         } else {
-            None
+            (None, None)
         };
 
         let host_override = if let Some(hh) = &cfg.host_header {
@@ -1240,6 +1362,7 @@ impl CompiledBackend {
             circuit_breaker,
             http2_only: cfg.http2_only,
             client,
+            ws_client,
             host_override,
             health_pool,
             discovery: cfg.discovery.clone(),
@@ -1577,6 +1700,19 @@ impl CompiledRedirect {
         })
     }
 
+    /// Returns `true` when this redirect only enforces a scheme and the request already uses it
+    /// with no host, port, or path change (prevents `https -> https` self-redirect loops).
+    pub fn is_scheme_only_self_redirect(&self, incoming_scheme: &str) -> bool {
+        self.hostname.is_none()
+            && self.port.is_none()
+            && self.path.is_none()
+            && self.replace_prefix.is_none()
+            && self
+                .scheme
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(incoming_scheme))
+    }
+
     pub fn build_location(
         &self,
         incoming_scheme: &str,
@@ -1890,13 +2026,57 @@ impl CompiledStickyCookie {
     }
 }
 
+#[cfg(feature = "pangolin")]
+#[derive(Debug, Clone)]
+pub struct CompiledRedirectRegex {
+    pub regex: crate::pangolin::regex::SimpleRegex,
+    pub replacement: String,
+    pub status: StatusCode,
+}
+
+#[cfg(feature = "pangolin")]
+impl CompiledRedirectRegex {
+    /// Evaluate `redirectRegex` against the full incoming URL (`scheme://host[:port]/path[?query]`).
+    /// Returns `Some((status, Location))` when matched, the target is a safe `http://`/`https://`
+    /// or origin-relative single-slash URL, and the target differs from both `full_url` and
+    /// `incoming_pq` (preventing self-redirect loops on relative replacements).
+    pub fn evaluate(&self, full_url: &str, incoming_pq: &str) -> Option<(StatusCode, HeaderValue)> {
+        let target = self.regex.replace_all(full_url, &self.replacement)?;
+        if target.is_empty() || target == full_url || target == incoming_pq {
+            return None;
+        }
+        // Reject CRLF/control/non-ASCII bytes to prevent HTTP response splitting.
+        if target
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7f || !b.is_ascii())
+        {
+            return None;
+        }
+        // Allow only explicit `http://`/`https://` URLs or origin-relative single-slash paths
+        // (reject protocol-relative `//evil.com`, backslash `/\evil.com`, and `javascript:`/`data:`).
+        let is_safe_scheme = target.len() >= 7
+            && (target[..7].eq_ignore_ascii_case("http://")
+                || (target.len() >= 8 && target[..8].eq_ignore_ascii_case("https://")));
+        let is_safe_relative =
+            target.starts_with('/') && !target.starts_with("//") && !target.starts_with("/\\");
+        if !is_safe_scheme && !is_safe_relative {
+            return None;
+        }
+        let hv = HeaderValue::from_str(&target).ok()?;
+        Some((self.status, hv))
+    }
+}
+
 /// Optional Pangolin/Traefik per-endpoint extensions (boxed so non-Pangolin endpoints pay only 8 bytes).
 #[cfg(feature = "pangolin")]
 #[derive(Clone, Default)]
 pub struct CompiledPangolinEndpoint {
+    pub router_name: String,
+    pub crowdsecs: Vec<Arc<crate::middleware::crowdsec::CompiledCrowdSec>>,
     pub badger: Option<Arc<crate::middleware::badger::CompiledBadger>>,
     pub pass_tls_client_cert: bool,
     pub require_client_cert: bool,
+    pub redirect_regexes: Vec<CompiledRedirectRegex>,
     pub path_ops: Vec<CompiledPathOp>,
     pub sticky_cookie: Option<CompiledStickyCookie>,
     pub noop_service: bool,
@@ -1907,6 +2087,17 @@ impl CompiledPangolinEndpoint {
     /// Execute all configured path rewrite operations in exact Traefik middleware order,
     /// always normalizing empty or non-leading-slash outputs to start with `'/'`.
     pub fn apply_path_ops(&self, path: &str) -> Option<String> {
+        self.apply_path_ops_with_options(path, false)
+    }
+
+    /// Same as `apply_path_ops`, aligning `StripPrefix` and `ReplacePathRegex` with `%2F`-decoded
+    /// Traefik rule matching when `allow_encoded_slash` is enabled while preserving encoded
+    /// slashes in the unstripped remainder of the path.
+    pub fn apply_path_ops_with_options(
+        &self,
+        path: &str,
+        allow_encoded_slash: bool,
+    ) -> Option<String> {
         if self.path_ops.is_empty() {
             return None;
         }
@@ -1916,12 +2107,21 @@ impl CompiledPangolinEndpoint {
             match op {
                 CompiledPathOp::StripPrefix(prefixes) => {
                     for prefix in prefixes {
-                        if crate::pangolin::rule::matches_path_prefix(&cur, prefix) {
-                            let stripped = &cur[prefix.trim_end_matches('/').len()..];
+                        if let Some(raw_len) =
+                            match_strip_prefix_len(&cur, prefix, allow_encoded_slash)
+                        {
+                            let stripped = &cur[raw_len..];
                             cur = if stripped.is_empty() {
                                 "/".to_string()
                             } else if stripped.starts_with('/') {
                                 stripped.to_string()
+                            } else if allow_encoded_slash
+                                && stripped.len() >= 3
+                                && stripped.as_bytes()[0] == b'%'
+                                && stripped.as_bytes()[1] == b'2'
+                                && matches!(stripped.as_bytes()[2], b'f' | b'F')
+                            {
+                                format!("/{}", &stripped[3..])
                             } else {
                                 format!("/{stripped}")
                             };
@@ -1945,11 +2145,27 @@ impl CompiledPangolinEndpoint {
                     }
                 }
                 CompiledPathOp::ReplacePathRegex { regex, replacement } => {
-                    if let Some(replaced) = regex.replace_all(&cur, replacement) {
+                    let replaced = if allow_encoded_slash {
+                        if let Some((decoded, byte_map)) = decode_encoded_slashes_with_map(&cur) {
+                            regex.replace_all_mapped(&decoded, &cur, &byte_map, replacement)
+                        } else {
+                            regex.replace_all(&cur, replacement)
+                        }
+                    } else {
+                        regex.replace_all(&cur, replacement)
+                    };
+                    if let Some(replaced) = replaced {
                         cur = if replaced.is_empty() {
                             "/".to_string()
                         } else if replaced.starts_with('/') {
                             replaced
+                        } else if allow_encoded_slash
+                            && replaced.len() >= 3
+                            && replaced.as_bytes()[0] == b'%'
+                            && replaced.as_bytes()[1] == b'2'
+                            && matches!(replaced.as_bytes()[2], b'f' | b'F')
+                        {
+                            format!("/{}", &replaced[3..])
                         } else {
                             format!("/{replaced}")
                         };
@@ -1960,6 +2176,109 @@ impl CompiledPangolinEndpoint {
         }
         changed.then_some(cur)
     }
+}
+
+/// Match `prefix` against `path` at segment boundaries. When `allow_encoded_slash` is true,
+/// `'/'` in `prefix` also matches `%2F`/`%2f` in `path`, returning the exact raw byte offset
+/// to slice off so encoded slashes in the remainder are preserved untouched.
+#[cfg(feature = "pangolin")]
+fn match_strip_prefix_len(path: &str, prefix: &str, allow_encoded_slash: bool) -> Option<usize> {
+    if !allow_encoded_slash || !path.contains('%') {
+        if crate::pangolin::rule::matches_path_prefix(path, prefix) {
+            return Some(prefix.trim_end_matches('/').len());
+        }
+        return None;
+    }
+    let clean_prefix = prefix.trim_end_matches('/');
+    if clean_prefix.is_empty() {
+        return path.starts_with('/').then_some(0);
+    }
+    let pb = path.as_bytes();
+    let fb = clean_prefix.as_bytes();
+    let mut pi = 0usize;
+    let mut fi = 0usize;
+    while fi < fb.len() {
+        if pi >= pb.len() {
+            return None;
+        }
+        if fb[fi] == b'/' {
+            if pb[pi] == b'/' {
+                pi += 1;
+                fi += 1;
+            } else if pb[pi] == b'%'
+                && pi + 2 < pb.len()
+                && pb[pi + 1] == b'2'
+                && matches!(pb[pi + 2], b'f' | b'F')
+            {
+                pi += 3;
+                fi += 1;
+            } else {
+                return None;
+            }
+        } else if pb[pi] == fb[fi] {
+            pi += 1;
+            fi += 1;
+        } else {
+            return None;
+        }
+    }
+    let next_is_sep = pi < pb.len()
+        && (pb[pi] == b'/'
+            || (pb[pi] == b'%'
+                && pi + 2 < pb.len()
+                && pb[pi + 1] == b'2'
+                && matches!(pb[pi + 2], b'f' | b'F')));
+    if prefix.ends_with('/') {
+        next_is_sep.then_some(pi)
+    } else if pi == pb.len() || next_is_sep {
+        Some(pi)
+    } else {
+        None
+    }
+}
+
+#[cfg(feature = "pangolin")]
+fn decode_encoded_slashes_with_map(path: &str) -> Option<(String, Vec<usize>)> {
+    let bytes = path.as_bytes();
+    if !bytes.contains(&b'%') {
+        return None;
+    }
+    let mut i = 0usize;
+    let mut out: Option<(String, Vec<usize>)> = None;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1] == b'2'
+            && matches!(bytes[i + 2], b'f' | b'F')
+        {
+            let (buf, map) = out.get_or_insert_with(|| {
+                let mut s = String::with_capacity(path.len());
+                s.push_str(&path[..i]);
+                let mut m = Vec::with_capacity(path.len() + 1);
+                m.extend(0..i);
+                (s, m)
+            });
+            map.push(i);
+            buf.push('/');
+            i += 3;
+            continue;
+        }
+        if let Some((ref mut buf, ref mut map)) = out {
+            let ch = path[i..].chars().next().unwrap();
+            let clen = ch.len_utf8();
+            for j in 0..clen {
+                map.push(i + j);
+            }
+            buf.push(ch);
+            i += clen;
+        } else {
+            i += 1;
+        }
+    }
+    out.map(|(buf, mut map)| {
+        map.push(path.len());
+        (buf, map)
+    })
 }
 
 pub struct CompiledEndpoint {
@@ -2609,16 +2928,20 @@ fn file_stamp(path: Option<&str>) -> Option<(u64, u64, [u8; 32])> {
 struct CustomTlsClientKey {
     pool: PoolConfigFingerprint,
     tls: BackendTlsConfig,
-    http2_only: bool,
+    proto_mode: UpstreamProtocolMode,
     file_stamps: [Option<(u64, u64, [u8; 32])>; 3],
 }
 
 impl CustomTlsClientKey {
-    fn new(server_cfg: &ServerConfig, tls: &BackendTlsConfig, http2_only: bool) -> Self {
+    fn new(
+        server_cfg: &ServerConfig,
+        tls: &BackendTlsConfig,
+        proto_mode: UpstreamProtocolMode,
+    ) -> Self {
         Self {
             pool: PoolConfigFingerprint::from_server(server_cfg),
             tls: tls.clone(),
-            http2_only,
+            proto_mode,
             file_stamps: [
                 file_stamp(tls.ca_file.as_deref()),
                 file_stamp(tls.client_cert_file.as_deref()),
@@ -3333,6 +3656,8 @@ pub struct CompiledGateway {
     pub logging: LoggingConfig,
     pub startup_tls_enabled: bool,
     pub active_mtls_required: bool,
+    /// Precomputed `Alt-Svc` header value (e.g. `h3=":443"; ma=2592000`) when HTTP/3 is enabled.
+    pub alt_svc_header: Option<HeaderValue>,
     pub metrics_latency_buckets: Vec<f64>,
     pub tracing: TracingConfig,
     pub tracing_enabled: bool,
@@ -3348,6 +3673,8 @@ pub struct CompiledGateway {
     pub default_backend: Option<Arc<CompiledEndpoint>>,
     pub endpoints: Vec<Arc<CompiledEndpoint>>,
     pub any_access_log: bool,
+    #[cfg(feature = "pangolin")]
+    pub allow_encoded_slash: bool,
     pub reload_state: ReloadStateRegistry,
 }
 
@@ -3514,6 +3841,21 @@ impl CompiledGateway {
             || endpoints.iter().any(|e| e.access_log)
             || default_backend.as_ref().is_some_and(|e| e.access_log);
 
+        let alt_svc_header = if cfg.server.is_http3_enabled() && !cfg.server.proxy_protocol {
+            let port = cfg.server.effective_http3_advertised_port().or_else(|| {
+                cfg.server
+                    .listen
+                    .parse::<std::net::SocketAddr>()
+                    .ok()
+                    .map(|a| a.port())
+                    .filter(|&p| p > 0)
+            });
+            let ma = cfg.server.http3_alt_svc_max_age;
+            port.and_then(|p| HeaderValue::from_str(&format!("h3=\":{p}\"; ma={ma}")).ok())
+        } else {
+            None
+        };
+
         Ok((
             Self {
                 name: cfg.name.clone(),
@@ -3526,6 +3868,7 @@ impl CompiledGateway {
                     .as_ref()
                     .and_then(|t| t.client_auth.as_ref())
                     .is_some_and(|ca| ca.mode == crate::config::ClientAuthMode::Required),
+                alt_svc_header,
                 metrics_latency_buckets: cfg.metrics.latency_buckets.clone(),
                 tracing_enabled: cfg.tracing.enabled,
                 trust_incoming_trace: cfg.tracing.trust_incoming_trace,
@@ -3541,6 +3884,8 @@ impl CompiledGateway {
                 default_backend,
                 endpoints,
                 any_access_log,
+                #[cfg(feature = "pangolin")]
+                allow_encoded_slash: false,
                 reload_state: next_state,
             },
             resets,

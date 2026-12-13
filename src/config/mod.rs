@@ -152,7 +152,7 @@ pub struct TlsCertConfig {
     pub default: bool,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TlsConfig {
     /// Default certificate chain PEM path (optional when `certificates` is populated).
@@ -167,6 +167,18 @@ pub struct TlsConfig {
     /// Optional client certificate verification (mTLS) on the public TLS listener
     #[serde(default)]
     pub client_auth: Option<ClientAuthConfig>,
+    /// Enable HTTP/3 (QUIC) on the same UDP port as `server.listen` and advertise `Alt-Svc`.
+    #[serde(default)]
+    pub http3: bool,
+    /// Optional advertised UDP port in `Alt-Svc: h3=":<port>"` (defaults to `server.listen` port).
+    #[serde(default)]
+    pub http3_advertised_port: Option<u16>,
+    /// Minimum TLS protocol version (`"VersionTLS12"` / `"1.2"` or `"VersionTLS13"` / `"1.3"`).
+    #[serde(default)]
+    pub min_version: Option<String>,
+    /// Optional ordered TLS key-exchange curve/PQ preferences (e.g. `["X25519MLKEM768", "X25519"]`).
+    #[serde(default)]
+    pub curve_preferences: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -313,6 +325,33 @@ pub struct ServerConfig {
     /// Optional default stale-while-revalidate window inherited by cached endpoints (off by default)
     #[serde(default, with = "duration_serde")]
     pub cache_stale_while_revalidate: Option<Duration>,
+    /// Enable HTTP/3 (QUIC) on the TLS listener UDP port (also enabled via `server.tls.http3: true`)
+    #[serde(default)]
+    pub http3: bool,
+    /// Optional advertised UDP port for `Alt-Svc: h3=":<port>"` (defaults to bound listener port)
+    #[serde(default)]
+    pub http3_advertised_port: Option<u16>,
+    /// `Alt-Svc` `ma=` max-age in seconds (default: 86400 = 1 day)
+    #[serde(default = "default_http3_alt_svc_max_age")]
+    pub http3_alt_svc_max_age: u64,
+    /// Maximum concurrent bidirectional streams per QUIC/HTTP/3 connection (default: 100)
+    #[serde(default = "default_http3_max_concurrent_bidi_streams")]
+    pub http3_max_concurrent_bidi_streams: u32,
+    /// Maximum concurrent unidirectional streams per QUIC/HTTP/3 connection (default: 16)
+    #[serde(default = "default_http3_max_concurrent_uni_streams")]
+    pub http3_max_concurrent_uni_streams: u32,
+    /// Maximum HTTP/3 `HEADERS` field section size in bytes (default: 65536 = 64 KiB)
+    #[serde(default = "default_http3_max_field_section_size")]
+    pub http3_max_field_section_size: usize,
+    /// Connection-level QUIC flow-control receive window in bytes (default: 8 MiB)
+    #[serde(default = "default_http3_receive_window")]
+    pub http3_receive_window: u32,
+    /// Per-stream QUIC flow-control receive window in bytes (default: 1 MiB)
+    #[serde(default = "default_http3_stream_receive_window")]
+    pub http3_stream_receive_window: u32,
+    /// Optional server-side QUIC keep-alive ping interval (default: None so idle connections expire)
+    #[serde(default, with = "duration_serde")]
+    pub http3_keep_alive_interval: Option<Duration>,
 }
 
 impl Default for ServerConfig {
@@ -351,6 +390,15 @@ impl Default for ServerConfig {
             cache_max_bytes: default_cache_max_bytes(),
             cache_total_max_bytes: default_cache_total_max_bytes(),
             cache_stale_while_revalidate: None,
+            http3: false,
+            http3_advertised_port: None,
+            http3_alt_svc_max_age: default_http3_alt_svc_max_age(),
+            http3_max_concurrent_bidi_streams: default_http3_max_concurrent_bidi_streams(),
+            http3_max_concurrent_uni_streams: default_http3_max_concurrent_uni_streams(),
+            http3_max_field_section_size: default_http3_max_field_section_size(),
+            http3_receive_window: default_http3_receive_window(),
+            http3_stream_receive_window: default_http3_stream_receive_window(),
+            http3_keep_alive_interval: None,
         }
     }
 }
@@ -371,11 +419,30 @@ macro_rules! for_each_restart_required_server_field {
             write_timeout => "server.write_timeout",
             tcp_nodelay => "server.tcp_nodelay",
             shutdown_timeout => "server.shutdown_timeout",
+            http3 => "server.http3",
+            http3_advertised_port => "server.http3_advertised_port",
+            http3_alt_svc_max_age => "server.http3_alt_svc_max_age",
+            http3_max_concurrent_bidi_streams => "server.http3_max_concurrent_bidi_streams",
+            http3_max_concurrent_uni_streams => "server.http3_max_concurrent_uni_streams",
+            http3_max_field_section_size => "server.http3_max_field_section_size",
+            http3_receive_window => "server.http3_receive_window",
+            http3_stream_receive_window => "server.http3_stream_receive_window",
+            http3_keep_alive_interval => "server.http3_keep_alive_interval",
         );
     };
 }
 
 impl ServerConfig {
+    /// Returns `true` when HTTP/3 (QUIC) is enabled either on `server.http3` or `server.tls.http3`.
+    pub fn is_http3_enabled(&self) -> bool {
+        self.http3 || self.tls.as_ref().is_some_and(|t| t.http3)
+    }
+
+    /// Returns the explicit `Alt-Svc` advertised port if configured on `server` or `server.tls`.
+    pub fn effective_http3_advertised_port(&self) -> Option<u16> {
+        self.http3_advertised_port
+            .or_else(|| self.tls.as_ref().and_then(|t| t.http3_advertised_port))
+    }
     /// Preserve startup-immutable listener/connection fields from `prev` across live reloads.
     pub(crate) fn preserve_restart_required(&mut self, prev: &ServerConfig) {
         macro_rules! copy_fields {
@@ -384,6 +451,21 @@ impl ServerConfig {
             };
         }
         for_each_restart_required_server_field!(copy_fields);
+        match (self.tls.as_mut(), prev.tls.as_ref()) {
+            (Some(cur_tls), Some(prev_tls)) => {
+                cur_tls.http3 = prev_tls.http3;
+                cur_tls.http3_advertised_port = prev_tls.http3_advertised_port;
+            }
+            (Some(cur_tls), None) => {
+                cur_tls.http3 = false;
+                cur_tls.http3_advertised_port = None;
+            }
+            (None, Some(_)) => {
+                self.http3 = prev.is_http3_enabled();
+                self.http3_advertised_port = prev.effective_http3_advertised_port();
+            }
+            (None, None) => {}
+        }
     }
 
     /// Return config keys of listener/connection fields that differ between `self` and `other`
@@ -403,12 +485,39 @@ impl ServerConfig {
         if self.tls.is_some() != other.tls.is_some() {
             changed.push("server.tls (enabled/disabled)");
         }
+        if self.is_http3_enabled() != other.is_http3_enabled() && !changed.contains(&"server.http3")
+        {
+            changed.push("server.http3");
+        }
+        if self.effective_http3_advertised_port() != other.effective_http3_advertised_port()
+            && !changed.contains(&"server.http3_advertised_port")
+        {
+            changed.push("server.http3_advertised_port");
+        }
         changed
     }
 }
 
 fn default_request_id_header() -> String {
     "X-Request-Id".to_string()
+}
+fn default_http3_alt_svc_max_age() -> u64 {
+    86_400
+}
+fn default_http3_max_concurrent_bidi_streams() -> u32 {
+    100
+}
+fn default_http3_max_concurrent_uni_streams() -> u32 {
+    16
+}
+fn default_http3_max_field_section_size() -> usize {
+    64 * 1024
+}
+fn default_http3_receive_window() -> u32 {
+    8 * 1024 * 1024
+}
+fn default_http3_stream_receive_window() -> u32 {
+    1024 * 1024
 }
 fn default_header_read_timeout() -> Duration {
     Duration::from_secs(10)
@@ -1943,5 +2052,100 @@ endpoints:
         assert_eq!(fb["status"], serde_json::json!("on"));
         assert_eq!(fb["confirm"], serde_json::json!("yes"));
         assert_eq!(fb["enabled"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn preserve_restart_required_keeps_http3_and_alt_svc_across_reload() {
+        let base_yaml = r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  http3: false
+endpoints:
+  - path: "/ok"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:1"]
+"#;
+        let reload_yaml = r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  http3: true
+  http3_advertised_port: 8443
+endpoints:
+  - path: "/ok"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:1"]
+"#;
+        let mut s1 = GatewayConfig::from_yaml_str(base_yaml).unwrap();
+        let mut s2 = GatewayConfig::from_yaml_str(reload_yaml).unwrap();
+        s1.server.tls = Some(TlsConfig {
+            cert_path: "/tmp/a.pem".into(),
+            key_path: "/tmp/a.key".into(),
+            certificates: Vec::new(),
+            client_auth: None,
+            http3: false,
+            http3_advertised_port: None,
+            min_version: None,
+            curve_preferences: Vec::new(),
+        });
+        s2.server.tls = Some(TlsConfig {
+            cert_path: "/tmp/a.pem".into(),
+            key_path: "/tmp/a.key".into(),
+            certificates: Vec::new(),
+            client_auth: None,
+            http3: true,
+            http3_advertised_port: Some(8443),
+            min_version: None,
+            curve_preferences: Vec::new(),
+        });
+
+        let st1 = crate::proxy::l7::GatewayState::from_config(&s1).unwrap();
+        assert!(st1.config.alt_svc_header.is_none());
+        let st2 = crate::proxy::l7::GatewayState::from_config_reloading(&s2, &st1).unwrap();
+        assert!(
+            st2.config.alt_svc_header.is_none(),
+            "SIGHUP must not advertise Alt-Svc for a dead HTTP/3 listener"
+        );
+        assert!(!st2.config.server.is_http3_enabled());
+
+        // Two-step SIGHUP: drop tls then re-add tls with http3: true must still stay false.
+        let mut s3 = s2.clone();
+        s3.server.tls = None;
+        let st3 = crate::proxy::l7::GatewayState::from_config_reloading(&s3, &st2).unwrap();
+        let st4 = crate::proxy::l7::GatewayState::from_config_reloading(&s2, &st3).unwrap();
+        assert!(!st4.config.server.is_http3_enabled());
+        assert!(st4.config.alt_svc_header.is_none());
+    }
+
+    #[test]
+    fn tls_curve_preferences_validation_rejects_unknown_typos() {
+        let bad_yaml = r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  tls:
+    cert_path: "/tmp/a.pem"
+    key_path: "/tmp/a.key"
+    min_version: "VersionTLS13"
+    curve_preferences: ["X25519MLKEM"]
+endpoints:
+  - path: "/ok"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:1"]
+"#;
+        let err = GatewayConfig::from_yaml_str(bad_yaml)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("curve_preferences[0]"),
+            "expected curve_preferences validation error, got: {err}"
+        );
+
+        let good_yaml = bad_yaml.replace("X25519MLKEM", "X25519MLKEM768");
+        assert!(GatewayConfig::from_yaml_str(&good_yaml).is_ok());
     }
 }

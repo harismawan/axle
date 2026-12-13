@@ -28,6 +28,7 @@ pub const BODY_ERR_CLIENT_ABORT: u8 = 2;
 pub enum UpstreamBodyError {
     PayloadTooLarge,
     Hyper(hyper::Error),
+    Stream(String),
 }
 
 impl fmt::Display for UpstreamBodyError {
@@ -35,6 +36,7 @@ impl fmt::Display for UpstreamBodyError {
         match self {
             Self::PayloadTooLarge => write!(f, "request body exceeded max_body_bytes"),
             Self::Hyper(e) => write!(f, "request body stream error: {e}"),
+            Self::Stream(e) => write!(f, "request body stream error: {e}"),
         }
     }
 }
@@ -45,6 +47,7 @@ impl std::error::Error for UpstreamBodyError {}
 /// while streaming DATA frames (and passing TRAILERS straight through), recording
 /// client-side limit/abort errors via `error_kind` so they never blame upstream backends.
 pub struct LimitedStreamBody {
+    prefix: Option<Bytes>,
     inner: Incoming,
     remaining: usize,
     error_kind: Arc<AtomicU8>,
@@ -60,6 +63,16 @@ impl Body for LimitedStreamBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
+        if let Some(prefix) = this.prefix.take() {
+            if !prefix.is_empty() {
+                if prefix.len() > this.remaining {
+                    this.error_kind.store(BODY_ERR_TOO_LARGE, Ordering::Release);
+                    return Poll::Ready(Some(Err(UpstreamBodyError::PayloadTooLarge)));
+                }
+                this.remaining -= prefix.len();
+                return Poll::Ready(Some(Ok(Frame::data(prefix))));
+            }
+        }
         match Pin::new(&mut this.inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
@@ -83,31 +96,81 @@ impl Body for LimitedStreamBody {
 
     #[inline]
     fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
+        self.prefix.as_ref().is_none_or(|b| b.is_empty()) && self.inner.is_end_stream()
     }
 
     #[inline]
     fn size_hint(&self) -> SizeHint {
-        let mut hint = self.inner.size_hint();
+        let hint = self.inner.size_hint();
+        let prefix_len = self.prefix.as_ref().map_or(0u64, |b| b.len() as u64);
         let rem = self.remaining as u64;
-        // `SizeHint::set_upper` asserts `upper >= lower`; clamp lower first so a mismatched
-        // upstream/client Content-Length can never panic.
-        if hint.lower() > rem {
-            hint.set_lower(rem);
-        }
+        let new_lower = hint.lower().saturating_add(prefix_len).min(rem);
+        // Build a fresh SizeHint so `set_lower` never asserts against a smaller stale `upper`.
+        let mut out = SizeHint::new();
+        out.set_lower(new_lower);
         if let Some(upper) = hint.upper() {
-            if upper > rem {
-                hint.set_upper(rem);
-            }
+            out.set_upper(upper.saturating_add(prefix_len).min(rem).max(new_lower));
         }
-        hint
+        out
     }
 }
 
-/// Zero-Box upstream request body supporting both buffered `Full<Bytes>` and streamed `Incoming`.
+/// Channel-backed bounded streaming request body (used by HTTP/3 QUIC streams so large
+/// uploads and streaming RPCs flow straight to upstreams without buffering into RAM).
+pub struct LimitedChannelBody {
+    prefix: Option<Bytes>,
+    rx: tokio::sync::mpsc::Receiver<Result<Frame<Bytes>, String>>,
+    remaining: usize,
+    error_kind: Arc<AtomicU8>,
+}
+
+impl Body for LimitedChannelBody {
+    type Data = Bytes;
+    type Error = UpstreamBodyError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        if let Some(prefix) = this.prefix.take() {
+            if !prefix.is_empty() {
+                if prefix.len() > this.remaining {
+                    this.error_kind.store(BODY_ERR_TOO_LARGE, Ordering::Release);
+                    return Poll::Ready(Some(Err(UpstreamBodyError::PayloadTooLarge)));
+                }
+                this.remaining -= prefix.len();
+                return Poll::Ready(Some(Ok(Frame::data(prefix))));
+            }
+        }
+        match this.rx.poll_recv(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    if data.len() > this.remaining {
+                        this.error_kind.store(BODY_ERR_TOO_LARGE, Ordering::Release);
+                        return Poll::Ready(Some(Err(UpstreamBodyError::PayloadTooLarge)));
+                    }
+                    this.remaining -= data.len();
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(e))) => {
+                this.error_kind
+                    .store(BODY_ERR_CLIENT_ABORT, Ordering::Release);
+                Poll::Ready(Some(Err(UpstreamBodyError::Stream(e))))
+            }
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+/// Zero-Box upstream request body supporting buffered `Full<Bytes>`, streamed `Incoming`,
+/// and boxed channel streams (HTTP/3).
 pub enum UpstreamBody {
     Full(Full<Bytes>),
     Stream(LimitedStreamBody),
+    Channel(Box<LimitedChannelBody>),
 }
 
 impl UpstreamBody {
@@ -123,11 +186,44 @@ impl UpstreamBody {
 
     #[inline]
     pub fn stream(inner: Incoming, max_bytes: usize, error_kind: Arc<AtomicU8>) -> Self {
+        Self::stream_with_prefix(None, inner, max_bytes, error_kind)
+    }
+
+    #[inline]
+    pub fn stream_with_prefix(
+        prefix: Option<Bytes>,
+        inner: Incoming,
+        max_bytes: usize,
+        error_kind: Arc<AtomicU8>,
+    ) -> Self {
         Self::Stream(LimitedStreamBody {
+            prefix,
             inner,
             remaining: max_bytes,
             error_kind,
         })
+    }
+
+    pub fn channel(
+        rx: tokio::sync::mpsc::Receiver<Result<Frame<Bytes>, String>>,
+        max_bytes: usize,
+        error_kind: Arc<AtomicU8>,
+    ) -> Self {
+        Self::channel_with_prefix(None, rx, max_bytes, error_kind)
+    }
+
+    pub fn channel_with_prefix(
+        prefix: Option<Bytes>,
+        rx: tokio::sync::mpsc::Receiver<Result<Frame<Bytes>, String>>,
+        max_bytes: usize,
+        error_kind: Arc<AtomicU8>,
+    ) -> Self {
+        Self::Channel(Box::new(LimitedChannelBody {
+            prefix,
+            rx,
+            remaining: max_bytes,
+            error_kind,
+        }))
     }
 }
 
@@ -148,6 +244,7 @@ impl Body for UpstreamBody {
                 Poll::Pending => Poll::Pending,
             },
             Self::Stream(stream) => Pin::new(stream).poll_frame(cx),
+            Self::Channel(chan) => Pin::new(&mut **chan).poll_frame(cx),
         }
     }
 
@@ -156,6 +253,7 @@ impl Body for UpstreamBody {
         match self {
             Self::Full(full) => full.is_end_stream(),
             Self::Stream(stream) => stream.is_end_stream(),
+            Self::Channel(_) => false,
         }
     }
 
@@ -164,37 +262,55 @@ impl Body for UpstreamBody {
         match self {
             Self::Full(full) => full.size_hint(),
             Self::Stream(stream) => stream.size_hint(),
+            Self::Channel(_) => SizeHint::default(),
         }
     }
 }
 
 pub type UpstreamClient = Client<HttpsConnector<HttpConnector>, UpstreamBody>;
 
+/// Protocol negotiation mode for upstream TLS/HTTP connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UpstreamProtocolMode {
+    /// Negotiate HTTP/2 via ALPN on HTTPS or HTTP/1.1 fallback.
+    Auto,
+    /// Force HTTP/1.1 ALPN only (required for HTTP/1.1 `Upgrade: websocket` over HTTPS upstreams
+    /// that also advertise `h2`).
+    Http1Only,
+    /// Prior-knowledge HTTP/2 (`h2c` on `http://`, `h2` only on `https://`).
+    Http2Only,
+}
+
 fn finish_https_connector(
     connector_builder: hyper_rustls::HttpsConnectorBuilder<
         hyper_rustls::builderstates::WantsProtocols1,
     >,
     http: HttpConnector,
-    http2_only: bool,
+    mode: UpstreamProtocolMode,
 ) -> HttpsConnector<HttpConnector> {
-    if http2_only {
-        connector_builder.enable_http2().wrap_connector(http)
-    } else {
-        connector_builder
+    match mode {
+        UpstreamProtocolMode::Http2Only => connector_builder.enable_http2().wrap_connector(http),
+        UpstreamProtocolMode::Http1Only => connector_builder.enable_http1().wrap_connector(http),
+        UpstreamProtocolMode::Auto => connector_builder
             .enable_http1()
             .enable_http2()
-            .wrap_connector(http)
+            .wrap_connector(http),
     }
 }
 
 pub fn build_upstream_client(cfg: &ServerConfig) -> UpstreamClient {
-    build_upstream_client_inner(cfg, false)
+    build_upstream_client_inner(cfg, UpstreamProtocolMode::Auto)
+}
+
+/// Build an upstream client restricted to HTTP/1.1 ALPN (used for WebSocket upgrades over HTTPS).
+pub fn build_upstream_client_http1_only(cfg: &ServerConfig) -> UpstreamClient {
+    build_upstream_client_inner(cfg, UpstreamProtocolMode::Http1Only)
 }
 
 /// Build an upstream client configured for prior-knowledge HTTP/2 (supports h2c on `http://`
 /// upstreams as well as HTTP/2-only over `https://`).
 pub fn build_upstream_client_h2c(cfg: &ServerConfig) -> UpstreamClient {
-    build_upstream_client_inner(cfg, true)
+    build_upstream_client_inner(cfg, UpstreamProtocolMode::Http2Only)
 }
 
 fn apply_upstream_client_options(
@@ -229,17 +345,22 @@ fn apply_upstream_client_options(
     }
 }
 
-fn build_upstream_client_inner(cfg: &ServerConfig, http2_only: bool) -> UpstreamClient {
+fn build_upstream_client_inner(cfg: &ServerConfig, mode: UpstreamProtocolMode) -> UpstreamClient {
     crate::tls::ensure_crypto_provider();
 
     let mut http = HttpConnector::new();
     let mut builder = Client::builder(TokioExecutor::new());
-    apply_upstream_client_options(cfg, &mut http, &mut builder, http2_only);
+    apply_upstream_client_options(
+        cfg,
+        &mut http,
+        &mut builder,
+        mode == UpstreamProtocolMode::Http2Only,
+    );
 
     let https_builder = hyper_rustls::HttpsConnectorBuilder::new()
         .with_webpki_roots()
         .https_or_http();
-    let https = finish_https_connector(https_builder, http, http2_only);
+    let https = finish_https_connector(https_builder, http, mode);
 
     builder.build(https)
 }
@@ -278,8 +399,7 @@ impl ServerCertVerifier for NoCertificateVerification {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        #[allow(deprecated)]
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -291,6 +411,19 @@ pub fn build_custom_upstream_client(
     cfg: &ServerConfig,
     tls: &BackendTlsConfig,
     http2_only: bool,
+) -> Result<UpstreamClient, ConfigError> {
+    let mode = if http2_only {
+        UpstreamProtocolMode::Http2Only
+    } else {
+        UpstreamProtocolMode::Auto
+    };
+    build_custom_upstream_client_with_mode(cfg, tls, mode)
+}
+
+pub fn build_custom_upstream_client_with_mode(
+    cfg: &ServerConfig,
+    tls: &BackendTlsConfig,
+    mode: UpstreamProtocolMode,
 ) -> Result<UpstreamClient, ConfigError> {
     crate::tls::ensure_crypto_provider();
 
@@ -353,7 +486,12 @@ pub fn build_custom_upstream_client(
 
     let mut http = HttpConnector::new();
     let mut builder = Client::builder(TokioExecutor::new());
-    apply_upstream_client_options(cfg, &mut http, &mut builder, http2_only);
+    apply_upstream_client_options(
+        cfg,
+        &mut http,
+        &mut builder,
+        mode == UpstreamProtocolMode::Http2Only,
+    );
 
     let connector_builder = hyper_rustls::HttpsConnectorBuilder::new()
         .with_tls_config(client_tls_cfg)
@@ -367,7 +505,7 @@ pub fn build_custom_upstream_client(
         connector_builder
     };
 
-    let https = finish_https_connector(connector_builder, http, http2_only);
+    let https = finish_https_connector(connector_builder, http, mode);
 
     Ok(builder.build(https))
 }

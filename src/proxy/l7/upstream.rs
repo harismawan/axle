@@ -28,7 +28,10 @@ pub(crate) struct UpstreamHeaderCtx<'a> {
     pub forwarding_headers: &'a [(HeaderName, HeaderValue)],
     pub propagated_headers: &'a [(HeaderName, HeaderValue)],
     pub claim_headers: &'a [HeaderName],
-    pub is_ws: bool,
+    /// Forward `sec-websocket-*` headers (for both H1 and H2 RFC 8441 WebSocket upstreams).
+    pub forward_ws_headers: bool,
+    /// Emit HTTP/1.1 `Connection: Upgrade` / `Upgrade: websocket` headers (H1 WS upstreams only).
+    pub emit_h1_upgrade: bool,
     pub has_body: bool,
 }
 
@@ -43,8 +46,9 @@ pub(crate) fn populate_upstream_headers<
     out_hdrs: &mut HeaderMap,
     ctx: &UpstreamHeaderCtx<'_>,
 ) {
-    let is_ws = ALLOW_WS && ctx.is_ws;
-    let scan_req_headers = is_ws || !ctx.endpoint.input_headers.is_none();
+    let forward_ws = ALLOW_WS && ctx.forward_ws_headers;
+    let emit_h1_upgrade = ALLOW_WS && ctx.emit_h1_upgrade;
+    let scan_req_headers = forward_ws || !ctx.endpoint.input_headers.is_none();
 
     out_hdrs.reserve(
         (if scan_req_headers {
@@ -61,11 +65,15 @@ pub(crate) fn populate_upstream_headers<
     if scan_req_headers {
         for (name, value) in ctx.req_headers {
             let lower = name.as_str();
-            if is_ws {
+            if forward_ws {
                 if lower == "connection" || lower == "upgrade" {
                     continue;
                 }
                 if lower.starts_with("sec-websocket-") {
+                    // RFC 8441 §4 omits Sec-WebSocket-Key on HTTP/2 Extended CONNECT.
+                    if !emit_h1_upgrade && lower == "sec-websocket-key" {
+                        continue;
+                    }
                     if !ctx.backend.removes_request_header(name) {
                         out_hdrs.append(name.clone(), value.clone());
                     }
@@ -84,7 +92,7 @@ pub(crate) fn populate_upstream_headers<
                 out_hdrs.append(name.clone(), value.clone());
             }
         }
-        if is_ws {
+        if emit_h1_upgrade {
             // Emit canonical upgrade headers only (never forward arbitrary client Connection tokens).
             out_hdrs.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
             out_hdrs.insert(UPGRADE, HeaderValue::from_static("websocket"));

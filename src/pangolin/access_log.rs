@@ -1,0 +1,588 @@
+//! Non-blocking Traefik-compatible JSON Lines access log writer for Pangolin DMZ.
+//!
+//! Emits the exact JSON fields parsed by CrowdSec's `crowdsecurity/traefik-logs` acquisition
+//! parser (`ClientAddr`, `ClientHost`, `ClientPort`, `DownstreamStatus`, `DownstreamContentSize`,
+//! `Duration`, `OriginDuration`, `Overhead`, `RequestContentSize`, `RequestHost`, `RequestMethod`,
+//! `RequestPath`, `RequestProtocol`, `RequestScheme`, `RetryAttempts`, `RouterName`, `StartUTC`,
+//! `StartLocal`, `request_User-Agent`, `downstream_Content-Type`, `entryPointName`, `level`,
+//! `time`) via a bounded channel drained by a dedicated OS thread so disk I/O never stalls
+//! Tokio worker threads.
+
+use arc_swap::ArcSwapOption;
+use http::header::{CONTENT_LENGTH, CONTENT_TYPE, USER_AGENT};
+use http::Version;
+use serde::Serialize;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufWriter, Write};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::mpsc;
+use tracing::warn;
+
+const LOG_CHANNEL_CAPACITY: usize = 8_192;
+const DEFAULT_MAX_FILE_BYTES: u64 = 100 * 1024 * 1024; // 100 MiB (matches traefik_config.yml)
+const DEFAULT_MAX_BACKUPS: usize = 3;
+const EXTERNAL_ROTATE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+const REOPEN_RETRY_BACKOFF: Duration = Duration::from_secs(2);
+
+#[derive(Serialize)]
+struct TraefikAccessLogEntry<'a> {
+    #[serde(rename = "ClientAddr")]
+    client_addr: String,
+    #[serde(rename = "ClientHost")]
+    client_host: String,
+    #[serde(rename = "ClientPort")]
+    client_port: String,
+    #[serde(rename = "ClientUsername")]
+    client_username: &'static str,
+    #[serde(rename = "DownstreamContentSize")]
+    downstream_content_size: u64,
+    #[serde(rename = "DownstreamStatus")]
+    downstream_status: u16,
+    #[serde(rename = "Duration")]
+    duration_ns: u64,
+    #[serde(rename = "OriginDuration")]
+    origin_duration_ns: u64,
+    #[serde(rename = "OriginStatus")]
+    origin_status: u16,
+    #[serde(rename = "Overhead")]
+    overhead_ns: u64,
+    #[serde(rename = "RequestAddr")]
+    request_addr: &'a str,
+    #[serde(rename = "RequestContentSize")]
+    request_content_size: u64,
+    #[serde(rename = "RequestHost")]
+    request_host: &'a str,
+    #[serde(rename = "RequestMethod")]
+    request_method: &'a str,
+    #[serde(rename = "RequestPath")]
+    request_path: &'a str,
+    #[serde(rename = "RequestPort")]
+    request_port: &'static str,
+    #[serde(rename = "RequestProtocol")]
+    request_protocol: &'static str,
+    #[serde(rename = "RequestScheme")]
+    request_scheme: &'static str,
+    #[serde(rename = "RetryAttempts")]
+    retry_attempts: u32,
+    #[serde(rename = "RouterName")]
+    router_name: &'a str,
+    #[serde(rename = "StartLocal")]
+    start_local: &'a str,
+    #[serde(rename = "StartUTC")]
+    start_utc: &'a str,
+    #[serde(
+        rename = "downstream_Content-Type",
+        skip_serializing_if = "Option::is_none"
+    )]
+    downstream_content_type: Option<&'a str>,
+    #[serde(rename = "entryPointName")]
+    entry_point_name: &'a str,
+    level: &'static str,
+    msg: &'static str,
+    #[serde(rename = "request_User-Agent", skip_serializing_if = "Option::is_none")]
+    request_user_agent: Option<&'a str>,
+    time: &'a str,
+}
+
+/// Handle to the Traefik-format JSON access log writer backed by a dedicated OS thread.
+pub struct PangolinAccessLog {
+    tx: ArcSwapOption<mpsc::Sender<String>>,
+    writer_handle: parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
+    dropped: Arc<AtomicU64>,
+    http_entrypoint: String,
+    https_entrypoint: String,
+}
+
+impl PangolinAccessLog {
+    /// Open (or create) `path` and spawn the dedicated background OS writer thread.
+    pub fn spawn(
+        path: PathBuf,
+        http_entrypoint: String,
+        https_entrypoint: String,
+    ) -> io::Result<Arc<Self>> {
+        Self::spawn_with_rotation(
+            path,
+            http_entrypoint,
+            https_entrypoint,
+            DEFAULT_MAX_FILE_BYTES,
+            DEFAULT_MAX_BACKUPS,
+        )
+    }
+
+    pub fn spawn_with_rotation(
+        path: PathBuf,
+        http_entrypoint: String,
+        https_entrypoint: String,
+        max_bytes: u64,
+        max_backups: usize,
+    ) -> io::Result<Arc<Self>> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        // Validate writability eagerly at startup so misconfigured paths fail fast.
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let initial_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let writer_dropped = Arc::clone(&dropped);
+
+        let (tx, rx) = mpsc::channel::<String>(LOG_CHANNEL_CAPACITY);
+        let handle = std::thread::Builder::new()
+            .name("axle-access-log".to_string())
+            .spawn(move || {
+                writer_thread(
+                    path,
+                    file,
+                    initial_len,
+                    max_bytes,
+                    max_backups,
+                    rx,
+                    writer_dropped,
+                );
+            })?;
+
+        Ok(Arc::new(Self {
+            tx: ArcSwapOption::from(Some(Arc::new(tx))),
+            writer_handle: parking_lot::Mutex::new(Some(handle)),
+            dropped,
+            http_entrypoint,
+            https_entrypoint,
+        }))
+    }
+
+    /// Close the log channel and join the dedicated writer thread so all queued lines flush cleanly.
+    /// Call from a blocking context (e.g. `spawn_blocking`) during graceful shutdown.
+    pub fn flush_and_shutdown(&self) {
+        self.tx.store(None);
+        if let Some(handle) = self.writer_handle.lock().take() {
+            let _ = handle.join();
+        }
+    }
+
+    pub fn dropped_count(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    pub fn dropped_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.dropped)
+    }
+
+    /// Format and enqueue a Traefik-compatible JSON log line without blocking the caller.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record(
+        &self,
+        peer_addr: SocketAddr,
+        client_ip: std::net::IpAddr,
+        is_tls: bool,
+        parts: &http::request::Parts,
+        status: u16,
+        resp_headers: &http::HeaderMap,
+        duration_ns: u64,
+        router_name: Option<&str>,
+    ) {
+        let host = parts
+            .headers
+            .get(http::header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .or_else(|| parts.uri.authority().map(|a| a.as_str()))
+            .unwrap_or("-");
+        let host_no_port = if host.starts_with('[') {
+            host.find(']').map(|i| &host[..=i]).unwrap_or(host)
+        } else {
+            host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host)
+        };
+        let req_path = parts
+            .uri
+            .path_and_query()
+            .map(|pq| pq.as_str())
+            .unwrap_or_else(|| parts.uri.path());
+        let proto = match parts.version {
+            Version::HTTP_10 => "HTTP/1.0",
+            Version::HTTP_11 => "HTTP/1.1",
+            Version::HTTP_2 => "HTTP/2.0",
+            Version::HTTP_3 => "HTTP/3.0",
+            _ => "HTTP/1.1",
+        };
+
+        let end_time = SystemTime::now();
+        let start_time = end_time
+            .checked_sub(Duration::from_nanos(duration_ns))
+            .unwrap_or(end_time);
+        let start_ts = format_rfc3339_utc_nanos(start_time);
+        let end_ts = format_rfc3339_utc_nanos(end_time);
+
+        let canonical_client = client_ip.to_canonical();
+        let canonical_peer = peer_addr.ip().to_canonical();
+        let (client_addr, client_port) = if canonical_client == canonical_peer {
+            let port = peer_addr.port();
+            // Use SocketAddr formatting so IPv6 addresses are properly bracketed (`[ip]:port`).
+            (
+                SocketAddr::new(canonical_client, port).to_string(),
+                port.to_string(),
+            )
+        } else {
+            // Do not combine a forwarded client IP with the proxy peer's TCP port.
+            (canonical_client.to_string(), "-".to_string())
+        };
+
+        let request_content_size = parts
+            .headers
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let downstream_content_size = resp_headers
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+
+        let entry = TraefikAccessLogEntry {
+            client_addr,
+            client_host: canonical_client.to_string(),
+            client_port,
+            client_username: "-",
+            downstream_content_size,
+            downstream_status: status,
+            duration_ns,
+            origin_duration_ns: duration_ns,
+            origin_status: status,
+            overhead_ns: 0,
+            request_addr: host,
+            request_content_size,
+            request_host: host_no_port,
+            request_method: parts.method.as_str(),
+            request_path: req_path,
+            request_port: "-",
+            request_protocol: proto,
+            request_scheme: if is_tls { "https" } else { "http" },
+            retry_attempts: 0,
+            router_name: router_name.unwrap_or(""),
+            start_local: &start_ts,
+            start_utc: &start_ts,
+            downstream_content_type: resp_headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            entry_point_name: if is_tls {
+                &self.https_entrypoint
+            } else {
+                &self.http_entrypoint
+            },
+            level: "info",
+            msg: "",
+            request_user_agent: parts.headers.get(USER_AGENT).and_then(|v| v.to_str().ok()),
+            time: &end_ts,
+        };
+
+        if let Ok(mut line) = serde_json::to_string(&entry) {
+            line.push('\n');
+            let sent = self
+                .tx
+                .load()
+                .as_deref()
+                .is_some_and(|tx| tx.try_send(line).is_ok());
+            if !sent {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn file_identity(meta: &fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+#[cfg(not(unix))]
+fn file_identity(_meta: &fs::Metadata) -> (u64, u64) {
+    (0, 0)
+}
+
+struct ActiveLogFile {
+    writer: BufWriter<File>,
+    current_len: u64,
+    identity: Option<(u64, u64)>,
+}
+
+impl ActiveLogFile {
+    fn from_file(file: File, initial_len: u64) -> Self {
+        let identity = file.metadata().ok().map(|m| file_identity(&m));
+        Self {
+            writer: BufWriter::with_capacity(64 * 1024, file),
+            current_len: initial_len,
+            identity,
+        }
+    }
+
+    fn open(path: &Path) -> io::Result<Self> {
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        Ok(Self::from_file(file, len))
+    }
+
+    /// Detect external logrotate (rename/unlink + recreate) on Unix by comparing `(dev, ino)`.
+    #[cfg(unix)]
+    fn path_replaced(&self, path: &Path) -> bool {
+        let Some(open_id) = self.identity else {
+            return false;
+        };
+        match fs::metadata(path) {
+            Ok(meta) => file_identity(&meta) != open_id,
+            Err(_) => true,
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn path_replaced(&self, _path: &Path) -> bool {
+        false
+    }
+}
+
+fn writer_thread(
+    path: PathBuf,
+    initial_file: File,
+    initial_len: u64,
+    max_bytes: u64,
+    max_backups: usize,
+    mut rx: mpsc::Receiver<String>,
+    dropped: Arc<AtomicU64>,
+) {
+    let mut active: Option<ActiveLogFile> =
+        Some(ActiveLogFile::from_file(initial_file, initial_len));
+    let mut last_stat_check = Instant::now();
+    let mut next_reopen_at: Option<Instant> = None;
+
+    while let Some(first) = rx.blocking_recv() {
+        let mut batch = vec![first];
+        while let Ok(next) = rx.try_recv() {
+            batch.push(next);
+            if batch.len() >= 256 {
+                break;
+            }
+        }
+
+        // Check for external logrotate (move + create) periodically so writes follow the new file.
+        if let Some(ref cur) = active {
+            if last_stat_check.elapsed() >= EXTERNAL_ROTATE_CHECK_INTERVAL {
+                last_stat_check = Instant::now();
+                if cur.path_replaced(&path) {
+                    if let Some(mut old) = active.take() {
+                        let _ = old.writer.flush();
+                    }
+                    match ActiveLogFile::open(&path) {
+                        Ok(reopened) => {
+                            active = Some(reopened);
+                            next_reopen_at = None;
+                        }
+                        Err(e) => {
+                            warn!(
+                                path = %path.display(),
+                                error = %e,
+                                "failed to reopen Pangolin access log after external rotation; will retry"
+                            );
+                            next_reopen_at = Some(Instant::now() + REOPEN_RETRY_BACKOFF);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Recover gracefully if a previous reopen failed instead of terminating the writer forever.
+        if active.is_none() && next_reopen_at.is_none_or(|t| Instant::now() >= t) {
+            match ActiveLogFile::open(&path) {
+                Ok(reopened) => {
+                    active = Some(reopened);
+                    next_reopen_at = None;
+                }
+                Err(e) => {
+                    warn!(
+                        path = %path.display(),
+                        error = %e,
+                        "failed to reopen Pangolin access log; dropping batch and retrying later"
+                    );
+                    next_reopen_at = Some(Instant::now() + REOPEN_RETRY_BACKOFF);
+                }
+            }
+        }
+
+        let Some(ref mut cur) = active else {
+            dropped.fetch_add(batch.len() as u64, Ordering::Relaxed);
+            continue;
+        };
+
+        let mut write_failed = false;
+        let total_lines = batch.len();
+        let mut written_lines = 0usize;
+        for line in batch {
+            if let Err(e) = cur.writer.write_all(line.as_bytes()) {
+                warn!(path = %path.display(), error = %e, "failed to write Pangolin access log line");
+                write_failed = true;
+                break;
+            }
+            cur.current_len = cur.current_len.saturating_add(line.len() as u64);
+            written_lines += 1;
+        }
+        if write_failed {
+            let lost = if cur.writer.buffer().is_empty() {
+                total_lines - written_lines
+            } else {
+                total_lines
+            };
+            dropped.fetch_add(lost as u64, Ordering::Relaxed);
+            active = None;
+            next_reopen_at = Some(Instant::now() + REOPEN_RETRY_BACKOFF);
+            continue;
+        }
+        if let Err(e) = cur.writer.flush() {
+            warn!(
+                path = %path.display(),
+                error = %e,
+                dropped = written_lines,
+                "failed to flush Pangolin access log batch; will reopen after backoff"
+            );
+            dropped.fetch_add(written_lines as u64, Ordering::Relaxed);
+            active = None;
+            next_reopen_at = Some(Instant::now() + REOPEN_RETRY_BACKOFF);
+            continue;
+        }
+
+        if max_bytes > 0 && cur.current_len >= max_bytes {
+            active = None;
+            if let Err(e) = rotate_log_file(&path, max_backups) {
+                warn!(path = %path.display(), error = %e, "failed to rotate Pangolin access log");
+            }
+            match ActiveLogFile::open(&path) {
+                Ok(reopened) => {
+                    active = Some(reopened);
+                    next_reopen_at = None;
+                }
+                Err(e) => {
+                    warn!(
+                        path = %path.display(),
+                        error = %e,
+                        "failed to reopen Pangolin access log after rotation; will retry"
+                    );
+                    next_reopen_at = Some(Instant::now() + REOPEN_RETRY_BACKOFF);
+                }
+            }
+        }
+    }
+
+    if let Some(mut cur) = active {
+        if let Err(e) = cur.writer.flush() {
+            warn!(
+                path = %path.display(),
+                error = %e,
+                "failed to flush Pangolin access log on shutdown"
+            );
+        }
+    }
+}
+
+fn rotate_log_file(path: &Path, max_backups: usize) -> io::Result<()> {
+    if max_backups == 0 {
+        let _ = OpenOptions::new().write(true).truncate(true).open(path)?;
+        return Ok(());
+    }
+    let base = path.as_os_str().to_string_lossy();
+    for i in (1..max_backups).rev() {
+        let src = format!("{base}.{i}");
+        let dst = format!("{base}.{}", i + 1);
+        if Path::new(&src).exists() {
+            let _ = fs::rename(&src, &dst);
+        }
+    }
+    let first_backup = format!("{base}.1");
+    fs::rename(path, &first_backup)?;
+    Ok(())
+}
+
+/// Zero-dependency RFC 3339 UTC timestamp with nanosecond precision
+/// (`YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ`) using Howard Hinnant's civil-from-days algorithm.
+fn format_rfc3339_utc_nanos(ts: SystemTime) -> String {
+    let dur = ts.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = dur.as_secs();
+    let nanos = dur.subsec_nanos();
+    let days = (secs / 86_400) as i64;
+    let sod = secs % 86_400;
+    let hour = sod / 3_600;
+    let min = (sod % 3_600) / 60;
+    let sec = sod % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.{nanos:09}Z")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc3339_utc_format_is_valid() {
+        let ts = format_rfc3339_utc_nanos(SystemTime::now());
+        assert_eq!(ts.len(), 30);
+        assert!(ts.ends_with('Z'));
+        assert_eq!(&ts[4..5], "-");
+        assert_eq!(&ts[7..8], "-");
+        assert_eq!(&ts[10..11], "T");
+        assert_eq!(&ts[13..14], ":");
+        assert_eq!(&ts[16..17], ":");
+        assert_eq!(&ts[19..20], ".");
+    }
+
+    #[test]
+    fn ipv6_client_addr_is_bracketed_end_to_end() {
+        let dir = std::env::temp_dir().join(format!(
+            "axle-access-log-ipv6-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let log_path = dir.join("access.log");
+        let logger =
+            PangolinAccessLog::spawn(log_path.clone(), "web".into(), "websecure".into()).unwrap();
+        let peer: SocketAddr = "[2001:db8::1]:54321".parse().unwrap();
+        let req = http::Request::builder()
+            .method("GET")
+            .uri("/v6-check")
+            .header("host", "v6.example.com")
+            .body(())
+            .unwrap();
+        let (parts, ()) = req.into_parts();
+        let resp_headers = http::HeaderMap::new();
+        logger.record(
+            peer,
+            peer.ip(),
+            true,
+            &parts,
+            200,
+            &resp_headers,
+            1_000,
+            Some("v6-router@http"),
+        );
+        logger.flush_and_shutdown();
+        assert_eq!(logger.dropped_counter().load(Ordering::Relaxed), 0);
+
+        let content = fs::read_to_string(&log_path).unwrap();
+        let v: serde_json::Value = serde_json::from_str(content.trim()).unwrap();
+        assert_eq!(v["ClientAddr"], "[2001:db8::1]:54321");
+        assert_eq!(v["ClientHost"], "2001:db8::1");
+        assert_eq!(v["ClientPort"], "54321");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

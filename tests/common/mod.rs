@@ -138,8 +138,7 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifyCertVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        #[allow(deprecated)]
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -147,8 +146,7 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifyCertVerifier {
 
 /// Build a test-only `tokio_rustls::TlsConnector` that accepts any server certificate.
 pub fn build_insecure_tls_connector() -> TlsConnector {
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let client_cfg = Arc::new(
         rustls::ClientConfig::builder()
             .dangerous()

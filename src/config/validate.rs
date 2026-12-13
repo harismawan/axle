@@ -347,6 +347,19 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         .is_some_and(|ca| ca.mode != ClientAuthMode::None);
 
     if let Some(tls) = &cfg.server.tls {
+        if let Some(min_v) = tls.min_version.as_deref() {
+            if let Err(msg) = crate::tls::parse_tls_min_version_is_13(min_v) {
+                errors.push(format!("server.tls.min_version: {msg}"));
+            }
+        }
+        for (i, curve) in tls.curve_preferences.iter().enumerate() {
+            if !crate::tls::is_supported_kx_group(curve) {
+                errors.push(format!(
+                    "server.tls.curve_preferences[{i}]: unsupported TLS curve/PQ group '{curve}' \
+                     (supported: X25519MLKEM768, SecP256r1MLKEM768, MLKEM768, MLKEM1024, X25519, CurveP256, CurveP384)"
+                ));
+            }
+        }
         let has_cert = !tls.cert_path.trim().is_empty();
         let has_key = !tls.key_path.trim().is_empty();
         if has_cert != has_key {

@@ -9,6 +9,7 @@ use crate::proxy::l7::client::{
 use crate::proxy::l7::fast_http1::{execute_fast_http1_attempt, FastH1Body, FastPoolHandle};
 use crate::proxy::l7::upstream::{self, UpstreamHeaderCtx};
 use crate::proxy::l7::{full_body, ProxyBody};
+use base64::Engine as _;
 use bytes::Bytes;
 use http::header::{HeaderMap, HeaderName, HeaderValue, CONNECTION, HOST, TE, UPGRADE};
 use http::{Method, Request, StatusCode};
@@ -16,7 +17,7 @@ use hyper::body::Incoming;
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -29,14 +30,32 @@ const DEFAULT_WS_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 struct WsTunnelInner {
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
     idle_timeout: Duration,
-    tunnel_handle: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    active_tunnels: AtomicUsize,
+    tunnels: parking_lot::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    on_touch: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
-/// Per-connection lifecycle tracker for upgraded WebSocket tunnels.
-/// Attaching the spawned tunnel handle to the owning connection task ensures WebSockets:
+struct ActiveTunnelGuard(Arc<WsTunnelInner>);
+
+impl Drop for ActiveTunnelGuard {
+    fn drop(&mut self) {
+        // Refresh parent connection activity BEFORE decrementing `active_tunnels` so the
+        // keep-alive idle checker grants a full `idle_timeout` window after a long-lived
+        // HTTP/2 WebSocket stream closes.
+        if let Some(ref touch) = self.0.on_touch {
+            touch();
+        }
+        self.0.active_tunnels.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Per-connection lifecycle tracker for upgraded WebSocket tunnels (HTTP/1.1 RFC 6455 and
+/// multiplexed HTTP/2 RFC 8441 Extended CONNECT streams).
+/// Attaching spawned tunnel handles to the owning connection task ensures WebSockets:
 /// 1. Continue holding the `max_connections` semaphore permit and `active_connections` metric.
-/// 2. Participate in graceful shutdown via `shutdown_rx` and `active_tasks` draining.
-/// 3. Enforce `idle_timeout` on silent/half-open tunnels so sockets and `HostInFlightGuard` cannot leak.
+/// 2. Keep the parent HTTP/2 connection alive while any tunnel stream is active.
+/// 3. Participate in graceful shutdown via `shutdown_rx` and `active_tasks` draining.
+/// 4. Enforce `idle_timeout` on silent/half-open tunnels so sockets and `HostInFlightGuard` cannot leak.
 #[derive(Clone)]
 pub struct WsTunnelTracker {
     inner: Arc<WsTunnelInner>,
@@ -44,24 +63,55 @@ pub struct WsTunnelTracker {
 
 impl WsTunnelTracker {
     pub fn new(shutdown_rx: tokio::sync::watch::Receiver<bool>, idle_timeout: Duration) -> Self {
+        Self::new_inner(shutdown_rx, idle_timeout, None)
+    }
+
+    pub fn new_with_touch(
+        shutdown_rx: tokio::sync::watch::Receiver<bool>,
+        idle_timeout: Duration,
+        on_touch: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Self::new_inner(shutdown_rx, idle_timeout, Some(on_touch))
+    }
+
+    fn new_inner(
+        shutdown_rx: tokio::sync::watch::Receiver<bool>,
+        idle_timeout: Duration,
+        on_touch: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
         Self {
             inner: Arc::new(WsTunnelInner {
                 shutdown_rx,
                 idle_timeout,
-                tunnel_handle: parking_lot::Mutex::new(None),
+                active_tunnels: AtomicUsize::new(0),
+                tunnels: parking_lot::Mutex::new(Vec::new()),
+                on_touch,
             }),
         }
     }
 
+    fn begin_tunnel(&self) -> ActiveTunnelGuard {
+        self.inner.active_tunnels.fetch_add(1, Ordering::AcqRel);
+        ActiveTunnelGuard(Arc::clone(&self.inner))
+    }
+
     fn attach(&self, handle: tokio::task::JoinHandle<()>) {
-        if let Some(prev) = self.inner.tunnel_handle.lock().replace(handle) {
-            prev.abort();
-        }
+        let mut guard = self.inner.tunnels.lock();
+        guard.retain(|h| !h.is_finished());
+        guard.push(handle);
+    }
+
+    #[inline]
+    pub fn has_active_tunnels(&self) -> bool {
+        self.inner.active_tunnels.load(Ordering::Acquire) > 0
     }
 
     pub async fn await_tunnel(&self) {
-        let handle = self.inner.tunnel_handle.lock().take();
-        if let Some(h) = handle {
+        let handles: Vec<_> = {
+            let mut guard = self.inner.tunnels.lock();
+            std::mem::take(&mut *guard)
+        };
+        for h in handles {
             let _ = h.await;
         }
     }
@@ -118,10 +168,15 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for ActivityTrackedIo<T> {
     }
 }
 
+pub type BodyFrameRx = tokio::sync::mpsc::Receiver<Result<hyper::body::Frame<Bytes>, String>>;
+
 pub enum PassthroughReqBody {
     Empty,
     Buffered(Bytes),
     Stream(Incoming),
+    Channel(BodyFrameRx),
+    PrefixedStream(Box<(Bytes, Incoming)>),
+    PrefixedChannel(Box<(Bytes, BodyFrameRx)>),
 }
 
 pub enum PassthroughBody {
@@ -135,6 +190,111 @@ pub struct PassthroughResponse {
     pub status: StatusCode,
     pub headers: HeaderMap,
     pub body: PassthroughBody,
+}
+
+/// Client-side WebSocket upgrade protocol mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WsUpgradeMode {
+    None,
+    /// HTTP/1.1 `GET` + `Connection: Upgrade` + `Upgrade: websocket` (RFC 6455).
+    Http1,
+    /// HTTP/2 `CONNECT` + `:protocol = websocket` (RFC 8441 Extended CONNECT).
+    Http2Connect,
+}
+
+#[inline]
+pub fn is_h2_websocket_connect(
+    method: &Method,
+    version: http::Version,
+    extensions: &http::Extensions,
+) -> bool {
+    *method == Method::CONNECT
+        && version == http::Version::HTTP_2
+        && extensions
+            .get::<hyper::ext::Protocol>()
+            .is_some_and(|p| p.as_str().eq_ignore_ascii_case("websocket"))
+}
+
+/// Generate a fresh RFC 6455 16-byte CSPRNG `Sec-WebSocket-Key` (base64-encoded).
+fn generate_websocket_key() -> Result<String, BackendCallError> {
+    static FALLBACK_RNG: std::sync::OnceLock<&'static dyn rustls::crypto::SecureRandom> =
+        std::sync::OnceLock::new();
+    let rng: &dyn rustls::crypto::SecureRandom = if let Some(provider) =
+        rustls::crypto::CryptoProvider::get_default()
+    {
+        provider.secure_random
+    } else {
+        *FALLBACK_RNG.get_or_init(|| rustls::crypto::aws_lc_rs::default_provider().secure_random)
+    };
+    let mut raw = [0u8; 16];
+    rng.fill(&mut raw).map_err(|_| BackendCallError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: "CSPRNG failure generating WebSocket handshake key".into(),
+    })?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(raw))
+}
+
+/// Compute RFC 6455 §4.2.2 `Sec-WebSocket-Accept = Base64(SHA-1(key || GUID))` (zero-dependency).
+fn compute_websocket_accept(key: &str) -> String {
+    const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    let mut input = Vec::with_capacity(key.len() + WS_GUID.len());
+    input.extend_from_slice(key.as_bytes());
+    input.extend_from_slice(WS_GUID);
+    let digest = sha1_digest(&input);
+    base64::engine::general_purpose::STANDARD.encode(digest)
+}
+
+/// Compact pure-Rust RFC 3174 SHA-1 used exclusively for RFC 6455 `Sec-WebSocket-Accept`.
+fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity((data.len() + 9).next_multiple_of(64));
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 80];
+    for chunk in msg.as_chunks::<64>().0 {
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
+                _ => (b ^ c ^ d, 0xCA62C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
 }
 
 #[inline]
@@ -246,6 +406,7 @@ pub async fn execute_passthrough(
     filtered_query: Option<&str>,
     req_body: PassthroughReqBody,
     client_upgrade: Option<OnUpgrade>,
+    ws_mode: WsUpgradeMode,
     ws_tracker: Option<&WsTunnelTracker>,
     buffer_for_cache: bool,
     preserve_content_length: bool,
@@ -256,16 +417,46 @@ pub async fn execute_passthrough(
     let backend = &endpoint.backends[0];
     let mut cb_permit = upstream::acquire_backend_permit(backend, metrics, endpoint_deadline)?;
 
-    let is_ws =
-        client_upgrade.is_some() && !backend.http2_only && is_websocket_upgrade(req_headers);
-    let method = backend.method_override.as_ref().unwrap_or(req_method);
-
-    let (mut streamed_body, buffered_body) = match req_body {
-        PassthroughReqBody::Empty => (None, None),
-        PassthroughReqBody::Buffered(b) => (None, Some(b)),
-        PassthroughReqBody::Stream(incoming) => (Some(incoming), None),
+    let is_ws = client_upgrade.is_some()
+        && match ws_mode {
+            WsUpgradeMode::Http1 => !backend.http2_only && is_websocket_upgrade(req_headers),
+            WsUpgradeMode::Http2Connect => true,
+            WsUpgradeMode::None => false,
+        };
+    let upstream_ws_h2 = is_ws && ws_mode == WsUpgradeMode::Http2Connect && backend.http2_only;
+    let translate_h2_to_h1_ws =
+        is_ws && ws_mode == WsUpgradeMode::Http2Connect && !backend.http2_only;
+    let method = if translate_h2_to_h1_ws {
+        &Method::GET
+    } else if upstream_ws_h2 {
+        &Method::CONNECT
+    } else {
+        backend.method_override.as_ref().unwrap_or(req_method)
     };
-    let is_streamed = streamed_body.is_some();
+
+    let (mut streamed_body, mut channel_body, mut stream_prefix, buffered_body) = match req_body {
+        PassthroughReqBody::Empty => (None, None, None, None),
+        PassthroughReqBody::Buffered(b) => {
+            if b.len() > max_body_bytes {
+                return Err(BackendCallError {
+                    status: StatusCode::PAYLOAD_TOO_LARGE,
+                    message: "request body too large or unreadable".into(),
+                });
+            }
+            (None, None, None, Some(b))
+        }
+        PassthroughReqBody::Stream(incoming) => (Some(incoming), None, None, None),
+        PassthroughReqBody::Channel(rx) => (None, Some(rx), None, None),
+        PassthroughReqBody::PrefixedStream(boxed) => {
+            let (prefix, incoming) = *boxed;
+            (Some(incoming), None, Some(prefix), None)
+        }
+        PassthroughReqBody::PrefixedChannel(boxed) => {
+            let (prefix, rx) = *boxed;
+            (None, Some(rx), Some(prefix), None)
+        }
+    };
+    let is_streamed = streamed_body.is_some() || channel_body.is_some();
     let has_body = is_streamed || buffered_body.as_ref().is_some_and(|b| !b.is_empty());
     let body_err_kind = if is_streamed {
         Some(Arc::new(AtomicU8::new(BODY_ERR_NONE)))
@@ -409,7 +600,8 @@ pub async fn execute_passthrough(
                     forwarding_headers,
                     propagated_headers,
                     claim_headers,
-                    is_ws: false,
+                    forward_ws_headers: false,
+                    emit_h1_upgrade: false,
                     has_body,
                 };
                 if metrics_enabled {
@@ -538,13 +730,20 @@ pub async fn execute_passthrough(
             }
         }
 
-        let out_body = match streamed_body.take() {
-            Some(incoming) => UpstreamBody::stream(
+        let out_body = match (streamed_body.take(), channel_body.take()) {
+            (Some(incoming), _) => UpstreamBody::stream_with_prefix(
+                stream_prefix.take(),
                 incoming,
                 max_body_bytes,
                 Arc::clone(body_err_kind.as_ref().unwrap()),
             ),
-            None => match &buffered_body {
+            (None, Some(rx)) => UpstreamBody::channel_with_prefix(
+                stream_prefix.take(),
+                rx,
+                max_body_bytes,
+                Arc::clone(body_err_kind.as_ref().unwrap()),
+            ),
+            (None, None) => match &buffered_body {
                 Some(b) if !b.is_empty() => UpstreamBody::full(b.clone()),
                 _ => UpstreamBody::empty(),
             },
@@ -563,10 +762,35 @@ pub async fn execute_passthrough(
                 forwarding_headers,
                 propagated_headers,
                 claim_headers,
-                is_ws,
+                forward_ws_headers: is_ws,
+                emit_h1_upgrade: is_ws && !upstream_ws_h2,
                 has_body,
             },
         );
+        let expected_ws_accept = if translate_h2_to_h1_ws {
+            let ws_key = generate_websocket_key()?;
+            let expected = compute_websocket_accept(&ws_key);
+            let hdrs = upstream_req.headers_mut();
+            hdrs.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
+            hdrs.insert(UPGRADE, HeaderValue::from_static("websocket"));
+            if let Ok(key_hv) = HeaderValue::from_str(&ws_key) {
+                hdrs.insert(HeaderName::from_static("sec-websocket-key"), key_hv);
+            }
+            if !hdrs.contains_key("sec-websocket-version") {
+                hdrs.insert(
+                    HeaderName::from_static("sec-websocket-version"),
+                    HeaderValue::from_static("13"),
+                );
+            }
+            Some(expected)
+        } else if upstream_ws_h2 {
+            upstream_req
+                .extensions_mut()
+                .insert(hyper::ext::Protocol::from_static("websocket"));
+            None
+        } else {
+            None
+        };
 
         if metrics_enabled {
             metrics.inc_backend_request();
@@ -686,22 +910,56 @@ pub async fn execute_passthrough(
             }
         }
 
-        // Full-duplex WebSocket tunnel on 101 Switching Protocols
-        if is_ws && status == StatusCode::SWITCHING_PROTOCOLS {
+        // Full-duplex WebSocket tunnel:
+        // - HTTP/1.1 upstream: `101 Switching Protocols` (translated back to `200 OK` for RFC 8441 H2 clients)
+        // - HTTP/2 Extended CONNECT upstream: `200 OK`
+        let ws_handshake_ok = is_ws
+            && ((upstream_ws_h2 && status.is_success())
+                || (!upstream_ws_h2 && status == StatusCode::SWITCHING_PROTOCOLS));
+        if ws_handshake_ok {
+            if let Some(expected_accept) = expected_ws_accept.as_deref() {
+                let actual = resp
+                    .headers()
+                    .get("sec-websocket-accept")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim);
+                if actual != Some(expected_accept) {
+                    metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+                    backend.record_passive_outcome(host_slot.as_deref(), true);
+                    if let Some(permit) = cb_permit.take() {
+                        permit.record_failure();
+                    }
+                    return Err(BackendCallError {
+                        status: StatusCode::BAD_GATEWAY,
+                        message: "upstream returned invalid Sec-WebSocket-Accept header".into(),
+                    });
+                }
+            }
             backend.record_passive_outcome(host_slot.as_deref(), false);
             if let Some(permit) = cb_permit.take() {
                 permit.record_success();
             }
             let upstream_upgrade = hyper::upgrade::on(&mut resp);
             let (mut resp_parts, _) = resp.into_parts();
-            strip_hop_by_hop_in_place(&mut resp_parts.headers, true, false);
+            let keep_h1_upgrade_hdrs = ws_mode == WsUpgradeMode::Http1;
+            strip_hop_by_hop_in_place(&mut resp_parts.headers, keep_h1_upgrade_hdrs, false);
+            if ws_mode == WsUpgradeMode::Http2Connect {
+                resp_parts.headers.remove("sec-websocket-accept");
+            }
+            let client_status = if ws_mode == WsUpgradeMode::Http2Connect {
+                StatusCode::OK
+            } else {
+                status
+            };
 
             if let Some(client_upg) = client_upgrade {
                 let mut shutdown_rx = ws_tracker.map(|t| t.inner.shutdown_rx.clone());
                 let idle_timeout = ws_tracker
                     .map(|t| t.inner.idle_timeout)
                     .unwrap_or(DEFAULT_WS_IDLE_TIMEOUT);
+                let active_guard = ws_tracker.map(WsTunnelTracker::begin_tunnel);
                 let handle = tokio::spawn(async move {
+                    let _active_guard = active_guard;
                     let _host_in_flight = host_in_flight;
                     async fn wait_shutdown(rx: &mut Option<tokio::sync::watch::Receiver<bool>>) {
                         match rx.as_mut() {
@@ -793,9 +1051,24 @@ pub async fn execute_passthrough(
             }
 
             return Ok(PassthroughResponse {
-                status,
+                status: client_status,
                 headers: resp_parts.headers,
                 body: PassthroughBody::Stream(full_body(Bytes::new())),
+            });
+        }
+
+        if translate_h2_to_h1_ws && status.is_success() {
+            // Never return an ordinary HTTP/1.1 2xx response to an RFC 8441 H2 CONNECT client:
+            // hyper treats any 2xx response to CONNECT as an accepted tunnel upgrade and drops the
+            // HTTP body. Disarm the circuit breaker so probing non-WS GET routes cannot trip it.
+            backend.record_passive_outcome(host_slot.as_deref(), false);
+            if let Some(permit) = cb_permit.take() {
+                permit.disarm_non_failure();
+            }
+            return Err(BackendCallError {
+                status: StatusCode::BAD_GATEWAY,
+                message: "upstream did not upgrade to WebSocket (expected 101 Switching Protocols)"
+                    .into(),
             });
         }
 
@@ -938,4 +1211,20 @@ fn extract_cookie_value<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Option
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc6455_websocket_accept_vector() {
+        assert_eq!(
+            compute_websocket_accept("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+        let key = generate_websocket_key().unwrap();
+        assert_eq!(key.len(), 24);
+        assert_eq!(compute_websocket_accept(&key).len(), 28);
+    }
 }

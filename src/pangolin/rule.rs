@@ -74,11 +74,15 @@ impl TraefikRule {
         query: Option<&str>,
         client_ip: IpAddr,
     ) -> bool {
+        // Match Traefik v3 semantics when `--allow-encoded-slash` is enabled: decode `%2F`/`%2f`
+        // into `/` before evaluating Path / PathPrefix / PathRegexp rules so `/app%2Fprivate/x`
+        // routes to a protected `PathPrefix(/app/private)` router rather than bypassing into `/app`.
+        let effective_path = decode_encoded_slashes(path);
         eval_expr(
             &self.expr,
             host,
             method,
-            path,
+            effective_path.as_ref(),
             headers,
             query,
             client_ip.to_canonical(),
@@ -217,6 +221,44 @@ fn strip_host_port(host: &str) -> &str {
         _ => trimmed,
     };
     without_port.trim_end_matches('.')
+}
+
+/// Decode `%2F` / `%2f` sequences to `/` with zero allocation when no encoded slash is present.
+fn decode_encoded_slashes(path: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = path.as_bytes();
+    if !bytes.contains(&b'%') {
+        return std::borrow::Cow::Borrowed(path);
+    }
+    let mut i = 0usize;
+    let mut out: Option<String> = None;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1] == b'2'
+            && (bytes[i + 2] == b'f' || bytes[i + 2] == b'F')
+        {
+            let buf = out.get_or_insert_with(|| {
+                let mut s = String::with_capacity(path.len());
+                s.push_str(&path[..i]);
+                s
+            });
+            buf.push('/');
+            i += 3;
+            continue;
+        }
+        if let Some(ref mut buf) = out {
+            // `path` is valid UTF-8 and `%2f` only touches ASCII boundaries; copy char safely.
+            let ch = path[i..].chars().next().unwrap();
+            buf.push(ch);
+            i += ch.len_utf8();
+        } else {
+            i += 1;
+        }
+    }
+    match out {
+        Some(s) => std::borrow::Cow::Owned(s),
+        None => std::borrow::Cow::Borrowed(path),
+    }
 }
 
 /// Traefik v3 segment-aware `PathPrefix` matching:

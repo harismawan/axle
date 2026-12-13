@@ -420,8 +420,16 @@ async fn serve_connection_bounded<I>(
     let svc_activity = Arc::clone(&activity);
     // Format peer IP header once per TCP connection instead of per request
     let peer_ip_header = ip_to_header_value(peer_addr.ip());
-    let ws_tracker =
-        crate::proxy::l7::passthrough::WsTunnelTracker::new(conn_shutdown.clone(), timeouts.idle);
+    let ws_activity = Arc::clone(&activity);
+    let ws_tracker = crate::proxy::l7::passthrough::WsTunnelTracker::new_with_touch(
+        conn_shutdown.clone(),
+        timeouts.idle,
+        Arc::new(move || {
+            ws_activity
+                .last_activity_ms
+                .store(ws_activity.now_ms(), Ordering::Release);
+        }),
+    );
     let svc_ws_tracker = ws_tracker.clone();
 
     let service = service_fn(move |req| {
@@ -431,10 +439,14 @@ async fn serve_connection_bounded<I>(
         let client_cert = client_cert.clone();
         #[cfg(feature = "pangolin")]
         let negotiated_sni = negotiated_sni.clone();
-        let ws_tracker = if req.method() == http::Method::GET
+        let ws_tracker = if (req.method() == http::Method::GET
             && req.version() == http::Version::HTTP_11
-            && req.headers().contains_key(http::header::UPGRADE)
-        {
+            && req.headers().contains_key(http::header::UPGRADE))
+            || crate::proxy::l7::passthrough::is_h2_websocket_connect(
+                req.method(),
+                req.version(),
+                req.extensions(),
+            ) {
             Some(svc_ws_tracker.clone())
         } else {
             None
@@ -512,7 +524,8 @@ async fn serve_connection_bounded<I>(
         .http2()
         .timer(TokioTimer::new())
         .keep_alive_interval(timeouts.http2_keep_alive_interval)
-        .keep_alive_timeout(timeouts.http2_keep_alive_timeout);
+        .keep_alive_timeout(timeouts.http2_keep_alive_timeout)
+        .enable_connect_protocol();
 
     // Scope `conn` inside `'conn_loop` so it is ALWAYS dropped before `ws_tracker.await_tunnel()`.
     // Otherwise a pending `hyper::upgrade::on` inside the tunnel task could deadlock waiting for
@@ -615,7 +628,9 @@ async fn serve_connection_bounded<I>(
             let mut wait_ms = if h1_pending != 0 {
                 let elapsed = now_ms.saturating_sub(h1_pending - 1);
                 write_ms.saturating_sub(elapsed).max(1)
-            } else if activity.in_flight.load(Ordering::Acquire) > 0 {
+            } else if activity.in_flight.load(Ordering::Acquire) > 0
+                || ws_tracker.has_active_tunnels()
+            {
                 // Active response stream(s): wake within half a write_timeout so a newly stalled
                 // frame is caught promptly without per-frame Notify overhead on the hot path.
                 (write_ms / 2).max(1).min(idle_ms)
@@ -645,7 +660,9 @@ async fn serve_connection_bounded<I>(
                     break 'conn_loop;
                 }
                 _ = idle_sleep => {
-                    if activity.in_flight.load(Ordering::Acquire) == 0 {
+                    if activity.in_flight.load(Ordering::Acquire) == 0
+                        && !ws_tracker.has_active_tunnels()
+                    {
                         let now_ms = activity.now_ms();
                         let latest = activity.last_activity_ms.load(Ordering::Acquire);
                         if now_ms.saturating_sub(latest) >= idle_ms {
@@ -818,8 +835,50 @@ pub async fn run_server_with_tls_holder(
     })?;
 
     let tls_enabled = tls_holder.load().is_some();
+    let http3_enabled = snapshot.config.server.is_http3_enabled();
 
     let listener = TcpListener::bind(listen_addr).await?;
+    let bound_addr = listener.local_addr()?;
+
+    let http3_endpoint = if http3_enabled {
+        if snapshot.config.server.proxy_protocol {
+            warn!(
+                listen = %bound_addr,
+                "server.http3 cannot be enabled alongside server.proxy_protocol (PROXY protocol is TCP-only and raw UDP peers would skew ClientIP/rate-limit/CrowdSec); HTTP/3 will not start"
+            );
+            None
+        } else if tls_enabled {
+            let transport_settings =
+                crate::tls::QuicTransportSettings::from_server_config(&snapshot.config.server);
+            let ep =
+                crate::http3::bind_http3_endpoint(bound_addr, &tls_holder, transport_settings)?;
+            let effective_port = snapshot
+                .config
+                .server
+                .effective_http3_advertised_port()
+                .unwrap_or(bound_addr.port());
+            let ma = snapshot.config.server.http3_alt_svc_max_age;
+            let alt_svc_val =
+                http::HeaderValue::from_str(&format!("h3=\":{effective_port}\"; ma={ma}")).ok();
+            snapshot
+                .bound_http3_alt_svc
+                .store(Arc::new(alt_svc_val.clone()));
+            info!(
+                http3_listen = %bound_addr,
+                alt_svc = ?alt_svc_val,
+                "axle HTTP/3 (QUIC) listener bound alongside TLS listener"
+            );
+            Some(ep)
+        } else {
+            warn!(
+                listen = %bound_addr,
+                "server.http3 is enabled but TLS is not configured; HTTP/3 requires TLS and will not start"
+            );
+            None
+        }
+    } else {
+        None
+    };
 
     let http_listener = match &snapshot.config.server.http_listen {
         Some(http_str) => {
@@ -884,6 +943,7 @@ pub async fn run_server_with_tls_holder(
         gateway = %snapshot.config.name,
         listen = %listen_addr,
         tls = tls_enabled,
+        http3 = http3_endpoint.is_some(),
         proxy_protocol = snapshot.config.server.proxy_protocol,
         max_connections,
         endpoints = snapshot.config.endpoints.len(),
@@ -892,9 +952,18 @@ pub async fn run_server_with_tls_holder(
     drop(snapshot);
 
     let serve_ops = admin_listener.is_none();
-    let shared_public_sem = Arc::new(Semaphore::new(max_connections));
+    // Isolate HTTP/3 from TCP so UDP/QUIC floods can never starve TCP HTTPS while keeping
+    // the combined connection budget within `max_connections`.
+    let (tcp_max_conns, h3_max_conns) = if http3_endpoint.is_some() {
+        let h3_budget = (max_connections / 2).max(1);
+        let tcp_budget = max_connections.saturating_sub(h3_budget).max(1);
+        (tcp_budget, h3_budget)
+    } else {
+        (max_connections, 0)
+    };
+    let shared_public_sem = Arc::new(Semaphore::new(tcp_max_conns));
 
-    if admin_listener.is_some() || http_listener.is_some() {
+    if admin_listener.is_some() || http_listener.is_some() || http3_endpoint.is_some() {
         let (stop_tx, stop_rx_pub) = watch::channel(false);
         let mut stop_rx_pub = stop_rx_pub;
 
@@ -905,6 +974,26 @@ pub async fn run_server_with_tls_holder(
                 serve_admin_with_listener(admin_l, admin_holder, async move {
                     let _ = stop_rx_admin.changed().await;
                 })
+                .await
+            })
+        });
+
+        let http3_task = http3_endpoint.map(|h3_ep| {
+            let mut stop_rx_h3 = stop_tx.subscribe();
+            let h3_holder = Arc::clone(&state_holder);
+            let h3_tls = Arc::clone(&tls_holder);
+            let h3_sem = Arc::new(Semaphore::new(h3_max_conns));
+            tokio::spawn(async move {
+                crate::http3::serve_http3_listener(
+                    h3_ep,
+                    h3_holder,
+                    h3_tls,
+                    serve_ops,
+                    h3_sem,
+                    async move {
+                        let _ = stop_rx_h3.changed().await;
+                    },
+                )
                 .await
             })
         });
@@ -997,6 +1086,23 @@ pub async fn run_server_with_tls_holder(
                 }
                 Err(e) => {
                     error!(error = %e, "plain-HTTP listener task failed during shutdown");
+                }
+            }
+        }
+        if let Some(task) = http3_task {
+            match task.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    error!(error = %e, "HTTP/3 listener exited with error");
+                    if http_err.is_none() {
+                        http_err = Some(e);
+                    }
+                }
+                Err(e) => {
+                    error!(error = %e, "HTTP/3 listener task panicked");
+                    if http_err.is_none() {
+                        http_err = Some(std::io::Error::other(e.to_string()));
+                    }
                 }
             }
         }
@@ -1152,6 +1258,7 @@ pub async fn run_server_thread_per_core(
         };
 
         let tls_enabled = tls_holder.load().is_some();
+        let http3_enabled = snapshot.config.server.is_http3_enabled();
         let max_connections = snapshot.config.server.max_connections;
         let mtls_required = snapshot
             .config
@@ -1161,10 +1268,55 @@ pub async fn run_server_thread_per_core(
             .and_then(|t| t.client_auth.as_ref())
             .is_some_and(|ca| ca.mode == ClientAuthMode::Required);
 
+        let bound_pub_addr = pub_listeners[0].local_addr()?;
+        let http3_endpoint = if http3_enabled {
+            if snapshot.config.server.proxy_protocol {
+                warn!(
+                    listen = %bound_pub_addr,
+                    "server.http3 cannot be enabled alongside server.proxy_protocol (PROXY protocol is TCP-only and raw UDP peers would skew ClientIP/rate-limit/CrowdSec); HTTP/3 will not start"
+                );
+                None
+            } else if tls_enabled {
+                let transport_settings =
+                    crate::tls::QuicTransportSettings::from_server_config(&snapshot.config.server);
+                let ep = crate::http3::bind_http3_endpoint(
+                    bound_pub_addr,
+                    &tls_holder,
+                    transport_settings,
+                )?;
+                let effective_port = snapshot
+                    .config
+                    .server
+                    .effective_http3_advertised_port()
+                    .unwrap_or(bound_pub_addr.port());
+                let ma = snapshot.config.server.http3_alt_svc_max_age;
+                let alt_svc_val =
+                    http::HeaderValue::from_str(&format!("h3=\":{effective_port}\"; ma={ma}")).ok();
+                snapshot
+                    .bound_http3_alt_svc
+                    .store(Arc::new(alt_svc_val.clone()));
+                info!(
+                    http3_listen = %bound_pub_addr,
+                    alt_svc = ?alt_svc_val,
+                    "axle HTTP/3 (QUIC) listener bound alongside TLS listener"
+                );
+                Some(ep)
+            } else {
+                warn!(
+                    listen = %bound_pub_addr,
+                    "server.http3 is enabled but TLS is not configured; HTTP/3 requires TLS and will not start"
+                );
+                None
+            }
+        } else {
+            None
+        };
+
         info!(
             gateway = %snapshot.config.name,
-            listen = %listen_addr,
+            listen = %bound_pub_addr,
             tls = tls_enabled,
+            http3 = http3_endpoint.is_some(),
             workers = num_workers,
             proxy_protocol = snapshot.config.server.proxy_protocol,
             max_connections,
@@ -1175,11 +1327,39 @@ pub async fn run_server_thread_per_core(
 
         let serve_ops = admin_listener.is_none();
         let http_serve_ops = serve_ops && !mtls_required;
-        // Divide connection budget across workers (min 1 per worker) to avoid cross-core Semaphore contention.
-        let per_worker_max_conns = (max_connections / num_workers).max(1);
+        // Budget TCP workers + HTTP/3 within `max_connections` so total cap does not double.
+        let (tcp_budget, h3_budget) = if http3_endpoint.is_some() {
+            let h3_b = (max_connections / 2).max(1);
+            let tcp_b = max_connections.saturating_sub(h3_b).max(1);
+            (tcp_b, h3_b)
+        } else {
+            (max_connections, 0)
+        };
+        // Divide TCP connection budget across workers (min 1 per worker) to avoid cross-core Semaphore contention.
+        let per_worker_max_conns = (tcp_budget / num_workers).max(1);
         let (stop_tx, _) = watch::channel(false);
         let (worker_exit_tx, mut worker_exit_rx) =
             tokio::sync::mpsc::unbounded_channel::<(usize, std::io::Result<()>)>();
+
+        let mut http3_task = http3_endpoint.map(|h3_ep| {
+            let mut stop_rx_h3 = stop_tx.subscribe();
+            let h3_holder = Arc::clone(&state_holder);
+            let h3_tls = Arc::clone(&tls_holder);
+            let h3_sem = Arc::new(Semaphore::new(h3_budget));
+            tokio::spawn(async move {
+                crate::http3::serve_http3_listener(
+                    h3_ep,
+                    h3_holder,
+                    h3_tls,
+                    serve_ops,
+                    h3_sem,
+                    async move {
+                        let _ = stop_rx_h3.changed().await;
+                    },
+                )
+                .await
+            })
+        });
 
         struct WorkerExitGuard {
             worker_idx: usize,
@@ -1311,6 +1491,28 @@ pub async fn run_server_thread_per_core(
                     }
                 }
             }
+            h3_res = async {
+                match http3_task.as_mut() {
+                    Some(task) => task.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                http3_task = None;
+                match h3_res {
+                    Ok(Ok(())) => {
+                        error!("HTTP/3 listener exited unexpectedly");
+                        first_err = Some(std::io::Error::other("HTTP/3 listener exited unexpectedly"));
+                    }
+                    Ok(Err(e)) => {
+                        error!(error = %e, "HTTP/3 listener exited with error");
+                        first_err = Some(e);
+                    }
+                    Err(e) => {
+                        error!(error = %e, "HTTP/3 listener task failed");
+                        first_err = Some(std::io::Error::other(format!("HTTP/3 listener task failed: {e}")));
+                    }
+                }
+            }
             admin_res = async {
                 match admin_task.as_mut() {
                     Some(task) => task.await,
@@ -1335,6 +1537,26 @@ pub async fn run_server_thread_per_core(
             }
         }
         let _ = stop_tx.send(true);
+
+        if let Some(task) = http3_task {
+            match task.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    error!(error = %e, "HTTP/3 listener exited with error");
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+                Err(e) => {
+                    error!(error = %e, "HTTP/3 listener task failed");
+                    if first_err.is_none() {
+                        first_err = Some(std::io::Error::other(format!(
+                            "HTTP/3 listener task failed: {e}"
+                        )));
+                    }
+                }
+            }
+        }
 
         if let Some(task) = admin_task {
             match task.await {

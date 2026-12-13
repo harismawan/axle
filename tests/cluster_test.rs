@@ -4281,11 +4281,10 @@ async fn rediss_insecure_connects_without_prior_crypto_init() {
     let cert_der = cert.cert.der().clone();
     let key_der = PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
 
-    // Explicitly supply the ring provider to the mock server without touching the process-global
+    // Explicitly supply the aws-lc-rs provider to the mock server without touching the process-global
     // rustls default CryptoProvider, so RedisStore::new must install it itself.
-    #[allow(deprecated)]
-    let ring_provider = rustls::crypto::ring::default_provider();
-    let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(ring_provider))
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
