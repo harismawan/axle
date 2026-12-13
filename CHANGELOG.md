@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-13
+
+### Added
+- **HTTP/3 (QUIC) listener (`src/lib/http3.rs`)**:
+  - Built-in `quinn` + `h3` UDP listener on TLS endpoints (`server.tls.http3`, `--http3`, `--http3-advertised-port`) with automatic `Alt-Svc` advertisement, per-connection idle/shutdown handling, live SNI/TLS hot-reload, and ACME cert rotation support across YAML, `axle kube`, and `axle pangolin`.
+- **Native CrowdSec LAPI bouncer + AppSec WAF middleware (`src/middleware/crowdsec.rs`)**:
+  - Traefik `crowdsec-bouncer-traefik-plugin`-compatible live LAPI decision lookup with bounded sharded cache, fail-closed LAPI policy (`updateMaxFailure`), optional AppSec WAF inspection (`crowdsecAppsecHost`, configurable fail-open/fail-closed policies, body-size limits, streaming header-only fallback), and `X-Forwarded-For` trusted-IP filtering.
+- **Traefik-compatible JSON Lines access log writer (`src/pangolin/access_log.rs`)**:
+  - Dedicated background OS writer thread (`--access-log-file`) emitting `crowdsecurity/traefik-logs`-compatible JSON Lines with lock-free `ArcSwapOption` hot-path enqueue, external logrotate (`copytruncate` and inode replacement) detection, internal size rotation, graceful shutdown flush, and `axle_access_log_dropped_total` metric.
+- **Post-Quantum TLS 1.3 (`aws-lc-rs`) & Traefik `tls.options.default` policy**:
+  - Migrated TLS/QUIC crypto provider from `ring` to `aws-lc-rs` with `prefer-post-quantum` (`X25519MLKEM768` preferred by default, plus `SecP256r1MLKEM768`, `MLKEM768`, `MLKEM1024`, `X25519`, `CurveP256`, `CurveP384`).
+  - Added `min_version` / `minVersion: VersionTLS13` and `curve_preferences` / `curvePreferences` support across YAML (`server.tls`) and Pangolin `dynamic_config.yml` (`tls.options.default`).
+- **RFC 8441 WebSocket over HTTP/2 (`CONNECT :protocol=websocket`)**:
+  - Enabled HTTP/2 Extended CONNECT (`SETTINGS_ENABLE_CONNECT_PROTOCOL=1`) on the server with multi-tunnel `WsTunnelTracker` idle keep-alive refresh, full H2→H1 WebSocket translation (CSPRNG `Sec-WebSocket-Key`, RFC 3174 SHA-1 `Sec-WebSocket-Accept` verification, hop-by-hop stripping), H2→H2 passthrough (`http2_only: true`), and HTTP/1.1-only ALPN fallback (`UpstreamProtocolMode::Http1Only`) for WebSocket upgrades to TLS upstreams advertising `h2`.
+- **Traefik `redirectRegex` middleware & Pangolin DMZ parity**:
+  - Full `redirectRegex` support with open-redirect (`//`, `/\`, non-HTTP scheme), CRLF, origin-relative self-loop, and Badger-stripped query hardening, plus `--web-middlewares`, `--websecure-middlewares`, and `--allow-encoded-slash` (`%2F`-aware rule matching and `%2F`-preserving `ReplacePathRegex`).
+- **Pure-Rust performance & regression suite (`examples/perf_test.rs`)**:
+  - Replaced shell harness with a 29-scenario self-contained Rust benchmark suite covering HTTP/1.1, TLS/HTTP/2, HTTP/3 (QUIC), CrowdSec LAPI + AppSec, Badger, Traefik JSON access logging, and RFC 8441 WebSocket over HTTP/2, with updated `v0.1.4` benchmark & architecture SVGs (`docs/images/`).
+
+### Changed
+- Organized core library modules cleanly under `src/lib/` (`http3.rs`, `metrics.rs`, `proxy_protocol.rs`, `router.rs`, `server.rs`, `sharded_map.rs`, `telemetry.rs`, `tls.rs`).
+- Upgraded all GitHub Actions workflows (`.github/workflows/ci.yml`, `.github/workflows/release.yml`) from deprecated Node.js 20 actions to SHA-pinned Node.js 24 releases.
+
+### Fixed
+- Guarded empty `FEATURE_ARGS` array expansion in `scripts/build_pgo.sh` for macOS bash 3.2 compatibility (`set -u`).
+- Hardened Pangolin translator edge cases: prevented empty-backend self-redirect loops (`508 Loop Detected`), split dual-protocol routers with `redirectScheme`/HSTS, failed closed on broken nested middleware chains, and deduplicated middleware references cleanly.
+
 ## [0.1.3] - 2026-12-13
 
 ### Added
