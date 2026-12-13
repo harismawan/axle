@@ -991,7 +991,7 @@ pub async fn handle_request_with_conn_ctx(
     check_ws_upgrade: bool,
 ) -> Result<Response<ProxyBody>, std::convert::Infallible> {
     let metrics_enabled = state.config.server.metrics_enabled;
-    let start = if metrics_enabled || state.config.server.access_log {
+    let start = if metrics_enabled || state.config.any_access_log {
         Some(Instant::now())
     } else {
         None

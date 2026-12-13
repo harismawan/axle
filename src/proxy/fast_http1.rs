@@ -259,22 +259,30 @@ pub(crate) fn clear_thread_pool() {
     FAST_H1_POOL.with(|p| p.borrow_mut().hosts.clear());
 }
 
+fn resolve_connect_target(target_uri: &Uri) -> Result<(&str, u16), (StatusCode, String)> {
+    let host_raw = target_uri.host().ok_or_else(|| {
+        (
+            StatusCode::BAD_GATEWAY,
+            "missing host in upstream URI".into(),
+        )
+    })?;
+    let host = host_raw.trim_start_matches('[').trim_end_matches(']');
+    let port = target_uri.port_u16().unwrap_or(80);
+    Ok((host, port))
+}
+
 async fn connect_fresh(
-    authority: &str,
+    target_uri: &Uri,
     cfg: &FastPoolConfig,
     deadline: Option<tokio::time::Instant>,
 ) -> Result<PooledH1Conn, (StatusCode, String)> {
+    let (host, port) = resolve_connect_target(target_uri)?;
     let connect_fut = async {
-        // Fast path: numeric IP:port (avoids DNS resolver threadpool hop completely)
-        if let Ok(sock_addr) = authority.parse::<SocketAddr>() {
-            TcpStream::connect(sock_addr).await
-        } else if let Some((host, port_str)) = authority.rsplit_once(':') {
-            let port: u16 = port_str.parse().unwrap_or(80);
-            let host = host.trim_start_matches('[').trim_end_matches(']');
-            TcpStream::connect((host, port)).await
+        // Fast path: numeric IPv4 or IPv6 literal (avoids DNS resolver threadpool hop completely)
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            TcpStream::connect(SocketAddr::new(ip, port)).await
         } else {
-            let host = authority.trim_start_matches('[').trim_end_matches(']');
-            TcpStream::connect((host, 80u16)).await
+            TcpStream::connect((host, port)).await
         }
     };
 
@@ -436,6 +444,7 @@ fn serialize_request(
 }
 
 /// Parsed HTTP/1.1 response header metadata.
+#[derive(Debug)]
 struct ParsedRespHead {
     status: StatusCode,
     headers: HeaderMap,
@@ -467,6 +476,7 @@ fn parse_response_head(
 
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
+    let mut saw_transfer_encoding = false;
     let mut saw_conn_close = false;
     let mut saw_conn_keep_alive = false;
     let mut nominated: SmallVec<[HeaderName; 4]> = SmallVec::new();
@@ -483,9 +493,16 @@ fn parse_response_head(
                     )
                 })?
                 .trim();
-            // RFC 9112 §6.3: comma-separated identical values or multiple identical headers
+            // RFC 9112 §6.3: comma-separated identical values or multiple identical headers (1*DIGIT only)
             for part in s.split(',') {
-                let parsed: usize = part.trim().parse().map_err(|_| {
+                let p = part.trim();
+                if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err((
+                        StatusCode::BAD_GATEWAY,
+                        "invalid upstream content-length".into(),
+                    ));
+                }
+                let parsed: usize = p.parse().map_err(|_| {
                     (
                         StatusCode::BAD_GATEWAY,
                         "invalid upstream content-length".into(),
@@ -503,11 +520,32 @@ fn parse_response_head(
                 }
             }
         } else if name_bytes.eq_ignore_ascii_case(b"transfer-encoding") {
-            if let Ok(s) = std::str::from_utf8(h.value) {
-                for tok in s.split(',') {
-                    if tok.trim().eq_ignore_ascii_case("chunked") {
-                        is_chunked = true;
+            saw_transfer_encoding = true;
+            let s = std::str::from_utf8(h.value).map_err(|_| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    "invalid upstream transfer-encoding header".into(),
+                )
+            })?;
+            for tok in s.split(',') {
+                let t = tok.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if t.eq_ignore_ascii_case("chunked") {
+                    if is_chunked {
+                        return Err((
+                            StatusCode::BAD_GATEWAY,
+                            "duplicate chunked transfer-encoding from upstream".into(),
+                        ));
                     }
+                    is_chunked = true;
+                } else {
+                    // RFC 9112 §6.3: reject unsupported / non-final transfer-codings to prevent framing desync
+                    return Err((
+                        StatusCode::BAD_GATEWAY,
+                        format!("unsupported upstream transfer-encoding: {t}"),
+                    ));
                 }
             }
         } else if name_bytes.eq_ignore_ascii_case(b"connection") {
@@ -529,9 +567,23 @@ fn parse_response_head(
         }
     }
 
-    // RFC 9112 §6.3: Transfer-Encoding overrides Content-Length
+    if saw_transfer_encoding && !is_chunked {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            "invalid empty upstream transfer-encoding header".into(),
+        ));
+    }
+
+    // RFC 9112 §6.3: Transfer-Encoding overrides Content-Length; do not reuse a connection that
+    // sent both TE and CL (potential upstream framing ambiguity). Also never pool 101 upgraded sockets.
     if is_chunked {
+        if content_length.is_some() {
+            saw_conn_close = true;
+        }
         content_length = None;
+    }
+    if status == StatusCode::SWITCHING_PROTOCOLS {
+        saw_conn_close = true;
     }
 
     let conn_close = if version == 0 {
@@ -697,14 +749,37 @@ async fn execute_fast_http1_inner(
     host_in_flight: Option<HostInFlightGuard>,
     deadline: Option<tokio::time::Instant>,
 ) -> Result<FastH1Response, (StatusCode, String, bool)> {
-    // Allow at most 1 transparent reconnect if a reused idle keep-alive socket was closed by upstream
-    let mut allow_stale_retry = true;
+    // Allow at most 1 transparent reconnect on stale keep-alive sockets for idempotent methods.
+    // Non-idempotent methods (POST/PATCH) probe pooled sockets for EOF before writing and never
+    // silently re-send after `write_all` succeeds.
+    let is_idempotent = method.is_idempotent();
+    let mut allow_stale_retry = is_idempotent;
 
     let (mut conn, head) = loop {
-        let (mut conn, reused) = match pool.pop(authority) {
+        let popped = if is_idempotent {
+            pool.pop(authority)
+        } else {
+            // Discard already-closed/dirty idle sockets before writing a non-idempotent request
+            let mut healthy = None;
+            while let Some(candidate) = pool.pop(authority) {
+                let mut probe = [0u8; 1];
+                match candidate.stream.try_read(&mut probe) {
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        healthy = Some(candidate);
+                        break;
+                    }
+                    _ => {
+                        // Peer sent FIN, unsolicited bytes, or error: drop and check next idle conn
+                    }
+                }
+            }
+            healthy
+        };
+
+        let (mut conn, reused) = match popped {
             Some(c) => (c, true),
             None => (
-                connect_fresh(authority, &pool.cfg, deadline)
+                connect_fresh(target_uri, &pool.cfg, deadline)
                     .await
                     .map_err(|(s, m)| (s, m, true))?,
                 false,
@@ -1311,5 +1386,212 @@ impl Body for FastHttp1Stream {
             StreamMode::Fixed { remaining } => SizeHint::with_exact(remaining as u64),
             StreamMode::Chunked(_) | StreamMode::UntilEof => SizeHint::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::compiled::CompiledGateway;
+    use crate::config::GatewayConfig;
+    use crate::metrics::Metrics;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn resolve_connect_target_handles_ipv6_ipv4_and_hostnames() {
+        let u1: Uri = "http://[::1]/ping".parse().unwrap();
+        assert_eq!(resolve_connect_target(&u1).unwrap(), ("::1", 80));
+
+        let u2: Uri = "http://[::1]:8080/ping".parse().unwrap();
+        assert_eq!(resolve_connect_target(&u2).unwrap(), ("::1", 8080));
+
+        let u3: Uri = "http://127.0.0.1:9001/v1".parse().unwrap();
+        assert_eq!(resolve_connect_target(&u3).unwrap(), ("127.0.0.1", 9001));
+
+        let u4: Uri = "http://backend.internal/health".parse().unwrap();
+        assert_eq!(
+            resolve_connect_target(&u4).unwrap(),
+            ("backend.internal", 80)
+        );
+    }
+
+    #[test]
+    fn parse_response_head_enforces_rfc9112_framing() {
+        // Unsupported Transfer-Encoding must fail with 502
+        let raw_gzip = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nContent-Length: 4\r\n\r\n";
+        let err = try_parse_head(raw_gzip, false).unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_GATEWAY);
+
+        // Non-final chunked Transfer-Encoding must fail with 502
+        let raw_nonfinal = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n";
+        let err = try_parse_head(raw_nonfinal, false).unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_GATEWAY);
+
+        // Duplicate chunked Transfer-Encoding must fail with 502
+        let raw_dup = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n";
+        let err = try_parse_head(raw_dup, false).unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_GATEWAY);
+
+        // Empty Transfer-Encoding must fail with 502
+        let raw_empty_te = b"HTTP/1.1 200 OK\r\nTransfer-Encoding:   \r\n\r\n";
+        let err = try_parse_head(raw_empty_te, false).unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_GATEWAY);
+
+        // Signed Content-Length (+5) must fail with 502
+        let raw_plus_cl = b"HTTP/1.1 200 OK\r\nContent-Length: +5\r\n\r\n";
+        let err = try_parse_head(raw_plus_cl, false).unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_GATEWAY);
+
+        // Both Transfer-Encoding: chunked and Content-Length -> chunked wins and conn_close = true
+        let raw_both =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n";
+        let (_, head) = try_parse_head(raw_both, false).unwrap().unwrap();
+        assert!(head.is_chunked);
+        assert_eq!(head.content_length, None);
+        assert!(head.conn_close);
+
+        // 101 Switching Protocols must never be pooled (conn_close = true)
+        let raw_101 = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n";
+        let (_, head) = try_parse_head(raw_101, false).unwrap().unwrap();
+        assert_eq!(head.status, StatusCode::SWITCHING_PROTOCOLS);
+        assert!(head.conn_close);
+    }
+
+    #[tokio::test]
+    async fn non_idempotent_post_probes_stale_socket_and_does_not_duplicate_on_post_write_eof() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let post_count = Arc::new(AtomicUsize::new(0));
+        let post_count_srv = Arc::clone(&post_count);
+
+        // Mock upstream:
+        // Conn 1: answers GET /warm with 200 OK (keep-alive), then reads POST /crash and closes WITHOUT replying.
+        // Conn 2: answers POST /ok with 200 OK.
+        let srv = tokio::spawn(async move {
+            // Connection 1
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = s1.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            s1.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+
+            // Wait for POST on reused connection, count it, and abruptly close without response
+            let n2 = s1.read(&mut buf).await.unwrap();
+            if n2 > 0 {
+                post_count_srv.fetch_add(1, Ordering::SeqCst);
+            }
+            drop(s1);
+
+            // Connection 2: if client sends another POST, answer 200 OK and count it
+            if let Ok(Ok((mut s2, _))) =
+                tokio::time::timeout(Duration::from_secs(1), listener.accept()).await
+            {
+                let n3 = s2.read(&mut buf).await.unwrap();
+                if n3 > 0 {
+                    post_count_srv.fetch_add(1, Ordering::SeqCst);
+                }
+                s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let yaml = format!(
+            r#"
+name: test-fast-h1
+endpoints:
+  - path: /api
+    method: ANY
+    output_encoding: no-op
+    backends:
+      - hosts: ["http://{addr}"]
+        url_pattern: "/api"
+"#
+        );
+        let cfg: GatewayConfig = serde_saphyr::from_str(&yaml).unwrap();
+        let metrics = Metrics::new();
+        let compiled = CompiledGateway::compile(&cfg, &metrics).unwrap();
+        let ep = &compiled.endpoints[0];
+        let be = &ep.backends[0];
+
+        let pool = FastPoolHandle::new(FastPoolConfig {
+            connect_timeout: Duration::from_secs(2),
+            idle_timeout: Duration::from_secs(30),
+            max_idle_per_host: 4,
+            tcp_nodelay: true,
+            tcp_keepalive: None,
+        });
+        let authority = addr.to_string();
+        let uri: Uri = format!("http://{addr}/api").parse().unwrap();
+        let empty_hdrs = HeaderMap::new();
+        let ctx = UpstreamHeaderCtx {
+            req_headers: &empty_hdrs,
+            req_authority: None,
+            endpoint: ep,
+            backend: be,
+            forwarding_headers: &[],
+            propagated_headers: &[],
+            claim_headers: &[],
+            conn_nominated: &[],
+            has_body: false,
+            is_ws: false,
+        };
+        let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+
+        // 1. Warm pool with GET
+        let resp = execute_fast_http1_attempt(
+            &authority,
+            &Method::GET,
+            &uri,
+            &ctx,
+            None,
+            &pool,
+            false,
+            false,
+            false,
+            1024 * 1024,
+            None,
+            true,
+            dl,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status, StatusCode::OK);
+
+        // 2. Send POST on reused socket; upstream receives it and closes without response ->
+        // must return 502 and must NOT retry/duplicate the POST!
+        let body = Bytes::from_static(b"payload");
+        let ctx_post = UpstreamHeaderCtx {
+            has_body: true,
+            ..ctx
+        };
+        let err = execute_fast_http1_attempt(
+            &authority,
+            &Method::POST,
+            &uri,
+            &ctx_post,
+            Some(&body),
+            &pool,
+            false,
+            false,
+            false,
+            1024 * 1024,
+            None,
+            true,
+            dl,
+        )
+        .await
+        .err()
+        .expect("POST after upstream crash must return 502");
+        assert_eq!(err.0, StatusCode::BAD_GATEWAY);
+
+        // Upstream must have seen exactly 1 POST (no silent duplicate retry)
+        assert_eq!(post_count.load(Ordering::SeqCst), 1);
+        srv.abort();
     }
 }

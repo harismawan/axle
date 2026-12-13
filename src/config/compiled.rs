@@ -3098,6 +3098,7 @@ pub struct CompiledGateway {
     pub global_cache_budget: Arc<GlobalCacheBudget>,
     pub default_backend: Option<Arc<CompiledEndpoint>>,
     pub endpoints: Vec<Arc<CompiledEndpoint>>,
+    pub any_access_log: bool,
     pub reload_state: ReloadStateRegistry,
 }
 
@@ -3260,6 +3261,10 @@ impl CompiledGateway {
             None => None,
         };
 
+        let any_access_log = cfg.server.access_log
+            || endpoints.iter().any(|e| e.access_log)
+            || default_backend.as_ref().is_some_and(|e| e.access_log);
+
         Ok((
             Self {
                 name: cfg.name.clone(),
@@ -3286,6 +3291,7 @@ impl CompiledGateway {
                 global_cache_budget,
                 default_backend,
                 endpoints,
+                any_access_log,
                 reload_state: next_state,
             },
             resets,
@@ -3962,5 +3968,34 @@ endpoints:
         assert!(compiled.endpoints[1].needs_path_validation);
         assert!(compiled.endpoints[2].needs_path_validation);
         assert!(!compiled.endpoints[3].needs_path_validation);
+    }
+
+    #[test]
+    fn compiled_gateway_any_access_log_tracks_per_endpoint_override() {
+        let yaml_off = r#"
+server:
+  access_log: false
+endpoints:
+  - path: /a
+    method: GET
+    backends: [{ hosts: ["http://127.0.0.1:8080"] }]
+"#;
+        let cfg_off: GatewayConfig = serde_saphyr::from_str(yaml_off).unwrap();
+        let metrics = Metrics::new();
+        let compiled_off = CompiledGateway::compile(&cfg_off, &metrics).unwrap();
+        assert!(!compiled_off.any_access_log);
+
+        let yaml_ep = r#"
+server:
+  access_log: false
+endpoints:
+  - path: /a
+    method: GET
+    access_log: true
+    backends: [{ hosts: ["http://127.0.0.1:8080"] }]
+"#;
+        let cfg_ep: GatewayConfig = serde_saphyr::from_str(yaml_ep).unwrap();
+        let compiled_ep = CompiledGateway::compile(&cfg_ep, &metrics).unwrap();
+        assert!(compiled_ep.any_access_log);
     }
 }

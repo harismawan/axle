@@ -1155,8 +1155,27 @@ pub async fn run_server_thread_per_core(
         // Divide connection budget across workers (min 1 per worker) to avoid cross-core Semaphore contention.
         let per_worker_max_conns = (max_connections / num_workers).max(1);
         let (stop_tx, _) = watch::channel(false);
+        let (worker_exit_tx, mut worker_exit_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(usize, std::io::Result<()>)>();
 
-        let admin_task = admin_listener.map(|admin_l| {
+        struct WorkerExitGuard {
+            worker_idx: usize,
+            tx: tokio::sync::mpsc::UnboundedSender<(usize, std::io::Result<()>)>,
+            result: Option<std::io::Result<()>>,
+        }
+        impl Drop for WorkerExitGuard {
+            fn drop(&mut self) {
+                let res = self.result.take().unwrap_or_else(|| {
+                    Err(std::io::Error::other(format!(
+                        "axle worker {} panicked",
+                        self.worker_idx
+                    )))
+                });
+                let _ = self.tx.send((self.worker_idx, res));
+            }
+        }
+
+        let mut admin_task = admin_listener.map(|admin_l| {
             let mut stop_rx_admin = stop_tx.subscribe();
             let admin_holder = Arc::clone(&state_holder);
             tokio::spawn(async move {
@@ -1178,24 +1197,56 @@ pub async fn run_server_thread_per_core(
             let w_holder = Arc::clone(&state_holder);
             let w_tls = Arc::clone(&tls_holder);
             let mut w_stop = stop_tx.subscribe();
+            let w_exit_tx = worker_exit_tx.clone();
 
             let handle = std::thread::Builder::new()
                 .name(format!("axle-worker-{worker_idx}"))
                 .spawn(move || -> std::io::Result<()> {
+                    let mut exit_guard = WorkerExitGuard {
+                        worker_idx,
+                        tx: w_exit_tx,
+                        result: None,
+                    };
                     crate::proxy::fast_http1::set_thread_per_core_mode(true);
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()?;
-                    rt.block_on(async move {
-                        let pub_l = TcpListener::from_std(pub_std)?;
-                        let w_sem = Arc::new(Semaphore::new(per_worker_max_conns));
-                        if let Some(h_std) = http_std {
-                            let http_l = TcpListener::from_std(h_std)?;
-                            let mut h_stop = w_stop.clone();
-                            let h_holder = Arc::clone(&w_holder);
-                            let no_tls = Arc::new(ArcSwap::from_pointee(None));
-                            let h_sem = Arc::clone(&w_sem);
-                            let (pub_res, http_res) = tokio::join!(
+                    let res = (|| -> std::io::Result<()> {
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()?;
+                        rt.block_on(async move {
+                            let pub_l = TcpListener::from_std(pub_std)?;
+                            let w_sem = Arc::new(Semaphore::new(per_worker_max_conns));
+                            if let Some(h_std) = http_std {
+                                let http_l = TcpListener::from_std(h_std)?;
+                                let mut h_stop = w_stop.clone();
+                                let h_holder = Arc::clone(&w_holder);
+                                let no_tls = Arc::new(ArcSwap::from_pointee(None));
+                                let h_sem = Arc::clone(&w_sem);
+                                let (pub_res, http_res) = tokio::join!(
+                                    serve_listener_inner(
+                                        pub_l,
+                                        w_holder,
+                                        w_tls,
+                                        ListenerMode::Public { serve_ops },
+                                        w_sem,
+                                        async move {
+                                            let _ = w_stop.changed().await;
+                                        },
+                                    ),
+                                    serve_listener_inner(
+                                        http_l,
+                                        h_holder,
+                                        no_tls,
+                                        ListenerMode::Public {
+                                            serve_ops: http_serve_ops,
+                                        },
+                                        h_sem,
+                                        async move {
+                                            let _ = h_stop.changed().await;
+                                        },
+                                    )
+                                );
+                                pub_res.and(http_res)
+                            } else {
                                 serve_listener_inner(
                                     pub_l,
                                     w_holder,
@@ -1205,43 +1256,63 @@ pub async fn run_server_thread_per_core(
                                     async move {
                                         let _ = w_stop.changed().await;
                                     },
-                                ),
-                                serve_listener_inner(
-                                    http_l,
-                                    h_holder,
-                                    no_tls,
-                                    ListenerMode::Public {
-                                        serve_ops: http_serve_ops,
-                                    },
-                                    h_sem,
-                                    async move {
-                                        let _ = h_stop.changed().await;
-                                    },
                                 )
-                            );
-                            pub_res.and(http_res)
-                        } else {
-                            serve_listener_inner(
-                                pub_l,
-                                w_holder,
-                                w_tls,
-                                ListenerMode::Public { serve_ops },
-                                w_sem,
-                                async move {
-                                    let _ = w_stop.changed().await;
-                                },
-                            )
-                            .await
-                        }
-                    })
+                                .await
+                            }
+                        })
+                    })();
+                    exit_guard.result = Some(match &res {
+                        Ok(()) => Ok(()),
+                        Err(e) => Err(std::io::Error::new(e.kind(), e.to_string())),
+                    });
+                    res
                 })?;
             worker_handles.push(handle);
         }
-
-        shutdown.await;
-        let _ = stop_tx.send(true);
+        drop(worker_exit_tx);
 
         let mut first_err: Option<std::io::Error> = None;
+        tokio::select! {
+            _ = shutdown => {}
+            Some((worker_idx, res)) = worker_exit_rx.recv() => {
+                match res {
+                    Ok(()) => {
+                        error!(worker = worker_idx, "axle worker exited unexpectedly");
+                        first_err = Some(std::io::Error::other(format!(
+                            "axle worker {worker_idx} exited unexpectedly"
+                        )));
+                    }
+                    Err(e) => {
+                        error!(worker = worker_idx, error = %e, "axle worker exited with error");
+                        first_err = Some(e);
+                    }
+                }
+            }
+            admin_res = async {
+                match admin_task.as_mut() {
+                    Some(task) => task.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                admin_task = None;
+                match admin_res {
+                    Ok(Ok(())) => {
+                        error!("admin listener exited unexpectedly");
+                        first_err = Some(std::io::Error::other("admin listener exited unexpectedly"));
+                    }
+                    Ok(Err(e)) => {
+                        error!(error = %e, "admin listener exited with error");
+                        first_err = Some(e);
+                    }
+                    Err(e) => {
+                        error!(error = %e, "admin listener task failed");
+                        first_err = Some(std::io::Error::other(format!("admin listener task failed: {e}")));
+                    }
+                }
+            }
+        }
+        let _ = stop_tx.send(true);
+
         if let Some(task) = admin_task {
             match task.await {
                 Ok(Ok(())) => {}
@@ -1253,6 +1324,11 @@ pub async fn run_server_thread_per_core(
                 }
                 Err(e) => {
                     error!(error = %e, "admin listener task failed");
+                    if first_err.is_none() {
+                        first_err = Some(std::io::Error::other(format!(
+                            "admin listener task failed: {e}"
+                        )));
+                    }
                 }
             }
         }
