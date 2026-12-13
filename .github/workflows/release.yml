@@ -102,7 +102,7 @@ jobs:
             REVISION=${{ github.sha }}
             CREATED=${{ needs.verify-tag.outputs.created }}
           cache-from: type=gha,scope=release-${{ matrix.platform_id }}
-          cache-to: type=gha,mode=max,scope=release-${{ matrix.platform_id }}
+          cache-to: type=gha,mode=max,ignore-error=true,scope=release-${{ matrix.platform_id }}
       - name: Build and push ${{ matrix.platform }} image (standalone, no-k8s) by digest
         id: build_standalone
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -119,7 +119,7 @@ jobs:
             REVISION=${{ github.sha }}
             CREATED=${{ needs.verify-tag.outputs.created }}
           cache-from: type=gha,scope=release-${{ matrix.platform_id }}-standalone
-          cache-to: type=gha,mode=max,scope=release-${{ matrix.platform_id }}-standalone
+          cache-to: type=gha,mode=max,ignore-error=true,scope=release-${{ matrix.platform_id }}-standalone
       - name: Export digests
         run: |
           mkdir -p /tmp/digests-full /tmp/digests-standalone
