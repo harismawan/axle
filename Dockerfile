@@ -40,7 +40,9 @@ RUN set -eu; \
         cargo build --release --bin axle --locked --no-default-features; \
     else \
         cargo build --release --bin axle --locked; \
-    fi
+    fi; \
+    cp /app/target/release/axle /tmp/axle; \
+    rm -rf /app/target
 
 # Minimal Google Distroless C/C++ runtime (glibc, libgcc_s for mimalloc/std, CA certs, nonroot UID 65532, no shell/apt/curl).
 # Docker HEALTHCHECK is intentionally omitted: distroless has no shell/curl, Kubernetes probes /__health via httpGet on admin:9090,
@@ -61,7 +63,7 @@ LABEL org.opencontainers.image.title="axle" \
 USER 65532:65532
 WORKDIR /etc/axle
 
-COPY --from=builder --chown=65532:65532 /app/target/release/axle /usr/local/bin/axle
+COPY --from=builder --chown=65532:65532 /tmp/axle /usr/local/bin/axle
 
 EXPOSE 8080 9090
 

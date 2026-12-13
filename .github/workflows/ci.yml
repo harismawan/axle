@@ -188,7 +188,7 @@ jobs:
           push: false
           build-args: ENABLE_K8S=true
           cache-from: type=gha,scope=ci-full
-          cache-to: type=gha,mode=max,scope=ci-full
+          cache-to: type=gha,mode=max,ignore-error=true,scope=ci-full
       - name: Build container image (standalone, no-k8s, no push)
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -196,4 +196,4 @@ jobs:
           push: false
           build-args: ENABLE_K8S=false
           cache-from: type=gha,scope=ci-standalone
-          cache-to: type=gha,mode=max,scope=ci-standalone
+          cache-to: type=gha,mode=max,ignore-error=true,scope=ci-standalone
