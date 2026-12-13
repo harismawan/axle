@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-13
+
+### Added
+- **Full Pangolin DMZ Traefik drop-in replacement (`axle pangolin`, zero new external crate dependencies, controlled via default-enabled `pangolin` Cargo feature)**:
+  - Native Rust `fosrl/badger` middleware (`src/middleware/badger.rs`) with `exchange-session`, `verify-session`, `Set-Cookie` forwarding, `Remote-*` identity headers, query/cookie stripping, Cloudflare / trusted proxy right-to-left real-IP & `CF-Visitor`/`X-Forwarded-Proto` handling, and XSS/open-redirect-safe HTML redirect pages.
+  - Pure-Rust RFC 8555 ACME v2 client (`src/acme/`) with NIST P-256 keygen/PKCS#8/CSR, `ring`-delegated ES256 JWS, HTTP-01 challenge responder, Cloudflare DNS-01 + external `--acme-dns-hook` wildcard support, atomic `0600` combined PEM storage, and automatic Traefik `acme.json` migration import.
+  - Traefik v3 rule parser & memoized O(P·N) regex engine (`src/pangolin/`), isolated `@file` vs `@http` provider namespaces, fail-closed per-host mTLS (`LazyConfigAcceptor` + live CA rotation policy hash returning `421` + `passTLSClientCert`), ordered path rewrites (`stripPrefix`/`addPrefix`/`replacePathRegex`), sticky session cookies, and live HTTP poller reconciliation.
+  - Dynamic L4 TCP/UDP raw resource proxy (`src/proxy/l4/`) with outbound HAProxy PROXY protocol v1/v2, bounded concurrency/session caps, background UDP DNS cache, and dead-task recovery, paired with L7/L4 module reorganization (`src/proxy/{l7,l4}`).
+  - Drop-in Docker Compose deployment guide (`deploy/pangolin/`) and integrated Pangolin benchmark scenarios (`18`–`23`) in `scripts/perf_test.sh`.
+- **High-throughput proxy performance architecture (PR #30, PR #29)**:
+  - Thread-per-core `SO_REUSEPORT` runtime, direct thread-local HTTP/1.1 keep-alive connection pool (`fast_http1`), and Profile-Guided Optimization (PGO) release builds.
+  - 6-way benchmark comparison script (`scripts/bench_compare.sh`), results, and architecture SVG diagrams.
+
+### Fixed
+- Hardened `fast_http1` chunked framing (rejecting signed chunk sizes), IPv6 connect targets, retry semantics, `TOKIO_WORKER_THREADS` handling, and endpoint `access_log` timing (PR #30).
+
 ## [0.1.2] - 2026-12-12
 
 ### Fixed
