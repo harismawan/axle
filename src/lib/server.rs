@@ -852,20 +852,29 @@ impl StandaloneL4Guard {
         manager: Arc<crate::proxy::l4::L4Manager>,
         state_holder: Arc<ArcSwap<GatewayState>>,
     ) -> Self {
-        let initial = state_holder.load_full();
-        manager.reconcile_config(&initial.config.l4);
+        let mut last_l4 = {
+            let initial = state_holder.load();
+            manager.reconcile_config(&initial.config.l4);
+            initial.config.l4.clone()
+        };
         let watch_mgr = Arc::clone(&manager);
         let watch_task = tokio::spawn(async move {
-            let mut last_state = initial;
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             tick.tick().await;
             loop {
                 tick.tick().await;
-                let cur = state_holder.load_full();
-                if !Arc::ptr_eq(&cur, &last_state) {
-                    watch_mgr.reconcile_config(&cur.config.l4);
-                    last_state = cur;
+                let cur_l4 = {
+                    let cur = state_holder.load();
+                    if cur.config.l4 == last_l4 {
+                        None
+                    } else {
+                        Some(cur.config.l4.clone())
+                    }
+                };
+                if let Some(next_l4) = cur_l4 {
+                    watch_mgr.reconcile_config(&next_l4);
+                    last_l4 = next_l4;
                 }
             }
         });
