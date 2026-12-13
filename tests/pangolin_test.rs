@@ -520,9 +520,9 @@ async fn test_pangolin_raw_tcp_with_proxy_protocol_v2_and_udp_proxy() {
     let tcp_up_addr = tcp_up.local_addr().unwrap();
     tokio::spawn(async move {
         if let Ok((mut s, _)) = tcp_up.accept().await {
-            let mut buf = [0u8; 256];
-            if let Ok(n) = s.read(&mut buf).await {
-                let _ = s.write_all(&buf[..n]).await;
+            let mut buf = [0u8; 28 + 9];
+            if s.read_exact(&mut buf).await.is_ok() {
+                let _ = s.write_all(&buf).await;
             }
         }
     });
@@ -633,13 +633,12 @@ async fn test_pangolin_raw_tcp_with_proxy_protocol_v2_and_udp_proxy() {
     // Test TCP proxy with outbound PROXY protocol v2 header
     let mut tcp_client = TcpStream::connect(("127.0.0.1", tcp_port)).await.unwrap();
     tcp_client.write_all(b"hello-tcp").await.unwrap();
-    let mut echoed = [0u8; 128];
-    let n = tcp_client.read(&mut echoed).await.unwrap();
     // 28-byte PROXY v2 IPv4 header + 9-byte "hello-tcp"
-    assert!(
-        n >= 28 + 9,
-        "expected PROXY v2 header + payload, got {n} bytes"
-    );
+    let mut echoed = [0u8; 28 + 9];
+    tokio::time::timeout(Duration::from_secs(3), tcp_client.read_exact(&mut echoed))
+        .await
+        .expect("timed out reading PROXY v2 header + payload")
+        .expect("failed reading PROXY v2 header + payload");
     assert_eq!(&echoed[..12], b"\r\n\r\n\0\r\nQUIT\n");
     assert_eq!(&echoed[28..28 + 9], b"hello-tcp");
 
