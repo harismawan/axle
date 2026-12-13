@@ -1,7 +1,7 @@
 use super::{
     normalize_route_host, AuthConfig, ClientAuthMode, ClusterConfig, ConfigError, CorsConfig,
     GatewayConfig, ListenerProtocol, OutputEncoding, PathType, RateLimitConfig, RateLimitStrategy,
-    RedirectConfig,
+    RedirectConfig, StaticFilesConfig,
 };
 use http::header::{HeaderName, HeaderValue};
 use http::{Method, Uri};
@@ -866,6 +866,11 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
                     "{prefix}: cannot configure both 'static_status' and 'redirect' on the same endpoint"
                 ));
             }
+            if ep.static_files.is_some() {
+                errors.push(format!(
+                    "{prefix}: cannot configure both 'static_status' and 'static_files' on the same endpoint"
+                ));
+            }
             if ep.cache_ttl.is_some()
                 || ep.cache_max_bytes.is_some()
                 || ep.cache_stale_while_revalidate.is_some()
@@ -874,6 +879,26 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
                     "{prefix}: cannot configure response caching on a 'static_status' endpoint"
                 ));
             }
+        } else if let Some(sf) = &ep.static_files {
+            if !ep.backends.is_empty() {
+                errors.push(format!(
+                    "{prefix}: cannot configure both 'static_files' and 'backends' on the same endpoint"
+                ));
+            }
+            if ep.redirect.is_some() {
+                errors.push(format!(
+                    "{prefix}: cannot configure both 'static_files' and 'redirect' on the same endpoint"
+                ));
+            }
+            if ep.cache_ttl.is_some()
+                || ep.cache_max_bytes.is_some()
+                || ep.cache_stale_while_revalidate.is_some()
+            {
+                errors.push(format!(
+                    "{prefix}: cannot configure response caching on a 'static_files' endpoint (use static_files.max_memory_cache_bytes)"
+                ));
+            }
+            validate_static_files(&prefix, &ep.method, &ep.path, ep.path_type, sf, &mut errors);
         } else if let Some(redir) = &ep.redirect {
             if !ep.backends.is_empty() {
                 errors.push(format!(
@@ -897,7 +922,7 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         } else {
             if ep.backends.is_empty() {
                 errors.push(format!(
-                    "{prefix}: must define at least one backend (or configure 'redirect')"
+                    "{prefix}: must define at least one backend (or configure 'redirect' or 'static_files')"
                 ));
             }
 
@@ -923,9 +948,9 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
                     mirror.percentage
                 ));
             }
-            if ep.redirect.is_some() || ep.static_status.is_some() {
+            if ep.redirect.is_some() || ep.static_status.is_some() || ep.static_files.is_some() {
                 errors.push(format!(
-                    "{prefix}: cannot configure 'mirror' on a 'redirect' or 'static_status' endpoint"
+                    "{prefix}: cannot configure 'mirror' on a 'redirect', 'static_status', or 'static_files' endpoint"
                 ));
             }
             validate_backend(
@@ -1337,6 +1362,94 @@ fn validate_redirect(
         if !is_valid_path_prefix(rp) {
             errors.push(format!(
                 "{prefix}.replace_prefix '{rp}' must be a valid path starting with '/'"
+            ));
+        }
+    }
+}
+
+fn validate_static_files(
+    prefix: &str,
+    method: &str,
+    ep_path: &str,
+    path_type: PathType,
+    sf: &StaticFilesConfig,
+    errors: &mut Vec<String>,
+) {
+    let sf_prefix = format!("{prefix}.static_files");
+    let upper_method = method.to_ascii_uppercase();
+    if !matches!(upper_method.as_str(), "GET" | "HEAD" | "ANY") {
+        errors.push(format!(
+            "{prefix}: static_files endpoints only support GET, HEAD, or ANY method (got '{method}')"
+        ));
+    }
+    if path_type == PathType::Template && !extract_route_params(ep_path).is_empty() {
+        errors.push(format!(
+            "{prefix}: static_files endpoint path '{ep_path}' must not contain template parameters (use path_type: 'prefix')"
+        ));
+    }
+    if sf.root.trim().is_empty() || sf.root.contains('\0') {
+        errors.push(format!(
+            "{sf_prefix}.root must be a non-empty filesystem directory path"
+        ));
+    } else {
+        let p = std::path::Path::new(&sf.root);
+        match std::fs::metadata(p) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                errors.push(format!("{sf_prefix}.root '{}' is not a directory", sf.root));
+            }
+            Err(e) => {
+                errors.push(format!(
+                    "{sf_prefix}.root '{}' is not accessible: {e}",
+                    sf.root
+                ));
+            }
+        }
+    }
+    if !sf.index.is_empty()
+        && crate::proxy::l7::static_files::parse_safe_relative_path(&sf.index).is_none()
+    {
+        errors.push(format!(
+            "{sf_prefix}.index '{}' must be a safe relative path without '..', leading '/', or control characters",
+            sf.index
+        ));
+    }
+    if let Some(fb) = &sf.spa_fallback {
+        if crate::proxy::l7::static_files::parse_safe_relative_path(fb).is_none() {
+            errors.push(format!(
+                "{sf_prefix}.spa_fallback '{fb}' must be a non-empty safe relative path without '..', leading '/', or control characters"
+            ));
+        }
+    }
+    if let Some(cc) = &sf.cache_control {
+        if cc.is_empty() || HeaderValue::from_str(cc).is_err() {
+            errors.push(format!(
+                "{sf_prefix}.cache_control '{cc}' must be a non-empty valid HTTP header value"
+            ));
+        }
+    }
+    if let Some(icc) = &sf.immutable_cache_control {
+        if icc.is_empty() || HeaderValue::from_str(icc).is_err() {
+            errors.push(format!(
+                "{sf_prefix}.immutable_cache_control '{icc}' must be a non-empty valid HTTP header value"
+            ));
+        }
+    }
+    for (i, p) in sf.immutable_prefixes.iter().enumerate() {
+        if !is_valid_path_prefix(p)
+            || p.contains("//")
+            || p.contains('\\')
+            || p.split('/').any(|seg| seg == "." || seg == "..")
+        {
+            errors.push(format!(
+                "{sf_prefix}.immutable_prefixes[{i}] ('{p}') must be a clean normalized path starting with '/' (no '//', '\\', or dot segments)"
+            ));
+        }
+    }
+    for (i, ext) in sf.immutable_extensions.iter().enumerate() {
+        if ext.is_empty() || !ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            errors.push(format!(
+                "{sf_prefix}.immutable_extensions[{i}] ('{ext}') must be a non-empty ASCII alphanumeric extension without leading '.'"
             ));
         }
     }

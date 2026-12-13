@@ -2322,6 +2322,7 @@ pub struct CompiledEndpoint {
     pub authorization: Option<CompiledAuthorization>,
     pub redirect: Option<CompiledRedirect>,
     pub static_status: Option<StatusCode>,
+    pub static_files: Option<Arc<crate::proxy::l7::static_files::CompiledStaticFiles>>,
     pub mirror: Option<Arc<CompiledMirror>>,
     pub backends: Vec<CompiledBackend>,
     pub metrics: Arc<EndpointMetrics>,
@@ -3495,6 +3496,16 @@ impl CompiledEndpoint {
             ),
             None => None,
         };
+        let static_files = match &cfg.static_files {
+            Some(sf) => Some(Arc::new(
+                crate::proxy::l7::static_files::CompiledStaticFiles::compile(
+                    sf,
+                    &cfg.path,
+                    cfg.path_type,
+                )?,
+            )),
+            None => None,
+        };
 
         let metrics = registry.register_endpoint_key(&metrics_key);
         let catch_all_params = if cfg.path_type == PathType::Template {
@@ -3543,6 +3554,7 @@ impl CompiledEndpoint {
             authorization,
             redirect,
             static_status,
+            static_files,
             mirror,
             backends,
             metrics,

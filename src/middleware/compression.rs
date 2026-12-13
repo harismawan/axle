@@ -238,6 +238,68 @@ impl CompiledCompression {
         }
     }
 
+    /// Return all enabled acceptable encodings sorted by descending client `q`-value
+    /// (tie-breaking `Brotli` ahead of `Gzip`). Used for pre-compressed sidecar fallback
+    /// (e.g. trying `.br` first, then `.gz` when client sends `Accept-Encoding: gzip, deflate, br`).
+    pub fn negotiate_ordered(&self, req_headers: &HeaderMap) -> smallvec::SmallVec<[Encoding; 2]> {
+        let mut out = smallvec::SmallVec::new();
+        if !self.enabled || (!self.gzip && !self.brotli) {
+            return out;
+        }
+        let mut br_q: Option<u16> = None;
+        let mut gzip_q: Option<u16> = None;
+        let mut star_q: Option<u16> = None;
+
+        for hdr in req_headers.get_all(ACCEPT_ENCODING) {
+            let Ok(ae) = hdr.to_str() else {
+                continue;
+            };
+            for token in ae.split(',') {
+                let mut parts = token.trim().split(';');
+                let enc = parts.next().unwrap_or("").trim();
+                if enc.is_empty() {
+                    continue;
+                }
+                let Some(q) = parse_q_value(parts) else {
+                    continue;
+                };
+                if enc.eq_ignore_ascii_case("br") {
+                    br_q = Some(br_q.map_or(q, |prev| prev.min(q)));
+                } else if enc.eq_ignore_ascii_case("gzip") || enc.eq_ignore_ascii_case("x-gzip") {
+                    gzip_q = Some(gzip_q.map_or(q, |prev| prev.min(q)));
+                } else if enc == "*" {
+                    star_q = Some(star_q.map_or(q, |prev| prev.min(q)));
+                }
+            }
+        }
+
+        let eff_br = if self.brotli {
+            br_q.or(star_q).unwrap_or(0)
+        } else {
+            0
+        };
+        let eff_gzip = if self.gzip {
+            gzip_q.or(star_q).unwrap_or(0)
+        } else {
+            0
+        };
+
+        if eff_br > 0 && eff_gzip > 0 {
+            if eff_br >= eff_gzip {
+                out.push(Encoding::Brotli);
+                out.push(Encoding::Gzip);
+            } else {
+                out.push(Encoding::Gzip);
+                out.push(Encoding::Brotli);
+            }
+        } else if eff_br > 0 {
+            out.push(Encoding::Brotli);
+        } else if eff_gzip > 0 {
+            out.push(Encoding::Gzip);
+        }
+        out
+    }
+
     #[inline]
     pub fn should_compress(&self, body_len: usize, resp_headers: &HeaderMap) -> bool {
         if !self.enabled || body_len < self.min_bytes {
@@ -256,9 +318,12 @@ impl CompiledCompression {
             }
         }
         if let Some(ct) = resp_headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
-            if starts_with_ignore_ascii_case(ct, "image/")
+            if (starts_with_ignore_ascii_case(ct, "image/")
+                && !starts_with_ignore_ascii_case(ct, "image/svg+xml"))
                 || starts_with_ignore_ascii_case(ct, "video/")
                 || starts_with_ignore_ascii_case(ct, "audio/")
+                || starts_with_ignore_ascii_case(ct, "font/woff2")
+                || starts_with_ignore_ascii_case(ct, "font/woff")
                 || starts_with_ignore_ascii_case(ct, "application/zip")
                 || starts_with_ignore_ascii_case(ct, "application/gzip")
                 || starts_with_ignore_ascii_case(ct, "application/octet-stream")

@@ -500,6 +500,7 @@ async fn handle_h3_stream(
 
     let state = state_holder.load_full();
     let write_timeout = state.config.server.write_timeout;
+    let is_head = parts.method == http::Method::HEAD;
 
     let Ok(resp) = handle_h3_request(
         &state,
@@ -541,50 +542,53 @@ async fn handle_h3_stream(
         }
     }
 
-    while let Some(frame_res) = resp_body.frame().await {
-        match frame_res {
-            Ok(frame) => match frame.into_data() {
-                Ok(data) => {
-                    if !data.is_empty() {
-                        match tokio::time::timeout(write_timeout, send_stream.send_data(data)).await
-                        {
-                            Ok(Ok(())) => {}
-                            Ok(Err(e)) => {
-                                debug!(peer = %peer_addr, error = %e, "HTTP/3 send_data failed");
-                                return;
-                            }
-                            Err(_) => {
-                                debug!(peer = %peer_addr, "HTTP/3 send_data timed out");
-                                return;
-                            }
-                        }
-                    }
-                }
-                Err(frame) => {
-                    if let Ok(trailers) = frame.into_trailers() {
-                        match tokio::time::timeout(
-                            write_timeout,
-                            send_stream.send_trailers(trailers),
-                        )
-                        .await
-                        {
-                            Ok(Ok(())) => {}
-                            Ok(Err(e)) => {
-                                debug!(peer = %peer_addr, error = %e, "HTTP/3 send_trailers failed");
-                                return;
-                            }
-                            Err(_) => {
-                                debug!(peer = %peer_addr, "HTTP/3 send_trailers timed out");
-                                return;
+    if !is_head {
+        while let Some(frame_res) = resp_body.frame().await {
+            match frame_res {
+                Ok(frame) => match frame.into_data() {
+                    Ok(data) => {
+                        if !data.is_empty() {
+                            match tokio::time::timeout(write_timeout, send_stream.send_data(data))
+                                .await
+                            {
+                                Ok(Ok(())) => {}
+                                Ok(Err(e)) => {
+                                    debug!(peer = %peer_addr, error = %e, "HTTP/3 send_data failed");
+                                    return;
+                                }
+                                Err(_) => {
+                                    debug!(peer = %peer_addr, "HTTP/3 send_data timed out");
+                                    return;
+                                }
                             }
                         }
                     }
+                    Err(frame) => {
+                        if let Ok(trailers) = frame.into_trailers() {
+                            match tokio::time::timeout(
+                                write_timeout,
+                                send_stream.send_trailers(trailers),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => {}
+                                Ok(Err(e)) => {
+                                    debug!(peer = %peer_addr, error = %e, "HTTP/3 send_trailers failed");
+                                    return;
+                                }
+                                Err(_) => {
+                                    debug!(peer = %peer_addr, "HTTP/3 send_trailers timed out");
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                },
+                Err(e) => {
+                    debug!(peer = %peer_addr, error = %e, "upstream body error while streaming HTTP/3 response");
+                    send_stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
+                    return;
                 }
-            },
-            Err(e) => {
-                debug!(peer = %peer_addr, error = %e, "upstream body error while streaming HTTP/3 response");
-                send_stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
-                return;
             }
         }
     }

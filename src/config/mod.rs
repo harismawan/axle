@@ -1368,6 +1368,59 @@ fn default_mirror_percentage() -> f64 {
     100.0
 }
 
+/// Static file / SPA serving configuration on an endpoint (mutually exclusive with `backends`,
+/// `redirect`, and `static_status`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StaticFilesConfig {
+    /// Directory root on disk to serve files from (canonicalized at compile time).
+    pub root: String,
+    /// Directory index file served when a request maps to a directory (default: `"index.html"`;
+    /// set to `""` to disable directory index serving).
+    #[serde(default = "default_static_index")]
+    pub index: String,
+    /// Optional SPA fallback file relative to `root` (e.g. `"index.html"`), served when a request
+    /// path does not exist on disk (similar to nginx `try_files $uri $uri/ /index.html`).
+    /// Never triggered for hidden paths or missing files under `immutable_prefixes`.
+    #[serde(default)]
+    pub spa_fallback: Option<String>,
+    /// Optional `Cache-Control` header applied to standard/HTML/fallback responses (e.g. `"no-cache"`).
+    #[serde(default)]
+    pub cache_control: Option<String>,
+    /// Optional `Cache-Control` header applied to immutable assets matching `immutable_prefixes`
+    /// or `immutable_extensions` (e.g. `"public, max-age=31536000, immutable"`).
+    #[serde(default)]
+    pub immutable_cache_control: Option<String>,
+    /// URL path prefixes relative to the endpoint's mount prefix (e.g. `["/assets/"]`) whose
+    /// files receive `immutable_cache_control` and return `404` instead of `spa_fallback` on miss.
+    #[serde(default)]
+    pub immutable_prefixes: Vec<String>,
+    /// Case-insensitive file extensions without leading dot (e.g. `["js", "css", "woff2"]`) whose
+    /// files receive `immutable_cache_control` (never applied to `spa_fallback`).
+    #[serde(default)]
+    pub immutable_extensions: Vec<String>,
+    /// Serve pre-compressed `.br` / `.gz` sidecar files when present next to the target file and
+    /// accepted by the client's `Accept-Encoding` header (default: `false`).
+    #[serde(default)]
+    pub precompressed: bool,
+    /// Allow serving hidden dot-files/directories such as `/.well-known/` (default: `false`,
+    /// returning `404` for any path segment starting with `.`).
+    #[serde(default)]
+    pub allow_hidden: bool,
+    /// Bounded in-memory cache budget (bytes) for small static files and their memoized compressed
+    /// variants (default: 16 MiB; `0` disables in-memory caching).
+    #[serde(default = "default_static_memory_cache_bytes")]
+    pub max_memory_cache_bytes: usize,
+}
+
+fn default_static_index() -> String {
+    "index.html".to_string()
+}
+
+fn default_static_memory_cache_bytes() -> usize {
+    16 * 1024 * 1024
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EndpointConfig {
@@ -1459,6 +1512,9 @@ pub struct EndpointConfig {
     /// (used by Gateway API when a matched route has unresolved/unpermitted backends to prevent route shadowing)
     #[serde(default)]
     pub static_status: Option<u16>,
+    /// Optional built-in static file / SPA server (mutually exclusive with `backends`, `redirect`, and `static_status`)
+    #[serde(default)]
+    pub static_files: Option<StaticFilesConfig>,
     /// Optional async fire-and-forget traffic mirror target (Gateway API `RequestMirror` filter)
     #[serde(default)]
     pub mirror: Option<MirrorConfig>,
@@ -1503,6 +1559,7 @@ impl Default for EndpointConfig {
             authorization: None,
             redirect: None,
             static_status: None,
+            static_files: None,
             mirror: None,
             backends: Vec::new(),
         }

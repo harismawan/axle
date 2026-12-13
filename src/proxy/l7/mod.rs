@@ -2,6 +2,7 @@ pub mod aggregate;
 pub mod client;
 pub(crate) mod fast_http1;
 pub mod passthrough;
+pub mod static_files;
 pub(crate) mod upstream;
 
 use crate::cluster::ClusterHandle;
@@ -83,6 +84,8 @@ pub enum ProxyBody {
     StreamTracked(Box<(Incoming, HostInFlightGuard)>),
     /// Direct thread-local HTTP/1.1 streaming body (recycles socket to pool on EOF).
     FastStream(Box<FastHttp1Stream>),
+    /// Chunked 64 KiB file stream for large static assets (`> 4 MiB`).
+    FileStream(Box<static_files::StaticFileStream>),
 }
 
 impl Body for ProxyBody {
@@ -109,6 +112,7 @@ impl Body for ProxyBody {
             },
             Self::StreamTracked(tracked) => poll_tracked_stream(tracked, cx),
             Self::FastStream(stream) => Pin::new(&mut **stream).poll_frame(cx),
+            Self::FileStream(stream) => Pin::new(&mut **stream).poll_frame(cx),
         }
     }
 
@@ -119,6 +123,7 @@ impl Body for ProxyBody {
             Self::Stream(incoming) => incoming.is_end_stream(),
             Self::StreamTracked(tracked) => tracked.0.is_end_stream(),
             Self::FastStream(stream) => stream.is_end_stream(),
+            Self::FileStream(stream) => stream.is_end_stream(),
         }
     }
 
@@ -129,6 +134,7 @@ impl Body for ProxyBody {
             Self::Stream(incoming) => incoming.size_hint(),
             Self::StreamTracked(tracked) => tracked.0.size_hint(),
             Self::FastStream(stream) => stream.size_hint(),
+            Self::FileStream(stream) => stream.size_hint(),
         }
     }
 }
@@ -2753,7 +2759,30 @@ async fn dispatch_request<'a>(
         return (resp, matched_ep);
     }
 
-    // 4d. Per-endpoint built-in HTTP redirect (Gateway API `RequestRedirect` / Traefik `redirectScheme`)
+    // 4d. Per-endpoint built-in static file / SPA server
+    if let Some(static_files) = &endpoint.static_files {
+        if ws_mode != WsUpgradeMode::None {
+            let mut resp = error_json(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "WebSocket upgrades are not supported on static_files endpoints",
+            );
+            resp.headers_mut()
+                .insert(ALLOW, HeaderValue::from_static("GET, HEAD"));
+            endpoint.apply_response_headers(resp.headers_mut());
+            return (resp, matched_ep);
+        }
+        let mut resp = Box::pin(static_files.serve(
+            &parts.method,
+            path,
+            &parts.headers,
+            endpoint.compression.as_ref(),
+        ))
+        .await;
+        endpoint.apply_response_headers(resp.headers_mut());
+        return (resp, matched_ep);
+    }
+
+    // 4e. Per-endpoint built-in HTTP redirect (Gateway API `RequestRedirect` / Traefik `redirectScheme`)
     if let Some(redirect) = &endpoint.redirect {
         let incoming_scheme = resolve_effective_scheme(parts, is_tls, is_l7_trusted);
         if redirect.is_scheme_only_self_redirect(incoming_scheme) {

@@ -12210,3 +12210,384 @@ endpoints:
     h1_srv.abort();
     h2_srv.abort();
 }
+
+#[tokio::test]
+async fn static_files_spa_server_end_to_end() {
+    let tmp = std::env::temp_dir().join(format!(
+        "axle-static-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let root = tmp.join("www");
+    let assets = root.join("assets");
+    let docs = tmp.join("docs");
+    let outside = tmp.join("outside.txt");
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::create_dir_all(&docs).unwrap();
+
+    // SPA files + SVG + dotfiles + outside symlink target + precompressed sidecar + >4 MiB file
+    let index_html = "<!doctype html><html><body><h1>Axle SPA</h1></body></html>".repeat(12);
+    let app_js = "console.log('axle-immutable-bundle');\n".repeat(40);
+    let icon_svg =
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"100\" height=\"100\"/></svg>"
+            .repeat(16);
+    let pre_txt = "precompressed-payload-hello-world".repeat(20);
+    std::fs::write(root.join("index.html"), &index_html).unwrap();
+    std::fs::write(assets.join("app.1234.js"), &app_js).unwrap();
+    std::fs::write(root.join("icon.svg"), &icon_svg).unwrap();
+    std::fs::write(root.join(".env"), "SECRET=1").unwrap();
+    std::fs::write(root.join("pre.txt"), &pre_txt).unwrap();
+    std::fs::write(&outside, "TOP_SECRET_OUTSIDE").unwrap();
+    std::fs::write(docs.join("index.html"), "<h1>Docs Home</h1>").unwrap();
+    std::fs::write(docs.join("guide.txt"), "guide-content").unwrap();
+
+    // Create a valid gzip sidecar for pre.txt
+    {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write as _;
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(pre_txt.as_bytes()).unwrap();
+        std::fs::write(root.join("pre.txt.gz"), enc.finish().unwrap()).unwrap();
+    }
+
+    // Create >4 MiB file to exercise StaticFileStream
+    let large_len = 4 * 1024 * 1024 + 131_072;
+    let large_bytes: Vec<u8> = (0..large_len).map(|i| (i % 251) as u8).collect();
+    std::fs::write(root.join("large.bin"), &large_bytes).unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, root.join("escape.txt")).unwrap();
+        std::os::unix::fs::symlink(root.join(".env"), root.join("leak_env.txt")).unwrap();
+    }
+
+    let gw_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let yaml = format!(
+        r#"
+version: 1
+name: static-spa-test
+server:
+  listen: "127.0.0.1:{gw_port}"
+  access_log: false
+  compression:
+    enabled: true
+    min_bytes: 256
+    gzip: true
+    brotli: true
+set_response_headers:
+  X-Content-Type-Options: "nosniff"
+  X-Frame-Options: "SAMEORIGIN"
+endpoints:
+  - path: "/docs"
+    path_type: "prefix"
+    method: "GET"
+    static_files:
+      root: "{docs_root}"
+      index: "index.html"
+      cache_control: "no-cache"
+  - path: "/"
+    path_type: "prefix"
+    method: "ANY"
+    static_files:
+      root: "{www_root}"
+      index: "index.html"
+      spa_fallback: "index.html"
+      cache_control: "no-cache"
+      immutable_cache_control: "public, max-age=31536000, immutable"
+      immutable_prefixes: ["/assets/"]
+      immutable_extensions: ["woff2", "svg"]
+      precompressed: true
+      allow_hidden: false
+"#,
+        docs_root = docs.display(),
+        www_root = root.display(),
+    );
+
+    let cfg = GatewayConfig::from_yaml_str(&yaml).unwrap();
+    let state = GatewayState::from_config(&cfg).unwrap();
+    let holder = Arc::new(ArcSwap::from_pointee(state));
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let srv = tokio::spawn(async move {
+        axle::server::run_server(holder, async move {
+            let _ = stop_rx.await;
+        })
+        .await
+    });
+    for _ in 0..40 {
+        if tokio::net::TcpStream::connect(("127.0.0.1", gw_port))
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    let client = reqwest::Client::builder()
+        .no_gzip()
+        .no_brotli()
+        .build()
+        .unwrap();
+    let base = format!("http://127.0.0.1:{gw_port}");
+
+    // 1. Directory index (`/`) -> 200 HTML with `no-cache`, ETag, Last-Modified, security headers
+    let r = client.get(format!("{base}/")).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        r.headers().get("content-type").unwrap(),
+        "text/html; charset=utf-8"
+    );
+    assert_eq!(r.headers().get("cache-control").unwrap(), "no-cache");
+    assert_eq!(r.headers().get("x-frame-options").unwrap(), "SAMEORIGIN");
+    assert_eq!(
+        r.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
+    let etag = r
+        .headers()
+        .get("etag")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let last_mod = r
+        .headers()
+        .get("last-modified")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(r.text().await.unwrap(), index_html);
+
+    // 2. Conditional GET with If-None-Match & If-Modified-Since -> 304 Not Modified
+    let r304 = client
+        .get(format!("{base}/"))
+        .header("if-none-match", &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r304.status(), 304);
+    assert_eq!(r304.headers().get("x-frame-options").unwrap(), "SAMEORIGIN");
+    assert!(r304.bytes().await.unwrap().is_empty());
+
+    let r304_ims = client
+        .get(format!("{base}/"))
+        .header("if-modified-since", &last_mod)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r304_ims.status(), 304);
+
+    // 3. SPA fallback (`/dashboard/settings`) -> 200 index.html with `no-cache`
+    let r_spa = client
+        .get(format!("{base}/dashboard/settings"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_spa.status(), 200);
+    assert_eq!(r_spa.headers().get("cache-control").unwrap(), "no-cache");
+    assert_eq!(r_spa.text().await.unwrap(), index_html);
+
+    // 4. Immutable asset (`/assets/app.1234.js`) -> immutable Cache-Control + gzip + Vary + weak ETag
+    let r_js = client
+        .get(format!("{base}/assets/app.1234.js"))
+        .header("accept-encoding", "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_js.status(), 200);
+    assert_eq!(
+        r_js.headers().get("cache-control").unwrap(),
+        "public, max-age=31536000, immutable"
+    );
+    assert_eq!(
+        r_js.headers().get("content-type").unwrap(),
+        "application/javascript; charset=utf-8"
+    );
+    assert_eq!(r_js.headers().get("content-encoding").unwrap(), "gzip");
+    assert!(r_js
+        .headers()
+        .get("vary")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("Accept-Encoding"));
+    let weak_etag = r_js
+        .headers()
+        .get("etag")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(weak_etag.starts_with("W/\""));
+    let gz_body = r_js.bytes().await.unwrap();
+    assert!(gz_body.len() < app_js.len());
+
+    // 4b. Weak ETag If-None-Match -> 304
+    let r_js_304 = client
+        .get(format!("{base}/assets/app.1234.js"))
+        .header("accept-encoding", "gzip")
+        .header("if-none-match", &weak_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_js_304.status(), 304);
+
+    // 5. Missing file under `immutable_prefixes` (`/assets/missing.js`) -> 404 (NOT SPA fallback!)
+    let r_miss_asset = client
+        .get(format!("{base}/assets/missing.js"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_miss_asset.status(), 404);
+
+    // 6. SVG compression & immutable_extensions
+    let r_svg = client
+        .get(format!("{base}/icon.svg"))
+        .header("accept-encoding", "br, gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_svg.status(), 200);
+    assert_eq!(r_svg.headers().get("content-encoding").unwrap(), "br");
+    assert_eq!(
+        r_svg.headers().get("cache-control").unwrap(),
+        "public, max-age=31536000, immutable"
+    );
+
+    // 7. Pre-compressed `.gz` sidecar served even when client prefers `br` (`gzip, deflate, br`)
+    let r_pre = client
+        .get(format!("{base}/pre.txt"))
+        .header("accept-encoding", "gzip, deflate, br")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_pre.status(), 200);
+    assert_eq!(r_pre.headers().get("content-encoding").unwrap(), "gzip");
+    assert!(r_pre
+        .headers()
+        .get("vary")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("Accept-Encoding"));
+
+    // 8. HEAD returns exact Content-Length and empty body; POST returns 405 with Allow: GET, HEAD
+    let r_head = client.head(format!("{base}/")).send().await.unwrap();
+    assert_eq!(r_head.status(), 200);
+    assert_eq!(
+        r_head.headers().get("content-length").unwrap(),
+        &index_html.len().to_string()
+    );
+    assert!(r_head.bytes().await.unwrap().is_empty());
+
+    let r_post = client.post(format!("{base}/")).send().await.unwrap();
+    assert_eq!(r_post.status(), 405);
+    assert_eq!(r_post.headers().get("allow").unwrap(), "GET, HEAD");
+
+    // 9. Security: hidden dotfiles (/.env), traversal (%2e%2e), and symlink escape -> 404/400 (never 200!)
+    let r_env = client.get(format!("{base}/.env")).send().await.unwrap();
+    assert_eq!(r_env.status(), 404);
+
+    // Use raw TCP so reqwest/url does not client-normalize `/%2e%2e/` before sending on the wire.
+    {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", gw_port))
+            .await
+            .unwrap();
+        s.write_all(
+            format!(
+                "GET /%2e%2e/outside.txt HTTP/1.1\r\nHost: 127.0.0.1:{gw_port}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut buf = String::new();
+        s.read_to_string(&mut buf).await.unwrap();
+        assert!(
+            buf.starts_with("HTTP/1.1 400 "),
+            "expected 400 Bad Request for raw /%2e%2e/ traversal, got: {buf}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let r_sym = client
+            .get(format!("{base}/escape.txt"))
+            .send()
+            .await
+            .unwrap();
+        // Symlink outside root must NEVER leak outside.txt (either 404 or SPA fallback, never outside content)
+        let body = r_sym.text().await.unwrap();
+        assert!(!body.contains("TOP_SECRET_OUTSIDE"));
+
+        // Intra-root symlink to hidden `.env` must NEVER leak SECRET=1 when allow_hidden=false
+        let r_hidden_sym = client
+            .get(format!("{base}/leak_env.txt"))
+            .send()
+            .await
+            .unwrap();
+        let hbody = r_hidden_sym.text().await.unwrap();
+        assert!(!hbody.contains("SECRET=1"));
+    }
+
+    // 10. Sub-path mount (`/docs`, `/docs/guide.txt`) strips mount prefix cleanly
+    let r_docs = client.get(format!("{base}/docs")).send().await.unwrap();
+    assert_eq!(r_docs.status(), 200);
+    assert_eq!(r_docs.text().await.unwrap(), "<h1>Docs Home</h1>");
+    let r_guide = client
+        .get(format!("{base}/docs/guide.txt"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_guide.status(), 200);
+    assert_eq!(r_guide.text().await.unwrap(), "guide-content");
+
+    // 11. Large file (> 4 MiB) streamed via StaticFileStream with exact byte match
+    let r_large = client
+        .get(format!("{base}/large.bin"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_large.status(), 200);
+    assert_eq!(
+        r_large.headers().get("content-length").unwrap(),
+        &large_len.to_string()
+    );
+    let got_large = r_large.bytes().await.unwrap();
+    assert_eq!(got_large.len(), large_len);
+    assert_eq!(got_large.as_ref(), large_bytes.as_slice());
+
+    // 12. Config validation rejects invalid static_files configs
+    let bad_yaml = format!(
+        r#"
+version: 1
+name: bad-static
+server:
+  listen: "127.0.0.1:0"
+endpoints:
+  - path: "/"
+    path_type: "prefix"
+    method: "POST"
+    static_files:
+      root: "{}"
+      spa_fallback: "../escape.html"
+      immutable_extensions: [".js"]
+"#,
+        root.display()
+    );
+    assert!(GatewayConfig::from_yaml_str(&bad_yaml).is_err());
+
+    let _ = stop_tx.send(());
+    let _ = srv.await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -1,0 +1,1689 @@
+//! High-performance, security-hardened static file and SPA server for Axle endpoints.
+//!
+//! Features:
+//! - Strict path normalization, percent-decoding, dotfile blocking (`allow_hidden: false`,
+//!   enforced on both URL segments and post-canonicalization symlink targets), and symlink
+//!   containment via `canonicalize` against a compile-time canonical `root`.
+//! - Optional SPA fallback (`try_files $uri $uri/ /index.html`) that never shadows missing files
+//!   under `immutable_prefixes` (e.g. `/assets/`) or hidden/traversal paths.
+//! - Strong/weak `ETag` (`"<len>-<secs>-<nanos>"`), RFC 7231 `Last-Modified`, and quote-aware
+//!   `If-None-Match` / `If-Modified-Since` → `304 Not Modified` conditional responses.
+//! - Ordered `Accept-Encoding` pre-compressed `.br` / `.gz` sidecar support (`precompressed: true`)
+//!   with freshness checks and in-memory caching, plus seamless integration with Axle's
+//!   `CompiledCompression` (coalesced via `tokio::sync::OnceCell` and strictly charged to the
+//!   bounded `max_memory_cache_bytes` budget).
+//! - Direct 64 KiB streaming (`StaticFileStream`) for large files (`> 4 MiB`) with exact
+//!   `SizeHint` and mid-stream truncation error reporting.
+
+use crate::config::compiled::normalize_k8s_prefix;
+use crate::config::{ConfigError, PathType, StaticFilesConfig};
+use crate::middleware::compression::{ensure_vary_accept_encoding, CompiledCompression, Encoding};
+use crate::proxy::l7::fast_http1::ProxyBodyError;
+use crate::proxy::l7::{error_json, full_body, ProxyBody};
+use crate::sharded_map::ShardedMap;
+use bytes::{Bytes, BytesMut};
+use http::header::{
+    HeaderMap, HeaderValue, ALLOW, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE,
+    ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED,
+};
+use http::{Method, Response, StatusCode};
+use hyper::body::{Body, Frame, SizeHint};
+use smallvec::SmallVec;
+use std::collections::hash_map::Entry;
+use std::fmt::Write as _;
+use std::fs;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::UNIX_EPOCH;
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
+use tokio::sync::OnceCell;
+
+/// Files up to 4 MiB are read into `Bytes` (eligible for on-the-fly compression); larger files
+/// stream directly from disk in 64 KiB chunks.
+const MAX_BUFFERED_STATIC_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum single-file size stored inside the bounded in-memory cache (1 MiB).
+const MAX_MEM_CACHE_ENTRY_BYTES: usize = 1024 * 1024;
+/// Stream chunk size for large static files.
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+/// Hard cap on distinct cached entries to bound map metadata overhead.
+const MAX_MEM_CACHE_ENTRIES: usize = 4_096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileFingerprint {
+    len: u64,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+}
+
+impl FileFingerprint {
+    fn from_meta(meta: &fs::Metadata) -> Self {
+        let (mtime_secs, mtime_nanos) = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
+        Self {
+            len: meta.len(),
+            mtime_secs,
+            mtime_nanos,
+        }
+    }
+
+    fn etag_headers(self) -> (HeaderValue, HeaderValue) {
+        let mut strong = String::with_capacity(36);
+        let _ = write!(
+            strong,
+            "\"{:x}-{:x}-{:x}\"",
+            self.len, self.mtime_secs, self.mtime_nanos
+        );
+        let mut weak = String::with_capacity(strong.len() + 2);
+        weak.push_str("W/");
+        weak.push_str(&strong);
+        (
+            HeaderValue::from_str(&strong).unwrap_or_else(|_| HeaderValue::from_static("\"0\"")),
+            HeaderValue::from_str(&weak).unwrap_or_else(|_| HeaderValue::from_static("W/\"0\"")),
+        )
+    }
+
+    fn last_modified_header(self) -> Option<HeaderValue> {
+        if self.mtime_secs == 0 {
+            return None;
+        }
+        HeaderValue::from_str(&format_http_date(self.mtime_secs)).ok()
+    }
+}
+
+struct CachedStaticFile {
+    fp: FileFingerprint,
+    bytes: Bytes,
+    content_type: HeaderValue,
+    etag: HeaderValue,
+    weak_etag: HeaderValue,
+    last_modified: Option<HeaderValue>,
+    gzip: OnceCell<Option<Bytes>>,
+    brotli: OnceCell<Option<Bytes>>,
+    /// Total bytes charged to `StaticMemoryCache::total_bytes` for this entry (raw + memoized
+    /// gzip/brotli). Released atomically in `Drop` so no eviction, replacement, or concurrent race
+    /// can ever leak or undercount the cache budget.
+    charged_bytes: AtomicUsize,
+    budget: Option<Arc<StaticCacheBudget>>,
+}
+
+impl Drop for CachedStaticFile {
+    fn drop(&mut self) {
+        if let Some(budget) = &self.budget {
+            let charged = self.charged_bytes.swap(0, Ordering::Relaxed);
+            if charged > 0 {
+                budget.release(charged);
+            }
+        }
+    }
+}
+
+struct StaticCacheBudget {
+    total_bytes: AtomicUsize,
+    max_bytes: usize,
+}
+
+impl StaticCacheBudget {
+    fn try_reserve(&self, delta: usize) -> bool {
+        if delta == 0 {
+            return true;
+        }
+        let mut cur = self.total_bytes.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = cur.checked_add(delta) else {
+                return false;
+            };
+            if next > self.max_bytes {
+                return false;
+            }
+            match self.total_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn release(&self, delta: usize) {
+        if delta == 0 {
+            return;
+        }
+        let mut cur = self.total_bytes.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_sub(delta);
+            match self.total_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+struct StaticMemoryCache {
+    entries: ShardedMap<PathBuf, Arc<CachedStaticFile>>,
+    budget: Arc<StaticCacheBudget>,
+}
+
+impl StaticMemoryCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            entries: ShardedMap::with_capacity(64),
+            budget: Arc::new(StaticCacheBudget {
+                total_bytes: AtomicUsize::new(0),
+                max_bytes,
+            }),
+        }
+    }
+
+    fn get_fresh(&self, path: &Path, fp: FileFingerprint) -> Option<Arc<CachedStaticFile>> {
+        let entry = self.entries.get(path)?;
+        if entry.fp == fp {
+            Some(Arc::clone(&entry))
+        } else {
+            None
+        }
+    }
+
+    fn remove(&self, path: &Path) {
+        let _ = self.entries.remove(path);
+    }
+
+    /// Charge `extra_bytes` (e.g. memoized gzip/brotli variant) to `entry`'s tracked budget.
+    fn try_charge_variant(&self, entry: &CachedStaticFile, extra_bytes: usize) -> bool {
+        if entry.budget.is_none() {
+            return false;
+        }
+        if self.budget.try_reserve(extra_bytes) {
+            entry
+                .charged_bytes
+                .fetch_add(extra_bytes, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Atomically insert or replace `entry` under the shard write lock. Because each
+    /// `CachedStaticFile` releases its own `charged_bytes` on `Drop`, budget accounting is exact
+    /// even under concurrent replacements and evictions.
+    fn insert(&self, path: PathBuf, mut entry: CachedStaticFile) -> Arc<CachedStaticFile> {
+        let new_size = entry.bytes.len();
+        if new_size > MAX_MEM_CACHE_ENTRY_BYTES || new_size > self.budget.max_bytes {
+            return Arc::new(entry);
+        }
+
+        // Fast eviction if map or byte budget is saturated so hot bundles can always enter.
+        if self.entries.len() >= MAX_MEM_CACHE_ENTRIES
+            || self
+                .budget
+                .total_bytes
+                .load(Ordering::Relaxed)
+                .saturating_add(new_size)
+                > self.budget.max_bytes
+        {
+            self.evict_for(new_size);
+        }
+
+        if !self.budget.try_reserve(new_size) {
+            return Arc::new(entry);
+        }
+        entry.charged_bytes = AtomicUsize::new(new_size);
+        entry.budget = Some(Arc::clone(&self.budget));
+        let arc = Arc::new(entry);
+
+        // Perform atomic shard-locked check/insert. If an identical fresh entry already won the
+        // race, reuse it and drop our duplicate (which immediately releases `new_size`).
+        let stored = self.entries.with_entry(path, |map_entry| match map_entry {
+            Entry::Occupied(mut occ) => {
+                if occ.get().fp == arc.fp {
+                    Arc::clone(occ.get())
+                } else {
+                    let _old = occ.insert(Arc::clone(&arc));
+                    Arc::clone(&arc)
+                }
+            }
+            Entry::Vacant(vac) => {
+                if self.entries.len() >= MAX_MEM_CACHE_ENTRIES {
+                    Arc::clone(&arc)
+                } else {
+                    vac.insert(Arc::clone(&arc));
+                    Arc::clone(&arc)
+                }
+            }
+        });
+        stored
+    }
+
+    /// Evict entries until at least `needed` bytes and an entry slot are available (bounded sweep).
+    fn evict_for(&self, needed: usize) {
+        let target_bytes = self.budget.max_bytes.saturating_sub(needed);
+        let mut evicted = 0usize;
+        self.entries.retain(|_, _| {
+            let over_bytes = self.budget.total_bytes.load(Ordering::Relaxed) > target_bytes;
+            let over_entries = self.entries.len() >= MAX_MEM_CACHE_ENTRIES;
+            if (over_bytes || over_entries) && evicted < 64 {
+                evicted += 1;
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
+/// Streaming `hyper::body::Body` for large static files (`> 4 MiB`), reading 64 KiB chunks directly
+/// from `tokio::fs::File` with backpressure, exact `SizeHint`, and mid-stream truncation errors.
+pub struct StaticFileStream {
+    file: tokio::fs::File,
+    buf: BytesMut,
+    remaining: u64,
+}
+
+impl StaticFileStream {
+    fn new(file: tokio::fs::File, len: u64) -> Self {
+        let init_cap = (STREAM_CHUNK_BYTES as u64).min(len).max(1) as usize;
+        Self {
+            file,
+            buf: BytesMut::with_capacity(init_cap),
+            remaining: len,
+        }
+    }
+}
+
+impl Body for StaticFileStream {
+    type Data = Bytes;
+    type Error = ProxyBodyError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        if this.remaining == 0 {
+            return Poll::Ready(None);
+        }
+        let chunk_cap = this.remaining.min(STREAM_CHUNK_BYTES as u64) as usize;
+        this.buf.clear();
+        if this.buf.capacity() < chunk_cap {
+            this.buf.reserve(chunk_cap);
+        }
+        // SAFETY: `spare_capacity_mut()` is initialized exclusively through `ReadBuf::uninit` and
+        // `buf.set_len(n)` only exposes the `n` bytes initialized by `poll_read`.
+        let spare = this.buf.spare_capacity_mut();
+        let to_read = spare.len().min(chunk_cap);
+        let mut read_buf = ReadBuf::uninit(&mut spare[..to_read]);
+        match Pin::new(&mut this.file).poll_read(cx, &mut read_buf) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(e)) => Poll::Ready(Some(Err(ProxyBodyError::Io(e)))),
+            Poll::Ready(Ok(())) => {
+                let n = read_buf.filled().len();
+                if n == 0 {
+                    // File shrank/truncated mid-stream after Content-Length was committed: signal
+                    // an error so HTTP/1.1, HTTP/2, and HTTP/3 abort the stream instead of
+                    // delivering a silently truncated body.
+                    this.remaining = 0;
+                    return Poll::Ready(Some(Err(ProxyBodyError::Io(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "static file truncated mid-stream",
+                    )))));
+                }
+                // SAFETY: `poll_read` initialized `n` bytes in `spare[..to_read]`.
+                unsafe {
+                    this.buf.set_len(n);
+                }
+                this.remaining = this.remaining.saturating_sub(n as u64);
+                let chunk = this.buf.split().freeze();
+                Poll::Ready(Some(Ok(Frame::data(chunk))))
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.remaining == 0
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.remaining)
+    }
+}
+
+/// Pre-compiled static file / SPA handler attached to a `CompiledEndpoint`.
+pub struct CompiledStaticFiles {
+    canonical_root: Arc<PathBuf>,
+    mount_prefix: String,
+    index: Option<Arc<PathBuf>>,
+    spa_fallback: Option<Arc<PathBuf>>,
+    cache_control: Option<HeaderValue>,
+    immutable_cache_control: Option<HeaderValue>,
+    immutable_prefixes: Vec<String>,
+    immutable_extensions: Vec<String>,
+    precompressed: bool,
+    allow_hidden: bool,
+    mem_cache: Option<StaticMemoryCache>,
+}
+
+/// Result of a single `spawn_blocking` filesystem resolution + stat (+ optional precompressed
+/// sidecar probe) call, avoiding multiple blocking-pool round trips per request.
+struct ResolvedStaticTarget {
+    path: PathBuf,
+    fp: FileFingerprint,
+    is_spa_fallback: bool,
+    sidecar: Option<(Encoding, PathBuf, FileFingerprint)>,
+}
+
+impl CompiledStaticFiles {
+    pub fn compile(
+        cfg: &StaticFilesConfig,
+        endpoint_path: &str,
+        path_type: PathType,
+    ) -> Result<Self, ConfigError> {
+        let canonical_root = fs::canonicalize(&cfg.root).map_err(|e| {
+            ConfigError::Compile(format!(
+                "static_files.root '{}' could not be resolved: {e}",
+                cfg.root
+            ))
+        })?;
+        if !canonical_root.is_dir() {
+            return Err(ConfigError::Compile(format!(
+                "static_files.root '{}' is not a directory",
+                cfg.root
+            )));
+        }
+
+        let mount_prefix = if path_type == PathType::Prefix {
+            normalize_k8s_prefix(endpoint_path)
+        } else {
+            "/".to_string()
+        };
+
+        let index = if cfg.index.is_empty() {
+            None
+        } else {
+            let rel = parse_safe_relative_path(&cfg.index).ok_or_else(|| {
+                ConfigError::Compile(format!("invalid static_files.index '{}'", cfg.index))
+            })?;
+            Some(Arc::new(rel))
+        };
+
+        let spa_fallback = match &cfg.spa_fallback {
+            Some(raw) => {
+                let rel = parse_safe_relative_path(raw).ok_or_else(|| {
+                    ConfigError::Compile(format!("invalid static_files.spa_fallback '{raw}'"))
+                })?;
+                Some(Arc::new(canonical_root.join(rel)))
+            }
+            None => None,
+        };
+
+        let cache_control = match &cfg.cache_control {
+            Some(v) if !v.is_empty() => Some(HeaderValue::from_str(v).map_err(|e| {
+                ConfigError::Compile(format!("invalid static_files.cache_control '{v}': {e}"))
+            })?),
+            Some(_) => {
+                return Err(ConfigError::Compile(
+                    "static_files.cache_control must not be empty".into(),
+                ));
+            }
+            None => None,
+        };
+
+        let immutable_cache_control = match &cfg.immutable_cache_control {
+            Some(v) if !v.is_empty() => Some(HeaderValue::from_str(v).map_err(|e| {
+                ConfigError::Compile(format!(
+                    "invalid static_files.immutable_cache_control '{v}': {e}"
+                ))
+            })?),
+            Some(_) => {
+                return Err(ConfigError::Compile(
+                    "static_files.immutable_cache_control must not be empty".into(),
+                ));
+            }
+            None => None,
+        };
+
+        let immutable_prefixes = cfg.immutable_prefixes.clone();
+        let immutable_extensions = cfg
+            .immutable_extensions
+            .iter()
+            .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
+            .collect();
+
+        let mem_cache = (cfg.max_memory_cache_bytes > 0)
+            .then(|| StaticMemoryCache::new(cfg.max_memory_cache_bytes));
+
+        Ok(Self {
+            canonical_root: Arc::new(canonical_root),
+            mount_prefix,
+            index,
+            spa_fallback,
+            cache_control,
+            immutable_cache_control,
+            immutable_prefixes,
+            immutable_extensions,
+            precompressed: cfg.precompressed,
+            allow_hidden: cfg.allow_hidden,
+            mem_cache,
+        })
+    }
+
+    /// Serve a static file or SPA fallback response for the incoming HTTP request.
+    pub async fn serve(
+        &self,
+        method: &Method,
+        raw_path: &str,
+        req_headers: &HeaderMap,
+        compression: Option<&CompiledCompression>,
+    ) -> Response<ProxyBody> {
+        let is_head = *method == Method::HEAD;
+        if *method != Method::GET && !is_head {
+            let mut resp = error_json(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+            resp.headers_mut()
+                .insert(ALLOW, HeaderValue::from_static("GET, HEAD"));
+            return resp;
+        }
+
+        let sub_path = strip_mount_prefix(raw_path, &self.mount_prefix);
+
+        let decoded = match decode_and_validate_subpath(sub_path, self.allow_hidden) {
+            Ok(d) => d,
+            Err(SubpathReject::BadRequest) => {
+                return static_error(StatusCode::BAD_REQUEST, "invalid request path", is_head);
+            }
+            Err(SubpathReject::Hidden) => {
+                return static_error(StatusCode::NOT_FOUND, "not found", is_head);
+            }
+        };
+
+        let under_immutable_prefix = self.matches_immutable_prefix(&decoded.normalized_url);
+
+        // Compute ordered Accept-Encoding preference list up front so a single `spawn_blocking`
+        // call can resolve target + stat + best available `.br`/`.gz` sidecar together.
+        let sidecar_encs: SmallVec<[Encoding; 2]> = if self.precompressed {
+            if let Some(comp) = compression {
+                comp.negotiate_ordered(req_headers)
+            } else {
+                negotiate_default_precompressed_ordered(req_headers)
+            }
+        } else {
+            SmallVec::new()
+        };
+
+        let root = Arc::clone(&self.canonical_root);
+        let index = self.index.clone();
+        let spa_fallback = if under_immutable_prefix {
+            None
+        } else {
+            self.spa_fallback.clone()
+        };
+        let allow_hidden = self.allow_hidden;
+        let rel_path = decoded.rel_path;
+
+        let resolved = match tokio::task::spawn_blocking(move || {
+            resolve_static_target_sync(
+                &root,
+                &rel_path,
+                index.as_deref().map(PathBuf::as_path),
+                spa_fallback.as_deref().map(PathBuf::as_path),
+                allow_hidden,
+                &sidecar_encs,
+            )
+        })
+        .await
+        {
+            Ok(Some(r)) => r,
+            Ok(None) => return static_error(StatusCode::NOT_FOUND, "not found", is_head),
+            Err(_) => {
+                return static_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "failed to resolve static file",
+                    is_head,
+                );
+            }
+        };
+
+        let content_type = mime_type_for_path(&resolved.path);
+        let is_immutable = !resolved.is_spa_fallback
+            && (under_immutable_prefix || self.matches_immutable_extension(&resolved.path));
+        let cache_control = if is_immutable {
+            self.immutable_cache_control
+                .as_ref()
+                .or(self.cache_control.as_ref())
+        } else {
+            self.cache_control.as_ref()
+        };
+
+        // 1. Pre-compressed sidecar path (`.br` / `.gz`, ordered by client preference)
+        if let Some((enc, sidecar_path, sidecar_fp)) = resolved.sidecar {
+            return self
+                .serve_precompressed_sidecar(
+                    enc,
+                    sidecar_path,
+                    sidecar_fp,
+                    resolved.fp,
+                    content_type,
+                    cache_control,
+                    req_headers,
+                    is_head,
+                )
+                .await;
+        }
+
+        // 2. Buffered / in-memory cached path (`<= 4 MiB`)
+        if resolved.fp.len <= MAX_BUFFERED_STATIC_BYTES {
+            return self
+                .serve_buffered(
+                    resolved.path,
+                    resolved.fp,
+                    content_type,
+                    cache_control,
+                    req_headers,
+                    compression,
+                    is_head,
+                )
+                .await;
+        }
+
+        // 3. Large file streaming path (`> 4 MiB`)
+        self.serve_streamed(
+            &resolved.path,
+            resolved.fp,
+            content_type,
+            cache_control,
+            req_headers,
+            is_head,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn serve_precompressed_sidecar(
+        &self,
+        enc: Encoding,
+        sidecar_path: PathBuf,
+        sidecar_fp: FileFingerprint,
+        orig_fp: FileFingerprint,
+        content_type: HeaderValue,
+        cache_control: Option<&HeaderValue>,
+        req_headers: &HeaderMap,
+        is_head: bool,
+    ) -> Response<ProxyBody> {
+        let (_, weak_etag) = sidecar_fp.etag_headers();
+        let last_modified = orig_fp.last_modified_header();
+
+        if is_not_modified(req_headers, &weak_etag, orig_fp.mtime_secs) {
+            return build_not_modified_response(
+                &weak_etag,
+                last_modified.as_ref(),
+                cache_control,
+                true,
+            );
+        }
+
+        if sidecar_fp.len <= MAX_BUFFERED_STATIC_BYTES {
+            let cached = match self
+                .mem_cache
+                .as_ref()
+                .and_then(|c| c.get_fresh(&sidecar_path, sidecar_fp))
+            {
+                Some(hit) => hit,
+                None => match read_bounded_file(&sidecar_path).await {
+                    Ok(BoundedRead::Bytes(raw, actual_fp)) => {
+                        let (etag, weak) = actual_fp.etag_headers();
+                        let entry = CachedStaticFile {
+                            fp: actual_fp,
+                            bytes: raw,
+                            content_type: content_type.clone(),
+                            etag,
+                            weak_etag: weak,
+                            last_modified: last_modified.clone(),
+                            gzip: OnceCell::new(),
+                            brotli: OnceCell::new(),
+                            charged_bytes: AtomicUsize::new(0),
+                            budget: None,
+                        };
+                        if let Some(cache) = &self.mem_cache {
+                            cache.insert(sidecar_path, entry)
+                        } else {
+                            Arc::new(entry)
+                        }
+                    }
+                    Ok(BoundedRead::Stream(file, actual_fp)) => {
+                        return build_streamed_response(
+                            file,
+                            actual_fp,
+                            content_type,
+                            Some(enc),
+                            cache_control,
+                            true,
+                            is_head,
+                        );
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        if let Some(cache) = &self.mem_cache {
+                            cache.remove(&sidecar_path);
+                        }
+                        return static_error(StatusCode::NOT_FOUND, "not found", is_head);
+                    }
+                    Err(_) => {
+                        return static_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "failed to read static file",
+                            is_head,
+                        );
+                    }
+                },
+            };
+
+            let mut builder = Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, content_type)
+                .header(CONTENT_ENCODING, enc.header_value())
+                .header(ETAG, cached.weak_etag.clone())
+                .header(CONTENT_LENGTH, cached.bytes.len().to_string());
+            if let Some(lm) = &cached.last_modified {
+                builder = builder.header(LAST_MODIFIED, lm.clone());
+            }
+            if let Some(cc) = cache_control {
+                builder = builder.header(CACHE_CONTROL, cc.clone());
+            }
+            let body = if is_head {
+                full_body(Bytes::new())
+            } else {
+                full_body(cached.bytes.clone())
+            };
+            let mut resp = builder.body(body).unwrap_or_else(|_| {
+                static_error(StatusCode::INTERNAL_SERVER_ERROR, "response error", is_head)
+            });
+            ensure_vary_accept_encoding(resp.headers_mut());
+            return resp;
+        }
+
+        // Large precompressed sidecar (`> 4 MiB`): open once, fstat, and stream.
+        match open_verified_file(&sidecar_path).await {
+            Ok((file, actual_fp)) => build_streamed_response(
+                file,
+                actual_fp,
+                content_type,
+                Some(enc),
+                cache_control,
+                true,
+                is_head,
+            ),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                static_error(StatusCode::NOT_FOUND, "not found", is_head)
+            }
+            Err(_) => static_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to open static file",
+                is_head,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn serve_buffered(
+        &self,
+        target_path: PathBuf,
+        fp: FileFingerprint,
+        content_type: HeaderValue,
+        cache_control: Option<&HeaderValue>,
+        req_headers: &HeaderMap,
+        compression: Option<&CompiledCompression>,
+        is_head: bool,
+    ) -> Response<ProxyBody> {
+        let cached: Arc<CachedStaticFile> = match self
+            .mem_cache
+            .as_ref()
+            .and_then(|c| c.get_fresh(&target_path, fp))
+        {
+            Some(hit) => hit,
+            None => match read_bounded_file(&target_path).await {
+                Ok(BoundedRead::Bytes(raw, actual_fp)) => {
+                    let (etag, weak_etag) = actual_fp.etag_headers();
+                    let last_modified = actual_fp.last_modified_header();
+                    let entry = CachedStaticFile {
+                        fp: actual_fp,
+                        bytes: raw,
+                        content_type: content_type.clone(),
+                        etag,
+                        weak_etag,
+                        last_modified,
+                        gzip: OnceCell::new(),
+                        brotli: OnceCell::new(),
+                        charged_bytes: AtomicUsize::new(0),
+                        budget: None,
+                    };
+                    if let Some(cache) = &self.mem_cache {
+                        cache.insert(target_path, entry)
+                    } else {
+                        Arc::new(entry)
+                    }
+                }
+                Ok(BoundedRead::Stream(file, actual_fp)) => {
+                    // File grew past 4 MiB between stat and open: switch cleanly to streaming.
+                    return build_streamed_response(
+                        file,
+                        actual_fp,
+                        content_type,
+                        None,
+                        cache_control,
+                        self.precompressed,
+                        is_head,
+                    );
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    if let Some(cache) = &self.mem_cache {
+                        cache.remove(&target_path);
+                    }
+                    return static_error(StatusCode::NOT_FOUND, "not found", is_head);
+                }
+                Err(_) => {
+                    return static_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "failed to read static file",
+                        is_head,
+                    );
+                }
+            },
+        };
+
+        let mut probe_headers = HeaderMap::new();
+        probe_headers.insert(CONTENT_TYPE, cached.content_type.clone());
+        if let Some(cc) = cache_control {
+            probe_headers.insert(CACHE_CONTROL, cc.clone());
+        }
+
+        let eligible_for_compression =
+            compression.is_some_and(|c| c.should_compress(cached.bytes.len(), &probe_headers));
+        let vary_accept_encoding = self.precompressed || eligible_for_compression;
+        let chosen_enc = if eligible_for_compression {
+            compression.and_then(|c| c.negotiate(req_headers))
+        } else {
+            None
+        };
+
+        // Determine the effective ETag before checking conditional headers. If a compression slot
+        // already cached `None` (incompressible), keep the strong ETag consistent with 200 OK.
+        let expect_compressed = chosen_enc.is_some_and(|enc| {
+            let slot = match enc {
+                Encoding::Gzip => &cached.gzip,
+                Encoding::Brotli => &cached.brotli,
+            };
+            !matches!(slot.get(), Some(None))
+        });
+        let cond_etag = if expect_compressed {
+            &cached.weak_etag
+        } else {
+            &cached.etag
+        };
+        if is_not_modified(req_headers, cond_etag, cached.fp.mtime_secs) {
+            return build_not_modified_response(
+                cond_etag,
+                cached.last_modified.as_ref(),
+                cache_control,
+                vary_accept_encoding,
+            );
+        }
+
+        // Coalesced memoized compression (`tokio::sync::OnceCell`): concurrent cold requests share
+        // a single compression task, and stored compressed bytes are charged to `StaticCacheBudget`.
+        let (final_bytes, applied_enc): (Bytes, Option<Encoding>) = match chosen_enc {
+            Some(enc) => {
+                let slot = match enc {
+                    Encoding::Gzip => &cached.gzip,
+                    Encoding::Brotli => &cached.brotli,
+                };
+                if let Some(existing) = slot.get() {
+                    match existing {
+                        Some(comp_bytes) => (comp_bytes.clone(), Some(enc)),
+                        None => (cached.bytes.clone(), None),
+                    }
+                } else if let (Some(mem_cache), true) = (&self.mem_cache, cached.budget.is_some()) {
+                    let cached_ref = &cached;
+                    let stored = slot
+                        .get_or_init(|| async {
+                            let computed = CompiledCompression::compress_bytes_async(
+                                enc,
+                                cached_ref.bytes.clone(),
+                            )
+                            .await?;
+                            if mem_cache.try_charge_variant(cached_ref, computed.len()) {
+                                Some(computed)
+                            } else {
+                                // Budget full: do not memoize; handled below if needed.
+                                None
+                            }
+                        })
+                        .await;
+                    match stored {
+                        Some(comp_bytes) => (comp_bytes.clone(), Some(enc)),
+                        None => (cached.bytes.clone(), None),
+                    }
+                } else {
+                    match CompiledCompression::compress_bytes_async(enc, cached.bytes.clone()).await
+                    {
+                        Some(comp_bytes) => (comp_bytes, Some(enc)),
+                        None => (cached.bytes.clone(), None),
+                    }
+                }
+            }
+            None => (cached.bytes.clone(), None),
+        };
+
+        let etag_hdr = if applied_enc.is_some() {
+            cached.weak_etag.clone()
+        } else {
+            cached.etag.clone()
+        };
+
+        let content_len = final_bytes.len();
+        let mut builder = Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, cached.content_type.clone())
+            .header(ETAG, etag_hdr)
+            .header(CONTENT_LENGTH, content_len.to_string());
+        if let Some(lm) = &cached.last_modified {
+            builder = builder.header(LAST_MODIFIED, lm.clone());
+        }
+        if let Some(cc) = cache_control {
+            builder = builder.header(CACHE_CONTROL, cc.clone());
+        }
+        if let Some(enc) = applied_enc {
+            builder = builder.header(CONTENT_ENCODING, enc.header_value());
+        }
+
+        let body = if is_head {
+            full_body(Bytes::new())
+        } else {
+            full_body(final_bytes)
+        };
+        let mut resp = builder.body(body).unwrap_or_else(|_| {
+            static_error(StatusCode::INTERNAL_SERVER_ERROR, "response error", is_head)
+        });
+        if vary_accept_encoding {
+            ensure_vary_accept_encoding(resp.headers_mut());
+        }
+        resp
+    }
+
+    async fn serve_streamed(
+        &self,
+        target_path: &Path,
+        fp: FileFingerprint,
+        content_type: HeaderValue,
+        cache_control: Option<&HeaderValue>,
+        req_headers: &HeaderMap,
+        is_head: bool,
+    ) -> Response<ProxyBody> {
+        let (etag, _) = fp.etag_headers();
+        let last_modified = fp.last_modified_header();
+
+        if is_not_modified(req_headers, &etag, fp.mtime_secs) {
+            return build_not_modified_response(
+                &etag,
+                last_modified.as_ref(),
+                cache_control,
+                self.precompressed,
+            );
+        }
+
+        match open_verified_file(target_path).await {
+            Ok((file, actual_fp)) => build_streamed_response(
+                file,
+                actual_fp,
+                content_type,
+                None,
+                cache_control,
+                self.precompressed,
+                is_head,
+            ),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                static_error(StatusCode::NOT_FOUND, "not found", is_head)
+            }
+            Err(_) => static_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to open static file",
+                is_head,
+            ),
+        }
+    }
+
+    fn matches_immutable_prefix(&self, normalized_url: &str) -> bool {
+        self.immutable_prefixes.iter().any(|prefix| {
+            if prefix == "/" {
+                true
+            } else if prefix.ends_with('/') {
+                normalized_url.starts_with(prefix.as_str())
+            } else {
+                normalized_url == prefix.as_str()
+                    || (normalized_url.starts_with(prefix.as_str())
+                        && normalized_url.as_bytes().get(prefix.len()) == Some(&b'/'))
+            }
+        })
+    }
+
+    fn matches_immutable_extension(&self, path: &Path) -> bool {
+        if self.immutable_extensions.is_empty() {
+            return false;
+        }
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            return false;
+        };
+        self.immutable_extensions
+            .iter()
+            .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+    }
+}
+
+/// Resolve candidate file (or directory index, or SPA fallback) and best fresh precompressed
+/// sidecar in ONE blocking call, strictly enforcing root containment and `allow_hidden` on
+/// canonicalized symlink targets.
+fn resolve_static_target_sync(
+    canonical_root: &Path,
+    rel_path: &Path,
+    index: Option<&Path>,
+    spa_fallback: Option<&Path>,
+    allow_hidden: bool,
+    sidecar_encs: &[Encoding],
+) -> Option<ResolvedStaticTarget> {
+    let mut is_spa_fallback = false;
+    let candidate = if rel_path.as_os_str().is_empty() {
+        canonical_root.to_path_buf()
+    } else {
+        canonical_root.join(rel_path)
+    };
+
+    let primary = resolve_disk_target_sync(canonical_root, &candidate, index, allow_hidden);
+    let (path, fp) = match primary {
+        Some(found) => found,
+        None => {
+            let fb = spa_fallback?;
+            let found = resolve_contained_file_sync(canonical_root, fb, allow_hidden)?;
+            is_spa_fallback = true;
+            found
+        }
+    };
+
+    let mut sidecar = None;
+    for &enc in sidecar_encs {
+        let ext = match enc {
+            Encoding::Brotli => ".br",
+            Encoding::Gzip => ".gz",
+        };
+        let mut sidecar_os = path.as_os_str().to_os_string();
+        sidecar_os.push(ext);
+        let sidecar_candidate = PathBuf::from(sidecar_os);
+        if let Some((canon_sc, sc_fp)) =
+            resolve_contained_file_sync(canonical_root, &sidecar_candidate, allow_hidden)
+        {
+            // Reject stale sidecars older than the uncompressed source file.
+            if sc_fp.mtime_secs >= fp.mtime_secs {
+                sidecar = Some((enc, canon_sc, sc_fp));
+                break;
+            }
+        }
+    }
+
+    Some(ResolvedStaticTarget {
+        path,
+        fp,
+        is_spa_fallback,
+        sidecar,
+    })
+}
+
+fn is_contained_and_visible(canonical_root: &Path, canon: &Path, allow_hidden: bool) -> bool {
+    let Ok(rel) = canon.strip_prefix(canonical_root) else {
+        return false;
+    };
+    if !allow_hidden {
+        for comp in rel.components() {
+            if let Component::Normal(os) = comp {
+                if os.as_encoded_bytes().starts_with(b".") {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn resolve_disk_target_sync(
+    canonical_root: &Path,
+    candidate: &Path,
+    index: Option<&Path>,
+    allow_hidden: bool,
+) -> Option<(PathBuf, FileFingerprint)> {
+    let canon = fs::canonicalize(candidate).ok()?;
+    if !is_contained_and_visible(canonical_root, &canon, allow_hidden) {
+        return None;
+    }
+    let meta = fs::metadata(&canon).ok()?;
+    if meta.is_file() {
+        return Some((canon, FileFingerprint::from_meta(&meta)));
+    }
+    if meta.is_dir() {
+        let idx = index?;
+        let idx_candidate = canon.join(idx);
+        return resolve_contained_file_sync(canonical_root, &idx_candidate, allow_hidden);
+    }
+    None
+}
+
+fn resolve_contained_file_sync(
+    canonical_root: &Path,
+    path: &Path,
+    allow_hidden: bool,
+) -> Option<(PathBuf, FileFingerprint)> {
+    let canon = fs::canonicalize(path).ok()?;
+    if !is_contained_and_visible(canonical_root, &canon, allow_hidden) {
+        return None;
+    }
+    let meta = fs::metadata(&canon).ok()?;
+    meta.is_file()
+        .then(|| (canon, FileFingerprint::from_meta(&meta)))
+}
+
+enum BoundedRead {
+    Bytes(Bytes, FileFingerprint),
+    Stream(tokio::fs::File, FileFingerprint),
+}
+
+async fn open_verified_file(path: &Path) -> io::Result<(tokio::fs::File, FileFingerprint)> {
+    let file = tokio::fs::File::open(path).await?;
+    let meta = file.metadata().await?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "target is not a regular file",
+        ));
+    }
+    Ok((file, FileFingerprint::from_meta(&meta)))
+}
+
+/// Open `path` once, `fstat` the open handle, and read up to `MAX_BUFFERED_STATIC_BYTES`. If the
+/// file grew past the buffer threshold, return the open handle for direct streaming instead.
+async fn read_bounded_file(path: &Path) -> io::Result<BoundedRead> {
+    let (file, fp) = open_verified_file(path).await?;
+    if fp.len > MAX_BUFFERED_STATIC_BYTES {
+        return Ok(BoundedRead::Stream(file, fp));
+    }
+    let mut buf = Vec::with_capacity(fp.len as usize);
+    let mut limited = file.take(MAX_BUFFERED_STATIC_BYTES + 1);
+    limited.read_to_end(&mut buf).await?;
+    if buf.len() as u64 > MAX_BUFFERED_STATIC_BYTES {
+        // File grew during read: reopen cleanly and stream from offset 0.
+        let (fresh_file, fresh_fp) = open_verified_file(path).await?;
+        return Ok(BoundedRead::Stream(fresh_file, fresh_fp));
+    }
+    let actual_fp = FileFingerprint {
+        len: buf.len() as u64,
+        mtime_secs: fp.mtime_secs,
+        mtime_nanos: fp.mtime_nanos,
+    };
+    Ok(BoundedRead::Bytes(Bytes::from(buf), actual_fp))
+}
+
+fn build_streamed_response(
+    file: tokio::fs::File,
+    fp: FileFingerprint,
+    content_type: HeaderValue,
+    content_encoding: Option<Encoding>,
+    cache_control: Option<&HeaderValue>,
+    vary_accept_encoding: bool,
+    is_head: bool,
+) -> Response<ProxyBody> {
+    let (strong_etag, weak_etag) = fp.etag_headers();
+    let etag = if content_encoding.is_some() {
+        weak_etag
+    } else {
+        strong_etag
+    };
+    let last_modified = fp.last_modified_header();
+
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, content_type)
+        .header(ETAG, etag)
+        .header(CONTENT_LENGTH, fp.len.to_string());
+    if let Some(lm) = last_modified {
+        builder = builder.header(LAST_MODIFIED, lm);
+    }
+    if let Some(cc) = cache_control {
+        builder = builder.header(CACHE_CONTROL, cc.clone());
+    }
+    if let Some(enc) = content_encoding {
+        builder = builder.header(CONTENT_ENCODING, enc.header_value());
+    }
+    let body = if is_head {
+        full_body(Bytes::new())
+    } else {
+        ProxyBody::FileStream(Box::new(StaticFileStream::new(file, fp.len)))
+    };
+    let mut resp = builder.body(body).unwrap_or_else(|_| {
+        static_error(StatusCode::INTERNAL_SERVER_ERROR, "response error", is_head)
+    });
+    if vary_accept_encoding {
+        ensure_vary_accept_encoding(resp.headers_mut());
+    }
+    resp
+}
+
+fn static_error(status: StatusCode, msg: &str, is_head: bool) -> Response<ProxyBody> {
+    let mut resp = error_json(status, msg);
+    if is_head {
+        let len = resp.body().size_hint().exact().unwrap_or(0);
+        resp.headers_mut()
+            .insert(CONTENT_LENGTH, HeaderValue::from(len));
+        *resp.body_mut() = full_body(Bytes::new());
+    }
+    resp
+}
+
+fn negotiate_default_precompressed_ordered(req_headers: &HeaderMap) -> SmallVec<[Encoding; 2]> {
+    let default_comp = CompiledCompression {
+        enabled: true,
+        min_bytes: 0,
+        gzip: true,
+        brotli: true,
+    };
+    default_comp.negotiate_ordered(req_headers)
+}
+
+fn build_not_modified_response(
+    etag: &HeaderValue,
+    last_modified: Option<&HeaderValue>,
+    cache_control: Option<&HeaderValue>,
+    vary_accept_encoding: bool,
+) -> Response<ProxyBody> {
+    let mut builder = Response::builder()
+        .status(StatusCode::NOT_MODIFIED)
+        .header(ETAG, etag.clone());
+    if let Some(lm) = last_modified {
+        builder = builder.header(LAST_MODIFIED, lm.clone());
+    }
+    if let Some(cc) = cache_control {
+        builder = builder.header(CACHE_CONTROL, cc.clone());
+    }
+    let mut resp = builder.body(full_body(Bytes::new())).unwrap_or_else(|_| {
+        static_error(StatusCode::INTERNAL_SERVER_ERROR, "response error", true)
+    });
+    if vary_accept_encoding {
+        ensure_vary_accept_encoding(resp.headers_mut());
+    }
+    resp
+}
+
+fn strip_mount_prefix<'a>(raw_path: &'a str, mount_prefix: &str) -> &'a str {
+    if mount_prefix == "/" {
+        return raw_path;
+    }
+    if let Some(rest) = raw_path.strip_prefix(mount_prefix) {
+        if rest.is_empty() {
+            "/"
+        } else if rest.starts_with('/') {
+            rest
+        } else {
+            raw_path
+        }
+    } else {
+        raw_path
+    }
+}
+
+struct DecodedSubpath {
+    rel_path: PathBuf,
+    normalized_url: String,
+}
+
+enum SubpathReject {
+    BadRequest,
+    Hidden,
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_and_validate_subpath(
+    sub_path: &str,
+    allow_hidden: bool,
+) -> Result<DecodedSubpath, SubpathReject> {
+    if !sub_path.starts_with('/') {
+        return Err(SubpathReject::BadRequest);
+    }
+
+    let mut rel_path = PathBuf::new();
+    let mut normalized_url = String::with_capacity(sub_path.len().max(1));
+
+    for raw_seg in sub_path.split('/') {
+        if raw_seg.is_empty() {
+            continue;
+        }
+        let seg = percent_decode_segment(raw_seg)?;
+        if seg == "." || seg == ".." || seg.contains('/') || seg.contains('\\') {
+            return Err(SubpathReject::BadRequest);
+        }
+        if !allow_hidden && seg.starts_with('.') {
+            return Err(SubpathReject::Hidden);
+        }
+        rel_path.push(&seg);
+        normalized_url.push('/');
+        normalized_url.push_str(&seg);
+    }
+
+    if normalized_url.is_empty() || sub_path.ends_with('/') {
+        normalized_url.push('/');
+    }
+
+    Ok(DecodedSubpath {
+        rel_path,
+        normalized_url,
+    })
+}
+
+fn percent_decode_segment(raw: &str) -> Result<String, SubpathReject> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(SubpathReject::BadRequest);
+            }
+            let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) else {
+                return Err(SubpathReject::BadRequest);
+            };
+            let decoded = (hi << 4) | lo;
+            if decoded == 0
+                || decoded < 0x20
+                || decoded == 0x7f
+                || decoded == b'/'
+                || decoded == b'\\'
+            {
+                return Err(SubpathReject::BadRequest);
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            if b == 0 || b < 0x20 || b == 0x7f || b == b'\\' {
+                return Err(SubpathReject::BadRequest);
+            }
+            out.push(b);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| SubpathReject::BadRequest)
+}
+
+/// Validate a configured relative filename/subpath (`index`, `spa_fallback`) at config validation /
+/// compile time: must be non-empty relative path with normal components only and no trailing slash.
+pub(crate) fn parse_safe_relative_path(raw: &str) -> Option<PathBuf> {
+    if raw.is_empty()
+        || raw.starts_with('/')
+        || raw.ends_with('/')
+        || raw.contains('\\')
+        || raw.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    let path = Path::new(raw);
+    let mut clean = PathBuf::new();
+    let mut count = 0usize;
+    for comp in path.components() {
+        match comp {
+            Component::Normal(s) => {
+                clean.push(s);
+                count += 1;
+            }
+            _ => return None,
+        }
+    }
+    (count > 0).then_some(clean)
+}
+
+/// RFC 9110 §13.1.2 / §13.1.3 conditional GET/HEAD evaluation with quote-aware entity-tag splitting.
+fn is_not_modified(req_headers: &HeaderMap, current_etag: &HeaderValue, mtime_secs: u64) -> bool {
+    if req_headers.contains_key(IF_NONE_MATCH) {
+        let Ok(cur) = current_etag.to_str() else {
+            return false;
+        };
+        let cur_opaque = strip_weak_prefix(cur.trim());
+        for hv in req_headers.get_all(IF_NONE_MATCH) {
+            let Ok(s) = hv.to_str() else {
+                continue;
+            };
+            if etag_list_matches(s, cur_opaque) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    if mtime_secs > 0 {
+        if let Some(ims) = req_headers
+            .get(IF_MODIFIED_SINCE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_http_date)
+        {
+            return mtime_secs <= ims;
+        }
+    }
+    false
+}
+
+/// Parse comma-separated RFC 9110 entity-tags without splitting inside quoted opaque-tags.
+fn etag_list_matches(header_val: &str, cur_opaque: &str) -> bool {
+    let bytes = header_val.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b',') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'*' {
+            let mut j = i + 1;
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                j += 1;
+            }
+            if j == bytes.len() || bytes[j] == b',' {
+                return true;
+            }
+        }
+        let start = i;
+        let mut in_quotes = false;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' => {
+                    in_quotes = !in_quotes;
+                    i += 1;
+                }
+                b',' if !in_quotes => break,
+                _ => i += 1,
+            }
+        }
+        let token = header_val[start..i].trim();
+        if strip_weak_prefix(token) == cur_opaque {
+            return true;
+        }
+    }
+    false
+}
+
+/// RFC 9110 §8.8.3 defines the weak indicator `W/` as case-sensitive.
+#[inline]
+fn strip_weak_prefix(etag: &str) -> &str {
+    etag.strip_prefix("W/").unwrap_or(etag)
+}
+
+fn mime_type_for_path(path: &Path) -> HeaderValue {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" | "cjs" => "application/javascript; charset=utf-8",
+        "json" | "map" => "application/json; charset=utf-8",
+        "webmanifest" => "application/manifest+json; charset=utf-8",
+        "xml" => "application/xml; charset=utf-8",
+        "txt" => "text/plain; charset=utf-8",
+        "csv" => "text/csv; charset=utf-8",
+        "md" => "text/markdown; charset=utf-8",
+        "svg" => "image/svg+xml; charset=utf-8",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "ico" => "image/x-icon",
+        "bmp" => "image/bmp",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "eot" => "application/vnd.ms-fontobject",
+        "wasm" => "application/wasm",
+        "pdf" => "application/pdf",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "ogg" => "audio/ogg",
+        "wav" => "audio/wav",
+        "zip" => "application/zip",
+        "gz" => "application/gzip",
+        _ => "application/octet-stream",
+    };
+    HeaderValue::from_static(mime)
+}
+
+/// Format Unix timestamp (seconds) as RFC 7231 IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`).
+fn format_http_date(unix_secs: u64) -> String {
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let days = (unix_secs / 86_400) as i64;
+    let sod = unix_secs % 86_400;
+    let hour = sod / 3_600;
+    let min = (sod % 3_600) / 60;
+    let sec = sod % 60;
+    let dow = (days.rem_euclid(7)) as usize;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{}, {:02} {} {:04} {:02}:{:02}:{:02} GMT",
+        DAYS[dow],
+        day,
+        MONTHS[(month - 1) as usize],
+        year,
+        hour,
+        min,
+        sec
+    )
+}
+
+/// Howard Hinnant's civil-from-days algorithm (days since 1970-01-01 -> (year, 1..=12, 1..=31)).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m as u32, d as u32)
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+/// Parse RFC 7231 IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) into Unix seconds.
+fn parse_http_date(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    let (_, rest) = s.split_once(',')?;
+    let mut parts = rest.split_whitespace();
+    let day: u32 = parts.next()?.parse().ok()?;
+    let mon_str = parts.next()?;
+    let year: i64 = parts.next()?.parse().ok()?;
+    let time_str = parts.next()?;
+    let tz = parts.next()?;
+    if !tz.eq_ignore_ascii_case("GMT") || parts.next().is_some() {
+        return None;
+    }
+    let month = match mon_str {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    if !(1..=31).contains(&day) || !(1970..=9999).contains(&year) {
+        return None;
+    }
+    let mut t = time_str.split(':');
+    let hour: u64 = t.next()?.parse().ok()?;
+    let min: u64 = t.next()?.parse().ok()?;
+    let sec: u64 = t.next()?.parse().ok()?;
+    if t.next().is_some() || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    if days < 0 {
+        return None;
+    }
+    let (cy, cm, cd) = civil_from_days(days);
+    if cy != year || cm != month || cd != day {
+        return None;
+    }
+    Some((days as u64) * 86_400 + hour * 3_600 + min * 60 + sec.min(59))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::SystemTime;
+
+    #[test]
+    fn http_date_format_and_parse_roundtrip() {
+        let formatted = format_http_date(784_111_777);
+        assert_eq!(formatted, "Sun, 06 Nov 1994 08:49:37 GMT");
+        assert_eq!(parse_http_date(&formatted), Some(784_111_777));
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert_eq!(parse_http_date(&format_http_date(now)), Some(now));
+        assert_eq!(parse_http_date("Mon, 31 Feb 2026 00:00:00 GMT"), None);
+    }
+
+    #[test]
+    fn subpath_validation_blocks_traversal_and_hidden_files() {
+        assert!(decode_and_validate_subpath("/assets/app.js", false).is_ok());
+        assert!(matches!(
+            decode_and_validate_subpath("/../etc/passwd", false),
+            Err(SubpathReject::BadRequest)
+        ));
+        assert!(matches!(
+            decode_and_validate_subpath("/%2e%2e/secret", false),
+            Err(SubpathReject::BadRequest)
+        ));
+        assert!(matches!(
+            decode_and_validate_subpath("/a%2fb", false),
+            Err(SubpathReject::BadRequest)
+        ));
+        assert!(matches!(
+            decode_and_validate_subpath("/a\\b", false),
+            Err(SubpathReject::BadRequest)
+        ));
+        assert!(matches!(
+            decode_and_validate_subpath("/.env", false),
+            Err(SubpathReject::Hidden)
+        ));
+        assert!(matches!(
+            decode_and_validate_subpath("/.git/config", false),
+            Err(SubpathReject::Hidden)
+        ));
+        assert!(decode_and_validate_subpath("/.well-known/security.txt", true).is_ok());
+        assert!(parse_safe_relative_path("index.html/").is_none());
+    }
+
+    #[test]
+    fn if_none_match_weak_comparison_quote_aware_and_case_sensitive() {
+        let etag = HeaderValue::from_static("W/\"10-20-30\"");
+        let mut h = HeaderMap::new();
+        h.insert(IF_NONE_MATCH, HeaderValue::from_static("\"10-20-30\""));
+        assert!(is_not_modified(&h, &etag, 100));
+
+        h.insert(
+            IF_NONE_MATCH,
+            HeaderValue::from_static("\"other\", W/\"10-20-30\""),
+        );
+        assert!(is_not_modified(&h, &etag, 100));
+
+        // Lowercase `w/` must NOT match per RFC 9110 §8.8.3.
+        h.insert(IF_NONE_MATCH, HeaderValue::from_static("w/\"10-20-30\""));
+        assert!(!is_not_modified(&h, &etag, 100));
+
+        // Quoted comma inside an entity tag must NOT split and falsely match.
+        h.insert(
+            IF_NONE_MATCH,
+            HeaderValue::from_static("\"a,\\\"10-20-30\\\"\""),
+        );
+        assert!(!is_not_modified(&h, &etag, 100));
+
+        h.insert(IF_NONE_MATCH, HeaderValue::from_static("*"));
+        assert!(is_not_modified(&h, &etag, 100));
+
+        h.insert(IF_NONE_MATCH, HeaderValue::from_static("\"different\""));
+        assert!(!is_not_modified(&h, &etag, 100));
+    }
+
+    #[test]
+    fn mime_type_covers_modern_spa_assets() {
+        assert_eq!(
+            mime_type_for_path(Path::new("index.html")),
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(
+            mime_type_for_path(Path::new("app.mjs")),
+            "application/javascript; charset=utf-8"
+        );
+        assert_eq!(
+            mime_type_for_path(Path::new("icon.svg")),
+            "image/svg+xml; charset=utf-8"
+        );
+        assert_eq!(mime_type_for_path(Path::new("font.woff2")), "font/woff2");
+        assert_eq!(
+            mime_type_for_path(Path::new("module.wasm")),
+            "application/wasm"
+        );
+        assert_eq!(
+            mime_type_for_path(Path::new("unknown.bin")),
+            "application/octet-stream"
+        );
+    }
+}
