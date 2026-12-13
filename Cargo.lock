@@ -186,7 +186,7 @@ dependencies = [
 
 [[package]]
 name = "axle"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",

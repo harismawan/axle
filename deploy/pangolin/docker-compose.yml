@@ -7,7 +7,7 @@
 
 services:
   axle:
-    image: ghcr.io/harismawan/axle:0.1.4
+    image: ghcr.io/harismawan/axle:0.1.5
     container_name: axle
     restart: unless-stopped
     # Shares the WireGuard network namespace with Gerbil (ports 80/443 and any raw

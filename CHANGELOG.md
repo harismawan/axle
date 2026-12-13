@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-13
+
+### Added
+- **Built-in static file & SPA server (`endpoints[].static_files`, `src/proxy/l7/static_files.rs`)**:
+  - Zero-dependency static file and Single-Page Application (SPA) serving available in both full and `-standalone` builds, replacing `nginx:alpine` in frontend containers.
+  - Strict path normalization, percent-decoding, dotfile blocking (`allow_hidden: false`, enforced on both URL segments and canonicalized intra-root symlink targets), and symlink root containment (`canonicalize` + `strip_prefix`).
+  - Directory index (`index: "index.html"`), SPA fallback (`spa_fallback: "index.html"`, never triggered on hidden paths or missing files under `immutable_prefixes`), and split `cache_control` vs `immutable_cache_control` via `immutable_prefixes` and `immutable_extensions`.
+  - Strong/weak `ETag`, RFC 7231 `Last-Modified`, quote-aware `If-None-Match` and `If-Modified-Since` → `304 Not Modified`, `HEAD` support, and `405 Method Not Allowed` (`Allow: GET, HEAD`).
+  - Ordered `Accept-Encoding` pre-compressed `.br`/`.gz` sidecar serving (`precompressed: true`) with freshness validation, plus `CompiledCompression` integration with coalesced (`tokio::sync::OnceCell`) memoized gzip/brotli variants strictly accounted inside the bounded `max_memory_cache_bytes` cache.
+  - Direct 64 KiB chunked streaming (`StaticFileStream`) for large static files (`> 4 MiB`) with exact `SizeHint` and mid-stream truncation error reporting.
+
+### Fixed
+- Enabled on-the-fly compression for `image/svg+xml` while skipping already-compressed `font/woff2` and `font/woff` in `CompiledCompression::should_compress`.
+- Suppressed response bodies on `HEAD` requests over HTTP/3 (`src/lib/http3.rs`) per RFC 9110 §9.3.2.
+
 ## [0.1.4] - 2026-12-13
 
 ### Added
