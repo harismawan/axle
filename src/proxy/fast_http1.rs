@@ -1130,6 +1130,9 @@ fn step_chunked(buf: &mut BytesMut, state: &mut ChunkState) -> ChunkStep {
                     Ok(s) => s.split(';').next().unwrap_or("").trim(),
                     Err(_) => return ChunkStep::Err("invalid chunk size encoding"),
                 };
+                if size_str.is_empty() || !size_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return ChunkStep::Err("invalid hex chunk size");
+                }
                 let Ok(size) = usize::from_str_radix(size_str, 16) else {
                     return ChunkStep::Err("invalid hex chunk size");
                 };
@@ -1458,6 +1461,26 @@ mod tests {
         let (_, head) = try_parse_head(raw_101, false).unwrap().unwrap();
         assert_eq!(head.status, StatusCode::SWITCHING_PROTOCOLS);
         assert!(head.conn_close);
+
+        // Signed hex chunk size (+5) must be rejected per RFC 9112 §7.1.1
+        let mut bad_chunk = BytesMut::from(&b"+5\r\nhello\r\n0\r\n\r\n"[..]);
+        let mut st = ChunkState::SizeLine;
+        assert!(matches!(
+            step_chunked(&mut bad_chunk, &mut st),
+            ChunkStep::Err(_)
+        ));
+
+        // Valid hex chunk size succeeds
+        let mut ok_chunk = BytesMut::from(&b"5\r\nhello\r\n0\r\n\r\n"[..]);
+        let mut st_ok = ChunkState::SizeLine;
+        match step_chunked(&mut ok_chunk, &mut st_ok) {
+            ChunkStep::Data(b) => assert_eq!(&b[..], b"hello"),
+            _ => panic!("expected chunk data"),
+        }
+        assert!(matches!(
+            step_chunked(&mut ok_chunk, &mut st_ok),
+            ChunkStep::Eof(None)
+        ));
     }
 
     #[tokio::test]

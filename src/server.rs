@@ -1081,10 +1081,12 @@ pub async fn run_server_thread_per_core(
             return run_server_with_tls_holder(state_holder, tls_holder, shutdown).await;
         }
 
-        let num_workers = std::thread::available_parallelism()
+        let available = std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(1)
             .max(1);
+        let env_workers = std::env::var("TOKIO_WORKER_THREADS").ok();
+        let num_workers = resolve_worker_count(env_workers.as_deref(), available);
 
         let mut pub_listeners = Vec::with_capacity(num_workers);
         for _ in 0..num_workers {
@@ -1691,6 +1693,18 @@ async fn serve_listener_inner(
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn resolve_worker_count(env_val: Option<&str>, available: usize) -> usize {
+    if let Some(raw) = env_val {
+        if let Ok(n) = raw.trim().parse::<usize>() {
+            if n > 0 {
+                return n;
+            }
+        }
+    }
+    available.max(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1770,5 +1784,15 @@ mod tests {
 
         drop(g2);
         drop(g1);
+    }
+
+    #[test]
+    fn resolve_worker_count_honors_tokio_worker_threads_override() {
+        assert_eq!(resolve_worker_count(None, 8), 8);
+        assert_eq!(resolve_worker_count(Some("2"), 8), 2);
+        assert_eq!(resolve_worker_count(Some(" 4 "), 8), 4);
+        assert_eq!(resolve_worker_count(Some("0"), 8), 8);
+        assert_eq!(resolve_worker_count(Some("invalid"), 8), 8);
+        assert_eq!(resolve_worker_count(None, 0), 1);
     }
 }
