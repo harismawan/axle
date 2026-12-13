@@ -4,7 +4,7 @@ use arc_swap::ArcSwap;
 use axle::cluster::store::RedisStore;
 use axle::config::{ClusterRedisConfig, GatewayConfig};
 use axle::metrics::Metrics;
-use axle::proxy::GatewayState;
+use axle::proxy::l7::GatewayState;
 use axle::server::reload_state_from_config;
 use bytes::Bytes;
 use common::spawn_mock_server;

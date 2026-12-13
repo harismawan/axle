@@ -455,5 +455,7 @@ pub fn is_forwarding_header(name: &str) -> bool {
             | "forwarded"
             | "x-client-cert-subject"
             | "x-client-cert-san"
+            | "x-forwarded-tls-client-cert"
+            | "x-forwarded-tls-client-cert-info"
     )
 }

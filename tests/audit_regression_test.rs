@@ -13,7 +13,7 @@ use axle::middleware::cors::CompiledCors;
 use axle::middleware::health::WeightedSchedule;
 use axle::middleware::rate_limit::RateLimiter;
 use axle::middleware::trusted_proxy::TrustedProxies;
-use axle::proxy::GatewayState;
+use axle::proxy::l7::GatewayState;
 use axle::server::reload_state_from_config_with_tls;
 use bytes::Bytes;
 use common::{spawn_mock_server, start_gateway};

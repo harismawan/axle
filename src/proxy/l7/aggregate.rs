@@ -1,9 +1,9 @@
 use crate::config::compiled::{CompiledBackend, CompiledEndpoint, CompiledMapping, FieldTree};
 use crate::config::ErrorStrategy;
 use crate::metrics::Metrics;
-use crate::proxy::client::{parse_connection_headers, UpstreamBody, UpstreamClient};
-use crate::proxy::fast_http1::{execute_fast_http1_attempt, FastH1Body, FastPoolHandle};
-use crate::proxy::upstream::{self, UpstreamHeaderCtx};
+use crate::proxy::l7::client::{parse_connection_headers, UpstreamBody, UpstreamClient};
+use crate::proxy::l7::fast_http1::{execute_fast_http1_attempt, FastH1Body, FastPoolHandle};
+use crate::proxy::l7::upstream::{self, UpstreamHeaderCtx};
 use bytes::Bytes;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use http::header::{HeaderMap, HeaderName, HeaderValue};
@@ -106,7 +106,7 @@ pub async fn execute_aggregate(
                     } else {
                         body
                     },
-                    upstream_cacheable: crate::proxy::is_response_cacheable_for_endpoint(
+                    upstream_cacheable: crate::proxy::l7::is_response_cacheable_for_endpoint(
                         &upstream_hdrs,
                         endpoint,
                         req_id_header,
@@ -146,7 +146,7 @@ pub async fn execute_aggregate(
                 Ok(AggregatedResponse {
                     status,
                     body,
-                    upstream_cacheable: crate::proxy::is_response_cacheable_for_endpoint(
+                    upstream_cacheable: crate::proxy::l7::is_response_cacheable_for_endpoint(
                         &upstream_hdrs,
                         endpoint,
                         req_id_header,
@@ -349,7 +349,7 @@ fn merge_backend_results<'a>(
         match res {
             Ok((_status, val, raw_len, upstream_hdrs)) => {
                 estimated_bytes = estimated_bytes.saturating_add(raw_len);
-                if !crate::proxy::is_response_cacheable_for_endpoint(
+                if !crate::proxy::l7::is_response_cacheable_for_endpoint(
                     &upstream_hdrs,
                     endpoint,
                     req_id_header,

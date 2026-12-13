@@ -1,6 +1,6 @@
 use crate::config::{ClientAuthMode, GatewayConfig, ServerConfig};
 use crate::middleware::auth::ClientCertIdentity;
-use crate::proxy::{handle_admin_request, ip_to_header_value, GatewayState};
+use crate::proxy::l7::{handle_admin_request, ip_to_header_value, GatewayState};
 use crate::proxy_protocol::{read_proxy_header, ProxyHeader};
 pub use crate::tls::build_tls_acceptor;
 use arc_swap::ArcSwap;
@@ -405,6 +405,8 @@ async fn serve_connection_bounded<I>(
     holder: Arc<ArcSwap<GatewayState>>,
     peer_addr: SocketAddr,
     is_tls: bool,
+    #[cfg(feature = "pangolin")] negotiated_sni: Option<Arc<str>>,
+    #[cfg(feature = "pangolin")] handshake_mtls_policy: u64,
     client_cert: Option<Arc<ClientCertIdentity>>,
     allow_l7_proxy_trust: bool,
     mode: ListenerMode,
@@ -419,7 +421,7 @@ async fn serve_connection_bounded<I>(
     // Format peer IP header once per TCP connection instead of per request
     let peer_ip_header = ip_to_header_value(peer_addr.ip());
     let ws_tracker =
-        crate::proxy::passthrough::WsTunnelTracker::new(conn_shutdown.clone(), timeouts.idle);
+        crate::proxy::l7::passthrough::WsTunnelTracker::new(conn_shutdown.clone(), timeouts.idle);
     let svc_ws_tracker = ws_tracker.clone();
 
     let service = service_fn(move |req| {
@@ -427,6 +429,8 @@ async fn serve_connection_bounded<I>(
         let guard = svc_activity.begin_request(req.version() == http::Version::HTTP_2);
         let peer_ip_hdr = peer_ip_header.clone();
         let client_cert = client_cert.clone();
+        #[cfg(feature = "pangolin")]
+        let negotiated_sni = negotiated_sni.clone();
         let ws_tracker = if req.method() == http::Method::GET
             && req.version() == http::Version::HTTP_11
             && req.headers().contains_key(http::header::UPGRADE)
@@ -439,7 +443,24 @@ async fn serve_connection_bounded<I>(
             let resp = match mode {
                 ListenerMode::Public { serve_ops } => {
                     let check_ws = ws_tracker.is_some();
-                    match crate::proxy::handle_request_with_conn_ctx(
+                    #[cfg(feature = "pangolin")]
+                    let req_res = crate::proxy::l7::handle_request_with_tls_sni(
+                        &st,
+                        req,
+                        peer_addr,
+                        &peer_ip_hdr,
+                        is_tls,
+                        negotiated_sni.as_deref(),
+                        handshake_mtls_policy,
+                        client_cert.as_deref(),
+                        serve_ops,
+                        allow_l7_proxy_trust,
+                        ws_tracker.as_ref(),
+                        check_ws,
+                    )
+                    .await;
+                    #[cfg(not(feature = "pangolin"))]
+                    let req_res = crate::proxy::l7::handle_request_with_conn_ctx(
                         &st,
                         req,
                         peer_addr,
@@ -451,8 +472,8 @@ async fn serve_connection_bounded<I>(
                         ws_tracker.as_ref(),
                         check_ws,
                     )
-                    .await
-                    {
+                    .await;
+                    match req_res {
                         Ok(r) => r,
                         Err(never) => match never {},
                     }
@@ -1209,7 +1230,7 @@ pub async fn run_server_thread_per_core(
                         tx: w_exit_tx,
                         result: None,
                     };
-                    crate::proxy::fast_http1::set_thread_per_core_mode(true);
+                    crate::proxy::l7::fast_http1::set_thread_per_core_mode(true);
                     let res = (|| -> std::io::Result<()> {
                         let rt = tokio::runtime::Builder::new_current_thread()
                             .enable_all()
@@ -1446,20 +1467,83 @@ async fn serve_stream_with_optional_tls<S>(
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     if let Some(tls) = acceptor.as_ref() {
-        let tls_stream = tokio::select! {
-            _ = conn_shutdown.changed() => return,
-            res = tokio::time::timeout(tls_handshake_timeout, tls.accept(stream)) => match res {
-                Ok(Ok(s)) => s,
-                Ok(Err(err)) => {
-                    debug!(peer = %peer_addr, error = %err, "TLS handshake failed");
-                    return;
+        #[cfg(feature = "pangolin")]
+        let per_host_tls = holder.load().per_host_tls.as_ref().and_then(|sw| {
+            sw.load()
+                .as_ref()
+                .as_ref()
+                .filter(|ph| ph.has_mtls_hosts())
+                .cloned()
+        });
+
+        #[cfg(feature = "pangolin")]
+        let mut handshake_mtls_policy: u64 = crate::tls::DEFAULT_MTLS_POLICY_HASH;
+
+        let tls_stream = {
+            #[cfg(feature = "pangolin")]
+            if let Some(ph) = per_host_tls {
+                let accept_fut = async move {
+                    let start = tokio_rustls::LazyConfigAcceptor::new(
+                        rustls::server::Acceptor::default(),
+                        stream,
+                    )
+                    .await?;
+                    let (cfg, policy_hash) =
+                        ph.resolve_server_config_with_policy(start.client_hello().server_name());
+                    let tls_s = start.into_stream(cfg).await?;
+                    Ok::<_, std::io::Error>((tls_s, policy_hash))
+                };
+                tokio::select! {
+                    _ = conn_shutdown.changed() => return,
+                    res = tokio::time::timeout(tls_handshake_timeout, accept_fut) => match res {
+                        Ok(Ok((s, policy_hash))) => {
+                            handshake_mtls_policy = policy_hash;
+                            s
+                        }
+                        Ok(Err(err)) => {
+                            debug!(peer = %peer_addr, error = %err, "per-host TLS handshake failed");
+                            return;
+                        }
+                        Err(_) => {
+                            debug!(peer = %peer_addr, "per-host TLS handshake timed out");
+                            return;
+                        }
+                    }
                 }
-                Err(_) => {
-                    debug!(peer = %peer_addr, "TLS handshake timed out");
-                    return;
+            } else {
+                tokio::select! {
+                    _ = conn_shutdown.changed() => return,
+                    res = tokio::time::timeout(tls_handshake_timeout, tls.accept(stream)) => match res {
+                        Ok(Ok(s)) => s,
+                        Ok(Err(err)) => {
+                            debug!(peer = %peer_addr, error = %err, "TLS handshake failed");
+                            return;
+                        }
+                        Err(_) => {
+                            debug!(peer = %peer_addr, "TLS handshake timed out");
+                            return;
+                        }
+                    }
+                }
+            }
+            #[cfg(not(feature = "pangolin"))]
+            tokio::select! {
+                _ = conn_shutdown.changed() => return,
+                res = tokio::time::timeout(tls_handshake_timeout, tls.accept(stream)) => match res {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(err)) => {
+                        debug!(peer = %peer_addr, error = %err, "TLS handshake failed");
+                        return;
+                    }
+                    Err(_) => {
+                        debug!(peer = %peer_addr, "TLS handshake timed out");
+                        return;
+                    }
                 }
             }
         };
+        #[cfg(feature = "pangolin")]
+        let negotiated_sni: Option<Arc<str>> = tls_stream.get_ref().1.server_name().map(Arc::from);
         let client_cert = tls_stream
             .get_ref()
             .1
@@ -1481,6 +1565,10 @@ async fn serve_stream_with_optional_tls<S>(
             holder,
             peer_addr,
             true,
+            #[cfg(feature = "pangolin")]
+            negotiated_sni,
+            #[cfg(feature = "pangolin")]
+            handshake_mtls_policy,
             client_cert,
             allow_l7_proxy_trust,
             mode,
@@ -1494,6 +1582,10 @@ async fn serve_stream_with_optional_tls<S>(
             holder,
             peer_addr,
             false,
+            #[cfg(feature = "pangolin")]
+            None,
+            #[cfg(feature = "pangolin")]
+            crate::tls::DEFAULT_MTLS_POLICY_HASH,
             None,
             allow_l7_proxy_trust,
             mode,

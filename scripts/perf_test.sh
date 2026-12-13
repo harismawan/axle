@@ -14,6 +14,10 @@ GATEWAY_PORT="${GATEWAY_PORT:-$(pick_free_port)}"
 TLS_PORT="${TLS_PORT:-$(pick_free_port)}"
 HIGH_ROUTES_PORT="${HIGH_ROUTES_PORT:-$(pick_free_port)}"
 KUBE_GW_PORT="${KUBE_GW_PORT:-$(pick_free_port)}"
+PANGOLIN_HTTP_PORT="${PANGOLIN_HTTP_PORT:-$(pick_free_port)}"
+PANGOLIN_TLS_PORT="${PANGOLIN_TLS_PORT:-$(pick_free_port)}"
+PANGOLIN_ADMIN_PORT="${PANGOLIN_ADMIN_PORT:-$(pick_free_port)}"
+PANGOLIN_TCP_PORT="${PANGOLIN_TCP_PORT:-$(pick_free_port)}"
 UPSTREAM1_PORT="${UPSTREAM1_PORT:-$(pick_free_port)}"
 UPSTREAM2_PORT="${UPSTREAM2_PORT:-$(pick_free_port)}"
 HIGH_ROUTE_HOSTS="${HIGH_ROUTE_HOSTS:-250}"
@@ -696,12 +700,309 @@ EOF
   wait "$KUBE_AXLE_PID" "$MOCK_KUBE_PID" 2>/dev/null || true
 fi
 
+# 18-23. Pangolin DMZ Edge Mode (`axle pangolin`) — Traefik v3 rules, Badger SSO forward-auth,
+#        ordered path ops + sticky cookies, per-host mTLS + H2, raw L4 TCP proxy, and live poller hot-swap.
+PANGOLIN_NOTE=""
+if "$AXLE_BIN" help pangolin >/dev/null 2>&1; then
+  PG_DIR="$TMP_DIR/pangolin"
+  mkdir -p "$PG_DIR/acme"
+  PG_CA_PEM=""
+  PG_HAS_TLS=0
+  if [[ "$HAS_TLS" -eq 1 ]]; then
+    PG_HAS_TLS=1
+    openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+      -keyout "$PG_DIR/server.key" -out "$PG_DIR/server.crt" \
+      -subj "/CN=app.example.com" \
+      -addext "subjectAltName=DNS:app.example.com,DNS:dash.example.com,DNS:sso.example.com,DNS:rewrite.example.com,DNS:mtls.example.com,DNS:*.wild.example.com" \
+      >/dev/null 2>&1
+    openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+      -keyout "$PG_DIR/ca.key" -out "$PG_DIR/ca.crt" \
+      -subj "/CN=Pangolin Bench Client CA" \
+      -addext "basicConstraints=critical,CA:TRUE" \
+      -addext "keyUsage=critical,keyCertSign,cRLSign" \
+      >/dev/null 2>&1
+    openssl req -newkey rsa:2048 -nodes \
+      -keyout "$PG_DIR/client.key" -out "$PG_DIR/client.csr" \
+      -subj "/CN=bench-device/O=Axle Bench" \
+      >/dev/null 2>&1
+    cat > "$PG_DIR/client_ext.cnf" <<'EOF'
+basicConstraints=CA:FALSE
+keyUsage=digitalSignature
+extendedKeyUsage=clientAuth
+subjectAltName=DNS:bench-device.local
+EOF
+    openssl x509 -req -in "$PG_DIR/client.csr" -CA "$PG_DIR/ca.crt" -CAkey "$PG_DIR/ca.key" \
+      -CAcreateserial -out "$PG_DIR/client.crt" -days 1 -extfile "$PG_DIR/client_ext.cnf" \
+      >/dev/null 2>&1
+    PG_CA_PEM="$PG_DIR/ca.crt"
+  fi
+
+  PG_DYN_YML="$PG_DIR/dynamic_config.yml"
+  cat > "$PG_DYN_YML" <<EOF
+http:
+  middlewares:
+    badger:
+      plugin:
+        badger:
+          disableForwardAuth: true
+          disableDefaultCFIPs: true
+  routers:
+    dash-next:
+      entryPoints: [web, websecure]
+      rule: "Host(\`dash.example.com\`) && !PathPrefix(\`/api/v1\`)"
+      middlewares: [badger]
+      service: next-service
+  services:
+    next-service:
+      loadBalancer:
+        servers:
+          - url: "http://127.0.0.1:${UPSTREAM1_PORT}"
+EOF
+
+  PG_API_PORT_FILE="$PG_DIR/api.port"
+  PG_SWAP_FLAG="$PG_DIR/swap.enabled"
+  PG_SWAP_COUNT="$PG_DIR/swap.count"
+  python3 - "$PG_API_PORT_FILE" "$PG_SWAP_FLAG" "$PG_SWAP_COUNT" \
+    "$UPSTREAM1_PORT" "$UPSTREAM2_PORT" "$PANGOLIN_TCP_PORT" "$PG_CA_PEM" "$PG_HAS_TLS" <<'PY' &
+import http.server, json, os, socketserver, sys, threading, time
+
+port_file, swap_flag, swap_count_file = sys.argv[1], sys.argv[2], sys.argv[3]
+up1, up2, raw_tcp_port = int(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6])
+ca_pem_path, has_tls = sys.argv[7], int(sys.argv[8])
+ca_pem = open(ca_pem_path).read() if has_tls and ca_pem_path and os.path.exists(ca_pem_path) else ""
+
+state = {"flip": False, "swaps": 0}
+lock = threading.Lock()
+
+def build_cfg():
+    with lock:
+        primary = up2 if state["flip"] else up1
+        secondary = up1 if state["flip"] else up2
+    cfg = {
+        "http": {
+            "middlewares": {
+                "m-strip": {"stripPrefix": {"prefixes": ["/legacy"]}},
+                "m-add": {"addPrefix": {"prefix": "/v2"}},
+                "m-regex": {"replacePathRegex": {"regex": "^/v2/items/([0-9]+)", "replacement": "/ping"}},
+                "m-hdrs": {
+                    "headers": {
+                        "customRequestHeaders": {"X-Pangolin-Bench": "1"},
+                        "customResponseHeaders": {"X-Edge": "axle-pangolin"},
+                    }
+                },
+                "m-mtls-hdrs": {"passTLSClientCert": {"pem": False}},
+            },
+            "routers": {
+                "1-host": {
+                    "entryPoints": ["web", "websecure"],
+                    "rule": "Host(`app.example.com`)",
+                    "service": "svc-dual",
+                    "priority": 100,
+                },
+                "2-sso": {
+                    "entryPoints": ["web", "websecure"],
+                    "middlewares": ["badger"],
+                    "rule": "Host(`sso.example.com`)",
+                    "service": "svc-primary",
+                    "priority": 100,
+                },
+                "3-ops-sticky": {
+                    "entryPoints": ["web", "websecure"],
+                    "middlewares": ["m-strip", "m-add", "m-regex", "m-hdrs"],
+                    "rule": "HostRegexp(`^[^.]+\\.wild\\.example\\.com$`)",
+                    "service": "svc-sticky",
+                    "priority": 100,
+                },
+                "4-mtls": {
+                    "entryPoints": ["websecure"],
+                    "middlewares": ["m-mtls-hdrs"],
+                    "rule": "Host(`mtls.example.com`)",
+                    "service": "svc-primary",
+                    "priority": 100,
+                    "tls": {"options": "bench-mtls"} if has_tls else {},
+                },
+                "5-swap": {
+                    "entryPoints": ["web"],
+                    "rule": "Host(`swap.example.com`)",
+                    "service": "svc-swap",
+                    "priority": 100,
+                },
+            },
+            "services": {
+                "svc-primary": {"loadBalancer": {"servers": [{"url": f"http://127.0.0.1:{up1}"}]}},
+                "svc-dual": {
+                    "loadBalancer": {
+                        "servers": [{"url": f"http://127.0.0.1:{up1}"}, {"url": f"http://127.0.0.1:{up2}"}]
+                    }
+                },
+                "svc-sticky": {
+                    "loadBalancer": {
+                        "servers": [
+                            {"url": f"http://127.0.0.1:{up1}", "weight": 3},
+                            {"url": f"http://127.0.0.1:{up2}", "weight": 1},
+                        ],
+                        "sticky": {"cookie": {"name": "p_sticky", "httpOnly": True}},
+                    }
+                },
+                "svc-swap": {
+                    "loadBalancer": {
+                        "servers": [{"url": f"http://127.0.0.1:{primary}"}, {"url": f"http://127.0.0.1:{secondary}"}]
+                    }
+                },
+            },
+        },
+        "tcp": {
+            "routers": {
+                "raw-tcp": {
+                    "entryPoints": [f"tcp-{raw_tcp_port}"],
+                    "rule": "HostSNI(`*`)",
+                    "service": "raw-tcp-svc",
+                }
+            },
+            "services": {
+                "raw-tcp-svc": {"loadBalancer": {"servers": [{"address": f"127.0.0.1:{up1}"}]}}
+            },
+        },
+    }
+    if has_tls and ca_pem:
+        cfg["tls"] = {
+            "options": {
+                "bench-mtls": {
+                    "clientAuth": {"caFiles": [ca_pem], "clientAuthType": "RequireAndVerifyClientCert"}
+                }
+            }
+        }
+    return cfg
+
+def flipper():
+    while True:
+        time.sleep(0.5)
+        if os.path.exists(swap_flag):
+            with lock:
+                state["flip"] = not state["flip"]
+                state["swaps"] += 1
+                cnt = state["swaps"]
+            with open(swap_count_file, "w") as f:
+                f.write(str(cnt))
+
+class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *args): pass
+    def do_GET(self):
+        if self.path == "/api/v1/traefik-config":
+            body = json.dumps(build_cfg()).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+with open(port_file, "w") as f:
+    f.write(str(httpd.server_address[1]))
+threading.Thread(target=flipper, daemon=True).start()
+httpd.serve_forever()
+PY
+  MOCK_PG_PID=$!
+  EXTRA_PIDS+=("$MOCK_PG_PID")
+  for _ in $(seq 1 50); do
+    [[ -s "$PG_API_PORT_FILE" ]] && break
+    sleep 0.05
+  done
+  PG_API_PORT="$(cat "$PG_API_PORT_FILE")"
+
+  PG_ARGS=(
+    pangolin
+    "--endpoint=http://127.0.0.1:${PG_API_PORT}/api/v1/traefik-config"
+    "--api-base-url=http://127.0.0.1:${UPSTREAM1_PORT}/api/v1"
+    "--poll-interval=300ms"
+    "--dynamic-config=${PG_DYN_YML}"
+    "--admin-listen=127.0.0.1:${PANGOLIN_ADMIN_PORT}"
+    "--acme-disable"
+    "--acme-storage=${PG_DIR}/acme"
+    "--disable-default-cf-ips"
+    "--l4-bind-ip=127.0.0.1"
+    "--log-level=warn"
+  )
+  if [[ "$PG_HAS_TLS" -eq 1 ]]; then
+    PG_ARGS+=(
+      "--listen=127.0.0.1:${PANGOLIN_TLS_PORT}"
+      "--http-listen=127.0.0.1:${PANGOLIN_HTTP_PORT}"
+      "--static-cert=${PG_DIR}/server.crt"
+      "--static-key=${PG_DIR}/server.key"
+    )
+  else
+    PG_ARGS+=(
+      "--no-tls"
+      "--listen=127.0.0.1:${PANGOLIN_HTTP_PORT}"
+    )
+  fi
+
+  "$AXLE_BIN" "${PG_ARGS[@]}" &
+  PG_AXLE_PID=$!
+  EXTRA_PIDS+=("$PG_AXLE_PID")
+  for _ in $(seq 1 100); do
+    if ! kill -0 "$PG_AXLE_PID" 2>/dev/null; then
+      echo "ERROR: axle pangolin exited unexpectedly" >&2
+      exit 1
+    fi
+    if curl -sf "http://127.0.0.1:${PANGOLIN_ADMIN_PORT}/__ready" >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.05
+  done
+  if ! curl -sf "http://127.0.0.1:${PANGOLIN_ADMIN_PORT}/__ready" >/dev/null 2>&1; then
+    echo "ERROR: axle pangolin did not become ready" >&2
+    exit 1
+  fi
+  sleep 0.15
+
+  PG_STICKY="$(curl -sI -H "Host: t1.wild.example.com" "http://127.0.0.1:${PANGOLIN_HTTP_PORT}/legacy/items/42" \
+    | awk -F': ' 'tolower($1)=="set-cookie"{print $2}' | cut -d';' -f1 | tr -d '\r')"
+
+  run_bench "18. Pangolin Traefik PassThrough" 200 "http://127.0.0.1:${PANGOLIN_HTTP_PORT}/ping" \
+    -H "Host: app.example.com"
+  run_bench "19. Pangolin Badger SSO Auth"     200 "http://127.0.0.1:${PANGOLIN_HTTP_PORT}/ping" \
+    -H "Host: sso.example.com" -H "Cookie: app=1; p_session_token=bench-tok"
+  run_bench "20. Pangolin PathOps+Sticky"      200 "http://127.0.0.1:${PANGOLIN_HTTP_PORT}/legacy/items/42" \
+    -H "Host: t1.wild.example.com" -H "Cookie: ${PG_STICKY}"
+  if [[ "$PG_HAS_TLS" -eq 1 ]]; then
+    run_bench "21. Pangolin Per-Host mTLS H2"  200 "https://mtls.example.com/ping" \
+      --insecure --http2 --cert "$PG_DIR/client.crt" --key "$PG_DIR/client.key" \
+      --connect-to "mtls.example.com:443:127.0.0.1:${PANGOLIN_TLS_PORT}"
+  fi
+  run_bench "22. Pangolin Raw L4 TCP Proxy"    200 "http://127.0.0.1:${PANGOLIN_TCP_PORT}/ping"
+
+  touch "$PG_SWAP_FLAG"
+  PG_SWAPS_BEFORE="$(cat "$PG_SWAP_COUNT" 2>/dev/null || echo 0)"
+  run_bench "23. Live Pangolin Poller Swap"    200 "http://127.0.0.1:${PANGOLIN_HTTP_PORT}/ping" \
+    -H "Host: swap.example.com"
+  rm -f "$PG_SWAP_FLAG"
+  PG_SWAPS_AFTER="$(cat "$PG_SWAP_COUNT" 2>/dev/null || echo 0)"
+  PG_RSS_KB="$(ps -o rss= -p "$PG_AXLE_PID" | tr -d ' ')"
+  PG_RSS_MB="$(python3 -c "print(f'{int(${PG_RSS_KB:-0})/1024:.2f}')")"
+  PANGOLIN_NOTE="==> Live Pangolin Edge (axle pangolin): $((PG_SWAPS_AFTER - PG_SWAPS_BEFORE)) live poller hot-swaps during load | RSS: ${PG_RSS_MB} MiB"
+  kill "$PG_AXLE_PID" "$MOCK_PG_PID" 2>/dev/null || true
+  wait "$PG_AXLE_PID" "$MOCK_PG_PID" 2>/dev/null || true
+fi
+
 echo "=================================================================================================="
 echo ""
 echo "==> Axle Process Memory (RSS, main suite): ${RSS_MB} MiB"
 echo "==> High-Route Table (${TOTAL_ROUTES} routes): ready in ${HR_BOOT_MS} ms | RSS: ${HR_RSS_MB} MiB"
 if [[ -n "$KUBE_SWAP_NOTE" ]]; then
   echo "$KUBE_SWAP_NOTE"
+fi
+if [[ -n "$PANGOLIN_NOTE" ]]; then
+  echo "$PANGOLIN_NOTE"
 fi
 echo "==> Axle /__metrics snapshot (key counters):"
 printf '%s\n' "$METRICS_SNAP"

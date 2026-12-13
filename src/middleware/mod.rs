@@ -1,4 +1,6 @@
 pub mod auth;
+#[cfg(feature = "pangolin")]
+pub mod badger;
 pub mod cache;
 pub mod circuit_breaker;
 pub mod compression;

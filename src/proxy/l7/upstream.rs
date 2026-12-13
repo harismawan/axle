@@ -4,8 +4,8 @@ use crate::config::compiled::{
 use crate::metrics::Metrics;
 use crate::middleware::circuit_breaker::CircuitPermit;
 use crate::middleware::health::HostSlot;
-use crate::proxy::aggregate::BackendCallError;
-use crate::proxy::client::{
+use crate::proxy::l7::aggregate::BackendCallError;
+use crate::proxy::l7::client::{
     is_forwarding_header, is_hop_by_hop_header, UpstreamBody, UpstreamClient,
 };
 use bytes::Bytes;
@@ -326,7 +326,7 @@ pub(crate) fn try_acquire_retry_delay(
     if attempt + 1 >= max_attempts {
         return None;
     }
-    let delay = crate::proxy::retry_delay_within_deadline(
+    let delay = crate::proxy::l7::retry_delay_within_deadline(
         backend.retry_backoff,
         attempt + 1,
         endpoint_deadline,

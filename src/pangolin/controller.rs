@@ -1,0 +1,452 @@
+//! Live Pangolin control-plane poller & reconciler (`axle pangolin`).
+//!
+//! Polls Pangolin's HTTP provider (`GET /api/v1/traefik-config`), keeps static
+//! `dynamic_config.yml` (`@file`) isolated from polled JSON (`@http`), drives built-in ACME v2
+//! Auto-TLS and L4 raw TCP/UDP listeners, and atomically hot-swaps Axle's live `GatewayState`.
+
+use crate::acme::challenge::AcmeChallengeStore;
+use crate::acme::manager::{AcmeManager, AcmeManagerConfig};
+use crate::config::ServerConfig;
+use crate::pangolin::traefik_types::TraefikDynamicConfig;
+use crate::pangolin::translator::{
+    synthesize_dashboard_config, translate_pangolin_configs, TranslatorOptions,
+};
+use crate::proxy::l4::L4Manager;
+use crate::proxy::l7::aggregate::read_limited_body;
+use crate::proxy::l7::client::{build_upstream_client, UpstreamBody, UpstreamClient};
+use crate::proxy::l7::GatewayState;
+use crate::server::{run_server_thread_per_core, TlsAcceptorHolder};
+use crate::tls::{build_tls_acceptor_with_resolver, SniCertResolver};
+use arc_swap::ArcSwap;
+use http::header::{HeaderValue, AUTHORIZATION};
+use http::{Method, Request};
+use sha2::{Digest, Sha256};
+use std::future::Future;
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{watch, Notify};
+use tracing::{info, warn};
+
+const MAX_CONFIG_RESPONSE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
+const POLL_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone)]
+pub struct PangolinControllerConfig {
+    pub endpoint: String,
+    pub poll_interval: Duration,
+    pub config_token: Option<String>,
+    pub api_base_url: String,
+    pub dynamic_config_path: Option<PathBuf>,
+    pub dashboard_domain: Option<String>,
+    pub dashboard_next_url: String,
+    pub dashboard_api_url: String,
+    pub http_entrypoint: String,
+    pub https_entrypoint: String,
+    pub insecure_skip_verify: bool,
+    pub trust_ips: Vec<String>,
+    pub disable_default_cf_ips: bool,
+    pub allow_raw_resources: bool,
+    pub l4_bind_ip: IpAddr,
+    pub server: ServerConfig,
+    pub tls_enabled: bool,
+    pub acme: AcmeManagerConfig,
+}
+
+/// Live handles exposed by `spawn_pangolin_reconciler` (also used directly in integration tests).
+pub struct PangolinControllerHandles {
+    pub state_holder: Arc<ArcSwap<GatewayState>>,
+    pub tls_holder: TlsAcceptorHolder,
+    pub challenge_store: Arc<AcmeChallengeStore>,
+    pub reconciled: Arc<Notify>,
+    pub l4_manager: Arc<L4Manager>,
+    pub acme_manager: Arc<AcmeManager>,
+}
+
+struct ShutdownOnDrop(watch::Sender<bool>);
+
+impl Drop for ShutdownOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
+    }
+}
+
+/// Derive Pangolin's base API URL (`http://pangolin:3001/api/v1`) from the Traefik config endpoint
+/// (`http://pangolin:3001/api/v1/traefik-config`).
+pub fn derive_api_base_url(endpoint: &str) -> String {
+    let trimmed = endpoint.trim().trim_end_matches('/');
+    if let Some(base) = trimmed.strip_suffix("/traefik-config") {
+        base.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Start the Pangolin poller, ACME v2 manager, L4 TCP/UDP manager, AND Axle's live data-plane
+/// server until `shutdown` resolves.
+pub async fn run_pangolin_controller(
+    cfg: PangolinControllerConfig,
+    shutdown: impl Future<Output = ()>,
+) -> std::io::Result<()> {
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let _stop_guard = ShutdownOnDrop(stop_tx.clone());
+
+    let handles = spawn_pangolin_reconciler(cfg, stop_rx)?;
+
+    let l4_for_shutdown = Arc::clone(&handles.l4_manager);
+    let res = run_server_thread_per_core(
+        Arc::clone(&handles.state_holder),
+        Arc::clone(&handles.tls_holder),
+        async move {
+            shutdown.await;
+            let _ = stop_tx.send(true);
+            l4_for_shutdown.shutdown_all();
+        },
+    )
+    .await;
+
+    handles.l4_manager.shutdown_all();
+    res
+}
+
+/// Spawn the Pangolin HTTP+file config reconciler and ACME background worker, returning live
+/// `ArcSwap<GatewayState>` + `TlsAcceptorHolder` handles.
+pub fn spawn_pangolin_reconciler(
+    mut cfg: PangolinControllerConfig,
+    shutdown: watch::Receiver<bool>,
+) -> std::io::Result<PangolinControllerHandles> {
+    let tls_mode = cfg.tls_enabled || cfg.server.http_listen.is_some() || cfg.server.tls.is_some();
+    cfg.acme.tls_enabled = tls_mode;
+
+    let challenge_store = Arc::new(AcmeChallengeStore::new());
+    let initial_acceptor = if tls_mode {
+        let resolver = Arc::new(SniCertResolver::empty());
+        Some(build_tls_acceptor_with_resolver(resolver, None)?)
+    } else {
+        None
+    };
+    let tls_holder: TlsAcceptorHolder = Arc::new(ArcSwap::from_pointee(initial_acceptor));
+    let acme_manager = AcmeManager::new(
+        cfg.acme.clone(),
+        Arc::clone(&challenge_store),
+        Arc::clone(&tls_holder),
+    )?;
+    let l4_manager = Arc::new(L4Manager::new(cfg.l4_bind_ip));
+
+    let translator_opts = TranslatorOptions {
+        server: cfg.server.clone(),
+        http_entrypoint: cfg.http_entrypoint.clone(),
+        https_entrypoint: cfg.https_entrypoint.clone(),
+        api_base_url: cfg.api_base_url.clone(),
+        insecure_skip_verify: cfg.insecure_skip_verify,
+        trust_ips: cfg.trust_ips.clone(),
+        disable_default_cf_ips: cfg.disable_default_cf_ips,
+        allow_raw_resources: cfg.allow_raw_resources,
+    };
+
+    let per_host_tls_holder = Arc::new(ArcSwap::from_pointee(None));
+    let per_host_cb = Arc::clone(&per_host_tls_holder);
+    acme_manager.set_per_host_tls_callback(move |new_per_host| {
+        per_host_cb.store(Arc::new(new_per_host));
+    });
+
+    // Build initial state from static dynamic_config.yml / dashboard routes immediately so
+    // the Pangolin dashboard is reachable even before the first HTTP poll succeeds.
+    let initial_file_bytes = cfg
+        .dynamic_config_path
+        .as_ref()
+        .and_then(|p| std::fs::read(p).ok());
+    let initial_file_cfg = match build_file_provider_config(&cfg, initial_file_bytes.as_deref()) {
+        Ok(c) => c,
+        Err(e) => {
+            warn!(error = %e, "initial static dynamic_config.yml invalid; starting with synthesized defaults only");
+            build_file_provider_config(&cfg, None).unwrap_or_default()
+        }
+    };
+    let empty_http_cfg = TraefikDynamicConfig::default();
+    let initial_translated =
+        translate_pangolin_configs(&initial_file_cfg, &empty_http_cfg, &translator_opts);
+
+    if tls_mode {
+        let has_initial_mtls = !initial_translated.mtls_hosts.is_empty();
+        acme_manager.update_desired(
+            initial_translated.cert_orders.clone(),
+            initial_translated.mtls_hosts.clone(),
+        );
+        // `update_desired` already rebuilds when `mtls_hosts` changed from empty; avoid duplicate rebuild.
+        if !has_initial_mtls {
+            acme_manager.rebuild_tls_acceptor();
+        }
+    }
+
+    // Start any static L4 TCP/UDP listeners defined in `dynamic_config.yml` immediately on boot.
+    l4_manager.reconcile(&initial_translated.l4_state);
+    let initial_l4_state = initial_translated.l4_state;
+
+    let mut initial_state = GatewayState::from_pangolin(
+        &initial_translated.gateway_config,
+        initial_translated.pangolin_extras,
+        initial_translated.route_specs,
+        None,
+        Some(Arc::clone(&challenge_store)),
+        Some(Arc::clone(&per_host_tls_holder)),
+    )
+    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+    initial_state.config.startup_tls_enabled = tls_mode;
+    initial_state.metrics.set_ready(false);
+
+    let state_holder = Arc::new(ArcSwap::from_pointee(initial_state));
+    let reconciled = Arc::new(Notify::new());
+
+    let poll_client = build_upstream_client(&cfg.server);
+
+    // Spawn ACME background issuance & renewal worker
+    let acme_worker = Arc::clone(&acme_manager);
+    let acme_http = poll_client.clone();
+    let acme_shutdown = shutdown.clone();
+    tokio::spawn(async move {
+        acme_worker.run_loop(acme_http, acme_shutdown).await;
+    });
+
+    // Spawn Pangolin polling & reconciliation worker
+    let worker_state = Arc::clone(&state_holder);
+    let worker_acme = Arc::clone(&acme_manager);
+    let worker_l4 = Arc::clone(&l4_manager);
+    let worker_challenges = Arc::clone(&challenge_store);
+    let worker_reconciled = Arc::clone(&reconciled);
+    let mut worker_shutdown = shutdown;
+
+    tokio::spawn(async move {
+        let mut last_hash: Option<[u8; 32]> = None;
+        let mut last_l4_state = initial_l4_state;
+        let mut interval = tokio::time::interval(cfg.poll_interval.max(Duration::from_millis(200)));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        info!(
+            endpoint = %cfg.endpoint,
+            poll_interval_ms = cfg.poll_interval.as_millis() as u64,
+            allow_raw_resources = cfg.allow_raw_resources,
+            tls_enabled = tls_mode,
+            acme_enabled = tls_mode && cfg.acme.enabled,
+            "started Pangolin dynamic config poller"
+        );
+
+        loop {
+            tokio::select! {
+                _ = worker_shutdown.changed() => {
+                    info!("Pangolin config poller shutting down");
+                    break;
+                }
+                _ = interval.tick() => {}
+            }
+
+            let polled_bytes = match fetch_pangolin_config(
+                &poll_client,
+                &cfg.endpoint,
+                cfg.config_token.as_deref(),
+            )
+            .await
+            {
+                Ok(b) => b,
+                Err(e) => {
+                    warn!(endpoint = %cfg.endpoint, error = %e, "failed to poll Pangolin traefik-config");
+                    // Still allow dead L4 listener tasks to recover on tick even if Pangolin API is unreachable.
+                    worker_l4.reconcile(&last_l4_state);
+                    continue;
+                }
+            };
+
+            // Read dynamic_config.yml once asynchronously off the event loop (no TOCTOU double-read).
+            // On transient read errors (e.g. non-atomic editor save), keep the previous live snapshot
+            // instead of wiping all `@file` dashboard/mTLS/L4 state.
+            let static_bytes: Option<Vec<u8>> = match &cfg.dynamic_config_path {
+                Some(path) => {
+                    let p = path.clone();
+                    match tokio::task::spawn_blocking(move || std::fs::read(&p)).await {
+                        Ok(Ok(bytes)) => Some(bytes),
+                        Ok(Err(e)) => {
+                            warn!(
+                                path = %path.display(),
+                                error = %e,
+                                "failed to read static dynamic_config.yml; keeping previous snapshot"
+                            );
+                            worker_l4.reconcile(&last_l4_state);
+                            continue;
+                        }
+                        Err(e) => {
+                            warn!(
+                                path = %path.display(),
+                                error = %e,
+                                "blocking read of static dynamic_config.yml failed; keeping previous snapshot"
+                            );
+                            worker_l4.reconcile(&last_l4_state);
+                            continue;
+                        }
+                    }
+                }
+                None => None,
+            };
+
+            let mut hasher = Sha256::new();
+            if let Some(ref sb) = static_bytes {
+                hasher.update(sb);
+            }
+            hasher.update(b"\x00");
+            hasher.update(&polled_bytes);
+            let digest: [u8; 32] = hasher.finalize().into();
+
+            if last_hash == Some(digest) {
+                // Keep dead L4 listener recovery active even when config digest is unchanged.
+                worker_l4.reconcile(&last_l4_state);
+                continue;
+            }
+
+            let http_cfg: TraefikDynamicConfig = if polled_bytes.is_empty() {
+                TraefikDynamicConfig::default()
+            } else {
+                match serde_json::from_slice(&polled_bytes) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        warn!(error = %e, "failed to parse Pangolin traefik-config JSON");
+                        worker_l4.reconcile(&last_l4_state);
+                        continue;
+                    }
+                }
+            };
+
+            let file_cfg = match build_file_provider_config(&cfg, static_bytes.as_deref()) {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!(
+                        error = %e,
+                        "failed to parse static dynamic_config.yml; keeping previous snapshot"
+                    );
+                    worker_l4.reconcile(&last_l4_state);
+                    continue;
+                }
+            };
+            let translated = translate_pangolin_configs(&file_cfg, &http_cfg, &translator_opts);
+            let route_count = translated.route_specs.len();
+            let tcp_count = translated.l4_state.tcp_ports.len();
+            let udp_count = translated.l4_state.udp_ports.len();
+
+            // Compile L7 GatewayState BEFORE mutating ACME/mTLS/L4 so failed compilation never
+            // leaves L4/TLS out of sync with L7.
+            let prev = worker_state.load();
+            match GatewayState::from_pangolin(
+                &translated.gateway_config,
+                translated.pangolin_extras,
+                translated.route_specs,
+                Some(&prev),
+                Some(Arc::clone(&worker_challenges)),
+                Some(Arc::clone(&per_host_tls_holder)),
+            ) {
+                Ok(mut next_state) => {
+                    next_state.config.startup_tls_enabled = tls_mode;
+                    let metrics_ref = Arc::clone(&next_state.metrics);
+                    // Commit TLS/mTLS & L4 listeners, publish live state, THEN mark /__ready
+                    if tls_mode {
+                        worker_acme.update_desired(translated.cert_orders, translated.mtls_hosts);
+                    }
+                    worker_l4.reconcile(&translated.l4_state);
+                    last_l4_state = translated.l4_state;
+                    worker_state.store(Arc::new(next_state));
+                    metrics_ref.set_ready(true);
+                    last_hash = Some(digest);
+                    worker_reconciled.notify_waiters();
+                    info!(
+                        http_routes = route_count,
+                        tcp_ports = tcp_count,
+                        udp_ports = udp_count,
+                        "reconciled Pangolin dynamic configuration"
+                    );
+                }
+                Err(e) => {
+                    warn!(error = %e, "failed to compile reconciled Pangolin GatewayState; keeping previous snapshot");
+                    worker_l4.reconcile(&last_l4_state);
+                }
+            }
+        }
+    });
+
+    Ok(PangolinControllerHandles {
+        state_holder,
+        tls_holder,
+        challenge_store,
+        reconciled,
+        l4_manager,
+        acme_manager,
+    })
+}
+
+fn build_file_provider_config(
+    cfg: &PangolinControllerConfig,
+    file_bytes: Option<&[u8]>,
+) -> Result<TraefikDynamicConfig, String> {
+    let mut base = TraefikDynamicConfig::default();
+
+    if let Some(domain) = cfg
+        .dashboard_domain
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        base.merge(synthesize_dashboard_config(
+            domain,
+            &cfg.dashboard_next_url,
+            &cfg.dashboard_api_url,
+            &cfg.http_entrypoint,
+            &cfg.https_entrypoint,
+        ));
+    }
+
+    if let Some(bytes) = file_bytes {
+        let content = std::str::from_utf8(bytes)
+            .map_err(|_| "static dynamic_config.yml is not valid UTF-8".to_string())?;
+        let file_cfg = serde_saphyr::from_str::<TraefikDynamicConfig>(content)
+            .map_err(|e| format!("invalid YAML in static dynamic_config.yml: {e}"))?;
+        base.merge(file_cfg);
+    }
+
+    Ok(base)
+}
+
+async fn fetch_pangolin_config(
+    client: &UpstreamClient,
+    endpoint: &str,
+    token: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let mut builder = Request::builder().method(Method::GET).uri(endpoint);
+    if let Some(tok) = token.filter(|t| !t.trim().is_empty()) {
+        let hv = HeaderValue::from_str(&format!("Bearer {}", tok.trim()))
+            .map_err(|e| format!("invalid config_token header: {e}"))?;
+        builder = builder.header(AUTHORIZATION, hv);
+    }
+    let req = builder
+        .body(UpstreamBody::empty())
+        .map_err(|e| format!("failed to build poll request: {e}"))?;
+
+    let deadline = tokio::time::Instant::now() + POLL_HTTP_TIMEOUT;
+    let resp = tokio::time::timeout_at(deadline, client.request(req))
+        .await
+        .map_err(|_| "Pangolin config poll timed out".to_string())?
+        .map_err(|e| format!("Pangolin config poll transport error: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Pangolin traefik-config returned HTTP {}",
+            resp.status()
+        ));
+    }
+
+    let body = tokio::time::timeout_at(
+        deadline,
+        read_limited_body(resp.into_body(), MAX_CONFIG_RESPONSE_BYTES),
+    )
+    .await
+    .map_err(|_| "Pangolin config body read timed out".to_string())?
+    .map_err(|e| format!("Pangolin config body read error: {e:?}"))?;
+
+    Ok(body.to_vec())
+}

@@ -1,14 +1,14 @@
 use crate::config::compiled::CompiledEndpoint;
 use crate::metrics::Metrics;
 use crate::middleware::circuit_breaker::CircuitPermit;
-use crate::proxy::aggregate::{read_limited_body, BackendCallError};
-use crate::proxy::client::{
+use crate::proxy::l7::aggregate::{read_limited_body, BackendCallError};
+use crate::proxy::l7::client::{
     parse_connection_headers, UpstreamBody, UpstreamClient, BODY_ERR_CLIENT_ABORT, BODY_ERR_NONE,
     BODY_ERR_TOO_LARGE,
 };
-use crate::proxy::fast_http1::{execute_fast_http1_attempt, FastH1Body, FastPoolHandle};
-use crate::proxy::upstream::{self, UpstreamHeaderCtx};
-use crate::proxy::{full_body, ProxyBody};
+use crate::proxy::l7::fast_http1::{execute_fast_http1_attempt, FastH1Body, FastPoolHandle};
+use crate::proxy::l7::upstream::{self, UpstreamHeaderCtx};
+use crate::proxy::l7::{full_body, ProxyBody};
 use bytes::Bytes;
 use http::header::{HeaderMap, HeaderName, HeaderValue, CONNECTION, HOST, TE, UPGRADE};
 use http::{Method, Request, StatusCode};
@@ -273,6 +273,19 @@ pub async fn execute_passthrough(
         None
     };
 
+    #[cfg(feature = "pangolin")]
+    let sticky_cookie = endpoint
+        .pangolin
+        .as_ref()
+        .and_then(|p| p.sticky_cookie.as_ref())
+        .filter(|_| backend.hosts.len() > 1);
+
+    #[cfg(feature = "pangolin")]
+    let sticky_matched_idx: Option<usize> = sticky_cookie.and_then(|sc| {
+        extract_cookie_value(req_headers, &sc.name)
+            .and_then(|val| sc.find_host_index_by_cookie(val))
+    });
+
     let start_host_idx = backend.next_host_index();
     // Retries are only possible when the request body is not streamed (e.g., empty body or GET/HEAD)
     let max_attempts = if !is_ws && !is_streamed && backend.can_retry_method(method) {
@@ -315,6 +328,47 @@ pub async fn execute_passthrough(
             break;
         };
 
+        #[cfg(feature = "pangolin")]
+        let ((target_uri, host_slot, host_in_flight), sticky_selected_idx) = if sticky_cookie
+            .is_some()
+        {
+            backend
+                .resolve_uri_for_sticky(
+                    sticky_matched_idx,
+                    start_host_idx,
+                    attempt,
+                    req_path,
+                    params,
+                    filtered_query,
+                    prev_host_slot.as_deref(),
+                )
+                .map_err(|e| match e {
+                    crate::config::compiled::ResolveUriError::NoAvailableHosts => {
+                        BackendCallError {
+                            status: StatusCode::SERVICE_UNAVAILABLE,
+                            message: "no upstream hosts available from discovery".into(),
+                        }
+                    }
+                    crate::config::compiled::ResolveUriError::InvalidUri(err) => BackendCallError {
+                        status: StatusCode::BAD_GATEWAY,
+                        message: format!("invalid upstream URI: {err}"),
+                    },
+                })?
+        } else {
+            (
+                upstream::resolve_attempt_uri(
+                    backend,
+                    start_host_idx,
+                    attempt,
+                    req_path,
+                    params,
+                    filtered_query,
+                    prev_host_slot.as_deref(),
+                )?,
+                None,
+            )
+        };
+        #[cfg(not(feature = "pangolin"))]
         let (target_uri, host_slot, host_in_flight) = upstream::resolve_attempt_uri(
             backend,
             start_host_idx,
@@ -324,6 +378,16 @@ pub async fn execute_passthrough(
             filtered_query,
             prev_host_slot.as_deref(),
         )?;
+
+        #[cfg(feature = "pangolin")]
+        let sticky_set_cookie: Option<HeaderValue> = sticky_cookie.and_then(|sc| {
+            let selected_idx = sticky_selected_idx?;
+            if sticky_matched_idx == Some(selected_idx) {
+                None
+            } else {
+                sc.build_set_cookie_for_index(selected_idx)
+            }
+        });
 
         // Fast-path direct thread-local HTTP/1.1 keep-alive transport (zero Mutex, zero spawn,
         // zero mpsc/oneshot channel hop, zero HeaderMap alloc on common passthrough routes).
@@ -426,9 +490,17 @@ pub async fn execute_passthrough(
                                 PassthroughBody::Stream(ProxyBody::FastStream(s))
                             }
                         };
+                        #[cfg(feature = "pangolin")]
+                        let mut out_headers = fresp.headers;
+                        #[cfg(feature = "pangolin")]
+                        if let Some(sc_hv) = sticky_set_cookie {
+                            out_headers.append(http::header::SET_COOKIE, sc_hv);
+                        }
+                        #[cfg(not(feature = "pangolin"))]
+                        let out_headers = fresp.headers;
                         return Ok(PassthroughResponse {
                             status,
-                            headers: fresp.headers,
+                            headers: out_headers,
                             body,
                         });
                     }
@@ -715,6 +787,11 @@ pub async fn execute_passthrough(
                 }
             }
 
+            #[cfg(feature = "pangolin")]
+            if let Some(sc_hv) = sticky_set_cookie {
+                resp_parts.headers.append(http::header::SET_COOKIE, sc_hv);
+            }
+
             return Ok(PassthroughResponse {
                 status,
                 headers: resp_parts.headers,
@@ -735,7 +812,7 @@ pub async fn execute_passthrough(
                 {
                     Ok(Ok(b)) => Ok(b),
                     Ok(Err(e)) => {
-                        let is_io = matches!(e, crate::proxy::aggregate::BodyReadError::Io(_));
+                        let is_io = matches!(e, crate::proxy::l7::aggregate::BodyReadError::Io(_));
                         Err((e.into_call_error(), is_io))
                     }
                     Err(_) => Err((
@@ -750,7 +827,7 @@ pub async fn execute_passthrough(
                 read_limited_body(resp_body, max_body_bytes)
                     .await
                     .map_err(|e| {
-                        let is_io = matches!(e, crate::proxy::aggregate::BodyReadError::Io(_));
+                        let is_io = matches!(e, crate::proxy::l7::aggregate::BodyReadError::Io(_));
                         (e.into_call_error(), is_io)
                     })
             };
@@ -763,6 +840,10 @@ pub async fn execute_passthrough(
                         &mut cb_permit,
                         status.is_server_error(),
                     );
+                    #[cfg(feature = "pangolin")]
+                    if let Some(sc_hv) = sticky_set_cookie {
+                        resp_parts.headers.append(http::header::SET_COOKIE, sc_hv);
+                    }
                     return Ok(PassthroughResponse {
                         status,
                         headers: resp_parts.headers,
@@ -826,6 +907,11 @@ pub async fn execute_passthrough(
             Some(guard) => ProxyBody::StreamTracked(Box::new((resp_body, guard))),
             None => ProxyBody::Stream(resp_body),
         };
+        #[cfg(feature = "pangolin")]
+        if let Some(sc_hv) = sticky_set_cookie {
+            resp_parts.headers.append(http::header::SET_COOKIE, sc_hv);
+        }
+
         return Ok(PassthroughResponse {
             status,
             headers: resp_parts.headers,
@@ -834,4 +920,22 @@ pub async fn execute_passthrough(
     }
 
     Err(upstream::settle_cb_on_exhaustion(cb_permit, last_err))
+}
+
+#[cfg(feature = "pangolin")]
+fn extract_cookie_value<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Option<&'a str> {
+    for hv in headers.get_all(http::header::COOKIE) {
+        let Ok(raw) = hv.to_str() else {
+            continue;
+        };
+        for part in raw.split(';') {
+            let trimmed = part.trim();
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim() == cookie_name {
+                    return Some(v.trim().trim_matches('"'));
+                }
+            }
+        }
+    }
+    None
 }

@@ -1,0 +1,216 @@
+use crate::proxy::l4::proxy_protocol::{encode_proxy_header, ProxyProtocolOutVersion};
+use arc_swap::ArcSwap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{watch, Semaphore};
+use tracing::{debug, info, warn};
+
+const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+
+struct IdleTrackedTcp<T> {
+    inner: T,
+    started: Instant,
+    last_activity_ms: Arc<AtomicU64>,
+}
+
+impl<T> IdleTrackedTcp<T> {
+    #[inline]
+    fn touch(&self) {
+        self.last_activity_ms
+            .store(self.started.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for IdleTrackedTcp<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(res, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.touch();
+        }
+        res
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for IdleTrackedTcp<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if matches!(res, Poll::Ready(Ok(n)) if n > 0) {
+            self.touch();
+        }
+        res
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TcpTargetSet {
+    pub servers: Vec<String>,
+    pub proxy_protocol: Option<ProxyProtocolOutVersion>,
+    pub sticky_ip: bool,
+}
+
+impl TcpTargetSet {
+    fn select<'a>(&'a self, peer: SocketAddr, rr: &AtomicUsize) -> Option<&'a str> {
+        if self.servers.is_empty() {
+            return None;
+        }
+        let idx = if self.sticky_ip && self.servers.len() > 1 {
+            let mut h = DefaultHasher::new();
+            peer.ip().hash(&mut h);
+            (h.finish() as usize) % self.servers.len()
+        } else {
+            rr.fetch_add(1, Ordering::Relaxed) % self.servers.len()
+        };
+        Some(self.servers[idx].as_str())
+    }
+}
+
+pub async fn run_tcp_proxy_listener(
+    bind_addr: SocketAddr,
+    targets: Arc<ArcSwap<TcpTargetSet>>,
+    conn_sem: Arc<Semaphore>,
+    mut shutdown: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    let listener = {
+        let mut attempts = 0u32;
+        loop {
+            match TcpListener::bind(bind_addr).await {
+                Ok(l) => break l,
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempts < 10 => {
+                    attempts += 1;
+                    let delay = Duration::from_millis(50 * u64::from(attempts));
+                    tokio::select! {
+                        _ = shutdown.changed() => return Ok(()),
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    };
+    let local_addr = listener.local_addr()?;
+    info!(listen = %local_addr, "L4 TCP proxy listener started");
+
+    let rr = Arc::new(AtomicUsize::new(0));
+    loop {
+        let accepted = tokio::select! {
+            _ = shutdown.changed() => {
+                info!(listen = %local_addr, "L4 TCP proxy listener stopping");
+                break;
+            }
+            res = listener.accept() => res,
+        };
+        match accepted {
+            Ok((inbound, peer_addr)) => {
+                let Ok(_permit) = conn_sem.clone().try_acquire_owned() else {
+                    debug!(peer = %peer_addr, listen = %local_addr, "L4 TCP max concurrent connections reached; dropping");
+                    continue;
+                };
+                let _ = inbound.set_nodelay(true);
+                let snap = targets.load_full();
+                let rr = Arc::clone(&rr);
+                let mut conn_shutdown = shutdown.clone();
+                tokio::spawn(async move {
+                    let _conn_permit = _permit;
+                    let Some(target_addr) = snap.select(peer_addr, &rr) else {
+                        debug!(peer = %peer_addr, listen = %local_addr, "L4 TCP: no upstream targets");
+                        return;
+                    };
+                    let upstream_res =
+                        tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(target_addr))
+                            .await;
+                    let mut outbound = match upstream_res {
+                        Ok(Ok(s)) => s,
+                        Ok(Err(e)) => {
+                            debug!(target = target_addr, error = %e, "L4 TCP upstream connect failed");
+                            return;
+                        }
+                        Err(_) => {
+                            debug!(target = target_addr, "L4 TCP upstream connect timed out");
+                            return;
+                        }
+                    };
+                    let _ = outbound.set_nodelay(true);
+
+                    if let Some(pp_ver) = snap.proxy_protocol {
+                        let dst = inbound.local_addr().unwrap_or(local_addr);
+                        let hdr = encode_proxy_header(pp_ver, peer_addr, dst);
+                        if let Err(e) = outbound.write_all(&hdr).await {
+                            debug!(target = target_addr, error = %e, "L4 TCP PROXY protocol write failed");
+                            return;
+                        }
+                    }
+
+                    let started = Instant::now();
+                    let last_activity_ms = Arc::new(AtomicU64::new(0));
+                    let mut in_io = IdleTrackedTcp {
+                        inner: inbound,
+                        started,
+                        last_activity_ms: Arc::clone(&last_activity_ms),
+                    };
+                    let mut out_io = IdleTrackedTcp {
+                        inner: outbound,
+                        started,
+                        last_activity_ms: Arc::clone(&last_activity_ms),
+                    };
+                    let idle_ms = TCP_IDLE_TIMEOUT.as_millis() as u64;
+                    let idle_watch = async {
+                        let mut tick = tokio::time::interval(Duration::from_secs(30));
+                        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        tick.tick().await;
+                        loop {
+                            tick.tick().await;
+                            let now_ms = started.elapsed().as_millis() as u64;
+                            let last = last_activity_ms.load(Ordering::Relaxed);
+                            if now_ms.saturating_sub(last) >= idle_ms {
+                                break;
+                            }
+                        }
+                    };
+
+                    tokio::select! {
+                        _ = conn_shutdown.changed() => {}
+                        _ = idle_watch => {
+                            debug!(peer = %peer_addr, target = target_addr, "closing idle L4 TCP tunnel");
+                        }
+                        res = tokio::io::copy_bidirectional(&mut in_io, &mut out_io) => {
+                            if let Err(e) = res {
+                                debug!(peer = %peer_addr, target = target_addr, error = %e, "L4 TCP tunnel closed");
+                            }
+                        }
+                    }
+                });
+            }
+            Err(e) => {
+                warn!(listen = %local_addr, error = %e, "L4 TCP accept error");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+    Ok(())
+}

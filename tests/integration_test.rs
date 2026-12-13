@@ -2,7 +2,7 @@ mod common;
 
 use arc_swap::ArcSwap;
 use axle::config::{interpolate_env, GatewayConfig, TlsConfig};
-use axle::proxy::GatewayState;
+use axle::proxy::l7::GatewayState;
 use axle::server::{build_tls_acceptor, reload_state_from_config, serve_with_listener};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;

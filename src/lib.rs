@@ -1,9 +1,13 @@
+#[cfg(feature = "pangolin")]
+pub mod acme;
 pub mod cluster;
 pub mod config;
 #[cfg(feature = "k8s")]
 pub mod k8s;
 pub mod metrics;
 pub mod middleware;
+#[cfg(feature = "pangolin")]
+pub mod pangolin;
 pub mod proxy;
 pub mod proxy_protocol;
 pub mod router;

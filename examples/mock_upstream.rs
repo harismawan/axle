@@ -17,6 +17,9 @@ const USER_JSON: &[u8] = br#"{"data":{"id":42,"name":"Budi Santoso","email":"bud
 const ORDERS_JSON: &[u8] = br#"[{"order_id":101,"total":250000,"status":"paid","internal_cost":120000},{"order_id":102,"total":175000,"status":"shipped","internal_cost":80000},{"order_id":103,"total":99000,"status":"paid","internal_cost":45000}]"#;
 // Minimal valid 5-byte length-prefixed gRPC frame (compressed=0, len=4, payload="pong")
 const GRPC_PONG: &[u8] = b"\x00\x00\x00\x00\x04pong";
+const BADGER_ALLOW_JSON: &[u8] = br#"{"data":{"valid":true,"userId":"u-42","username":"alice","email":"alice@example.com","name":"Alice","role":"admin"}}"#;
+const BADGER_DENY_JSON: &[u8] =
+    br#"{"data":{"valid":false,"redirectUrl":"https://pangolin.example.com/auth/login"}}"#;
 
 /// Zero-overhead response body supporting both plain HTTP payloads and HTTP/2 gRPC trailers.
 struct MockRespBody {
@@ -126,6 +129,10 @@ async fn main() {
                         "/ping" => Bytes::from_static(PING_JSON),
                         "/orders" => Bytes::from_static(ORDERS_JSON),
                         "/large" => large,
+                        "/api/v1/badger/verify-session" => Bytes::from_static(BADGER_ALLOW_JSON),
+                        "/api/v1/deny/badger/verify-session" => {
+                            Bytes::from_static(BADGER_DENY_JSON)
+                        }
                         _ => Bytes::from_static(USER_JSON),
                     };
                     Ok::<_, std::convert::Infallible>(

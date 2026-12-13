@@ -3298,7 +3298,7 @@ mod tests {
         assert_eq!(by_host("bad.example.com").timeout, None);
 
         // Must compile cleanly into a valid GatewayState (invalid annotations must never fail reload)
-        let state = crate::proxy::GatewayState::from_config(&out.config)
+        let state = crate::proxy::l7::GatewayState::from_config(&out.config)
             .expect("translated config must compile");
         assert_eq!(state.config.endpoints.len(), 3);
 

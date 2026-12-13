@@ -16,8 +16,8 @@
 
 use crate::config::compiled::HostOverride;
 use crate::middleware::health::HostInFlightGuard;
-use crate::proxy::client::is_hop_by_hop_header;
-use crate::proxy::upstream::{populate_upstream_headers, UpstreamHeaderCtx};
+use crate::proxy::l7::client::is_hop_by_hop_header;
+use crate::proxy::l7::upstream::{populate_upstream_headers, UpstreamHeaderCtx};
 use bytes::{BufMut, Bytes, BytesMut};
 use http::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_LENGTH, HOST};
 use http::{Method, StatusCode, Uri};
@@ -287,7 +287,7 @@ async fn connect_fresh(
     };
 
     let now = tokio::time::Instant::now();
-    let conn_deadline = crate::proxy::upstream::deadline_after(now, cfg.connect_timeout);
+    let conn_deadline = crate::proxy::l7::upstream::deadline_after(now, cfg.connect_timeout);
     let eff_deadline = match deadline {
         Some(dl) => dl.min(conn_deadline),
         None => conn_deadline,

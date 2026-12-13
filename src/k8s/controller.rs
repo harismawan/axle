@@ -8,7 +8,7 @@ use crate::k8s::types::{
     ReferenceGrant, ResourceKey, Secret, Service,
 };
 use crate::k8s::{KubeControllerConfig, KubeMode};
-use crate::proxy::GatewayState;
+use crate::proxy::l7::GatewayState;
 use crate::server::{run_server_thread_per_core, TlsAcceptorHolder};
 use crate::tls::{build_tls_acceptor_with_resolver, SniCertResolver};
 use arc_swap::ArcSwap;

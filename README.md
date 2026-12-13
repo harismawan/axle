@@ -147,7 +147,27 @@ Key flags (`axle kube --help` for the full list):
 - `--default-timeout` / `--connect-timeout` / `--max-body-bytes` / `--idle-timeout` / `--write-timeout`: Configure controller-wide default upstream timeout (default `3s`), upstream TCP connect timeout (defaults to `--default-timeout`), max request body size (binary units e.g. `10m`, `50Mi`, `10g`, default `4Mi`, overridable per Ingress rule via `axle.io/max-body-bytes`), keep-alive/WebSocket idle timeout (default `60s`), and slow-reader response write timeout (default `60s`).
 - `--publish-address` / `--no-leader-election` / `--lease-namespace` / `--lease-name`: Control status address publishing and `Lease` leader election.
 
-> Need a smaller binary without the Kubernetes control plane? Use the standalone opt-out flavor (`install.sh --no-k8s`, `cargo build --release --no-default-features`, or `ghcr.io/harismawan/axle:<version>-standalone`).
+> Need a smaller binary without the Kubernetes or Pangolin control planes? Use the standalone opt-out flavor (`install.sh --no-k8s`, `cargo build --release --no-default-features`, or `ghcr.io/harismawan/axle:<version>-standalone`).
+
+## Pangolin DMZ Drop-In Traefik Replacement (`axle pangolin`)
+
+Axle includes a zero-dependency, pure-Rust [Pangolin](https://github.com/fosrl/pangolin) edge proxy mode (`pangolin` Cargo feature, enabled by default) that fully replaces Traefik in a Pangolin DMZ stack:
+
+- **Dynamic HTTP + File Config Providers**: Polls Pangolin's `/api/v1/traefik-config` (with optional `TRAEFIK_CONFIG_TOKEN` Bearer auth) and merges Traefik's `dynamic_config.yml` (or auto-synthesizes dashboard routes with `--dashboard-domain`) into atomic `ArcSwap` snapshots.
+- **Native Badger Middleware (`fosrl/badger` v1.8.0 parity)**: Handles `/badger/exchange-session`, `/badger/verify-session`, `Set-Cookie` forwarding, `302`/`307`/`308` redirects, `401` Basic + HTML redirect challenges, `Remote-*` identity header injection, session cookie/query stripping, and Cloudflare trusted-IP extraction + anti-spoofing.
+- **Traefik v3 Rule Engine & Middlewares**: Zero-dependency rule parser (`Host`, `HostRegexp`, `Path`, `PathPrefix`, `PathRegexp`, `ClientIP`, `Headers`, `Method`, `Query`, `&&`, `||`, `!`, priority ordering), `redirectScheme`, `headers`, `stripPrefix`, `addPrefix`, `replacePathRegex`, `passTLSClientCert`, `rateLimit`, `chain`, sticky session cookies (`p_sticky`), per-host mTLS (`tls.options`), and `noop@internal`.
+- **Built-in Pure-Rust ACME v2 Auto-TLS**: Automatic Let's Encrypt HTTP-01 (port 80) and DNS-01 (Cloudflare API or external hook for wildcard `*.domain.com` certs), background renewal, and automatic migration import from existing Traefik `acme.json`.
+- **Dynamic L4 Raw TCP & UDP Proxy**: Automatically binds/hot-swaps/unbinds raw TCP and UDP resource ports from Pangolin without restarts, including outbound HAProxy PROXY protocol v1/v2 (`pp-transport-v1`/`pp-transport-v2`).
+
+```bash
+axle pangolin \
+  --endpoint=http://pangolin:3001/api/v1/traefik-config \
+  --dynamic-config=/etc/traefik/dynamic_config.yml \
+  --acme-email=you@example.com \
+  --acme-storage=/letsencrypt
+```
+
+See [deploy/pangolin/README.md](./deploy/pangolin/README.md) and [deploy/pangolin/docker-compose.yml](./deploy/pangolin/docker-compose.yml) for a ready-to-use drop-in replacement for Traefik in Pangolin's Docker Compose stack.
 
 ## Configuration
 

@@ -1,7 +1,7 @@
 use crate::cluster::events::{ClusterEvent, ClusterEventSink, EventBus};
 use crate::config::compiled::{CompiledUrlTemplate, HostOverride};
 use crate::config::{DiscoveryConfig, HealthCheckConfig, LbStrategy, OutlierDetectionConfig};
-use crate::proxy::client::{UpstreamBody, UpstreamClient};
+use crate::proxy::l7::client::{UpstreamBody, UpstreamClient};
 use arc_swap::ArcSwap;
 use futures_util::stream::{self, StreamExt};
 use http::header::HOST;
