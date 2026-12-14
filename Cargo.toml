@@ -4,7 +4,7 @@ version = "0.1.5"
 edition = "2021"
 license = "MIT"
 publish = false
-description = "High-performance stateless YAML-configured API Gateway"
+description = "High-performance stateless reverse proxy, API gateway, static/SPA & L4 TCP/UDP proxy, embedded Kubernetes Ingress & Gateway API controller, and Pangolin DMZ proxy"
 
 [features]
 default = ["k8s", "pangolin"]

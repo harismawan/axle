@@ -6,13 +6,13 @@
 [![Container image](https://img.shields.io/badge/ghcr.io-harismawan%2Faxle-blue?logo=docker)](https://github.com/harismawan/axle/pkgs/container/axle)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-High-performance, stateless API Gateway and embedded Kubernetes Ingress & Gateway API controller built in Rust.
+High-performance, stateless reverse proxy, API gateway, static/SPA file server, and L4 TCP/UDP proxy built in Rust — featuring HTTP/1.1, HTTP/2, HTTP/3 (QUIC), post-quantum TLS 1.3, an embedded Kubernetes Ingress & Gateway API controller (`axle kube`), and a drop-in Pangolin DMZ Traefik replacement (`axle pangolin`) with native ACME v2 Auto-TLS, Badger SSO, and CrowdSec WAF.
 
 ## Architecture
 
 ![Axle Architecture](./docs/images/architecture.svg)
 
-Axle compiles declarative YAML (`axle.yaml`) or live Kubernetes resources (`axle kube`) into an immutable routing, middleware, and SNI TLS snapshot swapped atomically via `ArcSwap` — keeping the hot data plane lock-free and zero-copy for streaming passthrough (`no-op`), while supporting concurrent multi-backend BFF aggregation (`json`) and optional Redis/Valkey cluster state.
+Axle compiles declarative YAML (`axle.yaml`), live Kubernetes resources (`axle kube`), or Pangolin / Traefik dynamic configs (`axle pangolin`) into an immutable routing, middleware, and SNI TLS/QUIC snapshot swapped atomically via `ArcSwap` — running a thread-per-core `SO_REUSEPORT` data plane that stays lock-free and zero-copy for streaming passthrough (`no-op`), static/SPA serving, and L4 TCP/UDP proxying, while supporting concurrent multi-backend BFF aggregation (`json`) and optional Redis/Valkey cluster state.
 
 ## Performance
 
