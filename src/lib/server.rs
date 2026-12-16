@@ -407,6 +407,7 @@ async fn serve_connection_bounded<I>(
     is_tls: bool,
     #[cfg(feature = "pangolin")] negotiated_sni: Option<Arc<str>>,
     #[cfg(feature = "pangolin")] handshake_mtls_policy: u64,
+    handshake_listener_mtls_policy: u64,
     client_cert: Option<Arc<ClientCertIdentity>>,
     allow_l7_proxy_trust: bool,
     mode: ListenerMode,
@@ -464,6 +465,7 @@ async fn serve_connection_bounded<I>(
                         is_tls,
                         negotiated_sni.as_deref(),
                         handshake_mtls_policy,
+                        handshake_listener_mtls_policy,
                         client_cert.as_deref(),
                         serve_ops,
                         allow_l7_proxy_trust,
@@ -472,12 +474,13 @@ async fn serve_connection_bounded<I>(
                     )
                     .await;
                     #[cfg(not(feature = "pangolin"))]
-                    let req_res = crate::proxy::l7::handle_request_with_conn_ctx(
+                    let req_res = crate::proxy::l7::handle_request_with_conn_ctx_and_policy(
                         &st,
                         req,
                         peer_addr,
                         &peer_ip_hdr,
                         is_tls,
+                        handshake_listener_mtls_policy,
                         client_cert.as_deref(),
                         serve_ops,
                         allow_l7_proxy_trust,
@@ -538,7 +541,13 @@ async fn serve_connection_bounded<I>(
         // Phase 1: bound time from accept (or post-TLS handshake) until the first request arrives.
         // Register `first_notified` via `enable()` BEFORE checking `seen_first` so a concurrent
         // `notify_waiters()` when `conn` is polled first in `select!` can never be lost.
-        let first_deadline = activity.started + timeouts.header_read;
+        let safe_header_read = timeouts
+            .header_read
+            .min(crate::config::duration::MAX_SAFE_DURATION);
+        let first_deadline = activity
+            .started
+            .checked_add(safe_header_read)
+            .unwrap_or(activity.started);
         let first_sleep = tokio::time::sleep_until(first_deadline);
         tokio::pin!(first_sleep);
         let first_notified = activity.first_notify.notified();
@@ -567,8 +576,22 @@ async fn serve_connection_bounded<I>(
         }
 
         // Phase 2: serve keep-alive HTTP/1.1 and HTTP/2 streams with idle and slow-reader write caps.
-        let idle_ms = timeouts.idle.as_millis().max(1) as u64;
-        let write_ms = timeouts.write.as_millis().max(1) as u64;
+        let idle_ms = u64::try_from(
+            timeouts
+                .idle
+                .min(crate::config::duration::MAX_SAFE_DURATION)
+                .as_millis()
+                .max(1),
+        )
+        .unwrap_or(u64::MAX);
+        let write_ms = u64::try_from(
+            timeouts
+                .write
+                .min(crate::config::duration::MAX_SAFE_DURATION)
+                .as_millis()
+                .max(1),
+        )
+        .unwrap_or(u64::MAX);
         loop {
             let now_ms = activity.now_ms();
 
@@ -776,13 +799,22 @@ pub fn reload_state_from_config_with_tls(
         None
     };
 
+    let reloaded_tls_mtls_hash = new_tls
+        .as_ref()
+        .map(|acceptor| crate::tls::listener_mtls_policy_hash_for_config(acceptor.config()));
+
     let new_state =
-        GatewayState::from_config_reloading_with_tls_status(cfg, &current, new_tls.is_some())?;
+        GatewayState::from_config_reloading_with_tls_status(cfg, &current, reloaded_tls_mtls_hash)?;
     new_state
         .metrics
         .config_reloads
         .fetch_add(1, Ordering::Relaxed);
 
+    // Swap `state_holder` BEFORE `tls_holder` with zero intervening I/O so any connection
+    // handshaked with `new_tls` is guaranteed to observe `new_state` (zero false-positive 421),
+    // while connections handshaked with the old `TlsAcceptor` observe `new_state` and fail closed
+    // with `421 Misdirected Request`.
+    holder.store(Arc::new(new_state));
     if let (Some(th), Some(acceptor)) = (tls_holder, new_tls) {
         th.store(Arc::new(Some(acceptor)));
         if let Some(tls_cfg) = &cfg.server.tls {
@@ -799,7 +831,6 @@ pub fn reload_state_from_config_with_tls(
         );
     }
 
-    holder.store(Arc::new(new_state));
     Ok(restart_only)
 }
 
@@ -1052,7 +1083,7 @@ pub async fn run_server_with_tls_holder(
     } else {
         (max_connections, 0)
     };
-    let shared_public_sem = Arc::new(Semaphore::new(tcp_max_conns));
+    let shared_public_sem = Arc::new(Semaphore::new(tcp_max_conns.min(Semaphore::MAX_PERMITS)));
 
     let l4_guard = StandaloneL4Guard::start(bound_addr.ip(), Arc::clone(&state_holder));
     let res = if admin_listener.is_some() || http_listener.is_some() || http3_endpoint.is_some() {
@@ -1074,7 +1105,7 @@ pub async fn run_server_with_tls_holder(
             let mut stop_rx_h3 = stop_tx.subscribe();
             let h3_holder = Arc::clone(&state_holder);
             let h3_tls = Arc::clone(&tls_holder);
-            let h3_sem = Arc::new(Semaphore::new(h3_max_conns));
+            let h3_sem = Arc::new(Semaphore::new(h3_max_conns.min(Semaphore::MAX_PERMITS)));
             tokio::spawn(async move {
                 crate::http3::serve_http3_listener(
                     h3_ep,
@@ -1515,10 +1546,16 @@ pub async fn run_server_thread_per_core(
                             .build()?;
                         rt.block_on(async move {
                             let pub_l = TcpListener::from_std(pub_std)?;
-                            let w_sem = Arc::new(Semaphore::new(per_worker_max_conns));
+                            let w_sem = Arc::new(Semaphore::new(
+                                per_worker_max_conns.min(Semaphore::MAX_PERMITS),
+                            ));
                             let h3_bound = match (h3_udp_std, h3_cfg) {
                                 (Some(udp), Some((cfg, shared_quic))) => Some((
-                                    crate::http3::bind_http3_endpoint_from_socket(udp, &cfg)?,
+                                    crate::http3::bind_http3_endpoint_from_socket(
+                                        udp,
+                                        &cfg,
+                                        &shared_quic,
+                                    )?,
                                     shared_quic,
                                 )),
                                 _ => None,
@@ -1537,7 +1574,9 @@ pub async fn run_server_thread_per_core(
 
                             let h3_holder = Arc::clone(&w_holder);
                             let h3_tls = Arc::clone(&w_tls);
-                            let h3_sem = Arc::new(Semaphore::new(per_worker_h3_max_conns));
+                            let h3_sem = Arc::new(Semaphore::new(
+                                per_worker_h3_max_conns.min(Semaphore::MAX_PERMITS),
+                            ));
                             let mut h3_stop = local_stop_tx.subscribe();
                             let h3_fail_tx = local_stop_tx.clone();
                             let h3_global_stop = w_stop.clone();
@@ -1767,7 +1806,12 @@ pub async fn serve_with_listener_and_tls_holder(
 ) -> std::io::Result<()> {
     let snap = state_holder.load();
     let serve_ops = snap.config.server.admin_listen.is_none();
-    let sem = Arc::new(Semaphore::new(snap.config.server.max_connections));
+    let sem = Arc::new(Semaphore::new(
+        snap.config
+            .server
+            .max_connections
+            .min(Semaphore::MAX_PERMITS),
+    ));
     drop(snap);
     serve_listener_inner(
         listener,
@@ -1788,7 +1832,12 @@ pub async fn serve_admin_with_listener(
 ) -> std::io::Result<()> {
     let no_tls = Arc::new(ArcSwap::from_pointee(None));
     let sem = Arc::new(Semaphore::new(
-        state_holder.load().config.server.max_connections,
+        state_holder
+            .load()
+            .config
+            .server
+            .max_connections
+            .min(Semaphore::MAX_PERMITS),
     ));
     serve_listener_inner(
         listener,
@@ -1837,6 +1886,8 @@ async fn serve_stream_with_optional_tls<S>(
 
         #[cfg(feature = "pangolin")]
         let mut handshake_mtls_policy: u64 = crate::tls::DEFAULT_MTLS_POLICY_HASH;
+        let handshake_listener_mtls_policy: u64 =
+            crate::tls::listener_mtls_policy_hash_for_config(tls.config());
 
         let tls_stream = {
             #[cfg(feature = "pangolin")]
@@ -1928,6 +1979,7 @@ async fn serve_stream_with_optional_tls<S>(
             negotiated_sni,
             #[cfg(feature = "pangolin")]
             handshake_mtls_policy,
+            handshake_listener_mtls_policy,
             client_cert,
             allow_l7_proxy_trust,
             mode,
@@ -1945,6 +1997,7 @@ async fn serve_stream_with_optional_tls<S>(
             None,
             #[cfg(feature = "pangolin")]
             crate::tls::DEFAULT_MTLS_POLICY_HASH,
+            0,
             None,
             allow_l7_proxy_trust,
             mode,
@@ -2145,14 +2198,15 @@ async fn serve_listener_inner(
 }
 
 pub(crate) fn resolve_worker_count(env_val: Option<&str>, available: usize) -> usize {
+    const MAX_WORKERS: usize = 1024;
     if let Some(raw) = env_val {
         if let Ok(n) = raw.trim().parse::<usize>() {
             if n > 0 {
-                return n;
+                return n.min(MAX_WORKERS);
             }
         }
     }
-    available.max(1)
+    available.clamp(1, MAX_WORKERS)
 }
 
 #[cfg(test)]

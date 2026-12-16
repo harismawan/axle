@@ -197,7 +197,17 @@ fi
 BASE_URL="${BASE_URL%/}"
 
 case "$BASE_URL" in
-    https://*|http://*)
+    https://*)
+        case "$BASE_URL" in
+            *[[:space:]]*)
+                err "invalid AXLE_BASE_URL: must not contain whitespace"
+                ;;
+        esac
+        ;;
+    http://*)
+        if [ "${AXLE_ALLOW_INSECURE_HTTP:-0}" != "1" ]; then
+            err "refusing cleartext http:// AXLE_BASE_URL (use https://, or set AXLE_ALLOW_INSECURE_HTTP=1 explicitly)"
+        fi
         case "$BASE_URL" in
             *[[:space:]]*)
                 err "invalid AXLE_BASE_URL: must not contain whitespace"
@@ -205,7 +215,7 @@ case "$BASE_URL" in
         esac
         ;;
     *)
-        err "invalid AXLE_BASE_URL: '$BASE_URL' (must start with https:// or http://)"
+        err "invalid AXLE_BASE_URL: '$BASE_URL' (must start with https://)"
         ;;
 esac
 
@@ -270,8 +280,7 @@ download_file() {
                 ;;
         esac
     else
-        # BusyBox wget fallback (SHA-256 verification below protects archive integrity)
-        wget -q -T 30 -O "$dest" "$url"
+        err "BusyBox wget does not support --https-only / TLS 1.2 enforcement; install curl or GNU wget"
     fi
 }
 
@@ -301,8 +310,7 @@ resolve_latest_tag() {
                     ;;
             esac
         else
-            wget_out="$(wget --spider -T 30 -S "$latest_url" 2>&1)" \
-                || err "failed to resolve latest release from ${latest_url}"
+            err "BusyBox wget does not support --https-only / TLS 1.2 enforcement; install curl or GNU wget"
         fi
         eff_url="$(printf '%s\n' "$wget_out" | awk '
             {

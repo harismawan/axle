@@ -126,7 +126,15 @@ impl PangolinAccessLog {
             }
         }
         // Validate writability eagerly at startup so misconfigured paths fail fast.
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        // Restrict file mode to `0640` on Unix so access logs are not world-readable.
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o640);
+        }
+        let file = opts.open(&path)?;
         let initial_len = file.metadata().map(|m| m.len()).unwrap_or(0);
         let dropped = Arc::new(AtomicU64::new(0));
         let writer_dropped = Arc::clone(&dropped);
@@ -191,16 +199,19 @@ impl PangolinAccessLog {
             .and_then(|v| v.to_str().ok())
             .or_else(|| parts.uri.authority().map(|a| a.as_str()))
             .unwrap_or("-");
-        let host_no_port = if host.starts_with('[') {
-            host.find(']').map(|i| &host[..=i]).unwrap_or(host)
-        } else {
-            host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host)
-        };
-        let req_path = parts
-            .uri
-            .path_and_query()
-            .map(|pq| pq.as_str())
-            .unwrap_or_else(|| parts.uri.path());
+        let host_no_port = truncate_log_field(
+            if host.starts_with('[') {
+                host.find(']').map(|i| &host[..=i]).unwrap_or(host)
+            } else {
+                host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host)
+            },
+            256,
+        );
+        // Sanitize sensitive auth query tokens (e.g. Badger `p_session_request`, `token`,
+        // `access_token`) and cap logged path length so tokens never leak to disk and oversized
+        // URLs cannot flood log rotation buffers.
+        let sanitized_path = sanitize_log_path_and_query(parts.uri.path(), parts.uri.query());
+        let req_path = sanitized_path.as_str();
         let proto = match parts.version {
             Version::HTTP_10 => "HTTP/1.0",
             Version::HTTP_11 => "HTTP/1.1",
@@ -253,7 +264,7 @@ impl PangolinAccessLog {
             origin_duration_ns: duration_ns,
             origin_status: status,
             overhead_ns: 0,
-            request_addr: host,
+            request_addr: truncate_log_field(host, 256),
             request_content_size,
             request_host: host_no_port,
             request_method: parts.method.as_str(),
@@ -265,7 +276,10 @@ impl PangolinAccessLog {
             router_name: router_name.unwrap_or(""),
             start_local: &start_ts,
             start_utc: &start_ts,
-            downstream_content_type: resp_headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            downstream_content_type: resp_headers
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| truncate_log_field(s, 256)),
             entry_point_name: if is_tls {
                 &self.https_entrypoint
             } else {
@@ -273,7 +287,11 @@ impl PangolinAccessLog {
             },
             level: "info",
             msg: "",
-            request_user_agent: parts.headers.get(USER_AGENT).and_then(|v| v.to_str().ok()),
+            request_user_agent: parts
+                .headers
+                .get(USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| truncate_log_field(s, 512)),
             time: &end_ts,
         };
 
@@ -289,6 +307,95 @@ impl PangolinAccessLog {
             }
         }
     }
+}
+
+fn truncate_log_field(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn is_sensitive_query_param(key: &str) -> bool {
+    key.eq_ignore_ascii_case("p_session_request")
+        || key.eq_ignore_ascii_case("p_token")
+        || key.eq_ignore_ascii_case("access_token")
+        || key.eq_ignore_ascii_case("token")
+        || key.eq_ignore_ascii_case("api_key")
+        || key.eq_ignore_ascii_case("apikey")
+        || key.eq_ignore_ascii_case("secret")
+        || key.eq_ignore_ascii_case("password")
+}
+
+fn decode_query_key_for_redaction(raw: &str) -> std::borrow::Cow<'_, str> {
+    if !raw.as_bytes().iter().any(|&b| b == b'%' || b == b'+') {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hi = (bytes[i + 1] as char).to_digit(16);
+                let lo = (bytes[i + 2] as char).to_digit(16);
+                if let (Some(h), Some(l)) = (hi, lo) {
+                    out.push(((h << 4) | l) as u8);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    std::borrow::Cow::Owned(String::from_utf8_lossy(&out).into_owned())
+}
+
+fn sanitize_log_path_and_query(path: &str, query: Option<&str>) -> String {
+    const MAX_LOG_PATH_BYTES: usize = 2048;
+    let Some(q) = query.filter(|q| !q.is_empty()) else {
+        return truncate_log_field(path, MAX_LOG_PATH_BYTES).to_string();
+    };
+    let mut out = String::with_capacity((path.len() + q.len() + 1).min(MAX_LOG_PATH_BYTES));
+    out.push_str(truncate_log_field(path, MAX_LOG_PATH_BYTES));
+    if out.len() >= MAX_LOG_PATH_BYTES {
+        return out;
+    }
+    out.push('?');
+    for (idx, part) in q.split('&').enumerate() {
+        if out.len() >= MAX_LOG_PATH_BYTES {
+            break;
+        }
+        if idx > 0 {
+            out.push('&');
+        }
+        let (k, has_val) = match part.split_once('=') {
+            Some((k, _)) => (k, true),
+            None => (part, false),
+        };
+        let remaining = MAX_LOG_PATH_BYTES.saturating_sub(out.len());
+        let decoded_k = decode_query_key_for_redaction(k);
+        if has_val && is_sensitive_query_param(decoded_k.as_ref()) {
+            let redacted = format!("{k}=[REDACTED]");
+            out.push_str(truncate_log_field(&redacted, remaining));
+        } else {
+            out.push_str(truncate_log_field(part, remaining));
+        }
+    }
+    out
 }
 
 #[cfg(unix)]
@@ -319,7 +426,14 @@ impl ActiveLogFile {
     }
 
     fn open(path: &Path) -> io::Result<Self> {
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o640);
+        }
+        let file = opts.open(path)?;
         let len = file.metadata().map(|m| m.len()).unwrap_or(0);
         Ok(Self::from_file(file, len))
     }

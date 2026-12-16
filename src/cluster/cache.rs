@@ -92,8 +92,9 @@ pub fn decode_entry(raw: &[u8], remaining_pttl: Duration) -> Option<L2Entry> {
     let status = StatusCode::from_u16(read_u16(&mut cur)?).ok()?;
     let swr_ms = read_u64(&mut cur)?;
 
+    const MAX_L2_HEADERS: usize = 1024;
     let header_count = read_u32(&mut cur)? as usize;
-    if header_count.saturating_mul(8) > cur.len() {
+    if header_count > MAX_L2_HEADERS || header_count.saturating_mul(8) > cur.len() {
         return None;
     }
 
@@ -106,7 +107,7 @@ pub fn decode_entry(raw: &[u8], remaining_pttl: Duration) -> Option<L2Entry> {
 
         let name = HeaderName::from_bytes(name_bytes).ok()?;
         let val = HeaderValue::from_bytes(val_bytes).ok()?;
-        headers.append(name, val);
+        headers.try_append(name, val).ok()?;
     }
 
     let body_len = read_u32(&mut cur)? as usize;

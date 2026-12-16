@@ -62,7 +62,7 @@ pub(crate) fn ensure_vary_token(
             }
         }
     }
-    resp_headers.append(VARY, canonical);
+    let _ = resp_headers.try_append(VARY, canonical);
 }
 
 /// Append `Vary: Accept-Encoding` if `Vary` does not already list `*` or `Accept-Encoding`.
@@ -97,7 +97,10 @@ pub fn weaken_strong_etag(resp_headers: &mut HeaderMap) {
         weak.extend_from_slice(b"W/");
         weak.extend_from_slice(trimmed);
         if let Ok(val) = HeaderValue::from_bytes(&weak) {
-            resp_headers.insert(ETAG, val);
+            // Remove first so `try_insert` succeeds even at `HeaderMap::MAX_SIZE` (and fails
+            // closed by dropping the strong validator rather than leaving it unweakened).
+            resp_headers.remove(ETAG);
+            let _ = resp_headers.try_insert(ETAG, val);
         }
     }
 }
@@ -370,7 +373,18 @@ impl CompiledCompression {
         }
         true
     }
+}
 
+/// Outcome of a bounded async compression attempt, distinguishing truly incompressible payloads
+/// from transient semaphore saturation so callers (e.g. `CachedResponse::get_or_compress_async`)
+/// never permanently poison a memoization cell when the compression pool is momentarily busy.
+pub(crate) enum CompressOutcome {
+    Compressed(Bytes),
+    Incompressible,
+    Busy,
+}
+
+impl CompiledCompression {
     /// Compress raw bytes using `enc`, returning `Some(compressed)` only if strictly smaller.
     #[inline]
     pub fn compress_bytes(&self, enc: Encoding, input: &[u8]) -> Option<Bytes> {
@@ -378,19 +392,50 @@ impl CompiledCompression {
     }
 
     /// Compress `input`, offloading large payloads (`>= 64 KiB` gzip, `>= 16 KiB` brotli)
-    /// to `tokio::task::spawn_blocking` while keeping small payloads fast and inline.
-    pub async fn compress_bytes_async(enc: Encoding, input: Bytes) -> Option<Bytes> {
+    /// to `tokio::task::spawn_blocking` under a bounded concurrency semaphore so compression
+    /// bursts cannot starve Tokio's blocking pool.
+    pub(crate) async fn compress_bytes_async_outcome(
+        enc: Encoding,
+        input: Bytes,
+    ) -> CompressOutcome {
         let threshold = match enc {
             Encoding::Gzip => COMPRESS_OFFLOAD_THRESHOLD,
             Encoding::Brotli => BROTLI_OFFLOAD_THRESHOLD,
         };
         if input.len() < threshold {
+            return match compress_bytes_raw(enc, &input) {
+                Some(b) => CompressOutcome::Compressed(b),
+                None => CompressOutcome::Incompressible,
+            };
+        }
+        static COMPRESS_SEM: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+            std::sync::OnceLock::new();
+        let sem = COMPRESS_SEM.get_or_init(|| {
+            let cpus = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4);
+            std::sync::Arc::new(tokio::sync::Semaphore::new((cpus * 2).clamp(4, 64)))
+        });
+        let Ok(_permit) = sem.clone().try_acquire_owned() else {
+            return CompressOutcome::Busy;
+        };
+        match tokio::task::spawn_blocking(move || {
+            let _guard = _permit;
             compress_bytes_raw(enc, &input)
-        } else {
-            tokio::task::spawn_blocking(move || compress_bytes_raw(enc, &input))
-                .await
-                .ok()
-                .flatten()
+        })
+        .await
+        {
+            Ok(Some(b)) => CompressOutcome::Compressed(b),
+            Ok(None) => CompressOutcome::Incompressible,
+            Err(_) => CompressOutcome::Busy,
+        }
+    }
+
+    /// Compress `input`, falling back to `None` (uncompressed) when incompressible or saturated.
+    pub async fn compress_bytes_async(enc: Encoding, input: Bytes) -> Option<Bytes> {
+        match Self::compress_bytes_async_outcome(enc, input).await {
+            CompressOutcome::Compressed(b) => Some(b),
+            CompressOutcome::Incompressible | CompressOutcome::Busy => None,
         }
     }
 
@@ -413,12 +458,23 @@ impl CompiledCompression {
     }
 
     /// Update response headers (`Content-Encoding`, drop `Content-Length`, weaken strong `ETag`)
-    /// after applying content-coding `enc`.
+    /// after applying content-coding `enc`. Returns `false` if `Content-Encoding` could not be
+    /// inserted (e.g. `HeaderMap` at max capacity), leaving `resp_headers` unmodified so the
+    /// caller falls back to the uncompressed body.
     #[inline]
-    pub(crate) fn apply_compressed_headers(resp_headers: &mut HeaderMap, enc: Encoding) {
-        resp_headers.insert(CONTENT_ENCODING, enc.header_value());
-        resp_headers.remove(CONTENT_LENGTH);
+    pub(crate) fn apply_compressed_headers(resp_headers: &mut HeaderMap, enc: Encoding) -> bool {
+        let prev_cl = resp_headers.remove(CONTENT_LENGTH);
+        if resp_headers
+            .try_insert(CONTENT_ENCODING, enc.header_value())
+            .is_err()
+        {
+            if let Some(cl) = prev_cl {
+                let _ = resp_headers.try_insert(CONTENT_LENGTH, cl);
+            }
+            return false;
+        }
         weaken_strong_etag(resp_headers);
+        true
     }
 
     pub fn compress_body(
@@ -431,11 +487,11 @@ impl CompiledCompression {
             return body;
         };
         if let Some(out) = self.compress_bytes(enc, &body) {
-            Self::apply_compressed_headers(resp_headers, enc);
-            out
-        } else {
-            body
+            if Self::apply_compressed_headers(resp_headers, enc) {
+                return out;
+            }
         }
+        body
     }
 
     pub async fn compress_body_async(
@@ -448,11 +504,11 @@ impl CompiledCompression {
             return body;
         };
         if let Some(out) = Self::compress_bytes_async(enc, body.clone()).await {
-            Self::apply_compressed_headers(resp_headers, enc);
-            out
-        } else {
-            body
+            if Self::apply_compressed_headers(resp_headers, enc) {
+                return out;
+            }
         }
+        body
     }
 }
 

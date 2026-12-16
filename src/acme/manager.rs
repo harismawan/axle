@@ -325,7 +325,7 @@ impl AcmeManager {
             self.tls_holder.store(Arc::new(Some(acceptor)));
         }
 
-        let per_host = if !mtls_guard.is_empty() {
+        let per_host = if !mtls_guard.is_empty() || tls_opts.default_client_auth.is_some() {
             let ph =
                 PerHostTlsConfig::build_fail_closed_with_options(resolver, &mtls_guard, &tls_opts);
             ph.has_mtls_hosts().then(|| Arc::new(ph))

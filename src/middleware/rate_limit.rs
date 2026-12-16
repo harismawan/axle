@@ -615,6 +615,93 @@ impl<K: Eq + std::hash::Hash + Copy + Send + Sync + 'static> BoundedKeyTable<K> 
         }
     }
 
+    /// Track `key` in the bounded table for cluster `Exact` mode without mutating GCRA debt.
+    /// Returns `true` if `key` is admitted (already present or inserted below `max_buckets`),
+    /// or `false` if the table is saturated (caller must route to the shared overflow key).
+    fn admit_key_bounded(&self, key: K) -> bool {
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(self.epoch);
+        let (_, now_coarse_ms) = duration_to_ns_and_coarse_ms(elapsed, self.coarse_last_seen);
+        if let Some(entry) = self.buckets.get(&key) {
+            entry.last_seen_ms.store(now_coarse_ms, Ordering::Relaxed);
+            return true;
+        }
+        if self.buckets.len() >= self.max_buckets {
+            let now_ms_u64 = elapsed
+                .as_secs()
+                .saturating_mul(1000)
+                .saturating_add(elapsed.subsec_millis() as u64);
+            let last = self.last_sweep_ms.load(Ordering::Acquire);
+            if now_ms_u64.saturating_sub(last) >= self.sweep_interval_ms
+                && self
+                    .last_sweep_ms
+                    .compare_exchange(last, now_ms_u64, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                && !self.sweeping.swap(true, Ordering::AcqRel)
+            {
+                let stale_ms = self.stale_after_ms;
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let buckets_bg = Arc::clone(&self.buckets);
+                    let sweeping_bg = Arc::clone(&self.sweeping);
+                    let epoch = self.epoch;
+                    let coarse_last_seen = self.coarse_last_seen;
+                    handle.spawn_blocking(move || {
+                        let _guard = SweepGuard(sweeping_bg);
+                        let (_, sweep_now_ms) = duration_to_ns_and_coarse_ms(
+                            Instant::now().saturating_duration_since(epoch),
+                            coarse_last_seen,
+                        );
+                        buckets_bg.retain(|_, v| {
+                            is_bucket_fresh(
+                                sweep_now_ms,
+                                v.last_seen_ms.load(Ordering::Relaxed),
+                                stale_ms,
+                            )
+                        });
+                    });
+                } else {
+                    let _guard = SweepGuard(Arc::clone(&self.sweeping));
+                    self.buckets.retain(|_, v| {
+                        is_bucket_fresh(
+                            now_coarse_ms,
+                            v.last_seen_ms.load(Ordering::Relaxed),
+                            stale_ms,
+                        )
+                    });
+                }
+            }
+            if self.buckets.len() >= self.max_buckets {
+                self.overflow_events.fetch_add(1, Ordering::Relaxed);
+                let warn_ts = now_ms_u64.saturating_add(1);
+                let last_warn = self.last_overflow_warn_ms.load(Ordering::Acquire);
+                if (last_warn == 0
+                    || warn_ts.saturating_sub(last_warn) >= self.overflow_warn_interval_ms)
+                    && self
+                        .last_overflow_warn_ms
+                        .compare_exchange(last_warn, warn_ts, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    #[cfg(test)]
+                    self.overflow_warn_count.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(
+                        max_buckets = self.max_buckets,
+                        overflow_multiplier = self.overflow_multiplier,
+                        "rate limiter exact table saturated; routing unknown keys to shared overflow key"
+                    );
+                }
+                return false;
+            }
+        }
+        self.buckets.or_insert_with_and(
+            key,
+            || AtomicIpBucket::new(now_coarse_ms),
+            |entry| {
+                entry.last_seen_ms.store(now_coarse_ms, Ordering::Relaxed);
+            },
+        );
+        true
+    }
+
     fn apply_shared_debt_at(&self, key: Option<K>, debt: Duration, reference: Instant) {
         match key {
             Some(k) => {
@@ -903,17 +990,55 @@ impl RateLimiter {
     ) -> IdentityBucketKey {
         if let RateLimiterInner::PerKey(pk) = &self.inner {
             if pk.strategy == RateLimitStrategy::Header {
-                return pk
-                    .header
-                    .as_ref()
-                    .and_then(|hn| headers.get(hn))
-                    .map(|v| v.as_bytes().trim_ascii())
-                    .filter(|b| !b.is_empty())
-                    .map(IdentityBucketKey::from_identity_bytes)
-                    .unwrap_or_else(|| IdentityBucketKey::from_ip(client_ip));
+                if let Some(hn) = pk.header.as_ref() {
+                    let mut iter = headers
+                        .get_all(hn)
+                        .iter()
+                        .map(|v| v.as_bytes().trim_ascii())
+                        .filter(|b| !b.is_empty());
+                    if let Some(first) = iter.next() {
+                        if iter.next().is_some() {
+                            // Ambiguous duplicate identity headers: fall back to client IP so
+                            // attackers cannot mint unbounded distinct rate-limit buckets by
+                            // appending/prepending dummy header values.
+                            return IdentityBucketKey::from_ip(client_ip);
+                        }
+                        return IdentityBucketKey::from_identity_bytes(first);
+                    }
+                }
+                return IdentityBucketKey::from_ip(client_ip);
             }
         }
         IdentityBucketKey::from_ip(client_ip)
+    }
+
+    /// Track `client_ip` in the local bounded key table for cluster `Exact` mode.
+    /// Returns `false` when the table is saturated so callers route to the shared overflow Redis key.
+    #[inline]
+    pub(crate) fn admit_exact_ip(&self, client_ip: IpAddr) -> bool {
+        match &self.inner {
+            RateLimiterInner::Global(_) => true,
+            RateLimiterInner::PerIp(table) => {
+                table.admit_key_bounded(IpBucketKey::from_ip(client_ip))
+            }
+            RateLimiterInner::PerKey(pk) => pk
+                .table
+                .admit_key_bounded(IdentityBucketKey::from_ip(client_ip)),
+        }
+    }
+
+    /// Track an `IdentityBucketKey` in the local bounded key table for cluster `Exact` mode.
+    /// Returns `false` when the table is saturated so callers route to the shared overflow Redis key.
+    #[inline]
+    pub(crate) fn admit_exact_identity(&self, id_key: IdentityBucketKey) -> bool {
+        match &self.inner {
+            RateLimiterInner::Global(_) => true,
+            RateLimiterInner::PerIp(table) => match id_key {
+                IdentityBucketKey::Ip(ip_key) => table.admit_key_bounded(ip_key),
+                IdentityBucketKey::KeyHash(_) => true,
+            },
+            RateLimiterInner::PerKey(pk) => pk.table.admit_key_bounded(id_key),
+        }
     }
 
     /// Check whether a request from `client_ip` is permitted.

@@ -15,8 +15,8 @@ pub struct TraefikRule {
 
 #[derive(Debug, Clone)]
 enum RuleExpr {
-    And(Box<RuleExpr>, Box<RuleExpr>),
-    Or(Box<RuleExpr>, Box<RuleExpr>),
+    And(Vec<RuleExpr>),
+    Or(Vec<RuleExpr>),
     Not(Box<RuleExpr>),
     Host(Vec<String>),
     HostRegexp(Vec<SimpleRegex>),
@@ -31,6 +31,9 @@ enum RuleExpr {
     QueryRegexp { key: String, pattern: SimpleRegex },
 }
 
+const MAX_RULE_DEPTH: usize = 64;
+const MAX_RULE_NODES: usize = 1024;
+
 impl TraefikRule {
     /// Parse and compile a Traefik v3 router rule string.
     pub fn parse(raw: &str) -> Result<Self, String> {
@@ -41,8 +44,9 @@ impl TraefikRule {
         let mut parser = Parser {
             tokens: &tokens,
             pos: 0,
+            nodes: 0,
         };
-        let expr = parser.parse_or()?;
+        let expr = parser.parse_or(0)?;
         if parser.pos < parser.tokens.len() {
             return Err(format!(
                 "unexpected trailing token {:?} in Traefik rule '{raw}'",
@@ -105,8 +109,8 @@ impl TraefikRule {
 fn eval_host_only(expr: &RuleExpr, host: &str) -> bool {
     let h = strip_host_port(host);
     match expr {
-        RuleExpr::And(a, b) => eval_host_only(a, host) && eval_host_only(b, host),
-        RuleExpr::Or(a, b) => eval_host_only(a, host) || eval_host_only(b, host),
+        RuleExpr::And(items) => items.iter().all(|e| eval_host_only(e, host)),
+        RuleExpr::Or(items) => items.iter().any(|e| eval_host_only(e, host)),
         RuleExpr::Not(_) => true,
         RuleExpr::Host(hosts) => hosts.iter().any(|cand| cand.eq_ignore_ascii_case(h)),
         RuleExpr::HostRegexp(res) => {
@@ -134,9 +138,10 @@ fn is_valid_dns_suffix(s: &str) -> bool {
 
 fn collect_domains(expr: &RuleExpr, out: &mut Vec<String>) {
     match expr {
-        RuleExpr::And(a, b) | RuleExpr::Or(a, b) => {
-            collect_domains(a, out);
-            collect_domains(b, out);
+        RuleExpr::And(items) | RuleExpr::Or(items) => {
+            for item in items {
+                collect_domains(item, out);
+            }
         }
         RuleExpr::Not(_) => {}
         RuleExpr::Host(hosts) => {
@@ -220,7 +225,7 @@ fn strip_host_port(host: &str) -> &str {
         Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
         _ => trimmed,
     };
-    without_port.trim_end_matches('.')
+    without_port.strip_suffix('.').unwrap_or(without_port)
 }
 
 /// Decode `%2F` / `%2f` sequences to `/` with zero allocation when no encoded slash is present.
@@ -289,14 +294,12 @@ fn eval_expr(
     client_ip: IpAddr,
 ) -> bool {
     match expr {
-        RuleExpr::And(a, b) => {
-            eval_expr(a, host, method, path, headers, query, client_ip)
-                && eval_expr(b, host, method, path, headers, query, client_ip)
-        }
-        RuleExpr::Or(a, b) => {
-            eval_expr(a, host, method, path, headers, query, client_ip)
-                || eval_expr(b, host, method, path, headers, query, client_ip)
-        }
+        RuleExpr::And(items) => items
+            .iter()
+            .all(|e| eval_expr(e, host, method, path, headers, query, client_ip)),
+        RuleExpr::Or(items) => items
+            .iter()
+            .any(|e| eval_expr(e, host, method, path, headers, query, client_ip)),
         RuleExpr::Not(inner) => !eval_expr(inner, host, method, path, headers, query, client_ip),
         RuleExpr::Host(hosts) => match host {
             Some(h) => {
@@ -329,18 +332,63 @@ fn eval_expr(
             .any(|v| pattern.is_match(v)),
         RuleExpr::Query { key, value } => match query {
             Some(q) => q.split('&').any(|pair| {
-                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-                k == key && value.as_deref().is_none_or(|expected| v == expected)
+                let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
+                let k = decode_query_component(raw_k);
+                let v = decode_query_component(raw_v);
+                k == *key && value.as_deref().is_none_or(|expected| v == expected)
             }),
             None => false,
         },
         RuleExpr::QueryRegexp { key, pattern } => match query {
             Some(q) => q.split('&').any(|pair| {
-                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-                k == key && pattern.is_match(v)
+                let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
+                let k = decode_query_component(raw_k);
+                if k != *key {
+                    return false;
+                }
+                let v = decode_query_component(raw_v);
+                pattern.is_match(&v)
             }),
             None => false,
         },
+    }
+}
+
+/// Percent-decode a query key or value (converting `+` to space, matching Go `net/url.ParseQuery`).
+fn decode_query_component(s: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = s.as_bytes();
+    if !bytes.contains(&b'%') && !bytes.contains(&b'+') {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(h), Some(l)) = (
+                    (bytes[i + 1] as char).to_digit(16),
+                    (bytes[i + 2] as char).to_digit(16),
+                ) {
+                    out.push(((h << 4) | l) as u8);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    match String::from_utf8(out) {
+        Ok(decoded) => std::borrow::Cow::Owned(decoded),
+        Err(e) => std::borrow::Cow::Owned(String::from_utf8_lossy(e.as_bytes()).into_owned()),
     }
 }
 
@@ -457,9 +505,18 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
 struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
+    nodes: usize,
 }
 
 impl<'a> Parser<'a> {
+    fn bump_node(&mut self) -> Result<(), String> {
+        self.nodes += 1;
+        if self.nodes > MAX_RULE_NODES {
+            return Err("Traefik rule complexity exceeded node limit".to_string());
+        }
+        Ok(())
+    }
+
     fn peek(&self) -> Option<&'a Token> {
         self.tokens.get(self.pos)
     }
@@ -470,39 +527,55 @@ impl<'a> Parser<'a> {
         Some(tok)
     }
 
-    fn parse_or(&mut self) -> Result<RuleExpr, String> {
-        let mut left = self.parse_and()?;
+    fn parse_or(&mut self, depth: usize) -> Result<RuleExpr, String> {
+        if depth > MAX_RULE_DEPTH {
+            return Err("Traefik rule nesting depth exceeded limit".to_string());
+        }
+        let first = self.parse_and(depth)?;
+        if !matches!(self.peek(), Some(Token::Or)) {
+            return Ok(first);
+        }
+        let mut items = vec![first];
         while matches!(self.peek(), Some(Token::Or)) {
             self.next();
-            let right = self.parse_and()?;
-            left = RuleExpr::Or(Box::new(left), Box::new(right));
+            self.bump_node()?;
+            items.push(self.parse_and(depth)?);
         }
-        Ok(left)
+        Ok(RuleExpr::Or(items))
     }
 
-    fn parse_and(&mut self) -> Result<RuleExpr, String> {
-        let mut left = self.parse_unary()?;
+    fn parse_and(&mut self, depth: usize) -> Result<RuleExpr, String> {
+        let first = self.parse_unary(depth)?;
+        if !matches!(self.peek(), Some(Token::And)) {
+            return Ok(first);
+        }
+        let mut items = vec![first];
         while matches!(self.peek(), Some(Token::And)) {
             self.next();
-            let right = self.parse_unary()?;
-            left = RuleExpr::And(Box::new(left), Box::new(right));
+            self.bump_node()?;
+            items.push(self.parse_unary(depth)?);
         }
-        Ok(left)
+        Ok(RuleExpr::And(items))
     }
 
-    fn parse_unary(&mut self) -> Result<RuleExpr, String> {
+    fn parse_unary(&mut self, depth: usize) -> Result<RuleExpr, String> {
+        if depth > MAX_RULE_DEPTH {
+            return Err("Traefik rule nesting depth exceeded limit".to_string());
+        }
         if matches!(self.peek(), Some(Token::Not)) {
             self.next();
-            let inner = self.parse_unary()?;
+            self.bump_node()?;
+            let inner = self.parse_unary(depth + 1)?;
             return Ok(RuleExpr::Not(Box::new(inner)));
         }
-        self.parse_primary()
+        self.parse_primary(depth)
     }
 
-    fn parse_primary(&mut self) -> Result<RuleExpr, String> {
+    fn parse_primary(&mut self, depth: usize) -> Result<RuleExpr, String> {
+        self.bump_node()?;
         match self.next() {
             Some(Token::LParen) => {
-                let expr = self.parse_or()?;
+                let expr = self.parse_or(depth + 1)?;
                 match self.next() {
                     Some(Token::RParen) => Ok(expr),
                     other => Err(format!("expected ')' in Traefik rule, got {other:?}")),
@@ -565,8 +638,18 @@ fn compile_matcher(name: &str, args: Vec<String>) -> Result<RuleExpr, String> {
             }
             Ok(RuleExpr::HostRegexp(compiled))
         }
-        "Path" => Ok(RuleExpr::Path(args)),
-        "PathPrefix" => Ok(RuleExpr::PathPrefix(args)),
+        "Path" => {
+            if args.iter().any(|p| p.is_empty()) {
+                return Err("Path matcher argument must not be empty".to_string());
+            }
+            Ok(RuleExpr::Path(args))
+        }
+        "PathPrefix" => {
+            if args.iter().any(|p| p.is_empty()) {
+                return Err("PathPrefix matcher argument must not be empty".to_string());
+            }
+            Ok(RuleExpr::PathPrefix(args))
+        }
         "PathRegexp" => {
             let mut compiled = Vec::with_capacity(args.len());
             for raw in args {

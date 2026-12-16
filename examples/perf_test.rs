@@ -2556,6 +2556,7 @@ async fn main() {
             .args([
                 "kube",
                 "--mode=gateway",
+                "--allow-loopback-endpoints",
                 &format!("--kubeconfig={}", kubeconfig.display()),
                 &format!("--listen=127.0.0.1:{kube_gw_port}"),
                 "--no-leader-election",

@@ -3116,12 +3116,12 @@ http:
         .iter()
         .position(|e| e.path == "/__pangolin/http-badger@http")
         .expect("http-badger@http");
-    let hb_badger = tr_unqual_badger.pangolin_extras[hb_idx]
+    let hb_badgers = &tr_unqual_badger.pangolin_extras[hb_idx]
         .as_ref()
-        .and_then(|ex| ex.badger.as_ref())
-        .expect("badger middleware must be present");
+        .expect("pangolin extras must be present")
+        .badgers;
     assert!(
-        !hb_badger.is_forward_auth_disabled(),
+        hb_badgers.iter().any(|b| !b.is_forward_auth_disabled()),
         "unqualified CLI `badger` (@file) must not drop @http router's own `badger` (forwardAuth=true)"
     );
 

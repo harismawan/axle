@@ -178,6 +178,11 @@ pub struct TraefikHttpMiddleware {
     pub rate_limit: Option<TraefikRateLimit>,
     #[serde(default)]
     pub chain: Option<TraefikChainMiddleware>,
+    /// Capture unrecognized Traefik middleware types (e.g. `basicAuth`, `digestAuth`,
+    /// `forwardAuth`, `ipAllowList`, `ipWhiteList`) so the translator fails closed instead
+    /// of silently dropping security controls.
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

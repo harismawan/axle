@@ -386,11 +386,26 @@ impl KubeClient {
                 "API server URL '{base_url}' must use http:// or https://"
             )));
         }
+        if parsed_uri.authority().is_none() {
+            return Err(KubeError::Config(format!(
+                "API server URL '{base_url}' is missing host/authority"
+            )));
+        }
+        if parsed_uri.query().is_some() {
+            return Err(KubeError::Config(format!(
+                "API server URL '{base_url}' must not contain a query string"
+            )));
+        }
 
         let token = if let Some(path) = cfg.bearer_token_file {
             TokenSource::from_file(path)?
         } else if let Some(tok) = cfg.bearer_token {
-            TokenSource::Static(tok)
+            let trimmed = tok.trim().to_string();
+            if trimmed.is_empty() {
+                TokenSource::None
+            } else {
+                TokenSource::Static(trimmed)
+            }
         } else {
             TokenSource::None
         };
@@ -402,7 +417,7 @@ impl KubeClient {
                 .is_some_and(crate::cluster::store::is_loopback_host)
         {
             warn!(
-                api_server = %base_url,
+                api_server = %crate::config::redact_url_userinfo(&base_url),
                 "sending Kubernetes bearer token over cleartext non-loopback HTTP"
             );
         }

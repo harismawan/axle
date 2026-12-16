@@ -302,25 +302,19 @@ pub fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
     if !headers.contains_key(UPGRADE) {
         return false;
     }
-    let has_upgrade_ws = headers
-        .get_all(UPGRADE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .any(|v| {
-            v.split(',')
-                .any(|part| part.trim().eq_ignore_ascii_case("websocket"))
-        });
+    let has_upgrade_ws = headers.get_all(UPGRADE).iter().any(|v| {
+        v.as_bytes()
+            .split(|&b| b == b',')
+            .any(|part| part.trim_ascii().eq_ignore_ascii_case(b"websocket"))
+    });
     if !has_upgrade_ws {
         return false;
     }
-    headers
-        .get_all(CONNECTION)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .any(|v| {
-            v.split(',')
-                .any(|part| part.trim().eq_ignore_ascii_case("upgrade"))
-        })
+    headers.get_all(CONNECTION).iter().any(|v| {
+        v.as_bytes()
+            .split(|&b| b == b',')
+            .any(|part| part.trim_ascii().eq_ignore_ascii_case(b"upgrade"))
+    })
 }
 
 #[inline]
@@ -339,8 +333,10 @@ fn strip_hop_by_hop_in_place(
 
     // Fast fixed-list removal using pre-validated static `HeaderName` constants
     const KEEP_ALIVE: HeaderName = HeaderName::from_static("keep-alive");
+    const PROXY_CONNECTION: HeaderName = HeaderName::from_static("proxy-connection");
     const TRAILERS: HeaderName = HeaderName::from_static("trailers");
     headers.remove(KEEP_ALIVE);
+    headers.remove(PROXY_CONNECTION);
     headers.remove(http::header::PROXY_AUTHENTICATE);
     headers.remove(http::header::PROXY_AUTHORIZATION);
     headers.remove(TE);
@@ -414,7 +410,12 @@ pub async fn execute_passthrough(
     endpoint_deadline: tokio::time::Instant,
     tracing_enabled: bool,
 ) -> Result<PassthroughResponse, BackendCallError> {
-    let backend = &endpoint.backends[0];
+    let Some(backend) = endpoint.backends.first() else {
+        return Err(BackendCallError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: "no upstream backends configured".into(),
+        });
+    };
     let mut cb_permit = upstream::acquire_backend_permit(backend, metrics, endpoint_deadline)?;
 
     let is_ws = client_upgrade.is_some()
@@ -686,7 +687,7 @@ pub async fn execute_passthrough(
                         let mut out_headers = fresp.headers;
                         #[cfg(feature = "pangolin")]
                         if let Some(sc_hv) = sticky_set_cookie {
-                            out_headers.append(http::header::SET_COOKIE, sc_hv);
+                            let _ = out_headers.try_append(http::header::SET_COOKIE, sc_hv);
                         }
                         #[cfg(not(feature = "pangolin"))]
                         let out_headers = fresp.headers;
@@ -771,13 +772,16 @@ pub async fn execute_passthrough(
             let ws_key = generate_websocket_key()?;
             let expected = compute_websocket_accept(&ws_key);
             let hdrs = upstream_req.headers_mut();
-            hdrs.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
-            hdrs.insert(UPGRADE, HeaderValue::from_static("websocket"));
+            hdrs.remove(CONNECTION);
+            hdrs.remove(UPGRADE);
+            let _ = hdrs.try_insert(CONNECTION, HeaderValue::from_static("Upgrade"));
+            let _ = hdrs.try_insert(UPGRADE, HeaderValue::from_static("websocket"));
             if let Ok(key_hv) = HeaderValue::from_str(&ws_key) {
-                hdrs.insert(HeaderName::from_static("sec-websocket-key"), key_hv);
+                hdrs.remove("sec-websocket-key");
+                let _ = hdrs.try_insert(HeaderName::from_static("sec-websocket-key"), key_hv);
             }
             if !hdrs.contains_key("sec-websocket-version") {
-                hdrs.insert(
+                let _ = hdrs.try_insert(
                     HeaderName::from_static("sec-websocket-version"),
                     HeaderValue::from_static("13"),
                 );
@@ -788,6 +792,28 @@ pub async fn execute_passthrough(
                 .extensions_mut()
                 .insert(hyper::ext::Protocol::from_static("websocket"));
             None
+        } else if is_ws {
+            // HTTP/1.1 -> HTTP/1.1 WebSocket upgrade: require a single non-empty Sec-WebSocket-Key
+            // and verify the upstream's 101 Sec-WebSocket-Accept matches RFC 6455 §4.2.2.
+            let mut key_iter = req_headers.get_all("sec-websocket-key").iter();
+            let first_key = key_iter
+                .next()
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if key_iter.next().is_some() {
+                return Err(BackendCallError {
+                    status: StatusCode::BAD_REQUEST,
+                    message: "duplicate Sec-WebSocket-Key header".into(),
+                });
+            }
+            let Some(ws_key) = first_key else {
+                return Err(BackendCallError {
+                    status: StatusCode::BAD_REQUEST,
+                    message: "WebSocket upgrade missing valid Sec-WebSocket-Key header".into(),
+                });
+            };
+            Some(compute_websocket_accept(ws_key))
         } else {
             None
         };
@@ -917,13 +943,45 @@ pub async fn execute_passthrough(
             && ((upstream_ws_h2 && status.is_success())
                 || (!upstream_ws_h2 && status == StatusCode::SWITCHING_PROTOCOLS));
         if ws_handshake_ok {
+            if !upstream_ws_h2 {
+                let has_ws_upgrade =
+                    resp.headers()
+                        .get_all(http::header::UPGRADE)
+                        .iter()
+                        .any(|v| {
+                            v.as_bytes()
+                                .split(|&b| b == b',')
+                                .any(|tok| tok.trim_ascii().eq_ignore_ascii_case(b"websocket"))
+                        });
+                let has_conn_upgrade =
+                    resp.headers()
+                        .get_all(http::header::CONNECTION)
+                        .iter()
+                        .any(|v| {
+                            v.as_bytes()
+                                .split(|&b| b == b',')
+                                .any(|tok| tok.trim_ascii().eq_ignore_ascii_case(b"upgrade"))
+                        });
+                if !has_ws_upgrade || !has_conn_upgrade {
+                    metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+                    backend.record_passive_outcome(host_slot.as_deref(), true);
+                    if let Some(permit) = cb_permit.take() {
+                        permit.record_failure();
+                    }
+                    return Err(BackendCallError {
+                        status: StatusCode::BAD_GATEWAY,
+                        message: "upstream 101 response missing Connection: Upgrade / Upgrade: websocket header".into(),
+                    });
+                }
+            }
             if let Some(expected_accept) = expected_ws_accept.as_deref() {
-                let actual = resp
-                    .headers()
-                    .get("sec-websocket-accept")
+                let mut accept_iter = resp.headers().get_all("sec-websocket-accept").iter();
+                let first_accept = accept_iter
+                    .next()
                     .and_then(|v| v.to_str().ok())
                     .map(str::trim);
-                if actual != Some(expected_accept) {
+                let has_duplicate = accept_iter.next().is_some();
+                if has_duplicate || first_accept != Some(expected_accept) {
                     metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
                     backend.record_passive_outcome(host_slot.as_deref(), true);
                     if let Some(permit) = cb_permit.take() {
@@ -941,9 +999,18 @@ pub async fn execute_passthrough(
             }
             let upstream_upgrade = hyper::upgrade::on(&mut resp);
             let (mut resp_parts, _) = resp.into_parts();
-            let keep_h1_upgrade_hdrs = ws_mode == WsUpgradeMode::Http1;
-            strip_hop_by_hop_in_place(&mut resp_parts.headers, keep_h1_upgrade_hdrs, false);
-            if ws_mode == WsUpgradeMode::Http2Connect {
+            // Always strip raw hop-by-hop headers (including raw Connection/Upgrade), then
+            // re-emit canonical Upgrade headers only for HTTP/1.1 WebSocket upgrades.
+            strip_hop_by_hop_in_place(&mut resp_parts.headers, false, false);
+            if ws_mode == WsUpgradeMode::Http1 {
+                let _ = resp_parts.headers.try_insert(
+                    http::header::CONNECTION,
+                    HeaderValue::from_static("Upgrade"),
+                );
+                let _ = resp_parts
+                    .headers
+                    .try_insert(http::header::UPGRADE, HeaderValue::from_static("websocket"));
+            } else {
                 resp_parts.headers.remove("sec-websocket-accept");
             }
             let client_status = if ws_mode == WsUpgradeMode::Http2Connect {
@@ -956,7 +1023,8 @@ pub async fn execute_passthrough(
                 let mut shutdown_rx = ws_tracker.map(|t| t.inner.shutdown_rx.clone());
                 let idle_timeout = ws_tracker
                     .map(|t| t.inner.idle_timeout)
-                    .unwrap_or(DEFAULT_WS_IDLE_TIMEOUT);
+                    .unwrap_or(DEFAULT_WS_IDLE_TIMEOUT)
+                    .min(crate::config::duration::MAX_SAFE_DURATION);
                 let active_guard = ws_tracker.map(WsTunnelTracker::begin_tunnel);
                 let handle = tokio::spawn(async move {
                     let _active_guard = active_guard;
@@ -1047,13 +1115,27 @@ pub async fn execute_passthrough(
 
             #[cfg(feature = "pangolin")]
             if let Some(sc_hv) = sticky_set_cookie {
-                resp_parts.headers.append(http::header::SET_COOKIE, sc_hv);
+                let _ = resp_parts
+                    .headers
+                    .try_append(http::header::SET_COOKIE, sc_hv);
             }
 
             return Ok(PassthroughResponse {
                 status: client_status,
                 headers: resp_parts.headers,
                 body: PassthroughBody::Stream(full_body(Bytes::new())),
+            });
+        }
+
+        if !is_ws && status == StatusCode::SWITCHING_PROTOCOLS {
+            metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+            backend.record_passive_outcome(host_slot.as_deref(), true);
+            if let Some(permit) = cb_permit.take() {
+                permit.record_failure();
+            }
+            return Err(BackendCallError {
+                status: StatusCode::BAD_GATEWAY,
+                message: "unexpected 101 Switching Protocols response from upstream".into(),
             });
         }
 
@@ -1115,7 +1197,9 @@ pub async fn execute_passthrough(
                     );
                     #[cfg(feature = "pangolin")]
                     if let Some(sc_hv) = sticky_set_cookie {
-                        resp_parts.headers.append(http::header::SET_COOKIE, sc_hv);
+                        let _ = resp_parts
+                            .headers
+                            .try_append(http::header::SET_COOKIE, sc_hv);
                     }
                     return Ok(PassthroughResponse {
                         status,
@@ -1182,7 +1266,9 @@ pub async fn execute_passthrough(
         };
         #[cfg(feature = "pangolin")]
         if let Some(sc_hv) = sticky_set_cookie {
-            resp_parts.headers.append(http::header::SET_COOKIE, sc_hv);
+            let _ = resp_parts
+                .headers
+                .try_append(http::header::SET_COOKIE, sc_hv);
         }
 
         return Ok(PassthroughResponse {

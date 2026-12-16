@@ -8,9 +8,9 @@ use http::StatusCode;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
-use tokio::sync::watch;
+use tokio::sync::{watch, OnceCell};
 
 const MAX_CACHE_ENTRIES: usize = 10_000;
 const MAX_SINGLE_ENTRY_CAP_BYTES: usize = 2 * 1024 * 1024; // 2 MiB hard per-entry cap
@@ -243,8 +243,8 @@ pub struct CachedResponse {
     extra_bytes: AtomicUsize,
     evicted: AtomicBool,
     budget: Arc<CacheBudget>,
-    gzip_body: OnceLock<Option<Bytes>>,
-    br_body: OnceLock<Option<Bytes>>,
+    gzip_body: OnceCell<Option<Bytes>>,
+    br_body: OnceCell<Option<Bytes>>,
 }
 
 impl CachedResponse {
@@ -259,9 +259,30 @@ impl CachedResponse {
     }
 
     #[inline]
+    fn reserve_memoized_variant(&self, bytes: Bytes) -> Option<Bytes> {
+        if self.evicted.load(Ordering::SeqCst) {
+            return None;
+        }
+        if self.budget.try_reserve_variant(bytes.len()) {
+            self.extra_bytes.fetch_add(bytes.len(), Ordering::SeqCst);
+            // SeqCst pair with `release_from_budget` guarantees neither side misses the other.
+            if self.evicted.load(Ordering::SeqCst) {
+                let leaked = self.extra_bytes.swap(0, Ordering::SeqCst);
+                if leaked > 0 {
+                    self.budget.release_both(leaked);
+                }
+                return None;
+            }
+            Some(bytes)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
     fn try_memoize_variant(
         &self,
-        slot: &OnceLock<Option<Bytes>>,
+        slot: &OnceCell<Option<Bytes>>,
         compressed: Option<Bytes>,
     ) -> Option<Bytes> {
         let Some(bytes) = compressed else {
@@ -305,14 +326,19 @@ impl CachedResponse {
         self.try_memoize_variant(slot, compressed)
     }
 
-    /// Async variant of `get_or_compress` that offloads compression to `spawn_blocking`
-    /// when the uncached compressed variant is >= the encoding offload threshold
-    /// (`BROTLI_OFFLOAD_THRESHOLD` = 16 KiB, `COMPRESS_OFFLOAD_THRESHOLD` = 64 KiB).
+    /// Async variant of `get_or_compress` that coalesces concurrent cold-hit compressions via
+    /// `tokio::sync::OnceCell` and offloads large payloads to `spawn_blocking`.
+    ///
+    /// Uses `get_or_try_init` so transient compression-pool saturation or cache byte-budget
+    /// exhaustion never permanently poisons `slot` with `None` (while still returning already
+    /// computed compressed bytes to the caller if budget reservation failed).
     pub async fn get_or_compress_async(
         &self,
         comp: &CompiledCompression,
         enc: Encoding,
     ) -> Option<Bytes> {
+        use crate::middleware::compression::CompressOutcome;
+
         let slot = match enc {
             Encoding::Gzip => &self.gzip_body,
             Encoding::Brotli => &self.br_body,
@@ -327,8 +353,35 @@ impl CachedResponse {
         if self.body.len() < offload_threshold {
             return self.get_or_compress(comp, enc);
         }
-        let compressed = CompiledCompression::compress_bytes_async(enc, self.body.clone()).await;
-        self.try_memoize_variant(slot, compressed)
+        if self.evicted.load(Ordering::SeqCst) {
+            return CompiledCompression::compress_bytes_async(enc, self.body.clone()).await;
+        }
+        enum MemoizeTransient {
+            Busy,
+            Unreserved(Bytes),
+        }
+        match slot
+            .get_or_try_init(|| async {
+                match CompiledCompression::compress_bytes_async_outcome(enc, self.body.clone())
+                    .await
+                {
+                    CompressOutcome::Incompressible => Ok(None),
+                    CompressOutcome::Busy => Err(MemoizeTransient::Busy),
+                    CompressOutcome::Compressed(bytes) => {
+                        if let Some(reserved) = self.reserve_memoized_variant(bytes.clone()) {
+                            Ok(Some(reserved))
+                        } else {
+                            Err(MemoizeTransient::Unreserved(bytes))
+                        }
+                    }
+                }
+            })
+            .await
+        {
+            Ok(opt) => opt.clone(),
+            Err(MemoizeTransient::Busy) => None,
+            Err(MemoizeTransient::Unreserved(bytes)) => Some(bytes),
+        }
     }
 }
 
@@ -723,8 +776,8 @@ impl ResponseCache {
             extra_bytes: AtomicUsize::new(0),
             evicted: AtomicBool::new(false),
             budget: Arc::clone(&self.budget),
-            gzip_body: OnceLock::new(),
-            br_body: OnceLock::new(),
+            gzip_body: OnceCell::new(),
+            br_body: OnceCell::new(),
         });
 
         let mut queue = self.evict_queue.lock();

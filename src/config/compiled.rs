@@ -310,8 +310,13 @@ pub fn validate_route_param(val: &str, is_catch_all: bool) -> Result<(), &'stati
     }
 
     // Reject percent-encoded backslash, NUL, or control characters
-    if has_encoded_byte(val, |b| b == b'\\' || b < 0x20 || b == 0x7f) {
+    if has_encoded_byte(val, |b| b == b'\\' || b < 0x20 || b == b'\x7f') {
         return Err("invalid percent-encoded characters in route parameter");
+    }
+
+    // Reject double-encoded traversal / separator / control bytes (`%252e`, `%252f`, `%255c`, `%2500`, etc.)
+    if has_double_encoded_traversal_byte(val) {
+        return Err("double-encoded traversal characters not permitted in route parameter");
     }
 
     if !is_catch_all {
@@ -324,9 +329,12 @@ pub fn validate_route_param(val: &str, is_catch_all: bool) -> Result<(), &'stati
         return Ok(());
     }
 
-    // Catch-all: reject percent-encoded slashes and inspect every '/'-separated segment
+    // Catch-all: reject percent-encoded slashes, leading slash, repeated slashes (`//`), and dot-segments
     if has_encoded_byte(val, |b| b == b'/') {
         return Err("percent-encoded slash not permitted in route parameter");
+    }
+    if val.starts_with('/') || val.contains("//") {
+        return Err("repeated slashes not permitted in route parameter");
     }
     for seg in val.split('/') {
         if is_dot_segment(seg) {
@@ -440,17 +448,71 @@ fn validate_path_segment(
     Ok(())
 }
 
-/// Detect double-encoded path-special bytes (`%252e`, `%252f`, `%255c`, case-insensitive)
-/// which can smuggle dot-segments or separators through backends that double-decode URLs.
+#[inline]
+fn is_forbidden_decoded_traversal_byte(b: u8) -> bool {
+    matches!(b, b'.' | b'/' | b'\\') || b < 0x20 || b == 0x7f
+}
+
+/// Decode a URL byte at `pos`, peeling up to `MAX_PEEL_LAYERS` nested `%25` layers in O(1) stack
+/// space without heap allocation. Returns `(decoded_byte, next_pos, peeled_multi_layer)`.
+#[inline]
+fn decode_peeled_url_byte(b: &[u8], mut pos: usize) -> Option<(u8, usize, bool)> {
+    const MAX_PEEL_LAYERS: usize = 8;
+    let mut cur = *b.get(pos)?;
+    pos += 1;
+    let mut layers = 0usize;
+    while cur == b'%' && pos + 1 < b.len() && layers < MAX_PEEL_LAYERS {
+        let (Some(hi), Some(lo)) = (hex_val(b[pos]), hex_val(b[pos + 1])) else {
+            break;
+        };
+        cur = (hi << 4) | lo;
+        pos += 2;
+        layers += 1;
+        if cur != b'%' {
+            return Some((cur, pos, layers >= 2));
+        }
+    }
+    Some((cur, pos, layers >= 2))
+}
+
+/// Detect double-, triple-, or multi-encoded path-special bytes (`%252e`, `%25252e`, `%252f`,
+/// `%255c`, `%2500`–`%251f`, `%257f`, case-insensitive, including when the hex digits after `%25`
+/// are themselves percent-encoded such as `%25%32%65`, `%25%32%35%32%65`, or `%2525%2532%2565`)
+/// which can smuggle dot-segments, separators, or control/NUL bytes through multi-decoding
+/// upstreams. Strictly O(N) time and O(1) stack space.
 fn has_double_encoded_traversal_byte(path: &str) -> bool {
+    const MAX_CHAIN_STEPS: usize = 8;
     let b = path.as_bytes();
     let mut i = 0usize;
     while i + 4 < b.len() {
         if b[i] == b'%' && b[i + 1] == b'2' && b[i + 2] == b'5' {
-            let hi = b[i + 3];
-            let lo = b[i + 4].to_ascii_lowercase();
-            if (hi == b'2' && (lo == b'e' || lo == b'f')) || (hi == b'5' && lo == b'c') {
-                return true;
+            let mut pos = i + 3;
+            for _ in 0..MAX_CHAIN_STEPS {
+                let Some((c1, next1, multi1)) = decode_peeled_url_byte(b, pos) else {
+                    break;
+                };
+                if multi1 && is_forbidden_decoded_traversal_byte(c1) {
+                    return true;
+                }
+                let Some((c2, next2, multi2)) = decode_peeled_url_byte(b, next1) else {
+                    break;
+                };
+                if multi2 && is_forbidden_decoded_traversal_byte(c2) {
+                    return true;
+                }
+                let (Some(hi), Some(lo)) = (hex_val(c1), hex_val(c2)) else {
+                    break;
+                };
+                let decoded = (hi << 4) | lo;
+                if decoded == b'%' {
+                    // Chained multi-encoding (`%25252e`, `%2525%2532%2565`): keep peeling `%`.
+                    pos = next2;
+                    continue;
+                }
+                if is_forbidden_decoded_traversal_byte(decoded) {
+                    return true;
+                }
+                break;
             }
         }
         i += 1;
@@ -1117,8 +1179,14 @@ impl CompiledBackend {
                 .then_with(|| a.from.cmp(&b.from))
         });
 
-        // Defense-in-depth against SSRF / authority injection when CompiledBackend is built
-        // programmatically (e.g. Kubernetes controller) without running validate_config first.
+        // Defense-in-depth against SSRF / authority injection and empty host panics when
+        // CompiledBackend is built programmatically (e.g. Kubernetes controller) without running
+        // validate_config first.
+        if hosts.is_empty() && cfg.discovery.is_none() {
+            return Err(ConfigError::Compile(
+                "backend must configure either non-empty 'hosts' or 'discovery'".into(),
+            ));
+        }
         if let Some(p) = &cfg.url_pattern {
             if !p.starts_with('/') || p.contains('#') || p.bytes().any(|b| b <= 0x20 || b == 0x7f) {
                 return Err(ConfigError::Compile(format!(
@@ -1419,15 +1487,22 @@ impl CompiledBackend {
         avoid_slot: Option<&HostSlot>,
     ) -> Result<ResolvedTarget, ResolveUriError> {
         if self.health_pool.is_none() {
+            if self.hosts.is_empty() {
+                return Err(ResolveUriError::NoAvailableHosts);
+            }
             let idx = self.host_index_for_attempt(start_idx, attempt);
             let non_empty_query = extra_query.filter(|q| !q.is_empty());
             if non_empty_query.is_none() {
                 if let Some(uris) = &self.static_uris {
-                    return Ok((uris[idx].clone(), None, None));
+                    let uri = uris.get(idx).ok_or(ResolveUriError::NoAvailableHosts)?;
+                    return Ok((uri.clone(), None, None));
                 }
             }
-            let uri =
-                self.build_uri_for_host(&self.hosts[idx], incoming_path, params, non_empty_query)?;
+            let host = self
+                .hosts
+                .get(idx)
+                .ok_or(ResolveUriError::NoAvailableHosts)?;
+            let uri = self.build_uri_for_host(host, incoming_path, params, non_empty_query)?;
             return Ok((uri, None, None));
         }
 
@@ -1521,13 +1596,20 @@ impl CompiledBackend {
         } else {
             self.host_index_for_attempt(start_idx, attempt)
         };
+        if self.hosts.is_empty() {
+            return Err(ResolveUriError::NoAvailableHosts);
+        }
         if non_empty_query.is_none() {
             if let Some(uris) = &self.static_uris {
-                return Ok(((uris[idx].clone(), None, None), Some(idx)));
+                let uri = uris.get(idx).ok_or(ResolveUriError::NoAvailableHosts)?;
+                return Ok(((uri.clone(), None, None), Some(idx)));
             }
         }
-        let uri =
-            self.build_uri_for_host(&self.hosts[idx], incoming_path, params, non_empty_query)?;
+        let host = self
+            .hosts
+            .get(idx)
+            .ok_or(ResolveUriError::NoAvailableHosts)?;
+        let uri = self.build_uri_for_host(host, incoming_path, params, non_empty_query)?;
         Ok(((uri, None, None), Some(idx)))
     }
 
@@ -2073,7 +2155,7 @@ impl CompiledRedirectRegex {
 pub struct CompiledPangolinEndpoint {
     pub router_name: String,
     pub crowdsecs: Vec<Arc<crate::middleware::crowdsec::CompiledCrowdSec>>,
-    pub badger: Option<Arc<crate::middleware::badger::CompiledBadger>>,
+    pub badgers: Vec<Arc<crate::middleware::badger::CompiledBadger>>,
     pub pass_tls_client_cert: bool,
     pub require_client_cert: bool,
     pub redirect_regexes: Vec<CompiledRedirectRegex>,
@@ -2378,12 +2460,13 @@ impl CompiledEndpoint {
         }
         if !self.set_response_headers.is_empty() {
             for (k, v) in &self.set_response_headers {
-                headers.insert(k.clone(), v.clone());
+                headers.remove(k);
+                let _ = headers.try_insert(k.clone(), v.clone());
             }
         }
         if !self.response_headers.is_empty() {
             for (k, v) in &self.response_headers {
-                headers.append(k.clone(), v.clone());
+                let _ = headers.try_append(k.clone(), v.clone());
             }
         }
     }
@@ -3153,7 +3236,8 @@ impl CompiledEndpoint {
         }
         hosts.sort();
         hosts.dedup();
-        let has_variable_host = hosts.len() > 1 || hosts.iter().any(|h| h.starts_with("*."));
+        let has_variable_host =
+            hosts.is_empty() || hosts.len() > 1 || hosts.iter().any(|h| h.starts_with("*."));
 
         let mut match_headers: Vec<CompiledHeaderMatch> =
             Vec::with_capacity(cfg.match_headers.len());
@@ -3668,6 +3752,7 @@ pub struct CompiledGateway {
     pub logging: LoggingConfig,
     pub startup_tls_enabled: bool,
     pub active_mtls_required: bool,
+    pub listener_mtls_policy_hash: u64,
     /// Precomputed `Alt-Svc` header value (e.g. `h3=":443"; ma=2592000`) when HTTP/3 is enabled.
     pub alt_svc_header: Option<HeaderValue>,
     pub metrics_latency_buckets: Vec<f64>,
@@ -3881,6 +3966,9 @@ impl CompiledGateway {
                     .as_ref()
                     .and_then(|t| t.client_auth.as_ref())
                     .is_some_and(|ca| ca.mode == crate::config::ClientAuthMode::Required),
+                listener_mtls_policy_hash: crate::tls::compute_listener_mtls_policy_hash(
+                    cfg.server.tls.as_ref().and_then(|t| t.client_auth.as_ref()),
+                ),
                 alt_svc_header,
                 metrics_latency_buckets: cfg.metrics.latency_buckets.clone(),
                 tracing_enabled: cfg.tracing.enabled,

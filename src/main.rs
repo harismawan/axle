@@ -115,6 +115,7 @@ Options:
   --kubeconfig <PATH>                   Path to kubeconfig (default: $KUBECONFIG, in-cluster, or ~/.kube/config)
   --publish-address <IP_OR_HOST>        External address written to Ingress/Gateway status
   --no-leader-election                  Disable coordination.k8s.io/v1 Lease leader election
+  --allow-loopback-endpoints            Allow loopback EndpointSlice/ClusterIP targets (local dev/bench only)
   --lease-namespace <NS>                Namespace for leader election Lease [default: $POD_NAMESPACE or default]
   --lease-name <NAME>                   Name for leader election Lease [default: axle-controller-leader]
   --log-level <LEVEL>                   Log level (trace|debug|info|warn|error) [default: info]
@@ -136,7 +137,7 @@ enum Commands {
 }
 
 #[cfg(feature = "pangolin")]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 struct PangolinCliArgs {
     endpoint: String,
     poll_interval: std::time::Duration,
@@ -181,6 +182,42 @@ struct PangolinCliArgs {
     log_format: String,
 }
 
+#[cfg(feature = "pangolin")]
+impl std::fmt::Debug for PangolinCliArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PangolinCliArgs")
+            .field(
+                "endpoint",
+                &axle::config::redact_url_userinfo(&self.endpoint),
+            )
+            .field("poll_interval", &self.poll_interval)
+            .field(
+                "config_token",
+                &self.config_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "api_base_url",
+                &self
+                    .api_base_url
+                    .as_deref()
+                    .map(axle::config::redact_url_userinfo),
+            )
+            .field("dynamic_config", &self.dynamic_config)
+            .field("listen", &self.listen)
+            .field("http_listen", &self.http_listen)
+            .field("no_tls", &self.no_tls)
+            .field("http3", &self.http3)
+            .field("admin_listen", &self.admin_listen)
+            .field(
+                "acme_cf_api_token",
+                &self.acme_cf_api_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("insecure_skip_verify", &self.insecure_skip_verify)
+            .field("allow_raw_resources", &self.allow_raw_resources)
+            .finish()
+    }
+}
+
 #[cfg(feature = "k8s")]
 #[derive(Debug, PartialEq, Eq)]
 struct KubeCliArgs {
@@ -207,6 +244,7 @@ struct KubeCliArgs {
     kubeconfig: Option<PathBuf>,
     publish_address: Option<String>,
     leader_election: bool,
+    allow_loopback_endpoints: bool,
     lease_namespace: Option<String>,
     lease_name: Option<String>,
     log_level: String,
@@ -332,6 +370,7 @@ fn parse_kube_flags(mut args: impl Iterator<Item = OsString>) -> Result<KubeCliA
     let mut kubeconfig = None;
     let mut publish_address = None;
     let mut leader_election = true;
+    let mut allow_loopback_endpoints = false;
     let mut lease_namespace = None;
     let mut lease_name = None;
     let mut log_level = "info".to_string();
@@ -361,6 +400,10 @@ fn parse_kube_flags(mut args: impl Iterator<Item = OsString>) -> Result<KubeCliA
         }
         if arg == "--no-leader-election" {
             leader_election = false;
+            continue;
+        }
+        if arg == "--allow-loopback-endpoints" {
+            allow_loopback_endpoints = true;
             continue;
         }
         if arg == "--kubeconfig" {
@@ -624,6 +667,7 @@ fn parse_kube_flags(mut args: impl Iterator<Item = OsString>) -> Result<KubeCliA
         kubeconfig,
         publish_address,
         leader_election,
+        allow_loopback_endpoints,
         lease_namespace,
         lease_name,
         log_level,
@@ -1238,6 +1282,7 @@ async fn main() -> ExitCode {
                 publish_address: cli.publish_address,
                 tls_enabled: cli.tls,
                 leader_election: cli.leader_election,
+                allow_loopback_endpoints: cli.allow_loopback_endpoints,
                 ..Default::default()
             };
             if let Some(ns) = cli.lease_namespace {
@@ -1394,8 +1439,13 @@ async fn main() -> ExitCode {
                 },
             };
 
+            if ctrl_cfg.insecure_skip_verify {
+                tracing::warn!(
+                    "Pangolin upstream HTTPS certificate verification is DISABLED (insecure_skip_verify=true); pass --verify-upstream-tls in production"
+                );
+            }
             info!(
-                endpoint = %ctrl_cfg.endpoint,
+                endpoint = %axle::config::redact_url_userinfo(&ctrl_cfg.endpoint),
                 listen = %ctrl_cfg.server.listen,
                 http_listen = ?ctrl_cfg.server.http_listen,
                 tls = ctrl_cfg.tls_enabled,

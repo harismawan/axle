@@ -107,6 +107,7 @@ pub struct CompiledBadger {
     access_token_header: Option<HeaderName>,
     disable_forward_auth: bool,
     trust_ips: Vec<IpNet>,
+    cf_ips: Vec<IpNet>,
     custom_ip_header: Option<HeaderName>,
     real_ip_header: Option<HeaderName>,
     remote_user_id_header: HeaderName,
@@ -309,10 +310,11 @@ impl CompiledBadger {
         for cidr in &cfg.trust_ip {
             trust_ips.push(parse_ip_or_cidr(cidr)?);
         }
+        let mut cf_ips = Vec::new();
         if !cfg.disable_default_cf_ips {
             for cidr in DEFAULT_CF_IPS {
                 if let Ok(net) = cidr.parse::<IpNet>() {
-                    trust_ips.push(canonicalize_ip_net(net));
+                    cf_ips.push(canonicalize_ip_net(net));
                 }
             }
         }
@@ -332,6 +334,7 @@ impl CompiledBadger {
             access_token_header: parse_opt_header_name(cfg.access_token_header.as_deref())?,
             disable_forward_auth: cfg.disable_forward_auth,
             trust_ips,
+            cf_ips,
             custom_ip_header: parse_opt_header_name(cfg.custom_ip_header.as_deref())?,
             real_ip_header: parse_opt_header_name(cfg.real_ip_header.as_deref())?,
             remote_user_id_header: parse_header_name(
@@ -371,6 +374,12 @@ impl CompiledBadger {
     fn is_trusted_ip(&self, ip: IpAddr) -> bool {
         let canon = ip.to_canonical();
         self.trust_ips.iter().any(|net| net.contains(&canon))
+            || self.cf_ips.iter().any(|net| net.contains(&canon))
+    }
+
+    fn is_cloudflare_ip(&self, ip: IpAddr) -> bool {
+        let canon = ip.to_canonical();
+        self.cf_ips.iter().any(|net| net.contains(&canon))
     }
 
     /// Extract the real client IP from a single-IP (`CF-Connecting-IP`) or multi-hop
@@ -400,21 +409,24 @@ impl CompiledBadger {
         last_valid.map(|ip| ip.to_string())
     }
 
-    fn resolve_real_ip(&self, peer_ip: IpAddr, headers: &HeaderMap) -> (String, bool) {
+    fn resolve_real_ip(&self, peer_ip: IpAddr, headers: &HeaderMap) -> (String, bool, bool) {
         let canon_peer = peer_ip.to_canonical();
-        let is_trusted = self.is_trusted_ip(canon_peer);
+        let is_cf = self.is_cloudflare_ip(canon_peer);
+        let is_trusted = is_cf || self.trust_ips.iter().any(|net| net.contains(&canon_peer));
         if is_trusted {
             if let Some(custom_hdr) = &self.custom_ip_header {
                 if let Some(val) = self.extract_real_ip_from_header(headers, custom_hdr) {
-                    return (val, true);
+                    return (val, true, is_cf);
                 }
             }
-            const CF_CONNECTING_IP: HeaderName = HeaderName::from_static("cf-connecting-ip");
-            if let Some(cf_ip) = self.extract_real_ip_from_header(headers, &CF_CONNECTING_IP) {
-                return (cf_ip, true);
+            if is_cf {
+                const CF_CONNECTING_IP: HeaderName = HeaderName::from_static("cf-connecting-ip");
+                if let Some(cf_ip) = self.extract_real_ip_from_header(headers, &CF_CONNECTING_IP) {
+                    return (cf_ip, true, true);
+                }
             }
         }
-        (canon_peer.to_string(), is_trusted)
+        (canon_peer.to_string(), is_trusted, is_cf)
     }
 
     /// Apply IP & scheme headers and return the effective external scheme (`"http"` or `"https"`).
@@ -423,6 +435,7 @@ impl CompiledBadger {
         headers: &HeaderMap,
         real_ip: &str,
         is_trusted: bool,
+        is_cf: bool,
         is_tls: bool,
         mutation: &mut BadgerMutation,
     ) -> &'static str {
@@ -430,21 +443,32 @@ impl CompiledBadger {
 
         if let Ok(ip_hv) = HeaderValue::from_str(real_ip) {
             if is_trusted {
-                let cf_scheme = headers
-                    .get_all("cf-visitor")
-                    .iter()
-                    .next_back()
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|raw| serde_json::from_str::<CfVisitor>(raw).ok())
-                    .and_then(|parsed| {
-                        if parsed.scheme.eq_ignore_ascii_case("https") {
-                            Some("https")
-                        } else if parsed.scheme.eq_ignore_ascii_case("http") {
-                            Some("http")
-                        } else {
-                            None
-                        }
-                    });
+                let cf_scheme = if is_cf {
+                    headers
+                        .get_all("cf-visitor")
+                        .iter()
+                        .next_back()
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|raw| serde_json::from_str::<CfVisitor>(raw).ok())
+                        .and_then(|parsed| {
+                            if parsed.scheme.eq_ignore_ascii_case("https") {
+                                Some("https")
+                            } else if parsed.scheme.eq_ignore_ascii_case("http") {
+                                Some("http")
+                            } else {
+                                None
+                            }
+                        })
+                } else {
+                    // Non-Cloudflare trusted proxy: strip spoofable CF-* headers.
+                    mutation
+                        .remove_request_headers
+                        .push(HeaderName::from_static("cf-visitor"));
+                    mutation
+                        .remove_request_headers
+                        .push(HeaderName::from_static("cf-connecting-ip"));
+                    None
+                };
                 let xfp_scheme = headers
                     .get_all("x-forwarded-proto")
                     .iter()
@@ -514,13 +538,19 @@ impl CompiledBadger {
         is_tls: bool,
         client: &UpstreamClient,
     ) -> BadgerOutcome {
-        let (real_ip, is_trusted) = self.resolve_real_ip(peer_ip, &parts.headers);
+        let (real_ip, is_trusted, is_cf) = self.resolve_real_ip(peer_ip, &parts.headers);
         let mut mutation = BadgerMutation {
             real_ip: real_ip.clone(),
             ..Default::default()
         };
-        let scheme =
-            self.apply_ip_headers(&parts.headers, &real_ip, is_trusted, is_tls, &mut mutation);
+        let scheme = self.apply_ip_headers(
+            &parts.headers,
+            &real_ip,
+            is_trusted,
+            is_cf,
+            is_tls,
+            &mut mutation,
+        );
 
         if self.disable_forward_auth {
             return BadgerOutcome::Forward(mutation);
@@ -558,7 +588,11 @@ impl CompiledBadger {
             let resp = match post_json(client, &self.exchange_url, json_bytes, self.timeout).await {
                 Ok(r) => r,
                 Err(e) => {
-                    warn!(error = %e, url = %self.exchange_url, "badger exchange-session HTTP call failed");
+                    warn!(
+                        error = %e,
+                        url = %crate::config::redact_url_userinfo(&self.exchange_url),
+                        "badger exchange-session HTTP call failed"
+                    );
                     return BadgerOutcome::Respond(plain_error(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "Internal Server Error",
@@ -604,7 +638,7 @@ impl CompiledBadger {
                         }
                     }
                     if let Some(extra) = parsed.data.response_headers {
-                        for (k, v) in extra {
+                        for (k, v) in extra.into_iter().take(MAX_BADGER_EXTRA_HEADERS) {
                             if let (Ok(hn), Ok(hv)) = (
                                 HeaderName::from_bytes(k.as_bytes()),
                                 HeaderValue::from_str(&v),
@@ -628,12 +662,43 @@ impl CompiledBadger {
         let cookies = extract_session_cookies(&parts.headers, &self.user_session_cookie_name);
         let original_request_url = build_full_url(scheme, host, path, raw_query);
 
-        // Build effective headers snapshot reflecting IP header sanitization computed above.
-        let mut req_headers_map = HashMap::with_capacity(parts.headers.len() + 4);
+        // Reject duplicate authentication headers fail-closed to prevent header smuggling between
+        // Pangolin verify-session and upstream backends.
+        let mut auth_check_headers: smallvec::SmallVec<[&HeaderName; 3]> =
+            smallvec::smallvec![&http::header::AUTHORIZATION];
+        if let Some(ref hn) = self.access_token_header {
+            auth_check_headers.push(hn);
+        }
+        if let Some(ref hn) = self.access_token_id_header {
+            auth_check_headers.push(hn);
+        }
+        for hn in auth_check_headers {
+            if parts.headers.get_all(hn).iter().count() > 1 {
+                return BadgerOutcome::Respond(plain_error(
+                    StatusCode::BAD_REQUEST,
+                    "Bad Request: duplicate authentication header",
+                ));
+            }
+        }
+
+        // Build effective headers snapshot reflecting IP header sanitization computed above,
+        // combining duplicate headers per RFC 9110 §5.3 (`"; "` for Cookie, `", "` otherwise).
+        let mut req_headers_map: HashMap<String, String> =
+            HashMap::with_capacity(parts.headers.len() + 4);
         for (name, val) in &parts.headers {
             if let Ok(s) = val.to_str() {
+                let canon = canonical_http_header_name(name.as_str());
+                let sep = if name == http::header::COOKIE {
+                    "; "
+                } else {
+                    ", "
+                };
                 req_headers_map
-                    .entry(canonical_http_header_name(name.as_str()))
+                    .entry(canon)
+                    .and_modify(|existing| {
+                        existing.push_str(sep);
+                        existing.push_str(s);
+                    })
                     .or_insert_with(|| s.to_string());
             }
         }
@@ -679,7 +744,11 @@ impl CompiledBadger {
         let resp = match post_json(client, &self.verify_url, json_bytes, self.timeout).await {
             Ok(r) => r,
             Err(e) => {
-                warn!(error = %e, url = %self.verify_url, "badger verify-session HTTP call failed");
+                warn!(
+                    error = %e,
+                    url = %crate::config::redact_url_userinfo(&self.verify_url),
+                    "badger verify-session HTTP call failed"
+                );
                 return BadgerOutcome::Respond(plain_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "Internal Server Error",
@@ -733,8 +802,9 @@ impl CompiledBadger {
             .remove_request_headers
             .push(self.remote_virtual_api_key_id_header.clone());
 
+        const MAX_BADGER_EXTRA_HEADERS: usize = 128;
         if let Some(resp_hdrs) = parsed.data.response_headers {
-            for (k, v) in resp_hdrs {
+            for (k, v) in resp_hdrs.into_iter().take(MAX_BADGER_EXTRA_HEADERS) {
                 if let (Ok(hn), Ok(hv)) = (
                     HeaderName::from_bytes(k.as_bytes()),
                     HeaderValue::from_str(&v),
@@ -967,7 +1037,10 @@ fn attach_headers(
     headers: &[(HeaderName, HeaderValue)],
 ) -> Response<ProxyBody> {
     for (k, v) in headers {
-        resp.headers_mut().append(k.clone(), v.clone());
+        if resp.headers_mut().try_append(k.clone(), v.clone()).is_err() {
+            warn!("badger response header map reached MAX_SIZE; truncating extra headers");
+            break;
+        }
     }
     resp
 }
@@ -1268,11 +1341,12 @@ mod tests {
 
         // Trusted Cloudflare IP delivered as IPv4-mapped IPv6 (`::ffff:173.245.48.5`)
         let cf_peer_v6: IpAddr = "::ffff:173.245.48.5".parse().unwrap();
-        let (ip, trusted) = compiled.resolve_real_ip(cf_peer_v6, &hdrs);
+        let (ip, trusted, is_cf) = compiled.resolve_real_ip(cf_peer_v6, &hdrs);
         assert!(trusted);
+        assert!(is_cf);
         assert_eq!(ip, "198.51.100.77");
         let mut m = BadgerMutation::default();
-        let scheme = compiled.apply_ip_headers(&hdrs, &ip, trusted, false, &mut m);
+        let scheme = compiled.apply_ip_headers(&hdrs, &ip, trusted, is_cf, false, &mut m);
         assert_eq!(scheme, "https");
         assert!(m
             .set_request_headers
@@ -1285,11 +1359,12 @@ mod tests {
 
         // Untrusted peer -> ignores & strips CF-* AND custom_ip_header, overwrites XFF/XFP
         let untrusted_peer: IpAddr = "198.51.100.9".parse().unwrap();
-        let (ip2, trusted2) = compiled.resolve_real_ip(untrusted_peer, &hdrs);
+        let (ip2, trusted2, is_cf2) = compiled.resolve_real_ip(untrusted_peer, &hdrs);
         assert!(!trusted2);
+        assert!(!is_cf2);
         assert_eq!(ip2, "198.51.100.9");
         let mut m2 = BadgerMutation::default();
-        let scheme2 = compiled.apply_ip_headers(&hdrs, &ip2, trusted2, false, &mut m2);
+        let scheme2 = compiled.apply_ip_headers(&hdrs, &ip2, trusted2, is_cf2, false, &mut m2);
         assert_eq!(scheme2, "http");
         assert!(m2
             .remove_request_headers

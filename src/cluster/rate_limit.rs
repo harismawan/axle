@@ -165,7 +165,12 @@ impl ClusterRateLimiter {
     }
 
     #[inline]
-    fn decision_from_reply(&self, reply: GcraReply) -> RateLimitDecision {
+    fn decision_from_reply(
+        &self,
+        reply: GcraReply,
+        interval: Duration,
+        tolerance: Duration,
+    ) -> RateLimitDecision {
         if reply.allowed {
             RateLimitDecision {
                 allowed: true,
@@ -175,8 +180,8 @@ impl ClusterRateLimiter {
         } else {
             let wait = reply
                 .debt
-                .saturating_add(self.interval)
-                .saturating_sub(self.tolerance);
+                .saturating_add(interval)
+                .saturating_sub(tolerance);
             let retry_after_ms = wait.as_nanos().div_ceil(1_000_000).max(1) as u64;
             RateLimitDecision {
                 allowed: false,
@@ -282,14 +287,12 @@ impl ClusterRateLimiter {
     async fn check_exact_key(
         &self,
         key: &str,
+        interval: Duration,
+        tolerance: Duration,
         fallback: impl FnOnce() -> RateLimitDecision,
     ) -> RateLimitDecision {
-        match self
-            .store
-            .gcra(key, self.interval, self.tolerance, 1, false)
-            .await
-        {
-            Ok(reply) => self.decision_from_reply(reply),
+        match self.store.gcra(key, interval, tolerance, 1, false).await {
+            Ok(reply) => self.decision_from_reply(reply, interval, tolerance),
             Err(_) => {
                 self.metrics.inc_cluster_fallback("rate_limit");
                 fallback()
@@ -308,20 +311,38 @@ impl ClusterRateLimiter {
             return self.local.check_pre_auth(client_ip, headers);
         }
         let dyn_key;
-        let key: &str = match self.strategy {
-            RateLimitStrategy::Global => &self.global_key,
+        let (key, interval, tolerance): (&str, Duration, Duration) = match self.strategy {
+            RateLimitStrategy::Global => (&self.global_key, self.interval, self.tolerance),
             RateLimitStrategy::Ip => {
-                dyn_key = self.key_for_ip(client_ip);
-                &dyn_key
+                if self.local.admit_exact_ip(client_ip) {
+                    dyn_key = self.key_for_ip(client_ip);
+                    (&dyn_key, self.interval, self.tolerance)
+                } else {
+                    (
+                        &self.overflow_key,
+                        self.overflow_interval,
+                        self.overflow_tolerance,
+                    )
+                }
             }
             RateLimitStrategy::Header | RateLimitStrategy::ApiKey | RateLimitStrategy::JwtClaim => {
                 let id_key = self.local.pre_auth_identity_key(client_ip, headers);
-                dyn_key = self.key_for_identity(id_key);
-                &dyn_key
+                if self.local.admit_exact_identity(id_key) {
+                    dyn_key = self.key_for_identity(id_key);
+                    (&dyn_key, self.interval, self.tolerance)
+                } else {
+                    (
+                        &self.overflow_key,
+                        self.overflow_interval,
+                        self.overflow_tolerance,
+                    )
+                }
             }
         };
-        self.check_exact_key(key, || self.local.check_pre_auth(client_ip, headers))
-            .await
+        self.check_exact_key(key, interval, tolerance, || {
+            self.local.check_pre_auth(client_ip, headers)
+        })
+        .await
     }
 
     /// Execute exact-mode Redis GCRA check for a resolved `IdentityBucketKey` (`api_key`, `jwt_claim`, or IP).
@@ -331,15 +352,25 @@ impl ClusterRateLimiter {
             return self.local.check_with_identity(id_key);
         }
         let dyn_key;
-        let key: &str = match self.strategy {
-            RateLimitStrategy::Global => &self.global_key,
+        let (key, interval, tolerance): (&str, Duration, Duration) = match self.strategy {
+            RateLimitStrategy::Global => (&self.global_key, self.interval, self.tolerance),
             _ => {
-                dyn_key = self.key_for_identity(id_key);
-                &dyn_key
+                if self.local.admit_exact_identity(id_key) {
+                    dyn_key = self.key_for_identity(id_key);
+                    (&dyn_key, self.interval, self.tolerance)
+                } else {
+                    (
+                        &self.overflow_key,
+                        self.overflow_interval,
+                        self.overflow_tolerance,
+                    )
+                }
             }
         };
-        self.check_exact_key(key, || self.local.check_with_identity(id_key))
-            .await
+        self.check_exact_key(key, interval, tolerance, || {
+            self.local.check_with_identity(id_key)
+        })
+        .await
     }
 }
 

@@ -10,19 +10,56 @@ spec:
       app.kubernetes.io/name: axle
   policyTypes:
     - Ingress
+    - Egress
   ingress:
-    # Allow public API gateway traffic from any pod in-cluster (e.g., Ingress controller / services)
+    # Restrict public gateway ingress to trusted ingress controller pods (avoid allowing every
+    # pod in-cluster when `trusted_proxies` trusts a broad CIDR like 10.0.0.0/8).
+    # Adjust the namespaceSelector / podSelector labels to match your ingress controller.
     - from:
-        - namespaceSelector: {}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ingress-nginx
       ports:
         - protocol: TCP
           port: 8080
-    # Allow /__metrics and /__health access on the admin port only from the monitoring namespace.
-    # Adjust the namespaceSelector label to match your cluster's monitoring namespace.
+    # Allow /__metrics and /__health access on the admin port only from Prometheus pods in monitoring.
     - from:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
       ports:
         - protocol: TCP
           port: 9090
+  egress:
+    # Allow DNS resolution via kube-dns / CoreDNS (including non-root CoreDNS targetPort 5353)
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+        - protocol: UDP
+          port: 5353
+        - protocol: TCP
+          port: 5353
+    # Allow egress only to explicitly labeled upstream backends / Redis / OTLP across namespaces
+    # (blocks unlabeled pods, cloud IMDS 169.254.169.254, and Kubernetes API server from a
+    # compromised gateway pod). Add an external HTTPS ipBlock (excluding 169.254.0.0/16 & fe80::/10)
+    # if JWKS, OAuth2 introspection, or OTLP endpoints live outside the cluster.
+    - to:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              axle.io/upstream: "true"

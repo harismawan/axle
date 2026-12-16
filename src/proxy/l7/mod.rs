@@ -187,6 +187,24 @@ pub fn is_response_cacheable(headers: &HeaderMap) -> bool {
     true
 }
 
+/// Normalize HTTP method names per OpenTelemetry HTTP semantic conventions so attacker-supplied
+/// custom HTTP methods cannot cause unbounded span-name cardinality.
+#[inline]
+pub(crate) fn otel_normalized_method(method: &Method) -> &'static str {
+    match *method {
+        Method::GET => "GET",
+        Method::HEAD => "HEAD",
+        Method::POST => "POST",
+        Method::PUT => "PUT",
+        Method::DELETE => "DELETE",
+        Method::CONNECT => "CONNECT",
+        Method::OPTIONS => "OPTIONS",
+        Method::TRACE => "TRACE",
+        Method::PATCH => "PATCH",
+        _ => "_OTHER",
+    }
+}
+
 /// Returns `true` if `name` is excluded from cache keys (and therefore unsafe to `Vary` on).
 #[inline]
 fn is_excluded_from_cache_key(
@@ -330,7 +348,7 @@ impl GatewayState {
     /// (used by `axle check` dry-run validation).
     pub fn from_config_for_check(cfg: &GatewayConfig) -> Result<Self, ConfigError> {
         let metrics = Arc::new(Metrics::with_latency_buckets(&cfg.metrics.latency_buckets));
-        Self::build_state(cfg, metrics, None, false, false)
+        Self::build_state(cfg, metrics, None, false, None)
     }
 
     /// Build a fresh `GatewayState` preserving an existing `Metrics` registry.
@@ -338,7 +356,7 @@ impl GatewayState {
         cfg: &GatewayConfig,
         metrics: Arc<Metrics>,
     ) -> Result<Self, ConfigError> {
-        Self::build_state(cfg, metrics, None, true, false)
+        Self::build_state(cfg, metrics, None, true, None)
     }
 
     /// Build a reloaded `GatewayState` carrying over unchanged stateful components
@@ -348,22 +366,22 @@ impl GatewayState {
         cfg: &GatewayConfig,
         prev: &GatewayState,
     ) -> Result<Self, ConfigError> {
-        Self::from_config_reloading_with_tls_status(cfg, prev, false)
+        Self::from_config_reloading_with_tls_status(cfg, prev, None)
     }
 
-    /// Build a reloaded `GatewayState`, indicating whether the live listener's `TlsAcceptor`
-    /// was actually rotated alongside this reload (`tls_reloaded`).
+    /// Build a reloaded `GatewayState`, passing `Some(policy_hash)` when the live listener's
+    /// `TlsAcceptor` was actually rotated alongside this reload (`None` if unchanged).
     pub(crate) fn from_config_reloading_with_tls_status(
         cfg: &GatewayConfig,
         prev: &GatewayState,
-        tls_reloaded: bool,
+        reloaded_tls_mtls_hash: Option<u64>,
     ) -> Result<Self, ConfigError> {
         Self::build_state(
             cfg,
             Arc::clone(&prev.metrics),
             Some(prev),
             true,
-            tls_reloaded,
+            reloaded_tls_mtls_hash,
         )
     }
 
@@ -372,7 +390,7 @@ impl GatewayState {
         metrics: Arc<Metrics>,
         prev: Option<&GatewayState>,
         spawn_bg: bool,
-        tls_reloaded: bool,
+        reloaded_tls_mtls_hash: Option<u64>,
     ) -> Result<Self, ConfigError> {
         let active_cluster_cfg = cfg.cluster.as_ref().filter(|c| c.active());
         let (cluster, cluster_reset, is_new_cluster) = if spawn_bg {
@@ -410,10 +428,16 @@ impl GatewayState {
                 // Listener started in plain-HTTP mode; adding `server.tls` / `https_redirect`
                 // on SIGHUP requires a restart and must never blackhole plain-HTTP traffic.
                 compiled.active_mtls_required = false;
+                compiled.listener_mtls_policy_hash = 0;
                 compiled.https_redirect = None;
-            } else if !tls_reloaded {
-                // Live TLS acceptor was not swapped: keep enforcing the active listener's mTLS mode.
+            } else if let Some(hash) = reloaded_tls_mtls_hash {
+                // Use the exact mTLS policy hash computed from the CA/CRL bytes parsed by the
+                // rotated `TlsAcceptor` (eliminates duplicate-read races).
+                compiled.listener_mtls_policy_hash = hash;
+            } else {
+                // Live TLS acceptor was not swapped: keep enforcing the active listener's mTLS mode & policy.
                 compiled.active_mtls_required = p.config.active_mtls_required;
+                compiled.listener_mtls_policy_hash = p.config.listener_mtls_policy_hash;
             }
             compiled.server.preserve_restart_required(&p.config.server);
             compiled.alt_svc_header = p.config.alt_svc_header.clone();
@@ -622,7 +646,7 @@ impl GatewayState {
             Some(p) => Arc::clone(&p.metrics),
             None => Arc::new(Metrics::with_latency_buckets(&cfg.metrics.latency_buckets)),
         };
-        let mut state = Self::build_state(cfg, metrics, prev, true, false)?;
+        let mut state = Self::build_state(cfg, metrics, prev, true, None)?;
         // Drop the temporary radix-tree router built inside `build_state` first so each
         // `Arc<CompiledEndpoint>` has strong_count == 1 and `attach_pangolin_extras` mutates in-place.
         state.router = Router::build_traefik(Vec::new());
@@ -924,7 +948,8 @@ fn append_operational_metrics(state: &GatewayState, out: &mut String) {
                         host_header_written = true;
                     }
                     for (host, healthy) in snap {
-                        let h_label = escape_prom_label(&host);
+                        let redacted_host = crate::config::redact_url_userinfo(&host);
+                        let h_label = escape_prom_label(&redacted_host);
                         let val = if healthy { 1 } else { 0 };
                         let _ = writeln!(
                             out,
@@ -1066,6 +1091,36 @@ pub async fn handle_request_with_conn_ctx(
     ws_tracker: Option<&WsTunnelTracker>,
     check_ws_upgrade: bool,
 ) -> Result<Response<ProxyBody>, std::convert::Infallible> {
+    handle_request_with_conn_ctx_and_policy(
+        state,
+        req,
+        peer_addr,
+        peer_ip_header,
+        is_tls,
+        state.config.listener_mtls_policy_hash,
+        client_cert,
+        serve_ops,
+        allow_l7_proxy_trust,
+        ws_tracker,
+        check_ws_upgrade,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_request_with_conn_ctx_and_policy(
+    state: &GatewayState,
+    req: Request<Incoming>,
+    peer_addr: SocketAddr,
+    peer_ip_header: &HeaderValue,
+    is_tls: bool,
+    handshake_listener_mtls_policy: u64,
+    client_cert: Option<&ClientCertIdentity>,
+    serve_ops: bool,
+    allow_l7_proxy_trust: bool,
+    ws_tracker: Option<&WsTunnelTracker>,
+    check_ws_upgrade: bool,
+) -> Result<Response<ProxyBody>, std::convert::Infallible> {
     handle_request_impl(
         state,
         req,
@@ -1076,6 +1131,7 @@ pub async fn handle_request_with_conn_ctx(
         None,
         #[cfg(feature = "pangolin")]
         crate::tls::DEFAULT_MTLS_POLICY_HASH,
+        handshake_listener_mtls_policy,
         client_cert,
         serve_ops,
         allow_l7_proxy_trust,
@@ -1098,6 +1154,7 @@ pub async fn handle_request_with_tls_sni(
     is_tls: bool,
     negotiated_sni: Option<&str>,
     handshake_mtls_policy: u64,
+    handshake_listener_mtls_policy: u64,
     client_cert: Option<&ClientCertIdentity>,
     serve_ops: bool,
     allow_l7_proxy_trust: bool,
@@ -1112,6 +1169,7 @@ pub async fn handle_request_with_tls_sni(
         is_tls,
         negotiated_sni,
         handshake_mtls_policy,
+        handshake_listener_mtls_policy,
         client_cert,
         serve_ops,
         allow_l7_proxy_trust,
@@ -1165,6 +1223,8 @@ pub async fn handle_h3_request(
     peer_addr: SocketAddr,
     peer_ip_header: &HeaderValue,
     #[cfg(feature = "pangolin")] negotiated_sni: Option<&str>,
+    #[cfg(feature = "pangolin")] handshake_mtls_policy: u64,
+    handshake_listener_mtls_policy: u64,
     client_cert: Option<&ClientCertIdentity>,
     serve_ops: bool,
 ) -> Result<Response<ProxyBody>, std::convert::Infallible> {
@@ -1179,7 +1239,8 @@ pub async fn handle_h3_request(
         #[cfg(feature = "pangolin")]
         negotiated_sni,
         #[cfg(feature = "pangolin")]
-        crate::tls::DEFAULT_MTLS_POLICY_HASH,
+        handshake_mtls_policy,
+        handshake_listener_mtls_policy,
         client_cert,
         serve_ops,
         true,
@@ -1199,6 +1260,7 @@ async fn handle_request_impl(
     is_tls: bool,
     #[cfg(feature = "pangolin")] negotiated_sni: Option<&str>,
     #[cfg(feature = "pangolin")] handshake_mtls_policy: u64,
+    handshake_listener_mtls_policy: u64,
     client_cert: Option<&ClientCertIdentity>,
     serve_ops: bool,
     allow_l7_proxy_trust: bool,
@@ -1238,6 +1300,7 @@ async fn handle_request_impl(
         negotiated_sni,
         #[cfg(feature = "pangolin")]
         handshake_mtls_policy,
+        handshake_listener_mtls_policy,
         client_cert,
         serve_ops,
         allow_l7_proxy_trust,
@@ -1259,6 +1322,7 @@ async fn handle_request_parts(
     is_h3: bool,
     #[cfg(feature = "pangolin")] negotiated_sni: Option<&str>,
     #[cfg(feature = "pangolin")] handshake_mtls_policy: u64,
+    handshake_listener_mtls_policy: u64,
     client_cert: Option<&ClientCertIdentity>,
     serve_ops: bool,
     allow_l7_proxy_trust: bool,
@@ -1359,13 +1423,28 @@ async fn handle_request_parts(
         ));
     }
 
-    // Serve active ACME HTTP-01 challenge responses on plain HTTP before HTTPS redirects or routing.
+    // Always validate Host / :authority upfront (RFC 9112 §3.2 / RFC 9113 §8.3.1) BEFORE serving
+    // ACME HTTP-01 challenges or redirects, so malformed/duplicate hosts always return 400.
+    let validated_host = match extract_validated_request_host(&parts) {
+        Ok(h) => h,
+        Err(msg) => {
+            return Ok(finish_early(error_json(StatusCode::BAD_REQUEST, msg), None));
+        }
+    };
+
+    // Serve active ACME HTTP-01 challenge responses on plain HTTP before HTTPS redirects or routing,
+    // bound to the validated request Host and strict RFC 8555 token syntax.
     #[cfg(feature = "pangolin")]
     if !is_tls && (parts.method == Method::GET || parts.method == Method::HEAD) {
         if let Some(store) = &state.acme_challenges {
             if let Some(token) = path.strip_prefix("/.well-known/acme-challenge/") {
-                if !token.is_empty() && !token.contains('/') && !token.contains("..") {
-                    if let Some(key_auth) = store.get(token) {
+                if crate::acme::challenge::is_valid_acme_token_syntax(token) {
+                    let key_auth_opt = validated_host.and_then(|raw_host| {
+                        crate::router::with_normalized_host(raw_host, |norm| {
+                            store.get_for_domain(norm, token)
+                        })
+                    });
+                    if let Some(key_auth) = key_auth_opt {
                         let content_len = key_auth.len();
                         let body = if parts.method == Method::HEAD {
                             Bytes::new()
@@ -1375,6 +1454,10 @@ async fn handle_request_parts(
                         let resp = Response::builder()
                             .status(StatusCode::OK)
                             .header(CONTENT_TYPE, HeaderValue::from_static("text/plain"))
+                            .header(
+                                "x-content-type-options",
+                                HeaderValue::from_static("nosniff"),
+                            )
                             .header(CONTENT_LENGTH, HeaderValue::from(content_len))
                             .body(full_body(body))
                             .unwrap();
@@ -1387,14 +1470,21 @@ async fn handle_request_parts(
 
     let https_redirect = https_redirect_cfg.filter(|hr| hr.should_redirect(path));
 
-    // Always validate Host / :authority upfront (RFC 9112 §3.2 / RFC 9113 §8.3.1) so duplicate,
-    // mismatched, or malformed hosts return 400 Bad Request even on non-host-scoped routes.
-    let validated_host = match extract_validated_request_host(&parts) {
-        Ok(h) => h,
-        Err(msg) => {
-            return Ok(finish_early(error_json(StatusCode::BAD_REQUEST, msg), None));
+    // Enforce standalone listener mTLS policy consistency across live SIGHUP rotations (CRL
+    // revocations, CA rotations, or `optional` -> `required` upgrades): force persistent
+    // HTTP/1.1, HTTP/2, and HTTP/3 sessions to re-handshake with `421 Misdirected Request`.
+    if is_tls && state.config.listener_mtls_policy_hash != handshake_listener_mtls_policy {
+        state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+        let mut resp = error_json(
+            StatusCode::MISDIRECTED_REQUEST,
+            "TLS client certificate policy changed; please reconnect",
+        );
+        if parts.version <= http::Version::HTTP_11 {
+            resp.headers_mut()
+                .insert(http::header::CONNECTION, HeaderValue::from_static("close"));
         }
-    };
+        return Ok(finish_early(resp, None));
+    }
 
     // Enforce per-host mTLS SNI/Host binding and live CA policy match: reject TLS connection
     // coalescing, domain fronting, or stale keep-alive connections across live CA rotations (RFC 9110 §15.5.22).
@@ -1407,13 +1497,15 @@ async fn handle_request_parts(
                         || ph.policy_hash_for_host(validated_host) != handshake_mtls_policy)
                 {
                     state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
-                    return Ok(finish_early(
-                        error_json(
-                            StatusCode::MISDIRECTED_REQUEST,
-                            "TLS SNI or mTLS policy does not match Host header",
-                        ),
-                        None,
-                    ));
+                    let mut resp = error_json(
+                        StatusCode::MISDIRECTED_REQUEST,
+                        "TLS SNI or mTLS policy does not match Host header",
+                    );
+                    if parts.version <= http::Version::HTTP_11 {
+                        resp.headers_mut()
+                            .insert(http::header::CONNECTION, HeaderValue::from_static("close"));
+                    }
+                    return Ok(finish_early(resp, None));
                 }
             }
         }
@@ -1595,7 +1687,12 @@ async fn handle_request_parts(
             &parts.headers,
             state.config.trust_incoming_trace,
         );
-        let rid = request_id_val.to_str().unwrap_or("-");
+        let rid_raw = request_id_val.to_str().unwrap_or("-");
+        let rid = if rid_raw.len() <= 128 && rid_raw.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+            rid_raw
+        } else {
+            "-"
+        };
         let client_ip_str = client_ip.to_string();
         let server_addr_owned: Option<String> = validated_host.and_then(|raw| {
             crate::router::with_normalized_host(raw, |h| Some(h.to_string()))
@@ -1623,16 +1720,17 @@ async fn handle_request_parts(
                     None
                 }
             });
+        let safe_method = otel_normalized_method(&parts.method);
         let span_name = match route_template {
-            Some(route) => format!("{} {route}", parts.method),
-            None => parts.method.to_string(),
+            Some(route) => format!("{safe_method} {route}"),
+            None => safe_method.to_string(),
         };
         let server_span = match route_template {
             Some(route) => tracing::info_span!(
                 "http_request",
                 otel.name = span_name.as_str(),
                 otel.kind = "server",
-                http.request.method = %parts.method,
+                http.request.method = safe_method,
                 http.route = route,
                 server.address = server_addr,
                 http.response.status_code = tracing::field::Empty,
@@ -1643,7 +1741,7 @@ async fn handle_request_parts(
                 "http_request",
                 otel.name = span_name.as_str(),
                 otel.kind = "server",
-                http.request.method = %parts.method,
+                http.request.method = safe_method,
                 server.address = server_addr,
                 http.response.status_code = tracing::field::Empty,
                 client.address = %client_ip_str,
@@ -1697,19 +1795,20 @@ async fn handle_request_parts(
 
     // Attach correlation ID, Alt-Svc (when HTTP/3 is active on HTTPS TCP), & effective CORS headers
     if !resp.headers().contains_key(req_id_header) {
-        resp.headers_mut()
-            .insert(req_id_header.clone(), request_id_val.clone());
+        let _ = resp
+            .headers_mut()
+            .try_insert(req_id_header.clone(), request_id_val.clone());
     }
     if is_tls && !is_h3 {
-        // Suppress Alt-Svc for hosts using per-host mTLS until per-SNI QUIC verifiers are supported
-        // so clients stay on HTTP/2 TCP instead of hitting 421 Misdirected Request over H3.
+        // Suppress Alt-Svc only for hosts with a distinct per-host mTLS policy (different from
+        // the listener's default policy already enforced by QUIC) so clients stay on HTTP/2 TCP
+        // instead of hitting 421 Misdirected Request over H3.
         #[cfg(feature = "pangolin")]
         let host_has_per_host_mtls = state.per_host_tls.as_ref().is_some_and(|ph_holder| {
             let guard = ph_holder.load();
             guard.as_ref().as_ref().is_some_and(|ph| {
                 ph.has_mtls_hosts()
-                    && ph.policy_hash_for_host(validated_host)
-                        != crate::tls::DEFAULT_MTLS_POLICY_HASH
+                    && ph.policy_hash_for_host(validated_host) != ph.default_policy_hash()
             })
         });
         #[cfg(not(feature = "pangolin"))]
@@ -1722,7 +1821,7 @@ async fn handle_request_parts(
                 .as_ref()
                 .or(state.config.alt_svc_header.as_ref());
             if let Some(alt_svc) = effective_alt_svc {
-                resp.headers_mut().insert(ALT_SVC, alt_svc.clone());
+                let _ = resp.headers_mut().try_insert(ALT_SVC, alt_svc.clone());
             }
         }
     }
@@ -2080,6 +2179,7 @@ fn build_cache_key(
     filtered_query: Option<&str>,
     req_id_header: &HeaderName,
     is_trusted_proxy: bool,
+    is_tls: bool,
 ) -> String {
     let path = parts.uri.path();
     let mut key = String::with_capacity(path.len() + 64);
@@ -2089,6 +2189,10 @@ fn build_cache_key(
     if let Some(q) = filtered_query {
         key.push('?');
         key.push_str(q);
+    }
+    if endpoint.listener_protocol.is_none() {
+        key.push_str("\nproto:");
+        key.push_str(resolve_effective_scheme(parts, is_tls, is_trusted_proxy));
     }
 
     if let HeaderFilter::AllowList { sorted, .. } = &endpoint.input_headers {
@@ -2285,7 +2389,8 @@ fn finalize_buffered_response(
 ) -> Response<ProxyBody> {
     let resp_body = if is_head {
         if !out_bytes.is_empty() || !headers.contains_key(CONTENT_LENGTH) {
-            headers.insert(CONTENT_LENGTH, HeaderValue::from(out_bytes.len()));
+            headers.remove(CONTENT_LENGTH);
+            let _ = headers.try_insert(CONTENT_LENGTH, HeaderValue::from(out_bytes.len()));
         }
         full_body(Bytes::new())
     } else {
@@ -2934,7 +3039,7 @@ async fn dispatch_request<'a>(
             hdrs.remove(&XF_TLS_CERT);
             hdrs.remove(&XF_TLS_CERT_INFO);
             if let Some(info_hv) = verified_cert_info {
-                hdrs.insert(XF_TLS_CERT_INFO, info_hv.clone());
+                let _ = hdrs.try_insert(XF_TLS_CERT_INFO, info_hv.clone());
                 propagated_headers.push((XF_TLS_CERT_INFO, info_hv.clone()));
             }
             pangolin_ov
@@ -2949,17 +3054,34 @@ async fn dispatch_request<'a>(
                 .headers = Some(hdrs);
         }
 
-        if let Some(badger) = &pg.badger {
+        for (badger_idx, badger) in pg.badgers.iter().enumerate() {
             let host_str = validated_host
                 .or_else(|| extract_request_host(parts))
                 .unwrap_or("");
             let custom_hdrs_ref = pangolin_ov.as_deref().and_then(|o| o.headers.as_ref());
+            let custom_query_ref = pangolin_ov.as_deref().and_then(|o| o.query.as_ref());
             // Keep `parts_copy` inside the boxed future so `http::request::Parts` never inflates
             // `dispatch_request`'s Future frame across `.await`.
             let outcome = Box::pin(async move {
-                if let Some(custom_hdrs) = custom_hdrs_ref {
+                if custom_hdrs_ref.is_some() || custom_query_ref.is_some() {
                     let mut parts_copy = parts.clone();
-                    parts_copy.headers = custom_hdrs.clone();
+                    if let Some(custom_hdrs) = custom_hdrs_ref {
+                        parts_copy.headers = custom_hdrs.clone();
+                    }
+                    if let Some(custom_q) = custom_query_ref {
+                        let p = parts_copy.uri.path();
+                        let pq = match custom_q.as_deref() {
+                            Some(q) if !q.is_empty() => format!("{p}?{q}"),
+                            _ => p.to_string(),
+                        };
+                        let mut uri_parts = parts_copy.uri.clone().into_parts();
+                        if let Ok(new_pq) = pq.parse::<http::uri::PathAndQuery>() {
+                            uri_parts.path_and_query = Some(new_pq);
+                            if let Ok(new_uri) = http::Uri::from_parts(uri_parts) {
+                                parts_copy.uri = new_uri;
+                            }
+                        }
+                    }
                     badger
                         .execute(&parts_copy, peer_ip, host_str, is_tls, &state.client)
                         .await
@@ -2977,11 +3099,18 @@ async fn dispatch_request<'a>(
                     return (resp, matched_ep);
                 }
                 crate::middleware::badger::BadgerOutcome::Forward(mut mut_data) => {
+                    let has_more_badgers = badger_idx + 1 < pg.badgers.len();
                     let needs_hdr_override = !mut_data.remove_request_headers.is_empty()
                         || mut_data
                             .set_request_headers
                             .iter()
-                            .any(|(k, _)| k == http::header::COOKIE);
+                            .any(|(k, _)| k == http::header::COOKIE)
+                        || (has_more_badgers && !mut_data.set_request_headers.is_empty());
+                    if !mut_data.remove_request_headers.is_empty() {
+                        propagated_headers.retain(|(k, _)| {
+                            !mut_data.remove_request_headers.iter().any(|rm| rm == k)
+                        });
+                    }
                     if needs_hdr_override
                         || mut_data.rewritten_query.is_some()
                         || !mut_data.append_response_headers.is_empty()
@@ -3000,8 +3129,11 @@ async fn dispatch_request<'a>(
                                 hdrs.remove(rm);
                             }
                             for (k, v) in &mut_data.set_request_headers {
-                                if k == http::header::COOKIE {
-                                    hdrs.insert(k.clone(), v.clone());
+                                if k == http::header::COOKIE || has_more_badgers {
+                                    // Remove before `try_insert` so capacity errors fail closed
+                                    // instead of leaving an unsanitized client header intact.
+                                    hdrs.remove(k);
+                                    let _ = hdrs.try_insert(k.clone(), v.clone());
                                 }
                             }
                         }
@@ -3013,6 +3145,7 @@ async fn dispatch_request<'a>(
                     }
                     for (k, v) in mut_data.set_request_headers {
                         if k != http::header::COOKIE {
+                            propagated_headers.retain(|(existing, _)| existing != &k);
                             propagated_headers.push((k, v));
                         }
                     }
@@ -3046,7 +3179,7 @@ async fn dispatch_request<'a>(
                             .unwrap();
                         if let Some(ov) = &pangolin_ov {
                             for (k, v) in &ov.resp_headers {
-                                resp.headers_mut().append(k.clone(), v.clone());
+                                let _ = resp.headers_mut().try_append(k.clone(), v.clone());
                             }
                         }
                         endpoint.apply_response_headers(resp.headers_mut());
@@ -3064,7 +3197,7 @@ async fn dispatch_request<'a>(
                 .unwrap();
             if let Some(ov) = &pangolin_ov {
                 for (k, v) in &ov.resp_headers {
-                    resp.headers_mut().append(k.clone(), v.clone());
+                    let _ = resp.headers_mut().try_append(k.clone(), v.clone());
                 }
             }
             endpoint.apply_response_headers(resp.headers_mut());
@@ -3132,6 +3265,7 @@ async fn dispatch_request<'a>(
             filtered_query.as_deref(),
             req_id_header,
             is_l7_trusted,
+            is_tls,
         ))
     } else {
         None
@@ -3291,8 +3425,7 @@ async fn dispatch_request<'a>(
     };
 
     // 8. Build gateway-controlled forwarding headers (client-supplied ones are always stripped)
-    let normalize_xf_host =
-        is_cacheable && !endpoint.has_preserve_host && !endpoint.hosts.is_empty();
+    let normalize_xf_host = is_cacheable && !endpoint.has_preserve_host;
     let forwarding_headers = build_forwarding_headers(
         parts,
         peer_ip,
@@ -3347,15 +3480,21 @@ async fn dispatch_request<'a>(
     let exec_result = tokio::time::timeout_at(outer_safety_deadline, async {
         match prepared_body {
             PreparedReqBody::Passthrough(req_body) => {
+                let Some(first_backend) = endpoint.backends.first() else {
+                    return Err(aggregate::BackendCallError {
+                        status: StatusCode::SERVICE_UNAVAILABLE,
+                        message: "no upstream backends configured".into(),
+                    });
+                };
                 let is_h1_ws_upstream = client_upgrade.is_some()
-                    && !endpoint.backends[0].http2_only
+                    && !first_backend.http2_only
                     && (ws_mode == WsUpgradeMode::Http2Connect
                         || (ws_mode == WsUpgradeMode::Http1
                             && is_websocket_upgrade(effective_req_headers)));
                 let upstream_client = if is_h1_ws_upstream {
-                    endpoint.backends[0].select_ws_client(&state.h1_client)
+                    first_backend.select_ws_client(&state.h1_client)
                 } else {
-                    endpoint.backends[0].select_client(&state.client, &state.h2_client)
+                    first_backend.select_client(&state.client, &state.h2_client)
                 };
                 let res = execute_passthrough(
                     upstream_client,
@@ -3427,9 +3566,13 @@ async fn dispatch_request<'a>(
                     state.config.tracing_enabled,
                 )
                 .await?;
-                let mut headers = HeaderMap::with_capacity(
-                    endpoint.response_headers.len() + endpoint.set_response_headers.len() + 3,
-                );
+                let cap = endpoint
+                    .response_headers
+                    .len()
+                    .saturating_add(endpoint.set_response_headers.len())
+                    .saturating_add(3)
+                    .min(1024);
+                let mut headers = HeaderMap::with_capacity(cap);
                 headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
                 Ok(ExecOutput::Buffered {
                     status: res.status,
@@ -3478,7 +3621,7 @@ async fn dispatch_request<'a>(
             #[cfg(feature = "pangolin")]
             if let Some(ov) = &pangolin_ov {
                 for (k, v) in &ov.resp_headers {
-                    headers.append(k.clone(), v.clone());
+                    let _ = headers.try_append(k.clone(), v.clone());
                 }
             }
             endpoint.apply_response_headers(&mut headers);
@@ -3502,7 +3645,7 @@ async fn dispatch_request<'a>(
             #[cfg(feature = "pangolin")]
             if let Some(ov) = &pangolin_ov {
                 for (k, v) in &ov.resp_headers {
-                    headers.append(k.clone(), v.clone());
+                    let _ = headers.try_append(k.clone(), v.clone());
                 }
             }
             endpoint.apply_response_headers(&mut headers);
@@ -3527,7 +3670,8 @@ async fn dispatch_request<'a>(
             }
 
             if is_cacheable {
-                headers.insert(
+                headers.remove("x-axle-cache");
+                let _ = headers.try_insert(
                     HeaderName::from_static("x-axle-cache"),
                     HeaderValue::from_static("MISS"),
                 );
@@ -3813,7 +3957,10 @@ fn spawn_swr_background_refresh(
         let refresh_fut = tokio::time::timeout_at(outer_deadline, async {
             match endpoint.output_encoding {
                 OutputEncoding::NoOp => {
-                    let upstream_client = endpoint.backends[0].select_client(&client, &h2_client);
+                    let upstream_client = endpoint
+                        .backends
+                        .first()?
+                        .select_client(&client, &h2_client);
                     let res = execute_passthrough(
                         upstream_client,
                         Some(&fast_pool),
@@ -3878,9 +4025,13 @@ fn spawn_swr_background_refresh(
                     )
                     .await
                     .ok()?;
-                    let mut headers = HeaderMap::with_capacity(
-                        endpoint.response_headers.len() + endpoint.set_response_headers.len() + 3,
-                    );
+                    let cap = endpoint
+                        .response_headers
+                        .len()
+                        .saturating_add(endpoint.set_response_headers.len())
+                        .saturating_add(3)
+                        .min(1024);
+                    let mut headers = HeaderMap::with_capacity(cap);
                     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
                     Some((res.status, headers, res.body, res.upstream_cacheable))
                 }
@@ -3934,7 +4085,8 @@ async fn build_cached_response(
     cache_status: &'static str,
 ) -> Response<ProxyBody> {
     let mut resp_headers = cached.headers.clone();
-    resp_headers.insert(
+    resp_headers.remove("x-axle-cache");
+    let _ = resp_headers.try_insert(
         HeaderName::from_static("x-axle-cache"),
         HeaderValue::from_static(cache_status),
     );
@@ -3944,8 +4096,11 @@ async fn build_cached_response(
             comp.prepare_compression(cached.body.len(), req_headers, &mut resp_headers)
         {
             if let Some(compressed) = cached.get_or_compress_async(comp, enc).await {
-                CompiledCompression::apply_compressed_headers(&mut resp_headers, enc);
-                compressed
+                if CompiledCompression::apply_compressed_headers(&mut resp_headers, enc) {
+                    compressed
+                } else {
+                    cached.body.clone()
+                }
             } else {
                 cached.body.clone()
             }
@@ -3968,7 +4123,8 @@ async fn build_l2_response(
     body: Bytes,
     cache_status: &'static str,
 ) -> Response<ProxyBody> {
-    resp_headers.insert(
+    resp_headers.remove("x-axle-cache");
+    let _ = resp_headers.try_insert(
         HeaderName::from_static("x-axle-cache"),
         HeaderValue::from_static(cache_status),
     );

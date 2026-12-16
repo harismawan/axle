@@ -48,11 +48,17 @@ struct UdpSession {
     last_activity_ms: Arc<AtomicU64>,
     reply_seen: Arc<AtomicBool>,
     _global_permit: OwnedSemaphorePermit,
+    /// Held only until the first upstream reply (`reply_seen = true`) is observed; caps total
+    /// unverified sessions across all ports so a spoofed flood on one port cannot starve others.
+    _unverified_permit: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for UdpSession {
     fn drop(&mut self) {
+        // Release the unverified permit synchronously BEFORE aborting the pump task so
+        // `try_acquire_owned()` immediately after `sessions.remove()` observes the freed slot.
+        let _ = self._unverified_permit.lock().take();
         self.task.abort();
     }
 }
@@ -90,6 +96,7 @@ async fn resolve_target_map(
 /// Spawn a single background DNS resolver cache shared across all `SO_REUSEPORT` workers of a UDP port.
 pub async fn spawn_udp_dns_resolver(
     targets: Arc<ArcSwap<UdpTargetSet>>,
+    target_gen: Arc<AtomicU64>,
     mut shutdown: watch::Receiver<bool>,
 ) -> (ResolvedUdpCache, tokio::task::JoinHandle<()>) {
     let empty_prev = HashMap::new();
@@ -115,7 +122,11 @@ pub async fn spawn_udp_dns_resolver(
                         || last_refresh.elapsed() >= UDP_DNS_REFRESH_INTERVAL
                     {
                         let fresh = resolve_target_map(&cur, &prev_snap).await;
+                        let changed = *prev_snap.as_ref() != fresh;
                         resolver_cache.store(Arc::new(fresh));
+                        if changed {
+                            target_gen.fetch_add(1, Ordering::Release);
+                        }
                         last_servers = cur;
                         last_refresh = Instant::now();
                     }
@@ -314,6 +325,7 @@ pub async fn run_udp_proxy_listener(
     targets: Arc<ArcSwap<UdpTargetSet>>,
     target_gen: Arc<AtomicU64>,
     global_session_sem: Arc<Semaphore>,
+    unverified_session_sem: Arc<Semaphore>,
     mut shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     let front_sock = {
@@ -335,14 +347,19 @@ pub async fn run_udp_proxy_listener(
     };
     let local_addr = front_sock.local_addr()?;
     info!(listen = %local_addr, "L4 UDP proxy listener started");
-    let (resolved_cache, resolver_task) =
-        spawn_udp_dns_resolver(Arc::clone(&targets), shutdown.clone()).await;
+    let (resolved_cache, resolver_task) = spawn_udp_dns_resolver(
+        Arc::clone(&targets),
+        Arc::clone(&target_gen),
+        shutdown.clone(),
+    )
+    .await;
     let res = serve_udp_proxy_listener(
         front_sock,
         targets,
         target_gen,
         resolved_cache,
         global_session_sem,
+        unverified_session_sem,
         UDP_PER_PORT_MAX_SESSIONS,
         shutdown,
     )
@@ -363,6 +380,7 @@ async fn forward_udp_packet(
     targets: &Arc<ArcSwap<UdpTargetSet>>,
     resolved_cache: &ResolvedUdpCache,
     global_session_sem: &Arc<Semaphore>,
+    unverified_session_sem: &Arc<Semaphore>,
     per_worker_port_cap: usize,
     sessions: &Arc<Mutex<HashMap<SocketAddr, Arc<UdpSession>>>>,
     rr: &AtomicUsize,
@@ -378,7 +396,23 @@ async fn forward_udp_packet(
                     Some(Arc::clone(s))
                 } else {
                     let snap = targets.load();
-                    if snap.servers.iter().any(|srv| srv == &s.target_addr) {
+                    let server_still_active = snap.servers.iter().any(|srv| srv == &s.target_addr);
+                    // Also re-validate connected IP against latest DNS cache when `target_gen` bumped.
+                    let ip_still_valid = if server_still_active {
+                        if s.target_addr.parse::<SocketAddr>().is_ok() {
+                            true
+                        } else if let Ok(connected_peer) = s.upstream.peer_addr() {
+                            let cache = resolved_cache.load();
+                            cache
+                                .get(&s.target_addr)
+                                .is_some_and(|addrs| addrs.contains(&connected_peer))
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if ip_still_valid {
                         s.target_gen.store(cur_gen, Ordering::Relaxed);
                         s.last_activity_ms.store(now_ms, Ordering::Relaxed);
                         Some(Arc::clone(s))
@@ -423,14 +457,46 @@ async fn forward_udp_packet(
             }
         };
 
-        // Enforce per-port and global UDP session caps BEFORE binding a new socket.
-        // Prefer evicting unverified (no upstream reply yet) sessions before established ones.
+        // Enforce unverified, per-port, and global UDP session caps BEFORE binding a new socket.
+        // Never evict established (`reply_seen == true`) sessions to admit an unverified packet;
+        // only evict the oldest unverified session on this port, otherwise drop the new packet.
+        // Bounding total unverified sessions via `unverified_session_sem` (<= 50% of global cap)
+        // prevents a spoofed-source flood on one UDP port from starving other ports on the worker.
+        let unverified_permit = match unverified_session_sem.clone().try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => {
+                let evicted = {
+                    let mut map = sessions.lock();
+                    if let Some(evict_key) = pick_unverified_eviction_candidate(&map) {
+                        map.remove(&evict_key);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !evicted {
+                    debug!(peer = %peer_addr, listen = %local_addr, "L4 UDP unverified session cap reached; dropping packet");
+                    return;
+                }
+                match unverified_session_sem.clone().try_acquire_owned() {
+                    Ok(p) => p,
+                    Err(_) => return,
+                }
+            }
+        };
+
         let global_permit = match global_session_sem.clone().try_acquire_owned() {
             Ok(p) => {
                 let mut map = sessions.lock();
                 if map.len() >= per_worker_port_cap {
-                    if let Some(evict_key) = pick_eviction_candidate(&map) {
+                    if let Some(evict_key) = pick_unverified_eviction_candidate(&map) {
                         map.remove(&evict_key);
+                    } else {
+                        drop(map);
+                        drop(p);
+                        drop(unverified_permit);
+                        debug!(peer = %peer_addr, listen = %local_addr, "L4 UDP per-port established session cap reached; dropping packet");
+                        return;
                     }
                 }
                 p
@@ -446,12 +512,16 @@ async fn forward_udp_packet(
                     }
                 };
                 if !evicted {
+                    drop(unverified_permit);
                     debug!(peer = %peer_addr, listen = %local_addr, "L4 UDP global session cap reached; dropping packet");
                     return;
                 }
                 match global_session_sem.clone().try_acquire_owned() {
                     Ok(p) => p,
-                    Err(_) => return,
+                    Err(_) => {
+                        drop(unverified_permit);
+                        return;
+                    }
                 }
             }
         };
@@ -463,12 +533,14 @@ async fn forward_udp_packet(
         let upstream = Arc::new(upstream_sock);
         let last_activity_ms = Arc::new(AtomicU64::new(now_ms));
         let reply_seen = Arc::new(AtomicBool::new(false));
+        let unverified_slot = Arc::new(Mutex::new(Some(unverified_permit)));
 
         // Spawn return-path pump (upstream -> client) with batched non-blocking drain.
         let pump_front = Arc::clone(front);
         let pump_upstream = Arc::clone(&upstream);
         let pump_last = Arc::clone(&last_activity_ms);
         let pump_reply_seen = Arc::clone(&reply_seen);
+        let pump_unverified = Arc::clone(&unverified_slot);
         let pump_sessions = Arc::clone(sessions);
         let mut pump_shutdown = shutdown.clone();
         let task = tokio::spawn(async move {
@@ -516,7 +588,9 @@ async fn forward_udp_packet(
                     }
                 }
                 if drained_any {
-                    pump_reply_seen.store(true, Ordering::Relaxed);
+                    if !pump_reply_seen.swap(true, Ordering::Relaxed) {
+                        let _ = pump_unverified.lock().take();
+                    }
                     pump_last.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
                 }
                 if fatal {
@@ -540,18 +614,20 @@ async fn forward_udp_packet(
             last_activity_ms,
             reply_seen,
             _global_permit: global_permit,
+            _unverified_permit: unverified_slot,
             task,
         });
         sessions.lock().insert(peer_addr, Arc::clone(&new_session));
         new_session
     };
 
-    match session.upstream.try_send(pkt) {
+    // Perform a direct non-blocking kernel `send()` via `socket2::SockRef` (bypasses Tokio's
+    // initial unprimed `WRITABLE` readiness flag on newly bound sockets while never `.await`ing
+    // on the shared front receive loop, preventing head-of-line blocking).
+    match socket2::SockRef::from(&*session.upstream).send(pkt) {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-            if let Err(se) = session.upstream.send(pkt).await {
-                debug!(peer = %peer_addr, error = %se, "L4 UDP forward to upstream failed");
-            }
+            debug!(peer = %peer_addr, "L4 UDP upstream send buffer full; dropping datagram");
         }
         Err(e) => {
             debug!(peer = %peer_addr, error = %e, "L4 UDP forward to upstream failed");
@@ -561,12 +637,14 @@ async fn forward_udp_packet(
 
 /// Serve an already-bound `UdpSocket` (either single-listener fallback or a per-core
 /// `SO_REUSEPORT` worker socket) with a shard-local session table and batched `recvmmsg` on Linux.
+#[allow(clippy::too_many_arguments)]
 pub async fn serve_udp_proxy_listener(
     front_sock: UdpSocket,
     targets: Arc<ArcSwap<UdpTargetSet>>,
     target_gen: Arc<AtomicU64>,
     resolved_cache: ResolvedUdpCache,
     global_session_sem: Arc<Semaphore>,
+    unverified_session_sem: Arc<Semaphore>,
     per_worker_port_cap: usize,
     mut shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
@@ -579,25 +657,49 @@ pub async fn serve_udp_proxy_listener(
         Arc::new(Mutex::new(HashMap::new()));
     let rr = AtomicUsize::new(0);
 
-    // Periodic idle, finished, and removed-target session reaper
+    // Periodic idle, finished, removed-target, and stale-DNS session reaper.
+    // Unverified (no upstream reply yet) sessions expire faster (10s) than established ones (60s).
     let reaper_sessions = Arc::clone(&sessions);
     let reaper_targets = Arc::clone(&targets);
+    let reaper_resolved = Arc::clone(&resolved_cache);
     let mut reaper_shutdown = shutdown.clone();
     let reaper_task = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(10));
+        let mut interval = tokio::time::interval(Duration::from_secs(5));
         let idle_ms = UDP_SESSION_IDLE_TIMEOUT.as_millis() as u64;
+        let unverified_idle_ms = 10_000u64.min(idle_ms);
         loop {
             tokio::select! {
                 _ = reaper_shutdown.changed() => break,
                 _ = interval.tick() => {
                     let now_ms = started.elapsed().as_millis() as u64;
                     let active_servers = reaper_targets.load();
+                    let resolved = reaper_resolved.load();
                     let mut map = reaper_sessions.lock();
                     map.retain(|_, s| {
                         let last = s.last_activity_ms.load(Ordering::Relaxed);
+                        let limit = if s.reply_seen.load(Ordering::Relaxed) {
+                            idle_ms
+                        } else {
+                            unverified_idle_ms
+                        };
+                        let server_active =
+                            active_servers.servers.iter().any(|srv| srv == &s.target_addr);
+                        let ip_still_valid = if server_active {
+                            if s.target_addr.parse::<SocketAddr>().is_ok() {
+                                true
+                            } else if let Ok(peer) = s.upstream.peer_addr() {
+                                resolved
+                                    .get(&s.target_addr)
+                                    .is_some_and(|addrs| addrs.contains(&peer))
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
                         !s.task.is_finished()
-                            && now_ms.saturating_sub(last) < idle_ms
-                            && active_servers.servers.iter().any(|srv| srv == &s.target_addr)
+                            && now_ms.saturating_sub(last) < limit
+                            && ip_still_valid
                     });
                 }
             }
@@ -647,6 +749,7 @@ pub async fn serve_udp_proxy_listener(
                                 &targets,
                                 &resolved_cache,
                                 &global_session_sem,
+                                &unverified_session_sem,
                                 per_worker_port_cap,
                                 &sessions,
                                 &rr,
@@ -680,6 +783,7 @@ pub async fn serve_udp_proxy_listener(
                             &targets,
                             &resolved_cache,
                             &global_session_sem,
+                            &unverified_session_sem,
                             per_worker_port_cap,
                             &sessions,
                             &rr,
@@ -701,15 +805,6 @@ pub async fn serve_udp_proxy_listener(
     reaper_task.abort();
     sessions.lock().clear();
     Ok(())
-}
-
-/// Prefer evicting the oldest unverified (no upstream reply yet) session before established ones.
-fn pick_eviction_candidate(map: &HashMap<SocketAddr, Arc<UdpSession>>) -> Option<SocketAddr> {
-    pick_unverified_eviction_candidate(map).or_else(|| {
-        map.iter()
-            .min_by_key(|(_, s)| s.last_activity_ms.load(Ordering::Relaxed))
-            .map(|(k, _)| *k)
-    })
 }
 
 fn pick_unverified_eviction_candidate(

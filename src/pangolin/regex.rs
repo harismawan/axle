@@ -14,7 +14,8 @@
 
 const MAX_CAPTURES: usize = 16;
 const MAX_PROG_LEN: usize = 4096;
-const MAX_STEPS: usize = 200_000;
+const MAX_REGEX_DEPTH: usize = 64;
+const MAX_REPLACE_OUTPUT_FLOOR: usize = 65_536;
 
 #[derive(Debug, Clone)]
 pub struct SimpleRegex {
@@ -146,11 +147,14 @@ impl Parser {
         Some(c)
     }
 
-    fn parse_alt(&mut self) -> Result<Ast, String> {
-        let mut branches = vec![self.parse_seq()?];
+    fn parse_alt(&mut self, depth: usize) -> Result<Ast, String> {
+        if depth > MAX_REGEX_DEPTH {
+            return Err("regex nesting depth exceeded limit".to_string());
+        }
+        let mut branches = vec![self.parse_seq(depth)?];
         while self.peek() == Some('|') {
             self.next();
-            branches.push(self.parse_seq()?);
+            branches.push(self.parse_seq(depth)?);
         }
         if branches.len() == 1 {
             Ok(branches.pop().unwrap())
@@ -159,13 +163,13 @@ impl Parser {
         }
     }
 
-    fn parse_seq(&mut self) -> Result<Ast, String> {
+    fn parse_seq(&mut self, depth: usize) -> Result<Ast, String> {
         let mut items = Vec::new();
         while let Some(c) = self.peek() {
             if c == ')' || c == '|' {
                 break;
             }
-            let atom = self.parse_atom()?;
+            let atom = self.parse_atom(depth)?;
             let quant = self.parse_quantifier(atom)?;
             items.push(quant);
         }
@@ -186,7 +190,7 @@ impl Parser {
         }
     }
 
-    fn parse_atom(&mut self) -> Result<Ast, String> {
+    fn parse_atom(&mut self, depth: usize) -> Result<Ast, String> {
         let c = self
             .next()
             .ok_or_else(|| "unexpected end of regex".to_string())?;
@@ -194,7 +198,7 @@ impl Parser {
             '^' => Ok(Ast::StartAnchor),
             '$' => Ok(Ast::EndAnchor),
             '.' => Ok(Ast::Any),
-            '(' => self.parse_group(),
+            '(' => self.parse_group(depth + 1),
             '[' => self.parse_class(),
             '\\' => self.parse_escape_atom(),
             '*' | '+' | '?' => Err(format!(
@@ -207,7 +211,10 @@ impl Parser {
         }
     }
 
-    fn parse_group(&mut self) -> Result<Ast, String> {
+    fn parse_group(&mut self, depth: usize) -> Result<Ast, String> {
+        if depth > MAX_REGEX_DEPTH {
+            return Err("regex nesting depth exceeded limit".to_string());
+        }
         let prev_ci = self.ci;
         let index = if self.peek() == Some('?') {
             self.next(); // consume '?'
@@ -245,7 +252,7 @@ impl Parser {
                         Some(':') => {
                             self.next();
                             self.ci = enable;
-                            let body = self.parse_alt()?;
+                            let body = self.parse_alt(depth)?;
                             self.ci = prev_ci;
                             if self.next() != Some(')') {
                                 return Err("unclosed '(?i:...)' group in regex".to_string());
@@ -264,7 +271,7 @@ impl Parser {
             self.alloc_group()
         };
 
-        let body = self.parse_alt()?;
+        let body = self.parse_alt(depth)?;
         self.ci = prev_ci;
         if self.next() != Some(')') {
             return Err("unclosed '(' in regex".to_string());
@@ -414,11 +421,12 @@ impl Parser {
             Some('{') => {
                 let save = self.pos;
                 self.next();
-                if let Some((lo, hi)) = self.try_parse_braced_bounds() {
-                    (lo, hi)
-                } else {
-                    self.pos = save;
-                    return Ok(atom);
+                match self.try_parse_braced_bounds()? {
+                    Some((lo, hi)) => (lo, hi),
+                    None => {
+                        self.pos = save;
+                        return Ok(atom);
+                    }
                 }
             }
             _ => return Ok(atom),
@@ -437,46 +445,62 @@ impl Parser {
         })
     }
 
-    fn try_parse_braced_bounds(&mut self) -> Option<(usize, Option<usize>)> {
+    fn try_parse_braced_bounds(&mut self) -> Result<Option<(usize, Option<usize>)>, String> {
         let start = self.pos;
         while self.peek().is_some_and(|c| c.is_ascii_digit()) {
             self.next();
         }
         if self.pos == start {
-            return None;
+            return Ok(None);
         }
         let min_str: String = self.chars[start..self.pos].iter().collect();
-        let min: usize = min_str.parse().ok()?;
-        if min > 1000 {
-            return None;
-        }
         match self.peek() {
             Some('}') => {
                 self.next();
-                Some((min, Some(min)))
+                let min: usize = min_str
+                    .parse()
+                    .map_err(|_| "invalid regex repeat count".to_string())?;
+                if min > 1000 {
+                    return Err("regex repeat count exceeds limit (1000)".to_string());
+                }
+                Ok(Some((min, Some(min))))
             }
             Some(',') => {
                 self.next();
                 if self.peek() == Some('}') {
                     self.next();
-                    return Some((min, None));
+                    let min: usize = min_str
+                        .parse()
+                        .map_err(|_| "invalid regex repeat count".to_string())?;
+                    if min > 1000 {
+                        return Err("regex repeat count exceeds limit (1000)".to_string());
+                    }
+                    return Ok(Some((min, None)));
                 }
                 let max_start = self.pos;
                 while self.peek().is_some_and(|c| c.is_ascii_digit()) {
                     self.next();
                 }
                 if self.pos == max_start || self.peek() != Some('}') {
-                    return None;
+                    return Ok(None);
                 }
                 let max_str: String = self.chars[max_start..self.pos].iter().collect();
-                let max: usize = max_str.parse().ok()?;
                 self.next();
-                if max < min || max > 1000 {
-                    return None;
+                let min: usize = min_str
+                    .parse()
+                    .map_err(|_| "invalid regex repeat count".to_string())?;
+                let max: usize = max_str
+                    .parse()
+                    .map_err(|_| "invalid regex repeat count".to_string())?;
+                if min > 1000 || max > 1000 {
+                    return Err("regex repeat count exceeds limit (1000)".to_string());
                 }
-                Some((min, Some(max)))
+                if max < min {
+                    return Err(format!("invalid regex repeat range {{{min},{max}}}"));
+                }
+                Ok(Some((min, Some(max))))
             }
-            _ => None,
+            _ => Ok(None),
         }
     }
 }
@@ -585,16 +609,15 @@ fn compile_ast(ast: &Ast, prog: &mut Vec<Inst>, steps: &mut usize) -> Result<(),
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-enum ExecFrame {
-    State(usize, usize),
-    UndoSave(usize, Option<usize>),
+struct PikeThread {
+    pc: usize,
+    slots: [Option<usize>; MAX_CAPTURES * 2],
 }
 
 impl SimpleRegex {
     pub fn new(raw: &str) -> Result<Self, String> {
         let mut parser = Parser::new(raw, false);
-        let ast = parser.parse_alt()?;
+        let ast = parser.parse_alt(0)?;
         if parser.pos < parser.chars.len() {
             return Err(format!(
                 "unexpected character '{}' in regex '{raw}'",
@@ -618,93 +641,334 @@ impl SimpleRegex {
         &self.raw
     }
 
+    /// Linear-space `O(P)` Thompson NFA match check (no capture slot cloning, no `O(P * N)`
+    /// visited bitset, no `MAX_STEPS` false negatives that could bypass negated rules).
     pub fn is_match(&self, haystack: &str) -> bool {
-        self.captures(haystack).is_some()
+        let chars: Vec<(usize, char)> = haystack.char_indices().collect();
+        let anchored_start = matches!(self.prog.get(1), Some(Inst::StartAnchor));
+        let prog_len = self.prog.len();
+        let mut curr: Vec<usize> = Vec::with_capacity(prog_len.min(64));
+        let mut next: Vec<usize> = Vec::with_capacity(prog_len.min(64));
+        let mut seen: Vec<u32> = vec![0; prog_len];
+        let mut eps_stack: Vec<usize> = Vec::with_capacity(32);
+        let mut gen = 0u32;
+
+        let add_pc = |prog: &[Inst],
+                      start_pc: usize,
+                      ci: usize,
+                      gen: u32,
+                      list: &mut Vec<usize>,
+                      seen: &mut [u32],
+                      eps_stack: &mut Vec<usize>|
+         -> bool {
+            eps_stack.clear();
+            eps_stack.push(start_pc);
+            while let Some(pc) = eps_stack.pop() {
+                if seen[pc] == gen {
+                    continue;
+                }
+                seen[pc] = gen;
+                match &prog[pc] {
+                    Inst::Match => return true,
+                    Inst::Jump(target) => eps_stack.push(*target),
+                    Inst::Split(a, b) => {
+                        eps_stack.push(*b);
+                        eps_stack.push(*a);
+                    }
+                    Inst::Save(_) => eps_stack.push(pc + 1),
+                    Inst::StartAnchor => {
+                        if ci == 0 {
+                            eps_stack.push(pc + 1);
+                        }
+                    }
+                    Inst::EndAnchor => {
+                        if ci == chars.len() {
+                            eps_stack.push(pc + 1);
+                        }
+                    }
+                    Inst::Char { .. } | Inst::Any | Inst::Class { .. } => {
+                        list.push(pc);
+                    }
+                }
+            }
+            false
+        };
+
+        gen = gen.wrapping_add(1);
+        if add_pc(&self.prog, 0, 0, gen, &mut curr, &mut seen, &mut eps_stack) {
+            return true;
+        }
+
+        for ci in 0..=chars.len() {
+            let cur_ch = chars.get(ci).map(|&(_, ch)| ch);
+            gen = gen.wrapping_add(1);
+            if gen == 0 {
+                seen.fill(0);
+                gen = 1;
+            }
+            next.clear();
+
+            for &pc in &curr {
+                let Some(ch) = cur_ch else {
+                    break;
+                };
+                let matched = match &self.prog[pc] {
+                    Inst::Char {
+                        ch: expected,
+                        ci: is_ci,
+                    } => {
+                        if *is_ci {
+                            ch.eq_ignore_ascii_case(expected)
+                        } else {
+                            ch == *expected
+                        }
+                    }
+                    Inst::Any => ch != '\n',
+                    Inst::Class {
+                        negated,
+                        ci: is_ci,
+                        items,
+                    } => items.iter().any(|it| it.matches(ch, *is_ci)) != *negated,
+                    _ => false,
+                };
+                if matched
+                    && add_pc(
+                        &self.prog,
+                        pc + 1,
+                        ci + 1,
+                        gen,
+                        &mut next,
+                        &mut seen,
+                        &mut eps_stack,
+                    )
+                {
+                    return true;
+                }
+            }
+
+            if !anchored_start
+                && ci < chars.len()
+                && add_pc(
+                    &self.prog,
+                    0,
+                    ci + 1,
+                    gen,
+                    &mut next,
+                    &mut seen,
+                    &mut eps_stack,
+                )
+            {
+                return true;
+            }
+
+            std::mem::swap(&mut curr, &mut next);
+            if curr.is_empty() && anchored_start {
+                break;
+            }
+        }
+        false
     }
 
     pub fn captures(&self, haystack: &str) -> Option<Vec<Option<(usize, usize)>>> {
         let chars: Vec<(usize, char)> = haystack.char_indices().collect();
-        self.captures_from_chars(&chars, haystack.len(), 0)
+        self.pike_captures_from(&chars, haystack.len(), 0)
     }
 
-    fn captures_from_chars(
+    /// Linear-space `O(P)` PikeVM simulation with exact Go RE2 / Perl leftmost-first capture
+    /// semantics. Uses at most `O(P)` memory regardless of input length and never drops matches
+    /// due to artificial step caps.
+    fn pike_captures_from(
         &self,
         chars: &[(usize, char)],
         byte_len: usize,
         start_char_offset: usize,
-    ) -> Option<Vec<Option<(usize, usize)>>> {
-        let stride = chars.len() + 1;
-        let total_states = self.prog.len().saturating_mul(stride);
-        let mut visited = vec![0u64; total_states.div_ceil(64)];
-        let mut dirty_words = Vec::new();
-        let mut stack: Vec<ExecFrame> = Vec::with_capacity(64);
-        let mut remaining_steps = MAX_STEPS;
-        self.captures_from_chars_with_buf(
-            chars,
-            byte_len,
-            start_char_offset,
-            stride,
-            &mut visited,
-            &mut dirty_words,
-            &mut stack,
-            &mut remaining_steps,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn captures_from_chars_with_buf(
-        &self,
-        chars: &[(usize, char)],
-        byte_len: usize,
-        start_char_offset: usize,
-        stride: usize,
-        visited: &mut [u64],
-        dirty_words: &mut Vec<usize>,
-        stack: &mut Vec<ExecFrame>,
-        remaining_steps: &mut usize,
     ) -> Option<Vec<Option<(usize, usize)>>> {
         let anchored_start = matches!(self.prog.get(1), Some(Inst::StartAnchor));
         if anchored_start && start_char_offset > 0 {
             return None;
         }
-        let max_start = if anchored_start { 0 } else { chars.len() };
-        if start_char_offset > max_start {
+        if start_char_offset > chars.len() {
             return None;
         }
 
-        // Single shared memoization bitset across all `start_ci` offsets: because there are no
-        // backreferences, a `(pc, ci)` state that failed to reach `Inst::Match` from an earlier
-        // offset can never reach `Inst::Match` from a later offset -> guaranteed O(P * N) time
-        // and a single heap allocation per search!
-        for start_ci in start_char_offset..=max_start {
-            let mut slots = [None; MAX_CAPTURES * 2];
-            stack.clear();
-            if self.exec_at(
-                chars,
-                byte_len,
-                start_ci,
-                stride,
-                visited,
-                dirty_words,
-                stack,
-                &mut slots,
-                remaining_steps,
-            ) {
-                let mut groups = Vec::with_capacity(self.num_groups);
-                for g in 0..self.num_groups {
-                    groups.push(slots[g * 2].zip(slots[g * 2 + 1]));
+        let prog_len = self.prog.len();
+        let mut curr: Vec<PikeThread> = Vec::with_capacity(prog_len.min(32));
+        let mut next: Vec<PikeThread> = Vec::with_capacity(prog_len.min(32));
+        let mut seen: Vec<u32> = vec![0; prog_len];
+        let mut gen = 0u32;
+        let mut best_match: Option<[Option<usize>; MAX_CAPTURES * 2]> = None;
+
+        let mut eps_stack: Vec<(usize, [Option<usize>; MAX_CAPTURES * 2])> = Vec::with_capacity(32);
+        let add_thread =
+            |prog: &[Inst],
+             start_pc: usize,
+             start_slots: [Option<usize>; MAX_CAPTURES * 2],
+             ci: usize,
+             gen: u32,
+             list: &mut Vec<PikeThread>,
+             seen: &mut [u32],
+             eps_stack: &mut Vec<(usize, [Option<usize>; MAX_CAPTURES * 2])>| {
+                let byte_pos = chars.get(ci).map(|&(b, _)| b).unwrap_or(byte_len);
+                eps_stack.clear();
+                eps_stack.push((start_pc, start_slots));
+                while let Some((pc, mut slots)) = eps_stack.pop() {
+                    if seen[pc] == gen {
+                        continue;
+                    }
+                    seen[pc] = gen;
+                    match &prog[pc] {
+                        Inst::Jump(target) => eps_stack.push((*target, slots)),
+                        Inst::Split(a, b) => {
+                            // Push `b` first so `a` (higher priority) is popped and processed first.
+                            eps_stack.push((*b, slots));
+                            eps_stack.push((*a, slots));
+                        }
+                        Inst::Save(slot) => {
+                            slots[*slot] = Some(byte_pos);
+                            eps_stack.push((pc + 1, slots));
+                        }
+                        Inst::StartAnchor => {
+                            if ci == 0 {
+                                eps_stack.push((pc + 1, slots));
+                            }
+                        }
+                        Inst::EndAnchor => {
+                            if ci == chars.len() {
+                                eps_stack.push((pc + 1, slots));
+                            }
+                        }
+                        Inst::Match | Inst::Char { .. } | Inst::Any | Inst::Class { .. } => {
+                            list.push(PikeThread { pc, slots });
+                        }
+                    }
                 }
-                return Some(groups);
+            };
+
+        gen = gen.wrapping_add(1);
+        add_thread(
+            &self.prog,
+            0,
+            [None; MAX_CAPTURES * 2],
+            start_char_offset,
+            gen,
+            &mut curr,
+            &mut seen,
+            &mut eps_stack,
+        );
+
+        for ci in start_char_offset..=chars.len() {
+            let cur_ch = chars.get(ci).map(|&(_, ch)| ch);
+            gen = gen.wrapping_add(1);
+            if gen == 0 {
+                seen.fill(0);
+                gen = 1;
             }
-            if *remaining_steps == 0 {
-                return None;
+            next.clear();
+
+            for th in curr.drain(..) {
+                match &self.prog[th.pc] {
+                    Inst::Match => {
+                        best_match = Some(th.slots);
+                        break;
+                    }
+                    Inst::Char {
+                        ch: expected,
+                        ci: is_ci,
+                    } => {
+                        let Some(ch) = cur_ch else {
+                            continue;
+                        };
+                        let ok = if *is_ci {
+                            ch.eq_ignore_ascii_case(expected)
+                        } else {
+                            ch == *expected
+                        };
+                        if ok {
+                            add_thread(
+                                &self.prog,
+                                th.pc + 1,
+                                th.slots,
+                                ci + 1,
+                                gen,
+                                &mut next,
+                                &mut seen,
+                                &mut eps_stack,
+                            );
+                        }
+                    }
+                    Inst::Any => {
+                        let Some(ch) = cur_ch else {
+                            continue;
+                        };
+                        if ch != '\n' {
+                            add_thread(
+                                &self.prog,
+                                th.pc + 1,
+                                th.slots,
+                                ci + 1,
+                                gen,
+                                &mut next,
+                                &mut seen,
+                                &mut eps_stack,
+                            );
+                        }
+                    }
+                    Inst::Class {
+                        negated,
+                        ci: is_ci,
+                        items,
+                    } => {
+                        let Some(ch) = cur_ch else {
+                            continue;
+                        };
+                        if items.iter().any(|it| it.matches(ch, *is_ci)) != *negated {
+                            add_thread(
+                                &self.prog,
+                                th.pc + 1,
+                                th.slots,
+                                ci + 1,
+                                gen,
+                                &mut next,
+                                &mut seen,
+                                &mut eps_stack,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            if best_match.is_none() && !anchored_start && ci < chars.len() {
+                add_thread(
+                    &self.prog,
+                    0,
+                    [None; MAX_CAPTURES * 2],
+                    ci + 1,
+                    gen,
+                    &mut next,
+                    &mut seen,
+                    &mut eps_stack,
+                );
+            }
+
+            std::mem::swap(&mut curr, &mut next);
+            if curr.is_empty() && (best_match.is_some() || anchored_start) {
+                break;
             }
         }
-        None
+
+        best_match.map(|slots| {
+            let mut groups = Vec::with_capacity(self.num_groups);
+            for g in 0..self.num_groups {
+                groups.push(slots[g * 2].zip(slots[g * 2 + 1]));
+            }
+            groups
+        })
     }
 
     /// Replace all non-overlapping matches in `haystack` (matching Traefik Go `ReplaceAllString`)
-    /// supporting `$0`..`$15`, `${1}`..`${15}`, and `$$`. Returns `None` if nothing matched.
+    /// supporting `$0`..`$15`, `${1}`..`${15}`, and `$$`. Returns `None` if nothing matched or
+    /// if replacement expansion exceeds the bounded output cap.
     pub fn replace_all(&self, haystack: &str, replacement: &str) -> Option<String> {
         self.replace_all_with_source(haystack, haystack, None, replacement)
     }
@@ -730,12 +994,7 @@ impl SimpleRegex {
         replacement: &str,
     ) -> Option<String> {
         let chars: Vec<(usize, char)> = haystack.char_indices().collect();
-        let stride = chars.len() + 1;
-        let total_states = self.prog.len().saturating_mul(stride);
-        let mut visited = vec![0u64; total_states.div_ceil(64)];
-        let mut dirty_words: Vec<usize> = Vec::with_capacity(64);
-        let mut stack: Vec<ExecFrame> = Vec::with_capacity(64);
-        let mut remaining_steps = MAX_STEPS;
+        let max_out_bytes = source.len().saturating_mul(4).max(MAX_REPLACE_OUTPUT_FLOOR);
 
         let mut out = String::new();
         let mut last_byte_end = 0usize;
@@ -744,23 +1003,10 @@ impl SimpleRegex {
         let mut last_match_nonempty = false;
         let map_off = |off: usize| byte_map.map_or(off, |m| m[off]);
 
-        while search_ci <= chars.len() && remaining_steps > 0 {
-            let Some(caps) = self.captures_from_chars_with_buf(
-                &chars,
-                haystack.len(),
-                search_ci,
-                stride,
-                &mut visited,
-                &mut dirty_words,
-                &mut stack,
-                &mut remaining_steps,
-            ) else {
+        while search_ci <= chars.len() {
+            let Some(caps) = self.pike_captures_from(&chars, haystack.len(), search_ci) else {
                 break;
             };
-            // Reset only words actually dirtied during this match (O(steps), never O(M * N * P))
-            for w in dirty_words.drain(..) {
-                visited[w] = 0;
-            }
             let Some((m_start, m_end)) = caps.first().copied().flatten() else {
                 break;
             };
@@ -775,15 +1021,28 @@ impl SimpleRegex {
                 continue;
             }
             matched_any = true;
-            out.push_str(&source[map_off(last_byte_end)..map_off(m_start)]);
-            if let Some(map) = byte_map {
+            let prefix = &source[map_off(last_byte_end)..map_off(m_start)];
+            if out.len().saturating_add(prefix.len()) > max_out_bytes {
+                return None;
+            }
+            out.push_str(prefix);
+            let ok = if let Some(map) = byte_map {
                 let mapped_caps: Vec<Option<(usize, usize)>> = caps
                     .iter()
                     .map(|c| c.map(|(s, e)| (map[s], map[e])))
                     .collect();
-                expand_replacement(source, replacement, &mapped_caps, &mut out);
+                expand_replacement_bounded(
+                    source,
+                    replacement,
+                    &mapped_caps,
+                    &mut out,
+                    max_out_bytes,
+                )
             } else {
-                expand_replacement(source, replacement, &caps, &mut out);
+                expand_replacement_bounded(source, replacement, &caps, &mut out, max_out_bytes)
+            };
+            if !ok {
+                return None;
             }
             last_byte_end = m_end;
 
@@ -805,7 +1064,11 @@ impl SimpleRegex {
         if !matched_any {
             return None;
         }
-        out.push_str(&source[map_off(last_byte_end)..]);
+        let tail = &source[map_off(last_byte_end)..];
+        if out.len().saturating_add(tail.len()) > max_out_bytes {
+            return None;
+        }
+        out.push_str(tail);
         Some(out)
     }
 
@@ -813,141 +1076,40 @@ impl SimpleRegex {
     pub fn replace_first(&self, haystack: &str, replacement: &str) -> Option<String> {
         let caps = self.captures(haystack)?;
         let (m_start, m_end) = caps.first().copied().flatten()?;
-        let mut out = String::with_capacity(haystack.len() + replacement.len());
+        let max_out_bytes = haystack
+            .len()
+            .saturating_mul(4)
+            .max(MAX_REPLACE_OUTPUT_FLOOR);
+        let mut out =
+            String::with_capacity((haystack.len() + replacement.len()).min(max_out_bytes));
         out.push_str(&haystack[..m_start]);
-        expand_replacement(haystack, replacement, &caps, &mut out);
-        out.push_str(&haystack[m_end..]);
-        Some(out)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn exec_at(
-        &self,
-        chars: &[(usize, char)],
-        byte_len: usize,
-        start_ci: usize,
-        stride: usize,
-        visited: &mut [u64],
-        dirty_words: &mut Vec<usize>,
-        stack: &mut Vec<ExecFrame>,
-        slots: &mut [Option<usize>; MAX_CAPTURES * 2],
-        remaining_steps: &mut usize,
-    ) -> bool {
-        stack.push(ExecFrame::State(0, start_ci));
-
-        while let Some(frame) = stack.pop() {
-            match frame {
-                ExecFrame::UndoSave(slot, prev) => {
-                    slots[slot] = prev;
-                }
-                ExecFrame::State(mut pc, mut ci) => loop {
-                    if *remaining_steps == 0 {
-                        return false;
-                    }
-                    *remaining_steps -= 1;
-
-                    let state_idx = pc * stride + ci;
-                    let word_idx = state_idx >> 6;
-                    let word = &mut visited[word_idx];
-                    let bit = 1u64 << (state_idx & 63);
-                    if (*word & bit) != 0 {
-                        break;
-                    }
-                    if *word == 0 {
-                        dirty_words.push(word_idx);
-                    }
-                    *word |= bit;
-
-                    match &self.prog[pc] {
-                        Inst::Match => return true,
-                        Inst::StartAnchor => {
-                            if ci != 0 {
-                                break;
-                            }
-                            pc += 1;
-                        }
-                        Inst::EndAnchor => {
-                            if ci != chars.len() {
-                                break;
-                            }
-                            pc += 1;
-                        }
-                        Inst::Char {
-                            ch: expected,
-                            ci: is_ci,
-                        } => {
-                            let Some(&(_, ch)) = chars.get(ci) else {
-                                break;
-                            };
-                            let ok = if *is_ci {
-                                ch.eq_ignore_ascii_case(expected)
-                            } else {
-                                ch == *expected
-                            };
-                            if !ok {
-                                break;
-                            }
-                            ci += 1;
-                            pc += 1;
-                        }
-                        Inst::Any => {
-                            let Some(&(_, ch)) = chars.get(ci) else {
-                                break;
-                            };
-                            if ch == '\n' {
-                                break;
-                            }
-                            ci += 1;
-                            pc += 1;
-                        }
-                        Inst::Class {
-                            negated,
-                            ci: is_ci,
-                            items,
-                        } => {
-                            let Some(&(_, ch)) = chars.get(ci) else {
-                                break;
-                            };
-                            let matched = items.iter().any(|it| it.matches(ch, *is_ci));
-                            if matched == *negated {
-                                break;
-                            }
-                            ci += 1;
-                            pc += 1;
-                        }
-                        Inst::Jump(target) => {
-                            pc = *target;
-                        }
-                        Inst::Split(a, b) => {
-                            stack.push(ExecFrame::State(*b, ci));
-                            pc = *a;
-                        }
-                        Inst::Save(slot) => {
-                            let byte_pos = chars.get(ci).map(|&(b, _)| b).unwrap_or(byte_len);
-                            let prev = slots[*slot];
-                            slots[*slot] = Some(byte_pos);
-                            stack.push(ExecFrame::UndoSave(*slot, prev));
-                            pc += 1;
-                        }
-                    }
-                },
-            }
+        if !expand_replacement_bounded(haystack, replacement, &caps, &mut out, max_out_bytes) {
+            return None;
         }
-        false
+        let tail = &haystack[m_end..];
+        if out.len().saturating_add(tail.len()) > max_out_bytes {
+            return None;
+        }
+        out.push_str(tail);
+        Some(out)
     }
 }
 
-fn expand_replacement(
+fn expand_replacement_bounded(
     haystack: &str,
     replacement: &str,
     caps: &[Option<(usize, usize)>],
     out: &mut String,
-) {
+    max_out_bytes: usize,
+) -> bool {
     let bytes = replacement.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'$' && i + 1 < bytes.len() {
             if bytes[i + 1] == b'$' {
+                if out.len() + 1 > max_out_bytes {
+                    return false;
+                }
                 out.push('$');
                 i += 2;
                 continue;
@@ -957,7 +1119,11 @@ fn expand_replacement(
                     let inner = &replacement[i + 2..i + 2 + close_rel];
                     if let Ok(idx) = inner.parse::<usize>() {
                         if let Some(Some((gs, ge))) = caps.get(idx) {
-                            out.push_str(&haystack[*gs..*ge]);
+                            let seg = &haystack[*gs..*ge];
+                            if out.len().saturating_add(seg.len()) > max_out_bytes {
+                                return false;
+                            }
+                            out.push_str(seg);
                         }
                         i = i + 2 + close_rel + 1;
                         continue;
@@ -971,7 +1137,11 @@ fn expand_replacement(
                 }
                 if let Ok(idx) = replacement[start_d..end_d].parse::<usize>() {
                     if let Some(Some((gs, ge))) = caps.get(idx) {
-                        out.push_str(&haystack[*gs..*ge]);
+                        let seg = &haystack[*gs..*ge];
+                        if out.len().saturating_add(seg.len()) > max_out_bytes {
+                            return false;
+                        }
+                        out.push_str(seg);
                     }
                     i = end_d;
                     continue;
@@ -979,9 +1149,13 @@ fn expand_replacement(
             }
         }
         let ch = replacement[i..].chars().next().unwrap();
+        if out.len().saturating_add(ch.len_utf8()) > max_out_bytes {
+            return false;
+        }
         out.push(ch);
         i += ch.len_utf8();
     }
+    true
 }
 
 #[cfg(test)]

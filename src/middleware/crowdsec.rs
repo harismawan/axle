@@ -30,9 +30,10 @@ use http::{Method, Request, Response, StatusCode, Version};
 use http_body_util::BodyExt;
 use parking_lot::{Mutex, RwLock};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::io::Read as _;
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -148,6 +149,121 @@ pub enum CrowdSecOutcome {
     Block(Response<ProxyBody>),
 }
 
+/// Maximum size of a `crowdsecLapiKeyFile` read from disk (4 KiB).
+pub(crate) const MAX_KEY_FILE_BYTES: u64 = 4096;
+/// Maximum concurrent in-flight LAPI lookups per CrowdSec middleware instance.
+const MAX_LAPI_INFLIGHT: usize = 1024;
+
+/// Safely read a CrowdSec API key file from disk: opens with `O_NONBLOCK` on Unix so named pipes
+/// (FIFOs) never hang `open(2)`, verifies it is a regular file (rejecting device nodes like
+/// `/dev/zero` or FIFOs), and caps reads at `MAX_KEY_FILE_BYTES`.
+pub(crate) fn read_bounded_key_file(path: &Path) -> Result<String, String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts.open(path).map_err(|e| {
+        format!(
+            "failed to open crowdsecLapiKeyFile '{}': {e}",
+            path.display()
+        )
+    })?;
+    let meta = file.metadata().map_err(|e| {
+        format!(
+            "failed to stat crowdsecLapiKeyFile '{}': {e}",
+            path.display()
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(format!(
+            "crowdsecLapiKeyFile '{}' is not a regular file",
+            path.display()
+        ));
+    }
+    let mut buf = Vec::with_capacity((meta.len().min(MAX_KEY_FILE_BYTES)) as usize);
+    file.take(MAX_KEY_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| {
+            format!(
+                "failed to read crowdsecLapiKeyFile '{}': {e}",
+                path.display()
+            )
+        })?;
+    if buf.len() as u64 > MAX_KEY_FILE_BYTES {
+        return Err(format!(
+            "crowdsecLapiKeyFile '{}' exceeds {MAX_KEY_FILE_BYTES} bytes limit",
+            path.display()
+        ));
+    }
+    String::from_utf8(buf).map_err(|_| {
+        format!(
+            "crowdsecLapiKeyFile '{}' is not valid UTF-8",
+            path.display()
+        )
+    })
+}
+
+struct LapiDecisionCache {
+    entries: HashMap<IpAddr, (CachedDecision, u64)>,
+    evict_queue: VecDeque<(IpAddr, u64)>,
+    next_gen: u64,
+}
+
+impl LapiDecisionCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            evict_queue: VecDeque::new(),
+            next_gen: 1,
+        }
+    }
+
+    fn get(&self, ip: &IpAddr, now: Instant) -> Option<bool> {
+        self.entries
+            .get(ip)
+            .filter(|(e, _)| now < e.expires_at)
+            .map(|(e, _)| !e.banned)
+    }
+
+    fn insert(&mut self, ip: IpAddr, decision: CachedDecision, max_entries: usize) {
+        let now = Instant::now();
+        // O(1) amortized FIFO eviction without sorting the entire map under lock.
+        while self.entries.len() >= max_entries {
+            let Some((old_ip, old_gen)) = self.evict_queue.pop_front() else {
+                break;
+            };
+            if self
+                .entries
+                .get(&old_ip)
+                .is_some_and(|(e, g)| *g == old_gen || now >= e.expires_at)
+            {
+                self.entries.remove(&old_ip);
+            }
+        }
+        let gen = self.next_gen;
+        self.next_gen = self.next_gen.wrapping_add(1);
+        self.entries.insert(ip, (decision, gen));
+        self.evict_queue.push_back((ip, gen));
+        // Bound stale tombstone entries in evict_queue.
+        let max_queue = max_entries.saturating_mul(2);
+        while self.evict_queue.len() > max_queue {
+            let Some((old_ip, old_gen)) = self.evict_queue.pop_front() else {
+                break;
+            };
+            if self
+                .entries
+                .get(&old_ip)
+                .is_some_and(|(_, g)| *g == old_gen)
+            {
+                self.entries.remove(&old_ip);
+            }
+        }
+    }
+}
+
 pub struct CompiledCrowdSec {
     source_config: CrowdSecConfig,
     lapi_enabled: bool,
@@ -160,8 +276,10 @@ pub struct CompiledCrowdSec {
     consecutive_lapi_failures: AtomicU64,
     lapi_backoff_until: Mutex<Option<Instant>>,
     lapi_probe_in_flight: AtomicBool,
-    lapi_cache: Mutex<HashMap<IpAddr, CachedDecision>>,
+    lapi_cache: Mutex<LapiDecisionCache>,
     inflight_lapi: Mutex<HashMap<IpAddr, watch::Receiver<bool>>>,
+    /// Caps total concurrent outbound LAPI requests across ALL modes (including `crowdsecMode: "none"`).
+    lapi_inflight_sem: tokio::sync::Semaphore,
 
     appsec_enabled: bool,
     appsec_url: String,
@@ -281,13 +399,7 @@ impl CompiledCrowdSec {
         let (raw_key, key_file) = if !cfg.crowdsec_lapi_key.trim().is_empty() {
             (cfg.crowdsec_lapi_key.trim().to_string(), None)
         } else if !key_file_path.is_empty() {
-            let content = std::fs::read_to_string(key_file_path)
-                .map_err(|e| {
-                    format!(
-                        "failed to read crowdsecLapiKeyFile '{}': {e}",
-                        cfg.crowdsec_lapi_key_file
-                    )
-                })?
+            let content = read_bounded_key_file(Path::new(key_file_path))?
                 .trim()
                 .to_string();
             (content, Some(PathBuf::from(key_file_path)))
@@ -302,17 +414,20 @@ impl CompiledCrowdSec {
         }
         let api_key = make_sensitive_api_key(&raw_key)?;
 
+        const MAX_DECISION_SECONDS: u64 = 365 * 86_400;
         let mode_lower = cfg.crowdsec_mode.trim().to_ascii_lowercase();
         let (lapi_enabled, decision_ttl) = match mode_lower.as_str() {
             "live" => (
                 true,
-                Duration::from_secs(cfg.default_decision_seconds.max(1)),
+                Duration::from_secs(cfg.default_decision_seconds.clamp(1, MAX_DECISION_SECONDS)),
             ),
             "stream" => {
                 warn!("CrowdSec stream mode requested; using TTL-cached live LAPI queries");
                 (
                     true,
-                    Duration::from_secs(cfg.default_decision_seconds.max(1)),
+                    Duration::from_secs(
+                        cfg.default_decision_seconds.clamp(1, MAX_DECISION_SECONDS),
+                    ),
                 )
             }
             // In `crowdsec-bouncer-traefik-plugin`, `none` means "no local cache: query LAPI
@@ -343,7 +458,17 @@ impl CompiledCrowdSec {
         }
 
         let lapi_base_url = if lapi_enabled {
-            normalize_host_url(&cfg.crowdsec_lapi_scheme, &cfg.crowdsec_lapi_host)
+            let url = normalize_host_url(&cfg.crowdsec_lapi_scheme, &cfg.crowdsec_lapi_host);
+            let test_uri = format!("{url}/v1/decisions");
+            let parsed = test_uri
+                .parse::<http::Uri>()
+                .map_err(|e| format!("invalid crowdsecLapiHost URI '{url}': {e}"))?;
+            if parsed.authority().is_none() {
+                return Err(format!(
+                    "invalid crowdsecLapiHost URI '{url}': missing host"
+                ));
+            }
+            url
         } else {
             String::new()
         };
@@ -354,7 +479,16 @@ impl CompiledCrowdSec {
             return Err("crowdsecAppsecEnabled is true but crowdsecAppsecHost is empty".into());
         }
         let appsec_url = if appsec_enabled {
-            format!("{}/", normalize_host_url("http", &cfg.crowdsec_appsec_host))
+            let url = format!("{}/", normalize_host_url("http", &cfg.crowdsec_appsec_host));
+            let parsed = url
+                .parse::<http::Uri>()
+                .map_err(|e| format!("invalid crowdsecAppsecHost URI '{url}': {e}"))?;
+            if parsed.authority().is_none() {
+                return Err(format!(
+                    "invalid crowdsecAppsecHost URI '{url}': missing host"
+                ));
+            }
+            url
         } else {
             String::new()
         };
@@ -374,8 +508,9 @@ impl CompiledCrowdSec {
             consecutive_lapi_failures: AtomicU64::new(0),
             lapi_backoff_until: Mutex::new(None),
             lapi_probe_in_flight: AtomicBool::new(false),
-            lapi_cache: Mutex::new(HashMap::new()),
+            lapi_cache: Mutex::new(LapiDecisionCache::new()),
             inflight_lapi: Mutex::new(HashMap::new()),
+            lapi_inflight_sem: tokio::sync::Semaphore::new(MAX_LAPI_INFLIGHT),
             appsec_enabled,
             appsec_url,
             appsec_failure_block: cfg.crowdsec_appsec_failure_block,
@@ -393,7 +528,7 @@ impl CompiledCrowdSec {
             return false;
         }
         if let Some(ref path) = self.key_file {
-            let Ok(disk_raw) = std::fs::read_to_string(path) else {
+            let Ok(disk_raw) = read_bounded_key_file(path) else {
                 return false;
             };
             let current = self.api_key.read();
@@ -410,7 +545,7 @@ impl CompiledCrowdSec {
         let Some(path) = self.key_file.clone() else {
             return false;
         };
-        let Ok(Ok(raw)) = tokio::task::spawn_blocking(move || std::fs::read_to_string(&path)).await
+        let Ok(Ok(raw)) = tokio::task::spawn_blocking(move || read_bounded_key_file(&path)).await
         else {
             return false;
         };
@@ -501,10 +636,8 @@ impl CompiledCrowdSec {
         if use_cache {
             let now = Instant::now();
             let cache = self.lapi_cache.lock();
-            if let Some(entry) = cache.get(&client_ip) {
-                if now < entry.expires_at {
-                    return !entry.banned;
-                }
+            if let Some(allowed) = cache.get(&client_ip, now) {
+                return allowed;
             }
         }
 
@@ -523,6 +656,9 @@ impl CompiledCrowdSec {
                     let mut inflight = self.inflight_lapi.lock();
                     if let Some(existing_rx) = inflight.get(&client_ip) {
                         Some(existing_rx.clone())
+                    } else if inflight.len() >= MAX_LAPI_INFLIGHT {
+                        drop(inflight);
+                        return self.unverified_failure_allows();
                     } else {
                         let (tx, rx) = watch::channel(false);
                         inflight.insert(client_ip, rx);
@@ -536,16 +672,13 @@ impl CompiledCrowdSec {
                 };
                 if let Some(mut rx) = maybe_rx {
                     let Some(wait_budget) = self.remaining_lapi_budget(deadline) else {
-                        return self.current_failure_policy_allows();
+                        return self.unverified_failure_allows();
                     };
                     let _ = tokio::time::timeout(wait_budget, rx.wait_for(|&done| done)).await;
                     let cached = {
                         let now = Instant::now();
                         let cache = self.lapi_cache.lock();
-                        cache
-                            .get(&client_ip)
-                            .filter(|e| now < e.expires_at)
-                            .map(|e| !e.banned)
+                        cache.get(&client_ip, now)
                     };
                     if let Some(allowed) = cached {
                         return allowed;
@@ -557,12 +690,17 @@ impl CompiledCrowdSec {
                         }
                     }
                     if self.remaining_lapi_budget(deadline).is_none() {
-                        return self.current_failure_policy_allows();
+                        return self.unverified_failure_allows();
                     }
                 }
             }
         } else {
             None
+        };
+
+        // Enforce global outbound LAPI concurrency cap across ALL modes (including `none`).
+        let Ok(_lapi_sem_permit) = self.lapi_inflight_sem.try_acquire() else {
+            return self.unverified_failure_allows();
         };
 
         // Once the backoff window elapses, allow only a single half-open leader probe at a time.
@@ -668,28 +806,14 @@ impl CompiledCrowdSec {
         *self.lapi_backoff_until.lock() = None;
 
         if use_cache {
-            let mut cache = self.lapi_cache.lock();
-            if cache.len() >= MAX_LAPI_CACHE_ENTRIES {
-                let now_evict = Instant::now();
-                cache.retain(|_, v| now_evict < v.expires_at);
-                if cache.len() >= MAX_LAPI_CACHE_ENTRIES {
-                    // Evict oldest ~10% by earliest expiry instead of full clear() (no thundering herd).
-                    let evict_count = (cache.len() / 10).max(1);
-                    let mut entries: Vec<(IpAddr, Instant)> =
-                        cache.iter().map(|(&k, v)| (k, v.expires_at)).collect();
-                    entries.sort_unstable_by_key(|&(_, exp)| exp);
-                    for (ip, _) in entries.into_iter().take(evict_count) {
-                        cache.remove(&ip);
-                    }
-                }
+            if let Some(expires_at) = Instant::now().checked_add(self.decision_ttl) {
+                let mut cache = self.lapi_cache.lock();
+                cache.insert(
+                    client_ip,
+                    CachedDecision { banned, expires_at },
+                    MAX_LAPI_CACHE_ENTRIES,
+                );
             }
-            cache.insert(
-                client_ip,
-                CachedDecision {
-                    banned,
-                    expires_at: Instant::now() + self.decision_ttl,
-                },
-            );
         }
         !banned
     }
@@ -700,6 +824,17 @@ impl CompiledCrowdSec {
         }
         let fails = self.consecutive_lapi_failures.load(Ordering::Relaxed);
         (fails as i64) <= self.update_max_failure
+    }
+
+    /// Evaluate failure policy for an unverified request (e.g. follower deadline exhaustion or
+    /// saturated inflight table) BEFORE the leader has incremented `consecutive_lapi_failures`.
+    /// Ensures `updateMaxFailure: 0` strictly fails closed.
+    fn unverified_failure_allows(&self) -> bool {
+        if self.update_max_failure < 0 {
+            return true;
+        }
+        let fails = self.consecutive_lapi_failures.load(Ordering::Relaxed);
+        (fails.saturating_add(1) as i64) <= self.update_max_failure
     }
 
     fn handle_lapi_failure(&self, reason: &str) -> bool {
@@ -842,9 +977,43 @@ impl CompiledCrowdSec {
             *req.method_mut() = Method::POST;
             *req.uri_mut() = appsec_uri.clone();
 
+            // Inject authoritative CrowdSec AppSec control headers FIRST via `try_insert` so
+            // they are never displaced or panic even if the client sent thousands of headers.
+            let hdrs = req.headers_mut();
+            let _ = hdrs.try_insert(
+                HeaderName::from_static("x-crowdsec-appsec-api-key"),
+                api_key,
+            );
+            if let Ok(v) = HeaderValue::from_str(&client_ip.to_string()) {
+                let _ = hdrs.try_insert(HeaderName::from_static("x-crowdsec-appsec-ip"), v);
+            }
+            if let Ok(v) = HeaderValue::from_str(orig_uri) {
+                let _ = hdrs.try_insert(HeaderName::from_static("x-crowdsec-appsec-uri"), v);
+            }
+            if !req_host.is_empty() {
+                if let Ok(v) = HeaderValue::from_str(req_host) {
+                    let _ = hdrs.try_insert(HeaderName::from_static("x-crowdsec-appsec-host"), v);
+                }
+            }
+            if let Ok(v) = HeaderValue::from_str(parts.method.as_str()) {
+                let _ = hdrs.try_insert(HeaderName::from_static("x-crowdsec-appsec-verb"), v);
+            }
+            if let Some(ua) = parts.headers.get(USER_AGENT) {
+                let _ = hdrs.try_insert(
+                    HeaderName::from_static("x-crowdsec-appsec-user-agent"),
+                    ua.clone(),
+                );
+            }
+            let _ = hdrs.try_insert(
+                HeaderName::from_static("x-crowdsec-appsec-http-version"),
+                HeaderValue::from_static(http_version_code(parts.version)),
+            );
+            if body_len > 0 {
+                let _ = hdrs.try_insert(CONTENT_LENGTH, HeaderValue::from(body_len));
+            }
+
             // Forward original request headers, excluding hop-by-hop, Host, Content-Length, and
             // any client-supplied `X-Crowdsec-Appsec-*` headers (anti-spoofing).
-            let hdrs = req.headers_mut();
             for (name, val) in &parts.headers {
                 let s = name.as_str();
                 if *name == HOST
@@ -854,40 +1023,9 @@ impl CompiledCrowdSec {
                 {
                     continue;
                 }
-                hdrs.append(name.clone(), val.clone());
-            }
-
-            // Inject authoritative CrowdSec AppSec control headers
-            hdrs.insert(
-                HeaderName::from_static("x-crowdsec-appsec-api-key"),
-                api_key,
-            );
-            if let Ok(v) = HeaderValue::from_str(&client_ip.to_string()) {
-                hdrs.insert(HeaderName::from_static("x-crowdsec-appsec-ip"), v);
-            }
-            if let Ok(v) = HeaderValue::from_str(orig_uri) {
-                hdrs.insert(HeaderName::from_static("x-crowdsec-appsec-uri"), v);
-            }
-            if !req_host.is_empty() {
-                if let Ok(v) = HeaderValue::from_str(req_host) {
-                    hdrs.insert(HeaderName::from_static("x-crowdsec-appsec-host"), v);
+                if hdrs.try_append(name.clone(), val.clone()).is_err() {
+                    break;
                 }
-            }
-            if let Ok(v) = HeaderValue::from_str(parts.method.as_str()) {
-                hdrs.insert(HeaderName::from_static("x-crowdsec-appsec-verb"), v);
-            }
-            if let Some(ua) = parts.headers.get(USER_AGENT) {
-                hdrs.insert(
-                    HeaderName::from_static("x-crowdsec-appsec-user-agent"),
-                    ua.clone(),
-                );
-            }
-            hdrs.insert(
-                HeaderName::from_static("x-crowdsec-appsec-http-version"),
-                HeaderValue::from_static(http_version_code(parts.version)),
-            );
-            if body_len > 0 {
-                hdrs.insert(CONTENT_LENGTH, HeaderValue::from(body_len));
             }
 
             let Some(appsec_budget) = self.remaining_lapi_budget(body_read_deadline) else {

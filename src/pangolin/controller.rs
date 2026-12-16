@@ -33,7 +33,7 @@ use tracing::{info, warn};
 const MAX_CONFIG_RESPONSE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
 const POLL_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PangolinControllerConfig {
     pub endpoint: String,
     pub poll_interval: Duration,
@@ -57,6 +57,33 @@ pub struct PangolinControllerConfig {
     pub server: ServerConfig,
     pub tls_enabled: bool,
     pub acme: AcmeManagerConfig,
+}
+
+impl std::fmt::Debug for PangolinControllerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PangolinControllerConfig")
+            .field(
+                "endpoint",
+                &crate::config::redact_url_userinfo(&self.endpoint),
+            )
+            .field("poll_interval", &self.poll_interval)
+            .field(
+                "config_token",
+                &self.config_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "api_base_url",
+                &crate::config::redact_url_userinfo(&self.api_base_url),
+            )
+            .field("dynamic_config_path", &self.dynamic_config_path)
+            .field("dashboard_domain", &self.dashboard_domain)
+            .field("http_entrypoint", &self.http_entrypoint)
+            .field("https_entrypoint", &self.https_entrypoint)
+            .field("insecure_skip_verify", &self.insecure_skip_verify)
+            .field("tls_enabled", &self.tls_enabled)
+            .field("acme", &self.acme)
+            .finish()
+    }
 }
 
 /// Live handles exposed by `spawn_pangolin_reconciler` (also used directly in integration tests).
@@ -267,7 +294,7 @@ pub fn spawn_pangolin_reconciler(
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         info!(
-            endpoint = %cfg.endpoint,
+            endpoint = %crate::config::redact_url_userinfo(&cfg.endpoint),
             poll_interval_ms = cfg.poll_interval.as_millis() as u64,
             allow_raw_resources = cfg.allow_raw_resources,
             tls_enabled = tls_mode,
@@ -293,7 +320,11 @@ pub fn spawn_pangolin_reconciler(
             {
                 Ok(b) => b,
                 Err(e) => {
-                    warn!(endpoint = %cfg.endpoint, error = %e, "failed to poll Pangolin traefik-config");
+                    warn!(
+                        endpoint = %crate::config::redact_url_userinfo(&cfg.endpoint),
+                        error = %e,
+                        "failed to poll Pangolin traefik-config"
+                    );
                     // Still allow dead L4 listener tasks to recover on tick even if Pangolin API is unreachable.
                     worker_l4.reconcile(&last_l4_state);
                     continue;
@@ -331,8 +362,9 @@ pub fn spawn_pangolin_reconciler(
                 None => None,
             };
 
-            // Hash any referenced `crowdsecLapiKeyFile` contents into the config digest so key
-            // rotations trigger reconciliation automatically without touching dynamic_config.yml.
+            // Hash any local `@file`-referenced `crowdsecLapiKeyFile` contents into the config
+            // digest using bounded regular-file reads so key rotations trigger reconciliation
+            // without risking `/dev/zero` hangs or OOM.
             let key_file_digests: Vec<Option<Vec<u8>>> = if last_key_files.is_empty() {
                 Vec::new()
             } else {
@@ -340,7 +372,11 @@ pub fn spawn_pangolin_reconciler(
                 tokio::task::spawn_blocking(move || {
                     paths
                         .into_iter()
-                        .map(|p| std::fs::read(&p).ok())
+                        .map(|p| {
+                            crate::middleware::crowdsec::read_bounded_key_file(&p)
+                                .ok()
+                                .map(String::into_bytes)
+                        })
                         .collect::<Vec<_>>()
                 })
                 .await
@@ -430,13 +466,21 @@ pub fn spawn_pangolin_reconciler(
                     next_state.config.startup_tls_enabled = tls_mode;
                     next_state.config.allow_encoded_slash = cfg.allow_encoded_slash;
                     let metrics_ref = Arc::clone(&next_state.metrics);
-                    // Commit TLS/mTLS & L4 listeners, publish live state, THEN mark /__ready
+                    // Commit TLS/mTLS (offloaded off async worker since CA file I/O + TLS build
+                    // may block) & L4 listeners, publish live state, THEN mark /__ready
                     if tls_mode {
-                        worker_acme.update_desired_with_options(
-                            translated.cert_orders,
-                            translated.mtls_hosts,
-                            Some(translated.default_tls_options),
-                        );
+                        let acme_bg = Arc::clone(&worker_acme);
+                        let cert_orders = translated.cert_orders;
+                        let mtls_hosts = translated.mtls_hosts;
+                        let default_tls_options = translated.default_tls_options;
+                        let _ = tokio::task::spawn_blocking(move || {
+                            acme_bg.update_desired_with_options(
+                                cert_orders,
+                                mtls_hosts,
+                                Some(default_tls_options),
+                            );
+                        })
+                        .await;
                     }
                     worker_l4.reconcile(&translated.l4_state);
                     last_l4_state = translated.l4_state;
@@ -495,7 +539,11 @@ fn build_file_provider_config(
     if let Some(bytes) = file_bytes {
         let content = std::str::from_utf8(bytes)
             .map_err(|_| "static dynamic_config.yml is not valid UTF-8".to_string())?;
-        let file_cfg = serde_saphyr::from_str::<TraefikDynamicConfig>(content)
+        let mut opts = serde_saphyr::Options::default();
+        // Never embed surrounding YAML lines in parse errors (may contain CrowdSec keys or headers).
+        opts.with_snippet = false;
+        opts.strict_booleans = true;
+        let file_cfg = serde_saphyr::from_str_with_options::<TraefikDynamicConfig>(content, opts)
             .map_err(|e| format!("invalid YAML in static dynamic_config.yml: {e}"))?;
         base.merge(file_cfg);
     }
@@ -508,6 +556,19 @@ async fn fetch_pangolin_config(
     endpoint: &str,
     token: Option<&str>,
 ) -> Result<Vec<u8>, String> {
+    if let Ok(uri) = endpoint.parse::<http::Uri>() {
+        if uri.scheme_str() == Some("http")
+            && token.is_some_and(|t| !t.trim().is_empty())
+            && !uri
+                .host()
+                .is_some_and(crate::cluster::store::is_loopback_host)
+        {
+            warn!(
+                endpoint = %crate::config::redact_url_userinfo(endpoint),
+                "sending Pangolin config_token over cleartext non-loopback HTTP"
+            );
+        }
+    }
     let mut builder = Request::builder().method(Method::GET).uri(endpoint);
     if let Some(tok) = token.filter(|t| !t.trim().is_empty()) {
         let hv = HeaderValue::from_str(&format!("Bearer {}", tok.trim()))
@@ -544,17 +605,17 @@ async fn fetch_pangolin_config(
 
 fn collect_crowdsec_key_files(
     file_cfg: &TraefikDynamicConfig,
-    http_cfg: &TraefikDynamicConfig,
+    _http_cfg: &TraefikDynamicConfig,
 ) -> Vec<PathBuf> {
+    // Only watch `crowdsecLapiKeyFile` paths from trusted local `@file` config — never from
+    // remotely polled `@http` config (prevents remote arbitrary local file reads).
     let mut set = std::collections::BTreeSet::new();
-    for cfg in [file_cfg, http_cfg] {
-        if let Some(http) = &cfg.http {
-            for mw in http.middlewares.values() {
-                if let Some(cs) = mw.plugin.as_ref().and_then(|p| p.crowdsec.as_ref()) {
-                    let p = cs.crowdsec_lapi_key_file.trim();
-                    if !p.is_empty() {
-                        set.insert(PathBuf::from(p));
-                    }
+    if let Some(http) = &file_cfg.http {
+        for mw in http.middlewares.values() {
+            if let Some(cs) = mw.plugin.as_ref().and_then(|p| p.crowdsec.as_ref()) {
+                let p = cs.crowdsec_lapi_key_file.trim();
+                if !p.is_empty() {
+                    set.insert(PathBuf::from(p));
                 }
             }
         }

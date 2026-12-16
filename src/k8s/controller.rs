@@ -49,7 +49,7 @@ pub async fn run_kube_controller(
 ) -> std::io::Result<()> {
     let (stop_tx, stop_rx) = watch::channel(false);
     let _stop_guard = ShutdownOnDrop(stop_tx.clone());
-    let mut handles = spawn_kube_reconciler(client, cfg, stop_rx);
+    let mut handles = spawn_kube_reconciler(client, cfg, stop_rx)?;
 
     let res = run_server_thread_per_core(
         Arc::clone(&handles.state_holder),
@@ -75,13 +75,13 @@ pub fn spawn_kube_reconciler(
     client: KubeClient,
     cfg: KubeControllerConfig,
     shutdown: watch::Receiver<bool>,
-) -> KubeControllerHandles {
+) -> std::io::Result<KubeControllerHandles> {
     // Dedicated TLS mode when `--tls`, `--http-listen`, or `server.tls` is configured:
     // initialize with an empty SniCertResolver so the HTTPS port never speaks plaintext HTTP.
     let tls_mode = cfg.tls_enabled || cfg.server.http_listen.is_some() || cfg.server.tls.is_some();
     let empty_initial = translate_snapshot(&KubeSnapshot::default(), &cfg);
     let mut initial_state = GatewayState::from_config(&empty_initial.config)
-        .expect("initial empty kube GatewayState must compile");
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
     // Reflect the live dynamic TLS listener in `startup_tls_enabled` so subsequent reconciles
     // (`GatewayState::from_config_reloading`) preserve `--https-redirect` even when `server.tls` is `None`.
     initial_state.config.startup_tls_enabled = tls_mode;
@@ -90,13 +90,10 @@ pub fn spawn_kube_reconciler(
     let state_holder = Arc::new(ArcSwap::from_pointee(initial_state));
     let initial_acceptor = if tls_mode {
         let resolver = Arc::new(SniCertResolver::empty());
-        Some(
-            build_tls_acceptor_with_resolver(
-                resolver,
-                cfg.server.tls.as_ref().and_then(|t| t.client_auth.as_ref()),
-            )
-            .expect("empty SniCertResolver acceptor must build"),
-        )
+        Some(build_tls_acceptor_with_resolver(
+            resolver,
+            cfg.server.tls.as_ref().and_then(|t| t.client_auth.as_ref()),
+        )?)
     } else {
         None
     };
@@ -324,6 +321,7 @@ pub fn spawn_kube_reconciler(
             let translated = translate_snapshot(&snap_clone, &cfg);
 
             // 1. Update SNI TLS acceptor atomically when certificates changed (offloaded from async worker)
+            let mut tls_ok = true;
             if tls_mode {
                 let fp = cert_fingerprint(&translated.pem_certs);
                 if fp != last_cert_fingerprint {
@@ -349,12 +347,14 @@ pub fn spawn_kube_reconciler(
                             info!("k8s reconciler updated SNI TLS certificates");
                         }
                         Ok(Err(err)) => {
+                            tls_ok = false;
                             error!(
                                 error = %err,
                                 "k8s reconciler failed to build TLS acceptor; keeping previous certs"
                             );
                         }
                         Err(err) => {
+                            tls_ok = false;
                             error!(
                                 error = %err,
                                 "k8s reconciler TLS builder task panicked; keeping previous certs"
@@ -395,8 +395,8 @@ pub fn spawn_kube_reconciler(
                 }
             }
 
-            // Mark `/__ready` healthy only once initial LISTs completed AND config compiled cleanly.
-            if !marked_ready && compile_ok && rec_syncs.load(Ordering::Acquire) == 0 {
+            // Mark `/__ready` healthy only once initial LISTs completed, TLS built cleanly, and config compiled.
+            if !marked_ready && compile_ok && tls_ok && rec_syncs.load(Ordering::Acquire) == 0 {
                 marked_ready = true;
                 rec_state.load().metrics.set_ready(true);
                 info!("k8s initial resource sync complete; /__ready is now healthy");
@@ -416,13 +416,13 @@ pub fn spawn_kube_reconciler(
         }
     });
 
-    KubeControllerHandles {
+    Ok(KubeControllerHandles {
         state_holder,
         tls_holder,
         is_leader,
         reconciled,
         leader_task,
-    }
+    })
 }
 
 async fn run_status_worker(

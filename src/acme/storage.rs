@@ -31,7 +31,7 @@ pub struct StoredAccountMeta {
     pub jwk_thumbprint: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct StoredCert {
     /// Stable unique key derived from leaf certificate SHA-256 hex (prevents SAN[0] collisions).
     pub fingerprint: String,
@@ -40,6 +40,29 @@ pub struct StoredCert {
     pub cert_pem: Vec<u8>,
     pub key_pem: Vec<u8>,
     pub not_after_unix: u64,
+}
+
+impl std::fmt::Debug for StoredCert {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredCert")
+            .field("fingerprint", &self.fingerprint)
+            .field("main_domain", &self.main_domain)
+            .field("sans", &self.sans)
+            .field("cert_pem_bytes", &self.cert_pem.len())
+            .field("key_pem", &"[REDACTED]")
+            .field("not_after_unix", &self.not_after_unix)
+            .finish()
+    }
+}
+
+impl Drop for StoredCert {
+    fn drop(&mut self) {
+        for b in self.key_pem.iter_mut() {
+            // SAFETY: `b` is a valid mutable reference to an initialized `u8`.
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl StoredCert {

@@ -10,7 +10,7 @@ use hyper_util::rt::TokioExecutor;
 use opentelemetry::propagation::TextMapPropagator;
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry::Context as OtelContext;
-use opentelemetry_http::{HeaderExtractor, HeaderInjector, HttpClient, HttpError};
+use opentelemetry_http::{HeaderExtractor, HttpClient, HttpError};
 use opentelemetry_otlp::tonic_types::metadata::MetadataMap;
 use opentelemetry_otlp::{SpanExporter, WithExportConfig, WithHttpConfig, WithTonicConfig};
 use opentelemetry_sdk::propagation::TraceContextPropagator;
@@ -131,22 +131,24 @@ impl HttpClient for HyperOtlpClient {
     {
         Box::pin(async move {
             let client = self.client.clone();
-            let timeout = self.timeout;
+            let timeout = self.timeout.min(crate::config::duration::MAX_SAFE_DURATION);
             let (parts, body) = request.into_parts();
             let hyper_req = Request::from_parts(parts, Full::new(body));
 
             let task = self.handle.spawn(async move {
-                let resp = tokio::time::timeout(timeout, client.request(hyper_req))
+                // Single overall deadline spanning both request send and full response body read
+                // so a slow-dripping OTLP endpoint cannot stall the batch exporter indefinitely.
+                let deadline = tokio::time::Instant::now() + timeout;
+                let resp = tokio::time::timeout_at(deadline, client.request(hyper_req))
                     .await
                     .map_err(|_| -> HttpError { "OTLP HTTP export timed out".into() })?
                     .map_err(|e| -> HttpError { Box::new(e) })?;
 
                 let (resp_parts, mut resp_body) = resp.into_parts();
                 let mut buf = Vec::new();
-                while let Some(frame_res) =
-                    tokio::time::timeout(timeout, resp_body.frame())
-                        .await
-                        .map_err(|_| -> HttpError { "OTLP HTTP response read timed out".into() })?
+                while let Some(frame_res) = tokio::time::timeout_at(deadline, resp_body.frame())
+                    .await
+                    .map_err(|_| -> HttpError { "OTLP HTTP response read timed out".into() })?
                 {
                     let frame = frame_res.map_err(|e| -> HttpError { Box::new(e) })?;
                     if let Ok(data) = frame.into_data() {
@@ -209,7 +211,7 @@ fn resolve_otlp_timeout() -> Duration {
     if let Some(ms_str) = raw {
         if let Ok(ms) = ms_str.trim().parse::<u64>() {
             if ms > 0 {
-                return Duration::from_millis(ms);
+                return Duration::from_millis(ms).min(crate::config::duration::MAX_SAFE_DURATION);
             }
         }
     }
@@ -233,7 +235,12 @@ pub fn build_tracer_provider(
                 builder = builder.with_endpoint(ep.clone());
             }
             if !cfg.headers.is_empty() {
-                let mut hdr_map = HeaderMap::with_capacity(cfg.headers.len());
+                let mut hdr_map =
+                    HeaderMap::try_with_capacity(cfg.headers.len()).map_err(|_| {
+                        ConfigError::Compile(
+                            "tracing.headers exceeds HeaderMap capacity limit".into(),
+                        )
+                    })?;
                 for (k, v) in &cfg.headers {
                     let name = HeaderName::from_bytes(k.as_bytes()).map_err(|e| {
                         ConfigError::Compile(format!("invalid tracing.headers key '{k}': {e}"))
@@ -243,7 +250,11 @@ pub fn build_tracer_provider(
                             "invalid tracing.headers value for '{k}': {e}"
                         ))
                     })?;
-                    hdr_map.insert(name, val);
+                    hdr_map.try_insert(name, val).map_err(|_| {
+                        ConfigError::Compile(
+                            "tracing.headers exceeds HeaderMap capacity limit".into(),
+                        )
+                    })?;
                 }
                 builder = builder.with_metadata(MetadataMap::from_headers(hdr_map));
             }
@@ -299,13 +310,19 @@ pub fn init_logging_and_tracing(
                 tracing_subscriber::fmt()
                     .with_env_filter(filter)
                     .json()
-                    .init();
+                    .try_init()
+                    .map_err(|e| {
+                        ConfigError::Compile(format!("failed to install tracing subscriber: {e}"))
+                    })?;
             }
             LogFormat::Pretty => {
                 tracing_subscriber::fmt()
                     .with_env_filter(filter)
                     .compact()
-                    .init();
+                    .try_init()
+                    .map_err(|e| {
+                        ConfigError::Compile(format!("failed to install tracing subscriber: {e}"))
+                    })?;
             }
         }
         return Ok(TelemetryGuard::disabled());
@@ -327,7 +344,10 @@ pub fn init_logging_and_tracing(
                         .with_tracer(tracer)
                         .with_filter(otel_filter),
                 )
-                .init();
+                .try_init()
+                .map_err(|e| {
+                    ConfigError::Compile(format!("failed to install tracing subscriber: {e}"))
+                })?;
         }
         LogFormat::Pretty => {
             tracing_subscriber::registry()
@@ -341,7 +361,10 @@ pub fn init_logging_and_tracing(
                         .with_tracer(tracer)
                         .with_filter(otel_filter),
                 )
-                .init();
+                .try_init()
+                .map_err(|e| {
+                    ConfigError::Compile(format!("failed to install tracing subscriber: {e}"))
+                })?;
         }
     }
 
@@ -359,12 +382,26 @@ pub fn extract_parent_context(headers: &HeaderMap, trust_incoming: bool) -> Otel
     TraceContextPropagator::new().extract(&HeaderExtractor(headers))
 }
 
+struct SafeHeaderInjector<'a>(&'a mut HeaderMap);
+
+impl opentelemetry::propagation::Injector for SafeHeaderInjector<'_> {
+    #[inline]
+    fn set(&mut self, key: &str, value: String) {
+        if let (Ok(name), Ok(val)) = (
+            HeaderName::from_bytes(key.as_bytes()),
+            HeaderValue::from_str(&value),
+        ) {
+            let _ = self.0.try_insert(name, val);
+        }
+    }
+}
+
 /// Inject W3C `traceparent`/`tracestate` for `span` into outgoing upstream request headers,
-/// replacing any client-supplied copies.
+/// replacing any client-supplied copies without ever panicking on `HeaderMap::MAX_SIZE`.
 #[inline]
 pub fn inject_span_context(span: &tracing::Span, headers: &mut HeaderMap) {
     headers.remove("traceparent");
     headers.remove("tracestate");
     let cx = span.context();
-    TraceContextPropagator::new().inject_context(&cx, &mut HeaderInjector(headers));
+    TraceContextPropagator::new().inject_context(&cx, &mut SafeHeaderInjector(headers));
 }
