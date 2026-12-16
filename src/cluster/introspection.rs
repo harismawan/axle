@@ -37,10 +37,20 @@ fn encode_value(active: bool, claims: Option<&serde_json::Map<String, Value>>) -
         active,
         claims: claims_ref,
     };
-    serde_json::to_vec(&payload).ok().map(Bytes::from)
+    let encoded = serde_json::to_vec(&payload).ok()?;
+    if encoded.len() > MAX_L2_INTROSPECTION_BYTES {
+        return None;
+    }
+    Some(Bytes::from(encoded))
 }
 
+/// Maximum allowed L2 Redis introspection cache payload size (64 KiB).
+const MAX_L2_INTROSPECTION_BYTES: usize = 64 * 1024;
+
 fn decode_value(raw: &[u8]) -> Option<(bool, Arc<serde_json::Map<String, Value>>)> {
+    if raw.len() > MAX_L2_INTROSPECTION_BYTES {
+        return None;
+    }
     let decoded: DecodedIntrospection = serde_json::from_slice(raw).ok()?;
     let claims = if decoded.active {
         Arc::new(decoded.claims)

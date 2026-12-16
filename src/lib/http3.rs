@@ -8,10 +8,12 @@
 use crate::middleware::auth::ClientCertIdentity;
 use crate::proxy::l7::{handle_h3_request, ip_to_header_value, GatewayState, IncomingReqBody};
 use crate::server::TlsAcceptorHolder;
-use crate::tls::{build_quinn_server_config_from_rustls, QuicTransportSettings};
+use crate::tls::{
+    build_quinn_server_config_with_token_key, generate_quic_token_key, QuicTransportSettings,
+};
 use arc_swap::ArcSwap;
 use bytes::{Buf, Bytes};
-use http::header::{HeaderName, CONTENT_LENGTH};
+use http::header::HeaderName;
 use http::{Method, Response};
 use http_body_util::BodyExt;
 use hyper::body::Frame;
@@ -26,10 +28,16 @@ use tokio::task::JoinSet;
 use tracing::{debug, warn};
 
 /// Shared QUIC `ServerConfig` cache across all thread-per-core `SO_REUSEPORT` workers so every
-/// worker starts with — and rotates to — the exact same `quinn::ServerConfig` (and QUIC
-/// `token_key`), preventing `NEW_TOKEN` decryption mismatches across workers or after TLS reload.
-pub type SharedQuicServerConfig =
-    Arc<Mutex<Option<(Arc<rustls::ServerConfig>, Arc<quinn::ServerConfig>)>>>;
+/// worker starts with — and rotates to — the exact same `quinn::ServerConfig` (with a persistent
+/// `HandshakeTokenKey` and shared `EndpointConfig` `reset_key`), preventing `NEW_TOKEN` / Retry /
+/// stateless-reset mismatches across workers or after TLS reload.
+pub struct SharedQuicState {
+    token_key: Arc<dyn quinn::crypto::HandshakeTokenKey>,
+    endpoint_cfg: quinn::EndpointConfig,
+    current: Mutex<Option<(Arc<rustls::ServerConfig>, Arc<quinn::ServerConfig>)>>,
+}
+
+pub type SharedQuicServerConfig = Arc<SharedQuicState>;
 
 /// Build the initial `(rustls, quinn)` `ServerConfig` pair from `tls_holder` and wrap it in a
 /// `SharedQuicServerConfig` shared across all `SO_REUSEPORT` HTTP/3 workers.
@@ -45,19 +53,30 @@ pub fn build_initial_http3_config(
         )
     })?;
     let rustls_cfg = Arc::clone(acceptor.config());
-    let quic_cfg = build_quinn_server_config_from_rustls(&rustls_cfg, transport_settings)?;
-    let shared = Arc::new(Mutex::new(Some((rustls_cfg, Arc::clone(&quic_cfg)))));
+    let token_key = generate_quic_token_key()?;
+    let quic_cfg = build_quinn_server_config_with_token_key(
+        &rustls_cfg,
+        transport_settings,
+        Some(Arc::clone(&token_key)),
+    )?;
+    let shared = Arc::new(SharedQuicState {
+        token_key,
+        endpoint_cfg: quinn::EndpointConfig::default(),
+        current: Mutex::new(Some((rustls_cfg, Arc::clone(&quic_cfg)))),
+    });
     Ok((quic_cfg, shared))
 }
 
 /// Bind a `quinn::Endpoint` onto a pre-created non-blocking `std::net::UdpSocket` (e.g. a
-/// per-worker `SO_REUSEPORT` socket) attached to the current Tokio runtime.
+/// per-worker `SO_REUSEPORT` socket) attached to the current Tokio runtime, sharing the
+/// `EndpointConfig` (and stateless `reset_key`) from `shared_quic`.
 pub fn bind_http3_endpoint_from_socket(
     socket: std::net::UdpSocket,
     initial_cfg: &quinn::ServerConfig,
+    shared_quic: &SharedQuicServerConfig,
 ) -> io::Result<quinn::Endpoint> {
     quinn::Endpoint::new(
-        quinn::EndpointConfig::default(),
+        shared_quic.endpoint_cfg.clone(),
         Some(initial_cfg.clone()),
         socket,
         Arc::new(quinn::TokioRuntime),
@@ -123,22 +142,66 @@ struct H3ConnCtx {
     peer_ip_header: http::HeaderValue,
     #[cfg(feature = "pangolin")]
     negotiated_sni: Option<Arc<str>>,
+    #[cfg(feature = "pangolin")]
+    handshake_mtls_policy: u64,
+    handshake_listener_mtls_policy: u64,
     client_cert: Option<ClientCertIdentity>,
     serve_ops: bool,
     header_read_timeout: Duration,
 }
 
+/// Validate RFC 9114 §4.2 forbidden HTTP/3 request headers (`connection`, `keep-alive`,
+/// `proxy-connection`, `transfer-encoding`, `upgrade`, `te` != `trailers`) and RFC 9110 §8.6
+/// `Content-Length` syntax / consistency in a single linear pass over `headers`.
 #[inline]
-fn request_may_have_body(parts: &http::request::Parts) -> bool {
-    if !matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS) {
-        return true;
+fn validate_h3_request_headers(headers: &http::HeaderMap) -> Result<Option<u64>, &'static str> {
+    let mut content_length: Option<u64> = None;
+    for (name, val) in headers.iter() {
+        let lower = name.as_str();
+        match lower {
+            "connection" | "transfer-encoding" | "upgrade" | "keep-alive" | "proxy-connection" => {
+                return Err("forbidden connection-specific header in HTTP/3 request");
+            }
+            "te" => {
+                let Ok(s) = val.to_str() else {
+                    return Err("invalid TE header in HTTP/3 request");
+                };
+                if !s.trim().eq_ignore_ascii_case("trailers") {
+                    return Err("RFC 9114 forbids TE values other than 'trailers' in HTTP/3");
+                }
+            }
+            "content-length" => {
+                let Ok(s) = val.to_str() else {
+                    return Err("non-ASCII Content-Length header in HTTP/3 request");
+                };
+                for part in s.split(',') {
+                    let p = part.trim();
+                    if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err("malformed Content-Length header in HTTP/3 request");
+                    }
+                    let parsed: u64 = p
+                        .parse()
+                        .map_err(|_| "Content-Length overflow in HTTP/3 request")?;
+                    if let Some(prev) = content_length {
+                        if prev != parsed {
+                            return Err("conflicting Content-Length headers in HTTP/3 request");
+                        }
+                    } else {
+                        content_length = Some(parsed);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
-    parts
-        .headers
-        .get(CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .is_some_and(|n| n > 0)
+    Ok(content_length)
+}
+
+#[inline]
+fn should_probe_empty_body(parts: &http::request::Parts, declared_cl: Option<u64>) -> bool {
+    declared_cl == Some(0)
+        || (declared_cl.is_none()
+            && matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS))
 }
 
 /// Accept and serve HTTP/3 (QUIC) connections until `shutdown` resolves.
@@ -165,7 +228,7 @@ pub async fn serve_http3_listener(
     // exact `quinn::ServerConfig` (and `token_key`) bound on `endpoint`. Keeping a strong
     // `Arc<rustls::ServerConfig>` also guarantees `Arc::ptr_eq` cannot hit address reuse.
     let mut cached_quic: Option<(Arc<rustls::ServerConfig>, Arc<quinn::ServerConfig>)> =
-        shared_quic.lock().clone();
+        shared_quic.current.lock().clone();
 
     let handshake_budget = (conn_semaphore.available_permits() / 4).clamp(16, 1024);
     let handshake_sem = Arc::new(Semaphore::new(handshake_budget));
@@ -184,6 +247,84 @@ pub async fn serve_http3_listener(
             incoming_opt = endpoint.accept() => {
                 let Some(incoming) = incoming_opt else {
                     break;
+                };
+
+                // Sync endpoint QUIC config BEFORE `incoming.retry()` so TLS rotations propagate
+                // to every worker immediately while keeping the persistent `HandshakeTokenKey`.
+                let state_snap = state_holder.load();
+                let transport_settings = QuicTransportSettings::from_server_config(&state_snap.config.server);
+                let handshake_timeout = state_snap.config.server.tls_handshake_timeout;
+                let header_read_timeout = state_snap.config.server.header_read_timeout;
+                let idle_timeout = state_snap.config.server.idle_timeout;
+                let max_field_section_size = state_snap.config.server.http3_max_field_section_size;
+                drop(state_snap);
+
+                #[cfg(feature = "pangolin")]
+                let handshake_mtls_policy: u64;
+                let (quic_cfg, handshake_listener_mtls_policy) = {
+                    let guard = tls_holder.load();
+                    let Some(acceptor) = guard.as_ref().as_ref() else {
+                        incoming.refuse();
+                        continue;
+                    };
+                    let rustls_cfg = acceptor.config();
+                    let policy_hash = crate::tls::listener_mtls_policy_hash_for_config(rustls_cfg);
+                    #[cfg(feature = "pangolin")]
+                    {
+                        handshake_mtls_policy =
+                            crate::tls::default_mtls_policy_hash_for_config(rustls_cfg);
+                    }
+                    let quic_cfg = match &cached_quic {
+                        Some((cached_tls, cfg)) if Arc::ptr_eq(cached_tls, rustls_cfg) => {
+                            Arc::clone(cfg)
+                        }
+                        _ => {
+                            let rotated = {
+                                let mut shared = shared_quic.current.lock();
+                                if let Some((s_tls, s_cfg)) = shared.as_ref() {
+                                    if Arc::ptr_eq(s_tls, rustls_cfg) {
+                                        Ok(Arc::clone(s_cfg))
+                                    } else {
+                                        build_quinn_server_config_with_token_key(
+                                            rustls_cfg,
+                                            transport_settings,
+                                            Some(Arc::clone(&shared_quic.token_key)),
+                                        )
+                                        .inspect(|new_cfg| {
+                                            *shared = Some((
+                                                Arc::clone(rustls_cfg),
+                                                Arc::clone(new_cfg),
+                                            ));
+                                        })
+                                    }
+                                } else {
+                                    build_quinn_server_config_with_token_key(
+                                        rustls_cfg,
+                                        transport_settings,
+                                        Some(Arc::clone(&shared_quic.token_key)),
+                                    )
+                                    .inspect(|new_cfg| {
+                                        *shared =
+                                            Some((Arc::clone(rustls_cfg), Arc::clone(new_cfg)));
+                                    })
+                                }
+                            };
+                            match rotated {
+                                Ok(new_cfg) => {
+                                    endpoint.set_server_config(Some((*new_cfg).clone()));
+                                    cached_quic =
+                                        Some((Arc::clone(rustls_cfg), Arc::clone(&new_cfg)));
+                                    new_cfg
+                                }
+                                Err(e) => {
+                                    warn!(error = %e, "failed to rebuild QUIC TLS config after cert rotation");
+                                    incoming.refuse();
+                                    continue;
+                                }
+                            }
+                        }
+                    };
+                    (quic_cfg, policy_hash)
                 };
 
                 // Stateless address validation before consuming any semaphore permit or spawning
@@ -207,75 +348,6 @@ pub async fn serve_http3_listener(
                     continue;
                 };
 
-                let state_snap = state_holder.load();
-                let transport_settings = QuicTransportSettings::from_server_config(&state_snap.config.server);
-                let handshake_timeout = state_snap.config.server.tls_handshake_timeout;
-                let header_read_timeout = state_snap.config.server.header_read_timeout;
-                let idle_timeout = state_snap.config.server.idle_timeout;
-                let max_field_section_size = state_snap.config.server.http3_max_field_section_size;
-                drop(state_snap);
-
-                // Resolve (or lazily refresh) the QUIC ServerConfig from the current TlsAcceptor.
-                // On TLS rotation, coordinate through `shared_quic` so every SO_REUSEPORT worker
-                // adopts the exact same `quinn::ServerConfig` (same `token_key`) and syncs its
-                // endpoint's server config for Retry/NEW_TOKEN decryption.
-                let quic_cfg = {
-                    let guard = tls_holder.load();
-                    let Some(acceptor) = guard.as_ref().as_ref() else {
-                        incoming.refuse();
-                        continue;
-                    };
-                    let rustls_cfg = acceptor.config();
-                    match &cached_quic {
-                        Some((cached_tls, cfg)) if Arc::ptr_eq(cached_tls, rustls_cfg) => {
-                            Arc::clone(cfg)
-                        }
-                        _ => {
-                            let rotated = {
-                                let mut shared = shared_quic.lock();
-                                if let Some((s_tls, s_cfg)) = shared.as_ref() {
-                                    if Arc::ptr_eq(s_tls, rustls_cfg) {
-                                        Ok(Arc::clone(s_cfg))
-                                    } else {
-                                        build_quinn_server_config_from_rustls(
-                                            rustls_cfg,
-                                            transport_settings,
-                                        )
-                                        .inspect(|new_cfg| {
-                                            *shared = Some((
-                                                Arc::clone(rustls_cfg),
-                                                Arc::clone(new_cfg),
-                                            ));
-                                        })
-                                    }
-                                } else {
-                                    build_quinn_server_config_from_rustls(
-                                        rustls_cfg,
-                                        transport_settings,
-                                    )
-                                    .inspect(|new_cfg| {
-                                        *shared =
-                                            Some((Arc::clone(rustls_cfg), Arc::clone(new_cfg)));
-                                    })
-                                }
-                            };
-                            match rotated {
-                                Ok(new_cfg) => {
-                                    endpoint.set_server_config(Some((*new_cfg).clone()));
-                                    cached_quic =
-                                        Some((Arc::clone(rustls_cfg), Arc::clone(&new_cfg)));
-                                    new_cfg
-                                }
-                                Err(e) => {
-                                    warn!(error = %e, "failed to rebuild QUIC TLS config after cert rotation");
-                                    incoming.refuse();
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                };
-
                 let connecting = match incoming.accept_with(quic_cfg) {
                     Ok(c) => c,
                     Err(e) => {
@@ -292,6 +364,9 @@ pub async fn serve_http3_listener(
                         connecting,
                         hs_permit,
                         st_holder,
+                        #[cfg(feature = "pangolin")]
+                        handshake_mtls_policy,
+                        handshake_listener_mtls_policy,
                         serve_ops,
                         handshake_timeout,
                         header_read_timeout,
@@ -324,6 +399,8 @@ async fn serve_h3_connection(
     connecting: quinn::Connecting,
     hs_permit: tokio::sync::OwnedSemaphorePermit,
     state_holder: Arc<ArcSwap<GatewayState>>,
+    #[cfg(feature = "pangolin")] handshake_mtls_policy: u64,
+    handshake_listener_mtls_policy: u64,
     serve_ops: bool,
     handshake_timeout: Duration,
     header_read_timeout: Duration,
@@ -379,14 +456,26 @@ async fn serve_h3_connection(
         peer_ip_header,
         #[cfg(feature = "pangolin")]
         negotiated_sni,
+        #[cfg(feature = "pangolin")]
+        handshake_mtls_policy,
+        handshake_listener_mtls_policy,
         client_cert,
         serve_ops,
         header_read_timeout,
     });
 
+    // Clamp `max_field_section_size` to <= 192 KiB so QPACK header counts stay below 5,958
+    // (`196_608 / 33 = 5,957 < 6,554`). In `http 1.6`, `HeaderMap` starts with deterministic
+    // `FnvHasher` and when `Danger::Yellow` triggers at `indices.len() == 32_768`, any map with
+    // `entries.len() * 5 >= 32_768` (`>= 6,554` entries) attempts `try_grow(65_536)` and panics.
+    // Staying <= 192 KiB forces the safe in-place `Danger::Red` SipHash rebuild path instead,
+    // and also keeps the value well below `quinn::VarInt::MAX`.
+    const MAX_SAFE_H3_FIELD_SECTION_SIZE: usize = 192 * 1024;
+    let safe_field_section_size =
+        max_field_section_size.clamp(1024, MAX_SAFE_H3_FIELD_SECTION_SIZE) as u64;
     let mut h3_conn: h3::server::Connection<h3_quinn::Connection, Bytes> =
         match h3::server::builder()
-            .max_field_section_size(max_field_section_size as u64)
+            .max_field_section_size(safe_field_section_size)
             .build(h3_quinn::Connection::new(conn))
             .await
         {
@@ -413,6 +502,8 @@ async fn serve_h3_connection(
         let _ = h3_conn.shutdown(0).await;
     }
 
+    let idle_timeout = idle_timeout.min(crate::config::duration::MAX_SAFE_DURATION);
+    let mut fatal_conn_err = false;
     let mut last_activity = tokio::time::Instant::now();
     let idle_sleep = tokio::time::sleep(idle_timeout);
     tokio::pin!(idle_sleep);
@@ -444,7 +535,11 @@ async fn serve_h3_connection(
                             let c = Arc::clone(&ctx);
                             stream_tasks.spawn(handle_h3_stream(resolver, c));
                         }
-                        Ok(None) | Err(_) => break,
+                        Ok(None) => break,
+                        Err(_) => {
+                            fatal_conn_err = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -466,6 +561,7 @@ async fn serve_h3_connection(
                     Ok(None) => break,
                     Err(e) => {
                         debug!(peer = %peer_addr, error = %e, "HTTP/3 connection closed");
+                        fatal_conn_err = true;
                         break;
                     }
                 }
@@ -499,8 +595,13 @@ async fn serve_h3_connection(
         }
     }
 
-    // Ensure every spawned in-flight stream finishes before `h3_conn` is dropped.
-    while stream_tasks.join_next().await.is_some() {}
+    // On fatal QUIC connection errors, abort in-flight stream tasks immediately so `_conn_permit`
+    // is released promptly; only drain in-flight streams on graceful GOAWAY/shutdown.
+    if fatal_conn_err {
+        stream_tasks.abort_all();
+    } else {
+        while stream_tasks.join_next().await.is_some() {}
+    }
 }
 
 async fn handle_h3_stream(
@@ -524,43 +625,172 @@ async fn handle_h3_stream(
     let (parts, ()) = req.into_parts();
     let (mut send_stream, mut recv_stream) = stream.split();
 
-    let req_body = if request_may_have_body(&parts) {
+    // Enforce RFC 9114 §4.2 forbidden connection headers and strict Content-Length consistency.
+    let declared_cl = match validate_h3_request_headers(&parts.headers) {
+        Ok(cl) => cl,
+        Err(reason) => {
+            debug!(peer = %peer_addr, reason, "rejecting malformed HTTP/3 request");
+            recv_stream.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
+            send_stream.stop_stream(h3::error::Code::H3_MESSAGE_ERROR);
+            return;
+        }
+    };
+
+    let body_idle_timeout = ctx
+        .header_read_timeout
+        .min(crate::config::duration::MAX_SAFE_DURATION);
+    let spawn_body_pump = |mut recv_stream: h3::server::RequestStream<
+        <h3_quinn::BidiStream<Bytes> as h3::quic::BidiStream<Bytes>>::RecvStream,
+        Bytes,
+    >,
+                           initial_received: u64| {
         let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, String>>(16);
         tokio::spawn(async move {
+            let mut received_bytes: u64 = initial_received;
             loop {
                 tokio::select! {
                     biased;
-                    _ = tx.closed() => return,
-                    res = recv_stream.recv_data() => {
+                    _ = tx.closed() => {
+                        recv_stream.stop_sending(h3::error::Code::H3_NO_ERROR);
+                        return;
+                    }
+                    res = tokio::time::timeout(body_idle_timeout, recv_stream.recv_data()) => {
                         match res {
-                            Ok(Some(mut chunk)) => {
+                            Ok(Ok(Some(mut chunk))) => {
                                 let bytes = chunk.copy_to_bytes(chunk.remaining());
-                                if !bytes.is_empty() && tx.send(Ok(Frame::data(bytes))).await.is_err() {
-                                    return;
+                                if !bytes.is_empty() {
+                                    received_bytes = received_bytes.saturating_add(bytes.len() as u64);
+                                    if let Some(expected) = declared_cl {
+                                        if received_bytes > expected {
+                                            recv_stream.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
+                                            let _ = tx.send(Err("HTTP/3 request body exceeded Content-Length".into())).await;
+                                            return;
+                                        }
+                                    }
+                                    if tx.send(Ok(Frame::data(bytes))).await.is_err() {
+                                        recv_stream.stop_sending(h3::error::Code::H3_NO_ERROR);
+                                        return;
+                                    }
                                 }
                             }
-                            Ok(None) => break,
-                            Err(e) => {
+                            Ok(Ok(None)) => break,
+                            Ok(Err(e)) => {
+                                recv_stream.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
                                 let _ = tx.send(Err(e.to_string())).await;
+                                return;
+                            }
+                            Err(_) => {
+                                recv_stream.stop_sending(h3::error::Code::H3_REQUEST_INCOMPLETE);
+                                let _ = tx.send(Err("HTTP/3 request body read timed out".into())).await;
                                 return;
                             }
                         }
                     }
                 }
             }
+            if let Some(expected) = declared_cl {
+                if received_bytes != expected {
+                    recv_stream.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
+                    let _ = tx
+                        .send(Err("HTTP/3 request body shorter than Content-Length".into()))
+                        .await;
+                    return;
+                }
+            }
             tokio::select! {
                 biased;
-                _ = tx.closed() => {}
-                res = recv_stream.recv_trailers() => {
-                    if let Ok(Some(trailers)) = res {
-                        let _ = tx.send(Ok(Frame::trailers(trailers))).await;
+                _ = tx.closed() => {
+                    recv_stream.stop_sending(h3::error::Code::H3_NO_ERROR);
+                }
+                res = tokio::time::timeout(body_idle_timeout, recv_stream.recv_trailers()) => {
+                    match res {
+                        Ok(Ok(Some(trailers))) => {
+                            let _ = tx.send(Ok(Frame::trailers(trailers))).await;
+                        }
+                        Ok(Ok(None)) => {}
+                        Ok(Err(e)) => {
+                            recv_stream.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
+                            let _ = tx.send(Err(e.to_string())).await;
+                        }
+                        Err(_) => {
+                            recv_stream.stop_sending(h3::error::Code::H3_REQUEST_INCOMPLETE);
+                            let _ = tx.send(Err("HTTP/3 request trailers read timed out".into())).await;
+                        }
                     }
                 }
             }
         });
-        IncomingReqBody::Channel(rx)
+        rx
+    };
+
+    let req_body = if should_probe_empty_body(&parts, declared_cl) {
+        // Probe the receive stream inline using `timeout_fast` (zero timer-wheel / `clock_gettime`
+        // overhead when FIN is already buffered, which is the common case for H3 GET/HEAD/OPTIONS)
+        // before spawning a channel task so normal bodiless requests stay on
+        // `IncomingReqBody::Buffered(Bytes::new())` (preserving `fast_http1`, retries, and clean
+        // HTTP/1.1 framing), while still rejecting RFC 9114 §4.1.2 `Content-Length: 0` + DATA
+        // violations and malformed trailers.
+        let first_non_empty: Option<Bytes> = loop {
+            match timeout_fast(body_idle_timeout, recv_stream.recv_data()).await {
+                Ok(Ok(Some(mut chunk))) => {
+                    let bytes = chunk.copy_to_bytes(chunk.remaining());
+                    if !bytes.is_empty() {
+                        break Some(bytes);
+                    }
+                }
+                Ok(Ok(None)) => break None,
+                Ok(Err(e)) => {
+                    debug!(peer = %peer_addr, error = %e, "HTTP/3 request body read failed");
+                    recv_stream.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
+                    send_stream.stop_stream(h3::error::Code::H3_MESSAGE_ERROR);
+                    return;
+                }
+                Err(()) => {
+                    debug!(peer = %peer_addr, "HTTP/3 request body read timed out");
+                    recv_stream.stop_sending(h3::error::Code::H3_REQUEST_INCOMPLETE);
+                    send_stream.stop_stream(h3::error::Code::H3_REQUEST_INCOMPLETE);
+                    return;
+                }
+            }
+        };
+
+        if let Some(first_bytes) = first_non_empty {
+            if declared_cl == Some(0) {
+                debug!(
+                    peer = %peer_addr,
+                    "rejecting HTTP/3 request with non-empty DATA and Content-Length: 0"
+                );
+                recv_stream.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
+                send_stream.stop_stream(h3::error::Code::H3_MESSAGE_ERROR);
+                return;
+            }
+            let rx = spawn_body_pump(recv_stream, first_bytes.len() as u64);
+            IncomingReqBody::PrefixedChannel(Box::new((first_bytes, rx)))
+        } else {
+            match timeout_fast(body_idle_timeout, recv_stream.recv_trailers()).await {
+                Ok(Ok(None)) => IncomingReqBody::Buffered(Bytes::new()),
+                Ok(Ok(Some(trailers))) => {
+                    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, String>>(1);
+                    let _ = tx.try_send(Ok(Frame::trailers(trailers)));
+                    IncomingReqBody::Channel(rx)
+                }
+                Ok(Err(e)) => {
+                    debug!(peer = %peer_addr, error = %e, "HTTP/3 request trailers read failed");
+                    recv_stream.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
+                    send_stream.stop_stream(h3::error::Code::H3_MESSAGE_ERROR);
+                    return;
+                }
+                Err(()) => {
+                    debug!(peer = %peer_addr, "HTTP/3 request trailers read timed out");
+                    recv_stream.stop_sending(h3::error::Code::H3_REQUEST_INCOMPLETE);
+                    send_stream.stop_stream(h3::error::Code::H3_REQUEST_INCOMPLETE);
+                    return;
+                }
+            }
+        }
     } else {
-        IncomingReqBody::Buffered(Bytes::new())
+        let rx = spawn_body_pump(recv_stream, 0);
+        IncomingReqBody::Channel(rx)
     };
 
     // Use `load_full()` rather than holding an `arc_swap::Guard` across `.await` so multiplexed
@@ -577,6 +807,9 @@ async fn handle_h3_stream(
         &ctx.peer_ip_header,
         #[cfg(feature = "pangolin")]
         ctx.negotiated_sni.as_deref(),
+        #[cfg(feature = "pangolin")]
+        ctx.handshake_mtls_policy,
+        ctx.handshake_listener_mtls_policy,
         ctx.client_cert.as_ref(),
         ctx.serve_ops,
     )
@@ -593,12 +826,17 @@ async fn handle_h3_stream(
     // Fast path for buffered `Full` bodies and `HEAD` responses: poll immediately without
     // registering a Tokio timer wheel entry unless QUIC flow-control actually blocks.
     if is_head {
-        let _ = timeout_fast(write_timeout, async {
+        if timeout_fast(write_timeout, async {
             if send_stream.send_response(head).await.is_ok() {
                 let _ = send_stream.finish().await;
             }
         })
-        .await;
+        .await
+        .is_err()
+        {
+            debug!(peer = %peer_addr, "HTTP/3 HEAD response write timed out");
+            send_stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
+        }
         return;
     }
     if let crate::proxy::l7::ProxyBody::Full(mut full) = resp_body {
@@ -606,7 +844,7 @@ async fn handle_h3_stream(
             Some(Ok(frame)) => frame.into_data().unwrap_or_default(),
             _ => Bytes::new(),
         };
-        let _ = timeout_fast(write_timeout, async {
+        if timeout_fast(write_timeout, async {
             if send_stream.send_response(head).await.is_err() {
                 return;
             }
@@ -615,7 +853,12 @@ async fn handle_h3_stream(
             }
             let _ = send_stream.finish().await;
         })
-        .await;
+        .await
+        .is_err()
+        {
+            debug!(peer = %peer_addr, "HTTP/3 buffered response write timed out");
+            send_stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
+        }
         return;
     }
 
@@ -627,6 +870,7 @@ async fn handle_h3_stream(
         }
         Err(()) => {
             debug!(peer = %peer_addr, "HTTP/3 response header write timed out");
+            send_stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
             return;
         }
     }
@@ -645,6 +889,7 @@ async fn handle_h3_stream(
                             }
                             Err(_) => {
                                 debug!(peer = %peer_addr, "HTTP/3 send_data timed out");
+                                send_stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
                                 return;
                             }
                         }
@@ -665,6 +910,7 @@ async fn handle_h3_stream(
                             }
                             Err(_) => {
                                 debug!(peer = %peer_addr, "HTTP/3 send_trailers timed out");
+                                send_stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
                                 return;
                             }
                         }
@@ -679,5 +925,10 @@ async fn handle_h3_stream(
         }
     }
 
-    let _ = tokio::time::timeout(write_timeout, send_stream.finish()).await;
+    if tokio::time::timeout(write_timeout, send_stream.finish())
+        .await
+        .is_err()
+    {
+        send_stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
+    }
 }

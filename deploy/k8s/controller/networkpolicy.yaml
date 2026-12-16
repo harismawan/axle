@@ -1,0 +1,64 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: axle-controller
+  namespace: axle-system
+  labels:
+    app.kubernetes.io/name: axle-controller
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: axle-controller
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Allow external/load-balancer HTTP & HTTPS traffic on data-plane ports
+    - ports:
+        - protocol: TCP
+          port: 8080
+        - protocol: TCP
+          port: 8443
+        - protocol: UDP
+          port: 8443
+    # Restrict unauthenticated admin/metrics port 9090 to Prometheus pods in the monitoring namespace
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - protocol: TCP
+          port: 9090
+  egress:
+    # Allow DNS resolution (including non-root CoreDNS targetPort 5353)
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+        - protocol: UDP
+          port: 5353
+        - protocol: TCP
+          port: 5353
+    # Block link-local & cloud metadata (IPv4 169.254.0.0/16, IPv6 fe80::/10 & AWS IMDS fd00:ec2::254/128)
+    # while allowing Kubernetes API & IPv4/IPv6 dual-stack backend pods
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.0.0/16
+        - ipBlock:
+            cidr: ::/0
+            except:
+              - fe80::/10
+              - fd00:ec2::254/128

@@ -115,278 +115,7 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
         }
     }
 
-    // 1. Kubernetes Ingress (`networking.k8s.io/v1`)
-    if matches!(ctrl.mode, KubeMode::Auto | KubeMode::Ingress) {
-        let named_class_exists = snapshot
-            .ingress_classes
-            .values()
-            .any(|ic| ic.metadata.name.as_deref() == Some(ctrl.ingress_class.as_str()));
-
-        let matching_class_names: HashSet<String> = snapshot
-            .ingress_classes
-            .values()
-            .filter_map(|ic| {
-                let name = ic.metadata.name.as_deref()?;
-                let controller = ic.spec.as_ref().and_then(|s| s.controller.as_deref());
-                // Only match an IngressClass whose controller matches ours (never hijack another controller's class)
-                if controller == Some(ctrl.ingress_controller_name.as_str()) {
-                    Some(name.to_string())
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        let is_default_ingress_class = snapshot.ingress_classes.values().any(|ic| {
-            let owned = ic.spec.as_ref().and_then(|s| s.controller.as_deref())
-                == Some(ctrl.ingress_controller_name.as_str());
-            let is_default = ic
-                .metadata
-                .annotations
-                .get("ingressclass.kubernetes.io/is-default-class")
-                .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-            owned && is_default
-        });
-
-        let mut ingresses: Vec<&Ingress> = snapshot
-            .ingresses
-            .values()
-            .filter(|ing| {
-                let Some(spec) = &ing.spec else {
-                    return false;
-                };
-                if let Some(ns_filter) = &ctrl.namespace {
-                    if ing.metadata.namespace.as_deref() != Some(ns_filter.as_str()) {
-                        return false;
-                    }
-                }
-                match spec
-                    .ingress_class_name
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        ing.metadata
-                            .annotations
-                            .get("kubernetes.io/ingress.class")
-                            .map(String::as_str)
-                            .filter(|s| !s.is_empty())
-                    }) {
-                    Some(cls) => {
-                        matching_class_names.contains(cls)
-                            || (!named_class_exists && cls == ctrl.ingress_class)
-                    }
-                    None => is_default_ingress_class,
-                }
-            })
-            .collect();
-
-        // Deterministic K8s ordering: oldest creationTimestamp, then namespace, then name
-        ingresses.sort_by(|a, b| sort_meta_key(&a.metadata).cmp(&sort_meta_key(&b.metadata)));
-
-        for ing in ingresses {
-            let ns = ing.metadata.namespace.as_deref().unwrap_or("default");
-            let name = ing.metadata.name.as_deref().unwrap_or("");
-            let Some(spec) = &ing.spec else {
-                continue;
-            };
-            let ann = &ing.metadata.annotations;
-
-            // TLS Secrets on Ingress (same namespace only per K8s Ingress spec)
-            for tls in &spec.tls {
-                let Some(secret_name) = tls.secret_name.as_deref().filter(|s| !s.is_empty()) else {
-                    continue;
-                };
-                if let Some((cert_pem, key_pem)) = extract_tls_secret(snapshot, ns, secret_name) {
-                    let mut entry_hosts = Vec::new();
-                    for raw_h in &tls.hosts {
-                        if let Ok(norm) = normalize_route_host(raw_h) {
-                            if !norm.starts_with('[')
-                                && norm.parse::<IpAddr>().is_err()
-                                && seen_tls_hosts.insert(norm.clone())
-                            {
-                                entry_hosts.push(norm);
-                            }
-                        }
-                    }
-                    if !entry_hosts.is_empty() {
-                        pem_certs.push(PemCertEntry {
-                            hosts: entry_hosts,
-                            cert_pem,
-                            key_pem,
-                            default: false,
-                        });
-                    } else if tls.hosts.is_empty() && !has_default_cert {
-                        has_default_cert = true;
-                        pem_certs.push(PemCertEntry {
-                            hosts: Vec::new(),
-                            cert_pem,
-                            key_pem,
-                            default: true,
-                        });
-                    }
-                } else {
-                    warn!(
-                        ingress = %format!("{ns}/{name}"),
-                        secret = %format!("{ns}/{secret_name}"),
-                        "Ingress TLS secret missing or invalid; skipping cert"
-                    );
-                }
-            }
-
-            // Optional spec.defaultBackend (oldest Ingress wins)
-            if default_backend.is_none() {
-                if let Some(def) = &spec.default_backend {
-                    if let Ok(b) = resolve_ingress_backend(snapshot, &slices_by_svc, ns, def, ann) {
-                        default_backend = Some(b);
-                    }
-                }
-            }
-
-            let ep_timeout = parse_kube_timeout_value(
-                ann.get("axle.io/timeout").map(String::as_str),
-                "Ingress",
-                ns,
-                name,
-                "axle.io/timeout",
-            );
-            let ep_max_body_bytes = match ann.get("axle.io/max-body-bytes") {
-                Some(raw) => match crate::config::size::parse_byte_size(raw) {
-                    Ok(sz) if sz > 0 => Some(sz),
-                    Ok(_) => {
-                        warn!(
-                            ingress = %format!("{ns}/{name}"),
-                            value = %raw,
-                            "ignoring axle.io/max-body-bytes annotation (must be > 0); using controller default"
-                        );
-                        None
-                    }
-                    Err(reason) => {
-                        warn!(
-                            ingress = %format!("{ns}/{name}"),
-                            value = %raw,
-                            reason = %reason,
-                            "ignoring invalid axle.io/max-body-bytes annotation; using controller default"
-                        );
-                        None
-                    }
-                },
-                None => None,
-            };
-            let ep_rate_limit = parse_ingress_rate_limit(ann);
-            let ep_cors = parse_ingress_cors(ann);
-
-            for rule in &spec.rules {
-                let Some(http_rule) = &rule.http else {
-                    continue;
-                };
-                let rule_hosts: Vec<String> = match rule.host.as_deref().map(str::trim) {
-                    Some(h) if !h.is_empty() => match normalize_route_host(h) {
-                        Ok(norm) => vec![norm],
-                        Err(msg) => {
-                            warn!(
-                                ingress = %format!("{ns}/{name}"),
-                                host = h,
-                                reason = msg,
-                                "skipping Ingress rule with invalid host"
-                            );
-                            continue;
-                        }
-                    },
-                    _ => Vec::new(),
-                };
-
-                for path_rule in &http_rule.paths {
-                    let raw_path = path_rule.path.as_deref().unwrap_or("/");
-                    if !is_valid_kube_path_value(raw_path) {
-                        warn!(
-                            ingress = %format!("{ns}/{name}"),
-                            path = raw_path,
-                            "skipping Ingress path with invalid syntax"
-                        );
-                        continue;
-                    }
-                    let path_type = match path_rule.path_type.as_str() {
-                        "Exact" => PathType::Exact,
-                        _ => PathType::Prefix, // "Prefix" | "ImplementationSpecific"
-                    };
-
-                    let mut ep_hosts = rule_hosts.clone();
-                    if !claim_route_keys(
-                        &mut seen_routes,
-                        None,
-                        &mut ep_hosts,
-                        "ANY",
-                        path_type,
-                        raw_path,
-                        &[],
-                        &[],
-                    ) {
-                        warn!(
-                            ingress = %format!("{ns}/{name}"),
-                            path = raw_path,
-                            "duplicate Ingress route conflicted with higher-precedence route; skipping"
-                        );
-                        continue;
-                    }
-
-                    let (backends, static_status) = match resolve_ingress_backend(
-                        snapshot,
-                        &slices_by_svc,
-                        ns,
-                        &path_rule.backend,
-                        ann,
-                    ) {
-                        Ok(b) => (vec![b], None),
-                        Err(BackendResolveErr::NoReadyEndpoints) => (Vec::new(), Some(503)),
-                        Err(_) => (Vec::new(), Some(503)),
-                    };
-
-                    endpoints.push(EndpointConfig {
-                        hosts: ep_hosts,
-                        path: raw_path.to_string(),
-                        path_type,
-                        method: "ANY".to_string(),
-                        timeout: ep_timeout,
-                        max_body_bytes: ep_max_body_bytes,
-                        cors: ep_cors.clone(),
-                        output_encoding: OutputEncoding::NoOp,
-                        input_headers: Some(vec!["*".to_string()]),
-                        input_query_strings: Some(vec!["*".to_string()]),
-                        rate_limit: ep_rate_limit.clone(),
-                        static_status,
-                        backends,
-                        ..Default::default()
-                    });
-                }
-            }
-
-            if !name.is_empty() {
-                if let Some(pub_addr) = &ctrl.publish_address {
-                    let lb_entry = if pub_addr.parse::<IpAddr>().is_ok() {
-                        serde_json::json!({ "ip": pub_addr })
-                    } else {
-                        serde_json::json!({ "hostname": pub_addr })
-                    };
-                    let enc_ns = percent_encode_component(ns);
-                    let enc_name = percent_encode_component(name);
-                    status_patches.push(StatusPatch {
-                        status_path: format!(
-                            "/apis/networking.k8s.io/v1/namespaces/{enc_ns}/ingresses/{enc_name}/status"
-                        ),
-                        body: serde_json::json!({
-                            "status": {
-                                "loadBalancer": {
-                                    "ingress": [lb_entry]
-                                }
-                            }
-                        }),
-                    });
-                }
-            }
-        }
-    }
-
-    // 2. Kubernetes Gateway API (`gateway.networking.k8s.io/v1`)
+    // 1. Kubernetes Gateway API (`gateway.networking.k8s.io/v1`)
     if matches!(ctrl.mode, KubeMode::Auto | KubeMode::Gateway) {
         let mut owned_classes: HashSet<String> = HashSet::new();
         for gc in snapshot.gateway_classes.values() {
@@ -472,6 +201,11 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                             refs_ok = false;
                         }
                         if accepted {
+                            // Stage certs for this listener and commit only if ALL certificateRefs
+                            // succeed (`refs_ok == true`), preventing an unprogrammed listener from
+                            // leaking partial certs or shadowing valid Ingress/Gateway certs.
+                            let mut staged_certs: Vec<(Option<String>, Vec<u8>, Vec<u8>)> =
+                                Vec::new();
                             for cert_ref in &tls.certificate_refs {
                                 let ref_group = cert_ref.group.as_deref().unwrap_or("");
                                 let ref_kind = cert_ref
@@ -529,27 +263,36 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                                             if !norm.starts_with('[')
                                                 && norm.parse::<IpAddr>().is_err() =>
                                         {
-                                            if seen_tls_hosts.insert(norm.clone()) {
-                                                pem_certs.push(PemCertEntry {
-                                                    hosts: vec![norm],
-                                                    cert_pem,
-                                                    key_pem,
-                                                    default: false,
-                                                });
-                                            }
+                                            staged_certs.push((Some(norm), cert_pem, key_pem));
                                         }
                                         _ => {
                                             refs_ok = false;
                                         }
                                     }
-                                } else if !has_default_cert {
-                                    has_default_cert = true;
-                                    pem_certs.push(PemCertEntry {
-                                        hosts: Vec::new(),
-                                        cert_pem,
-                                        key_pem,
-                                        default: true,
-                                    });
+                                } else {
+                                    staged_certs.push((None, cert_pem, key_pem));
+                                }
+                            }
+                            if refs_ok {
+                                for (host_opt, cert_pem, key_pem) in staged_certs {
+                                    if let Some(norm) = host_opt {
+                                        if seen_tls_hosts.insert(norm.clone()) {
+                                            pem_certs.push(PemCertEntry {
+                                                hosts: vec![norm],
+                                                cert_pem,
+                                                key_pem,
+                                                default: false,
+                                            });
+                                        }
+                                    } else if !has_default_cert {
+                                        has_default_cert = true;
+                                        pem_certs.push(PemCertEntry {
+                                            hosts: Vec::new(),
+                                            cert_pem,
+                                            key_pem,
+                                            default: true,
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -593,6 +336,7 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                 &route.spec.hostnames,
                 &owned_gateways_map,
                 &gw_listener_accepted,
+                &gw_listener_refs_ok,
                 &ctrl.controller_name,
             );
             if !attachment.matched_any_owned_parent {
@@ -655,6 +399,7 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                             backend_timeout,
                             &parsed_filters,
                             false,
+                            ctrl.allow_loopback_endpoints,
                             &mut all_refs_resolved,
                             &mut ref_error_reason,
                             &mut rule_validation_error,
@@ -853,6 +598,7 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                 &route.spec.hostnames,
                 &owned_gateways_map,
                 &gw_listener_accepted,
+                &gw_listener_refs_ok,
                 &ctrl.controller_name,
             );
             if !attachment.matched_any_owned_parent {
@@ -898,6 +644,7 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                             None,
                             &parsed_filters,
                             true,
+                            ctrl.allow_loopback_endpoints,
                             &mut all_refs_resolved,
                             &mut ref_error_reason,
                             &mut rule_validation_error,
@@ -1156,6 +903,285 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
         }
     }
 
+    // 2. Kubernetes Ingress (`networking.k8s.io/v1`) — evaluated after Gateway API so unprivileged Ingresses cannot hijack Gateway certs/routes
+    if matches!(ctrl.mode, KubeMode::Auto | KubeMode::Ingress) {
+        let named_class_exists = snapshot
+            .ingress_classes
+            .values()
+            .any(|ic| ic.metadata.name.as_deref() == Some(ctrl.ingress_class.as_str()));
+
+        let matching_class_names: HashSet<String> = snapshot
+            .ingress_classes
+            .values()
+            .filter_map(|ic| {
+                let name = ic.metadata.name.as_deref()?;
+                let controller = ic.spec.as_ref().and_then(|s| s.controller.as_deref());
+                // Only match an IngressClass whose controller matches ours (never hijack another controller's class)
+                if controller == Some(ctrl.ingress_controller_name.as_str()) {
+                    Some(name.to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let is_default_ingress_class = snapshot.ingress_classes.values().any(|ic| {
+            let owned = ic.spec.as_ref().and_then(|s| s.controller.as_deref())
+                == Some(ctrl.ingress_controller_name.as_str());
+            let is_default = ic
+                .metadata
+                .annotations
+                .get("ingressclass.kubernetes.io/is-default-class")
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+            owned && is_default
+        });
+
+        let mut ingresses: Vec<&Ingress> = snapshot
+            .ingresses
+            .values()
+            .filter(|ing| {
+                let Some(spec) = &ing.spec else {
+                    return false;
+                };
+                if let Some(ns_filter) = &ctrl.namespace {
+                    if ing.metadata.namespace.as_deref() != Some(ns_filter.as_str()) {
+                        return false;
+                    }
+                }
+                match spec
+                    .ingress_class_name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        ing.metadata
+                            .annotations
+                            .get("kubernetes.io/ingress.class")
+                            .map(String::as_str)
+                            .filter(|s| !s.is_empty())
+                    }) {
+                    Some(cls) => {
+                        matching_class_names.contains(cls)
+                            || (!named_class_exists && cls == ctrl.ingress_class)
+                    }
+                    None => is_default_ingress_class,
+                }
+            })
+            .collect();
+
+        // Deterministic K8s ordering: oldest creationTimestamp, then namespace, then name
+        ingresses.sort_by(|a, b| sort_meta_key(&a.metadata).cmp(&sort_meta_key(&b.metadata)));
+
+        for ing in ingresses {
+            let ns = ing.metadata.namespace.as_deref().unwrap_or("default");
+            let name = ing.metadata.name.as_deref().unwrap_or("");
+            let Some(spec) = &ing.spec else {
+                continue;
+            };
+            let ann = &ing.metadata.annotations;
+
+            // TLS Secrets on Ingress (same namespace only per K8s Ingress spec)
+            for tls in &spec.tls {
+                let Some(secret_name) = tls.secret_name.as_deref().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if let Some((cert_pem, key_pem)) = extract_tls_secret(snapshot, ns, secret_name) {
+                    let mut entry_hosts = Vec::new();
+                    for raw_h in &tls.hosts {
+                        if let Ok(norm) = normalize_route_host(raw_h) {
+                            if !norm.starts_with('[')
+                                && norm.parse::<IpAddr>().is_err()
+                                && seen_tls_hosts.insert(norm.clone())
+                            {
+                                entry_hosts.push(norm);
+                            }
+                        }
+                    }
+                    if !entry_hosts.is_empty() {
+                        pem_certs.push(PemCertEntry {
+                            hosts: entry_hosts,
+                            cert_pem,
+                            key_pem,
+                            default: false,
+                        });
+                    } else if tls.hosts.is_empty() && !has_default_cert {
+                        has_default_cert = true;
+                        pem_certs.push(PemCertEntry {
+                            hosts: Vec::new(),
+                            cert_pem,
+                            key_pem,
+                            default: true,
+                        });
+                    }
+                } else {
+                    warn!(
+                        ingress = %format!("{ns}/{name}"),
+                        secret = %format!("{ns}/{secret_name}"),
+                        "Ingress TLS secret missing or invalid; skipping cert"
+                    );
+                }
+            }
+
+            // Optional spec.defaultBackend (oldest Ingress wins)
+            if default_backend.is_none() {
+                if let Some(def) = &spec.default_backend {
+                    if let Ok(b) = resolve_ingress_backend(
+                        snapshot,
+                        &slices_by_svc,
+                        ns,
+                        def,
+                        ann,
+                        ctrl.allow_loopback_endpoints,
+                    ) {
+                        default_backend = Some(b);
+                    }
+                }
+            }
+
+            let ep_timeout = parse_kube_timeout_value(
+                ann.get("axle.io/timeout").map(String::as_str),
+                "Ingress",
+                ns,
+                name,
+                "axle.io/timeout",
+            );
+            let ep_max_body_bytes = match ann.get("axle.io/max-body-bytes") {
+                Some(raw) => match crate::config::size::parse_byte_size(raw) {
+                    Ok(sz) if sz > 0 => Some(sz),
+                    Ok(_) => {
+                        warn!(
+                            ingress = %format!("{ns}/{name}"),
+                            value = %raw,
+                            "ignoring axle.io/max-body-bytes annotation (must be > 0); using controller default"
+                        );
+                        None
+                    }
+                    Err(reason) => {
+                        warn!(
+                            ingress = %format!("{ns}/{name}"),
+                            value = %raw,
+                            reason = %reason,
+                            "ignoring invalid axle.io/max-body-bytes annotation; using controller default"
+                        );
+                        None
+                    }
+                },
+                None => None,
+            };
+            let ep_rate_limit = parse_ingress_rate_limit(ann);
+            let ep_cors = parse_ingress_cors(ann);
+
+            for rule in &spec.rules {
+                let Some(http_rule) = &rule.http else {
+                    continue;
+                };
+                let rule_hosts: Vec<String> = match rule.host.as_deref().map(str::trim) {
+                    Some(h) if !h.is_empty() => match normalize_route_host(h) {
+                        Ok(norm) => vec![norm],
+                        Err(msg) => {
+                            warn!(
+                                ingress = %format!("{ns}/{name}"),
+                                host = h,
+                                reason = msg,
+                                "skipping Ingress rule with invalid host"
+                            );
+                            continue;
+                        }
+                    },
+                    _ => Vec::new(),
+                };
+
+                for path_rule in &http_rule.paths {
+                    let raw_path = path_rule.path.as_deref().unwrap_or("/");
+                    if !is_valid_kube_path_value(raw_path) {
+                        warn!(
+                            ingress = %format!("{ns}/{name}"),
+                            path = raw_path,
+                            "skipping Ingress path with invalid syntax"
+                        );
+                        continue;
+                    }
+                    let path_type = match path_rule.path_type.as_str() {
+                        "Exact" => PathType::Exact,
+                        _ => PathType::Prefix, // "Prefix" | "ImplementationSpecific"
+                    };
+
+                    let mut ep_hosts = rule_hosts.clone();
+                    if !claim_route_keys(
+                        &mut seen_routes,
+                        None,
+                        &mut ep_hosts,
+                        "ANY",
+                        path_type,
+                        raw_path,
+                        &[],
+                        &[],
+                    ) {
+                        warn!(
+                            ingress = %format!("{ns}/{name}"),
+                            path = raw_path,
+                            "duplicate Ingress route conflicted with higher-precedence route; skipping"
+                        );
+                        continue;
+                    }
+
+                    let (backends, static_status) = match resolve_ingress_backend(
+                        snapshot,
+                        &slices_by_svc,
+                        ns,
+                        &path_rule.backend,
+                        ann,
+                        ctrl.allow_loopback_endpoints,
+                    ) {
+                        Ok(b) => (vec![b], None),
+                        Err(BackendResolveErr::NoReadyEndpoints) => (Vec::new(), Some(503)),
+                        Err(_) => (Vec::new(), Some(503)),
+                    };
+
+                    endpoints.push(EndpointConfig {
+                        hosts: ep_hosts,
+                        path: raw_path.to_string(),
+                        path_type,
+                        method: "ANY".to_string(),
+                        timeout: ep_timeout,
+                        max_body_bytes: ep_max_body_bytes,
+                        cors: ep_cors.clone(),
+                        output_encoding: OutputEncoding::NoOp,
+                        input_headers: Some(vec!["*".to_string()]),
+                        input_query_strings: Some(vec!["*".to_string()]),
+                        rate_limit: ep_rate_limit.clone(),
+                        static_status,
+                        backends,
+                        ..Default::default()
+                    });
+                }
+            }
+
+            if !name.is_empty() {
+                if let Some(pub_addr) = &ctrl.publish_address {
+                    let lb_entry = if pub_addr.parse::<IpAddr>().is_ok() {
+                        serde_json::json!({ "ip": pub_addr })
+                    } else {
+                        serde_json::json!({ "hostname": pub_addr })
+                    };
+                    let enc_ns = percent_encode_component(ns);
+                    let enc_name = percent_encode_component(name);
+                    status_patches.push(StatusPatch {
+                        status_path: format!(
+                            "/apis/networking.k8s.io/v1/namespaces/{enc_ns}/ingresses/{enc_name}/status"
+                        ),
+                        body: serde_json::json!({
+                            "status": {
+                                "loadBalancer": {
+                                    "ingress": [lb_entry]
+                                }
+                            }
+                        }),
+                    });
+                }
+            }
+        }
+    }
+
     let config = GatewayConfig {
         version: 1,
         name: format!("axle-kube-{}", ctrl.ingress_class),
@@ -1195,6 +1221,7 @@ fn attach_route_to_gateways(
     route_hostnames: &[String],
     owned_gateways_map: &HashMap<ResourceKey, &Gateway>,
     gw_listener_accepted: &HashMap<(ResourceKey, String), (bool, &'static str)>,
+    gw_listener_refs_ok: &HashMap<(ResourceKey, String), bool>,
     controller_name: &str,
 ) -> GatewayRouteAttachment {
     let mut parent_statuses: Vec<serde_json::Value> = Vec::new();
@@ -1252,6 +1279,17 @@ fn attach_route_to_gateways(
             if !l_accepted {
                 continue;
             }
+            // Fail closed on unprogrammed HTTPS listeners (e.g. denied ReferenceGrant or missing/invalid TLS Secret)
+            // so routes are never served under an unrelated fallback/wildcard certificate.
+            let is_https = listener.protocol.eq_ignore_ascii_case("HTTPS");
+            if is_https
+                && !gw_listener_refs_ok
+                    .get(&(gw_key.clone(), listener.name.clone()))
+                    .copied()
+                    .unwrap_or(false)
+            {
+                continue;
+            }
             listener_matched = true;
 
             if !listener_allows_route_ns(listener, p_ns, route_ns)
@@ -1261,7 +1299,6 @@ fn attach_route_to_gateways(
                 continue;
             }
 
-            let is_https = listener.protocol.eq_ignore_ascii_case("HTTPS");
             match intersect_hostnames(listener.hostname.as_deref(), route_hostnames) {
                 HostIntersection::Unscoped => {
                     accepted = true;
@@ -1367,6 +1404,7 @@ fn resolve_rule_backends_and_mirror(
     backend_timeout: Option<Duration>,
     parsed_filters: &ParsedRouteFilters,
     force_grpc: bool,
+    allow_loopback_endpoints: bool,
     all_refs_resolved: &mut bool,
     ref_error_reason: &mut &'static str,
     rule_validation_error: &mut Option<&'static str>,
@@ -1383,6 +1421,7 @@ fn resolve_rule_backends_and_mirror(
             backend_timeout,
             parsed_filters,
             force_grpc,
+            allow_loopback_endpoints,
         ) {
             Ok((b, warn_reason)) => {
                 if let Some(r) = warn_reason {
@@ -1415,6 +1454,7 @@ fn resolve_rule_backends_and_mirror(
             backend_timeout,
             parsed_filters,
             force_grpc,
+            allow_loopback_endpoints,
         ) {
             Ok(mc) if static_status.is_none() => Some(mc),
             Ok(_)
@@ -1981,6 +2021,68 @@ fn is_tcp_protocol(proto: Option<&str>) -> bool {
     }
 }
 
+/// Reject special-purpose EndpointSlice / ClusterIP targets to prevent SSRF to cloud metadata
+/// (`169.254.0.0/16`, `fe80::/10`, AWS IPv6 IMDS `fd00:ec2::254`, Alibaba IMDS `100.100.100.200`),
+/// "this network" (`0.0.0.0/8`), IPv6-embedded IPv4 transition prefixes (`64:ff9b::/96`,
+/// `::ffff:0:0/96`, `::/96`), unspecified/broadcast/multicast addresses, and controller localhost
+/// (`127.0.0.0/8`, `::1`, unless `allow_loopback` is explicitly enabled).
+fn is_forbidden_endpoint_v4(v4: std::net::Ipv4Addr, allow_loopback: bool) -> bool {
+    let o = v4.octets();
+    v4.is_unspecified()
+        || v4.is_multicast()
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || o[0] == 0 // 0.0.0.0/8 ("this network", RFC 6890)
+        || o == [100, 100, 100, 200] // Alibaba Cloud ECS IMDS
+        || (v4.is_loopback() && !allow_loopback)
+}
+
+fn is_forbidden_endpoint_ip(ip: IpAddr, allow_loopback: bool) -> bool {
+    let canon = ip.to_canonical();
+    if canon.is_unspecified() || canon.is_multicast() {
+        return true;
+    }
+    if canon.is_loopback() {
+        return !allow_loopback;
+    }
+    match canon {
+        IpAddr::V4(v4) => is_forbidden_endpoint_v4(v4, allow_loopback),
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            // fe80::/10 link-local unicast
+            if (segs[0] & 0xffc0) == 0xfe80 {
+                return true;
+            }
+            // AWS EC2 IPv6 Instance Metadata Service (fd00:ec2::254)
+            if segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] {
+                return true;
+            }
+            // Unwrap IPv6-embedded IPv4 prefixes:
+            // - NAT64 well-known prefix 64:ff9b::/96
+            // - SIIT IPv4-translated ::ffff:0:0:0/96 (segments [0,0,0,0,0xffff,0,hi,lo])
+            // - Deprecated IPv4-compatible ::/96 (segments [0,0,0,0,0,0,hi,lo], excluding :: and ::1)
+            let embedded_v4 = if segs[0..6] == [0x0064, 0xff9b, 0, 0, 0, 0]
+                || segs[0..6] == [0, 0, 0, 0, 0xffff, 0]
+                || segs[0..6] == [0, 0, 0, 0, 0, 0]
+            {
+                let octs = v6.octets();
+                Some(std::net::Ipv4Addr::new(
+                    octs[12], octs[13], octs[14], octs[15],
+                ))
+            } else {
+                None
+            };
+            if let Some(v4) = embedded_v4 {
+                if is_forbidden_endpoint_v4(v4, allow_loopback) {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn resolve_service_endpoints(
     snapshot: &KubeSnapshot,
     slices_by_svc: &HashMap<(String, String), Vec<&EndpointSlice>>,
@@ -1989,6 +2091,7 @@ fn resolve_service_endpoints(
     port_num: Option<i32>,
     port_name: Option<&str>,
     protocol_override: Option<&str>,
+    allow_loopback_endpoints: bool,
 ) -> Result<ResolvedServiceEndpoints, BackendResolveErr> {
     let svc = snapshot
         .services
@@ -2084,6 +2187,14 @@ fn resolve_service_endpoints(
                 }
                 for addr in &ep.addresses {
                     if let Ok(ip) = addr.parse::<IpAddr>() {
+                        if is_forbidden_endpoint_ip(ip, allow_loopback_endpoints) {
+                            warn!(
+                                service = %format!("{ns}/{svc_name}"),
+                                ip = %ip,
+                                "rejecting forbidden special-purpose EndpointSlice IP (SSRF protection)"
+                            );
+                            continue;
+                        }
                         let url = match ip {
                             IpAddr::V4(v4) => format!("{scheme}://{v4}:{port}"),
                             IpAddr::V6(v6) => format!("{scheme}://[{v6}]:{port}"),
@@ -2111,6 +2222,14 @@ fn resolve_service_endpoints(
     if let Some(cip) = svc_spec.cluster_ip.as_deref() {
         if cip != "None" && (1..=65535).contains(&svc_port.port) {
             if let Ok(ip) = cip.parse::<IpAddr>() {
+                if is_forbidden_endpoint_ip(ip, allow_loopback_endpoints) {
+                    warn!(
+                        service = %format!("{ns}/{svc_name}"),
+                        ip = %ip,
+                        "rejecting forbidden special-purpose Service ClusterIP (SSRF protection)"
+                    );
+                    return Err(BackendResolveErr::NoReadyEndpoints);
+                }
                 let url = match ip {
                     IpAddr::V4(v4) => format!("{scheme}://{v4}:{}", svc_port.port),
                     IpAddr::V6(v6) => format!("{scheme}://[{v6}]:{}", svc_port.port),
@@ -2130,6 +2249,7 @@ fn resolve_ingress_backend(
     ns: &str,
     backend: &IngressBackend,
     ann: &BTreeMap<String, String>,
+    allow_loopback_endpoints: bool,
 ) -> Result<BackendConfig, BackendResolveErr> {
     let svc_ref = backend
         .service
@@ -2147,6 +2267,7 @@ fn resolve_ingress_backend(
         port_num,
         port_name,
         proto_override,
+        allow_loopback_endpoints,
     )?;
 
     let preserve_host = ann
@@ -2429,6 +2550,7 @@ fn resolve_gateway_service_ref(
     route_kind: &str,
     route_ns: &str,
     bref: ServiceBackendRef<'_>,
+    allow_loopback_endpoints: bool,
 ) -> Result<ResolvedServiceEndpoints, BackendResolveErr> {
     let group = bref.group.unwrap_or("");
     let kind = bref.kind.filter(|s| !s.is_empty()).unwrap_or("Service");
@@ -2456,6 +2578,7 @@ fn resolve_gateway_service_ref(
         bref.port.map(i32::from),
         None,
         None,
+        allow_loopback_endpoints,
     )
 }
 
@@ -2470,6 +2593,7 @@ fn resolve_mirror_filter(
     backend_timeout: Option<Duration>,
     filters: &ParsedRouteFilters,
     force_grpc: bool,
+    allow_loopback_endpoints: bool,
 ) -> Result<MirrorConfig, BackendResolveErr> {
     let bref = &mirror_filter.backend_ref;
     let resolved = resolve_gateway_service_ref(
@@ -2484,6 +2608,7 @@ fn resolve_mirror_filter(
             name: &bref.name,
             port: bref.port,
         },
+        allow_loopback_endpoints,
     )?;
     let (host_header, preserve_host) = match &filters.rewrite_hostname {
         Some(hh) => (Some(hh.clone()), false),
@@ -2512,6 +2637,7 @@ fn resolve_route_backend(
     backend_timeout: Option<Duration>,
     filters: &ParsedRouteFilters,
     force_grpc: bool,
+    allow_loopback_endpoints: bool,
 ) -> Result<(BackendConfig, Option<&'static str>), BackendResolveErr> {
     if backend_refs.is_empty() {
         return Err(BackendResolveErr::StatusReason("BackendNotFound"));
@@ -2541,6 +2667,7 @@ fn resolve_route_backend(
                 name: &bref.name,
                 port: bref.port,
             },
+            allow_loopback_endpoints,
         ) {
             Ok(resolved) => {
                 if weight > 0 {

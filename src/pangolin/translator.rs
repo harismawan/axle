@@ -493,10 +493,13 @@ impl<'a> ScopedRegistry<'a> {
         &self,
         raw_ref: &str,
         owner: ProviderScope,
-    ) -> Option<&'a TraefikTlsOption> {
-        let lookup = |scope: ProviderScope, n: &str| match scope {
-            ProviderScope::File => self.file.tls.as_ref().and_then(|t| t.options.get(n)),
-            ProviderScope::Http => self.http.tls.as_ref().and_then(|t| t.options.get(n)),
+    ) -> Option<(&'a TraefikTlsOption, ProviderScope)> {
+        let lookup = |scope: ProviderScope, n: &str| {
+            let map = match scope {
+                ProviderScope::File => self.file.tls.as_ref().map(|t| &t.options),
+                ProviderScope::Http => self.http.tls.as_ref().map(|t| &t.options),
+            }?;
+            map.get(n).map(|o| (o, scope))
         };
         let name = match split_provider_ref(raw_ref) {
             ProviderRef::External(_, _) => return None,
@@ -504,6 +507,36 @@ impl<'a> ScopedRegistry<'a> {
             ProviderRef::Unqualified(n) => n,
         };
         lookup(owner, name).or_else(|| lookup(Self::other_scope(owner), name))
+    }
+
+    fn resolve_default_tls_option_with_client_auth(
+        &self,
+        owner: ProviderScope,
+    ) -> Option<(&'a TraefikTlsOption, ProviderScope)> {
+        let lookup_default = |scope: ProviderScope| {
+            let map = match scope {
+                ProviderScope::File => self.file.tls.as_ref().map(|t| &t.options),
+                ProviderScope::Http => self.http.tls.as_ref().map(|t| &t.options),
+            }?;
+            map.get("default")
+                .or_else(|| {
+                    map.iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("default"))
+                        .map(|(_, v)| v)
+                })
+                .filter(|o| {
+                    o.client_auth.as_ref().is_some_and(|ca| {
+                        let t = ca.client_auth_type.trim();
+                        !t.is_empty() && !t.eq_ignore_ascii_case("NoClientCert")
+                    })
+                })
+                .map(|o| (o, scope))
+        };
+        // `@file` operator-configured default.clientAuth takes precedence over `@http` so
+        // remote `@http` configs cannot clear or downgrade operator global mTLS defaults.
+        lookup_default(ProviderScope::File)
+            .or_else(|| lookup_default(owner))
+            .or_else(|| lookup_default(Self::other_scope(owner)))
     }
 
     fn resolve_tcp_transport(
@@ -545,7 +578,16 @@ impl<'a> ScopedRegistry<'a> {
         for raw in names {
             if let Some((mw, mw_scope)) = self.resolve_middleware(raw, owner) {
                 if let Some(chain) = &mw.chain {
-                    if chain.middlewares.is_empty() {
+                    let has_sibling = mw.plugin.is_some()
+                        || mw.redirect_scheme.is_some()
+                        || mw.redirect_regex.is_some()
+                        || mw.headers.is_some()
+                        || mw.strip_prefix.is_some()
+                        || mw.add_prefix.is_some()
+                        || mw.replace_path_regex.is_some()
+                        || mw.pass_tls_client_cert.is_some()
+                        || mw.rate_limit.is_some();
+                    if chain.middlewares.is_empty() || !mw.extra.is_empty() || has_sibling {
                         broken_chain = true;
                         continue;
                     }
@@ -617,6 +659,8 @@ pub fn translate_pangolin_configs_with_cache(
     let reg = ScopedRegistry::new(file_cfg, http_cfg, opts, prev_crowdsecs);
 
     let mut endpoints = Vec::new();
+    let mut seen_synthetic_paths: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     let mut pangolin_extras = Vec::new();
     let mut route_specs = Vec::new();
     let mut cert_orders = BTreeSet::new();
@@ -662,12 +706,15 @@ pub fn translate_pangolin_configs_with_cache(
             let mut require_client_cert = false;
             if let Some(tls) = &router.tls {
                 collect_cert_orders(tls, &rule, &mut cert_orders);
-                if let Some(opt_name) = tls.options.as_deref() {
-                    if let Some(req) =
-                        collect_mtls_hosts(opt_name, scope, tls, &rule, &reg, &mut mtls_host_map)
-                    {
-                        require_client_cert = req;
-                    }
+                if let Some(req) = collect_mtls_hosts(
+                    tls.options.as_deref(),
+                    scope,
+                    tls,
+                    &rule,
+                    &reg,
+                    &mut mtls_host_map,
+                ) {
+                    require_client_cert = req;
                 }
             }
 
@@ -766,15 +813,23 @@ pub fn translate_pangolin_configs_with_cache(
                     })
                     .cloned()
                     .collect();
-                let (router_flattened, _) =
+                let (router_flattened, router_broken_chain) =
                     reg.flatten_middlewares(&remaining_router_mws, scope, 0);
+                if router_broken_chain {
+                    warn!(
+                        router = %router_name,
+                        provider = scope.tag(),
+                        "router middleware chain is cyclic or exceeds max depth; failing closed with 500"
+                    );
+                    injected_mw_failed = true;
+                }
                 for (m, s) in router_flattened {
                     flat_mws.push((m, s, false));
                 }
 
                 let mut crowdsecs: Vec<Arc<CompiledCrowdSec>> = Vec::new();
                 let mut crowdsec_failed = false;
-                let mut badger: Option<Arc<CompiledBadger>> = None;
+                let mut badgers: Vec<Arc<CompiledBadger>> = Vec::new();
                 let mut badger_failed = false;
                 let mut redirect_cfg: Option<RedirectConfig> = None;
                 let mut redirect_regexes: Vec<crate::config::compiled::CompiledRedirectRegex> =
@@ -788,15 +843,50 @@ pub fn translate_pangolin_configs_with_cache(
                 let mut rate_limit: Option<RateLimitConfig> = None;
 
                 for (mw_ref, mw_owner, is_injected) in &flat_mws {
+                    let resolved_mw = reg.resolve_middleware(mw_ref, *mw_owner);
+                    if let Some((mw, _)) = resolved_mw {
+                        if !mw.extra.is_empty() {
+                            let mut unknown_mws: Vec<&str> =
+                                mw.extra.keys().map(String::as_str).collect();
+                            unknown_mws.sort_unstable();
+                            warn!(
+                                router = %router_name,
+                                provider = scope.tag(),
+                                middleware = %mw_ref,
+                                unsupported_keys = ?unknown_mws,
+                                "middleware uses unsupported Traefik middleware type(s); failing closed with 500"
+                            );
+                            injected_mw_failed = true;
+                            continue;
+                        }
+                        if let Some(plugin) = &mw.plugin {
+                            if !plugin.extra.is_empty() {
+                                let mut unknown_keys: Vec<&str> =
+                                    plugin.extra.keys().map(String::as_str).collect();
+                                unknown_keys.sort_unstable();
+                                warn!(
+                                    router = %router_name,
+                                    provider = scope.tag(),
+                                    middleware = %mw_ref,
+                                    plugin_keys = ?unknown_keys,
+                                    "middleware uses unrecognized Traefik plugin key(s) (expected 'badger' or 'crowdsec'); failing closed with 500"
+                                );
+                                injected_mw_failed = true;
+                                continue;
+                            }
+                        }
+                    }
+
+                    let mut handled_plugin = false;
                     match reg.resolve_crowdsec(mw_ref, *mw_owner) {
                         CrowdSecResolution::Compiled(cs) => {
                             if !crowdsecs.iter().any(|existing| Arc::ptr_eq(existing, &cs)) {
                                 crowdsecs.push(cs);
                             }
-                            continue;
+                            handled_plugin = true;
                         }
                         CrowdSecResolution::Disabled => {
-                            continue;
+                            handled_plugin = true;
                         }
                         CrowdSecResolution::Failed(err) => {
                             warn!(
@@ -807,15 +897,17 @@ pub fn translate_pangolin_configs_with_cache(
                                 "CrowdSec middleware failed to compile; failing closed with 500"
                             );
                             crowdsec_failed = true;
-                            continue;
+                            handled_plugin = true;
                         }
                         CrowdSecResolution::NotCrowdSec => {}
                     }
 
                     match reg.resolve_badger(mw_ref, *mw_owner) {
                         BadgerResolution::Compiled(cb) => {
-                            badger = Some(cb);
-                            continue;
+                            if !badgers.iter().any(|existing| Arc::ptr_eq(existing, &cb)) {
+                                badgers.push(cb);
+                            }
+                            handled_plugin = true;
                         }
                         BadgerResolution::Failed(err) => {
                             warn!(
@@ -826,44 +918,27 @@ pub fn translate_pangolin_configs_with_cache(
                                 "Badger middleware failed to compile; failing closed with 500"
                             );
                             badger_failed = true;
-                            continue;
+                            handled_plugin = true;
                         }
                         BadgerResolution::NotBadger => {}
                     }
 
-                    let Some((mw, _)) = reg.resolve_middleware(mw_ref, *mw_owner) else {
-                        if *is_injected {
+                    let Some((mw, _)) = resolved_mw else {
+                        if !handled_plugin {
                             warn!(
                                 router = %router_name,
                                 provider = scope.tag(),
                                 middleware = %mw_ref,
-                                "CLI-injected entrypoint middleware could not be resolved; failing closed with 500"
+                                injected = *is_injected,
+                                "referenced middleware could not be resolved; failing closed with 500"
                             );
                             injected_mw_failed = true;
                         }
                         continue;
                     };
 
-                    if let Some(plugin) = &mw.plugin {
-                        if !plugin.extra.is_empty() {
-                            let mut unknown_keys: Vec<&str> =
-                                plugin.extra.keys().map(String::as_str).collect();
-                            unknown_keys.sort_unstable();
-                            warn!(
-                                router = %router_name,
-                                provider = scope.tag(),
-                                middleware = %mw_ref,
-                                plugin_keys = ?unknown_keys,
-                                "middleware uses unrecognized Traefik plugin key(s) (expected 'badger' or 'crowdsec')"
-                            );
-                            if *is_injected {
-                                injected_mw_failed = true;
-                                continue;
-                            }
-                        }
-                    }
-
-                    let has_recognized_feature = mw.redirect_scheme.is_some()
+                    let has_recognized_feature = handled_plugin
+                        || mw.redirect_scheme.is_some()
                         || mw.redirect_regex.is_some()
                         || mw.headers.is_some()
                         || mw.strip_prefix.is_some()
@@ -883,27 +958,57 @@ pub fn translate_pangolin_configs_with_cache(
                     }
 
                     if let Some(rs) = &mw.redirect_scheme {
-                        let scheme = if rs.scheme.is_empty() {
-                            "https".to_string()
+                        let scheme_raw = if rs.scheme.trim().is_empty() {
+                            "https"
                         } else {
-                            rs.scheme.clone()
+                            rs.scheme.trim()
                         };
-                        let port = rs.port.as_deref().and_then(|p| p.parse::<u16>().ok());
-                        let is_noop_same_scheme_redirect = port.is_none()
-                            && ((effective_proto == Some(ListenerProtocol::Https)
-                                && scheme.eq_ignore_ascii_case("https"))
-                                || (effective_proto == Some(ListenerProtocol::Http)
-                                    && scheme.eq_ignore_ascii_case("http")));
-                        if !is_noop_same_scheme_redirect {
-                            let status = if rs.permanent == Some(true) { 301 } else { 302 };
-                            redirect_cfg = Some(RedirectConfig {
-                                scheme: Some(scheme),
-                                hostname: None,
-                                port,
-                                path: None,
-                                replace_prefix: None,
-                                status_code: status,
-                            });
+                        let scheme = if scheme_raw.eq_ignore_ascii_case("https") {
+                            Some("https".to_string())
+                        } else if scheme_raw.eq_ignore_ascii_case("http") {
+                            Some("http".to_string())
+                        } else {
+                            warn!(
+                                router = %router_name,
+                                provider = scope.tag(),
+                                scheme = %scheme_raw,
+                                "rejecting unsafe redirectScheme (only http/https allowed)"
+                            );
+                            injected_mw_failed = true;
+                            None
+                        };
+                        let port = match rs.port.as_deref().map(str::trim).filter(|p| !p.is_empty())
+                        {
+                            Some(p) => match p.parse::<u16>() {
+                                Ok(n) if n > 0 => Some(n),
+                                _ => {
+                                    warn!(
+                                        router = %router_name,
+                                        port = %p,
+                                        "ignoring invalid redirectScheme port"
+                                    );
+                                    None
+                                }
+                            },
+                            None => None,
+                        };
+                        if let Some(scheme) = scheme {
+                            let is_noop_same_scheme_redirect = port.is_none()
+                                && ((effective_proto == Some(ListenerProtocol::Https)
+                                    && scheme == "https")
+                                    || (effective_proto == Some(ListenerProtocol::Http)
+                                        && scheme == "http"));
+                            if !is_noop_same_scheme_redirect {
+                                let status = if rs.permanent == Some(true) { 301 } else { 302 };
+                                redirect_cfg = Some(RedirectConfig {
+                                    scheme: Some(scheme),
+                                    hostname: None,
+                                    port,
+                                    path: None,
+                                    replace_prefix: None,
+                                    status_code: status,
+                                });
+                            }
                         }
                     }
 
@@ -947,11 +1052,33 @@ pub fn translate_pangolin_configs_with_cache(
                         req_keys.sort();
                         for k in req_keys {
                             let v = &hdrs.custom_request_headers[k];
+                            let Ok(hn) = http::header::HeaderName::from_bytes(k.as_bytes()) else {
+                                warn!(
+                                    router = %router_name,
+                                    header = %k,
+                                    "skipping invalid customRequestHeaders name"
+                                );
+                                continue;
+                            };
+                            if is_forbidden_pangolin_header(hn.as_str()) {
+                                warn!(
+                                    router = %router_name,
+                                    header = %k,
+                                    "skipping hop-by-hop/framing customRequestHeaders entry"
+                                );
+                                continue;
+                            }
                             if v.is_empty() {
                                 remove_case_insensitive(&mut req_headers, k);
                                 if !remove_req_headers.iter().any(|x| x.eq_ignore_ascii_case(k)) {
                                     remove_req_headers.push(k.clone());
                                 }
+                            } else if http::HeaderValue::from_str(v).is_err() {
+                                warn!(
+                                    router = %router_name,
+                                    header = %k,
+                                    "skipping invalid customRequestHeaders value"
+                                );
                             } else {
                                 remove_req_headers.retain(|x| !x.eq_ignore_ascii_case(k));
                                 remove_case_insensitive(&mut req_headers, k);
@@ -1024,6 +1151,22 @@ pub fn translate_pangolin_configs_with_cache(
                         resp_keys.sort();
                         for k in resp_keys {
                             let v = &hdrs.custom_response_headers[k];
+                            let Ok(hn) = http::header::HeaderName::from_bytes(k.as_bytes()) else {
+                                warn!(
+                                    router = %router_name,
+                                    header = %k,
+                                    "skipping invalid customResponseHeaders name"
+                                );
+                                continue;
+                            };
+                            if is_forbidden_pangolin_header(hn.as_str()) {
+                                warn!(
+                                    router = %router_name,
+                                    header = %k,
+                                    "skipping hop-by-hop/framing customResponseHeaders entry"
+                                );
+                                continue;
+                            }
                             if v.is_empty() {
                                 remove_case_insensitive(&mut set_resp_headers, k);
                                 if !remove_resp_headers
@@ -1032,6 +1175,12 @@ pub fn translate_pangolin_configs_with_cache(
                                 {
                                     remove_resp_headers.push(k.clone());
                                 }
+                            } else if http::HeaderValue::from_str(v).is_err() {
+                                warn!(
+                                    router = %router_name,
+                                    header = %k,
+                                    "skipping invalid customResponseHeaders value"
+                                );
                             } else {
                                 remove_resp_headers.retain(|x| !x.eq_ignore_ascii_case(k));
                                 remove_case_insensitive(&mut set_resp_headers, k);
@@ -1079,11 +1228,11 @@ pub fn translate_pangolin_configs_with_cache(
                     }
 
                     if let Some(rl) = &mw.rate_limit {
-                        if rl.average > 0.0 {
+                        if rl.average.is_finite() && rl.average > 0.0 {
                             rate_limit = Some(RateLimitConfig {
                                 disabled: false,
                                 per_second: rl.average,
-                                burst: rl.burst,
+                                burst: rl.burst.filter(|&b| b > 0),
                                 strategy: RateLimitStrategy::Ip,
                                 header: None,
                                 claim: None,
@@ -1132,20 +1281,30 @@ pub fn translate_pangolin_configs_with_cache(
                     };
 
                 let priority = router.priority.unwrap_or_else(|| rule.default_priority());
-                let qualified_name = format!("{}@{}", router_name, scope.tag());
-                let synthetic_path = if split_dual {
+                let safe_router = sanitize_synthetic_path_segment(router_name);
+                let qualified_name = format!("{}@{}", safe_router, scope.tag());
+                let proto_suffix = if split_dual {
                     match effective_proto {
-                        Some(ListenerProtocol::Http) => {
-                            format!("/__pangolin/{qualified_name}__http")
-                        }
-                        Some(ListenerProtocol::Https) => {
-                            format!("/__pangolin/{qualified_name}__https")
-                        }
-                        None => format!("/__pangolin/{qualified_name}"),
+                        Some(ListenerProtocol::Http) => "__http",
+                        Some(ListenerProtocol::Https) => "__https",
+                        None => "",
                     }
                 } else {
-                    format!("/__pangolin/{qualified_name}")
+                    ""
                 };
+                let mut synthetic_path = format!("/__pangolin/{qualified_name}{proto_suffix}");
+                if !seen_synthetic_paths.insert(synthetic_path.clone()) {
+                    let mut disambig = endpoints.len();
+                    loop {
+                        let cand =
+                            format!("/__pangolin/{safe_router}~{disambig}@{}{proto_suffix}", scope.tag());
+                        if seen_synthetic_paths.insert(cand.clone()) {
+                            synthetic_path = cand;
+                            break;
+                        }
+                        disambig += 1;
+                    }
+                }
 
                 let effective_static_status = if !is_noop_service
                     && backends.is_empty()
@@ -1179,7 +1338,7 @@ pub fn translate_pangolin_configs_with_cache(
                 let extra = CompiledPangolinEndpoint {
                     router_name: qualified_name.clone(),
                     crowdsecs,
-                    badger,
+                    badgers,
                     pass_tls_client_cert,
                     require_client_cert,
                     redirect_regexes,
@@ -1244,23 +1403,152 @@ pub fn translate_pangolin_configs_with_cache(
     }
 }
 
+fn sanitize_synthetic_path_segment(raw: &str) -> String {
+    let is_safe = !raw.is_empty()
+        && raw.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b':')
+        })
+        && !raw.contains("..");
+    if is_safe {
+        return raw.to_string();
+    }
+    use sha2::{Digest as _, Sha256};
+    let mut sanitized = String::with_capacity(raw.len().min(64) + 18);
+    for ch in raw.chars().take(64) {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '~' | ':') {
+            sanitized.push(ch);
+        } else {
+            sanitized.push('_');
+        }
+    }
+    let digest = Sha256::digest(raw.as_bytes());
+    let hash_hex = format!(
+        "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5]
+    );
+    format!("{sanitized}_{hash_hex}")
+}
+
+/// Filter `caFiles` from `ProviderScope::Http` so remote configs can only supply inline PEM
+/// certificates (never arbitrary local filesystem paths like `/dev/zero` or `/etc/shadow`).
+/// Returns `Ok(entries)` when valid, or `Err(reason)` when any remote entry is a local path.
+fn validate_ca_entries_for_scope(
+    ca_files: &[String],
+    scope: ProviderScope,
+) -> Result<Vec<String>, &'static str> {
+    if scope == ProviderScope::Http {
+        for entry in ca_files {
+            if !entry.contains("-----BEGIN ") {
+                return Err("remote @http tls.options.clientAuth.caFiles may only contain inline PEM certificates, not local file paths");
+            }
+        }
+    }
+    Ok(ca_files.to_vec())
+}
+
 fn extract_default_tls_options(
     file_cfg: &TraefikDynamicConfig,
     http_cfg: &TraefikDynamicConfig,
 ) -> crate::tls::TlsServerOptions {
     let mut out = crate::tls::TlsServerOptions::default();
-    for cfg in [file_cfg, http_cfg] {
-        let Some(opt) = cfg.tls.as_ref().and_then(|t| t.options.get("default")) else {
+    let mut file_set_min_version = false;
+    let mut file_set_curves = false;
+    let mut file_set_client_auth = false;
+    for (cfg, scope) in [
+        (file_cfg, ProviderScope::File),
+        (http_cfg, ProviderScope::Http),
+    ] {
+        let Some(opt) = cfg.tls.as_ref().and_then(|t| {
+            t.options.get("default").or_else(|| {
+                t.options
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("default"))
+                    .map(|(_, v)| v)
+            })
+        }) else {
             continue;
         };
         if let Some(min_v) = opt.min_version.as_deref() {
-            match crate::tls::parse_tls_min_version_is_13(min_v) {
-                Ok(is_13) => out.min_tls13 = is_13,
-                Err(e) => warn!(error = %e, "ignoring invalid tls.options.default.minVersion"),
+            if !(scope == ProviderScope::Http && file_set_min_version) {
+                match crate::tls::parse_tls_min_version_is_13(min_v) {
+                    Ok(is_13) => {
+                        out.min_tls13 = is_13;
+                        if scope == ProviderScope::File {
+                            file_set_min_version = true;
+                        }
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "ignoring invalid tls.options.default.minVersion")
+                    }
+                }
             }
         }
-        if !opt.curve_preferences.is_empty() {
+        if !opt.curve_preferences.is_empty() && !(scope == ProviderScope::Http && file_set_curves) {
             out.curve_preferences = opt.curve_preferences.clone();
+            if scope == ProviderScope::File {
+                file_set_curves = true;
+            }
+        }
+        if let Some(ca) = &opt.client_auth {
+            let auth_type = ca.client_auth_type.trim();
+            if auth_type.is_empty() || auth_type.eq_ignore_ascii_case("NoClientCert") {
+                // Never allow `@http` to clear operator-configured `@file` default.clientAuth.
+                continue;
+            }
+            if scope == ProviderScope::Http && file_set_client_auth {
+                // Keep operator `@file` default.clientAuth authoritative over `@http`.
+                continue;
+            }
+            let require = if auth_type.eq_ignore_ascii_case("RequireAndVerifyClientCert")
+                || auth_type.eq_ignore_ascii_case("RequireAnyClientCert")
+            {
+                true
+            } else if auth_type.eq_ignore_ascii_case("VerifyClientCertIfGiven")
+                || auth_type.eq_ignore_ascii_case("RequestClientCert")
+            {
+                false
+            } else {
+                warn!(
+                    client_auth_type = %auth_type,
+                    provider = scope.tag(),
+                    "unrecognized tls.options.default.clientAuthType; failing closed"
+                );
+                out.default_client_auth = Some((Vec::new(), true));
+                if scope == ProviderScope::File {
+                    file_set_client_auth = true;
+                }
+                continue;
+            };
+            match validate_ca_entries_for_scope(&ca.ca_files, scope) {
+                Ok(entries) if !entries.is_empty() => {
+                    out.default_client_auth = Some((entries, require));
+                    if scope == ProviderScope::File {
+                        file_set_client_auth = true;
+                    }
+                }
+                Ok(_) if require => {
+                    warn!(
+                        provider = scope.tag(),
+                        "tls.options.default requires client cert but caFiles is empty; failing closed"
+                    );
+                    out.default_client_auth = Some((Vec::new(), true));
+                    if scope == ProviderScope::File {
+                        file_set_client_auth = true;
+                    }
+                }
+                Ok(_) => {}
+                Err(reason) => {
+                    warn!(
+                        provider = scope.tag(),
+                        reason,
+                        "rejecting invalid tls.options.default.clientAuth.caFiles; failing closed"
+                    );
+                    out.default_client_auth = Some((Vec::new(), true));
+                    if scope == ProviderScope::File {
+                        file_set_client_auth = true;
+                    }
+                }
+            }
         }
     }
     out
@@ -1274,6 +1562,36 @@ fn compile_default_badger(opts: &TranslatorOptions) -> Result<CompiledBadger, St
         ..Default::default()
     };
     CompiledBadger::compile(&cfg, Some(&opts.api_base_url))
+}
+
+#[inline]
+fn is_forbidden_pangolin_header(lower: &str) -> bool {
+    matches!(
+        lower,
+        "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "keep-alive"
+            | "upgrade"
+            | "te"
+            | "proxy-connection"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+    )
+}
+
+/// Validate RFC 6265 §4.1.1 cookie-name (HTTP token: printable ASCII excluding separators).
+#[inline]
+fn is_valid_cookie_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.bytes().all(|b| {
+            matches!(
+                b,
+                b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^'
+                    | b'_' | b'`' | b'|' | b'~' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
+            )
+        })
 }
 
 fn precompile_badgers(
@@ -1312,6 +1630,14 @@ fn precompile_crowdsecs(
     let mut map = HashMap::new();
     for (name, mw) in &http.middlewares {
         if let Some(cfg) = mw.plugin.as_ref().and_then(|p| p.crowdsec.as_ref()) {
+            // Never allow remotely polled `@http` config to specify local `crowdsecLapiKeyFile`
+            // paths (prevents remote arbitrary local file reads / `/dev/zero` hangs).
+            if scope == ProviderScope::Http && !cfg.crowdsec_lapi_key_file.trim().is_empty() {
+                let err = "crowdsecLapiKeyFile is disallowed in remote @http config (configure in local @file or pass crowdsecLapiKey)".to_string();
+                warn!(middleware = %name, error = %err, "rejecting remote crowdsecLapiKeyFile; failing closed");
+                map.insert(name.clone(), Err(err));
+                continue;
+            }
             if let Some(prev_cs) = prev_crowdsecs
                 .and_then(|cache| cache.get(&(scope.tag().to_string(), name.clone())))
                 .filter(|existing| existing.matches_config(cfg))
@@ -1423,23 +1749,13 @@ fn merge_mtls_host_entry(
 }
 
 fn collect_mtls_hosts(
-    opt_name: &str,
+    explicit_opt: Option<&str>,
     owner: ProviderScope,
     tls: &crate::pangolin::traefik_types::TraefikRouterTls,
     rule: &TraefikRule,
     reg: &ScopedRegistry<'_>,
     out: &mut BTreeMap<String, (Vec<String>, bool)>,
 ) -> Option<bool> {
-    let trimmed_opt = opt_name.trim();
-    if trimmed_opt.is_empty()
-        || trimmed_opt.eq_ignore_ascii_case("default")
-        || trimmed_opt
-            .split_once('@')
-            .is_some_and(|(n, _)| n.eq_ignore_ascii_case("default"))
-    {
-        return None;
-    }
-
     let mut domains = rule.extract_domains();
     for d in &tls.domains {
         let main = d.main.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -1454,16 +1770,33 @@ fn collect_mtls_hosts(
         }
     }
 
-    let Some(opt) = reg.resolve_tls_option(trimmed_opt, owner) else {
-        warn!(
-            option = %trimmed_opt,
-            provider = owner.tag(),
-            "router references unknown tls.options; failing closed with RejectAllClientCertVerifier"
-        );
-        for domain in domains {
-            merge_mtls_host_entry(out, domain, Vec::new(), true);
+    let trimmed_opt = explicit_opt.map(str::trim).filter(|s| !s.is_empty());
+    let (opt, opt_scope, opt_label): (&TraefikTlsOption, ProviderScope, &str) = match trimmed_opt {
+        None => {
+            // Implicit default: only enforce if `@file` or `@http` defines default.clientAuth.
+            let (o, sc) = reg.resolve_default_tls_option_with_client_auth(owner)?;
+            (o, sc, "default")
         }
-        return Some(true);
+        Some(raw) if raw.eq_ignore_ascii_case("default") => {
+            // Bare `"default"` is common Traefik boilerplate; apply merged default.clientAuth if
+            // defined, otherwise treat as no per-host mTLS.
+            let (o, sc) = reg.resolve_default_tls_option_with_client_auth(owner)?;
+            (o, sc, raw)
+        }
+        Some(raw) => match reg.resolve_tls_option(raw, owner) {
+            Some((o, sc)) => (o, sc, raw),
+            None => {
+                warn!(
+                    option = %raw,
+                    provider = owner.tag(),
+                    "router references unknown tls.options; failing closed with RejectAllClientCertVerifier"
+                );
+                for domain in domains {
+                    merge_mtls_host_entry(out, domain, Vec::new(), true);
+                }
+                return Some(true);
+            }
+        },
     };
 
     let ca = opt.client_auth.as_ref()?;
@@ -1481,7 +1814,7 @@ fn collect_mtls_hosts(
         false
     } else {
         warn!(
-            option = %trimmed_opt,
+            option = %opt_label,
             client_auth_type = %auth_type,
             "unrecognized mTLS clientAuthType; failing closed"
         );
@@ -1490,10 +1823,27 @@ fn collect_mtls_hosts(
         }
         return Some(true);
     };
-    if ca.ca_files.is_empty() {
+
+    let validated_cas = match validate_ca_entries_for_scope(&ca.ca_files, opt_scope) {
+        Ok(cas) => cas,
+        Err(reason) => {
+            warn!(
+                option = %opt_label,
+                provider = opt_scope.tag(),
+                reason,
+                "rejecting invalid mTLS caFiles; failing closed"
+            );
+            for domain in domains {
+                merge_mtls_host_entry(out, domain, Vec::new(), true);
+            }
+            return Some(true);
+        }
+    };
+
+    if validated_cas.is_empty() {
         if require {
             warn!(
-                option = %trimmed_opt,
+                option = %opt_label,
                 "mTLS tls.options requires client cert but caFiles is empty; failing closed"
             );
             for domain in domains {
@@ -1505,7 +1855,7 @@ fn collect_mtls_hosts(
     }
 
     for domain in domains {
-        merge_mtls_host_entry(out, domain, ca.ca_files.clone(), require);
+        merge_mtls_host_entry(out, domain, validated_cas.clone(), require);
     }
     Some(require)
 }
@@ -1530,14 +1880,38 @@ fn build_backend_for_service(
     let weighted_hosts: Vec<HostEntry> = lb
         .servers
         .iter()
-        .filter(|s| !s.url.trim().is_empty())
-        .map(|s| {
-            let url = s.url.trim().trim_end_matches('/').to_string();
+        .filter_map(|s| {
+            let raw = s.url.trim().trim_end_matches('/');
+            if raw.is_empty() || raw.contains('#') || raw.bytes().any(|b| b.is_ascii_whitespace()) {
+                if !raw.is_empty() {
+                    warn!(url = %crate::config::redact_url_userinfo(raw), "skipping malformed Pangolin backend server URL");
+                }
+                return None;
+            }
+            let Ok(u) = raw.parse::<http::Uri>() else {
+                warn!(url = %crate::config::redact_url_userinfo(raw), "skipping malformed Pangolin backend server URL");
+                return None;
+            };
+            let scheme_lower = match u.scheme_str() {
+                Some(sc) if sc.eq_ignore_ascii_case("http") => "http",
+                Some(sc) if sc.eq_ignore_ascii_case("https") => "https",
+                _ => {
+                    warn!(url = %crate::config::redact_url_userinfo(raw), "skipping unsupported Pangolin backend server URL scheme");
+                    return None;
+                }
+            };
+            if u.authority().is_none() || u.query().is_some() {
+                warn!(url = %crate::config::redact_url_userinfo(raw), "skipping malformed Pangolin backend server URL (missing authority or has query)");
+                return None;
+            }
+            // Normalize scheme to lowercase so `GatewayConfig::validate` never rejects uppercase `HTTP://`/`HTTPS://`.
+            let rest = raw.split_once("://").map(|(_, r)| r).unwrap_or("");
+            let url = format!("{scheme_lower}://{rest}");
             plain_host_urls.push(url.clone());
-            match s.weight {
+            Some(match s.weight {
                 Some(w) if w > 0 => HostEntry::Weighted { url, weight: w },
                 _ => HostEntry::Url(url),
-            }
+            })
         })
         .collect();
 
@@ -1551,14 +1925,25 @@ fn build_backend_for_service(
     };
 
     let (preserve_host, host_header) = if let Some(explicit_host) = host_override {
-        (false, Some(explicit_host.to_string()))
+        let trimmed = explicit_host.trim();
+        if !trimmed.is_empty()
+            && http::HeaderValue::from_str(trimmed).is_ok()
+            && trimmed.parse::<http::uri::Authority>().is_ok()
+        {
+            (false, Some(trimmed.to_string()))
+        } else {
+            warn!(host = %explicit_host, "ignoring invalid Host header override");
+            (true, None)
+        }
     } else if clear_host || lb.pass_host_header == Some(false) {
         (false, None)
     } else {
         (true, None)
     };
 
-    let any_https = plain_host_urls.iter().any(|u| u.starts_with("https://"));
+    let any_https = plain_host_urls
+        .iter()
+        .any(|u| u.starts_with("https://"));
     let tls_cfg = if any_https {
         let transport = lb
             .servers_transport
@@ -1567,7 +1952,21 @@ fn build_backend_for_service(
         let insecure = transport
             .and_then(|t| t.insecure_skip_verify)
             .unwrap_or(opts.insecure_skip_verify);
-        let server_name = transport.and_then(|t| t.server_name.clone());
+        let server_name = transport
+            .and_then(|t| t.server_name.as_deref())
+            .map(str::trim)
+            .filter(|sn| {
+                if sn.is_empty() {
+                    return false;
+                }
+                if rustls::pki_types::ServerName::try_from((*sn).to_string()).is_ok() {
+                    true
+                } else {
+                    warn!(server_name = %sn, "ignoring invalid Pangolin serversTransport serverName");
+                    false
+                }
+            })
+            .map(String::from);
         if insecure || server_name.is_some() {
             Some(BackendTlsConfig {
                 ca_file: None,
@@ -1584,11 +1983,14 @@ fn build_backend_for_service(
     };
 
     let sticky_cookie = lb.sticky.as_ref().and_then(|s| s.cookie.as_ref()).map(|c| {
+        let valid_name = c
+            .name
+            .as_deref()
+            .filter(|n| is_valid_cookie_name(n))
+            .map(String::from)
+            .unwrap_or_else(|| "p_sticky".to_string());
         CompiledStickyCookie::compile(
-            c.name
-                .clone()
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| "p_sticky".to_string()),
+            valid_name,
             c.secure.unwrap_or(false),
             c.http_only.unwrap_or(true),
             &plain_host_urls,
@@ -1841,14 +2243,14 @@ http:
         let dash_badger = out.pangolin_extras[dash_idx]
             .as_ref()
             .unwrap()
-            .badger
-            .as_ref()
+            .badgers
+            .first()
             .unwrap();
         let app_badger = out.pangolin_extras[app_idx]
             .as_ref()
             .unwrap()
-            .badger
-            .as_ref()
+            .badgers
+            .first()
             .unwrap();
 
         assert!(

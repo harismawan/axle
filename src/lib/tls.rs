@@ -5,10 +5,52 @@ use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKey
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use std::collections::HashMap;
-use std::fs::File;
-use std::io;
-use std::sync::{Arc, Once};
+use std::io::{self, Read as _};
+use std::sync::{Arc, Once, OnceLock, Weak};
 use tokio_rustls::TlsAcceptor;
+
+/// Maximum bytes read from a single TLS certificate, key, CA bundle, or CRL file (4 MiB).
+const MAX_TLS_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Open and read a regular TLS PEM file with `O_NONBLOCK` on Unix (preventing hangs on FIFOs or
+/// device nodes like `/dev/zero`) and an explicit upper byte cap.
+pub(crate) fn read_bounded_tls_file(
+    path: &str,
+    label: &str,
+    max_bytes: usize,
+) -> io::Result<Vec<u8>> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| io::Error::new(e.kind(), format!("failed to open {label} '{path}': {e}")))?;
+    let meta = file.metadata().map_err(|e| {
+        io::Error::new(e.kind(), format!("failed to stat {label} '{path}': {e}"))
+    })?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{label} '{path}' must be a regular file"),
+        ));
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    let mut limited = file.take((max_bytes as u64).saturating_add(1));
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| io::Error::new(e.kind(), format!("failed to read {label} '{path}': {e}")))?;
+    if buf.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{label} '{path}' exceeds maximum size ({max_bytes} bytes)"),
+        ));
+    }
+    Ok(buf)
+}
 
 static INIT_TLS_CRYPTO: Once = Once::new();
 
@@ -31,6 +73,10 @@ pub struct TlsServerOptions {
     /// `SecP256r1MLKEM768`, `X25519`, `CurveP256`, `CurveP384`). When empty, uses the
     /// `aws-lc-rs` default (`X25519MLKEM768` first, followed by X25519/P-256/P-384).
     pub curve_preferences: Vec<String>,
+    /// Optional default client-certificate policy (`(ca_entries, require_cert)`) applied when
+    /// `tls.options.default.clientAuth` is configured (e.g. Pangolin dynamic/file TLS options).
+    /// Each entry is either inline PEM (`-----BEGIN ...`) or a local regular file path.
+    pub default_client_auth: Option<(Vec<String>, bool)>,
 }
 
 /// Parse a Traefik or YAML TLS minimum version string (`"VersionTLS13"`, `"1.3"`,
@@ -112,13 +158,15 @@ fn build_server_config_builder(
         })
 }
 
-/// Load one or more PEM-encoded CA certificates from `path` into a `RootCertStore`.
-pub(crate) fn load_root_cert_store(path: &str, label: &str) -> io::Result<rustls::RootCertStore> {
-    let ca_file = File::open(path)
-        .map_err(|e| io::Error::new(e.kind(), format!("failed to open {label} '{path}': {e}")))?;
+/// Parse one or more PEM-encoded CA certificates from raw bytes into a `RootCertStore`.
+fn load_root_cert_store_from_bytes(
+    pem_bytes: &[u8],
+    path: &str,
+    label: &str,
+) -> io::Result<rustls::RootCertStore> {
     let mut root_store = rustls::RootCertStore::empty();
     let mut added = 0usize;
-    for cert_res in CertificateDer::pem_reader_iter(ca_file) {
+    for cert_res in CertificateDer::pem_slice_iter(pem_bytes) {
         let cert = cert_res.map_err(|e| {
             let io_err = pem_to_io(e);
             io::Error::new(
@@ -141,6 +189,12 @@ pub(crate) fn load_root_cert_store(path: &str, label: &str) -> io::Result<rustls
         ));
     }
     Ok(root_store)
+}
+
+/// Load one or more PEM-encoded CA certificates from `path` into a `RootCertStore`.
+pub(crate) fn load_root_cert_store(path: &str, label: &str) -> io::Result<rustls::RootCertStore> {
+    let bytes = read_bounded_tls_file(path, label, MAX_TLS_FILE_BYTES)?;
+    load_root_cert_store_from_bytes(&bytes, path, label)
 }
 
 fn pem_to_io(e: pem::Error) -> io::Error {
@@ -377,8 +431,8 @@ pub fn build_tls_acceptor(tls: &TlsConfig) -> io::Result<TlsAcceptor> {
         Vec::with_capacity(tls.certificates.len() + usize::from(has_legacy));
 
     if has_legacy {
-        let cert_pem = std::fs::read(&tls.cert_path)?;
-        let key_pem = std::fs::read(&tls.key_path)?;
+        let cert_pem = read_bounded_tls_file(&tls.cert_path, "tls.cert_path", MAX_TLS_FILE_BYTES)?;
+        let key_pem = read_bounded_tls_file(&tls.key_path, "tls.key_path", MAX_TLS_FILE_BYTES)?;
         let ck = Arc::new(parse_certified_key_from_pem(
             &cert_pem,
             &key_pem,
@@ -388,8 +442,10 @@ pub fn build_tls_acceptor(tls: &TlsConfig) -> io::Result<TlsAcceptor> {
     }
 
     for cert in &tls.certificates {
-        let cert_pem = std::fs::read(&cert.cert_path)?;
-        let key_pem = std::fs::read(&cert.key_path)?;
+        let cert_pem =
+            read_bounded_tls_file(&cert.cert_path, "tls.certificates.cert_path", MAX_TLS_FILE_BYTES)?;
+        let key_pem =
+            read_bounded_tls_file(&cert.key_path, "tls.certificates.key_path", MAX_TLS_FILE_BYTES)?;
         let ck = Arc::new(parse_certified_key_from_pem(
             &cert_pem,
             &key_pem,
@@ -407,6 +463,7 @@ pub fn build_tls_acceptor(tls: &TlsConfig) -> io::Result<TlsAcceptor> {
     let tls_opts = TlsServerOptions {
         min_tls13,
         curve_preferences: tls.curve_preferences.clone(),
+        default_client_auth: None,
     };
     build_tls_acceptor_with_resolver_and_options(resolver, tls.client_auth.as_ref(), &tls_opts)
 }
@@ -431,21 +488,23 @@ pub fn build_tls_acceptor_with_resolver_and_options(
 ) -> io::Result<TlsAcceptor> {
     let builder = build_server_config_builder(opts)?;
 
+    let mut policy_hash: u64 = 0;
+    #[allow(unused_mut)]
+    let mut default_mtls_policy_hash: u64 = 0;
     let mut server_cfg = match client_auth {
         Some(ca) if ca.mode != ClientAuthMode::None => {
-            let root_store = load_root_cert_store(&ca.ca_file, "client_auth.ca_file")?;
+            let ca_bytes =
+                read_bounded_tls_file(&ca.ca_file, "client_auth.ca_file", MAX_TLS_FILE_BYTES)?;
+            let root_store =
+                load_root_cert_store_from_bytes(&ca_bytes, &ca.ca_file, "client_auth.ca_file")?;
 
             let mut verifier_builder =
                 rustls::server::WebPkiClientVerifier::builder(Arc::new(root_store));
 
-            if let Some(crl_path) = &ca.crl_file {
-                let crl_file = File::open(crl_path).map_err(|e| {
-                    io::Error::new(
-                        e.kind(),
-                        format!("failed to open client_auth.crl_file '{crl_path}': {e}"),
-                    )
-                })?;
-                let crls: Vec<_> = CertificateRevocationListDer::pem_reader_iter(crl_file)
+            let crl_bytes = if let Some(crl_path) = &ca.crl_file {
+                let bytes =
+                    read_bounded_tls_file(crl_path, "client_auth.crl_file", MAX_TLS_FILE_BYTES)?;
+                let crls: Vec<_> = CertificateRevocationListDer::pem_slice_iter(&bytes)
                     .collect::<Result<_, _>>()
                     .map_err(pem_to_io)?;
                 if crls.is_empty() {
@@ -455,7 +514,18 @@ pub fn build_tls_acceptor_with_resolver_and_options(
                     ));
                 }
                 verifier_builder = verifier_builder.with_crls(crls);
-            }
+                Some(bytes)
+            } else {
+                None
+            };
+
+            policy_hash = compute_listener_mtls_policy_hash_from_bytes(
+                ca.mode,
+                &ca.ca_file,
+                &ca_bytes,
+                ca.crl_file.as_deref(),
+                crl_bytes.as_deref(),
+            );
 
             if ca.mode == ClientAuthMode::Optional {
                 verifier_builder = verifier_builder.allow_unauthenticated();
@@ -472,11 +542,36 @@ pub fn build_tls_acceptor_with_resolver_and_options(
                 .with_client_cert_verifier(verifier)
                 .with_cert_resolver(resolver)
         }
-        _ => builder.with_no_client_auth().with_cert_resolver(resolver),
+        _ => {
+            #[cfg(feature = "pangolin")]
+            if let Some((ca_entries, require_cert)) = &opts.default_client_auth {
+                // Keep standalone `policy_hash = 0` here: Pangolin dynamic `default.clientAuth`
+                // rotation is enforced via `PerHostTlsConfig` (`handshake_mtls_policy`), not
+                // standalone `server.tls.client_auth` (`listener_mtls_policy_hash == 0` in Pangolin).
+                let (verifier, ph) =
+                    build_ca_entries_verifier(ca_entries, *require_cert, "default");
+                if !*require_cert && ph == REJECT_ALL_MTLS_POLICY_HASH {
+                    builder.with_no_client_auth().with_cert_resolver(resolver)
+                } else {
+                    default_mtls_policy_hash = ph;
+                    builder
+                        .with_client_cert_verifier(verifier)
+                        .with_cert_resolver(resolver)
+                }
+            } else {
+                builder.with_no_client_auth().with_cert_resolver(resolver)
+            }
+            #[cfg(not(feature = "pangolin"))]
+            {
+                builder.with_no_client_auth().with_cert_resolver(resolver)
+            }
+        }
     };
 
     server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    Ok(TlsAcceptor::from(Arc::new(server_cfg)))
+    let arc_cfg = Arc::new(server_cfg);
+    register_tls_policy_hash(&arc_cfg, policy_hash, default_mtls_policy_hash);
+    Ok(TlsAcceptor::from(arc_cfg))
 }
 
 /// Tunable QUIC transport parameters derived from `ServerConfig`.
@@ -506,12 +601,163 @@ impl QuicTransportSettings {
     }
 }
 
+/// Weak-referenced table mapping live `Arc<rustls::ServerConfig>` instances to their exact
+/// listener mTLS policy hash computed from the exact CA/CRL bytes parsed when building the
+/// acceptor. Because lookups upgrade the `Weak` and check `Arc::ptr_eq`, freed address reuse
+/// cannot collide, and TCP/H3 connections record the exact policy hash of the acceptor that
+/// performed their handshake without TOCTOU races against `state_holder` swaps.
+type TlsPolicyEntry = (Weak<rustls::ServerConfig>, u64, u64);
+static TLS_POLICY_HASHES: OnceLock<parking_lot::Mutex<Vec<TlsPolicyEntry>>> = OnceLock::new();
+
+fn register_tls_policy_hash(
+    cfg: &Arc<rustls::ServerConfig>,
+    listener_policy_hash: u64,
+    default_mtls_policy_hash: u64,
+) {
+    let map = TLS_POLICY_HASHES.get_or_init(|| parking_lot::Mutex::new(Vec::new()));
+    let mut guard = map.lock();
+    guard.retain(|(w, _, _)| w.strong_count() > 0);
+    guard.push((
+        Arc::downgrade(cfg),
+        listener_policy_hash,
+        default_mtls_policy_hash,
+    ));
+}
+
+/// Look up the exact standalone listener mTLS policy hash recorded for `cfg` when it was built.
+/// Returns `0` when no standalone `server.tls.client_auth` is active on `cfg`.
+pub fn listener_mtls_policy_hash_for_config(cfg: &Arc<rustls::ServerConfig>) -> u64 {
+    let Some(map) = TLS_POLICY_HASHES.get() else {
+        return 0;
+    };
+    let guard = map.lock();
+    for (w, h, _) in guard.iter().rev() {
+        if let Some(strong) = w.upgrade() {
+            if Arc::ptr_eq(&strong, cfg) {
+                return *h;
+            }
+        }
+    }
+    0
+}
+
+/// Look up the Pangolin `tls.options.default.clientAuth` policy hash recorded for `cfg` when it
+/// was built (used by HTTP/3 connections to match `PerHostTlsConfig::default_policy_hash()` and
+/// trigger `421 Misdirected Request` across live default-CA rotations).
+#[cfg(feature = "pangolin")]
+pub fn default_mtls_policy_hash_for_config(cfg: &Arc<rustls::ServerConfig>) -> u64 {
+    let Some(map) = TLS_POLICY_HASHES.get() else {
+        return DEFAULT_MTLS_POLICY_HASH;
+    };
+    let guard = map.lock();
+    for (w, _, def_h) in guard.iter().rev() {
+        if let Some(strong) = w.upgrade() {
+            if Arc::ptr_eq(&strong, cfg) {
+                return *def_h;
+            }
+        }
+    }
+    DEFAULT_MTLS_POLICY_HASH
+}
+
+fn compute_listener_mtls_policy_hash_from_bytes(
+    mode: ClientAuthMode,
+    ca_file: &str,
+    ca_bytes: &[u8],
+    crl_file: Option<&str>,
+    crl_bytes: Option<&[u8]>,
+) -> u64 {
+    use sha2::{Digest as _, Sha256};
+    if mode == ClientAuthMode::None {
+        return 0;
+    }
+    let mut h = Sha256::new();
+    let mode_byte: u8 = match mode {
+        ClientAuthMode::None => 0,
+        ClientAuthMode::Optional => 1,
+        ClientAuthMode::Required => 2,
+    };
+    h.update([mode_byte]);
+    h.update(ca_file.as_bytes());
+    h.update([0]);
+    h.update((ca_bytes.len() as u64).to_be_bytes());
+    h.update(ca_bytes);
+    h.update([0]);
+    if let Some(crl) = crl_file {
+        h.update(crl.as_bytes());
+        h.update([0]);
+        if let Some(bytes) = crl_bytes {
+            h.update((bytes.len() as u64).to_be_bytes());
+            h.update(bytes);
+        }
+    }
+    let digest = h.finalize();
+    let hash = u64::from_be_bytes(digest[..8].try_into().unwrap());
+    if hash == 0 {
+        1
+    } else {
+        hash
+    }
+}
+
+/// Compute a stable 64-bit policy fingerprint for standalone listener `server.tls.client_auth`
+/// covering `mode`, CA bundle bytes, and optional CRL bytes. Returns `0` when client auth is disabled.
+/// Used to reject persistent HTTP/1.1, HTTP/2, and HTTP/3 connections across `SIGHUP` mTLS rotations
+/// (e.g., CRL revocation or `optional` -> `required` upgrades) with `421 Misdirected Request`.
+pub fn compute_listener_mtls_policy_hash(
+    client_auth: Option<&crate::config::ClientAuthConfig>,
+) -> u64 {
+    let Some(ca) = client_auth.filter(|c| c.mode != ClientAuthMode::None) else {
+        return 0;
+    };
+    let ca_bytes = read_bounded_tls_file(&ca.ca_file, "client_auth.ca_file", MAX_TLS_FILE_BYTES)
+        .unwrap_or_default();
+    let crl_bytes = ca.crl_file.as_deref().and_then(|crl| {
+        read_bounded_tls_file(crl, "client_auth.crl_file", MAX_TLS_FILE_BYTES).ok()
+    });
+    compute_listener_mtls_policy_hash_from_bytes(
+        ca.mode,
+        &ca.ca_file,
+        &ca_bytes,
+        ca.crl_file.as_deref(),
+        crl_bytes.as_deref(),
+    )
+}
+
+/// Generate a persistent QUIC `HandshakeTokenKey` shared across all `SO_REUSEPORT` workers and
+/// retained across TLS certificate rotations so Retry tokens and `NEW_TOKEN`s stay valid.
+pub fn generate_quic_token_key() -> io::Result<Arc<dyn quinn::crypto::HandshakeTokenKey>> {
+    use aws_lc_rs::hkdf;
+    use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
+    let mut master_key = [0u8; 64];
+    SystemRandom::new()
+        .fill(&mut master_key)
+        .map_err(|_| io::Error::other("OS CSPRNG failed for QUIC token key"))?;
+    let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &[]).extract(&master_key);
+    for b in master_key.iter_mut() {
+        // SAFETY: `b` is a valid mutable reference to an initialized `u8`.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    Ok(Arc::new(prk))
+}
+
 /// Derive a QUIC (`quinn::ServerConfig`) for HTTP/3 from an existing `rustls::ServerConfig`
 /// (reusing its exact `SniCertResolver` and optional client mTLS verifier while setting ALPN to `h3`
 /// and disabling 0-RTT early data to prevent replay attacks on non-idempotent requests).
 pub fn build_quinn_server_config_from_rustls(
     base: &rustls::ServerConfig,
     settings: QuicTransportSettings,
+) -> io::Result<Arc<quinn::ServerConfig>> {
+    build_quinn_server_config_with_token_key(base, settings, None)
+}
+
+/// Like [`build_quinn_server_config_from_rustls`], optionally installing a persistent
+/// `HandshakeTokenKey` so TLS rotations never invalidate in-flight QUIC Retry/`NEW_TOKEN` tokens.
+pub fn build_quinn_server_config_with_token_key(
+    base: &rustls::ServerConfig,
+    settings: QuicTransportSettings,
+    token_key: Option<Arc<dyn quinn::crypto::HandshakeTokenKey>>,
 ) -> io::Result<Arc<quinn::ServerConfig>> {
     ensure_crypto_provider();
     let mut quic_tls = base.clone();
@@ -538,7 +784,14 @@ pub fn build_quinn_server_config_from_rustls(
     transport.stream_receive_window(settings.stream_receive_window.into());
     transport.datagram_receive_buffer_size(None);
 
-    let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
+    let mut server_cfg = match token_key {
+        Some(tk) => {
+            let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
+            cfg.token_key(tk);
+            cfg
+        }
+        None => quinn::ServerConfig::with_crypto(Arc::new(quic_crypto)),
+    };
     server_cfg.transport_config(Arc::new(transport));
     Ok(Arc::new(server_cfg))
 }
@@ -627,16 +880,74 @@ fn compute_mtls_policy_hash(cert_ders: &[Vec<u8>], require_cert: bool) -> u64 {
     }
 }
 
+#[cfg(feature = "pangolin")]
+fn build_ca_entries_verifier(
+    ca_entries: &[String],
+    require_cert: bool,
+    host_label: &str,
+) -> (Arc<dyn rustls::server::danger::ClientCertVerifier>, u64) {
+    let verifier_res: Result<(Arc<dyn rustls::server::danger::ClientCertVerifier>, u64), String> =
+        (|| {
+            let mut root_store = rustls::RootCertStore::empty();
+            let mut cert_ders = Vec::new();
+            for entry in ca_entries {
+                let pem_bytes = if entry.contains("-----BEGIN ") {
+                    entry.as_bytes().to_vec()
+                } else {
+                    read_bounded_tls_file(entry, "mTLS CA file", MAX_TLS_FILE_BYTES)
+                        .map_err(|e| e.to_string())?
+                };
+                for cert_res in CertificateDer::pem_slice_iter(&pem_bytes) {
+                    let cert = cert_res.map_err(|e| format!("invalid PEM in mTLS CA: {e}"))?;
+                    cert_ders.push(cert.as_ref().to_vec());
+                    root_store
+                        .add(cert)
+                        .map_err(|e| format!("invalid mTLS CA cert: {e}"))?;
+                }
+            }
+            if cert_ders.is_empty() {
+                return Err("no CA certificates loaded".to_string());
+            }
+            let policy_hash = compute_mtls_policy_hash(&cert_ders, require_cert);
+            let mut vb = rustls::server::WebPkiClientVerifier::builder(Arc::new(root_store));
+            if !require_cert {
+                vb = vb.allow_unauthenticated();
+            }
+            let verifier = vb
+                .build()
+                .map_err(|e| format!("failed to build WebPkiClientVerifier: {e}"))?;
+            Ok((verifier, policy_hash))
+        })();
+
+    match verifier_res {
+        Ok(pair) => pair,
+        Err(e) => {
+            tracing::warn!(
+                host = %host_label,
+                require = require_cert,
+                error = %e,
+                "mTLS CA bundle invalid; installing fail-closed verifier"
+            );
+            (
+                Arc::new(RejectAllClientCertVerifier),
+                REJECT_ALL_MTLS_POLICY_HASH,
+            )
+        }
+    }
+}
+
 /// Per-SNI TLS configuration table supporting Pangolin per-resource mTLS (`tls.options`).
 ///
 /// Hosts listed in `exact_mtls` / `wildcard_mtls` negotiate client certificates against their
-/// resource-specific CA bundle; all other hosts fall back to `default_config` (no client auth).
+/// resource-specific CA bundle; all other hosts fall back to `default_config` (no client auth,
+/// or `tls.options.default.clientAuth` when configured).
 /// Each entry also stores a deterministic `u64` policy fingerprint so persistent keep-alive / H2
 /// connections are forced to re-handshake (`421`) if a host's mTLS CA or policy changes live,
 /// while surviving unrelated ACME server-certificate renewals.
 #[cfg(feature = "pangolin")]
 pub struct PerHostTlsConfig {
     default_config: Arc<rustls::ServerConfig>,
+    default_policy_hash: u64,
     exact_mtls: HashMap<String, (Arc<rustls::ServerConfig>, u64)>,
     wildcard_mtls: HashMap<String, (Arc<rustls::ServerConfig>, u64)>,
 }
@@ -663,9 +974,33 @@ impl PerHostTlsConfig {
         let resolver_dyn: Arc<dyn ResolvesServerCert> = resolver;
         let default_builder = build_server_config_builder(tls_opts)
             .unwrap_or_else(|_| rustls::ServerConfig::builder());
-        let mut default_cfg = default_builder
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::clone(&resolver_dyn));
+        let (mut default_cfg, default_policy_hash) =
+            if let Some((ca_entries, require_cert)) = &tls_opts.default_client_auth {
+                let (verifier, ph) =
+                    build_ca_entries_verifier(ca_entries, *require_cert, "default");
+                if !*require_cert && ph == REJECT_ALL_MTLS_POLICY_HASH {
+                    (
+                        default_builder
+                            .with_no_client_auth()
+                            .with_cert_resolver(Arc::clone(&resolver_dyn)),
+                        DEFAULT_MTLS_POLICY_HASH,
+                    )
+                } else {
+                    (
+                        default_builder
+                            .with_client_cert_verifier(verifier)
+                            .with_cert_resolver(Arc::clone(&resolver_dyn)),
+                        ph,
+                    )
+                }
+            } else {
+                (
+                    default_builder
+                        .with_no_client_auth()
+                        .with_cert_resolver(Arc::clone(&resolver_dyn)),
+                    DEFAULT_MTLS_POLICY_HASH,
+                )
+            };
         default_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let default_config = Arc::new(default_cfg);
 
@@ -678,63 +1013,11 @@ impl PerHostTlsConfig {
                 continue;
             }
 
-            let verifier_res: Result<
-                (Arc<dyn rustls::server::danger::ClientCertVerifier>, u64),
-                String,
-            > = (|| {
-                let mut root_store = rustls::RootCertStore::empty();
-                let mut cert_ders = Vec::new();
-                for entry in ca_entries {
-                    let pem_bytes = if entry.contains("-----BEGIN ") {
-                        entry.as_bytes().to_vec()
-                    } else {
-                        std::fs::read(entry)
-                            .map_err(|e| format!("failed to read mTLS CA file '{entry}': {e}"))?
-                    };
-                    for cert_res in CertificateDer::pem_slice_iter(&pem_bytes) {
-                        let cert = cert_res.map_err(|e| format!("invalid PEM in mTLS CA: {e}"))?;
-                        cert_ders.push(cert.as_ref().to_vec());
-                        root_store
-                            .add(cert)
-                            .map_err(|e| format!("invalid mTLS CA cert: {e}"))?;
-                    }
-                }
-                if cert_ders.is_empty() {
-                    return Err("no CA certificates loaded".to_string());
-                }
-                let policy_hash = compute_mtls_policy_hash(&cert_ders, *require_cert);
-                let mut vb = rustls::server::WebPkiClientVerifier::builder(Arc::new(root_store));
-                if !require_cert {
-                    vb = vb.allow_unauthenticated();
-                }
-                let verifier = vb
-                    .build()
-                    .map_err(|e| format!("failed to build WebPkiClientVerifier: {e}"))?;
-                Ok((verifier, policy_hash))
-            })();
-
-            let (verifier, policy_hash): (
-                Arc<dyn rustls::server::danger::ClientCertVerifier>,
-                u64,
-            ) = match verifier_res {
-                Ok(pair) => pair,
-                Err(e) => {
-                    tracing::warn!(
-                        host = %host_pat,
-                        require = *require_cert,
-                        error = %e,
-                        "mTLS CA bundle invalid for host; installing fail-closed verifier"
-                    );
-                    if *require_cert {
-                        (
-                            Arc::new(RejectAllClientCertVerifier),
-                            REJECT_ALL_MTLS_POLICY_HASH,
-                        )
-                    } else {
-                        continue;
-                    }
-                }
-            };
+            let (verifier, policy_hash) =
+                build_ca_entries_verifier(ca_entries, *require_cert, host_pat);
+            if !*require_cert && policy_hash == REJECT_ALL_MTLS_POLICY_HASH {
+                continue;
+            }
 
             let host_builder = build_server_config_builder(tls_opts)
                 .unwrap_or_else(|_| rustls::ServerConfig::builder());
@@ -753,6 +1036,7 @@ impl PerHostTlsConfig {
 
         Self {
             default_config,
+            default_policy_hash,
             exact_mtls,
             wildcard_mtls,
         }
@@ -784,7 +1068,7 @@ impl PerHostTlsConfig {
                 }
             }
         }
-        (Arc::clone(&self.default_config), DEFAULT_MTLS_POLICY_HASH)
+        (Arc::clone(&self.default_config), self.default_policy_hash)
     }
 
     pub fn resolve_server_config(&self, sni_or_host: Option<&str>) -> Arc<rustls::ServerConfig> {
@@ -793,6 +1077,10 @@ impl PerHostTlsConfig {
 
     pub fn policy_hash_for_host(&self, sni_or_host: Option<&str>) -> u64 {
         self.resolve_server_config_with_policy(sni_or_host).1
+    }
+
+    pub fn default_policy_hash(&self) -> u64 {
+        self.default_policy_hash
     }
 
     /// Returns `true` if `negotiated_sni` and HTTP `req_host` resolve to the exact same TLS
@@ -804,7 +1092,9 @@ impl PerHostTlsConfig {
     }
 
     pub fn has_mtls_hosts(&self) -> bool {
-        !self.exact_mtls.is_empty() || !self.wildcard_mtls.is_empty()
+        !self.exact_mtls.is_empty()
+            || !self.wildcard_mtls.is_empty()
+            || self.default_policy_hash != DEFAULT_MTLS_POLICY_HASH
     }
 }
 

@@ -187,9 +187,10 @@ pub async fn serve_tcp_proxy_listener(
                         debug!(peer = %peer_addr, listen = %local_addr, "L4 TCP: no upstream targets");
                         return;
                     };
-                    let upstream_res =
-                        tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(target_addr))
-                            .await;
+                    let upstream_res = tokio::select! {
+                        _ = conn_shutdown.changed() => return,
+                        res = tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(target_addr)) => res,
+                    };
                     let mut outbound = match upstream_res {
                         Ok(Ok(s)) => s,
                         Ok(Err(e)) => {
@@ -206,9 +207,20 @@ pub async fn serve_tcp_proxy_listener(
                     if let Some(pp_ver) = snap.proxy_protocol {
                         let dst = inbound.local_addr().unwrap_or(local_addr);
                         let hdr = encode_proxy_header(pp_ver, peer_addr, dst);
-                        if let Err(e) = outbound.write_all(&hdr).await {
-                            debug!(target = target_addr, error = %e, "L4 TCP PROXY protocol write failed");
-                            return;
+                        let write_res = tokio::select! {
+                            _ = conn_shutdown.changed() => return,
+                            res = tokio::time::timeout(TCP_CONNECT_TIMEOUT, outbound.write_all(&hdr)) => res,
+                        };
+                        match write_res {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => {
+                                debug!(target = target_addr, error = %e, "L4 TCP PROXY protocol write failed");
+                                return;
+                            }
+                            Err(_) => {
+                                debug!(target = target_addr, "L4 TCP PROXY protocol write timed out");
+                                return;
+                            }
                         }
                     }
 

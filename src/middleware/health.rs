@@ -854,7 +854,7 @@ pub fn spawn_health_check_task(
     host_override: HostOverride,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(hc.interval);
+        let mut ticker = tokio::time::interval(hc.interval.max(Duration::from_millis(1)));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
@@ -1043,7 +1043,7 @@ where
     Fut: Future<Output = Result<Vec<IpAddr>, String>> + Send + 'static,
 {
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(cfg.refresh_interval);
+        let mut ticker = tokio::time::interval(cfg.refresh_interval.max(Duration::from_millis(1)));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;

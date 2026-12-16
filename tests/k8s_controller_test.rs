@@ -405,12 +405,13 @@ async fn k8s_ingress_end_to_end_sni_tls_live_endpointslice_update_and_status() {
         lease_name: "axle-test-leader".into(),
         holder_identity: "pod-leader-1".into(),
         reconcile_debounce: Duration::from_millis(20),
+        allow_loopback_endpoints: true,
         ..Default::default()
     };
     cfg.server.http_listen = Some("127.0.0.1:0".into()); // enables TLS mode on primary listener
 
     let (stop_tx, stop_rx) = watch::channel(false);
-    let handles = spawn_kube_reconciler(kube_client, cfg, stop_rx);
+    let handles = spawn_kube_reconciler(kube_client, cfg, stop_rx).unwrap();
 
     let (tls_addr, srv_tx) =
         spawn_tls_gw_listener(&handles.state_holder, &handles.tls_holder).await;
@@ -717,11 +718,12 @@ async fn k8s_gateway_api_httproute_weights_filters_referencegrant_and_410_relist
         leader_election: false, // single-replica direct status write
         publish_address: Some("gw.example.com".into()),
         reconcile_debounce: Duration::from_millis(20),
+        allow_loopback_endpoints: true,
         ..Default::default()
     };
 
     let (stop_tx, stop_rx) = watch::channel(false);
-    let handles = spawn_kube_reconciler(kube_client, cfg, stop_rx);
+    let handles = spawn_kube_reconciler(kube_client, cfg, stop_rx).unwrap();
 
     let (gw_addr, srv_tx) = spawn_http_gw_listener(&handles.state_holder).await;
 
@@ -943,11 +945,12 @@ users:
         lease_name: "shared-lease".into(),
         holder_identity: "follower-pod".into(),
         reconcile_debounce: Duration::from_millis(20),
+        allow_loopback_endpoints: true,
         ..Default::default()
     };
 
     let (stop_tx, stop_rx) = watch::channel(false);
-    let handles = spawn_kube_reconciler(client, cfg, stop_rx);
+    let handles = spawn_kube_reconciler(client, cfg, stop_rx).unwrap();
 
     tokio::time::sleep(Duration::from_millis(250)).await;
     assert!(
@@ -1149,12 +1152,13 @@ async fn k8s_gateway_dual_http_https_isolation_poison_pill_zero_ready_and_readin
         leader_election: false,
         tls_enabled: true,
         reconcile_debounce: Duration::from_millis(20),
+        allow_loopback_endpoints: true,
         ..Default::default()
     };
     cfg.server.http_listen = Some("127.0.0.1:0".into());
 
     let (stop_tx, stop_rx) = watch::channel(false);
-    let handles = spawn_kube_reconciler(kube_client, cfg, stop_rx);
+    let handles = spawn_kube_reconciler(kube_client, cfg, stop_rx).unwrap();
 
     let (http_addr, http_tx) = spawn_http_gw_listener(&handles.state_holder).await;
     let (tls_addr, tls_tx) =
@@ -1522,11 +1526,12 @@ async fn k8s_gateway_fase3_header_query_matching_request_mirror_and_grpcroute() 
         mode: KubeMode::Gateway,
         leader_election: false,
         reconcile_debounce: Duration::from_millis(20),
+        allow_loopback_endpoints: true,
         ..Default::default()
     };
 
     let (stop_tx, stop_rx) = watch::channel(false);
-    let handles = spawn_kube_reconciler(kube_client, cfg, stop_rx);
+    let handles = spawn_kube_reconciler(kube_client, cfg, stop_rx).unwrap();
 
     let (gw_addr, srv_tx) = spawn_http_gw_listener(&handles.state_holder).await;
 
@@ -1798,6 +1803,7 @@ async fn k8s_controller_enforces_custom_server_limits_and_max_body_annotation() 
         mode: KubeMode::Ingress,
         leader_election: false,
         reconcile_debounce: Duration::from_millis(20),
+        allow_loopback_endpoints: true,
         ..Default::default()
     };
     cfg.server.timeout = Duration::from_secs(2);
@@ -1807,7 +1813,7 @@ async fn k8s_controller_enforces_custom_server_limits_and_max_body_annotation() 
     cfg.server.write_timeout = Duration::from_secs(90);
 
     let (stop_tx, stop_rx) = watch::channel(false);
-    let handles = spawn_kube_reconciler(kube_client, cfg, stop_rx);
+    let handles = spawn_kube_reconciler(kube_client, cfg, stop_rx).unwrap();
     let (gw_addr, srv_tx) = spawn_http_gw_listener(&handles.state_holder).await;
 
     let client = reqwest::Client::new();

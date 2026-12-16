@@ -47,6 +47,10 @@ pub struct KubeControllerConfig {
     pub holder_identity: String,
     /// Debounce interval for batching rapid K8s watch events into a single atomic data-plane swap.
     pub reconcile_debounce: Duration,
+    /// Allow `EndpointSlice` / `ClusterIP` targets in loopback ranges (`127.0.0.0/8`, `::1`).
+    /// Defaults to `false` (fail-closed against SSRF to controller localhost/admin ports);
+    /// set `true` only for local integration tests.
+    pub allow_loopback_endpoints: bool,
 }
 
 impl Default for KubeControllerConfig {
@@ -79,6 +83,7 @@ impl Default for KubeControllerConfig {
             lease_name: "axle-controller-leader".to_string(),
             holder_identity,
             reconcile_debounce: Duration::from_millis(50),
+            allow_loopback_endpoints: false,
         }
     }
 }

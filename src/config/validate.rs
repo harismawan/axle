@@ -99,6 +99,21 @@ fn validate_rate_limit_auth_compat(
     }
 }
 
+fn check_duration_bounds(
+    field: &str,
+    dur: std::time::Duration,
+    allow_zero: bool,
+    errors: &mut Vec<String>,
+) {
+    if !allow_zero && dur.is_zero() {
+        errors.push(format!("{field} must be greater than 0"));
+    } else if dur > super::duration::MAX_SAFE_DURATION {
+        errors.push(format!(
+            "{field} exceeds maximum safe duration (365d)"
+        ));
+    }
+}
+
 pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
     let mut errors = Vec::new();
 
@@ -238,50 +253,74 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         );
     }
 
-    if cfg.server.timeout.is_zero() {
-        errors.push("server.timeout must be greater than 0".into());
-    }
+    check_duration_bounds("server.timeout", cfg.server.timeout, false, &mut errors);
 
     if let Some(ct) = cfg.server.connect_timeout {
-        if ct.is_zero() {
-            errors.push("server.connect_timeout must be greater than 0".into());
-        }
+        check_duration_bounds("server.connect_timeout", ct, false, &mut errors);
     }
 
-    if cfg.server.upstream_http2_keep_alive_timeout.is_zero() {
-        errors.push("server.upstream_http2_keep_alive_timeout must be greater than 0".into());
+    check_duration_bounds(
+        "server.upstream_http2_keep_alive_timeout",
+        cfg.server.upstream_http2_keep_alive_timeout,
+        false,
+        &mut errors,
+    );
+    if let Some(ka) = cfg.server.upstream_http2_keep_alive_interval {
+        check_duration_bounds(
+            "server.upstream_http2_keep_alive_interval",
+            ka,
+            true,
+            &mut errors,
+        );
     }
 
     if cfg.server.max_body_bytes == 0 {
         errors.push("server.max_body_bytes must be greater than 0".into());
     }
 
-    if cfg.server.header_read_timeout.is_zero() {
-        errors.push("server.header_read_timeout must be greater than 0".into());
+    check_duration_bounds(
+        "server.header_read_timeout",
+        cfg.server.header_read_timeout,
+        false,
+        &mut errors,
+    );
+    check_duration_bounds(
+        "server.tls_handshake_timeout",
+        cfg.server.tls_handshake_timeout,
+        false,
+        &mut errors,
+    );
+    check_duration_bounds(
+        "server.http2_keep_alive_interval",
+        cfg.server.http2_keep_alive_interval,
+        false,
+        &mut errors,
+    );
+    check_duration_bounds(
+        "server.http2_keep_alive_timeout",
+        cfg.server.http2_keep_alive_timeout,
+        false,
+        &mut errors,
+    );
+    check_duration_bounds("server.idle_timeout", cfg.server.idle_timeout, false, &mut errors);
+    check_duration_bounds("server.write_timeout", cfg.server.write_timeout, false, &mut errors);
+    if let Some(h3_ka) = cfg.server.http3_keep_alive_interval {
+        check_duration_bounds("server.http3_keep_alive_interval", h3_ka, false, &mut errors);
     }
 
-    if cfg.server.tls_handshake_timeout.is_zero() {
-        errors.push("server.tls_handshake_timeout must be greater than 0".into());
+    if cfg.server.max_connections == 0
+        || cfg.server.max_connections > tokio::sync::Semaphore::MAX_PERMITS
+    {
+        errors.push(format!(
+            "server.max_connections must be between 1 and {}",
+            tokio::sync::Semaphore::MAX_PERMITS
+        ));
     }
 
-    if cfg.server.http2_keep_alive_interval.is_zero() {
-        errors.push("server.http2_keep_alive_interval must be greater than 0".into());
-    }
-
-    if cfg.server.http2_keep_alive_timeout.is_zero() {
-        errors.push("server.http2_keep_alive_timeout must be greater than 0".into());
-    }
-
-    if cfg.server.idle_timeout.is_zero() {
-        errors.push("server.idle_timeout must be greater than 0".into());
-    }
-
-    if cfg.server.write_timeout.is_zero() {
-        errors.push("server.write_timeout must be greater than 0".into());
-    }
-
-    if cfg.server.max_connections == 0 {
-        errors.push("server.max_connections must be >= 1".into());
+    if !(1024..=196_608).contains(&cfg.server.http3_max_field_section_size) {
+        errors.push(
+            "server.http3_max_field_section_size must be between 1024 and 196608 (192 KiB)".into(),
+        );
     }
 
     if cfg.server.cache_max_bytes == 0 {
@@ -299,12 +338,28 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         ));
     }
 
-    if cfg.server.shutdown_timeout.is_zero() {
-        errors.push("server.shutdown_timeout must be greater than 0".into());
+    check_duration_bounds(
+        "server.shutdown_timeout",
+        cfg.server.shutdown_timeout,
+        false,
+        &mut errors,
+    );
+    check_duration_bounds(
+        "server.pool_idle_timeout",
+        cfg.server.pool_idle_timeout,
+        false,
+        &mut errors,
+    );
+    if let Some(swr) = cfg.server.cache_stale_while_revalidate {
+        check_duration_bounds(
+            "server.cache_stale_while_revalidate",
+            swr,
+            true,
+            &mut errors,
+        );
     }
-
-    if cfg.server.pool_idle_timeout.is_zero() {
-        errors.push("server.pool_idle_timeout must be greater than 0".into());
+    if let Some(tcp_ka) = cfg.server.upstream_tcp_keepalive {
+        check_duration_bounds("server.upstream_tcp_keepalive", tcp_ka, true, &mut errors);
     }
 
     if tracing_subscriber::EnvFilter::try_new(&cfg.logging.level).is_err() {
@@ -853,9 +908,7 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         }
 
         if let Some(t) = ep.timeout {
-            if t.is_zero() {
-                errors.push(format!("{prefix}: timeout must be greater than 0"));
-            }
+            check_duration_bounds(&format!("{prefix}.timeout"), t, false, &mut errors);
         }
 
         if let Some(max_b) = ep.max_body_bytes {
@@ -869,9 +922,7 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         }
 
         if let Some(ttl) = ep.cache_ttl {
-            if ttl.is_zero() {
-                errors.push(format!("{prefix}: cache_ttl must be greater than 0"));
-            }
+            check_duration_bounds(&format!("{prefix}.cache_ttl"), ttl, false, &mut errors);
         }
 
         if let Some(cm) = ep.cache_max_bytes {
@@ -881,6 +932,12 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         }
 
         if let Some(swr) = ep.cache_stale_while_revalidate {
+            check_duration_bounds(
+                &format!("{prefix}.cache_stale_while_revalidate"),
+                swr,
+                true,
+                &mut errors,
+            );
             if !swr.is_zero() && ep.cache_ttl.is_none() {
                 errors.push(format!(
                     "{prefix}: cache_stale_while_revalidate requires cache_ttl to be set"
@@ -1190,9 +1247,12 @@ fn validate_backend(
                 disc.scheme
             ));
         }
-        if disc.refresh_interval.is_zero() {
-            errors.push(format!("{b_prefix}.discovery.refresh_interval must be > 0"));
-        }
+        check_duration_bounds(
+            &format!("{b_prefix}.discovery.refresh_interval"),
+            disc.refresh_interval,
+            false,
+            errors,
+        );
         if scheme_lower == "https"
             && backend
                 .tls
@@ -1279,9 +1339,7 @@ fn validate_backend(
     }
 
     if let Some(t) = backend.timeout {
-        if t.is_zero() {
-            errors.push(format!("{b_prefix}: timeout must be greater than 0"));
-        }
+        check_duration_bounds(&format!("{b_prefix}.timeout"), t, false, errors);
     }
 
     if !backend.allow.is_empty() && !backend.deny.is_empty() {
@@ -1339,9 +1397,12 @@ fn validate_backend(
                 "{b_prefix}.circuit_breaker.max_errors must be >= 1"
             ));
         }
-        if cb.timeout.is_zero() {
-            errors.push(format!("{b_prefix}.circuit_breaker.timeout must be > 0"));
-        }
+        check_duration_bounds(
+            &format!("{b_prefix}.circuit_breaker.timeout"),
+            cb.timeout,
+            false,
+            errors,
+        );
     }
 
     for (i, &code) in backend.retry_on_status.iter().enumerate() {
@@ -1351,6 +1412,13 @@ fn validate_backend(
             ));
         }
     }
+
+    check_duration_bounds(
+        &format!("{b_prefix}.retry_backoff"),
+        backend.retry_backoff,
+        true,
+        errors,
+    );
 
     if let Some(rb) = &backend.retry_budget {
         if !rb.ratio.is_finite() || rb.ratio <= 0.0 || rb.ratio > 1.0 {
@@ -1415,12 +1483,18 @@ fn validate_backend(
                 hc.path
             ));
         }
-        if hc.interval.is_zero() {
-            errors.push(format!("{b_prefix}.health_check.interval must be > 0"));
-        }
-        if hc.timeout.is_zero() {
-            errors.push(format!("{b_prefix}.health_check.timeout must be > 0"));
-        }
+        check_duration_bounds(
+            &format!("{b_prefix}.health_check.interval"),
+            hc.interval,
+            false,
+            errors,
+        );
+        check_duration_bounds(
+            &format!("{b_prefix}.health_check.timeout"),
+            hc.timeout,
+            false,
+            errors,
+        );
         if hc.healthy_threshold == 0 {
             errors.push(format!(
                 "{b_prefix}.health_check.healthy_threshold must be >= 1"
@@ -1445,22 +1519,30 @@ fn validate_backend(
                 "{b_prefix}.outlier_detection.consecutive_failures must be >= 1"
             ));
         }
-        if od.base_ejection_time.is_zero() {
-            errors.push(format!(
-                "{b_prefix}.outlier_detection.base_ejection_time must be > 0"
-            ));
-        }
+        check_duration_bounds(
+            &format!("{b_prefix}.outlier_detection.base_ejection_time"),
+            od.base_ejection_time,
+            false,
+            errors,
+        );
+        check_duration_bounds(
+            &format!("{b_prefix}.outlier_detection.max_ejection_time"),
+            od.max_ejection_time,
+            false,
+            errors,
+        );
         if od.max_ejection_time < od.base_ejection_time {
             errors.push(format!(
                 "{b_prefix}.outlier_detection.max_ejection_time must be >= base_ejection_time"
             ));
         }
         if let Some(decay) = od.ejection_decay {
-            if decay.is_zero() {
-                errors.push(format!(
-                    "{b_prefix}.outlier_detection.ejection_decay must be > 0"
-                ));
-            }
+            check_duration_bounds(
+                &format!("{b_prefix}.outlier_detection.ejection_decay"),
+                decay,
+                false,
+                errors,
+            );
         }
     }
 }
@@ -1694,18 +1776,19 @@ fn validate_cluster(cluster: &ClusterConfig, errors: &mut Vec<String>) {
         ));
     }
 
-    if cluster.redis.timeout.is_zero() {
-        errors.push("cluster.redis.timeout must be greater than 0".into());
-    }
+    check_duration_bounds("cluster.redis.timeout", cluster.redis.timeout, false, errors);
     if cluster.redis.pool_size == 0 {
         errors.push("cluster.redis.pool_size must be >= 1".into());
     }
     if cluster.rate_limit.max_batch == 0 {
         errors.push("cluster.rate_limit.max_batch must be >= 1".into());
     }
-    if cluster.rate_limit.settle_interval.is_zero() {
-        errors.push("cluster.rate_limit.settle_interval must be greater than 0".into());
-    }
+    check_duration_bounds(
+        "cluster.rate_limit.settle_interval",
+        cluster.rate_limit.settle_interval,
+        false,
+        errors,
+    );
     if cluster.cache.max_entry_bytes == 0 {
         errors.push("cluster.cache.max_entry_bytes must be greater than 0".into());
     }
@@ -1740,6 +1823,7 @@ fn validate_cors(prefix: &str, cors: &CorsConfig, errors: &mut Vec<String>) {
             "{prefix}.expose_headers contains invalid header characters"
         ));
     }
+    check_duration_bounds(&format!("{prefix}.max_age"), cors.max_age, true, errors);
 }
 
 fn validate_rate_limit(prefix: &str, rl: &RateLimitConfig, errors: &mut Vec<String>) {
@@ -1829,6 +1913,11 @@ fn validate_auth(
                 ));
             }
         }
+        if !mtls.required && mtls.allowed_subjects.is_empty() && mtls.allowed_sans.is_empty() {
+            errors.push(format!(
+                "{prefix}.mtls must set 'required: true' or configure non-empty 'allowed_subjects' / 'allowed_sans' (empty mtls block would fail open)"
+            ));
+        }
         if (mtls.required || !mtls.allowed_subjects.is_empty() || !mtls.allowed_sans.is_empty())
             && !listener_mtls_enabled
         {
@@ -1867,18 +1956,26 @@ fn validate_auth(
             ));
         }
         if let Some(url) = &jwt.jwks_url {
+            let redacted_url = super::redact_url_userinfo(url);
             if !url.starts_with("http://") && !url.starts_with("https://") {
                 errors.push(format!(
-                    "{prefix}.jwt.jwks_url '{url}' must start with http:// or https://"
+                    "{prefix}.jwt.jwks_url '{redacted_url}' must start with http:// or https://"
                 ));
-            } else if url.parse::<Uri>().is_err() {
-                errors.push(format!("{prefix}.jwt.jwks_url '{url}' is not a valid URI"));
-            }
-            if jwt.jwks_refresh_interval.is_zero() {
+            } else if url
+                .parse::<Uri>()
+                .ok()
+                .is_none_or(|u| u.authority().is_none())
+            {
                 errors.push(format!(
-                    "{prefix}.jwt.jwks_refresh_interval must be greater than 0"
+                    "{prefix}.jwt.jwks_url '{redacted_url}' is not a valid URI"
                 ));
             }
+            check_duration_bounds(
+                &format!("{prefix}.jwt.jwks_refresh_interval"),
+                jwt.jwks_refresh_interval,
+                false,
+                errors,
+            );
         }
         let alg = jwt.algorithm.to_uppercase();
         if !SUPPORTED_JWT_ALGS.contains(&alg.as_str()) {
@@ -1917,15 +2014,19 @@ fn validate_auth(
         }
     }
     if let Some(intro) = &auth.introspection {
+        let redacted_intro_url = super::redact_url_userinfo(&intro.url);
         if !intro.url.starts_with("http://") && !intro.url.starts_with("https://") {
             errors.push(format!(
-                "{prefix}.introspection.url '{}' must start with http:// or https://",
-                intro.url
+                "{prefix}.introspection.url '{redacted_intro_url}' must start with http:// or https://"
             ));
-        } else if intro.url.parse::<Uri>().is_err() {
+        } else if intro
+            .url
+            .parse::<Uri>()
+            .ok()
+            .is_none_or(|u| u.authority().is_none())
+        {
             errors.push(format!(
-                "{prefix}.introspection.url '{}' is not a valid URI",
-                intro.url
+                "{prefix}.introspection.url '{redacted_intro_url}' is not a valid URI"
             ));
         }
         if intro.client_id.trim().is_empty() {
@@ -1938,12 +2039,24 @@ fn validate_auth(
                 "{prefix}.introspection.client_secret must not be empty"
             ));
         }
-        if intro.timeout.is_zero() {
-            errors.push(format!("{prefix}.introspection.timeout must be > 0"));
-        }
-        if intro.cache_ttl.is_zero() {
-            errors.push(format!("{prefix}.introspection.cache_ttl must be > 0"));
-        }
+        check_duration_bounds(
+            &format!("{prefix}.introspection.timeout"),
+            intro.timeout,
+            false,
+            errors,
+        );
+        check_duration_bounds(
+            &format!("{prefix}.introspection.cache_ttl"),
+            intro.cache_ttl,
+            false,
+            errors,
+        );
+        check_duration_bounds(
+            &format!("{prefix}.introspection.negative_cache_ttl"),
+            intro.negative_cache_ttl,
+            true,
+            errors,
+        );
         if intro.cache_max_entries == 0 {
             errors.push(format!(
                 "{prefix}.introspection.cache_max_entries must be >= 1"
@@ -1968,11 +2081,12 @@ fn validate_auth(
                     "{prefix}.introspection.circuit_breaker.max_errors must be >= 1"
                 ));
             }
-            if cb.timeout.is_zero() {
-                errors.push(format!(
-                    "{prefix}.introspection.circuit_breaker.timeout must be > 0"
-                ));
-            }
+            check_duration_bounds(
+                &format!("{prefix}.introspection.circuit_breaker.timeout"),
+                cb.timeout,
+                false,
+                errors,
+            );
         }
     }
 }

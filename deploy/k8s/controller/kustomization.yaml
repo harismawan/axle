@@ -5,4 +5,5 @@ resources:
   - rbac.yaml
   - classes.yaml
   - deployment.yaml
+  - networkpolicy.yaml
   - pdb.yaml

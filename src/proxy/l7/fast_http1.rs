@@ -118,11 +118,15 @@ impl FastPoolHandle {
     }
 
     #[inline]
-    fn pop(&self, authority: &str) -> Option<PooledH1Conn> {
+    fn pop(&self, authority: &str) -> Option<(PooledH1Conn, Duration)> {
         if is_thread_per_core() {
             FAST_H1_POOL.with(|p| {
                 let mut pool = p.borrow_mut();
-                if pool.generation != self.id {
+                if self.id < pool.generation {
+                    // Stale pre-reload handle: never downgrade generation or wipe newer pooled conns.
+                    return None;
+                }
+                if self.id > pool.generation {
                     pool.hosts.clear();
                     pool.generation = self.id;
                     return None;
@@ -142,7 +146,11 @@ impl FastPoolHandle {
         if is_thread_per_core() {
             FAST_H1_POOL.with(|p| {
                 let mut pool = p.borrow_mut();
-                if pool.generation != self.id {
+                if self.id < pool.generation {
+                    // Stale pre-reload handle: drop connection instead of thrashing newer pool.
+                    return;
+                }
+                if self.id > pool.generation {
                     pool.hosts.clear();
                     pool.generation = self.id;
                 }
@@ -201,11 +209,12 @@ impl FastH1Pool {
     }
 
     #[inline]
-    fn pop(&mut self, authority: &str, idle_timeout: Duration) -> Option<PooledH1Conn> {
+    fn pop(&mut self, authority: &str, idle_timeout: Duration) -> Option<(PooledH1Conn, Duration)> {
         let bucket = self.hosts.get_mut(authority)?;
         while let Some(conn) = bucket.pop() {
-            if conn.idle_since.elapsed() <= idle_timeout {
-                return Some(conn);
+            let idle = conn.idle_since.elapsed();
+            if idle <= idle_timeout {
+                return Some((conn, idle));
             }
             // Expired connection is dropped here
         }
@@ -369,17 +378,28 @@ fn serialize_request(
     let body_len = body.map_or(0, Bytes::len);
     let need_cl = body_len > 0 || matches!(*method, Method::POST | Method::PUT | Method::PATCH);
 
+    let host_without_userinfo = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+
     let scan_req_headers = !ctx.endpoint.input_headers.is_none();
     let simple_fast = !scan_req_headers
         && !ctx.has_body
         && ctx.backend.extra_headers.is_empty()
-        && ctx.backend.add_headers.is_empty();
+        && ctx.backend.add_headers.is_empty()
+        && ctx.propagated_headers.len() <= 1
+        && ctx.propagated_headers.iter().all(|(n, _)| {
+            let lower = n.as_str();
+            lower != "host"
+                && !is_framing_or_hop_header(lower.as_bytes())
+        });
 
     if simple_fast {
         // Ultra-fast path: zero HeaderMap allocation!
         // Emit Host header according to backend.host_override
         match &ctx.backend.host_override {
-            HostOverride::Default => write_header_line(buf, b"host", authority.as_bytes()),
+            HostOverride::Default => write_header_line(buf, b"host", host_without_userinfo.as_bytes()),
             HostOverride::Fixed(hv) => write_header_line(buf, b"host", hv.as_bytes()),
             HostOverride::Preserve => {
                 if let Some(hv) = ctx.req_headers.get(HOST) {
@@ -387,7 +407,7 @@ fn serialize_request(
                 } else if let Some(auth) = ctx.req_authority {
                     write_header_line(buf, b"host", auth.as_str().as_bytes());
                 } else {
-                    write_header_line(buf, b"host", authority.as_bytes());
+                    write_header_line(buf, b"host", host_without_userinfo.as_bytes());
                 }
             }
         }
@@ -415,19 +435,19 @@ fn serialize_request(
             if strip_accept_encoding {
                 populate_upstream_headers::<false, true, false>(&mut hdrs, ctx);
             } else {
-                populate_upstream_headers::<false, false, true>(&mut hdrs, ctx);
+                // Plain HTTP/1.1 fast path must not forward `TE: trailers` without `Connection: TE`.
+                populate_upstream_headers::<false, false, false>(&mut hdrs, ctx);
             }
             if !hdrs.contains_key(HOST) {
-                write_header_line(buf, b"host", authority.as_bytes());
+                write_header_line(buf, b"host", host_without_userinfo.as_bytes());
             }
-            let mut wrote_cl = false;
             for (name, val) in hdrs.iter() {
-                if name == CONTENT_LENGTH {
-                    wrote_cl = true;
+                if is_framing_or_hop_header(name.as_str().as_bytes()) {
+                    continue;
                 }
                 write_header_line(buf, name.as_str().as_bytes(), val.as_bytes());
             }
-            if need_cl && !wrote_cl {
+            if need_cl {
                 buf.put_slice(b"content-length: ");
                 write_usize_ascii(buf, body_len);
                 buf.put_slice(b"\r\n");
@@ -550,19 +570,22 @@ fn parse_response_head(
                 }
             }
         } else if name_bytes.eq_ignore_ascii_case(b"connection") {
-            if let Ok(s) = std::str::from_utf8(h.value) {
-                for tok in s.split(',') {
-                    let t = tok.trim();
-                    if t.is_empty() {
-                        continue;
-                    }
-                    if t.eq_ignore_ascii_case("close") {
-                        saw_conn_close = true;
-                    } else if t.eq_ignore_ascii_case("keep-alive") {
-                        saw_conn_keep_alive = true;
-                    } else if let Ok(hn) = HeaderName::from_bytes(t.as_bytes()) {
-                        nominated.push(hn);
-                    }
+            // Byte-level split so a single `obs-text` byte cannot bypass `close` detection or
+            // hop-by-hop stripping for other valid tokens in the same `Connection` header.
+            for raw_tok in h.value.split(|&b| b == b',') {
+                let tok = raw_tok.trim_ascii();
+                if tok.is_empty() {
+                    continue;
+                }
+                if tok.eq_ignore_ascii_case(b"close") {
+                    saw_conn_close = true;
+                } else if tok.eq_ignore_ascii_case(b"keep-alive") {
+                    saw_conn_keep_alive = true;
+                } else if let Ok(hn) = HeaderName::from_bytes(tok) {
+                    nominated.push(hn);
+                } else {
+                    // Conservatively refuse keep-alive reuse on invalid/non-ASCII Connection token.
+                    saw_conn_close = true;
                 }
             }
         }
@@ -575,16 +598,21 @@ fn parse_response_head(
         ));
     }
 
+    // `fast_http1` never performs WebSocket/protocol upgrades: reject unsolicited 101 responses.
+    if status == StatusCode::SWITCHING_PROTOCOLS {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            "unexpected 101 Switching Protocols response from upstream".into(),
+        ));
+    }
+
     // RFC 9112 §6.3: Transfer-Encoding overrides Content-Length; do not reuse a connection that
-    // sent both TE and CL (potential upstream framing ambiguity). Also never pool 101 upgraded sockets.
+    // sent both TE and CL (potential upstream framing ambiguity).
     if is_chunked {
         if content_length.is_some() {
             saw_conn_close = true;
         }
         content_length = None;
-    }
-    if status == StatusCode::SWITCHING_PROTOCOLS {
-        saw_conn_close = true;
     }
 
     let conn_close = if version == 0 {
@@ -593,14 +621,16 @@ fn parse_response_head(
         saw_conn_close
     };
 
-    // Pass 2: copy kept response headers directly into pre-sized HeaderMap
+    // Pass 2: copy kept response headers directly into pre-sized HeaderMap.
+    // Always strip raw `content-length` and emit a single canonical `Content-Length` when `keep_cl`.
     let mut headers = HeaderMap::with_capacity(raw_headers.len() + 2);
-    let keep_cl = preserve_content_length && !is_chunked;
+    // RFC 9110 §8.6: never emit Content-Length on 204 No Content even for HEAD.
+    let keep_cl = preserve_content_length && !is_chunked && status != StatusCode::NO_CONTENT;
     for h in raw_headers {
         let Ok(hn) = HeaderName::from_bytes(h.name.as_bytes()) else {
             continue;
         };
-        if is_stripped_resp_header(hn.as_str().as_bytes(), keep_cl) {
+        if is_stripped_resp_header(hn.as_str().as_bytes(), false) {
             continue;
         }
         if !nominated.is_empty() && nominated.contains(&hn) {
@@ -613,6 +643,11 @@ fn parse_response_head(
             )
         })?;
         headers.append(hn, hv);
+    }
+    if keep_cl {
+        if let Some(cl) = content_length {
+            headers.insert(CONTENT_LENGTH, HeaderValue::from(cl));
+        }
     }
 
     Ok(ParsedRespHead {
@@ -755,14 +790,26 @@ async fn execute_fast_http1_inner(
     // silently re-send after `write_all` succeeds.
     let is_idempotent = method.is_idempotent();
     let mut allow_stale_retry = is_idempotent;
+    let mut is_retry = false;
 
-    let (mut conn, head) = loop {
-        let popped = if is_idempotent {
-            pool.pop(authority)
+    let (mut conn, mut head) = loop {
+        // Probe idle/dirty sockets (FIN, idle 408, or unsolicited trailing bytes) before writing:
+        // - On a stale-socket retry (`is_retry`), bypass the pool and dial a fresh connection so
+        //   multiple dead pooled sockets (e.g. rolling deploy) cannot cause a deterministic 502.
+        // - Always probe non-idempotent requests (cannot safely retry after write).
+        // - For idempotent requests, probe any socket idle >= 20ms while letting hot LIFO sockets
+        //   reused under active load (< 20ms) skip the extra `read(2)` syscall (clean EOFs or
+        //   corrupt stray bytes still transparently reconnect via `allow_stale_retry`).
+        const IDEMPOTENT_IDLE_PROBE_THRESHOLD: Duration = Duration::from_millis(20);
+        let popped = if is_retry {
+            None
         } else {
-            // Discard already-closed/dirty idle sockets before writing a non-idempotent request
             let mut healthy = None;
-            while let Some(candidate) = pool.pop(authority) {
+            while let Some((candidate, idle)) = pool.pop(authority) {
+                if is_idempotent && idle < IDEMPOTENT_IDLE_PROBE_THRESHOLD {
+                    healthy = Some(candidate);
+                    break;
+                }
                 let mut probe = [0u8; 1];
                 match candidate.stream.try_read(&mut probe) {
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -800,6 +847,7 @@ async fn execute_fast_http1_inner(
         if let Err(e) = conn.stream.write_all(&conn.write_buf).await {
             if reused && allow_stale_retry {
                 allow_stale_retry = false;
+                is_retry = true;
                 continue;
             }
             return Err((
@@ -814,10 +862,8 @@ async fn execute_fast_http1_inner(
         let mut stale_eof = false;
         let head = loop {
             if !conn.read_buf.is_empty() {
-                match try_parse_head(&conn.read_buf, preserve_content_length)
-                    .map_err(|(s, m)| (s, m, true))?
-                {
-                    Some((header_len, parsed)) => {
+                match try_parse_head(&conn.read_buf, preserve_content_length) {
+                    Ok(Some((header_len, parsed))) => {
                         let _ = conn.read_buf.split_to(header_len);
                         if parsed.status.is_informational()
                             && parsed.status != StatusCode::SWITCHING_PROTOCOLS
@@ -827,7 +873,7 @@ async fn execute_fast_http1_inner(
                         }
                         break parsed;
                     }
-                    None => {
+                    Ok(None) => {
                         if conn.read_buf.len() >= MAX_RESP_HEADER_BYTES {
                             return Err((
                                 StatusCode::BAD_GATEWAY,
@@ -835,6 +881,19 @@ async fn execute_fast_http1_inner(
                                 true,
                             ));
                         }
+                    }
+                    Err((s, m)) => {
+                        if reused && allow_stale_retry {
+                            stale_eof = true;
+                            break ParsedRespHead {
+                                status: StatusCode::BAD_GATEWAY,
+                                headers: HeaderMap::new(),
+                                content_length: None,
+                                is_chunked: false,
+                                conn_close: true,
+                            };
+                        }
+                        return Err((s, m, true));
                     }
                 }
             }
@@ -883,10 +942,16 @@ async fn execute_fast_http1_inner(
 
         if stale_eof {
             allow_stale_retry = false;
+            is_retry = true;
             continue;
         }
         break (conn, head);
     };
+
+    // Never re-pool a connection after an HTTP 408 Request Timeout (RFC 9110 §15.5.9).
+    if head.status == StatusCode::REQUEST_TIMEOUT {
+        head.conn_close = true;
+    }
 
     // Case 1: Responses with no body (HEAD, 204, 304, Content-Length: 0)
     if status_has_no_body(method, head.status) || head.content_length == Some(0) {
@@ -912,8 +977,14 @@ async fn execute_fast_http1_inner(
         }
         if buffer_for_cache || cl <= INLINE_BODY_MAX_BYTES {
             if conn.read_buf.len() < cl {
-                conn.read_buf.reserve(cl - conn.read_buf.len());
+                // Cap initial pre-allocation to 64 KiB so slow/malicious upstreams advertising huge
+                // Content-Length cannot force immediate multi-MiB heap allocation per request.
+                conn.read_buf.reserve((cl - conn.read_buf.len()).min(64 * 1024));
                 while conn.read_buf.len() < cl {
+                    let rem = cl - conn.read_buf.len();
+                    if conn.read_buf.capacity() - conn.read_buf.len() < 4096 {
+                        conn.read_buf.reserve(rem.clamp(4096, 64 * 1024));
+                    }
                     match conn.stream.read_buf(&mut conn.read_buf).await {
                         Ok(0) => {
                             return Err((
@@ -1004,6 +1075,9 @@ async fn execute_fast_http1_inner(
             conn.read_buf.clear();
         }
         loop {
+            if conn.read_buf.capacity() - conn.read_buf.len() < 4096 {
+                conn.read_buf.reserve(8192);
+            }
             match conn.stream.read_buf(&mut conn.read_buf).await {
                 Ok(0) => break,
                 Ok(_) => {
@@ -1126,14 +1200,35 @@ fn step_chunked(buf: &mut BytesMut, state: &mut ChunkState) -> ChunkStep {
                     }
                     return ChunkStep::NeedMore;
                 };
+                if pos > 4096 {
+                    return ChunkStep::Err("chunk size line too long");
+                }
                 let line = buf.split_to(pos + 2);
-                let size_str = match std::str::from_utf8(&line[..pos]) {
-                    Ok(s) => s.split(';').next().unwrap_or("").trim(),
-                    Err(_) => return ChunkStep::Err("invalid chunk size encoding"),
+                let line_bytes = &line[..pos];
+                // RFC 9112 §7.1: reject bare CR/LF and other control characters anywhere in chunk-size / chunk-ext.
+                if line_bytes
+                    .iter()
+                    .any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f)
+                {
+                    return ChunkStep::Err("invalid control byte in chunk size line");
+                }
+                let size_part = match line_bytes.iter().position(|&b| b == b';') {
+                    Some(semi) => &line_bytes[..semi],
+                    None => line_bytes,
                 };
-                if size_str.is_empty() || !size_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+                // Only optional trailing BWS (SP/HTAB) before `;` is permitted; reject leading whitespace.
+                let mut trimmed = size_part;
+                while let Some(&last) = trimmed.last() {
+                    if last == b' ' || last == b'\t' {
+                        trimmed = &trimmed[..trimmed.len() - 1];
+                    } else {
+                        break;
+                    }
+                }
+                if trimmed.is_empty() || !trimmed.iter().all(|b| b.is_ascii_hexdigit()) {
                     return ChunkStep::Err("invalid hex chunk size");
                 }
+                let size_str = std::str::from_utf8(trimmed).unwrap_or("");
                 let Ok(size) = usize::from_str_radix(size_str, 16) else {
                     return ChunkStep::Err("invalid hex chunk size");
                 };
@@ -1182,32 +1277,85 @@ fn step_chunked(buf: &mut BytesMut, state: &mut ChunkState) -> ChunkStep {
                     }
                     return ChunkStep::NeedMore;
                 };
+                if end + 4 > MAX_RESP_HEADER_BYTES {
+                    return ChunkStep::Err("chunk trailers exceeded limit");
+                }
                 let raw = buf.split_to(end + 4);
-                let mut hdrs = [httparse::EMPTY_HEADER; 32];
-                let trailers = match httparse::parse_headers(&raw, &mut hdrs) {
-                    Ok(httparse::Status::Complete((_, parsed))) if !parsed.is_empty() => {
-                        let mut map = HeaderMap::with_capacity(parsed.len());
-                        for h in parsed {
-                            if let (Ok(n), Ok(v)) = (
-                                HeaderName::from_bytes(h.name.as_bytes()),
-                                HeaderValue::from_bytes(h.value),
-                            ) {
-                                map.append(n, v);
-                            }
-                        }
-                        if map.is_empty() {
-                            None
-                        } else {
-                            Some(map)
-                        }
-                    }
-                    _ => None,
+                let trailers = match parse_chunk_trailers(&raw) {
+                    Ok(t) => t,
+                    Err(msg) => return ChunkStep::Err(msg),
                 };
                 *state = ChunkState::Done;
                 return ChunkStep::Eof(trailers);
             }
             ChunkState::Done => return ChunkStep::Eof(None),
         }
+    }
+}
+
+#[inline]
+fn is_framing_or_hop_header(lower: &[u8]) -> bool {
+    matches!(
+        lower,
+        b"content-length"
+            | b"transfer-encoding"
+            | b"connection"
+            | b"keep-alive"
+            | b"upgrade"
+            | b"te"
+            | b"trailers"
+            | b"proxy-connection"
+            | b"proxy-authenticate"
+            | b"proxy-authorization"
+    )
+}
+
+#[inline]
+fn is_forbidden_trailer_header(lower: &[u8]) -> bool {
+    is_framing_or_hop_header(lower)
+        || matches!(lower, b"host" | b"te" | b"trailer" | b"trailers")
+        || lower.starts_with(b"proxy-")
+}
+
+fn parse_chunk_trailers(raw: &[u8]) -> Result<Option<HeaderMap>, &'static str> {
+    let mut stack_hdrs = [httparse::EMPTY_HEADER; 32];
+    match httparse::parse_headers(raw, &mut stack_hdrs) {
+        Ok(httparse::Status::Complete((consumed, parsed))) if consumed == raw.len() => {
+            build_filtered_trailers(parsed)
+        }
+        Err(httparse::Error::TooManyHeaders) => {
+            let mut heap_hdrs = vec![httparse::EMPTY_HEADER; 128];
+            match httparse::parse_headers(raw, &mut heap_hdrs) {
+                Ok(httparse::Status::Complete((consumed, parsed))) if consumed == raw.len() => {
+                    build_filtered_trailers(parsed)
+                }
+                _ => Err("malformed or oversized chunk trailers"),
+            }
+        }
+        _ => Err("malformed chunk trailers"),
+    }
+}
+
+fn build_filtered_trailers(
+    parsed: &[httparse::Header<'_>],
+) -> Result<Option<HeaderMap>, &'static str> {
+    if parsed.is_empty() {
+        return Ok(None);
+    }
+    let mut map = HeaderMap::with_capacity(parsed.len());
+    for h in parsed {
+        let n = HeaderName::from_bytes(h.name.as_bytes()).map_err(|_| "invalid chunk trailer name")?;
+        let v = HeaderValue::from_bytes(h.value).map_err(|_| "invalid chunk trailer value")?;
+        if is_forbidden_trailer_header(n.as_str().as_bytes()) {
+            continue;
+        }
+        map.try_append(n, v)
+            .map_err(|_| "too many chunk trailers")?;
+    }
+    if map.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(map))
     }
 }
 
@@ -1457,11 +1605,10 @@ mod tests {
         assert_eq!(head.content_length, None);
         assert!(head.conn_close);
 
-        // 101 Switching Protocols must never be pooled (conn_close = true)
+        // Unsolicited 101 Switching Protocols on non-upgrade fast_http1 path must fail closed with 502
         let raw_101 = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n";
-        let (_, head) = try_parse_head(raw_101, false).unwrap().unwrap();
-        assert_eq!(head.status, StatusCode::SWITCHING_PROTOCOLS);
-        assert!(head.conn_close);
+        let err_101 = try_parse_head(raw_101, false).unwrap_err();
+        assert_eq!(err_101.0, StatusCode::BAD_GATEWAY);
 
         // Signed hex chunk size (+5) must be rejected per RFC 9112 §7.1.1
         let mut bad_chunk = BytesMut::from(&b"+5\r\nhello\r\n0\r\n\r\n"[..]);

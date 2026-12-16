@@ -50,17 +50,17 @@ pub(crate) fn populate_upstream_headers<
     let emit_h1_upgrade = ALLOW_WS && ctx.emit_h1_upgrade;
     let scan_req_headers = forward_ws || !ctx.endpoint.input_headers.is_none();
 
-    out_hdrs.reserve(
-        (if scan_req_headers {
-            ctx.req_headers.len()
-        } else {
-            0
-        }) + ctx.forwarding_headers.len()
-            + ctx.propagated_headers.len()
-            + ctx.backend.extra_headers.len()
-            + ctx.backend.add_headers.len()
-            + 2,
-    );
+    let desired = (if scan_req_headers {
+        ctx.req_headers.len()
+    } else {
+        0
+    })
+    .saturating_add(ctx.forwarding_headers.len())
+    .saturating_add(ctx.propagated_headers.len())
+    .saturating_add(ctx.backend.extra_headers.len())
+    .saturating_add(ctx.backend.add_headers.len())
+    .saturating_add(2);
+    let _ = out_hdrs.try_reserve(desired.min(16_384));
 
     if scan_req_headers {
         for (name, value) in ctx.req_headers {
@@ -75,7 +75,7 @@ pub(crate) fn populate_upstream_headers<
                         continue;
                     }
                     if !ctx.backend.removes_request_header(name) {
-                        out_hdrs.append(name.clone(), value.clone());
+                        let _ = out_hdrs.try_append(name.clone(), value.clone());
                     }
                     continue;
                 }
@@ -89,19 +89,20 @@ pub(crate) fn populate_upstream_headers<
                 && ctx.endpoint.input_headers.allows(name)
                 && !ctx.backend.removes_request_header(name)
             {
-                out_hdrs.append(name.clone(), value.clone());
+                let _ = out_hdrs.try_append(name.clone(), value.clone());
             }
         }
         if emit_h1_upgrade {
             // Emit canonical upgrade headers only (never forward arbitrary client Connection tokens).
-            out_hdrs.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
-            out_hdrs.insert(UPGRADE, HeaderValue::from_static("websocket"));
+            let _ = out_hdrs.try_insert(CONNECTION, HeaderValue::from_static("Upgrade"));
+            let _ = out_hdrs.try_insert(UPGRADE, HeaderValue::from_static("websocket"));
         }
     }
 
     if ctx.has_body && !ctx.backend.removes_request_header(&CONTENT_TYPE) {
         if let Some(ct) = ctx.req_headers.get(CONTENT_TYPE) {
-            out_hdrs.insert(CONTENT_TYPE, ct.clone());
+            out_hdrs.remove(CONTENT_TYPE);
+            let _ = out_hdrs.try_insert(CONTENT_TYPE, ct.clone());
         }
     }
 
@@ -117,7 +118,7 @@ pub(crate) fn populate_upstream_headers<
                 .is_ok_and(|s| s.trim().eq_ignore_ascii_case("trailers"))
         });
         if only_trailers {
-            out_hdrs.insert(TE, HeaderValue::from_static("trailers"));
+            let _ = out_hdrs.try_insert(TE, HeaderValue::from_static("trailers"));
         }
     }
 
@@ -130,35 +131,52 @@ pub(crate) fn populate_upstream_headers<
 
     // Gateway-controlled proxy forwarding headers (never client-supplied).
     for (name, value) in ctx.forwarding_headers {
-        out_hdrs.insert(name.clone(), value.clone());
+        out_hdrs.remove(name);
+        let _ = out_hdrs.try_insert(name.clone(), value.clone());
     }
 
     // Gateway-controlled propagated JWT claims, mTLS identity, and correlation ID.
+    // Never allow propagated/extra/add headers to inject hop-by-hop or framing headers.
+    // Remove any client-supplied value first so `try_insert` capacity failures fail closed
+    // instead of leaving an untrusted value intact.
     for (name, value) in ctx.propagated_headers {
-        out_hdrs.insert(name.clone(), value.clone());
+        if is_hop_by_hop_header(name.as_str()) || name == http::header::CONTENT_LENGTH {
+            continue;
+        }
+        out_hdrs.remove(name);
+        let _ = out_hdrs.try_insert(name.clone(), value.clone());
     }
 
     // Gateway-controlled backend static extra headers override any client values.
     for (name, value) in &ctx.backend.extra_headers {
-        out_hdrs.insert(name.clone(), value.clone());
+        if is_hop_by_hop_header(name.as_str()) || name == http::header::CONTENT_LENGTH {
+            continue;
+        }
+        out_hdrs.remove(name);
+        let _ = out_hdrs.try_insert(name.clone(), value.clone());
     }
     // Gateway API RequestHeaderModifier.add headers append to existing client values.
     for (name, value) in &ctx.backend.add_headers {
-        out_hdrs.append(name.clone(), value.clone());
+        if is_hop_by_hop_header(name.as_str()) || name == http::header::CONTENT_LENGTH {
+            continue;
+        }
+        let _ = out_hdrs.try_append(name.clone(), value.clone());
     }
 
     // Per-backend Host override (default leaves Host unset so hyper derives it from upstream URI).
     match &ctx.backend.host_override {
         HostOverride::Default => {}
         HostOverride::Fixed(hv) => {
-            out_hdrs.insert(HOST, hv.clone());
+            out_hdrs.remove(HOST);
+            let _ = out_hdrs.try_insert(HOST, hv.clone());
         }
         HostOverride::Preserve => {
+            out_hdrs.remove(HOST);
             if let Some(hv) = ctx.req_headers.get(HOST) {
-                out_hdrs.insert(HOST, hv.clone());
+                let _ = out_hdrs.try_insert(HOST, hv.clone());
             } else if let Some(auth) = ctx.req_authority {
                 if let Ok(hv) = HeaderValue::from_str(auth.as_str()) {
-                    out_hdrs.insert(HOST, hv);
+                    let _ = out_hdrs.try_insert(HOST, hv);
                 }
             }
         }
@@ -271,12 +289,17 @@ pub(crate) fn start_upstream_span(
     if !tracing_enabled {
         return None;
     }
+    // Strip any `userinfo@` from authority before recording in OpenTelemetry spans.
     let server_addr = upstream_req
         .uri()
         .authority()
-        .map(|a| a.as_str())
+        .map(|a| {
+            let raw = a.as_str();
+            raw.rsplit_once('@').map(|(_, h)| h).unwrap_or(raw)
+        })
         .unwrap_or("");
-    let span_name = format!("upstream {method}");
+    let safe_method = crate::proxy::l7::otel_normalized_method(method);
+    let span_name = format!("upstream {safe_method}");
     let span = tracing::info_span!(
         "upstream_attempt",
         otel.name = %span_name,

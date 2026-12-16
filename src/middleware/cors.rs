@@ -114,23 +114,23 @@ impl CompiledCors {
             return;
         };
 
-        resp_headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, val);
+        let _ = resp_headers.try_insert(ACCESS_CONTROL_ALLOW_ORIGIN, val);
 
         if self.allow_credentials {
-            resp_headers.insert(
+            let _ = resp_headers.try_insert(
                 ACCESS_CONTROL_ALLOW_CREDENTIALS,
                 HeaderValue::from_static("true"),
             );
         }
 
         if let Some(expose) = &self.expose_headers {
-            resp_headers.insert(ACCESS_CONTROL_EXPOSE_HEADERS, expose.clone());
+            let _ = resp_headers.try_insert(ACCESS_CONTROL_EXPOSE_HEADERS, expose.clone());
         }
 
         if is_preflight {
-            resp_headers.insert(ACCESS_CONTROL_ALLOW_METHODS, self.allow_methods.clone());
-            resp_headers.insert(ACCESS_CONTROL_ALLOW_HEADERS, self.allow_headers.clone());
-            resp_headers.insert(ACCESS_CONTROL_MAX_AGE, self.max_age.clone());
+            let _ = resp_headers.try_insert(ACCESS_CONTROL_ALLOW_METHODS, self.allow_methods.clone());
+            let _ = resp_headers.try_insert(ACCESS_CONTROL_ALLOW_HEADERS, self.allow_headers.clone());
+            let _ = resp_headers.try_insert(ACCESS_CONTROL_MAX_AGE, self.max_age.clone());
         }
     }
 }

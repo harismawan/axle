@@ -517,6 +517,7 @@ pub fn is_hop_by_hop_header(name: &str) -> bool {
         name,
         "connection"
             | "keep-alive"
+            | "proxy-connection"
             | "proxy-authenticate"
             | "proxy-authorization"
             | "te"
@@ -559,19 +560,17 @@ fn parse_connection_headers_slow<'a>(
 ) -> SmallVec<[HeaderName; 4]> {
     let mut nominated = SmallVec::new();
     for val in std::iter::once(first).chain(second).chain(rest) {
-        let Ok(s) = val.to_str() else {
-            continue;
-        };
-        for token in s.split(',') {
-            let t = token.trim();
+        // Split at the byte level so a single `obs-text` byte cannot skip the entire Connection header.
+        for raw_token in val.as_bytes().split(|&b| b == b',') {
+            let t = raw_token.trim_ascii();
             if t.is_empty()
-                || t.eq_ignore_ascii_case("keep-alive")
-                || t.eq_ignore_ascii_case("close")
-                || t.eq_ignore_ascii_case("upgrade")
+                || t.eq_ignore_ascii_case(b"keep-alive")
+                || t.eq_ignore_ascii_case(b"close")
+                || t.eq_ignore_ascii_case(b"upgrade")
             {
                 continue;
             }
-            if let Ok(hn) = HeaderName::from_bytes(t.as_bytes()) {
+            if let Ok(hn) = HeaderName::from_bytes(t) {
                 if !nominated.contains(&hn) {
                     nominated.push(hn);
                 }

@@ -15,10 +15,22 @@ const DNS_API_TIMEOUT: Duration = Duration::from_secs(15);
 const DNS_HOOK_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Configured DNS-01 challenge provider for wildcard & DNS-validated ACME certificates.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum Dns01Provider {
     Cloudflare { api_token: String },
     Hook { command: PathBuf },
+}
+
+impl std::fmt::Debug for Dns01Provider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cloudflare { .. } => f
+                .debug_struct("Cloudflare")
+                .field("api_token", &"[REDACTED]")
+                .finish(),
+            Self::Hook { command } => f.debug_struct("Hook").field("command", command).finish(),
+        }
+    }
 }
 
 /// Active TXT record handle returned by `present` and cleaned up by `cleanup`.

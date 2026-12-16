@@ -63,9 +63,9 @@ LABEL org.opencontainers.image.title="axle" \
 USER 65532:65532
 WORKDIR /etc/axle
 
-COPY --from=builder --chown=65532:65532 /tmp/axle /usr/local/bin/axle
+COPY --from=builder --chown=0:0 --chmod=0555 /tmp/axle /usr/local/bin/axle
 
-EXPOSE 8080 9090
+EXPOSE 8080
 
 ENTRYPOINT ["/usr/local/bin/axle"]
 CMD ["run", "-c", "/etc/axle/axle.yaml"]

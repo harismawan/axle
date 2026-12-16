@@ -738,8 +738,9 @@ impl CompiledIntrospection {
         cache: Arc<IntrospectionCache>,
         cluster: Option<Arc<ClusterIntrospectionCache>>,
     ) -> Result<Self, ConfigError> {
+        let redacted_url = crate::config::redact_url_userinfo(&cfg.url).into_owned();
         let url = cfg.url.parse::<http::Uri>().map_err(|e| {
-            ConfigError::Compile(format!("invalid introspection url '{}': {e}", cfg.url))
+            ConfigError::Compile(format!("invalid introspection url '{redacted_url}': {e}"))
         })?;
         let header = HeaderName::from_bytes(cfg.header.as_bytes())
             .map_err(|e| ConfigError::Compile(format!("invalid introspection header: {e}")))?;
@@ -752,9 +753,10 @@ impl CompiledIntrospection {
                     form_urlencode(&cfg.client_secret)
                 );
                 let encoded = BASE64_STANDARD.encode(raw.as_bytes());
-                let hv = HeaderValue::from_str(&format!("Basic {encoded}")).map_err(|e| {
+                let mut hv = HeaderValue::from_str(&format!("Basic {encoded}")).map_err(|e| {
                     ConfigError::Compile(format!("invalid introspection Basic auth header: {e}"))
                 })?;
+                hv.set_sensitive(true);
                 (Some(hv), None)
             }
             IntrospectionClientAuth::Post => {
@@ -777,7 +779,7 @@ impl CompiledIntrospection {
 
         Ok(Self {
             url,
-            url_str: cfg.url.clone(),
+            url_str: redacted_url,
             header,
             basic_auth_header,
             post_credentials_suffix,
@@ -1210,9 +1212,15 @@ const MAX_JWKS_BODY_BYTES: usize = 1024 * 1024;
 /// Default cooldown after a failed JWKS refresh (keeps serving stale keys without hammering).
 const DEFAULT_JWKS_FAILURE_COOLDOWN: Duration = Duration::from_secs(5);
 
+#[derive(Clone)]
+struct JwksKey {
+    key: DecodingKey,
+    alg: Option<Algorithm>,
+}
+
 struct JwksSnapshot {
-    keys_by_kid: HashMap<String, DecodingKey>,
-    fallback_key: Option<DecodingKey>,
+    keys_by_kid: HashMap<String, JwksKey>,
+    fallback_key: Option<JwksKey>,
     fetched_at: Option<Instant>,
     last_failure_at: Option<Instant>,
 }
@@ -1235,6 +1243,10 @@ struct JwkEntry {
     kty: String,
     #[serde(default, rename = "use")]
     key_use: Option<String>,
+    #[serde(default)]
+    key_ops: Option<Vec<String>>,
+    #[serde(default)]
+    alg: Option<String>,
     #[serde(default)]
     kid: Option<String>,
     #[serde(default)]
@@ -1267,7 +1279,12 @@ impl JwksCache {
         }
     }
 
-    async fn resolve_key(&self, kid: Option<&str>, client: &UpstreamClient) -> Option<DecodingKey> {
+    async fn resolve_key(
+        &self,
+        kid: Option<&str>,
+        expected_alg: Option<Algorithm>,
+        client: &UpstreamClient,
+    ) -> Option<DecodingKey> {
         // Fast lock-free read path
         let snap = self.snapshot.load();
         let is_fresh = snap
@@ -1278,7 +1295,7 @@ impl JwksCache {
             .is_some_and(|t| t.elapsed() < self.failure_cooldown);
 
         if is_fresh || in_failure_cooldown {
-            if let Some(key) = Self::lookup(&snap, kid) {
+            if let Some(key) = Self::lookup(&snap, kid, expected_alg) {
                 return Some(key);
             }
             // During failure cooldown, do not retry even for unknown kids
@@ -1296,13 +1313,13 @@ impl JwksCache {
             .last_failure_at
             .is_some_and(|t| t.elapsed() < self.failure_cooldown)
         {
-            return Self::lookup(&snap2, kid);
+            return Self::lookup(&snap2, kid, expected_alg);
         }
         let is_fresh2 = snap2
             .fetched_at
             .is_some_and(|t| t.elapsed() < self.refresh_interval);
         if is_fresh2 {
-            if let Some(key) = Self::lookup(&snap2, kid) {
+            if let Some(key) = Self::lookup(&snap2, kid, expected_alg) {
                 return Some(key);
             }
             // Cooldown prevents refresh storms on bogus/attacker-supplied `kid` while snapshot is fresh
@@ -1315,7 +1332,7 @@ impl JwksCache {
         }
 
         if let Err(err) = self.fetch_and_store(client).await {
-            warn!(jwks_url = %self.url, error = %err, "failed to refresh JWKS; serving stale keys during cooldown");
+            warn!(jwks_url = %crate::config::redact_url_userinfo(&self.url), error = %err, "failed to refresh JWKS; serving stale keys during cooldown");
             // Preserve stale keys while recording failure timestamp to rate-limit retries
             self.snapshot.store(Arc::new(JwksSnapshot {
                 keys_by_kid: snap2.keys_by_kid.clone(),
@@ -1326,14 +1343,24 @@ impl JwksCache {
         }
 
         let updated = self.snapshot.load();
-        Self::lookup(&updated, kid)
+        Self::lookup(&updated, kid, expected_alg)
     }
 
-    fn lookup(snap: &JwksSnapshot, kid: Option<&str>) -> Option<DecodingKey> {
-        match kid {
-            Some(id) => snap.keys_by_kid.get(id).cloned(),
-            None => snap.fallback_key.clone(),
+    fn lookup(
+        snap: &JwksSnapshot,
+        kid: Option<&str>,
+        expected_alg: Option<Algorithm>,
+    ) -> Option<DecodingKey> {
+        let entry = match kid {
+            Some(id) => snap.keys_by_kid.get(id)?,
+            None => snap.fallback_key.as_ref()?,
+        };
+        if let (Some(key_alg), Some(req_alg)) = (entry.alg, expected_alg) {
+            if key_alg != req_alg {
+                return None;
+            }
         }
+        Some(entry.key.clone())
     }
 
     async fn fetch_and_store(&self, client: &UpstreamClient) -> Result<(), String> {
@@ -1369,14 +1396,32 @@ impl JwksCache {
         let doc: JwksDocument =
             serde_json::from_slice(&body).map_err(|e| format!("invalid jwks JSON: {e}"))?;
 
-        let mut map = HashMap::with_capacity(doc.keys.len());
-        let mut kidless_keys: Vec<DecodingKey> = Vec::new();
+        let mut map: HashMap<String, JwksKey> = HashMap::with_capacity(doc.keys.len());
+        let mut kidless_keys: Vec<JwksKey> = Vec::new();
 
         for entry in doc.keys {
             // RFC 7517 §4.2: ignore non-signature keys (e.g. `use: "enc"`).
             if entry.key_use.as_deref().is_some_and(|u| u != "sig") {
                 continue;
             }
+            // RFC 7517 §4.3: if `key_ops` is present, it MUST include `"verify"`.
+            if entry
+                .key_ops
+                .as_deref()
+                .is_some_and(|ops| !ops.iter().any(|op| op == "verify"))
+            {
+                continue;
+            }
+            // RFC 7517 §4.4: if `alg` is present, it MUST be a supported asymmetric signing algorithm.
+            let jwk_alg = match entry.alg.as_deref() {
+                None => None,
+                Some("RS256") => Some(Algorithm::RS256),
+                Some("RS384") => Some(Algorithm::RS384),
+                Some("RS512") => Some(Algorithm::RS512),
+                Some("ES256") => Some(Algorithm::ES256),
+                Some("ES384") => Some(Algorithm::ES384),
+                Some(_) => continue,
+            };
             let parsed = match entry.kty.as_str() {
                 "RSA" => match (entry.n.as_deref(), entry.e.as_deref()) {
                     (Some(n), Some(e)) => DecodingKey::from_rsa_components(n, e).ok(),
@@ -1390,10 +1435,11 @@ impl JwksCache {
             };
 
             if let Some(key) = parsed {
+                let jk = JwksKey { key, alg: jwk_alg };
                 if let Some(kid) = entry.kid {
-                    map.insert(kid, key);
+                    map.insert(kid, jk);
                 } else {
-                    kidless_keys.push(key);
+                    kidless_keys.push(jk);
                 }
             }
         }
@@ -1659,7 +1705,7 @@ impl CompiledAuth {
                         return Err(AuthError::Unauthorized("invalid or expired JWT"));
                     }
                     jwks_key = cache
-                        .resolve_key(header.kid.as_deref(), client)
+                        .resolve_key(header.kid.as_deref(), Some(header.alg), client)
                         .await
                         .ok_or(AuthError::Unauthorized("no matching JWKS key found"))?;
                     &jwks_key
@@ -1784,9 +1830,11 @@ impl CompiledJwt {
         validation.validate_nbf = true;
         if let Some(iss) = &cfg.issuer {
             validation.set_issuer(&[iss]);
+            validation.required_spec_claims.insert("iss".to_string());
         }
         if let Some(aud) = &cfg.audience {
             validation.set_audience(aud);
+            validation.required_spec_claims.insert("aud".to_string());
         } else {
             validation.validate_aud = false;
         }
@@ -1976,7 +2024,7 @@ mod tests {
         );
 
         // 1. Initial fetch loads k1
-        assert!(cache.resolve_key(Some("k1"), &client).await.is_some());
+        assert!(cache.resolve_key(Some("k1"), None, &client).await.is_some());
         assert_eq!(hits.load(Ordering::Relaxed), 1);
 
         // 2. Wait for refresh_interval to expire, then simulate outage (HTTP 500)
@@ -1986,7 +2034,7 @@ mod tests {
         // Multiple calls during failure cooldown must still serve stale k1 and hit JWKS only ONCE
         for _ in 0..5 {
             assert!(
-                cache.resolve_key(Some("k1"), &client).await.is_some(),
+                cache.resolve_key(Some("k1"), None, &client).await.is_some(),
                 "stale key must remain available during JWKS outage"
             );
         }
@@ -2077,11 +2125,11 @@ mod tests {
         );
 
         // Initial fetch loads k1
-        assert!(cache.resolve_key(Some("k1"), &client).await.is_some());
+        assert!(cache.resolve_key(Some("k1"), None, &client).await.is_some());
         assert_eq!(hits.load(Ordering::Relaxed), 1);
 
         // Immediately querying an unknown kid within cooldown returns None without refetching
-        assert!(cache.resolve_key(Some("bogus"), &client).await.is_none());
+        assert!(cache.resolve_key(Some("bogus"), None, &client).await.is_none());
         assert_eq!(hits.load(Ordering::Relaxed), 1);
 
         // Rotate JWKS to k2 and wait past cooldown (still well within 60s refresh_interval)
@@ -2090,20 +2138,20 @@ mod tests {
 
         // Unknown kid "k2" must miss snapshot, trigger refresh, and find rotated key k2
         assert!(
-            cache.resolve_key(Some("k2"), &client).await.is_some(),
+            cache.resolve_key(Some("k2"), None, &client).await.is_some(),
             "rotated kid k2 must trigger JWKS refresh"
         );
         assert_eq!(hits.load(Ordering::Relaxed), 2);
 
         // Bogus kid immediately after rotation must still be blocked by cooldown (no storm)
         assert!(cache
-            .resolve_key(Some("still-bogus"), &client)
+            .resolve_key(Some("still-bogus"), None, &client)
             .await
             .is_none());
         assert_eq!(hits.load(Ordering::Relaxed), 2);
 
         // Token without kid still falls back to the loaded key
-        assert!(cache.resolve_key(None, &client).await.is_some());
+        assert!(cache.resolve_key(None, None, &client).await.is_some());
     }
 
     #[test]
@@ -2239,7 +2287,10 @@ mod tests {
         let mut by_kid = HashMap::new();
         by_kid.insert(
             "k1".to_string(),
-            DecodingKey::from_secret(b"key-with-kid").unwrap(),
+            JwksKey {
+                key: DecodingKey::from_secret(b"key-with-kid").unwrap(),
+                alg: Some(Algorithm::RS256),
+            },
         );
         // Even with `keys_by_kid.len() == 1`, `fallback_key: None` (e.g. ambiguous kid-less keys)
         // must return `None` when the JWT omits `kid`.
@@ -2249,15 +2300,19 @@ mod tests {
             fetched_at: Some(Instant::now()),
             last_failure_at: None,
         };
-        assert!(JwksCache::lookup(&snap_none, None).is_none());
-        assert!(JwksCache::lookup(&snap_none, Some("k1")).is_some());
+        assert!(JwksCache::lookup(&snap_none, None, None).is_none());
+        assert!(JwksCache::lookup(&snap_none, Some("k1"), Some(Algorithm::RS256)).is_some());
+        assert!(JwksCache::lookup(&snap_none, Some("k1"), Some(Algorithm::RS384)).is_none());
 
         let snap_some = JwksSnapshot {
             keys_by_kid: by_kid,
-            fallback_key: Some(DecodingKey::from_secret(b"kidless-key").unwrap()),
+            fallback_key: Some(JwksKey {
+                key: DecodingKey::from_secret(b"kidless-key").unwrap(),
+                alg: None,
+            }),
             fetched_at: Some(Instant::now()),
             last_failure_at: None,
         };
-        assert!(JwksCache::lookup(&snap_some, None).is_some());
+        assert!(JwksCache::lookup(&snap_some, None, Some(Algorithm::RS256)).is_some());
     }
 }

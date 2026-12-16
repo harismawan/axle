@@ -286,6 +286,30 @@ fn parse_v1(line: &str) -> io::Result<ProxyHeader> {
     }
 }
 
+/// Validate PROXY protocol v2 TLV trailer bytes (`type: u8, len: u16be, value: [u8; len]`)
+/// per HAProxy PROXY protocol v2 §2.2.7 so truncated/corrupted TLV framing fails closed.
+fn validate_v2_tlvs(tlvs: &[u8]) -> io::Result<()> {
+    let mut pos = 0usize;
+    while pos < tlvs.len() {
+        if pos + 3 > tlvs.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated PROXY v2 TLV header",
+            ));
+        }
+        let tlv_len = u16::from_be_bytes([tlvs[pos + 1], tlvs[pos + 2]]) as usize;
+        pos += 3;
+        if pos.checked_add(tlv_len).is_none_or(|end| end > tlvs.len()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated PROXY v2 TLV value",
+            ));
+        }
+        pos += tlv_len;
+    }
+    Ok(())
+}
+
 fn parse_v2(command: u8, fam_proto: u8, payload: &[u8]) -> io::Result<ProxyHeader> {
     match command {
         0 => Ok(ProxyHeader::Local),
@@ -293,7 +317,15 @@ fn parse_v2(command: u8, fam_proto: u8, payload: &[u8]) -> io::Result<ProxyHeade
             let family = fam_proto >> 4;
             let proto = fam_proto & 0x0f;
             match family {
-                0 => Ok(ProxyHeader::Local), // AF_UNSPEC
+                0 => {
+                    if proto != 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("unsupported PROXY v2 transport protocol {proto} for AF_UNSPEC"),
+                        ));
+                    }
+                    Ok(ProxyHeader::Local)
+                }
                 1 => {
                     if proto != 1 {
                         return Err(io::Error::new(
@@ -308,6 +340,7 @@ fn parse_v2(command: u8, fam_proto: u8, payload: &[u8]) -> io::Result<ProxyHeade
                             "truncated PROXY v2 IPv4 payload",
                         ));
                     }
+                    validate_v2_tlvs(&payload[12..])?;
                     let src = Ipv4Addr::new(payload[0], payload[1], payload[2], payload[3]);
                     let sp = u16::from_be_bytes([payload[8], payload[9]]);
                     Ok(ProxyHeader::Proxied {
@@ -328,6 +361,7 @@ fn parse_v2(command: u8, fam_proto: u8, payload: &[u8]) -> io::Result<ProxyHeade
                             "truncated PROXY v2 IPv6 payload",
                         ));
                     }
+                    validate_v2_tlvs(&payload[36..])?;
                     let octets: [u8; 16] = payload[0..16].try_into().unwrap();
                     let src = Ipv6Addr::from(octets);
                     let sp = u16::from_be_bytes([payload[32], payload[33]]);

@@ -252,7 +252,7 @@ async fn try_acquire_or_renew(
                     return Ok(false);
                 }
 
-                let next_transitions = cur_transitions + 1;
+                let next_transitions = cur_transitions.saturating_add(1);
                 spec.holder_identity = Some(holder_identity.to_string());
                 spec.lease_duration_seconds = Some(LEASE_DURATION_SECS);
                 spec.acquire_time = Some(now_rfc3339.clone());

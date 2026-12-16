@@ -1060,7 +1060,7 @@ async fn kube_reconciler_preserves_https_redirect_after_reconcile() {
     cfg.reconcile_debounce = Duration::from_millis(10);
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let handles = axle::k8s::controller::spawn_kube_reconciler(client, cfg, shutdown_rx);
+    let handles = axle::k8s::controller::spawn_kube_reconciler(client, cfg, shutdown_rx).unwrap();
 
     // Wait for initial reconcile to run `GatewayState::from_config_reloading`
     tokio::time::timeout(Duration::from_secs(3), handles.reconciled.notified())
@@ -1106,4 +1106,1079 @@ fn rate_limiter_clear_unreported_if_any_drains_once_and_does_not_fire_when_idle(
     // First clear returns true and drops dirty/unreported state; second returns false.
     assert!(rl.clear_unreported_if_any());
     assert!(!rl.clear_unreported_if_any());
+}
+
+#[tokio::test]
+async fn jwt_rejects_tokens_omitting_required_issuer_or_audience() {
+    use axle::config::{AuthConfig, JwtAuthConfig, ServerConfig};
+    use axle::middleware::auth::CompiledAuth;
+    use axle::proxy::l7::client::build_upstream_client;
+    use http::{HeaderMap, HeaderValue};
+    use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+
+    let secret = "super-secret-hs256-key-at-least-32-bytes-long!";
+    let auth = CompiledAuth::compile(&AuthConfig {
+        disabled: false,
+        api_key: None,
+        jwt: Some(JwtAuthConfig {
+            secret: Some(secret.to_string()),
+            jwks_url: None,
+            jwks_refresh_interval: Duration::from_secs(300),
+            algorithm: "HS256".to_string(),
+            issuer: Some("https://issuer.example".to_string()),
+            audience: Some(vec!["api.example".to_string()]),
+            header: "Authorization".to_string(),
+            propagate_claims: Default::default(),
+        }),
+        introspection: None,
+        mtls: None,
+    })
+    .unwrap();
+
+    let client = build_upstream_client(&ServerConfig::default());
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 300;
+    let enc_key = EncodingKey::from_secret(secret.as_bytes()).unwrap();
+
+    // Missing `iss` must be rejected
+    let tok_no_iss = encode(
+        &Header::new(Algorithm::HS256),
+        &serde_json::json!({ "sub": "u1", "aud": "api.example", "exp": exp }),
+        &enc_key,
+    )
+    .unwrap();
+    let mut h1 = HeaderMap::new();
+    h1.insert(
+        "authorization",
+        HeaderValue::from_str(&format!("Bearer {tok_no_iss}")).unwrap(),
+    );
+    assert!(
+        auth.authenticate(&h1, &client).await.is_err(),
+        "JWT missing required issuer claim must be rejected"
+    );
+
+    // Missing `aud` must be rejected
+    let tok_no_aud = encode(
+        &Header::new(Algorithm::HS256),
+        &serde_json::json!({ "sub": "u1", "iss": "https://issuer.example", "exp": exp }),
+        &enc_key,
+    )
+    .unwrap();
+    let mut h2 = HeaderMap::new();
+    h2.insert(
+        "authorization",
+        HeaderValue::from_str(&format!("Bearer {tok_no_aud}")).unwrap(),
+    );
+    assert!(
+        auth.authenticate(&h2, &client).await.is_err(),
+        "JWT missing required audience claim must be rejected"
+    );
+
+    // Both `iss` and `aud` present and matching must succeed
+    let tok_ok = encode(
+        &Header::new(Algorithm::HS256),
+        &serde_json::json!({ "sub": "u1", "iss": "https://issuer.example", "aud": "api.example", "exp": exp }),
+        &enc_key,
+    )
+    .unwrap();
+    let mut h3 = HeaderMap::new();
+    h3.insert(
+        "authorization",
+        HeaderValue::from_str(&format!("Bearer {tok_ok}")).unwrap(),
+    );
+    assert!(auth.authenticate(&h3, &client).await.is_ok());
+}
+
+#[test]
+fn template_route_param_rejects_repeated_slashes_and_double_encoding() {
+    use axle::config::compiled::validate_route_param;
+
+    assert!(validate_route_param("users/42", true).is_ok());
+    assert!(
+        validate_route_param("/admin", true).is_err(),
+        "leading slash in catch-all param must be rejected"
+    );
+    assert!(
+        validate_route_param("api//admin", true).is_err(),
+        "repeated slashes in catch-all param must be rejected"
+    );
+    assert!(
+        validate_route_param("%252e%252e", false).is_err(),
+        "double-encoded dot traversal in single-segment param must be rejected"
+    );
+    assert!(
+        validate_route_param("a/%252f/b", true).is_err(),
+        "double-encoded slash in catch-all param must be rejected"
+    );
+}
+
+#[test]
+fn l2_cache_decoder_rejects_oversized_header_count_without_panicking() {
+    use bytes::BufMut as _;
+
+    // Craft a payload declaring 32_769 minimal 9-byte headers (~295 KiB) that previously panicked
+    // inside `http::HeaderMap::append` (`MaxSizeReached`).
+    let count: u32 = 32_769;
+    let mut buf = bytes::BytesMut::with_capacity(1 + 2 + 8 + 4 + (count as usize) * 9 + 4);
+    buf.put_u8(1); // ENTRY_VERSION
+    buf.put_u16(200);
+    buf.put_u64(0);
+    buf.put_u32(count);
+    for _ in 0..count {
+        buf.put_u32(1);
+        buf.put_slice(b"a");
+        buf.put_u32(0);
+    }
+    buf.put_u32(0);
+
+    let decoded = axle::cluster::cache::decode_entry(&buf, Duration::from_secs(60));
+    assert!(
+        decoded.is_none(),
+        "oversized L2 cache header_count must return None instead of panicking"
+    );
+}
+
+#[test]
+fn yaml_env_interpolation_skips_comments_and_escapes_special_secret_chars() {
+    let key = "AXLE_AUDIT_TEST_SECRET_ESCAPING";
+    let secret_val = "s3cr3t\"with\\slash\nand_line_two_over_32_bytes!";
+    std::env::set_var(key, secret_val);
+
+    let yaml = format!(
+        r#"
+version: 1
+# commented placeholder should NEVER be expanded: "${{{key}}}"
+auth:
+  jwt:
+    algorithm: HS256
+    secret: "${{{key}}}"
+endpoints:
+  - path: /v1/secure
+    method: GET
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+"#
+    );
+    let cfg = GatewayConfig::from_yaml_str(&yaml).expect("escaped secret in YAML must parse");
+    std::env::remove_var(key);
+
+    assert_eq!(
+        cfg.auth.as_ref().unwrap().jwt.as_ref().unwrap().secret.as_deref(),
+        Some(secret_val),
+        "secret containing quotes, backslashes, and newlines must survive YAML parsing intact"
+    );
+}
+
+#[test]
+fn config_validation_rejects_oversized_durations_and_empty_mtls_block() {
+    let yaml_huge_dur = r#"
+version: 1
+server:
+  idle_timeout: 500000000000y
+endpoints:
+  - path: /v1/test
+    method: GET
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+"#;
+    assert!(
+        GatewayConfig::from_yaml_str(yaml_huge_dur).is_err(),
+        "durations exceeding MAX_SAFE_DURATION (365d) must fail validation"
+    );
+
+    let yaml_empty_mtls = r#"
+version: 1
+endpoints:
+  - path: /v1/test
+    method: GET
+    auth:
+      mtls: {}
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+"#;
+    assert!(
+        GatewayConfig::from_yaml_str(yaml_empty_mtls).is_err(),
+        "empty fail-open auth.mtls block must fail validation"
+    );
+}
+
+#[cfg(feature = "pangolin")]
+#[test]
+fn pangolin_regex_pikevm_bounds_depth_memory_and_replacement_output() {
+    use axle::pangolin::regex::SimpleRegex;
+
+    // Deeply nested parens must error cleanly instead of stack-overflowing.
+    let deep = format!("{}a{}", "(".repeat(128), ")".repeat(128));
+    assert!(SimpleRegex::new(&deep).is_err());
+
+    // Long haystack on unanchored pattern must still match accurately (no MAX_STEPS false negative).
+    let re = SimpleRegex::new(r"needle$").unwrap();
+    let long = format!("{}needle", "x".repeat(50_000));
+    assert!(re.is_match(&long));
+
+    // Massive replacement amplification must fail closed with None instead of OOMing.
+    let amp = SimpleRegex::new(r"^(.*)$").unwrap();
+    let big_src = "a".repeat(20_000);
+    let huge_repl = "$1".repeat(20);
+    assert!(amp.replace_all(&big_src, &huge_repl).is_none());
+}
+
+#[cfg(feature = "k8s")]
+#[test]
+fn k8s_translator_blocks_imds_and_loopback_ssrf_by_default() {
+    use axle::k8s::translator::{translate_snapshot, KubeSnapshot};
+    use axle::k8s::types::{EndpointSlice, Ingress, ResourceKey, Service};
+    use axle::k8s::{KubeControllerConfig, KubeMode};
+
+    let mut snap = KubeSnapshot::default();
+    let svc: Service = serde_json::from_value(serde_json::json!({
+        "metadata": { "name": "imds-svc", "namespace": "tenant" },
+        "spec": {
+            "clusterIP": "169.254.169.254",
+            "ports": [{ "name": "http", "port": 80, "protocol": "TCP" }]
+        }
+    }))
+    .unwrap();
+    snap.services.insert(ResourceKey::new("tenant", "imds-svc"), svc);
+
+    let es: EndpointSlice = serde_json::from_value(serde_json::json!({
+        "metadata": {
+            "name": "imds-es",
+            "namespace": "tenant",
+            "labels": { "kubernetes.io/service-name": "imds-svc" }
+        },
+        "addressType": "IPv4",
+        "endpoints": [{
+            "addresses": ["169.254.169.254", "127.0.0.1"],
+            "conditions": { "ready": true }
+        }],
+        "ports": [{ "name": "http", "port": 80, "protocol": "TCP" }]
+    }))
+    .unwrap();
+    snap.endpoint_slices
+        .insert(ResourceKey::new("tenant", "imds-es"), es);
+
+    let ing: Ingress = serde_json::from_value(serde_json::json!({
+        "metadata": { "name": "imds-ing", "namespace": "tenant" },
+        "spec": {
+            "ingressClassName": "axle",
+            "rules": [{
+                "host": "evil.example.com",
+                "http": {
+                    "paths": [{
+                        "path": "/",
+                        "pathType": "Prefix",
+                        "backend": { "service": { "name": "imds-svc", "port": { "number": 80 } } }
+                    }]
+                }
+            }]
+        }
+    }))
+    .unwrap();
+    snap.ingresses.insert(ResourceKey::new("tenant", "imds-ing"), ing);
+
+    let ctrl = KubeControllerConfig {
+        mode: KubeMode::Ingress,
+        ..Default::default()
+    };
+    let out = translate_snapshot(&snap, &ctrl);
+    assert_eq!(out.config.endpoints.len(), 1);
+    assert!(
+        out.config.endpoints[0].backends.is_empty(),
+        "IMDS and loopback EndpointSlice IPs must be rejected by default"
+    );
+    assert_eq!(out.config.endpoints[0].static_status, Some(503));
+}
+
+#[test]
+fn yaml_env_interpolation_apostrophe_flow_injection_and_defaults() {
+    let secret_var = "AXLE_TEST_REREIVEW_SECRET";
+    let flow_var = "AXLE_TEST_REREVIEW_FLOW";
+    std::env::set_var(secret_var, r#"pa'ss"word\1"#);
+    std::env::set_var(flow_var, "legit-key, attacker-key");
+
+    // 1. Apostrophe in plain scalar must NOT desync state into SingleQuote for later secrets,
+    //    `:-` defaults containing `:?` / nested `{id}` / escaped quotes must not corrupt or double-escape,
+    //    and unclosed `${foo` must not swallow subsequent lines.
+    let yaml = format!(
+        r#"
+server:
+  listen: 127.0.0.1:8080
+endpoints:
+  - path: "${{AXLE_UNSET_PATH:-/v1/{{tenant}}/users/{{id}}}}"
+    method: GET
+    auth:
+      api_key:
+        keys:
+          - "${{{secret_var}}}"
+          - "${{AXLE_UNSET_D:-a\"b}}"
+    backends:
+      - hosts: ["${{AXLE_UNSET_URL:-http://127.0.0.1:9001}}"]
+        extra_headers:
+          X-Banner: Alice's Gateway
+          X-Note: "${{AXLE_UNSET_Q:-https://example.com/:?x}}"
+          X-Unclosed: "${{not_closed"
+"#
+    );
+    let cfg = axle::config::GatewayConfig::from_yaml_str(&yaml)
+        .expect("apostrophe, nested brace defaults, and unclosed ${{ should parse cleanly");
+    assert_eq!(cfg.endpoints[0].path, "/v1/{tenant}/users/{id}");
+    let keys = &cfg.endpoints[0].auth.as_ref().unwrap().api_key.as_ref().unwrap().keys;
+    assert_eq!(keys[0], r#"pa'ss"word\1"#);
+    assert_eq!(keys[1], r#"a"b"#);
+    assert_eq!(
+        cfg.endpoints[0].backends[0].extra_headers.get("X-Note").map(String::as_str),
+        Some("https://example.com/:?x")
+    );
+    assert_eq!(
+        cfg.endpoints[0].backends[0].extra_headers.get("X-Unclosed").map(String::as_str),
+        Some("${not_closed")
+    );
+
+    // 2. Unquoted flow-collection injection via `,` in env var must be rejected.
+    let flow_yaml = format!(
+        r#"
+server:
+  listen: 127.0.0.1:8080
+endpoints:
+  - path: /api
+    method: GET
+    auth:
+      api_key:
+        keys: [${{{flow_var}}}]
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+"#
+    );
+    assert!(
+        axle::config::GatewayConfig::from_yaml_str(&flow_yaml).is_err(),
+        "unquoted env var containing ',' in flow collection must be rejected"
+    );
+
+    std::env::remove_var(secret_var);
+    std::env::remove_var(flow_var);
+}
+
+#[test]
+fn k8s_translator_blocks_aws_ipv6_imds_alibaba_nat64_and_zero_net() {
+    use axle::k8s::translator::{translate_snapshot, KubeSnapshot};
+    use axle::k8s::types::{EndpointSlice, Ingress, ResourceKey, Service};
+    use axle::k8s::{KubeControllerConfig, KubeMode};
+
+    let mut snap = KubeSnapshot::default();
+    let svc: Service = serde_json::from_value(serde_json::json!({
+        "metadata": { "name": "imds-v6", "namespace": "tenant" },
+        "spec": {
+            "clusterIP": "None",
+            "ports": [{ "name": "http", "port": 80, "protocol": "TCP" }]
+        }
+    }))
+    .unwrap();
+    snap.services.insert(ResourceKey::new("tenant", "imds-v6"), svc);
+
+    let es: EndpointSlice = serde_json::from_value(serde_json::json!({
+        "metadata": {
+            "name": "imds-v6-es",
+            "namespace": "tenant",
+            "labels": { "kubernetes.io/service-name": "imds-v6" }
+        },
+        "addressType": "IPv6",
+        "endpoints": [{
+            "addresses": [
+                "fd00:ec2::254",
+                "100.100.100.200",
+                "0.0.0.1",
+                "64:ff9b::169.254.169.254",
+                "::ffff:0:169.254.169.254",
+                "::169.254.169.254"
+            ],
+            "conditions": { "ready": true }
+        }],
+        "ports": [{ "name": "http", "port": 80, "protocol": "TCP" }]
+    }))
+    .unwrap();
+    snap.endpoint_slices
+        .insert(ResourceKey::new("tenant", "imds-v6-es"), es);
+
+    let ing: Ingress = serde_json::from_value(serde_json::json!({
+        "metadata": { "name": "imds-v6-ing", "namespace": "tenant" },
+        "spec": {
+            "ingressClassName": "axle",
+            "rules": [{
+                "host": "evil6.example.com",
+                "http": {
+                    "paths": [{
+                        "path": "/",
+                        "pathType": "Prefix",
+                        "backend": { "service": { "name": "imds-v6", "port": { "number": 80 } } }
+                    }]
+                }
+            }]
+        }
+    }))
+    .unwrap();
+    snap.ingresses
+        .insert(ResourceKey::new("tenant", "imds-v6-ing"), ing);
+
+    let ctrl = KubeControllerConfig {
+        mode: KubeMode::Ingress,
+        ..Default::default()
+    };
+    let out = translate_snapshot(&snap, &ctrl);
+    assert_eq!(out.config.endpoints.len(), 1);
+    assert!(
+        out.config.endpoints[0].backends.is_empty(),
+        "AWS IPv6 IMDS, Alibaba IMDS, 0.0.0.0/8, and IPv6-embedded IMDS IPs must all be blocked"
+    );
+    assert_eq!(out.config.endpoints[0].static_status, Some(503));
+}
+
+#[test]
+fn pangolin_rule_flat_chain_caps_nodes_and_regex_rejects_invalid_braces() {
+    use axle::pangolin::regex::SimpleRegex;
+    use axle::pangolin::rule::TraefikRule;
+
+    // 2,000 flat `||` clauses must fail cleanly on MAX_RULE_NODES without stack overflow.
+    let huge_or = (0..2000)
+        .map(|i| format!("Host(`h{i}.example.com`)"))
+        .collect::<Vec<_>>()
+        .join(" || ");
+    assert!(
+        TraefikRule::parse(&huge_or).is_err(),
+        "excessive flat || chain must be rejected by node cap"
+    );
+
+    // Reasonable flat chain still works.
+    let ok_or = (0..50)
+        .map(|i| format!("Host(`h{i}.example.com`)"))
+        .collect::<Vec<_>>()
+        .join(" || ");
+    let parsed = TraefikRule::parse(&ok_or).expect("50-clause OR rule should parse");
+    assert!(parsed.matches_host_only("h49.example.com"));
+
+    // Invalid braced quantifiers must fail compilation rather than matching literally.
+    assert!(SimpleRegex::new("a{1001}").is_err());
+    assert!(SimpleRegex::new("a{5,2}").is_err());
+}
+
+#[test]
+fn pangolin_remote_cafiles_and_unknown_mw_fail_closed_without_poison_pill() {
+    use axle::pangolin::traefik_types::TraefikDynamicConfig;
+    use axle::pangolin::translator::{translate_pangolin_configs, TranslatorOptions};
+
+    let remote_json = serde_json::json!({
+        "http": {
+            "middlewares": {
+                "cs-with-unknown": {
+                    "plugin": {
+                        "crowdsec": { "enabled": false },
+                        "customAuth": { "secret": "x" }
+                    }
+                },
+                "bad-rl": {
+                    "rateLimit": { "average": 10.0, "burst": 0 }
+                },
+                "bad-host": {
+                    "headers": { "customRequestHeaders": { "Host": "bad host/path" } }
+                }
+            },
+            "services": {
+                "svc1": {
+                    "loadBalancer": {
+                        "servers": [
+                            { "url": "HTTP://127.0.0.1:9001" },
+                            { "url": "http://127.0.0.1:9002?bad=query" }
+                        ]
+                    }
+                }
+            },
+            "routers": {
+                "r-missing-mw": {
+                    "rule": "Host(`missing.example.com`)",
+                    "service": "svc1",
+                    "middlewares": ["does-not-exist"]
+                },
+                "r-colocated-unknown": {
+                    "rule": "Host(`colocated.example.com`)",
+                    "service": "svc1",
+                    "middlewares": ["cs-with-unknown"]
+                },
+                "r-bad?name#{1}": {
+                    "rule": "Host(`poison.example.com`)",
+                    "service": "svc1",
+                    "middlewares": ["bad-rl", "bad-host"],
+                    "tls": { "options": "remote-devzero" }
+                }
+            }
+        },
+        "tls": {
+            "options": {
+                "remote-devzero": {
+                    "clientAuth": {
+                        "clientAuthType": "RequireAndVerifyClientCert",
+                        "caFiles": ["/dev/zero"]
+                    }
+                }
+            }
+        }
+    });
+
+    let http_cfg: TraefikDynamicConfig = serde_json::from_value(remote_json).unwrap();
+    let opts = TranslatorOptions {
+        server: axle::config::ServerConfig::default(),
+        http_entrypoint: "web".into(),
+        https_entrypoint: "websecure".into(),
+        web_middlewares: Vec::new(),
+        websecure_middlewares: Vec::new(),
+        api_base_url: "http://127.0.0.1:3001".into(),
+        insecure_skip_verify: false,
+        trust_ips: Vec::new(),
+        disable_default_cf_ips: false,
+        allow_raw_resources: false,
+    };
+    let translated = translate_pangolin_configs(
+        &TraefikDynamicConfig::default(),
+        &http_cfg,
+        &opts,
+    );
+
+    // 1. Remote `@http` `/dev/zero` caFiles must be rejected (empty CA list, require=true -> RejectAll).
+    let devzero_entry = translated
+        .mtls_hosts
+        .iter()
+        .find(|(h, _, _)| h == "poison.example.com")
+        .expect("poison.example.com should have fail-closed mTLS entry");
+    assert!(devzero_entry.1.is_empty(), "local path from @http must not be forwarded");
+    assert!(devzero_entry.2, "invalid remote mTLS must fail closed (require=true)");
+
+    // 2. Unresolved router middleware and co-located unknown plugin must fail closed with 500.
+    let ep_missing = translated
+        .gateway_config
+        .endpoints
+        .iter()
+        .find(|e| e.path.contains("r-missing-mw"))
+        .unwrap();
+    assert_eq!(ep_missing.static_status, Some(500));
+
+    let ep_coloc = translated
+        .gateway_config
+        .endpoints
+        .iter()
+        .find(|e| e.path.contains("r-colocated-unknown"))
+        .unwrap();
+    assert_eq!(ep_coloc.static_status, Some(500));
+
+    // 3. Translated GatewayConfig must pass full validation (no poison pill from burst: 0,
+    //    bad Host override, uppercase HTTP:// scheme, query URL, or special chars in router name).
+    axle::config::validate::validate_config(&translated.gateway_config)
+        .expect("sanitized Pangolin config must not poison-pill validate_config()");
+}
+
+#[test]
+fn validate_rejects_oversized_swr_keepalive_backoff_and_cors_max_age() {
+    for yaml in [
+        r#"
+server:
+  listen: 127.0.0.1:8080
+  cache_stale_while_revalidate: 500000000000y
+endpoints:
+  - path: /a
+    method: GET
+    backends: [{ hosts: ["http://127.0.0.1:9001"] }]
+"#,
+        r#"
+server:
+  listen: 127.0.0.1:8080
+  upstream_tcp_keepalive: 500000000000y
+endpoints:
+  - path: /a
+    method: GET
+    backends: [{ hosts: ["http://127.0.0.1:9001"] }]
+"#,
+        r#"
+server:
+  listen: 127.0.0.1:8080
+endpoints:
+  - path: /a
+    method: GET
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        retry_backoff: 500000000000y
+"#,
+        r#"
+server:
+  listen: 127.0.0.1:8080
+endpoints:
+  - path: /a
+    method: GET
+    cors:
+      allow_origins: ["https://example.com"]
+      max_age: 500000000000y
+    backends: [{ hosts: ["http://127.0.0.1:9001"] }]
+"#,
+    ] {
+        assert!(
+            axle::config::GatewayConfig::from_yaml_str(yaml).is_err(),
+            "oversized duration must be rejected by from_yaml_str() / validate_config()"
+        );
+    }
+}
+
+#[test]
+fn route_param_rejects_double_encoded_nul_and_crlf() {
+    assert!(axle::config::compiled::validate_route_param("abc%2500def", false).is_err());
+    assert!(axle::config::compiled::validate_route_param("abc%250d%250adef", false).is_err());
+    assert!(axle::config::compiled::validate_route_param("abc%257fdef", false).is_err());
+    // Percent-encoded hex digits after %25 (%25%32%65 -> %2e -> '.') and triple-/multi-encoding
+    // (%25252e, %25%32%35%32%65) must also be caught.
+    assert!(axle::config::compiled::validate_route_param("abc%25%32%65def", false).is_err());
+    assert!(axle::config::compiled::validate_route_param("abc%252%65def", false).is_err());
+    assert!(axle::config::compiled::validate_route_param("abc%25%35%63def", false).is_err());
+    assert!(axle::config::compiled::validate_route_param("abc%25%30%30def", false).is_err());
+    assert!(axle::config::compiled::validate_route_param("abc%25252edef", false).is_err());
+    assert!(axle::config::compiled::validate_route_param("abc%25252fdef", false).is_err());
+    assert!(axle::config::compiled::validate_route_param("abc%252500def", false).is_err());
+    assert!(axle::config::compiled::validate_route_param("abc%25%32%35%32%65def", false).is_err());
+    assert!(axle::config::compiled::validate_route_param("abc%2525%2532%2565def", false).is_err());
+    assert!(axle::config::compiled::validate_route_param("abc%25252%2565def", false).is_err());
+    assert!(axle::config::compiled::validate_route_param("abc%2525%2532%2566def", false).is_err());
+    assert!(axle::config::compiled::validate_route_param("abc%2525%2530%2530def", false).is_err());
+    assert!(axle::config::compiled::validate_route_param("abc%2520def", false).is_ok());
+    assert!(axle::config::compiled::validate_route_param("abc%252520def", false).is_ok());
+}
+
+#[test]
+fn yaml_env_interpolation_mid_scalar_quote_and_sequence_block_scalar() {
+    let var_name = "AXLE_TEST_BLOCK_AND_MIDQUOTE_SECRET";
+    std::env::set_var(var_name, r#"val"with\quote'and_more"#);
+
+    let yaml = format!(
+        r#"
+server:
+  listen: 127.0.0.1:8080
+endpoints:
+  - path: |-
+      /api
+    # comment after sequence-item block scalar must NOT expand: ${{AXLE_UNSET_BOOM:?must_not_trigger}}
+    method: GET
+    auth:
+      api_key:
+        keys:
+          - "${{{var_name}}}"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        extra_headers:
+          X-MidQuote: rock 'n roll
+          X-MidCommaQuote: Hello, 'world
+          X-MidBracketQuote: foo['bar
+          X-MidDouble: say "hi
+          X-AfterQuotes: "${{{var_name}}}"
+"#
+    );
+    let cfg = axle::config::GatewayConfig::from_yaml_str(&yaml)
+        .expect("mid-scalar quotes and sequence-item block scalars must not desync lexer");
+    assert_eq!(cfg.endpoints[0].path, "/api");
+    let keys = &cfg.endpoints[0]
+        .auth
+        .as_ref()
+        .unwrap()
+        .api_key
+        .as_ref()
+        .unwrap()
+        .keys;
+    assert_eq!(keys[0], r#"val"with\quote'and_more"#);
+    assert_eq!(
+        cfg.endpoints[0].backends[0]
+            .extra_headers
+            .get("X-AfterQuotes")
+            .map(String::as_str),
+        Some(r#"val"with\quote'and_more"#)
+    );
+
+    // Explicit flow mapping key `{? "a}b": "${VAR}"}` must keep quoted key in DoubleQuote so
+    // `}` inside the key does not decrement flow_depth and `"` inside VAR is properly escaped.
+    let flow_explicit_yaml = format!(
+        r#"
+server:
+  listen: 127.0.0.1:8080
+endpoints:
+  - path: /api
+    method: GET
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        extra_headers: {{? "X-Flow-Key": "${{{var_name}}}"}}
+"#
+    );
+    let flow_cfg = axle::config::GatewayConfig::from_yaml_str(&flow_explicit_yaml)
+        .expect("explicit flow mapping key with quoted env value must parse cleanly");
+    assert_eq!(
+        flow_cfg.endpoints[0].backends[0]
+            .extra_headers
+            .get("X-Flow-Key")
+            .map(String::as_str),
+        Some(r#"val"with\quote'and_more"#)
+    );
+
+    std::env::remove_var(var_name);
+}
+
+#[test]
+fn k8s_translator_allows_ipv6_loopback_when_allow_loopback_enabled() {
+    use axle::k8s::translator::{translate_snapshot, KubeSnapshot};
+    use axle::k8s::types::{EndpointSlice, Ingress, ResourceKey, Service};
+    use axle::k8s::{KubeControllerConfig, KubeMode};
+
+    let mut snap = KubeSnapshot::default();
+    let svc: Service = serde_json::from_value(serde_json::json!({
+        "metadata": { "name": "v6-lo", "namespace": "tenant" },
+        "spec": {
+            "clusterIP": "None",
+            "ports": [{ "name": "http", "port": 8080, "protocol": "TCP" }]
+        }
+    }))
+    .unwrap();
+    snap.services.insert(ResourceKey::new("tenant", "v6-lo"), svc);
+
+    let es: EndpointSlice = serde_json::from_value(serde_json::json!({
+        "metadata": {
+            "name": "v6-lo-es",
+            "namespace": "tenant",
+            "labels": { "kubernetes.io/service-name": "v6-lo" }
+        },
+        "addressType": "IPv6",
+        "endpoints": [{
+            "addresses": ["::1"],
+            "conditions": { "ready": true }
+        }],
+        "ports": [{ "name": "http", "port": 8080, "protocol": "TCP" }]
+    }))
+    .unwrap();
+    snap.endpoint_slices
+        .insert(ResourceKey::new("tenant", "v6-lo-es"), es);
+
+    let ing: Ingress = serde_json::from_value(serde_json::json!({
+        "metadata": { "name": "v6-lo-ing", "namespace": "tenant" },
+        "spec": {
+            "ingressClassName": "axle",
+            "rules": [{
+                "host": "lo6.example.com",
+                "http": {
+                    "paths": [{
+                        "path": "/",
+                        "pathType": "Prefix",
+                        "backend": { "service": { "name": "v6-lo", "port": { "number": 8080 } } }
+                    }]
+                }
+            }]
+        }
+    }))
+    .unwrap();
+    snap.ingresses
+        .insert(ResourceKey::new("tenant", "v6-lo-ing"), ing);
+
+    let blocked = translate_snapshot(
+        &snap,
+        &KubeControllerConfig {
+            mode: KubeMode::Ingress,
+            allow_loopback_endpoints: false,
+            ..Default::default()
+        },
+    );
+    assert!(blocked.config.endpoints[0].backends.is_empty());
+
+    let allowed = translate_snapshot(
+        &snap,
+        &KubeControllerConfig {
+            mode: KubeMode::Ingress,
+            allow_loopback_endpoints: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(allowed.config.endpoints[0].backends.len(), 1);
+}
+
+#[test]
+fn pangolin_default_tls_options_precedence_hash_and_router_path_collision() {
+    use axle::pangolin::traefik_types::TraefikDynamicConfig;
+    use axle::pangolin::translator::{translate_pangolin_configs, TranslatorOptions};
+    use axle::tls::{
+        build_tls_acceptor_with_resolver_and_options, default_mtls_policy_hash_for_config,
+        listener_mtls_policy_hash_for_config, PerHostTlsConfig, SniCertResolver, TlsServerOptions,
+    };
+    use std::sync::Arc;
+
+    // 1. Default clientAuth on TlsServerOptions must NOT set standalone listener_mtls_policy_hash != 0,
+    //    and for valid CA bundles `default_mtls_policy_hash_for_config` must match `PerHostTlsConfig::default_policy_hash()`
+    //    so HTTP/3 connections succeed and still enforce 421 on live CA rotations.
+    let opts = TlsServerOptions {
+        min_tls13: true,
+        curve_preferences: Vec::new(),
+        default_client_auth: Some((vec!["not-a-valid-pem".into()], false)),
+    };
+    let acceptor =
+        build_tls_acceptor_with_resolver_and_options(Arc::new(SniCertResolver::empty()), None, &opts)
+            .expect("optional default_client_auth with invalid CA must not fail acceptor build");
+    assert_eq!(
+        listener_mtls_policy_hash_for_config(acceptor.config()),
+        0,
+        "Pangolin default_client_auth must leave standalone listener_mtls_policy_hash at 0"
+    );
+    assert_eq!(default_mtls_policy_hash_for_config(acceptor.config()), 0);
+
+    let ca = rcgen::generate_simple_self_signed(vec!["ca.local".into()]).unwrap();
+    let valid_opts = TlsServerOptions {
+        min_tls13: true,
+        curve_preferences: Vec::new(),
+        default_client_auth: Some((vec![ca.cert.pem()], true)),
+    };
+    let valid_acceptor = build_tls_acceptor_with_resolver_and_options(
+        Arc::new(SniCertResolver::empty()),
+        None,
+        &valid_opts,
+    )
+    .unwrap();
+    let per_host = PerHostTlsConfig::build_fail_closed_with_options(
+        Arc::new(SniCertResolver::empty()),
+        &[],
+        &valid_opts,
+    );
+    assert_eq!(listener_mtls_policy_hash_for_config(valid_acceptor.config()), 0);
+    assert_ne!(per_host.default_policy_hash(), 0);
+    assert_eq!(
+        default_mtls_policy_hash_for_config(valid_acceptor.config()),
+        per_host.default_policy_hash(),
+        "HTTP/3 default_mtls_policy_hash must match PerHostTlsConfig::default_policy_hash()"
+    );
+
+    // 2. `@http` VersionTLS12 must NOT downgrade `@file` VersionTLS13, and colliding router names
+    //    must produce unique synthetic paths.
+    let file_cfg: TraefikDynamicConfig = serde_json::from_value(serde_json::json!({
+        "tls": {
+            "options": {
+                "default": { "minVersion": "VersionTLS13" }
+            }
+        }
+    }))
+    .unwrap();
+    let http_cfg: TraefikDynamicConfig = serde_json::from_value(serde_json::json!({
+        "tls": {
+            "options": {
+                "default": { "minVersion": "VersionTLS12" }
+            }
+        },
+        "http": {
+            "services": {
+                "s1": { "loadBalancer": { "servers": [{ "url": "http://127.0.0.1:9001" }] } }
+            },
+            "routers": {
+                "": { "rule": "Host(`a.example.com`)", "service": "s1" },
+                "_e3b0c44298fc": { "rule": "Host(`b.example.com`)", "service": "s1" }
+            }
+        }
+    }))
+    .unwrap();
+    let tr_opts = TranslatorOptions {
+        server: axle::config::ServerConfig::default(),
+        http_entrypoint: "web".into(),
+        https_entrypoint: "websecure".into(),
+        web_middlewares: Vec::new(),
+        websecure_middlewares: Vec::new(),
+        api_base_url: "http://127.0.0.1:3001".into(),
+        insecure_skip_verify: false,
+        trust_ips: Vec::new(),
+        disable_default_cf_ips: false,
+        allow_raw_resources: false,
+    };
+    let tr = translate_pangolin_configs(&file_cfg, &http_cfg, &tr_opts);
+    assert!(
+        tr.default_tls_options.min_tls13,
+        "@http minVersion=VersionTLS12 must not downgrade @file minVersion=VersionTLS13"
+    );
+    assert_eq!(tr.gateway_config.endpoints.len(), 2);
+    assert_ne!(
+        tr.gateway_config.endpoints[0].path,
+        tr.gateway_config.endpoints[1].path
+    );
+    axle::config::validate::validate_config(&tr.gateway_config)
+        .expect("unique indexed synthetic_paths must pass validation");
+}
+
+#[test]
+fn http3_field_section_size_limit_rejects_above_192kib() {
+    let parse_cfg = |size: usize| {
+        let yaml = format!(
+            r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  http3_max_field_section_size: {size}
+endpoints:
+  - path: "/ok"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:9000"]
+"#
+        );
+        GatewayConfig::from_yaml_str(&yaml)
+    };
+
+    assert!(
+        parse_cfg(196_608).is_ok(),
+        "192 KiB (196_608) must be accepted"
+    );
+    assert!(
+        parse_cfg(196_609).is_err(),
+        "values above 192 KiB must be rejected to prevent HeaderMap Danger::Yellow growth panic"
+    );
+    assert!(
+        parse_cfg(524_288).is_err(),
+        "512 KiB must be rejected"
+    );
+}
+
+#[tokio::test]
+async fn fast_http1_recovers_when_multiple_hot_pooled_sockets_die() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = listener.local_addr().unwrap();
+    let close_first_two = Arc::new(Notify::new());
+    let both_served = Arc::new(tokio::sync::Barrier::new(3));
+    let conn_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let close_notify = Arc::clone(&close_first_two);
+    let barrier = Arc::clone(&both_served);
+    let counter = Arc::clone(&conn_counter);
+    let upstream_task = tokio::spawn(async move {
+        for _ in 0..3 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let idx = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let close_n = Arc::clone(&close_notify);
+            let bar = Arc::clone(&barrier);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\nc={idx:02}"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                if idx < 2 {
+                    // Wait until both concurrent requests finish so both hot sockets enter the pool,
+                    // then wait for signal to close them simultaneously.
+                    bar.wait().await;
+                    close_n.notified().await;
+                    drop(sock);
+                } else {
+                    // Third connection stays alive briefly for clean completion.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            });
+        }
+    });
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+endpoints:
+  - path: "/hot-pool"
+    method: "GET"
+    backends:
+      - hosts: ["http://{up_addr}"]
+"#
+    );
+    let (base, shutdown) = start_gateway(&yaml).await;
+    let addr = base.trim_start_matches("http://").to_string();
+
+    // Issue 2 concurrent requests so 2 distinct upstream sockets are created and returned to the pool.
+    let addr1 = addr.clone();
+    let c1 = tokio::spawn(async move {
+        let mut s = tokio::net::TcpStream::connect(&addr1).await.unwrap();
+        s.write_all(b"GET /hot-pool HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).await.unwrap();
+        String::from_utf8_lossy(&out).into_owned()
+    });
+    let addr2 = addr.clone();
+    let c2 = tokio::spawn(async move {
+        let mut s = tokio::net::TcpStream::connect(&addr2).await.unwrap();
+        s.write_all(b"GET /hot-pool HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).await.unwrap();
+        String::from_utf8_lossy(&out).into_owned()
+    });
+
+    both_served.wait().await;
+    let r1 = c1.await.unwrap();
+    let r2 = c2.await.unwrap();
+    assert!(r1.starts_with("HTTP/1.1 200"), "req1 failed: {r1}");
+    assert!(r2.starts_with("HTTP/1.1 200"), "req2 failed: {r2}");
+
+    // Kill BOTH hot pooled sockets immediately (< 20ms idle!).
+    close_first_two.notify_waiters();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    // 3rd request must transparently bypass dead pool sockets on retry and return 200 OK (not 502).
+    let mut s3 = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    s3.write_all(b"GET /hot-pool HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut out3 = Vec::new();
+    s3.read_to_end(&mut out3).await.unwrap();
+    let r3 = String::from_utf8_lossy(&out3);
+    assert!(
+        r3.starts_with("HTTP/1.1 200"),
+        "expected transparent retry to fresh upstream socket when 2 hot pooled sockets died, got: {r3}"
+    );
+    let _ = shutdown.send(());
+    let _ = upstream_task.await;
+}
+
+#[test]
+fn compression_falls_back_uncompressed_when_headermap_full() {
+    let comp = CompiledCompression::compile(&CompressionConfig {
+        enabled: true,
+        min_bytes: 16,
+        gzip: true,
+        brotli: false,
+    });
+
+    let mut req_headers = HeaderMap::new();
+    req_headers.insert(http::header::ACCEPT_ENCODING, "gzip".parse().unwrap());
+
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(CONTENT_TYPE, "text/plain".parse().unwrap());
+    // Fill resp_headers until `try_insert` reports `MaxSizeReached` (no Content-Length to remove).
+    let mut idx = 0usize;
+    loop {
+        let name = http::header::HeaderName::from_bytes(format!("x-fill-{idx}").as_bytes()).unwrap();
+        if resp_headers
+            .try_insert(name, http::HeaderValue::from_static("1"))
+            .is_err()
+        {
+            break;
+        }
+        idx += 1;
+    }
+
+    let original = Bytes::from("compressible plain text payload ".repeat(32));
+    let out = comp.compress_body(&req_headers, &mut resp_headers, original.clone());
+    assert_eq!(
+        out, original,
+        "when HeaderMap is full and Content-Encoding cannot be inserted, body must stay uncompressed"
+    );
+    assert!(
+        !resp_headers.contains_key(http::header::CONTENT_ENCODING),
+        "Content-Encoding must not be set on fallback"
+    );
 }

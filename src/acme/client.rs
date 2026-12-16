@@ -87,6 +87,77 @@ pub struct AcmeClient {
     cached_nonce: Mutex<Option<String>>,
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim_start_matches('[').trim_end_matches(']');
+    h.eq_ignore_ascii_case("localhost")
+        || h.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Validate that an ACME directory URL uses `https://` (or `http://` only for local loopback tests),
+/// rejects embedded userinfo, and returns a canonical `(scheme, canonical_host:effective_port)` origin.
+fn validate_acme_directory_url(url: &str) -> Result<(String, String), String> {
+    let uri: http::Uri = url
+        .parse()
+        .map_err(|e| format!("invalid ACME URL '{url}': {e}"))?;
+    let scheme = uri
+        .scheme_str()
+        .ok_or_else(|| format!("ACME URL '{url}' is missing scheme"))?
+        .to_ascii_lowercase();
+    let authority = uri
+        .authority()
+        .ok_or_else(|| format!("ACME URL '{url}' is missing authority"))?;
+    if authority.as_str().contains('@') {
+        return Err("ACME URL must not contain embedded userinfo".to_string());
+    }
+    let raw_host = authority.host();
+    if scheme != "https" && !(scheme == "http" && is_loopback_host(raw_host)) {
+        return Err(format!(
+            "ACME URL '{url}' must use https:// (plaintext http:// is only allowed for loopback)"
+        ));
+    }
+    let effective_port = authority
+        .port_u16()
+        .unwrap_or(if scheme == "https" { 443 } else { 80 });
+    let trimmed_ip = raw_host.trim_start_matches('[').trim_end_matches(']');
+    let canon_host = if let Ok(v6) = trimmed_ip.parse::<std::net::Ipv6Addr>() {
+        format!("[{v6}]")
+    } else if let Ok(v4) = trimmed_ip.parse::<std::net::Ipv4Addr>() {
+        v4.to_string()
+    } else {
+        raw_host.trim_end_matches('.').to_ascii_lowercase()
+    };
+    Ok((scheme, format!("{canon_host}:{effective_port}")))
+}
+
+/// Validate every server-supplied ACME URL against the configured directory origin to prevent
+/// SSRF and plaintext downgrade attacks from malicious/compromised ACME responses.
+fn validate_acme_endpoint_url(
+    url: &str,
+    expected_scheme: &str,
+    expected_authority: &str,
+) -> Result<(), String> {
+    let (scheme, authority) = validate_acme_directory_url(url)?;
+    if scheme != expected_scheme || authority != expected_authority {
+        return Err(format!(
+            "ACME server returned URL '{url}' outside configured directory origin '{expected_scheme}://{expected_authority}'"
+        ));
+    }
+    Ok(())
+}
+
+struct ChallengeCleanupGuard<'a> {
+    store: &'a AcmeChallengeStore,
+    domain: String,
+    token: String,
+}
+
+impl Drop for ChallengeCleanupGuard<'_> {
+    fn drop(&mut self) {
+        self.store.remove_for_domain(&self.domain, &self.token);
+    }
+}
+
 impl AcmeClient {
     /// Initialize an ACME v2 client, fetch the directory, and register or reuse the account `kid`.
     pub async fn init(
@@ -96,6 +167,7 @@ impl AcmeClient {
         account_key: P256Key,
         existing_kid: Option<String>,
     ) -> Result<Self, String> {
+        let (expected_scheme, expected_authority) = validate_acme_directory_url(directory_url)?;
         let dir_resp = raw_get(&http, directory_url).await?;
         if !dir_resp.status.is_success() {
             return Err(format!(
@@ -105,6 +177,9 @@ impl AcmeClient {
         }
         let directory: AcmeDirectory = serde_json::from_slice(&dir_resp.body)
             .map_err(|e| format!("failed to parse ACME directory JSON: {e}"))?;
+        validate_acme_endpoint_url(&directory.new_nonce, &expected_scheme, &expected_authority)?;
+        validate_acme_endpoint_url(&directory.new_account, &expected_scheme, &expected_authority)?;
+        validate_acme_endpoint_url(&directory.new_order, &expected_scheme, &expected_authority)?;
 
         let mut client = Self {
             http,
@@ -140,6 +215,7 @@ impl AcmeClient {
                 .and_then(|v| v.to_str().ok())
                 .map(String::from)
                 .ok_or_else(|| "ACME newAccount response missing Location header".to_string())?;
+            validate_acme_endpoint_url(&kid, &expected_scheme, &expected_authority)?;
             client.account_kid = kid;
             info!(
                 directory = %client.directory_url,
@@ -217,11 +293,29 @@ impl AcmeClient {
                 continue;
             }
 
+            let authz_domain = authz
+                .identifier
+                .value
+                .trim()
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            let matches_requested = !authz_domain.is_empty()
+                && domains.iter().any(|d| {
+                    let norm = d.trim().trim_end_matches('.').to_ascii_lowercase();
+                    let bare = norm.strip_prefix("*.").unwrap_or(&norm);
+                    bare == authz_domain
+                });
+            if !matches_requested {
+                return Err(format!(
+                    "ACME server returned authorization identifier '{}' not in requested domains",
+                    authz.identifier.value
+                ));
+            }
+
             let is_wildcard = authz.wildcard
                 || domains.iter().any(|d| {
-                    d.starts_with("*.")
-                        && d.trim_start_matches("*.")
-                            .eq_ignore_ascii_case(&authz.identifier.value)
+                    let norm = d.trim().trim_end_matches('.').to_ascii_lowercase();
+                    norm.strip_prefix("*.") == Some(authz_domain.as_str())
                 });
 
             // Prefer DNS-01 whenever the authorization is a wildcard OR a DNS-01 provider
@@ -245,6 +339,12 @@ impl AcmeClient {
                             authz.identifier.value
                         )
                     })?;
+                if !crate::acme::challenge::is_valid_acme_token(&chal.token) {
+                    return Err(format!(
+                        "ACME server returned invalid dns-01 challenge token for '{}'",
+                        authz.identifier.value
+                    ));
+                }
                 let key_auth = format!("{}.{thumbprint}", chal.token);
                 let txt_value = BASE64_URL.encode(Sha256::digest(key_auth.as_bytes()));
                 let handle = dns
@@ -266,11 +366,24 @@ impl AcmeClient {
                             authz.identifier.value
                         )
                     })?;
+                if !crate::acme::challenge::is_valid_acme_token(&chal.token) {
+                    return Err(format!(
+                        "ACME server returned invalid http-01 challenge token for '{}'",
+                        authz.identifier.value
+                    ));
+                }
                 let key_auth = format!("{}.{thumbprint}", chal.token);
-                challenge_store.insert(chal.token.clone(), key_auth);
-                let res = self.trigger_and_poll_authz(&chal.url, authz_url).await;
-                challenge_store.remove(&chal.token);
-                res?;
+                challenge_store.insert_for_domain(
+                    &authz.identifier.value,
+                    chal.token.clone(),
+                    key_auth,
+                );
+                let _cleanup_guard = ChallengeCleanupGuard {
+                    store: challenge_store,
+                    domain: authz.identifier.value.clone(),
+                    token: chal.token.clone(),
+                };
+                self.trigger_and_poll_authz(&chal.url, authz_url).await?;
             }
         }
 
@@ -417,6 +530,9 @@ impl AcmeClient {
         payload: Option<&serde_json::Value>,
         use_jwk: bool,
     ) -> Result<AcmeHttpResp, String> {
+        let (expected_scheme, expected_authority) =
+            validate_acme_directory_url(&self.directory_url)?;
+        validate_acme_endpoint_url(url, &expected_scheme, &expected_authority)?;
         for attempt in 0..2 {
             let nonce = self.take_or_fetch_nonce().await?;
             let protected_json = if use_jwk {
