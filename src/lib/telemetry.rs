@@ -146,10 +146,9 @@ impl HttpClient for HyperOtlpClient {
 
                 let (resp_parts, mut resp_body) = resp.into_parts();
                 let mut buf = Vec::new();
-                while let Some(frame_res) =
-                    tokio::time::timeout_at(deadline, resp_body.frame())
-                        .await
-                        .map_err(|_| -> HttpError { "OTLP HTTP response read timed out".into() })?
+                while let Some(frame_res) = tokio::time::timeout_at(deadline, resp_body.frame())
+                    .await
+                    .map_err(|_| -> HttpError { "OTLP HTTP response read timed out".into() })?
                 {
                     let frame = frame_res.map_err(|e| -> HttpError { Box::new(e) })?;
                     if let Ok(data) = frame.into_data() {
@@ -236,9 +235,12 @@ pub fn build_tracer_provider(
                 builder = builder.with_endpoint(ep.clone());
             }
             if !cfg.headers.is_empty() {
-                let mut hdr_map = HeaderMap::try_with_capacity(cfg.headers.len()).map_err(|_| {
-                    ConfigError::Compile("tracing.headers exceeds HeaderMap capacity limit".into())
-                })?;
+                let mut hdr_map =
+                    HeaderMap::try_with_capacity(cfg.headers.len()).map_err(|_| {
+                        ConfigError::Compile(
+                            "tracing.headers exceeds HeaderMap capacity limit".into(),
+                        )
+                    })?;
                 for (k, v) in &cfg.headers {
                     let name = HeaderName::from_bytes(k.as_bytes()).map_err(|e| {
                         ConfigError::Compile(format!("invalid tracing.headers key '{k}': {e}"))

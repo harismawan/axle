@@ -1454,7 +1454,10 @@ async fn handle_request_parts(
                         let resp = Response::builder()
                             .status(StatusCode::OK)
                             .header(CONTENT_TYPE, HeaderValue::from_static("text/plain"))
-                            .header("x-content-type-options", HeaderValue::from_static("nosniff"))
+                            .header(
+                                "x-content-type-options",
+                                HeaderValue::from_static("nosniff"),
+                            )
                             .header(CONTENT_LENGTH, HeaderValue::from(content_len))
                             .body(full_body(body))
                             .unwrap();
@@ -3954,7 +3957,10 @@ fn spawn_swr_background_refresh(
         let refresh_fut = tokio::time::timeout_at(outer_deadline, async {
             match endpoint.output_encoding {
                 OutputEncoding::NoOp => {
-                    let upstream_client = endpoint.backends.first()?.select_client(&client, &h2_client);
+                    let upstream_client = endpoint
+                        .backends
+                        .first()?
+                        .select_client(&client, &h2_client);
                     let res = execute_passthrough(
                         upstream_client,
                         Some(&fast_pool),

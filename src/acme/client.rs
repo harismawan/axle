@@ -178,7 +178,11 @@ impl AcmeClient {
         let directory: AcmeDirectory = serde_json::from_slice(&dir_resp.body)
             .map_err(|e| format!("failed to parse ACME directory JSON: {e}"))?;
         validate_acme_endpoint_url(&directory.new_nonce, &expected_scheme, &expected_authority)?;
-        validate_acme_endpoint_url(&directory.new_account, &expected_scheme, &expected_authority)?;
+        validate_acme_endpoint_url(
+            &directory.new_account,
+            &expected_scheme,
+            &expected_authority,
+        )?;
         validate_acme_endpoint_url(&directory.new_order, &expected_scheme, &expected_authority)?;
 
         let mut client = Self {

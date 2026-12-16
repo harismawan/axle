@@ -121,18 +121,23 @@ jobs:
             echo "ERROR: mock release server did not become ready"
             exit 1
           fi
+          # 0. Verify cleartext http:// AXLE_BASE_URL is refused by default
+          if AXLE_BASE_URL="http://127.0.0.1:${PORT}" ./install.sh --dir "$TMP_TEST/bin-curl" 2>&1; then
+            echo "ERROR: install.sh accepted cleartext http:// without AXLE_ALLOW_INSECURE_HTTP=1"
+            exit 1
+          fi
           # 1. Test curl path (full flavor, latest)
-          AXLE_BASE_URL="http://127.0.0.1:${PORT}" ./install.sh --dir "$TMP_TEST/bin-curl"
+          AXLE_ALLOW_INSECURE_HTTP=1 AXLE_BASE_URL="http://127.0.0.1:${PORT}" ./install.sh --dir "$TMP_TEST/bin-curl"
           "$TMP_TEST/bin-curl/axle" --version
           "$TMP_TEST/bin-curl/axle" help kube >/dev/null
           # 2. Test standalone opt-out path (--no-k8s and AXLE_NO_K8S=1)
-          AXLE_BASE_URL="http://127.0.0.1:${PORT}" ./install.sh --no-k8s --dir "$TMP_TEST/bin-standalone"
+          AXLE_ALLOW_INSECURE_HTTP=1 AXLE_BASE_URL="http://127.0.0.1:${PORT}" ./install.sh --no-k8s --dir "$TMP_TEST/bin-standalone"
           "$TMP_TEST/bin-standalone/axle" --version
           if "$TMP_TEST/bin-standalone/axle" help kube >/dev/null 2>&1; then
             echo "ERROR: standalone binary unexpectedly exposed 'kube' subcommand"
             exit 1
           fi
-          AXLE_NO_K8S=1 AXLE_BASE_URL="http://127.0.0.1:${PORT}" ./install.sh --version v0.1.0 --dir "$TMP_TEST/bin-standalone"
+          AXLE_ALLOW_INSECURE_HTTP=1 AXLE_NO_K8S=1 AXLE_BASE_URL="http://127.0.0.1:${PORT}" ./install.sh --version v0.1.0 --dir "$TMP_TEST/bin-standalone"
           # 3. Test wget fallback path (hide curl from PATH)
           NO_CURL_BIN="$TMP_TEST/no-curl-bin"
           mkdir -p "$NO_CURL_BIN"
@@ -140,11 +145,11 @@ jobs:
             tool_path="$(command -v "$tool")"
             ln -s "$tool_path" "$NO_CURL_BIN/$tool"
           done
-          PATH="$NO_CURL_BIN" AXLE_BASE_URL="http://127.0.0.1:${PORT}" ./install.sh --dir "$TMP_TEST/bin-wget"
+          PATH="$NO_CURL_BIN" AXLE_ALLOW_INSECURE_HTTP=1 AXLE_BASE_URL="http://127.0.0.1:${PORT}" ./install.sh --dir "$TMP_TEST/bin-wget"
           "$TMP_TEST/bin-wget/axle" --version
           # 4. Verify corrupted checksum is rejected
           echo "0000000000000000000000000000000000000000000000000000000000000000  $ARCHIVE" > "$TMP_TEST/srv/releases/download/v0.1.0/checksums.txt"
-          if AXLE_BASE_URL="http://127.0.0.1:${PORT}" ./install.sh --version v0.1.0 --dir "$TMP_TEST/bin-curl" 2>&1; then
+          if AXLE_ALLOW_INSECURE_HTTP=1 AXLE_BASE_URL="http://127.0.0.1:${PORT}" ./install.sh --version v0.1.0 --dir "$TMP_TEST/bin-curl" 2>&1; then
             echo "ERROR: install.sh accepted a corrupted checksum"
             exit 1
           fi

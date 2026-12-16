@@ -684,10 +684,7 @@ pub struct TracingConfig {
 impl std::fmt::Debug for TracingConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let redacted_headers: Vec<&str> = self.headers.keys().map(String::as_str).collect();
-        let redacted_endpoint = self
-            .otlp_endpoint
-            .as_deref()
-            .map(redact_url_userinfo);
+        let redacted_endpoint = self.otlp_endpoint.as_deref().map(redact_url_userinfo);
         f.debug_struct("TracingConfig")
             .field("enabled", &self.enabled)
             .field("otlp_endpoint", &redacted_endpoint)
@@ -2487,9 +2484,7 @@ fn interpolate_yaml_env(input: &str) -> Result<String, ConfigError> {
             }
             LexState::Plain => {
                 // YAML comment starts at `#` when at start-of-line or preceded by whitespace.
-                if b == b'#'
-                    && (i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'\n' | b'\r'))
-                {
+                if b == b'#' && (i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'\n' | b'\r')) {
                     out.push('#');
                     i += 1;
                     state = LexState::Comment;

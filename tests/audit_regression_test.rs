@@ -1266,7 +1266,14 @@ endpoints:
     std::env::remove_var(key);
 
     assert_eq!(
-        cfg.auth.as_ref().unwrap().jwt.as_ref().unwrap().secret.as_deref(),
+        cfg.auth
+            .as_ref()
+            .unwrap()
+            .jwt
+            .as_ref()
+            .unwrap()
+            .secret
+            .as_deref(),
         Some(secret_val),
         "secret containing quotes, backslashes, and newlines must survive YAML parsing intact"
     );
@@ -1342,7 +1349,8 @@ fn k8s_translator_blocks_imds_and_loopback_ssrf_by_default() {
         }
     }))
     .unwrap();
-    snap.services.insert(ResourceKey::new("tenant", "imds-svc"), svc);
+    snap.services
+        .insert(ResourceKey::new("tenant", "imds-svc"), svc);
 
     let es: EndpointSlice = serde_json::from_value(serde_json::json!({
         "metadata": {
@@ -1378,7 +1386,8 @@ fn k8s_translator_blocks_imds_and_loopback_ssrf_by_default() {
         }
     }))
     .unwrap();
-    snap.ingresses.insert(ResourceKey::new("tenant", "imds-ing"), ing);
+    snap.ingresses
+        .insert(ResourceKey::new("tenant", "imds-ing"), ing);
 
     let ctrl = KubeControllerConfig {
         mode: KubeMode::Ingress,
@@ -1426,15 +1435,28 @@ endpoints:
     let cfg = axle::config::GatewayConfig::from_yaml_str(&yaml)
         .expect("apostrophe, nested brace defaults, and unclosed ${{ should parse cleanly");
     assert_eq!(cfg.endpoints[0].path, "/v1/{tenant}/users/{id}");
-    let keys = &cfg.endpoints[0].auth.as_ref().unwrap().api_key.as_ref().unwrap().keys;
+    let keys = &cfg.endpoints[0]
+        .auth
+        .as_ref()
+        .unwrap()
+        .api_key
+        .as_ref()
+        .unwrap()
+        .keys;
     assert_eq!(keys[0], r#"pa'ss"word\1"#);
     assert_eq!(keys[1], r#"a"b"#);
     assert_eq!(
-        cfg.endpoints[0].backends[0].extra_headers.get("X-Note").map(String::as_str),
+        cfg.endpoints[0].backends[0]
+            .extra_headers
+            .get("X-Note")
+            .map(String::as_str),
         Some("https://example.com/:?x")
     );
     assert_eq!(
-        cfg.endpoints[0].backends[0].extra_headers.get("X-Unclosed").map(String::as_str),
+        cfg.endpoints[0].backends[0]
+            .extra_headers
+            .get("X-Unclosed")
+            .map(String::as_str),
         Some("${not_closed")
     );
 
@@ -1462,6 +1484,7 @@ endpoints:
     std::env::remove_var(flow_var);
 }
 
+#[cfg(feature = "k8s")]
 #[test]
 fn k8s_translator_blocks_aws_ipv6_imds_alibaba_nat64_and_zero_net() {
     use axle::k8s::translator::{translate_snapshot, KubeSnapshot};
@@ -1477,7 +1500,8 @@ fn k8s_translator_blocks_aws_ipv6_imds_alibaba_nat64_and_zero_net() {
         }
     }))
     .unwrap();
-    snap.services.insert(ResourceKey::new("tenant", "imds-v6"), svc);
+    snap.services
+        .insert(ResourceKey::new("tenant", "imds-v6"), svc);
 
     let es: EndpointSlice = serde_json::from_value(serde_json::json!({
         "metadata": {
@@ -1536,6 +1560,7 @@ fn k8s_translator_blocks_aws_ipv6_imds_alibaba_nat64_and_zero_net() {
     assert_eq!(out.config.endpoints[0].static_status, Some(503));
 }
 
+#[cfg(feature = "pangolin")]
 #[test]
 fn pangolin_rule_flat_chain_caps_nodes_and_regex_rejects_invalid_braces() {
     use axle::pangolin::regex::SimpleRegex;
@@ -1564,6 +1589,7 @@ fn pangolin_rule_flat_chain_caps_nodes_and_regex_rejects_invalid_braces() {
     assert!(SimpleRegex::new("a{5,2}").is_err());
 }
 
+#[cfg(feature = "pangolin")]
 #[test]
 fn pangolin_remote_cafiles_and_unknown_mw_fail_closed_without_poison_pill() {
     use axle::pangolin::traefik_types::TraefikDynamicConfig;
@@ -1639,11 +1665,7 @@ fn pangolin_remote_cafiles_and_unknown_mw_fail_closed_without_poison_pill() {
         disable_default_cf_ips: false,
         allow_raw_resources: false,
     };
-    let translated = translate_pangolin_configs(
-        &TraefikDynamicConfig::default(),
-        &http_cfg,
-        &opts,
-    );
+    let translated = translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &opts);
 
     // 1. Remote `@http` `/dev/zero` caFiles must be rejected (empty CA list, require=true -> RejectAll).
     let devzero_entry = translated
@@ -1651,8 +1673,14 @@ fn pangolin_remote_cafiles_and_unknown_mw_fail_closed_without_poison_pill() {
         .iter()
         .find(|(h, _, _)| h == "poison.example.com")
         .expect("poison.example.com should have fail-closed mTLS entry");
-    assert!(devzero_entry.1.is_empty(), "local path from @http must not be forwarded");
-    assert!(devzero_entry.2, "invalid remote mTLS must fail closed (require=true)");
+    assert!(
+        devzero_entry.1.is_empty(),
+        "local path from @http must not be forwarded"
+    );
+    assert!(
+        devzero_entry.2,
+        "invalid remote mTLS must fail closed (require=true)"
+    );
 
     // 2. Unresolved router middleware and co-located unknown plugin must fail closed with 500.
     let ep_missing = translated
@@ -1825,6 +1853,7 @@ endpoints:
     std::env::remove_var(var_name);
 }
 
+#[cfg(feature = "k8s")]
 #[test]
 fn k8s_translator_allows_ipv6_loopback_when_allow_loopback_enabled() {
     use axle::k8s::translator::{translate_snapshot, KubeSnapshot};
@@ -1840,7 +1869,8 @@ fn k8s_translator_allows_ipv6_loopback_when_allow_loopback_enabled() {
         }
     }))
     .unwrap();
-    snap.services.insert(ResourceKey::new("tenant", "v6-lo"), svc);
+    snap.services
+        .insert(ResourceKey::new("tenant", "v6-lo"), svc);
 
     let es: EndpointSlice = serde_json::from_value(serde_json::json!({
         "metadata": {
@@ -1900,6 +1930,7 @@ fn k8s_translator_allows_ipv6_loopback_when_allow_loopback_enabled() {
     assert_eq!(allowed.config.endpoints[0].backends.len(), 1);
 }
 
+#[cfg(feature = "pangolin")]
 #[test]
 fn pangolin_default_tls_options_precedence_hash_and_router_path_collision() {
     use axle::pangolin::traefik_types::TraefikDynamicConfig;
@@ -1918,9 +1949,12 @@ fn pangolin_default_tls_options_precedence_hash_and_router_path_collision() {
         curve_preferences: Vec::new(),
         default_client_auth: Some((vec!["not-a-valid-pem".into()], false)),
     };
-    let acceptor =
-        build_tls_acceptor_with_resolver_and_options(Arc::new(SniCertResolver::empty()), None, &opts)
-            .expect("optional default_client_auth with invalid CA must not fail acceptor build");
+    let acceptor = build_tls_acceptor_with_resolver_and_options(
+        Arc::new(SniCertResolver::empty()),
+        None,
+        &opts,
+    )
+    .expect("optional default_client_auth with invalid CA must not fail acceptor build");
     assert_eq!(
         listener_mtls_policy_hash_for_config(acceptor.config()),
         0,
@@ -1945,7 +1979,10 @@ fn pangolin_default_tls_options_precedence_hash_and_router_path_collision() {
         &[],
         &valid_opts,
     );
-    assert_eq!(listener_mtls_policy_hash_for_config(valid_acceptor.config()), 0);
+    assert_eq!(
+        listener_mtls_policy_hash_for_config(valid_acceptor.config()),
+        0
+    );
     assert_ne!(per_host.default_policy_hash(), 0);
     assert_eq!(
         default_mtls_policy_hash_for_config(valid_acceptor.config()),
@@ -2033,10 +2070,7 @@ endpoints:
         parse_cfg(196_609).is_err(),
         "values above 192 KiB must be rejected to prevent HeaderMap Danger::Yellow growth panic"
     );
-    assert!(
-        parse_cfg(524_288).is_err(),
-        "512 KiB must be rejected"
-    );
+    assert!(parse_cfg(524_288).is_err(), "512 KiB must be rejected");
 }
 
 #[tokio::test]
@@ -2161,7 +2195,8 @@ fn compression_falls_back_uncompressed_when_headermap_full() {
     // Fill resp_headers until `try_insert` reports `MaxSizeReached` (no Content-Length to remove).
     let mut idx = 0usize;
     loop {
-        let name = http::header::HeaderName::from_bytes(format!("x-fill-{idx}").as_bytes()).unwrap();
+        let name =
+            http::header::HeaderName::from_bytes(format!("x-fill-{idx}").as_bytes()).unwrap();
         if resp_headers
             .try_insert(name, http::HeaderValue::from_static("1"))
             .is_err()

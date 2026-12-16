@@ -1296,8 +1296,10 @@ pub fn translate_pangolin_configs_with_cache(
                 if !seen_synthetic_paths.insert(synthetic_path.clone()) {
                     let mut disambig = endpoints.len();
                     loop {
-                        let cand =
-                            format!("/__pangolin/{safe_router}~{disambig}@{}{proto_suffix}", scope.tag());
+                        let cand = format!(
+                            "/__pangolin/{safe_router}~{disambig}@{}{proto_suffix}",
+                            scope.tag()
+                        );
                         if seen_synthetic_paths.insert(cand.clone()) {
                             synthetic_path = cand;
                             break;
@@ -1405,9 +1407,9 @@ pub fn translate_pangolin_configs_with_cache(
 
 fn sanitize_synthetic_path_segment(raw: &str) -> String {
     let is_safe = !raw.is_empty()
-        && raw.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b':')
-        })
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b':'))
         && !raw.contains("..");
     if is_safe {
         return raw.to_string();
@@ -1941,9 +1943,7 @@ fn build_backend_for_service(
         (true, None)
     };
 
-    let any_https = plain_host_urls
-        .iter()
-        .any(|u| u.starts_with("https://"));
+    let any_https = plain_host_urls.iter().any(|u| u.starts_with("https://"));
     let tls_cfg = if any_https {
         let transport = lb
             .servers_transport

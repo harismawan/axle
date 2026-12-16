@@ -748,7 +748,15 @@ impl SimpleRegex {
 
             if !anchored_start
                 && ci < chars.len()
-                && add_pc(&self.prog, 0, ci + 1, gen, &mut next, &mut seen, &mut eps_stack)
+                && add_pc(
+                    &self.prog,
+                    0,
+                    ci + 1,
+                    gen,
+                    &mut next,
+                    &mut seen,
+                    &mut eps_stack,
+                )
             {
                 return true;
             }
@@ -791,49 +799,50 @@ impl SimpleRegex {
         let mut best_match: Option<[Option<usize>; MAX_CAPTURES * 2]> = None;
 
         let mut eps_stack: Vec<(usize, [Option<usize>; MAX_CAPTURES * 2])> = Vec::with_capacity(32);
-        let add_thread = |prog: &[Inst],
-                          start_pc: usize,
-                          start_slots: [Option<usize>; MAX_CAPTURES * 2],
-                          ci: usize,
-                          gen: u32,
-                          list: &mut Vec<PikeThread>,
-                          seen: &mut [u32],
-                          eps_stack: &mut Vec<(usize, [Option<usize>; MAX_CAPTURES * 2])>| {
-            let byte_pos = chars.get(ci).map(|&(b, _)| b).unwrap_or(byte_len);
-            eps_stack.clear();
-            eps_stack.push((start_pc, start_slots));
-            while let Some((pc, mut slots)) = eps_stack.pop() {
-                if seen[pc] == gen {
-                    continue;
-                }
-                seen[pc] = gen;
-                match &prog[pc] {
-                    Inst::Jump(target) => eps_stack.push((*target, slots)),
-                    Inst::Split(a, b) => {
-                        // Push `b` first so `a` (higher priority) is popped and processed first.
-                        eps_stack.push((*b, slots));
-                        eps_stack.push((*a, slots));
+        let add_thread =
+            |prog: &[Inst],
+             start_pc: usize,
+             start_slots: [Option<usize>; MAX_CAPTURES * 2],
+             ci: usize,
+             gen: u32,
+             list: &mut Vec<PikeThread>,
+             seen: &mut [u32],
+             eps_stack: &mut Vec<(usize, [Option<usize>; MAX_CAPTURES * 2])>| {
+                let byte_pos = chars.get(ci).map(|&(b, _)| b).unwrap_or(byte_len);
+                eps_stack.clear();
+                eps_stack.push((start_pc, start_slots));
+                while let Some((pc, mut slots)) = eps_stack.pop() {
+                    if seen[pc] == gen {
+                        continue;
                     }
-                    Inst::Save(slot) => {
-                        slots[*slot] = Some(byte_pos);
-                        eps_stack.push((pc + 1, slots));
-                    }
-                    Inst::StartAnchor => {
-                        if ci == 0 {
+                    seen[pc] = gen;
+                    match &prog[pc] {
+                        Inst::Jump(target) => eps_stack.push((*target, slots)),
+                        Inst::Split(a, b) => {
+                            // Push `b` first so `a` (higher priority) is popped and processed first.
+                            eps_stack.push((*b, slots));
+                            eps_stack.push((*a, slots));
+                        }
+                        Inst::Save(slot) => {
+                            slots[*slot] = Some(byte_pos);
                             eps_stack.push((pc + 1, slots));
                         }
-                    }
-                    Inst::EndAnchor => {
-                        if ci == chars.len() {
-                            eps_stack.push((pc + 1, slots));
+                        Inst::StartAnchor => {
+                            if ci == 0 {
+                                eps_stack.push((pc + 1, slots));
+                            }
+                        }
+                        Inst::EndAnchor => {
+                            if ci == chars.len() {
+                                eps_stack.push((pc + 1, slots));
+                            }
+                        }
+                        Inst::Match | Inst::Char { .. } | Inst::Any | Inst::Class { .. } => {
+                            list.push(PikeThread { pc, slots });
                         }
                     }
-                    Inst::Match | Inst::Char { .. } | Inst::Any | Inst::Class { .. } => {
-                        list.push(PikeThread { pc, slots });
-                    }
                 }
-            }
-        };
+            };
 
         gen = gen.wrapping_add(1);
         add_thread(
@@ -985,10 +994,7 @@ impl SimpleRegex {
         replacement: &str,
     ) -> Option<String> {
         let chars: Vec<(usize, char)> = haystack.char_indices().collect();
-        let max_out_bytes = source
-            .len()
-            .saturating_mul(4)
-            .max(MAX_REPLACE_OUTPUT_FLOOR);
+        let max_out_bytes = source.len().saturating_mul(4).max(MAX_REPLACE_OUTPUT_FLOOR);
 
         let mut out = String::new();
         let mut last_byte_end = 0usize;
@@ -1074,7 +1080,8 @@ impl SimpleRegex {
             .len()
             .saturating_mul(4)
             .max(MAX_REPLACE_OUTPUT_FLOOR);
-        let mut out = String::with_capacity((haystack.len() + replacement.len()).min(max_out_bytes));
+        let mut out =
+            String::with_capacity((haystack.len() + replacement.len()).min(max_out_bytes));
         out.push_str(&haystack[..m_start]);
         if !expand_replacement_bounded(haystack, replacement, &caps, &mut out, max_out_bytes) {
             return None;

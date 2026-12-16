@@ -347,8 +347,12 @@ pub async fn run_udp_proxy_listener(
     };
     let local_addr = front_sock.local_addr()?;
     info!(listen = %local_addr, "L4 UDP proxy listener started");
-    let (resolved_cache, resolver_task) =
-        spawn_udp_dns_resolver(Arc::clone(&targets), Arc::clone(&target_gen), shutdown.clone()).await;
+    let (resolved_cache, resolver_task) = spawn_udp_dns_resolver(
+        Arc::clone(&targets),
+        Arc::clone(&target_gen),
+        shutdown.clone(),
+    )
+    .await;
     let res = serve_udp_proxy_listener(
         front_sock,
         targets,
@@ -392,8 +396,7 @@ async fn forward_udp_packet(
                     Some(Arc::clone(s))
                 } else {
                     let snap = targets.load();
-                    let server_still_active =
-                        snap.servers.iter().any(|srv| srv == &s.target_addr);
+                    let server_still_active = snap.servers.iter().any(|srv| srv == &s.target_addr);
                     // Also re-validate connected IP against latest DNS cache when `target_gen` bumped.
                     let ip_still_valid = if server_still_active {
                         if s.target_addr.parse::<SocketAddr>().is_ok() {

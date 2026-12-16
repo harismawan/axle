@@ -1018,10 +1018,12 @@ impl RateLimiter {
     pub(crate) fn admit_exact_ip(&self, client_ip: IpAddr) -> bool {
         match &self.inner {
             RateLimiterInner::Global(_) => true,
-            RateLimiterInner::PerIp(table) => table.admit_key_bounded(IpBucketKey::from_ip(client_ip)),
-            RateLimiterInner::PerKey(pk) => {
-                pk.table.admit_key_bounded(IdentityBucketKey::from_ip(client_ip))
+            RateLimiterInner::PerIp(table) => {
+                table.admit_key_bounded(IpBucketKey::from_ip(client_ip))
             }
+            RateLimiterInner::PerKey(pk) => pk
+                .table
+                .admit_key_bounded(IdentityBucketKey::from_ip(client_ip)),
         }
     }
 

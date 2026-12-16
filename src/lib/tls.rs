@@ -29,9 +29,9 @@ pub(crate) fn read_bounded_tls_file(
     let file = opts
         .open(path)
         .map_err(|e| io::Error::new(e.kind(), format!("failed to open {label} '{path}': {e}")))?;
-    let meta = file.metadata().map_err(|e| {
-        io::Error::new(e.kind(), format!("failed to stat {label} '{path}': {e}"))
-    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| io::Error::new(e.kind(), format!("failed to stat {label} '{path}': {e}")))?;
     if !meta.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -442,10 +442,16 @@ pub fn build_tls_acceptor(tls: &TlsConfig) -> io::Result<TlsAcceptor> {
     }
 
     for cert in &tls.certificates {
-        let cert_pem =
-            read_bounded_tls_file(&cert.cert_path, "tls.certificates.cert_path", MAX_TLS_FILE_BYTES)?;
-        let key_pem =
-            read_bounded_tls_file(&cert.key_path, "tls.certificates.key_path", MAX_TLS_FILE_BYTES)?;
+        let cert_pem = read_bounded_tls_file(
+            &cert.cert_path,
+            "tls.certificates.cert_path",
+            MAX_TLS_FILE_BYTES,
+        )?;
+        let key_pem = read_bounded_tls_file(
+            &cert.key_path,
+            "tls.certificates.key_path",
+            MAX_TLS_FILE_BYTES,
+        )?;
         let ck = Arc::new(parse_certified_key_from_pem(
             &cert_pem,
             &key_pem,
@@ -974,33 +980,33 @@ impl PerHostTlsConfig {
         let resolver_dyn: Arc<dyn ResolvesServerCert> = resolver;
         let default_builder = build_server_config_builder(tls_opts)
             .unwrap_or_else(|_| rustls::ServerConfig::builder());
-        let (mut default_cfg, default_policy_hash) =
-            if let Some((ca_entries, require_cert)) = &tls_opts.default_client_auth {
-                let (verifier, ph) =
-                    build_ca_entries_verifier(ca_entries, *require_cert, "default");
-                if !*require_cert && ph == REJECT_ALL_MTLS_POLICY_HASH {
-                    (
-                        default_builder
-                            .with_no_client_auth()
-                            .with_cert_resolver(Arc::clone(&resolver_dyn)),
-                        DEFAULT_MTLS_POLICY_HASH,
-                    )
-                } else {
-                    (
-                        default_builder
-                            .with_client_cert_verifier(verifier)
-                            .with_cert_resolver(Arc::clone(&resolver_dyn)),
-                        ph,
-                    )
-                }
-            } else {
+        let (mut default_cfg, default_policy_hash) = if let Some((ca_entries, require_cert)) =
+            &tls_opts.default_client_auth
+        {
+            let (verifier, ph) = build_ca_entries_verifier(ca_entries, *require_cert, "default");
+            if !*require_cert && ph == REJECT_ALL_MTLS_POLICY_HASH {
                 (
                     default_builder
                         .with_no_client_auth()
                         .with_cert_resolver(Arc::clone(&resolver_dyn)),
                     DEFAULT_MTLS_POLICY_HASH,
                 )
-            };
+            } else {
+                (
+                    default_builder
+                        .with_client_cert_verifier(verifier)
+                        .with_cert_resolver(Arc::clone(&resolver_dyn)),
+                    ph,
+                )
+            }
+        } else {
+            (
+                default_builder
+                    .with_no_client_auth()
+                    .with_cert_resolver(Arc::clone(&resolver_dyn)),
+                DEFAULT_MTLS_POLICY_HASH,
+            )
+        };
         default_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let default_config = Arc::new(default_cfg);
 

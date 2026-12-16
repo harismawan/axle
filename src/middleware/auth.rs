@@ -2129,7 +2129,10 @@ mod tests {
         assert_eq!(hits.load(Ordering::Relaxed), 1);
 
         // Immediately querying an unknown kid within cooldown returns None without refetching
-        assert!(cache.resolve_key(Some("bogus"), None, &client).await.is_none());
+        assert!(cache
+            .resolve_key(Some("bogus"), None, &client)
+            .await
+            .is_none());
         assert_eq!(hits.load(Ordering::Relaxed), 1);
 
         // Rotate JWKS to k2 and wait past cooldown (still well within 60s refresh_interval)

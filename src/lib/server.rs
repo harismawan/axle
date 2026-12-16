@@ -803,11 +803,8 @@ pub fn reload_state_from_config_with_tls(
         .as_ref()
         .map(|acceptor| crate::tls::listener_mtls_policy_hash_for_config(acceptor.config()));
 
-    let new_state = GatewayState::from_config_reloading_with_tls_status(
-        cfg,
-        &current,
-        reloaded_tls_mtls_hash,
-    )?;
+    let new_state =
+        GatewayState::from_config_reloading_with_tls_status(cfg, &current, reloaded_tls_mtls_hash)?;
     new_state
         .metrics
         .config_reloads

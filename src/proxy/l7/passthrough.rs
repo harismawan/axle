@@ -944,24 +944,24 @@ pub async fn execute_passthrough(
                 || (!upstream_ws_h2 && status == StatusCode::SWITCHING_PROTOCOLS));
         if ws_handshake_ok {
             if !upstream_ws_h2 {
-                let has_ws_upgrade = resp
-                    .headers()
-                    .get_all(http::header::UPGRADE)
-                    .iter()
-                    .any(|v| {
-                        v.as_bytes().split(|&b| b == b',').any(|tok| {
-                            tok.trim_ascii().eq_ignore_ascii_case(b"websocket")
-                        })
-                    });
-                let has_conn_upgrade = resp
-                    .headers()
-                    .get_all(http::header::CONNECTION)
-                    .iter()
-                    .any(|v| {
-                        v.as_bytes().split(|&b| b == b',').any(|tok| {
-                            tok.trim_ascii().eq_ignore_ascii_case(b"upgrade")
-                        })
-                    });
+                let has_ws_upgrade =
+                    resp.headers()
+                        .get_all(http::header::UPGRADE)
+                        .iter()
+                        .any(|v| {
+                            v.as_bytes()
+                                .split(|&b| b == b',')
+                                .any(|tok| tok.trim_ascii().eq_ignore_ascii_case(b"websocket"))
+                        });
+                let has_conn_upgrade =
+                    resp.headers()
+                        .get_all(http::header::CONNECTION)
+                        .iter()
+                        .any(|v| {
+                            v.as_bytes()
+                                .split(|&b| b == b',')
+                                .any(|tok| tok.trim_ascii().eq_ignore_ascii_case(b"upgrade"))
+                        });
                 if !has_ws_upgrade || !has_conn_upgrade {
                     metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
                     backend.record_passive_outcome(host_slot.as_deref(), true);
@@ -1003,9 +1003,10 @@ pub async fn execute_passthrough(
             // re-emit canonical Upgrade headers only for HTTP/1.1 WebSocket upgrades.
             strip_hop_by_hop_in_place(&mut resp_parts.headers, false, false);
             if ws_mode == WsUpgradeMode::Http1 {
-                let _ = resp_parts
-                    .headers
-                    .try_insert(http::header::CONNECTION, HeaderValue::from_static("Upgrade"));
+                let _ = resp_parts.headers.try_insert(
+                    http::header::CONNECTION,
+                    HeaderValue::from_static("Upgrade"),
+                );
                 let _ = resp_parts
                     .headers
                     .try_insert(http::header::UPGRADE, HeaderValue::from_static("websocket"));

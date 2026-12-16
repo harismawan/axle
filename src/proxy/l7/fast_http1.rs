@@ -391,15 +391,16 @@ fn serialize_request(
         && ctx.propagated_headers.len() <= 1
         && ctx.propagated_headers.iter().all(|(n, _)| {
             let lower = n.as_str();
-            lower != "host"
-                && !is_framing_or_hop_header(lower.as_bytes())
+            lower != "host" && !is_framing_or_hop_header(lower.as_bytes())
         });
 
     if simple_fast {
         // Ultra-fast path: zero HeaderMap allocation!
         // Emit Host header according to backend.host_override
         match &ctx.backend.host_override {
-            HostOverride::Default => write_header_line(buf, b"host", host_without_userinfo.as_bytes()),
+            HostOverride::Default => {
+                write_header_line(buf, b"host", host_without_userinfo.as_bytes())
+            }
             HostOverride::Fixed(hv) => write_header_line(buf, b"host", hv.as_bytes()),
             HostOverride::Preserve => {
                 if let Some(hv) = ctx.req_headers.get(HOST) {
@@ -979,7 +980,8 @@ async fn execute_fast_http1_inner(
             if conn.read_buf.len() < cl {
                 // Cap initial pre-allocation to 64 KiB so slow/malicious upstreams advertising huge
                 // Content-Length cannot force immediate multi-MiB heap allocation per request.
-                conn.read_buf.reserve((cl - conn.read_buf.len()).min(64 * 1024));
+                conn.read_buf
+                    .reserve((cl - conn.read_buf.len()).min(64 * 1024));
                 while conn.read_buf.len() < cl {
                     let rem = cl - conn.read_buf.len();
                     if conn.read_buf.capacity() - conn.read_buf.len() < 4096 {
@@ -1344,7 +1346,8 @@ fn build_filtered_trailers(
     }
     let mut map = HeaderMap::with_capacity(parsed.len());
     for h in parsed {
-        let n = HeaderName::from_bytes(h.name.as_bytes()).map_err(|_| "invalid chunk trailer name")?;
+        let n =
+            HeaderName::from_bytes(h.name.as_bytes()).map_err(|_| "invalid chunk trailer name")?;
         let v = HeaderValue::from_bytes(h.value).map_err(|_| "invalid chunk trailer value")?;
         if is_forbidden_trailer_header(n.as_str().as_bytes()) {
             continue;

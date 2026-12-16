@@ -218,7 +218,10 @@ pub async fn serve_tcp_proxy_listener(
                                 return;
                             }
                             Err(_) => {
-                                debug!(target = target_addr, "L4 TCP PROXY protocol write timed out");
+                                debug!(
+                                    target = target_addr,
+                                    "L4 TCP PROXY protocol write timed out"
+                                );
                                 return;
                             }
                         }

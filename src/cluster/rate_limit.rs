@@ -291,11 +291,7 @@ impl ClusterRateLimiter {
         tolerance: Duration,
         fallback: impl FnOnce() -> RateLimitDecision,
     ) -> RateLimitDecision {
-        match self
-            .store
-            .gcra(key, interval, tolerance, 1, false)
-            .await
-        {
+        match self.store.gcra(key, interval, tolerance, 1, false).await {
             Ok(reply) => self.decision_from_reply(reply, interval, tolerance),
             Err(_) => {
                 self.metrics.inc_cluster_fallback("rate_limit");

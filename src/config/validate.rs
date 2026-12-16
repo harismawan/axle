@@ -108,9 +108,7 @@ fn check_duration_bounds(
     if !allow_zero && dur.is_zero() {
         errors.push(format!("{field} must be greater than 0"));
     } else if dur > super::duration::MAX_SAFE_DURATION {
-        errors.push(format!(
-            "{field} exceeds maximum safe duration (365d)"
-        ));
+        errors.push(format!("{field} exceeds maximum safe duration (365d)"));
     }
 }
 
@@ -302,10 +300,25 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         false,
         &mut errors,
     );
-    check_duration_bounds("server.idle_timeout", cfg.server.idle_timeout, false, &mut errors);
-    check_duration_bounds("server.write_timeout", cfg.server.write_timeout, false, &mut errors);
+    check_duration_bounds(
+        "server.idle_timeout",
+        cfg.server.idle_timeout,
+        false,
+        &mut errors,
+    );
+    check_duration_bounds(
+        "server.write_timeout",
+        cfg.server.write_timeout,
+        false,
+        &mut errors,
+    );
     if let Some(h3_ka) = cfg.server.http3_keep_alive_interval {
-        check_duration_bounds("server.http3_keep_alive_interval", h3_ka, false, &mut errors);
+        check_duration_bounds(
+            "server.http3_keep_alive_interval",
+            h3_ka,
+            false,
+            &mut errors,
+        );
     }
 
     if cfg.server.max_connections == 0
@@ -1776,7 +1789,12 @@ fn validate_cluster(cluster: &ClusterConfig, errors: &mut Vec<String>) {
         ));
     }
 
-    check_duration_bounds("cluster.redis.timeout", cluster.redis.timeout, false, errors);
+    check_duration_bounds(
+        "cluster.redis.timeout",
+        cluster.redis.timeout,
+        false,
+        errors,
+    );
     if cluster.redis.pool_size == 0 {
         errors.push("cluster.redis.pool_size must be >= 1".into());
     }

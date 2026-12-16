@@ -321,7 +321,9 @@ fn parse_v2(command: u8, fam_proto: u8, payload: &[u8]) -> io::Result<ProxyHeade
                     if proto != 0 {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
-                            format!("unsupported PROXY v2 transport protocol {proto} for AF_UNSPEC"),
+                            format!(
+                                "unsupported PROXY v2 transport protocol {proto} for AF_UNSPEC"
+                            ),
                         ));
                     }
                     Ok(ProxyHeader::Local)

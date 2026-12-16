@@ -20,10 +20,7 @@ pub fn is_valid_acme_token(token: &str) -> bool {
 
 #[inline]
 fn normalize_challenge_domain(domain: &str) -> String {
-    domain
-        .trim()
-        .trim_end_matches('.')
-        .to_ascii_lowercase()
+    domain.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
 /// Thread-safe in-memory store for active ACME HTTP-01 challenge tokens, bound to `(domain, token)`.

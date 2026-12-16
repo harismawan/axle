@@ -186,7 +186,10 @@ struct PangolinCliArgs {
 impl std::fmt::Debug for PangolinCliArgs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PangolinCliArgs")
-            .field("endpoint", &axle::config::redact_url_userinfo(&self.endpoint))
+            .field(
+                "endpoint",
+                &axle::config::redact_url_userinfo(&self.endpoint),
+            )
             .field("poll_interval", &self.poll_interval)
             .field(
                 "config_token",

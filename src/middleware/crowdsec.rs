@@ -165,12 +165,18 @@ pub(crate) fn read_bounded_key_file(path: &Path) -> Result<String, String> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NONBLOCK);
     }
-    let file = opts
-        .open(path)
-        .map_err(|e| format!("failed to open crowdsecLapiKeyFile '{}': {e}", path.display()))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("failed to stat crowdsecLapiKeyFile '{}': {e}", path.display()))?;
+    let file = opts.open(path).map_err(|e| {
+        format!(
+            "failed to open crowdsecLapiKeyFile '{}': {e}",
+            path.display()
+        )
+    })?;
+    let meta = file.metadata().map_err(|e| {
+        format!(
+            "failed to stat crowdsecLapiKeyFile '{}': {e}",
+            path.display()
+        )
+    })?;
     if !meta.is_file() {
         return Err(format!(
             "crowdsecLapiKeyFile '{}' is not a regular file",
@@ -180,7 +186,12 @@ pub(crate) fn read_bounded_key_file(path: &Path) -> Result<String, String> {
     let mut buf = Vec::with_capacity((meta.len().min(MAX_KEY_FILE_BYTES)) as usize);
     file.take(MAX_KEY_FILE_BYTES + 1)
         .read_to_end(&mut buf)
-        .map_err(|e| format!("failed to read crowdsecLapiKeyFile '{}': {e}", path.display()))?;
+        .map_err(|e| {
+            format!(
+                "failed to read crowdsecLapiKeyFile '{}': {e}",
+                path.display()
+            )
+        })?;
     if buf.len() as u64 > MAX_KEY_FILE_BYTES {
         return Err(format!(
             "crowdsecLapiKeyFile '{}' exceeds {MAX_KEY_FILE_BYTES} bytes limit",
@@ -242,7 +253,11 @@ impl LapiDecisionCache {
             let Some((old_ip, old_gen)) = self.evict_queue.pop_front() else {
                 break;
             };
-            if self.entries.get(&old_ip).is_some_and(|(_, g)| *g == old_gen) {
+            if self
+                .entries
+                .get(&old_ip)
+                .is_some_and(|(_, g)| *g == old_gen)
+            {
                 self.entries.remove(&old_ip);
             }
         }
@@ -449,7 +464,9 @@ impl CompiledCrowdSec {
                 .parse::<http::Uri>()
                 .map_err(|e| format!("invalid crowdsecLapiHost URI '{url}': {e}"))?;
             if parsed.authority().is_none() {
-                return Err(format!("invalid crowdsecLapiHost URI '{url}': missing host"));
+                return Err(format!(
+                    "invalid crowdsecLapiHost URI '{url}': missing host"
+                ));
             }
             url
         } else {
@@ -528,8 +545,7 @@ impl CompiledCrowdSec {
         let Some(path) = self.key_file.clone() else {
             return false;
         };
-        let Ok(Ok(raw)) =
-            tokio::task::spawn_blocking(move || read_bounded_key_file(&path)).await
+        let Ok(Ok(raw)) = tokio::task::spawn_blocking(move || read_bounded_key_file(&path)).await
         else {
             return false;
         };

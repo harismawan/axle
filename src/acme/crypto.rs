@@ -362,8 +362,6 @@ mod tests {
         assert_eq!(csr[0], 0x30);
 
         // Invalid CSR DNS name rejected
-        assert!(reloaded
-            .build_csr_der(&["bad domain\n".into()])
-            .is_err());
+        assert!(reloaded.build_csr_der(&["bad domain\n".into()]).is_err());
     }
 }
