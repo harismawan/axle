@@ -1,5 +1,4 @@
-mod common;
-
+use crate::common::{spawn_mock_server, start_gateway};
 use arc_swap::ArcSwap;
 use axle::config::{
     AuthorizationConfig, CompressionConfig, CorsConfig, GatewayConfig, RateLimitConfig,
@@ -16,7 +15,6 @@ use axle::middleware::trusted_proxy::TrustedProxies;
 use axle::proxy::l7::GatewayState;
 use axle::server::reload_state_from_config_with_tls;
 use bytes::Bytes;
-use common::{spawn_mock_server, start_gateway};
 use http::header::{
     HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, ACCESS_CONTROL_ALLOW_CREDENTIALS,
     ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_RANGE, CONTENT_TYPE,
@@ -1245,7 +1243,6 @@ fn l2_cache_decoder_rejects_oversized_header_count_without_panicking() {
 fn yaml_env_interpolation_skips_comments_and_escapes_special_secret_chars() {
     let key = "AXLE_AUDIT_TEST_SECRET_ESCAPING";
     let secret_val = "s3cr3t\"with\\slash\nand_line_two_over_32_bytes!";
-    std::env::set_var(key, secret_val);
 
     let yaml = format!(
         r#"
@@ -1262,8 +1259,10 @@ endpoints:
       - hosts: ["http://127.0.0.1:9001"]
 "#
     );
-    let cfg = GatewayConfig::from_yaml_str(&yaml).expect("escaped secret in YAML must parse");
-    std::env::remove_var(key);
+    let cfg = GatewayConfig::from_yaml_str_with_env(&yaml, |name| {
+        (name == key).then(|| secret_val.to_string())
+    })
+    .expect("escaped secret in YAML must parse");
 
     assert_eq!(
         cfg.auth
@@ -1406,8 +1405,11 @@ fn k8s_translator_blocks_imds_and_loopback_ssrf_by_default() {
 fn yaml_env_interpolation_apostrophe_flow_injection_and_defaults() {
     let secret_var = "AXLE_TEST_REREIVEW_SECRET";
     let flow_var = "AXLE_TEST_REREVIEW_FLOW";
-    std::env::set_var(secret_var, r#"pa'ss"word\1"#);
-    std::env::set_var(flow_var, "legit-key, attacker-key");
+    let lookup = |name: &str| match name {
+        n if n == secret_var => Some(r#"pa'ss"word\1"#.to_string()),
+        n if n == flow_var => Some("legit-key, attacker-key".to_string()),
+        _ => None,
+    };
 
     // 1. Apostrophe in plain scalar must NOT desync state into SingleQuote for later secrets,
     //    `:-` defaults containing `:?` / nested `{id}` / escaped quotes must not corrupt or double-escape,
@@ -1432,7 +1434,7 @@ endpoints:
           X-Unclosed: "${{not_closed"
 "#
     );
-    let cfg = axle::config::GatewayConfig::from_yaml_str(&yaml)
+    let cfg = axle::config::GatewayConfig::from_yaml_str_with_env(&yaml, lookup)
         .expect("apostrophe, nested brace defaults, and unclosed ${{ should parse cleanly");
     assert_eq!(cfg.endpoints[0].path, "/v1/{tenant}/users/{id}");
     let keys = &cfg.endpoints[0]
@@ -1476,12 +1478,9 @@ endpoints:
 "#
     );
     assert!(
-        axle::config::GatewayConfig::from_yaml_str(&flow_yaml).is_err(),
+        axle::config::GatewayConfig::from_yaml_str_with_env(&flow_yaml, lookup).is_err(),
         "unquoted env var containing ',' in flow collection must be rejected"
     );
-
-    std::env::remove_var(secret_var);
-    std::env::remove_var(flow_var);
 }
 
 #[cfg(feature = "k8s")]
@@ -1781,7 +1780,7 @@ fn route_param_rejects_double_encoded_nul_and_crlf() {
 #[test]
 fn yaml_env_interpolation_mid_scalar_quote_and_sequence_block_scalar() {
     let var_name = "AXLE_TEST_BLOCK_AND_MIDQUOTE_SECRET";
-    std::env::set_var(var_name, r#"val"with\quote'and_more"#);
+    let lookup = |name: &str| (name == var_name).then(|| r#"val"with\quote'and_more"#.to_string());
 
     let yaml = format!(
         r#"
@@ -1806,7 +1805,7 @@ endpoints:
           X-AfterQuotes: "${{{var_name}}}"
 "#
     );
-    let cfg = axle::config::GatewayConfig::from_yaml_str(&yaml)
+    let cfg = axle::config::GatewayConfig::from_yaml_str_with_env(&yaml, lookup)
         .expect("mid-scalar quotes and sequence-item block scalars must not desync lexer");
     assert_eq!(cfg.endpoints[0].path, "/api");
     let keys = &cfg.endpoints[0]
@@ -1840,7 +1839,7 @@ endpoints:
         extra_headers: {{? "X-Flow-Key": "${{{var_name}}}"}}
 "#
     );
-    let flow_cfg = axle::config::GatewayConfig::from_yaml_str(&flow_explicit_yaml)
+    let flow_cfg = axle::config::GatewayConfig::from_yaml_str_with_env(&flow_explicit_yaml, lookup)
         .expect("explicit flow mapping key with quoted env value must parse cleanly");
     assert_eq!(
         flow_cfg.endpoints[0].backends[0]
@@ -1849,8 +1848,6 @@ endpoints:
             .map(String::as_str),
         Some(r#"val"with\quote'and_more"#)
     );
-
-    std::env::remove_var(var_name);
 }
 
 #[cfg(feature = "k8s")]

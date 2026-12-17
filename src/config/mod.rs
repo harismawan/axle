@@ -2053,6 +2053,15 @@ impl Default for BackendConfig {
 /// Interpolate `${VAR}` and `${VAR:-default}` placeholders using process environment variables.
 /// Supports `$$` escaping so literal `${...}` sequences can be written as `$${...}`.
 pub fn interpolate_env(input: &str) -> String {
+    interpolate_env_with(input, |name| std::env::var(name).ok())
+}
+
+/// Interpolate `${VAR}` and `${VAR:-default}` placeholders using a caller-supplied lookup function.
+/// Supports `$$` escaping so literal `${...}` sequences can be written as `$${...}`.
+pub fn interpolate_env_with<F>(input: &str, mut lookup: F) -> String
+where
+    F: FnMut(&str) -> Option<String>,
+{
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0;
@@ -2071,8 +2080,8 @@ pub fn interpolate_env(input: &str) -> String {
                     None => (expr.trim(), None),
                 };
                 if !var_name.is_empty() {
-                    match std::env::var(var_name) {
-                        Ok(val) if !val.is_empty() => out.push_str(&val),
+                    match lookup(var_name) {
+                        Some(val) if !val.is_empty() => out.push_str(&val),
                         _ => {
                             if let Some(def) = default_val {
                                 out.push_str(def);
@@ -2099,7 +2108,10 @@ pub fn interpolate_env(input: &str) -> String {
 /// - Escapes `'` -> `''` and rejects control/newline chars inside single-quoted scalars.
 /// - Rejects newlines / NUL in unquoted plain scalars (preventing multi-line YAML injection).
 /// - Supports `${VAR}`, `${VAR:-default}`, `${VAR:?error_message}`, and `$$` literal escaping.
-fn interpolate_yaml_env(input: &str) -> Result<String, ConfigError> {
+fn interpolate_yaml_env_with<F>(input: &str, mut lookup: F) -> Result<String, ConfigError>
+where
+    F: FnMut(&str) -> Option<String>,
+{
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum LexState {
         Plain,
@@ -2214,13 +2226,17 @@ fn interpolate_yaml_env(input: &str) -> Result<String, ConfigError> {
         None
     }
 
-    fn resolve_scanned<'a>(
+    fn resolve_scanned<'a, F>(
         var_name: &str,
         op_and_arg: Option<(&str, &'a str)>,
-    ) -> Result<ResolvedPlaceholder<'a>, ConfigError> {
+        lookup: &mut F,
+    ) -> Result<ResolvedPlaceholder<'a>, ConfigError>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
         match op_and_arg {
-            Some((":?", msg)) => match std::env::var(var_name) {
-                Ok(val) if !val.is_empty() => Ok(ResolvedPlaceholder::FromEnv(val)),
+            Some((":?", msg)) => match lookup(var_name) {
+                Some(val) if !val.is_empty() => Ok(ResolvedPlaceholder::FromEnv(val)),
                 _ => {
                     let detail = if msg.trim().is_empty() {
                         format!("required environment variable '{var_name}' is not set or empty")
@@ -2230,12 +2246,12 @@ fn interpolate_yaml_env(input: &str) -> Result<String, ConfigError> {
                     Err(ConfigError::Validation(vec![detail]))
                 }
             },
-            Some((":-", default_lit)) => match std::env::var(var_name) {
-                Ok(val) if !val.is_empty() => Ok(ResolvedPlaceholder::FromEnv(val)),
+            Some((":-", default_lit)) => match lookup(var_name) {
+                Some(val) if !val.is_empty() => Ok(ResolvedPlaceholder::FromEnv(val)),
                 _ => Ok(ResolvedPlaceholder::DefaultLiteral(default_lit)),
             },
-            _ => match std::env::var(var_name) {
-                Ok(val) if !val.is_empty() => Ok(ResolvedPlaceholder::FromEnv(val)),
+            _ => match lookup(var_name) {
+                Some(val) if !val.is_empty() => Ok(ResolvedPlaceholder::FromEnv(val)),
                 _ => Ok(ResolvedPlaceholder::DefaultLiteral("")),
             },
         }
@@ -2555,7 +2571,7 @@ fn interpolate_yaml_env(input: &str) -> Result<String, ConfigError> {
                 op_and_arg,
             }) = scan_placeholder(input, i, state)
             {
-                match resolve_scanned(var_name, op_and_arg)? {
+                match resolve_scanned(var_name, op_and_arg, &mut lookup)? {
                     ResolvedPlaceholder::DefaultLiteral(raw_default) => {
                         // Raw default literals were written directly in the enclosing YAML quote
                         // context; emit verbatim without double-escaping.
@@ -2647,7 +2663,15 @@ impl GatewayConfig {
     }
 
     pub fn from_yaml_str(raw: &str) -> Result<Self, ConfigError> {
-        let interpolated = interpolate_yaml_env(raw)?;
+        Self::from_yaml_str_with_env(raw, |name| std::env::var(name).ok())
+    }
+
+    /// Parse and validate a YAML configuration string, resolving `${VAR}` placeholders via `lookup`.
+    pub fn from_yaml_str_with_env<F>(raw: &str, lookup: F) -> Result<Self, ConfigError>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let interpolated = interpolate_yaml_env_with(raw, lookup)?;
         let mut opts = serde_saphyr::Options::default();
         // Never embed source snippets from the interpolated YAML into parse errors,
         // as nearby lines may contain expanded secrets (${JWT_SECRET}, ${REDIS_PASSWORD}, etc.).

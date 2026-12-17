@@ -1,5 +1,4 @@
-mod common;
-
+use crate::common::spawn_mock_server;
 use arc_swap::ArcSwap;
 use axle::cluster::store::RedisStore;
 use axle::config::{ClusterRedisConfig, GatewayConfig};
@@ -7,7 +6,6 @@ use axle::metrics::Metrics;
 use axle::proxy::l7::GatewayState;
 use axle::server::reload_state_from_config;
 use bytes::Bytes;
-use common::spawn_mock_server;
 use futures_util::StreamExt;
 use http::header::CONTENT_TYPE;
 use http::{Response, StatusCode};
@@ -91,7 +89,7 @@ async fn wait_for_redis_keys(
 async fn start_gateway_from_config(
     cfg: &GatewayConfig,
 ) -> (String, Arc<ArcSwap<GatewayState>>, oneshot::Sender<()>) {
-    let (url, tx, holder) = common::start_gateway_from_config(cfg).await;
+    let (url, tx, holder) = crate::common::start_gateway_from_config(cfg).await;
     (url, holder, tx)
 }
 
@@ -99,7 +97,7 @@ async fn start_gateway_from_config(
 async fn start_gateway_with_holder(
     yaml: &str,
 ) -> (String, Arc<ArcSwap<GatewayState>>, oneshot::Sender<()>) {
-    let (url, tx, holder) = common::start_gateway_with_holder(yaml).await;
+    let (url, tx, holder) = crate::common::start_gateway_with_holder(yaml).await;
     (url, holder, tx)
 }
 
@@ -4273,9 +4271,46 @@ endpoints:
     let _ = sb.send(());
 }
 
+#[test]
+fn rediss_insecure_connects_without_prior_crypto_init() {
+    // Run in a dedicated fresh child process so sibling TLS tests in `suite`
+    // cannot pre-install the process-global rustls CryptoProvider before
+    // `RedisStore::new` is exercised.
+    let exe = std::env::current_exe().expect("locate current test executable");
+    let output = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "cluster_test::rediss_insecure_connects_without_prior_crypto_init_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("AXLE_CRYPTO_INIT_CHILD", "1")
+        .output()
+        .expect("spawn child test process");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success()
+            && stdout.contains("test result: ok. 1 passed;")
+            && stdout.contains("AXLE_CRYPTO_INIT_CHILD_OK"),
+        "isolated crypto-init child test failed (status={:?})\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}",
+        output.status
+    );
+}
+
+#[ignore = "invoked in a fresh child process by rediss_insecure_connects_without_prior_crypto_init"]
 #[tokio::test]
-async fn rediss_insecure_connects_without_prior_crypto_init() {
+async fn rediss_insecure_connects_without_prior_crypto_init_child() {
     use rustls::pki_types::PrivateKeyDer;
+
+    if std::env::var_os("AXLE_CRYPTO_INIT_CHILD").is_none() {
+        return;
+    }
+
+    assert!(
+        rustls::crypto::CryptoProvider::get_default().is_none(),
+        "child process must start with no process-global rustls CryptoProvider installed"
+    );
 
     let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
     let cert_der = cert.cert.der().clone();
@@ -4333,6 +4368,7 @@ async fn rediss_insecure_connects_without_prior_crypto_init() {
     assert_eq!(val, Some(Bytes::from_static(b"ok")));
 
     server_task.abort();
+    println!("AXLE_CRYPTO_INIT_CHILD_OK");
 }
 
 #[tokio::test]

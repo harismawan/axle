@@ -197,7 +197,7 @@ cargo test
 cargo test --no-default-features --lib --bin axle
 
 # Run release-mode local throughput benchmark
-cargo test --release --test integration_test bench_local_throughput -- --ignored --nocapture
+cargo test --release --test suite bench_local_throughput -- --ignored --nocapture
 
 # Run pinned CPU-time-per-request A/B harness (SCENARIOS=core|k8s|all; gateway cores 0-1, upstreams 2-3, oha 4-7)
 SCENARIOS=all scripts/cpu_per_request.sh base=/path/to/axle-base cand=/path/to/axle-cand

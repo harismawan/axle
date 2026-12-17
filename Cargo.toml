@@ -82,9 +82,18 @@ libc = "0.2"
 [dev-dependencies]
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["testing"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "gzip", "brotli", "rustls-no-provider"] }
-rcgen = "0.14"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 rsa = "0.10"
 rand = "0.10"
+
+# Dev and test builds: line tables for `axle` (file:line in panics and backtraces),
+# no debug info for dependencies. Full DWARF made each test binary 310-546 MB.
+# Override with `CARGO_PROFILE_DEV_DEBUG=full` when attaching a debugger.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
 
 [profile.release]
 opt-level = 3
@@ -92,3 +101,10 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Fast release validation profile for PR CI (avoids 4x fat-LTO builds on every push/PR;
+# tagged releases in release.yml still use `[profile.release]` + LLVM PGO).
+[profile.ci-release]
+inherits = "release"
+lto = "thin"
+codegen-units = 16

@@ -1,7 +1,4 @@
-#![cfg(feature = "k8s")]
-
-mod common;
-
+use crate::common::{build_insecure_tls_connector, spawn_mock_server_addr as spawn_pod};
 use arc_swap::ArcSwap;
 use axle::k8s::client::{KubeClient, KubeClientConfig};
 use axle::k8s::controller::spawn_kube_reconciler;
@@ -11,7 +8,6 @@ use axle::server::{serve_with_listener, serve_with_listener_and_tls_holder, TlsA
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use bytes::Bytes;
-use common::{build_insecure_tls_connector, spawn_mock_server_addr as spawn_pod};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Frame, Incoming};

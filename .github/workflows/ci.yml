@@ -11,6 +11,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
 
 jobs:
   check:
@@ -39,13 +40,12 @@ jobs:
         run: |
           cargo test
           cargo test --no-default-features --lib --bin axle
-      - name: Release build (full & standalone opt-out)
+      - name: Release build (full & standalone opt-out, ci-release profile)
         run: |
-          cargo build --release --locked
-          cp target/release/axle target/release/axle-full
-          cargo build --release --locked --no-default-features
-          cp target/release/axle target/release/axle-standalone
-          cp target/release/axle-full target/release/axle
+          cargo build --profile ci-release --bin axle --locked
+          cp target/ci-release/axle "$RUNNER_TEMP/axle-full"
+          cargo build --profile ci-release --bin axle --locked --no-default-features
+          cp target/ci-release/axle "$RUNNER_TEMP/axle-standalone"
       - name: Validate install.sh syntax and end-to-end install
         run: |
           set -euo pipefail
@@ -63,11 +63,11 @@ jobs:
           }
           trap cleanup EXIT
           mkdir -p "$TMP_TEST/srv/releases/download/v0.1.0" "$TMP_TEST/bin-curl" "$TMP_TEST/bin-wget" "$TMP_TEST/bin-standalone" "$TMP_TEST/stage-full" "$TMP_TEST/stage-standalone"
-          cp target/release/axle-full "$TMP_TEST/stage-full/axle"
+          cp "$RUNNER_TEMP/axle-full" "$TMP_TEST/stage-full/axle"
           cp LICENSE README.md "$TMP_TEST/stage-full/"
           ARCHIVE="axle-v0.1.0-x86_64-unknown-linux-musl.tar.gz"
           tar -C "$TMP_TEST/stage-full" -czf "$TMP_TEST/srv/releases/download/v0.1.0/$ARCHIVE" axle LICENSE README.md
-          cp target/release/axle-standalone "$TMP_TEST/stage-standalone/axle"
+          cp "$RUNNER_TEMP/axle-standalone" "$TMP_TEST/stage-standalone/axle"
           cp LICENSE README.md "$TMP_TEST/stage-standalone/"
           ARCHIVE_STANDALONE="axle-v0.1.0-x86_64-unknown-linux-musl-standalone.tar.gz"
           tar -C "$TMP_TEST/stage-standalone" -czf "$TMP_TEST/srv/releases/download/v0.1.0/$ARCHIVE_STANDALONE" axle LICENSE README.md
@@ -191,7 +191,9 @@ jobs:
         with:
           context: .
           push: false
-          build-args: ENABLE_K8S=true
+          build-args: |
+            ENABLE_K8S=true
+            CARGO_PROFILE=ci-release
           cache-from: type=gha,scope=ci-full
           cache-to: type=gha,mode=max,ignore-error=true,scope=ci-full
       - name: Build container image (standalone, no-k8s, no push)
@@ -199,6 +201,8 @@ jobs:
         with:
           context: .
           push: false
-          build-args: ENABLE_K8S=false
+          build-args: |
+            ENABLE_K8S=false
+            CARGO_PROFILE=ci-release
           cache-from: type=gha,scope=ci-standalone
           cache-to: type=gha,mode=max,ignore-error=true,scope=ci-standalone

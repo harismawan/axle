@@ -1,5 +1,5 @@
 [advisories]
-# `rsa` is a dev-dependency used only in tests/integration_test.rs for ephemeral
+# `rsa` is a dev-dependency used only in tests/suite/integration_test.rs for ephemeral
 # RS256 JWKS keygen and is not linked into the axle binary.
 ignore = [
     "RUSTSEC-2023-0071",
