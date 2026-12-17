@@ -1932,7 +1932,9 @@ fn parse_traefik_duration(raw: &str, allow_zero: bool, label: &str) -> Option<Du
         return None;
     }
     match crate::config::duration::parse_duration(trimmed) {
-        Ok(d) if d <= crate::config::duration::MAX_SAFE_DURATION && (allow_zero || !d.is_zero()) => {
+        Ok(d)
+            if d <= crate::config::duration::MAX_SAFE_DURATION && (allow_zero || !d.is_zero()) =>
+        {
             Some(d)
         }
         Ok(d) if d.is_zero() => {
@@ -2081,7 +2083,8 @@ fn translate_health_check(hc: &TraefikHealthCheck) -> Option<HealthCheckConfig> 
         .as_deref()
         .map(str::trim)
         .filter(|p| !p.is_empty())?;
-    if !path.starts_with('/') || path.contains('#') || path.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+    if !path.starts_with('/') || path.contains('#') || path.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
         warn!(path = %path, "ignoring invalid Traefik loadBalancer.healthCheck.path");
         return None;
     }
@@ -2129,7 +2132,10 @@ fn translate_health_check(hc: &TraefikHealthCheck) -> Option<HealthCheckConfig> 
         });
 
     let mut headers = HashMap::new();
-    for (k, v) in &hc.headers {
+    let mut header_keys: Vec<&String> = hc.headers.keys().collect();
+    header_keys.sort();
+    for k in header_keys {
+        let v = &hc.headers[k];
         let Ok(hn) = http::header::HeaderName::from_bytes(k.as_bytes()) else {
             warn!(header = %k, "skipping invalid Traefik healthCheck.headers name");
             continue;
@@ -2138,11 +2144,23 @@ fn translate_health_check(hc: &TraefikHealthCheck) -> Option<HealthCheckConfig> 
             warn!(header = %k, "skipping forbidden hop-by-hop Traefik healthCheck.headers entry");
             continue;
         }
+        if hn == http::header::HOST {
+            let trimmed = v.trim();
+            if trimmed.is_empty()
+                || trimmed.parse::<http::uri::Authority>().is_err()
+                || http::HeaderValue::from_str(trimmed).is_err()
+            {
+                warn!(header = %k, value = %v, "skipping invalid Host entry in Traefik healthCheck.headers");
+                continue;
+            }
+            headers.insert(hn.as_str().to_string(), trimmed.to_string());
+            continue;
+        }
         if http::HeaderValue::from_str(v).is_err() {
             warn!(header = %k, "skipping invalid Traefik healthCheck.headers value");
             continue;
         }
-        headers.insert(k.clone(), v.clone());
+        headers.insert(hn.as_str().to_string(), v.clone());
     }
 
     let (expected_status, accept_2xx_3xx) = match hc.status {
@@ -2506,8 +2524,7 @@ fn build_load_balancer_plan(
                     );
                     return ServicePlan::status(503);
                 }
-                if let Err(e) =
-                    crate::tls::load_root_cert_store(entry, "serversTransport.rootCAs")
+                if let Err(e) = crate::tls::load_root_cert_store(entry, "serversTransport.rootCAs")
                 {
                     warn!(
                         provider = t_scope.tag(),
@@ -2578,11 +2595,9 @@ fn build_load_balancer_plan(
                     parse_traefik_duration(raw, false, "forwardingTimeouts.dialTimeout");
             }
             if let Some(ref raw) = ft.response_header_timeout {
-                if let Some(d) = parse_traefik_duration(
-                    raw,
-                    false,
-                    "forwardingTimeouts.responseHeaderTimeout",
-                ) {
+                if let Some(d) =
+                    parse_traefik_duration(raw, false, "forwardingTimeouts.responseHeaderTimeout")
+                {
                     backend_timeout = Some(d);
                     if d > opts.server.timeout {
                         endpoint_timeout = Some(d);
@@ -2626,7 +2641,12 @@ fn build_load_balancer_plan(
         (true, None)
     };
 
-    let any_https = saw_https;
+    let health_check = lb.health_check.as_ref().and_then(translate_health_check);
+    let any_https = saw_https
+        || health_check
+            .as_ref()
+            .and_then(|hc| hc.scheme.as_deref())
+            .is_some_and(|s| s.eq_ignore_ascii_case("https"));
     let has_custom_root_cas = !ca_files.is_empty() || !ca_pems.is_empty();
     let tls_cfg = if any_https {
         let insecure = match explicit_insecure {
@@ -2656,7 +2676,6 @@ fn build_load_balancer_plan(
         None
     };
 
-    let health_check = lb.health_check.as_ref().and_then(translate_health_check);
     let sticky_cookie = lb
         .sticky
         .as_ref()
@@ -2745,15 +2764,19 @@ fn build_weighted_plan(
         return ServicePlan::status(503);
     }
 
-    // Reject conflicting h2c / non-h2c mixing across weighted children
-    let first_h2c = resolved_children[0].1.http2_only;
-    if resolved_children
-        .iter()
-        .any(|(_, b, _)| b.http2_only != first_h2c)
-    {
+    // Fail closed if weighted children have incompatible transport/TLS/Host policies so we never
+    // silently downgrade TLS verification, drop custom rootCAs/mTLS, or mix protocol modes.
+    let first = &resolved_children[0].1;
+    if resolved_children.iter().skip(1).any(|(_, b, _)| {
+        b.http2_only != first.http2_only
+            || b.http1_only != first.http1_only
+            || b.tls != first.tls
+            || b.preserve_host != first.preserve_host
+            || b.host_header != first.host_header
+    }) {
         warn!(
             provider = svc_scope.tag(),
-            "weighted service mixes h2c:// and non-h2c child services; failing closed with 503"
+            "weighted service mixes incompatible child transport/TLS/Host policies; failing closed with 503"
         );
         return ServicePlan::status(503);
     }
@@ -2786,27 +2809,53 @@ fn build_weighted_plan(
         }
     }
 
-    let mut raw_entries: Vec<(String, u128)> = Vec::new();
-    for ((child_weight, backend, _), child_sum) in
-        resolved_children.iter().zip(child_sums.iter().copied())
-    {
-        for h in &backend.hosts {
-            let hw = h.weight().max(1) as u128;
-            let raw = if !lcm_overflowed {
-                (*child_weight as u128)
-                    .saturating_mul(hw)
-                    .saturating_mul(common_lcm / child_sum)
-            } else {
-                // Overflow fallback: preserve proportionality scaled to 1_000_000 per child sum
-                ((*child_weight as u128)
-                    .saturating_mul(hw)
-                    .saturating_mul(1_000_000)
-                    / child_sum)
-                    .max(1)
-            };
-            raw_entries.push((h.url().to_string(), raw.max(1)));
+    let exact_entries: Option<Vec<(String, u128)>> = if !lcm_overflowed {
+        let mut entries = Vec::new();
+        let mut overflowed = false;
+        'exact: for ((child_weight, backend, _), child_sum) in
+            resolved_children.iter().zip(child_sums.iter().copied())
+        {
+            let factor = common_lcm / child_sum;
+            for h in &backend.hosts {
+                let hw = h.weight().max(1) as u128;
+                match (*child_weight as u128)
+                    .checked_mul(hw)
+                    .and_then(|v| v.checked_mul(factor))
+                {
+                    Some(raw) => entries.push((h.url().to_string(), raw.max(1))),
+                    None => {
+                        overflowed = true;
+                        break 'exact;
+                    }
+                }
+            }
         }
-    }
+        (!overflowed).then_some(entries)
+    } else {
+        None
+    };
+
+    let raw_entries: Vec<(String, u128)> = match exact_entries {
+        Some(entries) => entries,
+        None => {
+            // Uniform scaled fallback so no child is asymmetrically clamped on u128 overflow.
+            let mut entries = Vec::new();
+            for ((child_weight, backend, _), child_sum) in
+                resolved_children.iter().zip(child_sums.iter().copied())
+            {
+                for h in &backend.hosts {
+                    let hw = h.weight().max(1) as u128;
+                    let raw = ((*child_weight as u128)
+                        .saturating_mul(hw)
+                        .saturating_mul(1_000_000)
+                        / child_sum)
+                        .max(1);
+                    entries.push((h.url().to_string(), raw));
+                }
+            }
+            entries
+        }
+    };
 
     let mut overall_gcd = raw_entries[0].1;
     for (_, w) in &raw_entries[1..] {
@@ -2834,10 +2883,7 @@ fn build_weighted_plan(
         });
     }
 
-    let endpoint_timeout = resolved_children
-        .iter()
-        .filter_map(|(_, _, t)| *t)
-        .max();
+    let endpoint_timeout = resolved_children.iter().filter_map(|(_, _, t)| *t).max();
     let mut combined_backend = resolved_children.remove(0).1;
     combined_backend.hosts = combined_hosts;
 
@@ -2899,7 +2945,11 @@ fn build_mirroring_plan(
     const MAX_MIRROR_CAP: usize = 1024 * 1024;
     let max_body_size = match mirroring.max_body_size {
         None | Some(-1) => None,
-        Some(n) if n >= 0 => Some((n as usize).min(MAX_MIRROR_CAP)),
+        Some(n) if n >= 0 => Some(
+            usize::try_from(n)
+                .unwrap_or(MAX_MIRROR_CAP)
+                .min(MAX_MIRROR_CAP),
+        ),
         Some(bad) => {
             warn!(
                 max_body_size = bad,
@@ -3359,7 +3409,8 @@ http:
             }
         }"#;
         let http_cfg: TraefikDynamicConfig = serde_json::from_str(http_json).unwrap();
-        let out = translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &test_opts());
+        let out =
+            translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &test_opts());
 
         let idx = |name: &str| {
             out.route_specs
@@ -3406,7 +3457,8 @@ http:
             }
         }"#;
         let http_cfg: TraefikDynamicConfig = serde_json::from_str(http_json).unwrap();
-        let out = translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &test_opts());
+        let out =
+            translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &test_opts());
 
         for name in ["r-ca@http", "r-mtls@http", "r-inline@http"] {
             let idx = out
@@ -3465,7 +3517,8 @@ http:
             }
         }"#;
         let http_cfg: TraefikDynamicConfig = serde_json::from_str(http_json).unwrap();
-        let out = translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &test_opts());
+        let out =
+            translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &test_opts());
 
         let good_idx = out
             .route_specs
@@ -3564,7 +3617,8 @@ http:
             }
         }"#;
         let http_cfg: TraefikDynamicConfig = serde_json::from_str(http_json).unwrap();
-        let out = translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &test_opts());
+        let out =
+            translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &test_opts());
 
         let idx = |name: &str| {
             out.route_specs
@@ -3578,9 +3632,21 @@ http:
         assert_eq!(hosts.len(), 3, "zero-weight child must be excluded");
         // child-a has 2 servers and total weight 3 -> each gets weight 3; child-b has 1 server and weight 1 -> gets weight 2!
         // Total child-a = 6, child-b = 2 => exact 3:1 ratio!
-        let w_a1 = hosts.iter().find(|h| h.url() == "http://127.0.0.1:1001").unwrap().weight();
-        let w_a2 = hosts.iter().find(|h| h.url() == "http://127.0.0.1:1002").unwrap().weight();
-        let w_b1 = hosts.iter().find(|h| h.url() == "http://127.0.0.1:1003").unwrap().weight();
+        let w_a1 = hosts
+            .iter()
+            .find(|h| h.url() == "http://127.0.0.1:1001")
+            .unwrap()
+            .weight();
+        let w_a2 = hosts
+            .iter()
+            .find(|h| h.url() == "http://127.0.0.1:1002")
+            .unwrap()
+            .weight();
+        let w_b1 = hosts
+            .iter()
+            .find(|h| h.url() == "http://127.0.0.1:1003")
+            .unwrap()
+            .weight();
         assert_eq!(w_a1, w_a2);
         assert_eq!(w_a1 + w_a2, w_b1 * 3);
 
@@ -3623,7 +3689,8 @@ http:
             }
         }"#;
         let http_cfg: TraefikDynamicConfig = serde_json::from_str(http_json).unwrap();
-        let out = translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &test_opts());
+        let out =
+            translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &test_opts());
 
         let idx = |name: &str| {
             out.route_specs
@@ -3642,6 +3709,182 @@ http:
         assert_eq!(
             out.gateway_config.endpoints[idx("r-trav@http")].static_status,
             Some(503)
+        );
+    }
+
+    #[test]
+    fn weighted_rejects_incompatible_child_tls_and_disable_http2() {
+        let http_json = r#"{
+            "http": {
+                "serversTransports": {
+                    "t-strict": { "insecureSkipVerify": false, "serverName": "a.internal" },
+                    "t-insecure": { "insecureSkipVerify": true },
+                    "t-h1": { "disableHTTP2": true }
+                },
+                "routers": {
+                    "r-mixed-tls": { "entryPoints": ["web"], "rule": "Host(`mtls.example.com`)", "service": "w-mixed-tls" },
+                    "r-mixed-h1": { "entryPoints": ["web"], "rule": "Host(`mh1.example.com`)", "service": "w-mixed-h1" },
+                    "r-mixed-host": { "entryPoints": ["web"], "rule": "Host(`mhost.example.com`)", "service": "w-mixed-host" }
+                },
+                "services": {
+                    "s-strict": {
+                        "loadBalancer": {
+                            "serversTransport": "t-strict",
+                            "servers": [{ "url": "https://127.0.0.1:8443" }]
+                        }
+                    },
+                    "s-insecure": {
+                        "loadBalancer": {
+                            "serversTransport": "t-insecure",
+                            "servers": [{ "url": "https://127.0.0.1:8444" }]
+                        }
+                    },
+                    "s-h1": {
+                        "loadBalancer": {
+                            "serversTransport": "t-h1",
+                            "servers": [{ "url": "http://127.0.0.1:8081" }]
+                        }
+                    },
+                    "s-auto": {
+                        "loadBalancer": {
+                            "servers": [{ "url": "http://127.0.0.1:8082" }]
+                        }
+                    },
+                    "s-no-pass-host": {
+                        "loadBalancer": {
+                            "passHostHeader": false,
+                            "servers": [{ "url": "http://127.0.0.1:8083" }]
+                        }
+                    },
+                    "w-mixed-tls": {
+                        "weighted": {
+                            "services": [
+                                { "name": "s-strict", "weight": 1 },
+                                { "name": "s-insecure", "weight": 1 }
+                            ]
+                        }
+                    },
+                    "w-mixed-h1": {
+                        "weighted": {
+                            "services": [
+                                { "name": "s-h1", "weight": 1 },
+                                { "name": "s-auto", "weight": 1 }
+                            ]
+                        }
+                    },
+                    "w-mixed-host": {
+                        "weighted": {
+                            "services": [
+                                { "name": "s-auto", "weight": 1 },
+                                { "name": "s-no-pass-host", "weight": 1 }
+                            ]
+                        }
+                    }
+                }
+            }
+        }"#;
+        let http_cfg: TraefikDynamicConfig = serde_json::from_str(http_json).unwrap();
+        let out =
+            translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &test_opts());
+
+        for name in ["r-mixed-tls@http", "r-mixed-h1@http", "r-mixed-host@http"] {
+            let idx = out
+                .route_specs
+                .iter()
+                .position(|(n, _, _, _)| n == name)
+                .unwrap();
+            assert_eq!(
+                out.gateway_config.endpoints[idx].static_status,
+                Some(503),
+                "{name} must fail closed with 503 on incompatible child policies"
+            );
+            assert!(out.gateway_config.endpoints[idx].backends.is_empty());
+        }
+    }
+
+    #[test]
+    fn health_check_headers_deduplicates_validates_host_and_preserves_https_probe_tls() {
+        let http_json = r#"{
+            "http": {
+                "serversTransports": {
+                    "hc-tls": {
+                        "insecureSkipVerify": false,
+                        "serverName": "probe.internal"
+                    }
+                },
+                "routers": {
+                    "r-hc": { "entryPoints": ["web"], "rule": "Host(`hc.example.com`)", "service": "s-hc" },
+                    "r-bad-host": { "entryPoints": ["web"], "rule": "Host(`bh.example.com`)", "service": "s-bad-host" }
+                },
+                "services": {
+                    "s-hc": {
+                        "loadBalancer": {
+                            "serversTransport": "hc-tls",
+                            "servers": [{ "url": "http://127.0.0.1:8080" }],
+                            "healthCheck": {
+                                "path": "/health",
+                                "scheme": "https",
+                                "port": 8443,
+                                "headers": {
+                                    "Host": "first.example.com",
+                                    "host": "second.example.com",
+                                    "X-Check": "ok"
+                                }
+                            }
+                        }
+                    },
+                    "s-bad-host": {
+                        "loadBalancer": {
+                            "servers": [{ "url": "http://127.0.0.1:8080" }],
+                            "healthCheck": {
+                                "path": "/health",
+                                "headers": {
+                                    "Host": "bad host/with/path"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }"#;
+        let http_cfg: TraefikDynamicConfig = serde_json::from_str(http_json).unwrap();
+        let out =
+            translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &test_opts());
+
+        let idx = |name: &str| {
+            out.route_specs
+                .iter()
+                .position(|(n, _, _, _)| n == name)
+                .unwrap()
+        };
+
+        let b_hc = &out.gateway_config.endpoints[idx("r-hc@http")].backends[0];
+        let hc = b_hc.health_check.as_ref().unwrap();
+        // Case-insensitive Host keys must be normalized/deduplicated into a single "host" entry
+        let host_entries: Vec<_> = hc
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("host"))
+            .collect();
+        assert_eq!(host_entries.len(), 1);
+        assert_eq!(host_entries[0].0, "host");
+        assert_eq!(hc.headers.get("x-check").map(String::as_str), Some("ok"));
+        // http:// backend with https healthCheck.scheme must retain serversTransport TLS config
+        let tls = b_hc
+            .tls
+            .as_ref()
+            .expect("HTTPS healthCheck must preserve backend TLS config");
+        assert_eq!(tls.server_name.as_deref(), Some("probe.internal"));
+        assert!(!tls.insecure_skip_verify);
+
+        let b_bad = &out.gateway_config.endpoints[idx("r-bad-host@http")].backends[0];
+        let hc_bad = b_bad.health_check.as_ref().unwrap();
+        assert!(
+            !hc_bad
+                .headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("host")),
+            "invalid Host value in healthCheck.headers must be rejected"
         );
     }
 }

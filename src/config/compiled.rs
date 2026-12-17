@@ -3630,7 +3630,9 @@ impl CompiledEndpoint {
             )?);
         }
 
-        let mut compile_mirror = |m: &super::MirrorConfig, slot_idx: usize| -> Result<Arc<CompiledMirror>, ConfigError> {
+        let mut compile_mirror = |m: &super::MirrorConfig,
+                                  slot_idx: usize|
+         -> Result<Arc<CompiledMirror>, ConfigError> {
             if !m.percentage.is_finite() || !(0.0..=100.0).contains(&m.percentage) {
                 return Err(ConfigError::Compile(format!(
                     "invalid mirror percentage {}",

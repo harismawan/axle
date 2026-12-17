@@ -3785,11 +3785,9 @@ async fn test_pangolin_inbound_proxy_protocol_v1_v2_preserves_client_ip_through_
     let send_raw = |prefix: Vec<u8>| async move {
         let mut sock = TcpStream::connect(gw_addr).await.unwrap();
         sock.write_all(&prefix).await.unwrap();
-        sock.write_all(
-            b"GET /hello HTTP/1.1\r\nHost: pp.example.com\r\nConnection: close\r\n\r\n",
-        )
-        .await
-        .unwrap();
+        sock.write_all(b"GET /hello HTTP/1.1\r\nHost: pp.example.com\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
         let mut resp = Vec::new();
         sock.read_to_end(&mut resp).await.unwrap();
         String::from_utf8_lossy(&resp).into_owned()
@@ -3881,46 +3879,42 @@ async fn test_pangolin_h2c_grpc_cleartext_http2_with_trailers() {
         while let Ok((stream, _)) = h2c_listener.accept().await {
             tokio::spawn(async move {
                 let io = TokioIo::new(stream);
-                let _ = hyper::server::conn::http2::Builder::new(
-                    hyper_util::rt::TokioExecutor::new(),
-                )
-                .serve_connection(
-                    io,
-                    service_fn(|req: Request<Incoming>| async move {
-                        assert_eq!(req.version(), http::Version::HTTP_2);
-                        let ct = req
-                            .headers()
-                            .get("content-type")
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("")
-                            .to_string();
-                        let te = req
-                            .headers()
-                            .get("te")
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("")
-                            .to_string();
-                        let body = req.into_body().collect().await.unwrap().to_bytes();
-                        let mut trailers = http::HeaderMap::new();
-                        trailers.insert("grpc-status", "0".parse().unwrap());
-                        trailers.insert("grpc-message", "ok-from-h2c".parse().unwrap());
-                        let payload = format!(
-                            "v=h2 ct={ct} te={te} len={}",
-                            body.len()
-                        );
-                        Ok::<_, std::convert::Infallible>(
-                            Response::builder()
-                                .status(StatusCode::OK)
-                                .header("content-type", "application/grpc")
-                                .body(TrailerBody {
-                                    data: Some(Bytes::from(payload)),
-                                    trailers: Some(trailers),
-                                })
-                                .unwrap(),
+                let _ =
+                    hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                        .serve_connection(
+                            io,
+                            service_fn(|req: Request<Incoming>| async move {
+                                assert_eq!(req.version(), http::Version::HTTP_2);
+                                let ct = req
+                                    .headers()
+                                    .get("content-type")
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let te = req
+                                    .headers()
+                                    .get("te")
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let body = req.into_body().collect().await.unwrap().to_bytes();
+                                let mut trailers = http::HeaderMap::new();
+                                trailers.insert("grpc-status", "0".parse().unwrap());
+                                trailers.insert("grpc-message", "ok-from-h2c".parse().unwrap());
+                                let payload = format!("v=h2 ct={ct} te={te} len={}", body.len());
+                                Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/grpc")
+                                        .body(TrailerBody {
+                                            data: Some(Bytes::from(payload)),
+                                            trailers: Some(trailers),
+                                        })
+                                        .unwrap(),
+                                )
+                            }),
                         )
-                    }),
-                )
-                .await;
+                        .await;
             });
         }
     });
@@ -3983,10 +3977,12 @@ async fn test_pangolin_h2c_grpc_cleartext_http2_with_trailers() {
 
     // Send a cleartext HTTP/2 (h2c) gRPC request to the Pangolin gateway
     let stream = TcpStream::connect(gw_addr).await.unwrap();
-    let (mut sender, conn) =
-        hyper::client::conn::http2::handshake(hyper_util::rt::TokioExecutor::new(), TokioIo::new(stream))
-            .await
-            .unwrap();
+    let (mut sender, conn) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        TokioIo::new(stream),
+    )
+    .await
+    .unwrap();
     tokio::spawn(async move {
         let _ = conn.await;
     });
@@ -4049,10 +4045,7 @@ async fn test_pangolin_servers_transport_root_cas_mtls_disable_http2_and_timeout
     let other_ca_key = rcgen::KeyPair::generate().unwrap();
     let other_ca_pem = other_ca_params.self_signed(&other_ca_key).unwrap().pem();
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "axle-p2-transport-{}",
-        std::process::id()
-    ));
+    let tmp_dir = std::env::temp_dir().join(format!("axle-p2-transport-{}", std::process::id()));
     std::fs::create_dir_all(&tmp_dir).unwrap();
     let ca_path = tmp_dir.join("ca.pem");
     let cli_cert_path = tmp_dir.join("client.crt");
@@ -4077,7 +4070,9 @@ async fn test_pangolin_servers_transport_root_cas_mtls_disable_http2_and_timeout
         while let Ok((tcp, _)) = auto_listener.accept().await {
             let acc = auto_acceptor.clone();
             tokio::spawn(async move {
-                let Ok(tls) = acc.accept(tcp).await else { return };
+                let Ok(tls) = acc.accept(tcp).await else {
+                    return;
+                };
                 let alpn = tls
                     .get_ref()
                     .1
@@ -4129,7 +4124,9 @@ async fn test_pangolin_servers_transport_root_cas_mtls_disable_http2_and_timeout
         while let Ok((tcp, _)) = mtls_listener.accept().await {
             let acc = mtls_acceptor.clone();
             tokio::spawn(async move {
-                let Ok(tls) = acc.accept(tcp).await else { return };
+                let Ok(tls) = acc.accept(tcp).await else {
+                    return;
+                };
                 let has_peer_cert = tls
                     .get_ref()
                     .1
@@ -4143,9 +4140,7 @@ async fn test_pangolin_servers_transport_root_cas_mtls_disable_http2_and_timeout
                             Ok::<_, std::convert::Infallible>(
                                 Response::builder()
                                     .status(StatusCode::OK)
-                                    .body(Full::new(Bytes::from(format!(
-                                        "mtls={has_peer_cert}"
-                                    ))))
+                                    .body(Full::new(Bytes::from(format!("mtls={has_peer_cert}"))))
                                     .unwrap(),
                             )
                         }),
@@ -4380,11 +4375,8 @@ async fn test_pangolin_load_balancer_health_check_sticky_attrs_and_preserve_path
         async move {
             let path = req.uri().path().to_string();
             if path == "/healthz" {
-                let host_ok = req
-                    .headers()
-                    .get(HOST)
-                    .and_then(|v| v.to_str().ok())
-                    == Some("probe.internal");
+                let host_ok =
+                    req.headers().get(HOST).and_then(|v| v.to_str().ok()) == Some("probe.internal");
                 let tok_ok = req
                     .headers()
                     .get("x-probe-key")
@@ -4558,7 +4550,10 @@ async fn test_pangolin_load_balancer_health_check_sticky_attrs_and_preserve_path
             .text()
             .await
             .unwrap();
-        assert_eq!(body, "b2:/work", "unhealthy b1 must be ejected by healthCheck");
+        assert_eq!(
+            body, "b2:/work",
+            "unhealthy b1 must be ejected by healthCheck"
+        );
     }
 
     // Sticky cookie emits full attributes and pins subsequent requests
@@ -4579,7 +4574,10 @@ async fn test_pangolin_load_balancer_health_check_sticky_attrs_and_preserve_path
     let first_body = r_sticky.text().await.unwrap();
     assert!(sc_hdr.starts_with("lb_pin="), "got: {sc_hdr}");
     assert!(sc_hdr.contains("; Path=/api"), "got: {sc_hdr}");
-    assert!(sc_hdr.contains("; Domain=sticky.example.com"), "got: {sc_hdr}");
+    assert!(
+        sc_hdr.contains("; Domain=sticky.example.com"),
+        "got: {sc_hdr}"
+    );
     assert!(sc_hdr.contains("; Max-Age=1800"), "got: {sc_hdr}");
     assert!(sc_hdr.contains("; HttpOnly"), "got: {sc_hdr}");
     assert!(sc_hdr.contains("; Secure"), "got: {sc_hdr}");
@@ -4643,7 +4641,9 @@ async fn test_pangolin_weighted_mirroring_and_failover_services() {
         let bodies = Arc::clone(&s1_ref);
         async move {
             let b = req.into_body().collect().await.unwrap().to_bytes();
-            bodies.write().push(String::from_utf8_lossy(&b).into_owned());
+            bodies
+                .write()
+                .push(String::from_utf8_lossy(&b).into_owned());
             Response::builder()
                 .status(StatusCode::OK)
                 .body(Full::new(Bytes::new()))
@@ -4657,7 +4657,9 @@ async fn test_pangolin_weighted_mirroring_and_failover_services() {
         let bodies = Arc::clone(&s2_ref);
         async move {
             let b = req.into_body().collect().await.unwrap().to_bytes();
-            bodies.write().push(String::from_utf8_lossy(&b).into_owned());
+            bodies
+                .write()
+                .push(String::from_utf8_lossy(&b).into_owned());
             Response::builder()
                 .status(StatusCode::OK)
                 .body(Full::new(Bytes::new()))

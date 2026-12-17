@@ -1587,10 +1587,22 @@ fn validate_backend(
             }
         }
         for (k, v) in &hc.headers {
-            if http::header::HeaderName::from_bytes(k.as_bytes()).is_err() {
-                errors.push(format!(
-                    "{b_prefix}.health_check.headers key '{k}' is not a valid HTTP header name"
-                ));
+            match http::header::HeaderName::from_bytes(k.as_bytes()) {
+                Ok(hn) => {
+                    if hn == http::header::HOST {
+                        let trimmed = v.trim();
+                        if trimmed.is_empty() || trimmed.parse::<http::uri::Authority>().is_err() {
+                            errors.push(format!(
+                                "{b_prefix}.health_check.headers['{k}'] '{v}' is not a valid Host value"
+                            ));
+                        }
+                    }
+                }
+                Err(_) => {
+                    errors.push(format!(
+                        "{b_prefix}.health_check.headers key '{k}' is not a valid HTTP header name"
+                    ));
+                }
             }
             if HeaderValue::from_str(v).is_err() {
                 errors.push(format!(
@@ -4062,5 +4074,25 @@ endpoints:
       - hosts: ["http://127.0.0.1:9001"]
 "#;
         assert!(GatewayConfig::from_yaml_str(pp_sep).is_ok());
+    }
+
+    #[test]
+    fn health_check_headers_rejects_invalid_host_value() {
+        let yaml = r#"
+version: 1
+endpoints:
+  - path: "/ok"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        health_check:
+          path: "/health"
+          headers:
+            Host: "bad host/path"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml).unwrap_err().to_string();
+        assert!(
+            err.contains("is not a valid Host value"),
+            "expected invalid Host error, got: {err}"
+        );
     }
 }

@@ -510,17 +510,15 @@ impl GatewayState {
                 .all_endpoints()
                 .flat_map(|ep| {
                     let key = ep.metrics_key.clone();
-                    let fb_keys = (0..ep.fallback_backends.len())
-                        .map({
-                            let key = key.clone();
-                            move |idx| (key.clone(), 1_000_000usize.saturating_add(idx))
-                        });
+                    let fb_keys = (0..ep.fallback_backends.len()).map({
+                        let key = key.clone();
+                        move |idx| (key.clone(), 1_000_000usize.saturating_add(idx))
+                    });
                     let mirror_key = ep.mirror.as_ref().map(|_| (key.clone(), usize::MAX));
-                    let extra_mirror_keys = (0..ep.extra_mirrors.len())
-                        .map({
-                            let key = key.clone();
-                            move |idx| (key.clone(), usize::MAX - 1 - idx)
-                        });
+                    let extra_mirror_keys = (0..ep.extra_mirrors.len()).map({
+                        let key = key.clone();
+                        move |idx| (key.clone(), usize::MAX - 1 - idx)
+                    });
                     (0..ep.backends.len())
                         .map(move |idx| (key.clone(), idx))
                         .chain(fb_keys)
