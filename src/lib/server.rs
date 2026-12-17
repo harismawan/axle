@@ -1906,23 +1906,28 @@ async fn serve_stream_with_optional_tls<S>(
                     return;
                 }
             };
-            if let Some(route) = routes
-                .iter()
-                .find(|r| r.rule.matches(sni.as_deref(), peer_addr.ip()))
-            {
-                let access_log = holder.load().pangolin_access_log.clone();
-                crate::proxy::l4::tcp::serve_matched_passthrough_stream(
-                    stream,
-                    peeked,
-                    peer_addr,
-                    local_addr,
-                    route,
-                    sni.as_deref(),
-                    access_log.as_deref(),
-                    conn_shutdown,
-                )
-                .await;
-                return;
+            // Gate HTTPS (`websecure`) TLS passthrough strictly on a valid extracted TLS ClientHello
+            // SNI so non-TLS plaintext, 0-byte EOF, malformed records, and timed-out connections
+            // never match passthrough rules (including `!HostSNI(...)`) and fall through to TLS termination.
+            if let Some(sni_host) = sni.as_deref() {
+                if let Some(route) = routes
+                    .iter()
+                    .find(|r| r.rule.matches(Some(sni_host), peer_addr.ip()))
+                {
+                    let access_log = holder.load().pangolin_access_log.clone();
+                    crate::proxy::l4::tcp::serve_matched_passthrough_stream(
+                        stream,
+                        peeked,
+                        peer_addr,
+                        local_addr,
+                        route,
+                        Some(sni_host),
+                        access_log.as_deref(),
+                        conn_shutdown,
+                    )
+                    .await;
+                    return;
+                }
             }
             let remaining_tls_timeout = tls_handshake_timeout
                 .saturating_sub(peek_started.elapsed())
@@ -2201,6 +2206,7 @@ async fn serve_listener_inner(
                 if tcp_nodelay {
                     let _ = stream.set_nodelay(true);
                 }
+                let conn_local_addr = stream.local_addr().unwrap_or(listener_local_addr);
 
                 let holder = Arc::clone(&state_holder);
                 let conn_shutdown = shutdown_rx.clone();
@@ -2259,7 +2265,7 @@ async fn serve_listener_inner(
                             prefixed,
                             holder,
                             effective_peer,
-                            listener_local_addr,
+                            conn_local_addr,
                             acceptor,
                             tls_handshake_timeout,
                             allow_l7_proxy_trust,
@@ -2273,7 +2279,7 @@ async fn serve_listener_inner(
                             stream,
                             holder,
                             peer_addr,
-                            listener_local_addr,
+                            conn_local_addr,
                             acceptor,
                             tls_handshake_timeout,
                             true,

@@ -439,6 +439,13 @@ impl L4Manager {
                     if let Some(running) = map.get(&addr) {
                         if running.targets.load().as_ref() != target_set {
                             running.targets.store(Arc::new(target_set.clone()));
+                            #[cfg(feature = "pangolin")]
+                            if !target_set.routes.is_empty() {
+                                info!(listen = %addr, routes = target_set.routes.len(), "hot-swapped L4 TCP routes");
+                            } else {
+                                info!(listen = %addr, servers = ?target_set.servers, "hot-swapped L4 TCP targets");
+                            }
+                            #[cfg(not(feature = "pangolin"))]
                             info!(listen = %addr, servers = ?target_set.servers, "hot-swapped L4 TCP targets");
                         }
                     }

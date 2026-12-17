@@ -4650,3 +4650,587 @@ async fn test_custom_tcp_udp_entrypoints_and_l4_access_logs() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+fn build_tls_connector_with_client_cert(
+    server_cert_pem: &str,
+    client_cert_pem: &str,
+    client_key_pem: &str,
+    alpn: Vec<Vec<u8>>,
+) -> tokio_rustls::TlsConnector {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let mut roots = rustls::RootCertStore::empty();
+    for c in CertificateDer::pem_slice_iter(server_cert_pem.as_bytes()) {
+        roots.add(c.unwrap()).unwrap();
+    }
+    let client_certs: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_slice_iter(client_cert_pem.as_bytes())
+            .map(|c| c.unwrap())
+            .collect();
+    let client_key = PrivateKeyDer::from_pem_slice(client_key_pem.as_bytes()).unwrap();
+    let mut cfg = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(client_certs, client_key)
+        .unwrap();
+    cfg.alpn_protocols = alpn;
+    tokio_rustls::TlsConnector::from(Arc::new(cfg))
+}
+
+#[tokio::test]
+async fn test_tcp_tls_termination_per_route_mtls_fail_closed_and_l7_isolation() {
+    let (plain_up_addr, _stop_up) = spawn_plain_tcp_echo_backend("tcp-mtls").await;
+    let (l7_up_addr, _stop_l7) = spawn_echo_backend("l7-open-app").await;
+
+    // Server cert covering `shared.example.com`, `db.example.com`, and `other.example.com`
+    let server_ck = rcgen::generate_simple_self_signed(vec![
+        "shared.example.com".into(),
+        "db.example.com".into(),
+        "other.example.com".into(),
+    ])
+    .unwrap();
+    let server_cert_pem = server_ck.cert.pem();
+    let server_key_pem = server_ck.signing_key.serialize_pem();
+
+    // Client CA + signed client cert
+    let mut ca_params = rcgen::CertificateParams::new(vec![]).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_pem = ca_cert.pem();
+    let ca_issuer = rcgen::Issuer::new(ca_params, ca_key);
+
+    let mut client_params = rcgen::CertificateParams::new(vec!["tcp-client.local".into()]).unwrap();
+    client_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "pg-client");
+    let client_key = rcgen::KeyPair::generate().unwrap();
+    let client_cert = client_params.signed_by(&client_key, &ca_issuer).unwrap();
+    let client_cert_pem = client_cert.pem();
+    let client_key_pem = client_key.serialize_pem();
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "axle-tcp-mtls-blocker1-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let cert_path = tmp_dir.join("server.crt");
+    let key_path = tmp_dir.join("server.key");
+    std::fs::write(&cert_path, &server_cert_pem).unwrap();
+    std::fs::write(&key_path, &server_key_pem).unwrap();
+
+    let port_wild_mtls = find_free_tcp_port();
+    let port_unknown_opt = find_free_tcp_port();
+    let port_remote_path = find_free_tcp_port();
+    let port_or_ip_mtls = find_free_tcp_port();
+    let port_shared_l4 = find_free_tcp_port();
+
+    let pangolin_json = serde_json::json!({
+        "tls": {
+            "options": {
+                "strict-mtls": {
+                    "clientAuth": {
+                        "caFiles": [ca_pem],
+                        "clientAuthType": "RequireAndVerifyClientCert"
+                    }
+                },
+                "remote-path-mtls": {
+                    "clientAuth": {
+                        "caFiles": ["/etc/passwd"],
+                        "clientAuthType": "RequireAndVerifyClientCert"
+                    }
+                }
+            }
+        },
+        "http": {
+            "routers": {
+                "l7-shared": {
+                    "entryPoints": ["websecure"],
+                    "rule": "Host(`shared.example.com`)",
+                    "service": "l7-svc",
+                    "tls": {}
+                }
+            },
+            "services": {
+                "l7-svc": {
+                    "loadBalancer": { "servers": [{ "url": format!("http://{l7_up_addr}") }] }
+                }
+            }
+        },
+        "tcp": {
+            "routers": {
+                // (a) HostSNI(*) + strict mTLS
+                "wild-mtls": {
+                    "entryPoints": [format!("tcp-{port_wild_mtls}")],
+                    "rule": "HostSNI(`*`)",
+                    "service": "pg-svc",
+                    "tls": { "options": "strict-mtls" }
+                },
+                // (b1) HostSNI(*) + unknown tls.options -> fail closed
+                "wild-unknown": {
+                    "entryPoints": [format!("tcp-{port_unknown_opt}")],
+                    "rule": "HostSNI(`*`)",
+                    "service": "pg-svc",
+                    "tls": { "options": "does-not-exist" }
+                },
+                // (b2) HostSNI(*) + remote @http local-path caFiles -> fail closed
+                "wild-remote-path": {
+                    "entryPoints": [format!("tcp-{port_remote_path}")],
+                    "rule": "HostSNI(`*`)",
+                    "service": "pg-svc",
+                    "tls": { "options": "remote-path-mtls" }
+                },
+                // (c) HostSNI(db) || ClientIP(127.0.0.1) + strict mTLS (matches via ClientIP on mismatched SNI!)
+                "or-ip-mtls": {
+                    "entryPoints": [format!("tcp-{port_or_ip_mtls}")],
+                    "rule": "HostSNI(`db.example.com`) || ClientIP(`127.0.0.1`)",
+                    "service": "pg-svc",
+                    "tls": { "options": "strict-mtls" }
+                },
+                // (d) L4 TCP mTLS on shared.example.com must NOT pollute L7 :443 on shared.example.com!
+                "l4-shared-mtls": {
+                    "entryPoints": [format!("tcp-{port_shared_l4}")],
+                    "rule": "HostSNI(`shared.example.com`)",
+                    "service": "pg-svc",
+                    "tls": { "options": "strict-mtls" }
+                }
+            },
+            "services": {
+                "pg-svc": {
+                    "loadBalancer": { "servers": [{ "address": plain_up_addr.to_string() }] }
+                }
+            }
+        }
+    });
+
+    let (mock_addr, _stop_mock) = spawn_http_mock(move |_| {
+        let body = serde_json::to_vec(&pangolin_json).unwrap();
+        async move {
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(body)))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let ctrl_cfg = PangolinControllerConfig {
+        endpoint: format!("http://{mock_addr}/api/v1/traefik-config"),
+        poll_interval: Duration::from_millis(100),
+        config_token: None,
+        api_base_url: format!("http://{mock_addr}/api/v1"),
+        dynamic_config_path: None,
+        dashboard_domain: None,
+        dashboard_next_url: "http://127.0.0.1:1".into(),
+        dashboard_api_url: "http://127.0.0.1:1".into(),
+        http_entrypoint: "web".into(),
+        https_entrypoint: "websecure".into(),
+        web_middlewares: Vec::new(),
+        websecure_middlewares: Vec::new(),
+        allow_encoded_slash: false,
+        access_log_file: None,
+        insecure_skip_verify: true,
+        trust_ips: Vec::new(),
+        disable_default_cf_ips: false,
+        allow_raw_resources: true,
+        l4_bind_ip: "127.0.0.1".parse().unwrap(),
+        tcp_entrypoints: Default::default(),
+        udp_entrypoints: Default::default(),
+        server: ServerConfig::default(),
+        tls_enabled: true,
+        acme: AcmeManagerConfig {
+            enabled: false,
+            tls_enabled: true,
+            email: String::new(),
+            directory_url: String::new(),
+            storage_dir: tmp_dir.clone(),
+            dns_provider: None,
+            static_cert_path: Some(cert_path),
+            static_key_path: Some(key_path),
+            import_traefik_acme: None,
+        },
+    };
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let handles = spawn_pangolin_reconciler(ctrl_cfg, stop_rx).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), handles.reconciled.notified())
+        .await
+        .expect("reconcile completed");
+
+    // Serve L7 HTTPS on a local listener to test (d) L7 isolation
+    let l7_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let l7_addr = l7_listener.local_addr().unwrap();
+    let (l7_stop_tx, l7_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let l7_state = Arc::clone(&handles.state_holder);
+    let l7_tls = Arc::clone(&handles.tls_holder);
+    let l7_srv = tokio::spawn(async move {
+        serve_with_listener_and_tls_holder(l7_listener, l7_state, l7_tls, async move {
+            let _ = l7_stop_rx.await;
+        })
+        .await
+    });
+
+    let no_cert_conn = build_tls_connector_trusting_pem(&server_cert_pem);
+    let mtls_conn = build_tls_connector_with_client_cert(
+        &server_cert_pem,
+        &client_cert_pem,
+        &client_key_pem,
+        vec![b"postgresql".to_vec()],
+    );
+
+    // Wait for L4 listener readiness
+    for _ in 0..40 {
+        if TcpStream::connect(("127.0.0.1", port_wild_mtls))
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Helper: attempt a TLS round-trip (some TLS 1.3 alerts arrive on first read after connect)
+    async fn try_tls_echo(
+        conn: &tokio_rustls::TlsConnector,
+        port: u16,
+        sni: &str,
+        msg: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let tcp = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .map_err(|e| e.to_string())?;
+        let name = rustls::pki_types::ServerName::try_from(sni.to_string()).unwrap();
+        let mut tls = conn.connect(name, tcp).await.map_err(|e| e.to_string())?;
+        // Verify raw TCP TLS termination did NOT select HTTP ALPN (`h2` / `http/1.1`)
+        if let Some(proto) = tls.get_ref().1.alpn_protocol() {
+            if proto == b"h2" || proto == b"http/1.1" {
+                return Err(format!(
+                    "raw TCP TLS unexpectedly negotiated HTTP ALPN: {:?}",
+                    String::from_utf8_lossy(proto)
+                ));
+            }
+        }
+        tls.write_all(msg).await.map_err(|e| e.to_string())?;
+        let mut buf = [0u8; 64];
+        let n = tls.read(&mut buf).await.map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("EOF (rejected)".to_string());
+        }
+        Ok(buf[..n].to_vec())
+    }
+
+    // (a) HostSNI(*) + strict-mtls: unauthenticated client REJECTED, valid client cert ACCEPTED (with no HTTP ALPN!)
+    assert!(
+        try_tls_echo(&no_cert_conn, port_wild_mtls, "db.example.com", b"unauth")
+            .await
+            .is_err(),
+        "HostSNI(*) + strict-mtls MUST reject unauthenticated client"
+    );
+    let ok_wild = try_tls_echo(&mtls_conn, port_wild_mtls, "db.example.com", b"authed")
+        .await
+        .expect("HostSNI(*) + strict-mtls MUST accept valid client cert");
+    assert_eq!(ok_wild, b"tcp-mtls:authed");
+
+    // (b1) HostSNI(*) + unknown tls.options MUST fail closed even with a valid client cert
+    assert!(
+        try_tls_echo(&mtls_conn, port_unknown_opt, "db.example.com", b"nope")
+            .await
+            .is_err(),
+        "HostSNI(*) + unknown tls.options MUST fail closed"
+    );
+
+    // (b2) HostSNI(*) + remote @http local-path caFiles MUST fail closed even with a valid client cert
+    assert!(
+        try_tls_echo(&mtls_conn, port_remote_path, "db.example.com", b"nope")
+            .await
+            .is_err(),
+        "HostSNI(*) + remote local-path caFiles MUST fail closed"
+    );
+
+    // (c) HostSNI(db) || ClientIP(127.0.0.1): mismatched SNI (`other.example.com`) STILL enforces mTLS!
+    assert!(
+        try_tls_echo(
+            &no_cert_conn,
+            port_or_ip_mtls,
+            "other.example.com",
+            b"unauth"
+        )
+        .await
+        .is_err(),
+        "HostSNI || ClientIP with mismatched SNI MUST still enforce mTLS"
+    );
+    let ok_or_ip = try_tls_echo(&mtls_conn, port_or_ip_mtls, "other.example.com", b"ip-ok")
+        .await
+        .expect("HostSNI || ClientIP with mismatched SNI + valid client cert MUST succeed");
+    assert_eq!(ok_or_ip, b"tcp-mtls:ip-ok");
+
+    // (d) L4 TCP mTLS on `shared.example.com` rejects unauthenticated L4 client,
+    //     while L7 `:443` on `shared.example.com` remains OPEN without mTLS pollution!
+    assert!(
+        try_tls_echo(
+            &no_cert_conn,
+            port_shared_l4,
+            "shared.example.com",
+            b"l4-noauth"
+        )
+        .await
+        .is_err(),
+        "L4 TCP mTLS on shared.example.com MUST reject unauthenticated client"
+    );
+    {
+        let tcp = TcpStream::connect(l7_addr).await.unwrap();
+        let sni =
+            rustls::pki_types::ServerName::try_from("shared.example.com".to_string()).unwrap();
+        let mut tls = no_cert_conn
+            .connect(sni, tcp)
+            .await
+            .expect("L7 HTTPS on shared.example.com MUST NOT require client cert from L4 router");
+        tls.write_all(
+            b"GET /isolated HTTP/1.1\r\nHost: shared.example.com\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut resp = Vec::new();
+        tls.read_to_end(&mut resp).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 200") && resp_str.contains("l7-open-app"),
+            "expected L7 200 OK unaffected by L4 TCP mTLS, got: {resp_str}"
+        );
+    }
+
+    let _ = l7_stop_tx.send(());
+    let _ = l7_srv.await;
+    let _ = stop_tx.send(true);
+    let l4 = Arc::clone(&handles.l4_manager);
+    tokio::task::spawn_blocking(move || l4.shutdown_all())
+        .await
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn test_websecure_passthrough_rejects_wildcard_and_plaintext_on_negated_sni() {
+    let (l7_cert, l7_key) = generate_self_signed_pem_pair("app.example.com");
+    let (db_cert, db_key) = generate_self_signed_pem_pair("db.example.com");
+    let (db_up_addr, _stop_db) = spawn_tls_echo_backend(&db_cert, &db_key, "neg-db").await;
+    let (plain_up_addr, _stop_plain) = spawn_plain_tcp_echo_backend("must-not-reach").await;
+
+    // 1. Translator MUST reject wildcard `HostSNI(*)` and `ClientIP`-only passthrough routers on `websecure`
+    let wild_json = serde_json::json!({
+        "tcp": {
+            "routers": {
+                "bad-wild": {
+                    "entryPoints": ["websecure"],
+                    "rule": "HostSNI(`*`)",
+                    "service": "plain-svc",
+                    "tls": { "passthrough": true }
+                },
+                "bad-ip-only": {
+                    "entryPoints": ["websecure"],
+                    "rule": "ClientIP(`127.0.0.1`)",
+                    "service": "plain-svc",
+                    "tls": { "passthrough": true }
+                },
+                "neg-sni": {
+                    "entryPoints": ["websecure"],
+                    "rule": "!HostSNI(`app.example.com`)",
+                    "service": "db-svc",
+                    "tls": { "passthrough": true }
+                }
+            },
+            "services": {
+                "plain-svc": { "loadBalancer": { "servers": [{ "address": plain_up_addr.to_string() }] } },
+                "db-svc": { "loadBalancer": { "servers": [{ "address": db_up_addr.to_string() }] } }
+            }
+        }
+    });
+    let http_cfg: TraefikDynamicConfig = serde_json::from_value(wild_json).unwrap();
+    let opts = TranslatorOptions {
+        server: ServerConfig::default(),
+        http_entrypoint: "web".into(),
+        https_entrypoint: "websecure".into(),
+        web_middlewares: Vec::new(),
+        websecure_middlewares: Vec::new(),
+        api_base_url: "http://127.0.0.1:3001".into(),
+        insecure_skip_verify: true,
+        trust_ips: Vec::new(),
+        disable_default_cf_ips: false,
+        allow_raw_resources: true,
+        tcp_entrypoints: Default::default(),
+        udp_entrypoints: Default::default(),
+    };
+    let tr = translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &opts);
+    assert_eq!(
+        tr.https_tcp_passthrough.len(),
+        1,
+        "HostSNI(*) and ClientIP-only MUST be rejected on websecure"
+    );
+    assert_eq!(tr.https_tcp_passthrough[0].router_name, "neg-sni@http");
+
+    // 2. At runtime on websecure with `!HostSNI(app.example.com)`:
+    //    - Non-TLS plaintext MUST NOT match passthrough (must fall through to TLS termination and fail closed)
+    //    - Valid TLS ClientHello with SNI `db.example.com` STILL matches `!HostSNI(app.example.com)`
+    let mut state = GatewayState::from_pangolin(
+        &tr.gateway_config,
+        tr.pangolin_extras,
+        tr.route_specs,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    state.https_tcp_passthrough = Arc::new(tr.https_tcp_passthrough);
+    let state_holder = Arc::new(ArcSwap::from_pointee(state));
+    let tls_holder = Arc::new(ArcSwap::from_pointee(Some(build_tls_acceptor_for_pem(
+        &l7_cert, &l7_key,
+    ))));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let https_addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv = tokio::spawn(async move {
+        serve_with_listener_and_tls_holder(listener, state_holder, tls_holder, async move {
+            let _ = stop_rx.await;
+        })
+        .await
+    });
+
+    // Non-TLS plaintext must NOT reach backend (TLS server rejects with alert/EOF)
+    {
+        let mut sock = TcpStream::connect(https_addr).await.unwrap();
+        sock.write_all(b"GET / HTTP/1.1\r\nHost: evil\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 64];
+        let res = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut buf))
+            .await
+            .expect("plaintext connection must terminate promptly");
+        if let Ok(n) = res {
+            assert!(
+                !buf[..n].starts_with(b"neg-db:") && !buf[..n].starts_with(b"must-not-reach:"),
+                "plaintext MUST NOT be forwarded to TCP passthrough backend"
+            );
+        }
+    }
+
+    // Valid TLS ClientHello with SNI `db.example.com` matches `!HostSNI(app.example.com)` cleanly
+    {
+        let db_conn = build_tls_connector_trusting_pem(&db_cert);
+        let tcp = TcpStream::connect(https_addr).await.unwrap();
+        let sni = rustls::pki_types::ServerName::try_from("db.example.com".to_string()).unwrap();
+        let mut tls = db_conn.connect(sni, tcp).await.unwrap();
+        tls.write_all(b"ok-tls").await.unwrap();
+        let mut buf = [0u8; 64];
+        let n = tls.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"neg-db:ok-tls");
+    }
+
+    let _ = stop_tx.send(());
+    let _ = srv.await;
+}
+
+#[test]
+fn test_tcp_provider_isolation_http_cannot_backfill_or_override_file_resources() {
+    use axle::proxy::l4::proxy_protocol::ProxyProtocolOutVersion;
+    use axle::proxy::l4::tcp::CompiledTcpMiddleware;
+
+    // Trusted local `@file` defines:
+    // - router `file-r` referencing unqualified middleware `admin-only` (missing in @file!)
+    //   and service `file-svc` referencing unqualified transport `local-pp` (missing in @file!)
+    // - service `shared-file-svc` referencing unqualified transport `pp-custom` (defined in @file as v2!)
+    let file_yaml = r#"
+tcp:
+  serversTransports:
+    pp-custom:
+      proxyProtocol:
+        version: 2
+  routers:
+    file-r:
+      entryPoints: [tcp-5501]
+      rule: "HostSNI(`*`)"
+      middlewares: [admin-only]
+      service: file-svc
+  services:
+    file-svc:
+      loadBalancer:
+        servers:
+          - address: "127.0.0.1:9001"
+        serversTransport: local-pp
+    shared-file-svc:
+      loadBalancer:
+        servers:
+          - address: "127.0.0.1:9002"
+        serversTransport: pp-custom
+"#;
+    let file_cfg: TraefikDynamicConfig = serde_saphyr::from_str(file_yaml).unwrap();
+
+    // Untrusted remote `@http` tries to:
+    // 1. Backfill `admin-only` with `0.0.0.0/0` (open to world!)
+    // 2. Backfill `local-pp` with PROXY protocol v1
+    // 3. Shadow `pp-custom` with PROXY protocol v1 while an `@http` router points to `shared-file-svc@file`
+    let http_json = serde_json::json!({
+        "tcp": {
+            "middlewares": {
+                "admin-only": {
+                    "ipAllowList": { "sourceRange": ["0.0.0.0/0"] }
+                }
+            },
+            "serversTransports": {
+                "local-pp": { "proxyProtocol": { "version": 1 } },
+                "pp-custom": { "proxyProtocol": { "version": 1 } }
+            },
+            "routers": {
+                "http-using-file-svc": {
+                    "entryPoints": ["tcp-5502"],
+                    "rule": "HostSNI(`*`)",
+                    "service": "shared-file-svc@file"
+                }
+            }
+        }
+    });
+    let http_cfg: TraefikDynamicConfig = serde_json::from_value(http_json).unwrap();
+
+    let opts = TranslatorOptions {
+        server: ServerConfig::default(),
+        http_entrypoint: "web".into(),
+        https_entrypoint: "websecure".into(),
+        web_middlewares: Vec::new(),
+        websecure_middlewares: Vec::new(),
+        api_base_url: "http://127.0.0.1:3001".into(),
+        insecure_skip_verify: true,
+        trust_ips: Vec::new(),
+        disable_default_cf_ips: false,
+        allow_raw_resources: true,
+        tcp_entrypoints: Default::default(),
+        udp_entrypoints: Default::default(),
+    };
+    let tr = translate_pangolin_configs(&file_cfg, &http_cfg, &opts);
+
+    // 1. `file-r` MUST NOT inherit `@http`'s `admin-only` (must fail closed with RejectAll!)
+    //    AND `file-svc` MUST NOT inherit `@http`'s `local-pp` (proxy_protocol must be None!)
+    let port_5501 = tr.l4_state.tcp_ports.get(&5501).expect("port 5501 present");
+    assert_eq!(port_5501.routes.len(), 1);
+    assert_eq!(
+        port_5501.routes[0].middlewares,
+        vec![CompiledTcpMiddleware::RejectAll],
+        "@http MUST NOT backfill missing @file TCP middleware"
+    );
+    assert_eq!(
+        port_5501.routes[0].proxy_protocol, None,
+        "@http MUST NOT backfill missing @file TCP serversTransport"
+    );
+
+    // 2. `http-using-file-svc` -> `shared-file-svc@file` MUST resolve `pp-custom` in `svc_scope = File` (V2),
+    //    NOT in router's `Http` scope (V1)!
+    let port_5502 = tr.l4_state.tcp_ports.get(&5502).expect("port 5502 present");
+    assert_eq!(
+        port_5502.proxy_protocol,
+        Some(ProxyProtocolOutVersion::V2),
+        "TCP serversTransport MUST resolve in service's provider scope (@file -> V2), not router's (@http -> V1)"
+    );
+}

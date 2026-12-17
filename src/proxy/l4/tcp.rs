@@ -27,13 +27,16 @@ const TCP_COPY_BUF_BYTES: usize = 32 * 1024;
 /// Hard cap on distinct client IP entries tracked by a single `inFlightConn` limiter.
 const MAX_INFLIGHT_IP_ENTRIES: usize = 65_536;
 
-/// Runtime hooks shared with L4 TCP/UDP listeners (live TLS acceptor for TCP TLS termination
-/// and optional non-blocking Pangolin access log writer).
+/// Runtime hooks shared with L4 TCP/UDP listeners (live SNI cert resolver & TLS options
+/// for per-route raw TCP TLS termination, plus optional non-blocking Pangolin access log writer).
 #[derive(Clone, Default)]
 pub struct L4RuntimeContext {
-    pub tls_holder: Option<crate::server::TlsAcceptorHolder>,
     #[cfg(feature = "pangolin")]
-    pub per_host_tls: Option<Arc<ArcSwap<Option<Arc<crate::tls::PerHostTlsConfig>>>>>,
+    pub tcp_cert_resolver: Option<Arc<ArcSwap<crate::tls::SniCertResolver>>>,
+    #[cfg(feature = "pangolin")]
+    pub tls_options: Option<Arc<ArcSwap<crate::tls::TlsServerOptions>>>,
+    #[cfg(feature = "pangolin")]
+    pub tls_gen: Option<Arc<std::sync::atomic::AtomicU64>>,
     #[cfg(feature = "pangolin")]
     pub access_log: Option<Arc<crate::pangolin::access_log::PangolinAccessLog>>,
 }
@@ -207,7 +210,7 @@ pub fn enforce_tcp_middlewares(
 
 /// Single compiled Traefik TCP router entry on a multi-router TCP listener or `websecure` passthrough.
 #[cfg(feature = "pangolin")]
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TcpRoute {
     pub router_name: String,
     pub entrypoint: String,
@@ -217,8 +220,28 @@ pub struct TcpRoute {
     pub proxy_protocol: Option<ProxyProtocolOutVersion>,
     pub sticky_ip: bool,
     pub tls_mode: TcpTlsMode,
+    pub tls_auth: crate::tls::TcpRouteTlsAuth,
     pub middlewares: Vec<CompiledTcpMiddleware>,
     rr: Arc<AtomicUsize>,
+    tls_acceptor_cache: Arc<Mutex<Option<(u64, tokio_rustls::TlsAcceptor)>>>,
+}
+
+#[cfg(feature = "pangolin")]
+impl std::fmt::Debug for TcpRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TcpRoute")
+            .field("router_name", &self.router_name)
+            .field("entrypoint", &self.entrypoint)
+            .field("rule", &self.rule)
+            .field("priority", &self.priority)
+            .field("servers", &self.servers)
+            .field("proxy_protocol", &self.proxy_protocol)
+            .field("sticky_ip", &self.sticky_ip)
+            .field("tls_mode", &self.tls_mode)
+            .field("tls_auth", &self.tls_auth)
+            .field("middlewares", &self.middlewares)
+            .finish()
+    }
 }
 
 #[cfg(feature = "pangolin")]
@@ -233,6 +256,7 @@ impl TcpRoute {
         proxy_protocol: Option<ProxyProtocolOutVersion>,
         sticky_ip: bool,
         tls_mode: TcpTlsMode,
+        tls_auth: crate::tls::TcpRouteTlsAuth,
         middlewares: Vec<CompiledTcpMiddleware>,
     ) -> Self {
         Self {
@@ -244,8 +268,10 @@ impl TcpRoute {
             proxy_protocol,
             sticky_ip,
             tls_mode,
+            tls_auth,
             middlewares,
             rr: Arc::new(AtomicUsize::new(0)),
+            tls_acceptor_cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -265,6 +291,7 @@ impl PartialEq for TcpRoute {
             && self.proxy_protocol == other.proxy_protocol
             && self.sticky_ip == other.sticky_ip
             && self.tls_mode == other.tls_mode
+            && self.tls_auth == other.tls_auth
             && self.middlewares == other.middlewares
     }
 }
@@ -484,65 +511,79 @@ async fn pump_bidirectional<I, O>(
 async fn terminate_tcp_tls<S>(
     stream: S,
     peer_addr: SocketAddr,
+    route: &TcpRoute,
     runtime: &L4RuntimeContext,
     conn_shutdown: &mut watch::Receiver<bool>,
 ) -> Option<tokio_rustls::server::TlsStream<S>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let per_host_tls = runtime.per_host_tls.as_ref().and_then(|sw| {
-        sw.load()
-            .as_ref()
-            .as_ref()
-            .filter(|ph| ph.has_mtls_hosts())
-            .cloned()
-    });
-    if let Some(ph) = per_host_tls {
-        let accept_fut = async move {
-            let start =
-                tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream)
-                    .await?;
-            let (cfg, _policy_hash) =
-                ph.resolve_server_config_with_policy(start.client_hello().server_name());
-            start.into_stream(cfg).await
-        };
-        return tokio::select! {
-            _ = conn_shutdown.changed() => None,
-            res = tokio::time::timeout(TCP_TLS_HANDSHAKE_TIMEOUT, accept_fut) => match res {
-                Ok(Ok(s)) => Some(s),
-                Ok(Err(e)) => {
-                    debug!(peer = %peer_addr, error = %e, "L4 TCP per-host TLS handshake failed");
-                    None
-                }
-                Err(_) => {
-                    debug!(peer = %peer_addr, "L4 TCP per-host TLS handshake timed out");
-                    None
-                }
-            }
-        };
-    }
-
-    let acceptor = runtime
-        .tls_holder
-        .as_ref()
-        .and_then(|h| h.load().as_ref().clone());
-    let Some(tls) = acceptor else {
+    let Some(resolver_swap) = runtime.tcp_cert_resolver.as_ref() else {
         warn!(
             peer = %peer_addr,
-            "L4 TCP TLS termination requested but no TLS acceptor is configured; failing closed"
+            router = %route.router_name,
+            "L4 TCP TLS termination requested but no TLS certificate resolver is configured; failing closed"
         );
         return None;
     };
+    let cur_gen = runtime
+        .tls_gen
+        .as_ref()
+        .map(|g| g.load(Ordering::Acquire))
+        .unwrap_or(0);
+
+    let cached = {
+        let guard = route.tls_acceptor_cache.lock();
+        guard
+            .as_ref()
+            .filter(|(g, _)| *g == cur_gen)
+            .map(|(_, acc)| acc.clone())
+    };
+
+    let tls = match cached {
+        Some(acc) => acc,
+        None => {
+            let resolver_clone = Arc::clone(resolver_swap);
+            let auth_clone = route.tls_auth.clone();
+            let default_opts = runtime
+                .tls_options
+                .as_ref()
+                .map(|o| o.load().as_ref().clone())
+                .unwrap_or_default();
+            let built = tokio::select! {
+                _ = conn_shutdown.changed() => return None,
+                res = tokio::task::spawn_blocking(move || {
+                    let dyn_resolver: Arc<dyn rustls::server::ResolvesServerCert> =
+                        Arc::new(crate::tls::DynamicSniCertResolver(resolver_clone));
+                    crate::tls::build_raw_tcp_tls_acceptor(dyn_resolver, &auth_clone, &default_opts)
+                }) => match res {
+                    Ok(acc) => acc,
+                    Err(e) => {
+                        warn!(
+                            peer = %peer_addr,
+                            router = %route.router_name,
+                            error = %e,
+                            "L4 TCP TLS acceptor build task failed; failing closed"
+                        );
+                        return None;
+                    }
+                }
+            };
+            *route.tls_acceptor_cache.lock() = Some((cur_gen, built.clone()));
+            built
+        }
+    };
+
     tokio::select! {
         _ = conn_shutdown.changed() => None,
         res = tokio::time::timeout(TCP_TLS_HANDSHAKE_TIMEOUT, tls.accept(stream)) => match res {
             Ok(Ok(s)) => Some(s),
             Ok(Err(e)) => {
-                debug!(peer = %peer_addr, error = %e, "L4 TCP TLS handshake failed");
+                debug!(peer = %peer_addr, router = %route.router_name, error = %e, "L4 TCP TLS handshake failed");
                 None
             }
             Err(_) => {
-                debug!(peer = %peer_addr, "L4 TCP TLS handshake timed out");
+                debug!(peer = %peer_addr, router = %route.router_name, "L4 TCP TLS handshake timed out");
                 None
             }
         }
@@ -712,7 +753,7 @@ async fn serve_multi_router_tcp_conn(
             inbound,
         );
         let Some(tls_stream) =
-            terminate_tcp_tls(prefixed, peer_addr, &runtime, &mut conn_shutdown).await
+            terminate_tcp_tls(prefixed, peer_addr, route, &runtime, &mut conn_shutdown).await
         else {
             return;
         };

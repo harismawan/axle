@@ -193,8 +193,39 @@ fn read_first_four_bytes(fragments: &[&[u8]]) -> [u8; 4] {
     out
 }
 
+/// Validate and normalize an RFC 6066 `host_name` SNI value:
+/// - Strips at most one trailing FQDN dot (`db.example.com.` -> `db.example.com`, while
+///   `db.example.com..` fails validation).
+/// - Requires non-empty ASCII DNS syntax (`<= 253` bytes, valid `1..=63`-byte LDH labels,
+///   no leading/trailing `.` or `-`, no `..`, no `:`, `/`, `*`, or non-ASCII).
+fn validate_and_normalize_sni_hostname(bytes: &[u8]) -> Option<String> {
+    if !bytes.is_ascii() {
+        return None;
+    }
+    let raw = std::str::from_utf8(bytes).ok()?;
+    let trimmed = raw.strip_suffix('.').unwrap_or(raw);
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return None;
+    }
+    for label in trimmed.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return None;
+        }
+        let lb = label.as_bytes();
+        if lb[0] == b'-' || lb[lb.len() - 1] == b'-' {
+            return None;
+        }
+        if !lb.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-') {
+            return None;
+        }
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
 /// Extract lowercase SNI hostname from a complete TLS ClientHello handshake message
-/// (starting at HandshakeType `0x01`). Never panics on any input.
+/// (starting at HandshakeType `0x01`). Never panics on any input, and fails closed (`None`)
+/// on parser-differential / SNI-smuggling inputs (duplicate `server_name` extensions,
+/// duplicate `host_name` entries, trailing bytes inside `server_name`, or invalid DNS syntax).
 fn extract_sni_from_client_hello(hs: &[u8]) -> Option<String> {
     if hs.len() < 4 || hs[0] != TLS_HANDSHAKE_TYPE_CLIENT_HELLO {
         return None;
@@ -239,6 +270,9 @@ fn extract_sni_from_client_hello(hs: &[u8]) -> Option<String> {
         return None;
     }
 
+    let mut saw_sni_ext = false;
+    let mut extracted_sni: Option<String> = None;
+
     while pos < ext_end {
         if pos.checked_add(4)? > ext_end {
             return None;
@@ -252,13 +286,20 @@ fn extract_sni_from_client_hello(hs: &[u8]) -> Option<String> {
         }
 
         if ext_type == TLS_EXT_SERVER_NAME {
+            // RFC 8446 §4.2: duplicate extension types are forbidden (prevents SNI smuggling).
+            if saw_sni_ext {
+                return None;
+            }
+            saw_sni_ext = true;
+
             let ext_data = &hs[pos..data_end];
             if ext_data.len() < 2 {
                 return None;
             }
             let list_len = u16::from_be_bytes([ext_data[0], ext_data[1]]) as usize;
             let list_end = 2usize.checked_add(list_len)?;
-            if list_end > ext_data.len() {
+            // Reject trailing bytes inside the server_name extension payload.
+            if list_end != ext_data.len() {
                 return None;
             }
             let mut ep = 2usize;
@@ -274,25 +315,22 @@ fn extract_sni_from_client_hello(hs: &[u8]) -> Option<String> {
                     return None;
                 }
                 if name_type == TLS_SNI_HOST_NAME_TYPE {
-                    let raw = std::str::from_utf8(&ext_data[ep..name_end]).ok()?;
-                    let trimmed = raw.strip_suffix('.').unwrap_or(raw);
-                    if trimmed.is_empty()
-                        || trimmed.len() > 253
-                        || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b'*')
-                    {
+                    // RFC 6066 §3: at most one host_name entry is allowed per ServerNameList.
+                    if extracted_sni.is_some() {
                         return None;
                     }
-                    return Some(trimmed.to_ascii_lowercase());
+                    extracted_sni = Some(validate_and_normalize_sni_hostname(
+                        &ext_data[ep..name_end],
+                    )?);
                 }
                 ep = name_end;
             }
-            return None;
         }
 
         pos = data_end;
     }
 
-    None
+    extracted_sni
 }
 
 #[cfg(test)]
@@ -419,5 +457,97 @@ mod tests {
                 .unwrap();
         assert_eq!(sni_huge, None);
         assert!(peeked_huge.len() <= MAX_SNI_PEEK_BYTES);
+    }
+
+    fn build_client_hello_with_raw_extensions(exts: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]); // ClientVersion TLS 1.2
+        body.extend_from_slice(&[0xCD; 32]); // Random
+        body.push(0x00); // SessionID
+        body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]); // CipherSuites
+        body.extend_from_slice(&[0x01, 0x00]); // CompressionMethods
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(exts);
+
+        let mut hs = Vec::with_capacity(4 + body.len());
+        hs.push(TLS_HANDSHAKE_TYPE_CLIENT_HELLO);
+        let len = body.len();
+        hs.push(((len >> 16) & 0xff) as u8);
+        hs.push(((len >> 8) & 0xff) as u8);
+        hs.push((len & 0xff) as u8);
+        hs.extend_from_slice(&body);
+        wrap_tls_record(&hs)
+    }
+
+    fn build_sni_extension(hosts: &[&str], trailing: &[u8]) -> Vec<u8> {
+        let mut list = Vec::new();
+        for host in hosts {
+            list.push(0x00); // host_name
+            list.extend_from_slice(&(host.len() as u16).to_be_bytes());
+            list.extend_from_slice(host.as_bytes());
+        }
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(list.len() as u16).to_be_bytes());
+        payload.extend_from_slice(&list);
+        payload.extend_from_slice(trailing);
+
+        let mut ext = Vec::new();
+        ext.extend_from_slice(&0x0000u16.to_be_bytes());
+        ext.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        ext.extend_from_slice(&payload);
+        ext
+    }
+
+    #[test]
+    fn rejects_sni_smuggling_and_malformed_hostnames() {
+        // 1. Duplicate host_name entries inside a single ServerNameList
+        let dup_hosts = build_sni_extension(&["a.example.com", "b.example.com"], &[]);
+        assert_eq!(
+            parse_client_hello_sni_from_records(&build_client_hello_with_raw_extensions(
+                &dup_hosts
+            )),
+            None
+        );
+
+        // 2. Duplicate server_name (0x0000) extensions in the same ClientHello
+        let mut dup_exts = build_sni_extension(&["a.example.com"], &[]);
+        dup_exts.extend_from_slice(&build_sni_extension(&["b.example.com"], &[]));
+        assert_eq!(
+            parse_client_hello_sni_from_records(&build_client_hello_with_raw_extensions(&dup_exts)),
+            None
+        );
+
+        // 3. Trailing garbage bytes inside server_name extension payload
+        let trailing = build_sni_extension(&["db.example.com"], &[0xDE, 0xAD]);
+        assert_eq!(
+            parse_client_hello_sni_from_records(&build_client_hello_with_raw_extensions(&trailing)),
+            None
+        );
+
+        // 4. Malformed DNS syntax: double trailing dot, empty label, colon, slash, non-ASCII, leading hyphen
+        for bad_host in [
+            "db.example.com..",
+            ".example.com",
+            "a..example.com",
+            "db.example.com:443",
+            "db.example.com/path",
+            "-bad.example.com",
+            "bad-.example.com",
+            "café.example.com",
+        ] {
+            let ext = build_sni_extension(&[bad_host], &[]);
+            assert_eq!(
+                parse_client_hello_sni_from_records(&build_client_hello_with_raw_extensions(&ext)),
+                None,
+                "expected SNI '{bad_host}' to be rejected"
+            );
+        }
+
+        // 5. Valid single trailing FQDN dot is accepted and normalized
+        let ok_ext = build_sni_extension(&["DB-1.Example.COM."], &[]);
+        assert_eq!(
+            parse_client_hello_sni_from_records(&build_client_hello_with_raw_extensions(&ok_ext)),
+            Some("db-1.example.com".to_string())
+        );
     }
 }

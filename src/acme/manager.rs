@@ -12,9 +12,11 @@ use crate::tls::{
     build_tls_acceptor_with_resolver_and_options, PemCertEntry, PerHostTlsConfig, SniCertResolver,
     TlsServerOptions,
 };
+use arc_swap::ArcSwap;
 use parking_lot::RwLock;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, Notify};
@@ -64,6 +66,9 @@ pub struct AcmeManager {
     storage: Option<AcmeStorage>,
     challenge_store: Arc<AcmeChallengeStore>,
     tls_holder: TlsAcceptorHolder,
+    sni_resolver: Arc<ArcSwap<SniCertResolver>>,
+    live_tls_options: Arc<ArcSwap<TlsServerOptions>>,
+    tls_gen: Arc<AtomicU64>,
     /// Keyed by unique cert fingerprint (`__static__:<fp>` for static certs) to avoid SAN[0] collisions.
     certs: RwLock<BTreeMap<String, StoredCert>>,
     desired_orders: RwLock<BTreeSet<DesiredCertOrder>>,
@@ -128,6 +133,9 @@ impl AcmeManager {
             storage,
             challenge_store,
             tls_holder,
+            sni_resolver: Arc::new(ArcSwap::from_pointee(SniCertResolver::empty())),
+            live_tls_options: Arc::new(ArcSwap::from_pointee(TlsServerOptions::default())),
+            tls_gen: Arc::new(AtomicU64::new(0)),
             certs: RwLock::new(initial_certs),
             desired_orders: RwLock::new(BTreeSet::new()),
             host_mtls: RwLock::new(Vec::new()),
@@ -146,6 +154,18 @@ impl AcmeManager {
         F: Fn(Option<Arc<PerHostTlsConfig>>) + Send + Sync + 'static,
     {
         *self.on_tls_updated.write() = Some(Arc::new(cb));
+    }
+
+    pub fn sni_resolver_holder(&self) -> Arc<ArcSwap<SniCertResolver>> {
+        Arc::clone(&self.sni_resolver)
+    }
+
+    pub fn tls_options_holder(&self) -> Arc<ArcSwap<TlsServerOptions>> {
+        Arc::clone(&self.live_tls_options)
+    }
+
+    pub fn tls_generation(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.tls_gen)
     }
 
     /// Update the desired TLS domains and per-host mTLS CA map from a reconciled Pangolin config.
@@ -319,6 +339,9 @@ impl AcmeManager {
         };
 
         let tls_opts = self.tls_options.read().clone();
+        self.sni_resolver.store(Arc::clone(&resolver));
+        self.live_tls_options.store(Arc::new(tls_opts.clone()));
+        self.tls_gen.fetch_add(1, Ordering::Release);
         if let Ok(acceptor) =
             build_tls_acceptor_with_resolver_and_options(Arc::clone(&resolver), None, &tls_opts)
         {

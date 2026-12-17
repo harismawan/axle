@@ -27,6 +27,7 @@ use crate::proxy::l4::tcp::{
 };
 use crate::proxy::l4::udp::UdpTargetSet;
 use crate::proxy::l4::L4DesiredState;
+use crate::tls::TcpRouteTlsAuth;
 use ipnet::IpNet;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
@@ -520,7 +521,13 @@ impl<'a> ScopedRegistry<'a> {
             ProviderRef::Scoped(n, target) => return lookup(target, n),
             ProviderRef::Unqualified(n) => n,
         };
-        lookup(owner, name).or_else(|| lookup(Self::other_scope(owner), name))
+        // Never allow untrusted remote `@http` to backfill an unqualified `@file` TLS option.
+        match owner {
+            ProviderScope::File => lookup(ProviderScope::File, name),
+            ProviderScope::Http => {
+                lookup(ProviderScope::Http, name).or_else(|| lookup(ProviderScope::File, name))
+            }
+        }
     }
 
     fn resolve_default_tls_option_with_client_auth(
@@ -570,7 +577,13 @@ impl<'a> ScopedRegistry<'a> {
             ProviderRef::Scoped(n, target) => return lookup(target, n),
             ProviderRef::Unqualified(n) => n,
         };
-        lookup(owner, name).or_else(|| lookup(Self::other_scope(owner), name))
+        // Never allow untrusted remote `@http` to backfill an unqualified `@file` TCP middleware.
+        match owner {
+            ProviderScope::File => lookup(ProviderScope::File, name),
+            ProviderScope::Http => {
+                lookup(ProviderScope::Http, name).or_else(|| lookup(ProviderScope::File, name))
+            }
+        }
     }
 
     fn resolve_tcp_transport(
@@ -595,7 +608,13 @@ impl<'a> ScopedRegistry<'a> {
             ProviderRef::Scoped(n, target) => return lookup(target, n),
             ProviderRef::Unqualified(n) => n,
         };
-        lookup(owner, name).or_else(|| lookup(Self::other_scope(owner), name))
+        // Never allow untrusted remote `@http` to backfill an unqualified `@file` TCP transport.
+        match owner {
+            ProviderScope::File => lookup(ProviderScope::File, name),
+            ProviderScope::Http => {
+                lookup(ProviderScope::Http, name).or_else(|| lookup(ProviderScope::File, name))
+            }
+        }
     }
 
     fn flatten_middlewares(
@@ -1391,14 +1410,7 @@ pub fn translate_pangolin_configs_with_cache(
     }
 
     let (l4_state, https_tcp_passthrough) = if opts.allow_raw_resources {
-        translate_l4_state(
-            file_cfg,
-            http_cfg,
-            &reg,
-            opts,
-            &mut cert_orders,
-            &mut mtls_host_map,
-        )
+        translate_l4_state(file_cfg, http_cfg, &reg, opts, &mut cert_orders)
     } else {
         (L4DesiredState::default(), Vec::new())
     };
@@ -2189,13 +2201,88 @@ fn compile_tcp_middlewares(
     out
 }
 
+fn resolve_tcp_route_tls_auth(
+    explicit_opt: Option<&str>,
+    owner: ProviderScope,
+    reg: &ScopedRegistry<'_>,
+    router_name: &str,
+) -> TcpRouteTlsAuth {
+    let trimmed = explicit_opt.map(str::trim).filter(|s| !s.is_empty());
+    match trimmed {
+        None => TcpRouteTlsAuth::InheritDefault,
+        Some(raw) if raw.eq_ignore_ascii_case("default") => TcpRouteTlsAuth::InheritDefault,
+        Some(raw) => {
+            let Some((opt, opt_scope)) = reg.resolve_tls_option(raw, owner) else {
+                warn!(
+                    router = %router_name,
+                    option = %raw,
+                    provider = owner.tag(),
+                    "TCP router references unknown tls.options; failing closed"
+                );
+                return TcpRouteTlsAuth::FailClosed;
+            };
+            let Some(ca) = &opt.client_auth else {
+                return TcpRouteTlsAuth::NoClientAuth;
+            };
+            let auth_type = ca.client_auth_type.trim();
+            if auth_type.is_empty() || auth_type.eq_ignore_ascii_case("NoClientCert") {
+                return TcpRouteTlsAuth::NoClientAuth;
+            }
+            let require = if auth_type.eq_ignore_ascii_case("RequireAndVerifyClientCert")
+                || auth_type.eq_ignore_ascii_case("RequireAnyClientCert")
+            {
+                true
+            } else if auth_type.eq_ignore_ascii_case("VerifyClientCertIfGiven")
+                || auth_type.eq_ignore_ascii_case("RequestClientCert")
+            {
+                false
+            } else {
+                warn!(
+                    router = %router_name,
+                    option = %raw,
+                    client_auth_type = %auth_type,
+                    "unrecognized TCP mTLS clientAuthType; failing closed"
+                );
+                return TcpRouteTlsAuth::FailClosed;
+            };
+            let validated_cas = match validate_ca_entries_for_scope(&ca.ca_files, opt_scope) {
+                Ok(cas) => cas,
+                Err(reason) => {
+                    warn!(
+                        router = %router_name,
+                        option = %raw,
+                        provider = opt_scope.tag(),
+                        reason,
+                        "rejecting invalid TCP mTLS caFiles; failing closed"
+                    );
+                    return TcpRouteTlsAuth::FailClosed;
+                }
+            };
+            if validated_cas.is_empty() {
+                if require {
+                    warn!(
+                        router = %router_name,
+                        option = %raw,
+                        "TCP mTLS tls.options requires client cert but caFiles is empty; failing closed"
+                    );
+                    return TcpRouteTlsAuth::FailClosed;
+                }
+                return TcpRouteTlsAuth::NoClientAuth;
+            }
+            TcpRouteTlsAuth::ClientAuth {
+                ca_entries: validated_cas,
+                require,
+            }
+        }
+    }
+}
+
 fn translate_l4_state(
     file_cfg: &TraefikDynamicConfig,
     http_cfg: &TraefikDynamicConfig,
     reg: &ScopedRegistry<'_>,
     opts: &TranslatorOptions,
     cert_orders: &mut BTreeSet<DesiredCertOrder>,
-    mtls_host_map: &mut BTreeMap<String, (Vec<String>, bool)>,
 ) -> (L4DesiredState, Vec<TcpRoute>) {
     let mut state = L4DesiredState::default();
     let mut tcp_routes_by_port: BTreeMap<u16, Vec<TcpRoute>> = BTreeMap::new();
@@ -2203,16 +2290,22 @@ fn translate_l4_state(
     let mut inflight_cache: HashMap<(String, String), Arc<TcpInFlightLimiter>> = HashMap::new();
 
     let resolve_tcp_svc = |raw: &str, owner: ProviderScope| {
-        let lookup = |s: ProviderScope, name: &str| match s {
-            ProviderScope::File => file_cfg.tcp.as_ref().and_then(|t| t.services.get(name)),
-            ProviderScope::Http => http_cfg.tcp.as_ref().and_then(|t| t.services.get(name)),
+        let lookup = |s: ProviderScope, name: &str| {
+            let map = match s {
+                ProviderScope::File => file_cfg.tcp.as_ref().map(|t| &t.services),
+                ProviderScope::Http => http_cfg.tcp.as_ref().map(|t| &t.services),
+            }?;
+            map.get(name).map(|svc| (svc, s))
         };
         match split_provider_ref(raw) {
             ProviderRef::External(_, _) => None,
             ProviderRef::Scoped(name, target) => lookup(target, name),
-            ProviderRef::Unqualified(name) => {
-                lookup(owner, name).or_else(|| lookup(ScopedRegistry::other_scope(owner), name))
-            }
+            ProviderRef::Unqualified(name) => match owner {
+                ProviderScope::File => lookup(ProviderScope::File, name),
+                ProviderScope::Http => {
+                    lookup(ProviderScope::Http, name).or_else(|| lookup(ProviderScope::File, name))
+                }
+            },
         }
     };
 
@@ -2224,9 +2317,12 @@ fn translate_l4_state(
         match split_provider_ref(raw) {
             ProviderRef::External(_, _) => None,
             ProviderRef::Scoped(name, target) => lookup(target, name),
-            ProviderRef::Unqualified(name) => {
-                lookup(owner, name).or_else(|| lookup(ScopedRegistry::other_scope(owner), name))
-            }
+            ProviderRef::Unqualified(name) => match owner {
+                ProviderScope::File => lookup(ProviderScope::File, name),
+                ProviderScope::Http => {
+                    lookup(ProviderScope::Http, name).or_else(|| lookup(ProviderScope::File, name))
+                }
+            },
         }
     };
 
@@ -2260,9 +2356,10 @@ fn translate_l4_state(
                         continue;
                     }
                 };
-                let Some(lb) =
-                    resolve_tcp_svc(&router.service, scope).and_then(|s| s.load_balancer.as_ref())
-                else {
+                let Some((svc, svc_scope)) = resolve_tcp_svc(&router.service, scope) else {
+                    continue;
+                };
+                let Some(lb) = svc.load_balancer.as_ref() else {
                     continue;
                 };
                 let servers: Vec<String> = lb
@@ -2276,7 +2373,7 @@ fn translate_l4_state(
                 }
 
                 let proxy_protocol = lb.servers_transport.as_deref().and_then(|t_name| {
-                    if let Some(t) = reg.resolve_tcp_transport(t_name, scope) {
+                    if let Some(t) = reg.resolve_tcp_transport(t_name, svc_scope) {
                         return match t.proxy_protocol.as_ref().map(|p| p.version) {
                             Some(1) => Some(ProxyProtocolOutVersion::V1),
                             Some(2) => Some(ProxyProtocolOutVersion::V2),
@@ -2298,6 +2395,16 @@ fn translate_l4_state(
                     Some(t) if t.passthrough => TcpTlsMode::Passthrough,
                     Some(_) => TcpTlsMode::Terminate,
                 };
+                let tls_auth = if tls_mode == TcpTlsMode::Terminate {
+                    resolve_tcp_route_tls_auth(
+                        router.tls.as_ref().and_then(|t| t.options.as_deref()),
+                        scope,
+                        reg,
+                        router_name,
+                    )
+                } else {
+                    TcpRouteTlsAuth::InheritDefault
+                };
                 let priority = router.priority.unwrap_or_else(|| rule.default_priority());
                 let qualified_name = format!("{router_name}@{}", scope.tag());
                 let compiled_mws = compile_tcp_middlewares(
@@ -2312,6 +2419,15 @@ fn translate_l4_state(
                 for ep in &router.entry_points {
                     if ep == &opts.https_entrypoint {
                         if tls_mode == TcpTlsMode::Passthrough {
+                            if !rule.needs_sni() {
+                                warn!(
+                                    router = %router_name,
+                                    entrypoint = %ep,
+                                    rule = %router.rule,
+                                    "rejecting wildcard/non-SNI TCP passthrough router on HTTPS entrypoint (must match concrete HostSNI/HostSNIRegexp)"
+                                );
+                                continue;
+                            }
                             https_passthrough_routes.push(TcpRoute::new(
                                 qualified_name.clone(),
                                 ep.clone(),
@@ -2321,6 +2437,7 @@ fn translate_l4_state(
                                 proxy_protocol,
                                 lb.sticky.is_some(),
                                 TcpTlsMode::Passthrough,
+                                TcpRouteTlsAuth::InheritDefault,
                                 compiled_mws.clone(),
                             ));
                         } else {
@@ -2348,6 +2465,7 @@ fn translate_l4_state(
                                 proxy_protocol,
                                 lb.sticky.is_some(),
                                 tls_mode,
+                                tls_auth.clone(),
                                 compiled_mws.clone(),
                             ));
                     } else {
@@ -2366,14 +2484,6 @@ fn translate_l4_state(
                             &tcp_tls.domains,
                             &rule_domains,
                             cert_orders,
-                        );
-                        collect_mtls_hosts_for_domains(
-                            tcp_tls.options.as_deref(),
-                            scope,
-                            &tcp_tls.domains,
-                            rule_domains,
-                            reg,
-                            mtls_host_map,
                         );
                     }
                 }

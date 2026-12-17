@@ -213,13 +213,18 @@ pub fn spawn_pangolin_reconciler(
     });
 
     let l4_runtime = L4RuntimeContext {
-        tls_holder: if tls_mode {
-            Some(Arc::clone(&tls_holder))
+        tcp_cert_resolver: if tls_mode {
+            Some(acme_manager.sni_resolver_holder())
         } else {
             None
         },
-        per_host_tls: if tls_mode {
-            Some(Arc::clone(&per_host_tls_holder))
+        tls_options: if tls_mode {
+            Some(acme_manager.tls_options_holder())
+        } else {
+            None
+        },
+        tls_gen: if tls_mode {
+            Some(acme_manager.tls_generation())
         } else {
             None
         },
