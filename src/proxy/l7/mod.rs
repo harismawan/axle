@@ -336,6 +336,15 @@ pub struct GatewayState {
     pub per_host_tls: Option<Arc<arc_swap::ArcSwap<Option<Arc<crate::tls::PerHostTlsConfig>>>>>,
     #[cfg(feature = "pangolin")]
     pub pangolin_access_log: Option<Arc<crate::pangolin::access_log::PangolinAccessLog>>,
+    #[cfg(feature = "pangolin")]
+    pub ping_on_web: bool,
+    #[cfg(feature = "pangolin")]
+    pub traefik_api_enabled: bool,
+    #[cfg(feature = "pangolin")]
+    pub traefik_api_snapshot:
+        Option<Arc<arc_swap::ArcSwap<crate::pangolin::traefik_api::TraefikApiSnapshot>>>,
+    #[cfg(feature = "pangolin")]
+    pub acme_manager: Option<Arc<crate::acme::manager::AcmeManager>>,
 }
 
 impl GatewayState {
@@ -622,6 +631,14 @@ impl GatewayState {
             per_host_tls: prev.and_then(|p| p.per_host_tls.clone()),
             #[cfg(feature = "pangolin")]
             pangolin_access_log: prev.and_then(|p| p.pangolin_access_log.clone()),
+            #[cfg(feature = "pangolin")]
+            ping_on_web: prev.is_some_and(|p| p.ping_on_web),
+            #[cfg(feature = "pangolin")]
+            traefik_api_enabled: prev.is_some_and(|p| p.traefik_api_enabled),
+            #[cfg(feature = "pangolin")]
+            traefik_api_snapshot: prev.and_then(|p| p.traefik_api_snapshot.clone()),
+            #[cfg(feature = "pangolin")]
+            acme_manager: prev.and_then(|p| p.acme_manager.clone()),
         })
     }
 
@@ -885,22 +902,82 @@ fn try_serve_operational(
         return Some(json_or_head_response(StatusCode::OK, body, is_head));
     }
     if !is_head && state.config.server.metrics_enabled && path == "/__metrics" {
-        let mut text = state.metrics.render_prometheus();
-        append_operational_metrics(state, &mut text);
-        if state.cluster.is_some() {
-            state.metrics.append_cluster_prometheus(&mut text);
-        }
-        let resp = Response::builder()
-            .status(StatusCode::OK)
-            .header(
-                CONTENT_TYPE,
-                HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
-            )
-            .body(full_body(Bytes::from(text)))
-            .unwrap();
-        return Some(resp);
+        return Some(render_prometheus_response(state));
     }
     None
+}
+
+fn render_prometheus_response(state: &GatewayState) -> Response<ProxyBody> {
+    let mut text = state.metrics.render_prometheus();
+    append_operational_metrics(state, &mut text);
+    if state.cluster.is_some() {
+        state.metrics.append_cluster_prometheus(&mut text);
+    }
+    #[cfg(feature = "pangolin")]
+    if state.metrics.has_traefik_metrics() {
+        let certs = state
+            .acme_manager
+            .as_ref()
+            .map(|mgr| mgr.active_certs_metadata())
+            .unwrap_or_default();
+        state.metrics.append_traefik_prometheus(&mut text, &certs);
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+        )
+        .body(full_body(Bytes::from(text)))
+        .unwrap()
+}
+
+/// Traefik-compatible `/ping` response: `200 OK` ("OK") normally, `503 Service Unavailable`
+/// while draining for graceful shutdown.
+fn ping_response(state: &GatewayState, is_head: bool) -> Response<ProxyBody> {
+    let (status, text): (StatusCode, &'static [u8]) = if state.metrics.is_draining() {
+        (StatusCode::SERVICE_UNAVAILABLE, b"Service Unavailable")
+    } else {
+        (StatusCode::OK, b"OK")
+    };
+    let len = text.len();
+    let body = if is_head {
+        Bytes::new()
+    } else {
+        Bytes::from_static(text)
+    };
+    let mut builder = Response::builder().status(status).header(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    if is_head {
+        builder = builder.header(CONTENT_LENGTH, HeaderValue::from(len));
+    }
+    builder.body(full_body(body)).unwrap()
+}
+
+fn try_serve_ping(
+    state: &GatewayState,
+    method: &Method,
+    path: &str,
+) -> Option<Response<ProxyBody>> {
+    if path != "/ping" {
+        return None;
+    }
+    if *method == Method::GET || *method == Method::HEAD {
+        return Some(ping_response(state, *method == Method::HEAD));
+    }
+    Some(
+        Response::builder()
+            .status(StatusCode::METHOD_NOT_ALLOWED)
+            .header(http::header::ALLOW, HeaderValue::from_static("GET, HEAD"))
+            .header(
+                CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            )
+            .body(full_body(Bytes::from_static(b"Method Not Allowed")))
+            .unwrap(),
+    )
 }
 
 fn append_operational_metrics(state: &GatewayState, out: &mut String) {
@@ -1015,13 +1092,62 @@ fn append_operational_metrics(state: &GatewayState, out: &mut String) {
 }
 
 /// Request handler for the dedicated admin listener (`server.admin_listen`).
-/// Only serves built-in operational endpoints (`/__health`, `/__ready`, `/__metrics`).
+/// Serves built-in operational endpoints (`/__health`, `/__ready`, `/__metrics`, `/ping`),
+/// plus optional Pangolin Traefik v3 REST API (`/api/*`) and `/metrics` alias when enabled.
 pub async fn handle_admin_request(
     state: &GatewayState,
     req: Request<Incoming>,
 ) -> Result<Response<ProxyBody>, std::convert::Infallible> {
-    if let Some(resp) = try_serve_operational(state, req.method(), req.uri().path()) {
+    let path = req.uri().path();
+    if let Some(resp) = try_serve_operational(state, req.method(), path) {
         return Ok(resp);
+    }
+    if let Some(resp) = try_serve_ping(state, req.method(), path) {
+        return Ok(resp);
+    }
+    #[cfg(feature = "pangolin")]
+    {
+        if state.metrics.has_traefik_metrics() && *req.method() == Method::GET && path == "/metrics"
+        {
+            return Ok(render_prometheus_response(state));
+        }
+        if state.traefik_api_enabled && (path == "/api" || path.starts_with("/api/")) {
+            return Ok(crate::pangolin::traefik_api::handle_traefik_api(
+                state,
+                req.method(),
+                req.uri(),
+            ));
+        }
+    }
+    Ok(json_response(
+        StatusCode::NOT_FOUND,
+        Bytes::from_static(br#"{"error":"not found"}"#),
+    ))
+}
+
+/// Request handler for the dedicated Traefik v3 read-only API listener (`--traefik-api-listen`).
+/// Serves `/ping`, `/api/*`, and (when `--traefik-metrics` is enabled) `/metrics` and `/__metrics`.
+#[cfg(feature = "pangolin")]
+pub async fn handle_traefik_api_request(
+    state: &GatewayState,
+    req: Request<Incoming>,
+) -> Result<Response<ProxyBody>, std::convert::Infallible> {
+    let path = req.uri().path();
+    if let Some(resp) = try_serve_ping(state, req.method(), path) {
+        return Ok(resp);
+    }
+    if state.metrics.has_traefik_metrics()
+        && *req.method() == Method::GET
+        && (path == "/metrics" || path == "/__metrics")
+    {
+        return Ok(render_prometheus_response(state));
+    }
+    if path == "/api" || path.starts_with("/api/") {
+        return Ok(crate::pangolin::traefik_api::handle_traefik_api(
+            state,
+            req.method(),
+            req.uri(),
+        ));
     }
     Ok(json_response(
         StatusCode::NOT_FOUND,
@@ -1335,7 +1461,15 @@ async fn handle_request_parts(
     let has_pangolin_log = state.pangolin_access_log.is_some();
     #[cfg(not(feature = "pangolin"))]
     let has_pangolin_log = false;
-    let start = if metrics_enabled || state.config.any_access_log || has_pangolin_log {
+    #[cfg(feature = "pangolin")]
+    let has_traefik_metrics = state.metrics.has_traefik_metrics();
+    #[cfg(not(feature = "pangolin"))]
+    let has_traefik_metrics = false;
+    let start = if metrics_enabled
+        || has_traefik_metrics
+        || state.config.any_access_log
+        || has_pangolin_log
+    {
         Some(Instant::now())
     } else {
         None
@@ -1347,6 +1481,17 @@ async fn handle_request_parts(
         if let Some(resp) = try_serve_operational(state, &parts.method, parts.uri.path()) {
             return Ok(resp);
         }
+    }
+
+    // Opt-in Traefik-compatible `GET`/`HEAD /ping` on plain-HTTP listener (`--ping-on-web`)
+    // intercepted before route dispatch and HTTPS redirects so it never leaks to upstream.
+    #[cfg(feature = "pangolin")]
+    if !is_tls
+        && state.ping_on_web
+        && parts.uri.path() == "/ping"
+        && (parts.method == Method::GET || parts.method == Method::HEAD)
+    {
+        return Ok(ping_response(state, parts.method == Method::HEAD));
     }
 
     let _in_flight_guard = if metrics_enabled {
@@ -1930,7 +2075,11 @@ fn finish_request(
     let pangolin_log = state.pangolin_access_log.as_deref();
     #[cfg(not(feature = "pangolin"))]
     let pangolin_log: Option<()> = None;
-    if !metrics_enabled && !log_enabled && pangolin_log.is_none() {
+    #[cfg(feature = "pangolin")]
+    let has_traefik_metrics = state.metrics.has_traefik_metrics();
+    #[cfg(not(feature = "pangolin"))]
+    let has_traefik_metrics = false;
+    if !metrics_enabled && !has_traefik_metrics && !log_enabled && pangolin_log.is_none() {
         return;
     }
     let elapsed_ns = start.map_or(0, |s| s.elapsed().as_nanos() as u64);
@@ -1939,6 +2088,18 @@ fn finish_request(
         state
             .metrics
             .record_response(status, elapsed_us, endpoint.map(|e| e.metrics.as_ref()));
+    }
+    #[cfg(feature = "pangolin")]
+    if has_traefik_metrics {
+        let pg = endpoint.and_then(|e| e.pangolin.as_deref());
+        state.metrics.record_traefik_request(
+            is_tls,
+            status,
+            &parts.method,
+            elapsed_us,
+            pg.map(|p| &p.router_label),
+            pg.map(|p| &p.service_label),
+        );
     }
     if log_enabled {
         let rid = request_id.to_str().unwrap_or("-");

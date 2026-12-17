@@ -395,8 +395,12 @@ struct ConnTimeouts {
 
 #[derive(Clone, Copy)]
 enum ListenerMode {
-    Public { serve_ops: bool },
+    Public {
+        serve_ops: bool,
+    },
     Admin,
+    #[cfg(feature = "pangolin")]
+    TraefikApi,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -497,6 +501,13 @@ async fn serve_connection_bounded<I>(
                     Ok(r) => r,
                     Err(never) => match never {},
                 },
+                #[cfg(feature = "pangolin")]
+                ListenerMode::TraefikApi => {
+                    match crate::proxy::l7::handle_traefik_api_request(&st, req).await {
+                        Ok(r) => r,
+                        Err(never) => match never {},
+                    }
+                }
             };
             let (parts, body) = resp.into_parts();
             let body_guard = if body.is_end_stream() {
@@ -1824,7 +1835,8 @@ pub async fn serve_with_listener_and_tls_holder(
     .await
 }
 
-/// Serve only operational endpoints (`/__health`, `/__metrics`) on a dedicated admin listener.
+/// Serve only operational endpoints (`/__health`, `/__metrics`, `/ping`, plus optional `/api/*`)
+/// on a dedicated admin listener.
 pub async fn serve_admin_with_listener(
     listener: TcpListener,
     state_holder: Arc<ArcSwap<GatewayState>>,
@@ -1850,13 +1862,50 @@ pub async fn serve_admin_with_listener(
     .await
 }
 
-/// RAII guard decrementing `axle_active_connections` when a public TCP connection closes.
-struct ActiveConnMetricGuard(Arc<crate::metrics::Metrics>);
+/// Serve the dedicated Traefik v3 read-only REST API (`/api/*`, `/ping`, and `/metrics` when
+/// `--traefik-metrics` is enabled) on a dedicated listener (`--traefik-api-listen`).
+#[cfg(feature = "pangolin")]
+pub async fn serve_traefik_api_with_listener(
+    listener: TcpListener,
+    state_holder: Arc<ArcSwap<GatewayState>>,
+    shutdown: impl Future<Output = ()>,
+) -> std::io::Result<()> {
+    let no_tls = Arc::new(ArcSwap::from_pointee(None));
+    let sem = Arc::new(Semaphore::new(
+        state_holder
+            .load()
+            .config
+            .server
+            .max_connections
+            .min(Semaphore::MAX_PERMITS),
+    ));
+    serve_listener_inner(
+        listener,
+        state_holder,
+        no_tls,
+        ListenerMode::TraefikApi,
+        sem,
+        shutdown,
+    )
+    .await
+}
+
+/// RAII guard decrementing `axle_active_connections` (and optional `traefik_open_connections`)
+/// when a public TCP connection closes.
+struct ActiveConnMetricGuard {
+    metrics: Arc<crate::metrics::Metrics>,
+    #[cfg(feature = "pangolin")]
+    traefik_is_tls: Option<bool>,
+}
 
 impl Drop for ActiveConnMetricGuard {
     #[inline]
     fn drop(&mut self) {
-        self.0.dec_active_connection();
+        self.metrics.dec_active_connection();
+        #[cfg(feature = "pangolin")]
+        if let Some(is_tls) = self.traefik_is_tls {
+            self.metrics.dec_traefik_open_connection(is_tls, "tcp");
+        }
     }
 }
 
@@ -2104,7 +2153,19 @@ async fn serve_listener_inner(
                 let conn_metric_guard = if matches!(mode, ListenerMode::Public { .. }) {
                     let m = Arc::clone(&holder.load().metrics);
                     m.inc_active_connection();
-                    Some(ActiveConnMetricGuard(m))
+                    #[cfg(feature = "pangolin")]
+                    let traefik_is_tls = if m.has_traefik_metrics() {
+                        let is_tls = acceptor.is_some();
+                        m.inc_traefik_open_connection(is_tls, "tcp");
+                        Some(is_tls)
+                    } else {
+                        None
+                    };
+                    Some(ActiveConnMetricGuard {
+                        metrics: m,
+                        #[cfg(feature = "pangolin")]
+                        traefik_is_tls,
+                    })
                 } else {
                     None
                 };

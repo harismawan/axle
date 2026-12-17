@@ -7,6 +7,8 @@
 use crate::acme::challenge::AcmeChallengeStore;
 use crate::acme::manager::{AcmeManager, AcmeManagerConfig};
 use crate::config::ServerConfig;
+use crate::pangolin::access_log::format_rfc3339_utc_nanos;
+use crate::pangolin::traefik_api::{TraefikApiRuntimeMeta, TraefikApiSnapshot};
 use crate::pangolin::traefik_types::TraefikDynamicConfig;
 use crate::pangolin::translator::{
     synthesize_dashboard_config, translate_pangolin_configs, translate_pangolin_configs_with_cache,
@@ -16,19 +18,21 @@ use crate::proxy::l4::L4Manager;
 use crate::proxy::l7::aggregate::read_limited_body;
 use crate::proxy::l7::client::{build_upstream_client, UpstreamBody, UpstreamClient};
 use crate::proxy::l7::GatewayState;
-use crate::server::{run_server_thread_per_core, TlsAcceptorHolder};
+use crate::server::{
+    run_server_thread_per_core, serve_traefik_api_with_listener, TlsAcceptorHolder,
+};
 use crate::tls::{build_tls_acceptor_with_resolver, SniCertResolver};
 use arc_swap::ArcSwap;
 use http::header::{HeaderValue, AUTHORIZATION};
 use http::{Method, Request};
 use sha2::{Digest, Sha256};
 use std::future::Future;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::sync::{watch, Notify};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 const MAX_CONFIG_RESPONSE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
 const POLL_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -49,6 +53,10 @@ pub struct PangolinControllerConfig {
     pub websecure_middlewares: Vec<String>,
     pub allow_encoded_slash: bool,
     pub access_log_file: Option<PathBuf>,
+    pub ping_on_web: bool,
+    pub traefik_api: bool,
+    pub traefik_api_listen: Option<String>,
+    pub traefik_metrics: bool,
     pub insecure_skip_verify: bool,
     pub trust_ips: Vec<String>,
     pub disable_default_cf_ips: bool,
@@ -79,6 +87,10 @@ impl std::fmt::Debug for PangolinControllerConfig {
             .field("dashboard_domain", &self.dashboard_domain)
             .field("http_entrypoint", &self.http_entrypoint)
             .field("https_entrypoint", &self.https_entrypoint)
+            .field("ping_on_web", &self.ping_on_web)
+            .field("traefik_api", &self.traefik_api)
+            .field("traefik_api_listen", &self.traefik_api_listen)
+            .field("traefik_metrics", &self.traefik_metrics)
             .field("insecure_skip_verify", &self.insecure_skip_verify)
             .field("tls_enabled", &self.tls_enabled)
             .field("acme", &self.acme)
@@ -94,6 +106,7 @@ pub struct PangolinControllerHandles {
     pub reconciled: Arc<Notify>,
     pub l4_manager: Arc<L4Manager>,
     pub acme_manager: Arc<AcmeManager>,
+    pub traefik_api_snapshot: Arc<ArcSwap<TraefikApiSnapshot>>,
 }
 
 struct ShutdownOnDrop(watch::Sender<bool>);
@@ -121,10 +134,57 @@ pub async fn run_pangolin_controller(
     cfg: PangolinControllerConfig,
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
+    if cfg.traefik_api && cfg.server.admin_listen.is_none() && cfg.traefik_api_listen.is_none() {
+        warn!(
+            "--traefik-api is enabled without --admin-listen or --traefik-api-listen; /api/* is never served on public listeners"
+        );
+    }
+
+    let traefik_api_listener = match &cfg.traefik_api_listen {
+        Some(addr_str) => {
+            let addr: SocketAddr = addr_str.parse().map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("invalid --traefik-api-listen '{addr_str}': {e}"),
+                )
+            })?;
+            if !addr.ip().is_loopback() {
+                warn!(
+                    traefik_api_listen = %addr,
+                    "--traefik-api-listen is bound to a non-loopback address without authentication (Traefik insecure API); bind 127.0.0.1 or firewall access"
+                );
+            }
+            let listener = tokio::net::TcpListener::bind(addr).await?;
+            let bound = listener.local_addr().unwrap_or(addr);
+            info!(
+                traefik_api_listen = %bound,
+                "axle Traefik v3 read-only API listener bound for /api/* and /ping"
+            );
+            Some(listener)
+        }
+        None => None,
+    };
+
     let (stop_tx, stop_rx) = watch::channel(false);
     let _stop_guard = ShutdownOnDrop(stop_tx.clone());
+    let (api_stop_tx, mut api_stop_rx) = watch::channel(false);
+    let _api_stop_guard = ShutdownOnDrop(api_stop_tx);
 
     let handles = spawn_pangolin_reconciler(cfg, stop_rx)?;
+
+    // Keep the dedicated Traefik API listener up through public graceful-shutdown drain so
+    // external healthchecks polling `/ping` observe `503 Service Unavailable` before exit.
+    let traefik_api_task = traefik_api_listener.map(|listener| {
+        let api_holder = Arc::clone(&handles.state_holder);
+        tokio::spawn(async move {
+            serve_traefik_api_with_listener(listener, api_holder, async move {
+                if !*api_stop_rx.borrow() {
+                    let _ = api_stop_rx.changed().await;
+                }
+            })
+            .await
+        })
+    });
 
     let l4_for_shutdown = Arc::clone(&handles.l4_manager);
     let res = run_server_thread_per_core(
@@ -137,6 +197,16 @@ pub async fn run_pangolin_controller(
         },
     )
     .await;
+
+    drop(_stop_guard);
+    drop(_api_stop_guard);
+    if let Some(task) = traefik_api_task {
+        match task.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => error!(error = %e, "Traefik API listener exited with error"),
+            Err(e) => error!(error = %e, "Traefik API listener task failed"),
+        }
+    }
 
     let l4_final = Arc::clone(&handles.l4_manager);
     let _ = tokio::task::spawn_blocking(move || l4_final.shutdown_all()).await;
@@ -222,8 +292,23 @@ pub fn spawn_pangolin_reconciler(
         }
     };
     let empty_http_cfg = TraefikDynamicConfig::default();
-    let initial_translated =
+    let mut initial_translated =
         translate_pangolin_configs(&initial_file_cfg, &empty_http_cfg, &translator_opts);
+
+    let api_runtime_meta = TraefikApiRuntimeMeta {
+        start_date: format_rfc3339_utc_nanos(SystemTime::now()),
+        tls_enabled: tls_mode,
+        l4_bind_ip: cfg.l4_bind_ip,
+        metrics_enabled: cfg.server.metrics_enabled,
+        access_log_enabled: pangolin_access_log.is_some() || cfg.server.access_log,
+        tracing_name: String::new(),
+    };
+    initial_translated.api_snapshot.apply_runtime_meta(
+        &translator_opts,
+        &initial_translated.l4_state,
+        &api_runtime_meta,
+    );
+    let traefik_api_snapshot = Arc::new(ArcSwap::from_pointee(initial_translated.api_snapshot));
 
     if tls_mode {
         let has_initial_tls_changes = !initial_translated.mtls_hosts.is_empty()
@@ -256,12 +341,21 @@ pub fn spawn_pangolin_reconciler(
     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
     initial_state.config.startup_tls_enabled = tls_mode;
     initial_state.config.allow_encoded_slash = cfg.allow_encoded_slash;
+    if cfg.traefik_metrics {
+        initial_state
+            .metrics
+            .enable_traefik_metrics(cfg.http_entrypoint.clone(), cfg.https_entrypoint.clone());
+    }
     if let Some(ref pg_log) = pangolin_access_log {
         initial_state
             .metrics
             .set_access_log_dropped_counter(pg_log.dropped_counter());
     }
     initial_state.pangolin_access_log = pangolin_access_log;
+    initial_state.ping_on_web = cfg.ping_on_web;
+    initial_state.traefik_api_enabled = cfg.traefik_api;
+    initial_state.traefik_api_snapshot = Some(Arc::clone(&traefik_api_snapshot));
+    initial_state.acme_manager = Some(Arc::clone(&acme_manager));
     initial_state.metrics.set_ready(false);
 
     let state_holder = Arc::new(ArcSwap::from_pointee(initial_state));
@@ -283,6 +377,7 @@ pub fn spawn_pangolin_reconciler(
     let worker_l4 = Arc::clone(&l4_manager);
     let worker_challenges = Arc::clone(&challenge_store);
     let worker_reconciled = Arc::clone(&reconciled);
+    let worker_api_snapshot = Arc::clone(&traefik_api_snapshot);
     let mut worker_shutdown = shutdown;
 
     tokio::spawn(async move {
@@ -483,10 +578,22 @@ pub fn spawn_pangolin_reconciler(
                         .await;
                     }
                     worker_l4.reconcile(&translated.l4_state);
+                    let mut next_api_snapshot = translated.api_snapshot;
+                    next_api_snapshot.apply_runtime_meta(
+                        &translator_opts,
+                        &translated.l4_state,
+                        &api_runtime_meta,
+                    );
+                    let (active_routers, active_services) = next_api_snapshot.active_http_names();
                     last_l4_state = translated.l4_state;
                     last_crowdsecs = translated.compiled_crowdsecs;
                     last_key_files = next_key_files;
                     worker_state.store(Arc::new(next_state));
+                    worker_api_snapshot.store(Arc::new(next_api_snapshot));
+                    if metrics_ref.has_traefik_metrics() {
+                        metrics_ref.prune_traefik_unused(&active_routers, &active_services);
+                        metrics_ref.record_traefik_config_reload();
+                    }
                     metrics_ref.set_ready(true);
                     last_hash = Some(digest);
                     worker_reconciled.notify_waiters();
@@ -512,6 +619,7 @@ pub fn spawn_pangolin_reconciler(
         reconciled,
         l4_manager,
         acme_manager,
+        traefik_api_snapshot,
     })
 }
 

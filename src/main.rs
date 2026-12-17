@@ -54,7 +54,11 @@ Options:
   --no-tls                              Run HTTP-only on --listen (disables TLS & ACME)
   --http3                               Enable HTTP/3 (QUIC) on --listen UDP port and advertise Alt-Svc
   --http3-advertised-port <PORT>        Override UDP port advertised in Alt-Svc header
-  --admin-listen <IP:PORT>              Optional dedicated listener for /__health, /__ready, /__metrics
+  --admin-listen <IP:PORT>              Optional dedicated listener for /__health, /__ready, /__metrics, /ping
+  --ping-on-web                         Serve GET/HEAD /ping on plain-HTTP listener (matches Traefik ping.entryPoint=web)
+  --traefik-api                         Serve Traefik v3 read-only REST API (/api/*) on --admin-listen
+  --traefik-api-listen <IP:PORT>        Optional dedicated listener for Traefik v3 read-only API (/api/*, /ping)
+  --traefik-metrics                     Expose Traefik v3 Prometheus metrics on /__metrics (and /metrics on admin/API listeners)
   --http-entrypoint <NAME>              Traefik HTTP entryPoint name [default: web]
   --https-entrypoint <NAME>             Traefik HTTPS entryPoint name [default: websecure]
   --web-middlewares <NAME,...>          Middlewares prepended to every HTTP entryPoint router
@@ -98,7 +102,7 @@ Options:
   --http3                               Enable HTTP/3 (QUIC) on --listen UDP port (implies --tls)
   --http3-advertised-port <PORT>        Override UDP port advertised in Alt-Svc header
   --http-listen <IP:PORT>               Optional plain-HTTP listener alongside TLS --listen
-  --admin-listen <IP:PORT>              Optional dedicated listener for /__health, /__ready, /__metrics
+  --admin-listen <IP:PORT>              Optional dedicated listener for /__health, /__ready, /__metrics, /ping
   --https-redirect                      Redirect plain-HTTP requests to HTTPS (308, ACME excluded)
   --https-redirect-port <PORT>          Optional explicit HTTPS port in redirect Location header
   --proxy-protocol                      Enable HAProxy PROXY protocol v1/v2 on public listeners
@@ -153,6 +157,10 @@ struct PangolinCliArgs {
     http3: bool,
     http3_advertised_port: Option<u16>,
     admin_listen: Option<String>,
+    ping_on_web: bool,
+    traefik_api: bool,
+    traefik_api_listen: Option<String>,
+    traefik_metrics: bool,
     http_entrypoint: String,
     https_entrypoint: String,
     web_middlewares: Vec<String>,
@@ -208,6 +216,10 @@ impl std::fmt::Debug for PangolinCliArgs {
             .field("no_tls", &self.no_tls)
             .field("http3", &self.http3)
             .field("admin_listen", &self.admin_listen)
+            .field("ping_on_web", &self.ping_on_web)
+            .field("traefik_api", &self.traefik_api)
+            .field("traefik_api_listen", &self.traefik_api_listen)
+            .field("traefik_metrics", &self.traefik_metrics)
             .field(
                 "acme_cf_api_token",
                 &self.acme_cf_api_token.as_ref().map(|_| "[REDACTED]"),
@@ -699,6 +711,10 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
     let mut http3 = false;
     let mut http3_advertised_port = None;
     let mut admin_listen = None;
+    let mut ping_on_web = false;
+    let mut traefik_api = false;
+    let mut traefik_api_listen = None;
+    let mut traefik_metrics = false;
     let mut http_entrypoint = "web".to_string();
     let mut https_entrypoint = "websecure".to_string();
     let mut web_middlewares = Vec::new();
@@ -776,6 +792,18 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
             allow_encoded_slash = true;
             continue;
         }
+        if arg == "--ping-on-web" {
+            ping_on_web = true;
+            continue;
+        }
+        if arg == "--traefik-api" {
+            traefik_api = true;
+            continue;
+        }
+        if arg == "--traefik-metrics" {
+            traefik_metrics = true;
+            continue;
+        }
 
         let s = arg.to_string_lossy();
         let (flag, inline_val) = match s.split_once('=') {
@@ -831,6 +859,9 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
                 };
             }
             "--admin-listen" => admin_listen = Some(next_val("--admin-listen")?),
+            "--traefik-api-listen" => {
+                traefik_api_listen = Some(next_val("--traefik-api-listen")?);
+            }
             "--http-entrypoint" => http_entrypoint = next_val("--http-entrypoint")?,
             "--https-entrypoint" => https_entrypoint = next_val("--https-entrypoint")?,
             "--web-middlewares" => {
@@ -933,14 +964,34 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
         }
         None => None,
     };
-    if let Some(addr) = &admin_listen {
+    let parsed_admin_listen: Option<std::net::SocketAddr> = match &admin_listen {
+        Some(addr) => {
+            let sa: std::net::SocketAddr = addr.parse().map_err(|_| {
+                eprintln!("error: invalid --admin-listen address '{addr}'");
+                2
+            })?;
+            if sa.port() != 0 && (sa == parsed_listen || parsed_http_listen == Some(sa)) {
+                eprintln!(
+                    "error: --admin-listen '{addr}' must not collide with --listen/--http-listen"
+                );
+                return Err(2);
+            }
+            Some(sa)
+        }
+        None => None,
+    };
+    if let Some(addr) = &traefik_api_listen {
         let sa: std::net::SocketAddr = addr.parse().map_err(|_| {
-            eprintln!("error: invalid --admin-listen address '{addr}'");
+            eprintln!("error: invalid --traefik-api-listen address '{addr}'");
             2
         })?;
-        if sa.port() != 0 && (sa == parsed_listen || parsed_http_listen == Some(sa)) {
+        if sa.port() != 0
+            && (sa == parsed_listen
+                || parsed_http_listen == Some(sa)
+                || parsed_admin_listen == Some(sa))
+        {
             eprintln!(
-                "error: --admin-listen '{addr}' must not collide with --listen/--http-listen"
+                "error: --traefik-api-listen '{addr}' must not collide with --listen/--http-listen/--admin-listen"
             );
             return Err(2);
         }
@@ -986,6 +1037,10 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
         http3,
         http3_advertised_port,
         admin_listen,
+        ping_on_web,
+        traefik_api,
+        traefik_api_listen,
+        traefik_metrics,
         http_entrypoint,
         https_entrypoint,
         web_middlewares,
@@ -1419,6 +1474,10 @@ async fn main() -> ExitCode {
                 websecure_middlewares: cli.websecure_middlewares,
                 allow_encoded_slash: cli.allow_encoded_slash,
                 access_log_file: cli.access_log_file,
+                ping_on_web: cli.ping_on_web,
+                traefik_api: cli.traefik_api,
+                traefik_api_listen: cli.traefik_api_listen,
+                traefik_metrics: cli.traefik_metrics,
                 insecure_skip_verify: cli.insecure_skip_verify,
                 trust_ips: cli.trust_ips,
                 disable_default_cf_ips: cli.disable_default_cf_ips,
@@ -1661,6 +1720,10 @@ mod tests {
             "--listen=127.0.0.1:8443",
             "--http-listen=127.0.0.1:8080",
             "--admin-listen=127.0.0.1:9090",
+            "--ping-on-web",
+            "--traefik-api",
+            "--traefik-api-listen=127.0.0.1:8081",
+            "--traefik-metrics",
             "--trust-ips=10.0.0.0/8,192.168.1.1",
             "--log-format=pretty",
         ]))
@@ -1670,14 +1733,30 @@ mod tests {
                 assert_eq!(p.listen, "127.0.0.1:8443");
                 assert_eq!(p.http_listen.as_deref(), Some("127.0.0.1:8080"));
                 assert_eq!(p.admin_listen.as_deref(), Some("127.0.0.1:9090"));
+                assert!(p.ping_on_web);
+                assert!(p.traefik_api);
+                assert_eq!(p.traefik_api_listen.as_deref(), Some("127.0.0.1:8081"));
+                assert!(p.traefik_metrics);
                 assert_eq!(p.trust_ips, vec!["10.0.0.0/8", "192.168.1.1"]);
                 assert_eq!(p.log_format, "pretty");
             }
             other => panic!("expected Pangolin, got {other:?}"),
         }
 
+        // Defaults must keep opt-in Traefik ecosystem flags disabled
+        match parse_cli_from(os(&["pangolin"])).expect("default pangolin flags") {
+            Commands::Pangolin(p) => {
+                assert!(!p.ping_on_web);
+                assert!(!p.traefik_api);
+                assert!(p.traefik_api_listen.is_none());
+                assert!(!p.traefik_metrics);
+            }
+            other => panic!("expected Pangolin, got {other:?}"),
+        }
+
         for bad in [
             &["pangolin", "--listen=not-an-addr"][..],
+            &["pangolin", "--traefik-api-listen=not-an-addr"][..],
             &[
                 "pangolin",
                 "--listen=127.0.0.1:8080",
@@ -1687,6 +1766,21 @@ mod tests {
                 "pangolin",
                 "--listen=127.0.0.1:8080",
                 "--admin-listen=127.0.0.1:8080",
+            ][..],
+            &[
+                "pangolin",
+                "--listen=127.0.0.1:8080",
+                "--traefik-api-listen=127.0.0.1:8080",
+            ][..],
+            &[
+                "pangolin",
+                "--http-listen=127.0.0.1:8080",
+                "--traefik-api-listen=127.0.0.1:8080",
+            ][..],
+            &[
+                "pangolin",
+                "--admin-listen=127.0.0.1:9090",
+                "--traefik-api-listen=127.0.0.1:9090",
             ][..],
             &["pangolin", "--static-cert=/tmp/a.crt"][..],
             &["pangolin", "--static-key=/tmp/a.key"][..],
@@ -1708,6 +1802,7 @@ mod tests {
             "--listen=127.0.0.1:0",
             "--http-listen=127.0.0.1:0",
             "--admin-listen=127.0.0.1:0",
+            "--traefik-api-listen=127.0.0.1:0",
         ]))
         .is_ok());
     }

@@ -148,6 +148,37 @@ impl AcmeManager {
         *self.on_tls_updated.write() = Some(Arc::new(cb));
     }
 
+    /// Snapshot `(common_name, sans, not_after_unix)` for every currently active (non-expired)
+    /// loaded certificate (deduplicated by `(cn, joined_sans)` keeping the newest `not_after_unix`
+    /// so Prometheus never sees duplicate label sets).
+    pub fn active_certs_metadata(&self) -> Vec<(String, Vec<String>, u64)> {
+        let certs_guard = self.certs.read();
+        let mut dedup: BTreeMap<(String, String), (Vec<String>, u64)> = BTreeMap::new();
+        for cert in certs_guard.values() {
+            if cert.is_expired() {
+                continue;
+            }
+            let cn = if cert.common_name.is_empty() {
+                cert.main_domain.clone()
+            } else {
+                cert.common_name.clone()
+            };
+            let sans_joined = cert.sans.join(",");
+            dedup
+                .entry((cn, sans_joined))
+                .and_modify(|(_, ts)| {
+                    if cert.not_after_unix > *ts {
+                        *ts = cert.not_after_unix;
+                    }
+                })
+                .or_insert_with(|| (cert.sans.clone(), cert.not_after_unix));
+        }
+        dedup
+            .into_iter()
+            .map(|((cn, _), (sans, not_after))| (cn, sans, not_after))
+            .collect()
+    }
+
     /// Update the desired TLS domains and per-host mTLS CA map from a reconciled Pangolin config.
     pub fn update_desired(
         &self,

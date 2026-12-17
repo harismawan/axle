@@ -36,6 +36,7 @@ pub struct StoredCert {
     /// Stable unique key derived from leaf certificate SHA-256 hex (prevents SAN[0] collisions).
     pub fingerprint: String,
     pub main_domain: String,
+    pub common_name: String,
     pub sans: Vec<String>,
     pub cert_pem: Vec<u8>,
     pub key_pem: Vec<u8>,
@@ -47,6 +48,7 @@ impl std::fmt::Debug for StoredCert {
         f.debug_struct("StoredCert")
             .field("fingerprint", &self.fingerprint)
             .field("main_domain", &self.main_domain)
+            .field("common_name", &self.common_name)
             .field("sans", &self.sans)
             .field("cert_pem_bytes", &self.cert_pem.len())
             .field("key_pem", &"[REDACTED]")
@@ -420,9 +422,35 @@ pub fn parse_cert_metadata(cert_pem: &[u8], key_pem: &[u8]) -> Result<StoredCert
         .cloned()
         .unwrap_or_else(|| "default".to_string());
 
+    const CN_OID: x509_cert::der::oid::ObjectIdentifier =
+        x509_cert::der::oid::ObjectIdentifier::new_unwrap("2.5.4.3");
+    let mut common_name = String::new();
+    'cn_search: for rdn in cert.tbs_certificate().subject().as_ref().iter() {
+        for atv in rdn.as_ref().iter() {
+            if atv.oid == CN_OID {
+                if let Ok(s) = x509_cert::der::asn1::Utf8StringRef::try_from(&atv.value) {
+                    common_name = s.as_str().trim().to_string();
+                    break 'cn_search;
+                }
+                if let Ok(s) = x509_cert::der::asn1::PrintableStringRef::try_from(&atv.value) {
+                    common_name = s.as_str().trim().to_string();
+                    break 'cn_search;
+                }
+                if let Ok(s) = x509_cert::der::asn1::Ia5StringRef::try_from(&atv.value) {
+                    common_name = s.as_str().trim().to_string();
+                    break 'cn_search;
+                }
+            }
+        }
+    }
+    if common_name.is_empty() {
+        common_name = main_domain.clone();
+    }
+
     Ok(StoredCert {
         fingerprint,
         main_domain,
+        common_name,
         sans,
         cert_pem: cert_pem.to_vec(),
         key_pem: key_pem.to_vec(),
