@@ -132,6 +132,9 @@ fn response_cache_drop_and_lazy_variant_memoization_never_leak_global_budget() {
         min_bytes: 16,
         gzip: true,
         brotli: true,
+        excluded_content_types: Vec::new(),
+        included_content_types: Vec::new(),
+        default_encoding: None,
     };
     let cache = ResponseCache::new_shared(Duration::from_secs(60), 512 * 1024, Arc::clone(&global));
     let body = Bytes::from("hello world repeating payload ".repeat(100));
@@ -166,6 +169,7 @@ fn cors_strips_upstream_headers_and_rejects_wildcard_with_credentials() {
         expose_headers: vec![],
         allow_credentials: true,
         max_age: Duration::from_secs(60),
+        ..Default::default()
     });
     assert!(bad.is_err());
 
@@ -177,6 +181,7 @@ fn cors_strips_upstream_headers_and_rejects_wildcard_with_credentials() {
         expose_headers: vec![],
         allow_credentials: false,
         max_age: Duration::from_secs(60),
+        ..Default::default()
     })
     .unwrap();
 
@@ -201,6 +206,7 @@ fn compression_honors_q_values_weakens_etag_and_skips_no_transform_and_partial_c
         min_bytes: 32,
         gzip: true,
         brotli: true,
+        ..Default::default()
     });
 
     // Higher q-value for gzip must beat lower q-value for br.
@@ -870,6 +876,9 @@ fn compression_rfc9110_qvalue_obs_text_etag_and_weighted_host_deny_unknown_field
         min_bytes: 16,
         gzip: true,
         brotli: true,
+        excluded_content_types: Vec::new(),
+        included_content_types: Vec::new(),
+        default_encoding: None,
     };
 
     // Malformed q-values (`+0.5`, `1e-2`, `0.0004`) must be ignored (not parsed as 0 or accepted).
@@ -2182,6 +2191,7 @@ fn compression_falls_back_uncompressed_when_headermap_full() {
         min_bytes: 16,
         gzip: true,
         brotli: false,
+        ..Default::default()
     });
 
     let mut req_headers = HeaderMap::new();

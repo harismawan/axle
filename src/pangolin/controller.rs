@@ -32,6 +32,10 @@ use tracing::{info, warn};
 
 const MAX_CONFIG_RESPONSE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
 const POLL_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_DYNAMIC_DIR_DEPTH: usize = 8;
+const MAX_DYNAMIC_DIR_FILES: usize = 256;
+const MAX_DYNAMIC_FILE_BYTES: u64 = 8 * 1024 * 1024; // 8 MiB per file
+const MAX_DYNAMIC_TOTAL_BYTES: usize = 32 * 1024 * 1024; // 32 MiB total across directory
 
 #[derive(Clone)]
 pub struct PangolinControllerConfig {
@@ -208,16 +212,22 @@ pub fn spawn_pangolin_reconciler(
         per_host_cb.store(Arc::new(new_per_host));
     });
 
-    // Build initial state from static dynamic_config.yml / dashboard routes immediately so
-    // the Pangolin dashboard is reachable even before the first HTTP poll succeeds.
-    let initial_file_bytes = cfg
+    // Build initial state from static dynamic_config.yml / directory / dashboard routes immediately
+    // so the Pangolin dashboard is reachable even before the first HTTP poll succeeds.
+    let initial_files = cfg
         .dynamic_config_path
         .as_ref()
-        .and_then(|p| std::fs::read(p).ok());
-    let initial_file_cfg = match build_file_provider_config(&cfg, initial_file_bytes.as_deref()) {
+        .and_then(|p| match read_dynamic_config_source(p) {
+            Ok(files) => Some(files),
+            Err(e) => {
+                warn!(path = %p.display(), error = %e, "initial static dynamic_config read failed; starting with synthesized defaults only");
+                None
+            }
+        });
+    let initial_file_cfg = match build_file_provider_config(&cfg, initial_files.as_deref()) {
         Ok(c) => c,
         Err(e) => {
-            warn!(error = %e, "initial static dynamic_config.yml invalid; starting with synthesized defaults only");
+            warn!(error = %e, "initial static dynamic_config invalid; starting with synthesized defaults only");
             build_file_provider_config(&cfg, None).unwrap_or_default()
         }
     };
@@ -243,7 +253,7 @@ pub fn spawn_pangolin_reconciler(
     l4_manager.reconcile(&initial_translated.l4_state);
     let initial_l4_state = initial_translated.l4_state;
     let initial_crowdsecs = initial_translated.compiled_crowdsecs;
-    let initial_key_files = collect_crowdsec_key_files(&initial_file_cfg, &empty_http_cfg);
+    let initial_watched_files = collect_watched_local_files(&initial_file_cfg, &empty_http_cfg);
 
     let mut initial_state = GatewayState::from_pangolin(
         &initial_translated.gateway_config,
@@ -289,7 +299,7 @@ pub fn spawn_pangolin_reconciler(
         let mut last_hash: Option<[u8; 32]> = None;
         let mut last_l4_state = initial_l4_state;
         let mut last_crowdsecs = initial_crowdsecs;
-        let mut last_key_files = initial_key_files;
+        let mut last_watched_files = initial_watched_files;
         let mut interval = tokio::time::interval(cfg.poll_interval.max(Duration::from_millis(200)));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -331,19 +341,19 @@ pub fn spawn_pangolin_reconciler(
                 }
             };
 
-            // Read dynamic_config.yml once asynchronously off the event loop (no TOCTOU double-read).
-            // On transient read errors (e.g. non-atomic editor save), keep the previous live snapshot
-            // instead of wiping all `@file` dashboard/mTLS/L4 state.
-            let static_bytes: Option<Vec<u8>> = match &cfg.dynamic_config_path {
+            // Read dynamic_config file OR directory once off the event loop (no TOCTOU double-read).
+            // On transient read errors of any file (e.g. non-atomic editor save), keep the previous
+            // live snapshot instead of wiping `@file` dashboard/mTLS/L4/middleware state.
+            let static_files: Option<Vec<(String, Vec<u8>)>> = match &cfg.dynamic_config_path {
                 Some(path) => {
                     let p = path.clone();
-                    match tokio::task::spawn_blocking(move || std::fs::read(&p)).await {
-                        Ok(Ok(bytes)) => Some(bytes),
+                    match tokio::task::spawn_blocking(move || read_dynamic_config_source(&p)).await {
+                        Ok(Ok(files)) => Some(files),
                         Ok(Err(e)) => {
                             warn!(
                                 path = %path.display(),
                                 error = %e,
-                                "failed to read static dynamic_config.yml; keeping previous snapshot"
+                                "failed to read static dynamic_config source; keeping previous snapshot"
                             );
                             worker_l4.reconcile(&last_l4_state);
                             continue;
@@ -352,7 +362,7 @@ pub fn spawn_pangolin_reconciler(
                             warn!(
                                 path = %path.display(),
                                 error = %e,
-                                "blocking read of static dynamic_config.yml failed; keeping previous snapshot"
+                                "blocking read of static dynamic_config source failed; keeping previous snapshot"
                             );
                             worker_l4.reconcile(&last_l4_state);
                             continue;
@@ -362,20 +372,23 @@ pub fn spawn_pangolin_reconciler(
                 None => None,
             };
 
-            // Hash any local `@file`-referenced `crowdsecLapiKeyFile` contents into the config
-            // digest using bounded regular-file reads so key rotations trigger reconciliation
+            // Hash any local `@file`-referenced key/users file contents into the config digest
+            // using bounded regular-file reads so key or htpasswd rotations trigger reconciliation
             // without risking `/dev/zero` hangs or OOM.
-            let key_file_digests: Vec<Option<Vec<u8>>> = if last_key_files.is_empty() {
+            let watched_file_digests: Vec<Option<Vec<u8>>> = if last_watched_files.is_empty() {
                 Vec::new()
             } else {
-                let paths = last_key_files.clone();
+                let paths = last_watched_files.clone();
                 tokio::task::spawn_blocking(move || {
                     paths
                         .into_iter()
-                        .map(|p| {
-                            crate::middleware::crowdsec::read_bounded_key_file(&p)
-                                .ok()
-                                .map(String::into_bytes)
+                        .map(|(p, max_bytes)| {
+                            crate::middleware::traefik_http::read_bounded_regular_file(
+                                &p,
+                                "watched local file",
+                                max_bytes,
+                            )
+                            .ok()
                         })
                         .collect::<Vec<_>>()
                 })
@@ -384,14 +397,19 @@ pub fn spawn_pangolin_reconciler(
             };
 
             let mut hasher = Sha256::new();
-            if let Some(ref sb) = static_bytes {
-                hasher.update(sb);
+            if let Some(ref files) = static_files {
+                for (rel_path, bytes) in files {
+                    hasher.update(rel_path.as_bytes());
+                    hasher.update(b"\x00");
+                    hasher.update(bytes);
+                    hasher.update(b"\x00");
+                }
             }
             hasher.update(b"\x00");
             hasher.update(&polled_bytes);
-            for kf in &key_file_digests {
+            for wf in &watched_file_digests {
                 hasher.update(b"\x00");
-                if let Some(bytes) = kf {
+                if let Some(bytes) = wf {
                     hasher.update(bytes);
                 }
             }
@@ -416,18 +434,18 @@ pub fn spawn_pangolin_reconciler(
                 }
             };
 
-            let file_cfg = match build_file_provider_config(&cfg, static_bytes.as_deref()) {
+            let file_cfg = match build_file_provider_config(&cfg, static_files.as_deref()) {
                 Ok(c) => c,
                 Err(e) => {
                     warn!(
                         error = %e,
-                        "failed to parse static dynamic_config.yml; keeping previous snapshot"
+                        "failed to parse static dynamic_config; keeping previous snapshot"
                     );
                     worker_l4.reconcile(&last_l4_state);
                     continue;
                 }
             };
-            let next_key_files = collect_crowdsec_key_files(&file_cfg, &http_cfg);
+            let next_watched_files = collect_watched_local_files(&file_cfg, &http_cfg);
             let prev_cs_clone = last_crowdsecs.clone();
             let opts_clone = translator_opts.clone();
             let translated = match tokio::task::spawn_blocking(move || {
@@ -485,7 +503,7 @@ pub fn spawn_pangolin_reconciler(
                     worker_l4.reconcile(&translated.l4_state);
                     last_l4_state = translated.l4_state;
                     last_crowdsecs = translated.compiled_crowdsecs;
-                    last_key_files = next_key_files;
+                    last_watched_files = next_watched_files;
                     worker_state.store(Arc::new(next_state));
                     metrics_ref.set_ready(true);
                     last_hash = Some(digest);
@@ -515,9 +533,111 @@ pub fn spawn_pangolin_reconciler(
     })
 }
 
+/// Read `--dynamic-config` whether it points to a single YAML file or a directory of
+/// `.yml`/`.yaml` files (recursively bounded by depth, file count, and byte size, sorted
+/// deterministically by normalized relative path).
+pub fn read_dynamic_config_source(path: &std::path::Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("failed to stat dynamic config '{}': {e}", path.display()))?;
+    if meta.is_dir() {
+        let mut entries: Vec<(String, PathBuf)> = Vec::new();
+        collect_yaml_files_recursive(path, "", 0, &mut entries)?;
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut total_bytes = 0usize;
+        let mut out = Vec::with_capacity(entries.len());
+        for (rel_path, full_path) in entries {
+            let bytes = crate::middleware::traefik_http::read_bounded_regular_file(
+                &full_path,
+                &format!("dynamic config file '{rel_path}'"),
+                MAX_DYNAMIC_FILE_BYTES,
+            )?;
+            total_bytes = total_bytes.saturating_add(bytes.len());
+            if total_bytes > MAX_DYNAMIC_TOTAL_BYTES {
+                return Err(format!(
+                    "dynamic config directory '{}' exceeds total size limit ({MAX_DYNAMIC_TOTAL_BYTES} bytes)",
+                    path.display()
+                ));
+            }
+            out.push((rel_path, bytes));
+        }
+        Ok(out)
+    } else {
+        let bytes = crate::middleware::traefik_http::read_bounded_regular_file(
+            path,
+            "dynamic config file",
+            MAX_CONFIG_RESPONSE_BYTES as u64,
+        )?;
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("dynamic_config.yml")
+            .to_string();
+        Ok(vec![(name, bytes)])
+    }
+}
+
+fn is_yaml_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".yml") || lower.ends_with(".yaml")
+}
+
+fn collect_yaml_files_recursive(
+    dir: &std::path::Path,
+    rel_prefix: &str,
+    depth: usize,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), String> {
+    if depth > MAX_DYNAMIC_DIR_DEPTH {
+        return Err(format!(
+            "dynamic config directory exceeds maximum recursion depth ({MAX_DYNAMIC_DIR_DEPTH})"
+        ));
+    }
+    let read_dir = std::fs::read_dir(dir)
+        .map_err(|e| format!("failed to read directory '{}': {e}", dir.display()))?;
+    let mut children: Vec<std::fs::DirEntry> = Vec::new();
+    for entry_res in read_dir {
+        let entry = entry_res
+            .map_err(|e| format!("failed to read directory entry in '{}': {e}", dir.display()))?;
+        children.push(entry);
+    }
+    children.sort_by_key(|e| e.file_name());
+
+    for entry in children {
+        let os_name = entry.file_name();
+        let Some(name) = os_name.to_str() else {
+            continue;
+        };
+        // Skip hidden dotfiles/directories (e.g. Kubernetes ConfigMap `..data` internal dirs).
+        if name.starts_with('.') {
+            continue;
+        }
+        let rel = if rel_prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        let ft = entry
+            .file_type()
+            .map_err(|e| format!("failed to inspect entry '{}': {e}", entry.path().display()))?;
+        if ft.is_dir() {
+            // Only recurse into real directories (not symlink directories) to avoid symlink cycles.
+            collect_yaml_files_recursive(&entry.path(), &rel, depth + 1, out)?;
+        } else if is_yaml_filename(name) {
+            if out.len() >= MAX_DYNAMIC_DIR_FILES {
+                return Err(format!(
+                    "dynamic config directory exceeds maximum file count ({MAX_DYNAMIC_DIR_FILES})"
+                ));
+            }
+            out.push((rel, entry.path()));
+        }
+    }
+    Ok(())
+}
+
 fn build_file_provider_config(
     cfg: &PangolinControllerConfig,
-    file_bytes: Option<&[u8]>,
+    files: Option<&[(String, Vec<u8>)]>,
 ) -> Result<TraefikDynamicConfig, String> {
     let mut base = TraefikDynamicConfig::default();
 
@@ -536,16 +656,22 @@ fn build_file_provider_config(
         ));
     }
 
-    if let Some(bytes) = file_bytes {
-        let content = std::str::from_utf8(bytes)
-            .map_err(|_| "static dynamic_config.yml is not valid UTF-8".to_string())?;
-        let mut opts = serde_saphyr::Options::default();
-        // Never embed surrounding YAML lines in parse errors (may contain CrowdSec keys or headers).
-        opts.with_snippet = false;
-        opts.strict_booleans = true;
-        let file_cfg = serde_saphyr::from_str_with_options::<TraefikDynamicConfig>(content, opts)
-            .map_err(|e| format!("invalid YAML in static dynamic_config.yml: {e}"))?;
-        base.merge(file_cfg);
+    if let Some(files) = files {
+        for (rel_path, bytes) in files {
+            let content = std::str::from_utf8(bytes)
+                .map_err(|_| format!("static dynamic config '{rel_path}' is not valid UTF-8"))?;
+            if content.trim().is_empty() {
+                continue;
+            }
+            let mut opts = serde_saphyr::Options::default();
+            // Never embed surrounding YAML lines in parse errors (may contain CrowdSec keys or headers).
+            opts.with_snippet = false;
+            opts.strict_booleans = true;
+            let file_cfg =
+                serde_saphyr::from_str_with_options::<TraefikDynamicConfig>(content, opts)
+                    .map_err(|e| format!("invalid YAML in static dynamic config '{rel_path}': {e}"))?;
+            base.merge(file_cfg);
+        }
     }
 
     Ok(base)
@@ -603,22 +729,75 @@ async fn fetch_pangolin_config(
     Ok(body.to_vec())
 }
 
-fn collect_crowdsec_key_files(
+fn collect_watched_local_files(
     file_cfg: &TraefikDynamicConfig,
     _http_cfg: &TraefikDynamicConfig,
-) -> Vec<PathBuf> {
-    // Only watch `crowdsecLapiKeyFile` paths from trusted local `@file` config — never from
-    // remotely polled `@http` config (prevents remote arbitrary local file reads).
-    let mut set = std::collections::BTreeSet::new();
+) -> Vec<(PathBuf, u64)> {
+    // Only watch local file paths (`crowdsecLapiKeyFile`, `basicAuth.usersFile`,
+    // `digestAuth.usersFile`) from trusted local `@file` config — never from remotely polled
+    // `@http` config (prevents remote arbitrary local file reads).
+    let mut map = std::collections::BTreeMap::new();
     if let Some(http) = &file_cfg.http {
         for mw in http.middlewares.values() {
             if let Some(cs) = mw.plugin.as_ref().and_then(|p| p.crowdsec.as_ref()) {
                 let p = cs.crowdsec_lapi_key_file.trim();
                 if !p.is_empty() {
-                    set.insert(PathBuf::from(p));
+                    map.insert(
+                        PathBuf::from(p),
+                        crate::middleware::crowdsec::MAX_KEY_FILE_BYTES,
+                    );
+                }
+            }
+            if let Some(ba) = &mw.basic_auth {
+                if let Some(p) = ba.users_file.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    map.insert(
+                        PathBuf::from(p),
+                        crate::middleware::traefik_http::MAX_USERS_FILE_BYTES,
+                    );
+                }
+            }
+            if let Some(da) = &mw.digest_auth {
+                if let Some(p) = da.users_file.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    map.insert(
+                        PathBuf::from(p),
+                        crate::middleware::traefik_http::MAX_USERS_FILE_BYTES,
+                    );
                 }
             }
         }
     }
-    set.into_iter().collect()
+    map.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_directory_recursively_in_deterministic_lexical_order() {
+        let tmp = std::env::temp_dir().join(format!(
+            "axle_pangolin_dir_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sub = tmp.join("nested");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(tmp.join("02-second.yaml"), "http:\n  middlewares: {}\n").unwrap();
+        std::fs::write(tmp.join("01-first.yml"), "http:\n  routers: {}\n").unwrap();
+        std::fs::write(tmp.join("ignore.txt"), "not yaml").unwrap();
+        std::fs::write(tmp.join(".hidden.yml"), "http: {}").unwrap();
+        std::fs::write(sub.join("03-nested.yml"), "http:\n  services: {}\n").unwrap();
+
+        let files = read_dynamic_config_source(&tmp).unwrap();
+        let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["01-first.yml", "02-second.yaml", "nested/03-nested.yml"]
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

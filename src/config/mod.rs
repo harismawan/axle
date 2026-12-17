@@ -275,6 +275,26 @@ pub struct CompressionConfig {
     pub gzip: bool,
     #[serde(default = "default_true")]
     pub brotli: bool,
+    #[serde(default)]
+    pub excluded_content_types: Vec<String>,
+    #[serde(default)]
+    pub included_content_types: Vec<String>,
+    #[serde(default)]
+    pub default_encoding: Option<String>,
+}
+
+impl Default for CompressionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            min_bytes: default_compression_min_bytes(),
+            gzip: true,
+            brotli: true,
+            excluded_content_types: Vec::new(),
+            included_content_types: Vec::new(),
+            default_encoding: None,
+        }
+    }
 }
 
 fn default_compression_min_bytes() -> usize {
@@ -987,6 +1007,8 @@ pub struct CorsConfig {
     pub disabled: bool,
     #[serde(default = "default_allow_all")]
     pub allow_origins: Vec<String>,
+    #[serde(default)]
+    pub allow_origin_regexes: Vec<String>,
     #[serde(default = "default_cors_methods")]
     pub allow_methods: Vec<String>,
     #[serde(default = "default_cors_headers")]
@@ -997,6 +1019,8 @@ pub struct CorsConfig {
     pub allow_credentials: bool,
     #[serde(default = "default_cors_max_age", with = "duration_serde")]
     pub max_age: Duration,
+    #[serde(default)]
+    pub add_vary_header: bool,
 }
 
 fn default_allow_all() -> Vec<String> {
@@ -1028,11 +1052,13 @@ impl Default for CorsConfig {
         Self {
             disabled: false,
             allow_origins: default_allow_all(),
+            allow_origin_regexes: Vec::new(),
             allow_methods: default_cors_methods(),
             allow_headers: default_cors_headers(),
             expose_headers: Vec::new(),
             allow_credentials: false,
             max_age: default_cors_max_age(),
+            add_vary_header: false,
         }
     }
 }
@@ -1309,6 +1335,19 @@ pub struct CircuitBreakerConfig {
     /// Duration the breaker remains open before trying a half-open probe
     #[serde(default = "default_cb_timeout", with = "duration_serde")]
     pub timeout: Duration,
+    /// Optional HTTP status code returned when the circuit breaker is open (default: 503)
+    #[serde(default)]
+    pub response_code: Option<u16>,
+}
+
+impl Default for CircuitBreakerConfig {
+    fn default() -> Self {
+        Self {
+            max_errors: default_cb_max_errors(),
+            timeout: default_cb_timeout(),
+            response_code: None,
+        }
+    }
 }
 
 fn default_cb_max_errors() -> u32 {

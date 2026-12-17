@@ -9,11 +9,13 @@ use std::collections::HashSet;
 pub struct CompiledCors {
     allow_any_origin: bool,
     allowed_origins: HashSet<String>,
-    allow_methods: HeaderValue,
-    allow_headers: HeaderValue,
+    allowed_origin_regexes: Vec<crate::regex_engine::SimpleRegex>,
+    allow_methods: Option<HeaderValue>,
+    allow_headers: Option<HeaderValue>,
     expose_headers: Option<HeaderValue>,
     allow_credentials: bool,
     max_age: HeaderValue,
+    add_vary_header: bool,
 }
 
 /// Append `Vary: Origin` if `Vary` does not already list `*` or `Origin`.
@@ -39,12 +41,34 @@ impl CompiledCors {
             .allow_origins
             .iter()
             .map(|o| o.trim().to_string())
+            .filter(|o| !o.is_empty())
             .collect();
+        let mut allowed_origin_regexes = Vec::with_capacity(cfg.allow_origin_regexes.len());
+        for pat in &cfg.allow_origin_regexes {
+            let re = crate::regex_engine::SimpleRegex::new(pat).map_err(|e| {
+                ConfigError::Compile(format!("invalid cors allow_origin_regexes '{pat}': {e}"))
+            })?;
+            allowed_origin_regexes.push(re);
+        }
 
-        let allow_methods = HeaderValue::from_str(&cfg.allow_methods.join(", "))
-            .map_err(|e| ConfigError::Compile(format!("invalid cors allow_methods: {e}")))?;
-        let allow_headers = HeaderValue::from_str(&cfg.allow_headers.join(", "))
-            .map_err(|e| ConfigError::Compile(format!("invalid cors allow_headers: {e}")))?;
+        let allow_methods = if cfg.allow_methods.is_empty() {
+            None
+        } else {
+            Some(
+                HeaderValue::from_str(&cfg.allow_methods.join(", ")).map_err(|e| {
+                    ConfigError::Compile(format!("invalid cors allow_methods: {e}"))
+                })?,
+            )
+        };
+        let allow_headers = if cfg.allow_headers.is_empty() {
+            None
+        } else {
+            Some(
+                HeaderValue::from_str(&cfg.allow_headers.join(", ")).map_err(|e| {
+                    ConfigError::Compile(format!("invalid cors allow_headers: {e}"))
+                })?,
+            )
+        };
         let expose_headers = if cfg.expose_headers.is_empty() {
             None
         } else {
@@ -60,11 +84,13 @@ impl CompiledCors {
         Ok(Self {
             allow_any_origin,
             allowed_origins,
+            allowed_origin_regexes,
             allow_methods,
             allow_headers,
             expose_headers,
             allow_credentials: cfg.allow_credentials,
             max_age,
+            add_vary_header: cfg.add_vary_header,
         })
     }
 
@@ -89,10 +115,10 @@ impl CompiledCors {
             (Some(v), None) => v.to_str().ok(),
             _ => None,
         };
-        let varies_by_origin = !self.allow_any_origin || self.allow_credentials;
+        let varies_by_origin = !self.allow_any_origin || self.allow_credentials || self.add_vary_header;
 
-        // Always advertise `Vary: Origin` whenever ACAO varies by request Origin, even on
-        // unmatched/absent Origin, so shared caches/CDNs never serve a non-CORS response to
+        // Always advertise `Vary: Origin` whenever ACAO varies by request Origin (or add_vary_header is set),
+        // even on unmatched/absent Origin, so shared caches/CDNs never serve a non-CORS response to
         // a subsequent allowed-Origin browser request.
         if varies_by_origin {
             ensure_vary_origin(resp_headers);
@@ -101,7 +127,9 @@ impl CompiledCors {
         let allowed_origin_val = if self.allow_any_origin {
             Some(HeaderValue::from_static("*"))
         } else if let Some(orig) = origin {
-            if self.allowed_origins.contains(orig) {
+            if self.allowed_origins.contains(orig)
+                || self.allowed_origin_regexes.iter().any(|re| re.is_match(orig))
+            {
                 HeaderValue::from_str(orig).ok()
             } else {
                 None
@@ -128,10 +156,12 @@ impl CompiledCors {
         }
 
         if is_preflight {
-            let _ =
-                resp_headers.try_insert(ACCESS_CONTROL_ALLOW_METHODS, self.allow_methods.clone());
-            let _ =
-                resp_headers.try_insert(ACCESS_CONTROL_ALLOW_HEADERS, self.allow_headers.clone());
+            if let Some(methods) = &self.allow_methods {
+                let _ = resp_headers.try_insert(ACCESS_CONTROL_ALLOW_METHODS, methods.clone());
+            }
+            if let Some(headers) = &self.allow_headers {
+                let _ = resp_headers.try_insert(ACCESS_CONTROL_ALLOW_HEADERS, headers.clone());
+            }
             let _ = resp_headers.try_insert(ACCESS_CONTROL_MAX_AGE, self.max_age.clone());
         }
     }
@@ -152,6 +182,7 @@ mod tests {
             expose_headers: vec!["X-Request-Id".to_string()],
             allow_credentials: true,
             max_age: Duration::from_secs(600),
+            ..Default::default()
         })
         .unwrap()
     }
@@ -194,5 +225,51 @@ mod tests {
             "X-Request-Id"
         );
         assert_eq!(resp_ok.get_all(VARY).iter().count(), 1);
+    }
+
+    #[test]
+    fn matches_origin_regexes_and_add_vary_header_on_wildcard() {
+        let cors = CompiledCors::compile(&CorsConfig {
+            disabled: false,
+            allow_origins: vec![],
+            allow_origin_regexes: vec![r"^https://[a-z0-9-]+\.example\.com$".into()],
+            allow_methods: vec!["GET".into(), "POST".into()],
+            allow_headers: vec!["X-Custom".into()],
+            expose_headers: vec!["X-Exposed".into()],
+            allow_credentials: true,
+            max_age: Duration::from_secs(300),
+            add_vary_header: true,
+        })
+        .unwrap();
+
+        let mut req_ok = HeaderMap::new();
+        req_ok.insert(ORIGIN, HeaderValue::from_static("https://app-1.example.com"));
+        let mut resp_ok = HeaderMap::new();
+        cors.apply_headers(&req_ok, &mut resp_ok, true);
+        assert_eq!(
+            resp_ok.get(ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
+            "https://app-1.example.com"
+        );
+        assert_eq!(resp_ok.get(ACCESS_CONTROL_ALLOW_CREDENTIALS).unwrap(), "true");
+        assert_eq!(resp_ok.get(ACCESS_CONTROL_ALLOW_METHODS).unwrap(), "GET, POST");
+        assert_eq!(resp_ok.get(ACCESS_CONTROL_MAX_AGE).unwrap(), "300");
+
+        let mut req_bad = HeaderMap::new();
+        req_bad.insert(ORIGIN, HeaderValue::from_static("https://evil.org"));
+        let mut resp_bad = HeaderMap::new();
+        cors.apply_headers(&req_bad, &mut resp_bad, true);
+        assert!(resp_bad.get(ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+
+        // Wildcard with add_vary_header: true emits Vary: Origin
+        let wc = CompiledCors::compile(&CorsConfig {
+            allow_origins: vec!["*".into()],
+            add_vary_header: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut resp_wc = HeaderMap::new();
+        wc.apply_headers(&HeaderMap::new(), &mut resp_wc, false);
+        assert_eq!(resp_wc.get(ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(), "*");
+        assert_eq!(resp_wc.get(VARY).unwrap(), "Origin");
     }
 }

@@ -550,6 +550,7 @@ mod tests {
         let cb = Arc::new(CircuitBreaker::from_config(&CircuitBreakerConfig {
             max_errors: 1,
             timeout: Duration::from_secs(5),
+            ..Default::default()
         }));
         cb.attach_cluster(&bus, "weak-test".to_string());
         bus.register_breaker("weak-test".to_string(), &cb);
@@ -574,6 +575,7 @@ mod tests {
         let cb1 = Arc::new(CircuitBreaker::from_config(&CircuitBreakerConfig {
             max_errors: 2,
             timeout: Duration::from_secs(5),
+            ..Default::default()
         }));
         bus.register_breaker("id1".to_string(), &cb1);
         assert_eq!(bus.registered_breaker_count(), 1);
@@ -581,6 +583,7 @@ mod tests {
         let cb2 = Arc::new(CircuitBreaker::from_config(&CircuitBreakerConfig {
             max_errors: 2,
             timeout: Duration::from_secs(5),
+            ..Default::default()
         }));
         bus.register_breaker("id1".to_string(), &cb2);
         assert_eq!(bus.registered_breaker_count(), 1);

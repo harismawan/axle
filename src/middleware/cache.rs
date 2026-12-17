@@ -899,6 +899,9 @@ mod tests {
             min_bytes: 64,
             gzip: true,
             brotli: true,
+            excluded_content_types: Vec::new(),
+            included_content_types: Vec::new(),
+            default_encoding: None,
         };
         let payload = Bytes::from("compressible-text-0123456789-".repeat(13));
         assert!(payload.len() <= cache.max_entry_bytes());
@@ -1006,6 +1009,9 @@ mod tests {
             min_bytes: 32,
             gzip: true,
             brotli: true,
+            excluded_content_types: Vec::new(),
+            included_content_types: Vec::new(),
+            default_encoding: None,
         };
         let payload = Bytes::from("swr-budget-payload-0123456789-".repeat(8));
 

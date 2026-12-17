@@ -478,6 +478,25 @@ pub async fn execute_passthrough(
             .and_then(|val| sc.find_host_index_by_cookie(val))
     });
 
+    #[cfg(feature = "pangolin")]
+    let max_resp_body_bytes: Option<usize> = endpoint
+        .pangolin
+        .as_ref()
+        .and_then(|p| p.max_response_body_bytes);
+    #[cfg(not(feature = "pangolin"))]
+    let max_resp_body_bytes: Option<usize> = None;
+
+    let effective_resp_max_bytes = max_resp_body_bytes.unwrap_or(max_body_bytes);
+    let must_buffer_resp = buffer_for_cache || max_resp_body_bytes.is_some();
+
+    #[cfg(feature = "pangolin")]
+    let content_type_auto_detect = endpoint
+        .pangolin
+        .as_ref()
+        .is_some_and(|p| p.content_type_auto_detect == Some(true));
+    #[cfg(not(feature = "pangolin"))]
+    let content_type_auto_detect = false;
+
     let start_host_idx = backend.next_host_index();
     // Retries are only possible when the request body is not streamed (e.g., empty body or GET/HEAD)
     let max_attempts = if !is_ws && !is_streamed && backend.can_retry_method(method) {
@@ -617,10 +636,10 @@ pub async fn execute_passthrough(
                     &header_ctx,
                     buffered_body.as_ref(),
                     pool,
-                    buffer_for_cache,
+                    must_buffer_resp,
                     preserve_content_length,
                     false,
-                    max_body_bytes,
+                    effective_resp_max_bytes,
                     host_in_flight,
                     need_inner_timeout,
                     attempt_deadline,
@@ -671,9 +690,26 @@ pub async fn execute_passthrough(
                             status.is_server_error(),
                         );
 
+                        let want_buffered = must_buffer_resp
+                            || (!is_ws
+                                && endpoint
+                                    .compression
+                                    .as_ref()
+                                    .is_some_and(|c| c.enabled && c.could_compress_headers(&fresp.headers)))
+                            || (content_type_auto_detect
+                                && !fresp.headers.contains_key(http::header::CONTENT_TYPE));
                         let body = match fresp.body {
                             FastH1Body::Buffered(b) => {
-                                if buffer_for_cache {
+                                if let Some(lim) = max_resp_body_bytes {
+                                    if b.len() > lim {
+                                        return Err(BackendCallError {
+                                            status: StatusCode::BAD_GATEWAY,
+                                            message: "upstream response exceeded max_response_body_bytes"
+                                                .into(),
+                                        });
+                                    }
+                                }
+                                if want_buffered {
                                     PassthroughBody::Buffered(b)
                                 } else {
                                     PassthroughBody::Stream(full_body(b))
@@ -1157,11 +1193,25 @@ pub async fn execute_passthrough(
         let (mut resp_parts, resp_body) = resp.into_parts();
         strip_hop_by_hop_in_place(&mut resp_parts.headers, false, preserve_content_length);
 
-        if buffer_for_cache {
+        let compress_buffer = !is_ws
+            && endpoint.compression.as_ref().is_some_and(|c| {
+                c.enabled
+                    && c.could_compress_headers(&resp_parts.headers)
+                    && resp_parts
+                        .headers
+                        .get(http::header::CONTENT_LENGTH)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<usize>().ok())
+                        .is_none_or(|cl| cl <= effective_resp_max_bytes)
+            });
+        let auto_detect_buffer = content_type_auto_detect
+            && !resp_parts.headers.contains_key(http::header::CONTENT_TYPE);
+
+        if must_buffer_resp || compress_buffer || auto_detect_buffer {
             let body_res = if need_inner_timeout {
                 match tokio::time::timeout_at(
                     attempt_deadline,
-                    read_limited_body(resp_body, max_body_bytes),
+                    read_limited_body(resp_body, effective_resp_max_bytes),
                 )
                 .await
                 {
@@ -1179,7 +1229,7 @@ pub async fn execute_passthrough(
                     )),
                 }
             } else {
-                read_limited_body(resp_body, max_body_bytes)
+                read_limited_body(resp_body, effective_resp_max_bytes)
                     .await
                     .map_err(|e| {
                         let is_io = matches!(e, crate::proxy::l7::aggregate::BodyReadError::Io(_));

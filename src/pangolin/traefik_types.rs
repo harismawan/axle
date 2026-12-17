@@ -155,6 +155,24 @@ pub struct TraefikHttpServersTransport {
     pub insecure_skip_verify: Option<bool>,
 }
 
+/// Deserialize a Traefik duration field that may be either a Go duration string (`"1s"`, `"100ms"`, `"1m"`)
+/// or an integer number of seconds/nanoseconds (Traefik JSON/YAML occasionally encodes integers).
+fn deserialize_opt_string_or_number<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize as _;
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match val {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => Ok(Some(s)),
+        Some(serde_json::Value::Number(n)) => Ok(Some(n.to_string())),
+        Some(_) => Err(serde::de::Error::custom(
+            "expected duration string or number",
+        )),
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TraefikHttpMiddleware {
@@ -169,20 +187,76 @@ pub struct TraefikHttpMiddleware {
     #[serde(default)]
     pub strip_prefix: Option<TraefikStripPrefix>,
     #[serde(default)]
+    pub strip_prefix_regex: Option<TraefikStripPrefixRegex>,
+    #[serde(default)]
     pub add_prefix: Option<TraefikAddPrefix>,
+    #[serde(default)]
+    pub replace_path: Option<TraefikReplacePath>,
     #[serde(default)]
     pub replace_path_regex: Option<TraefikReplacePathRegex>,
     #[serde(default, alias = "passTLSClientCert")]
-    pub pass_tls_client_cert: Option<serde_json::Value>,
+    pub pass_tls_client_cert: Option<TraefikPassTlsClientCert>,
     #[serde(default)]
     pub rate_limit: Option<TraefikRateLimit>,
     #[serde(default)]
+    pub compress: Option<TraefikCompress>,
+    #[serde(default)]
+    pub circuit_breaker: Option<TraefikCircuitBreaker>,
+    #[serde(default)]
+    pub retry: Option<TraefikRetry>,
+    #[serde(default)]
+    pub ip_allow_list: Option<TraefikIpAllowList>,
+    #[serde(default)]
+    pub ip_white_list: Option<TraefikIpAllowList>,
+    #[serde(default)]
+    pub basic_auth: Option<TraefikBasicAuth>,
+    #[serde(default)]
+    pub digest_auth: Option<TraefikDigestAuth>,
+    #[serde(default)]
+    pub forward_auth: Option<TraefikForwardAuth>,
+    #[serde(default)]
+    pub buffering: Option<TraefikBuffering>,
+    #[serde(default)]
+    pub in_flight_req: Option<TraefikInFlightReq>,
+    #[serde(default)]
+    pub errors: Option<TraefikErrors>,
+    #[serde(default)]
+    pub content_type: Option<TraefikContentType>,
+    #[serde(default)]
     pub chain: Option<TraefikChainMiddleware>,
-    /// Capture unrecognized Traefik middleware types (e.g. `basicAuth`, `digestAuth`,
-    /// `forwardAuth`, `ipAllowList`, `ipWhiteList`) so the translator fails closed instead
+    /// Capture unrecognized Traefik middleware types so the translator fails closed instead
     /// of silently dropping security controls.
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
+}
+
+impl TraefikHttpMiddleware {
+    /// Returns `true` if any recognized non-`chain` middleware field is configured.
+    pub fn has_any_non_chain_field(&self) -> bool {
+        self.plugin.is_some()
+            || self.redirect_scheme.is_some()
+            || self.redirect_regex.is_some()
+            || self.headers.is_some()
+            || self.strip_prefix.is_some()
+            || self.strip_prefix_regex.is_some()
+            || self.add_prefix.is_some()
+            || self.replace_path.is_some()
+            || self.replace_path_regex.is_some()
+            || self.pass_tls_client_cert.is_some()
+            || self.rate_limit.is_some()
+            || self.compress.is_some()
+            || self.circuit_breaker.is_some()
+            || self.retry.is_some()
+            || self.ip_allow_list.is_some()
+            || self.ip_white_list.is_some()
+            || self.basic_auth.is_some()
+            || self.digest_auth.is_some()
+            || self.forward_auth.is_some()
+            || self.buffering.is_some()
+            || self.in_flight_req.is_some()
+            || self.errors.is_some()
+            || self.content_type.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -249,6 +323,36 @@ pub struct TraefikHeadersMiddleware {
     pub content_security_policy: Option<String>,
     #[serde(default)]
     pub permissions_policy: Option<String>,
+    // CORS fields
+    #[serde(default)]
+    pub access_control_allow_origin_list: Vec<String>,
+    #[serde(default)]
+    pub access_control_allow_origin_list_regex: Vec<String>,
+    #[serde(default)]
+    pub access_control_allow_methods: Vec<String>,
+    #[serde(default)]
+    pub access_control_allow_headers: Vec<String>,
+    #[serde(default)]
+    pub access_control_allow_credentials: Option<bool>,
+    #[serde(default)]
+    pub access_control_expose_headers: Vec<String>,
+    #[serde(default)]
+    pub access_control_max_age: Option<i64>,
+    #[serde(default)]
+    pub add_vary_header: Option<bool>,
+}
+
+impl TraefikHeadersMiddleware {
+    pub fn has_cors_fields(&self) -> bool {
+        !self.access_control_allow_origin_list.is_empty()
+            || !self.access_control_allow_origin_list_regex.is_empty()
+            || !self.access_control_allow_methods.is_empty()
+            || !self.access_control_allow_headers.is_empty()
+            || self.access_control_allow_credentials.is_some()
+            || !self.access_control_expose_headers.is_empty()
+            || self.access_control_max_age.is_some()
+            || self.add_vary_header.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -260,9 +364,23 @@ pub struct TraefikStripPrefix {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct TraefikStripPrefixRegex {
+    #[serde(default)]
+    pub regex: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TraefikAddPrefix {
     #[serde(default)]
     pub prefix: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikReplacePath {
+    #[serde(default)]
+    pub path: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -276,11 +394,258 @@ pub struct TraefikReplacePathRegex {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct TraefikIpStrategy {
+    #[serde(default)]
+    pub depth: Option<usize>,
+    #[serde(default, alias = "excludedIPs")]
+    pub excluded_ips: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikSourceCriterion {
+    #[serde(default)]
+    pub ip_strategy: Option<TraefikIpStrategy>,
+    #[serde(default)]
+    pub request_header_name: Option<String>,
+    #[serde(default)]
+    pub request_host: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TraefikRateLimit {
     #[serde(default)]
     pub average: f64,
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_number")]
+    pub period: Option<String>,
     #[serde(default)]
     pub burst: Option<u32>,
+    #[serde(default)]
+    pub source_criterion: Option<TraefikSourceCriterion>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikCompress {
+    #[serde(default)]
+    pub excluded_content_types: Vec<String>,
+    #[serde(default)]
+    pub included_content_types: Vec<String>,
+    #[serde(default)]
+    pub min_response_body_bytes: Option<usize>,
+    #[serde(default)]
+    pub default_encoding: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikCircuitBreaker {
+    #[serde(default)]
+    pub expression: String,
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_number")]
+    pub check_period: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_number")]
+    pub fallback_duration: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_number")]
+    pub recovery_duration: Option<String>,
+    #[serde(default)]
+    pub response_code: Option<u16>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikRetry {
+    #[serde(default)]
+    pub attempts: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_number")]
+    pub initial_interval: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikIpAllowList {
+    #[serde(default)]
+    pub source_range: Vec<String>,
+    #[serde(default)]
+    pub ip_strategy: Option<TraefikIpStrategy>,
+    #[serde(default)]
+    pub reject_status_code: Option<u16>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikBasicAuth {
+    #[serde(default)]
+    pub users: Vec<String>,
+    #[serde(default)]
+    pub users_file: Option<String>,
+    #[serde(default)]
+    pub realm: Option<String>,
+    #[serde(default)]
+    pub remove_header: Option<bool>,
+    #[serde(default)]
+    pub header_field: Option<String>,
+}
+
+impl std::fmt::Debug for TraefikBasicAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TraefikBasicAuth")
+            .field("user_count", &self.users.len())
+            .field("users_file", &self.users_file)
+            .field("realm", &self.realm)
+            .field("remove_header", &self.remove_header)
+            .field("header_field", &self.header_field)
+            .finish()
+    }
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikDigestAuth {
+    #[serde(default)]
+    pub users: Vec<String>,
+    #[serde(default)]
+    pub users_file: Option<String>,
+    #[serde(default)]
+    pub realm: Option<String>,
+    #[serde(default)]
+    pub remove_header: Option<bool>,
+    #[serde(default)]
+    pub header_field: Option<String>,
+}
+
+impl std::fmt::Debug for TraefikDigestAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TraefikDigestAuth")
+            .field("user_count", &self.users.len())
+            .field("users_file", &self.users_file)
+            .field("realm", &self.realm)
+            .field("remove_header", &self.remove_header)
+            .field("header_field", &self.header_field)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikForwardAuth {
+    #[serde(default)]
+    pub address: String,
+    #[serde(default)]
+    pub trust_forward_header: Option<bool>,
+    #[serde(default)]
+    pub auth_response_headers: Vec<String>,
+    #[serde(default)]
+    pub auth_response_headers_regex: Option<String>,
+    #[serde(default)]
+    pub auth_request_headers: Vec<String>,
+    #[serde(default)]
+    pub add_auth_cookies_to_response: Vec<String>,
+    #[serde(default)]
+    pub header_field: Option<String>,
+    #[serde(default)]
+    pub forward_body: Option<bool>,
+    #[serde(default)]
+    pub max_body_size: Option<i64>,
+    #[serde(default)]
+    pub tls: Option<TraefikForwardAuthTls>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikForwardAuthTls {
+    #[serde(default)]
+    pub insecure_skip_verify: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikBuffering {
+    #[serde(default)]
+    pub max_request_body_bytes: Option<i64>,
+    #[serde(default)]
+    pub mem_request_body_bytes: Option<i64>,
+    #[serde(default)]
+    pub max_response_body_bytes: Option<i64>,
+    #[serde(default)]
+    pub mem_response_body_bytes: Option<i64>,
+    #[serde(default)]
+    pub retry_expression: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikInFlightReq {
+    #[serde(default)]
+    pub amount: i64,
+    #[serde(default)]
+    pub source_criterion: Option<TraefikSourceCriterion>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikErrors {
+    #[serde(default)]
+    pub status: Vec<String>,
+    #[serde(default)]
+    pub service: String,
+    #[serde(default)]
+    pub query: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikContentType {
+    #[serde(default)]
+    pub auto_detect: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikPassTlsClientCert {
+    #[serde(default)]
+    pub pem: Option<bool>,
+    #[serde(default)]
+    pub info: Option<TraefikPassTlsClientCertInfo>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikPassTlsClientCertInfo {
+    #[serde(default)]
+    pub not_after: Option<bool>,
+    #[serde(default)]
+    pub not_before: Option<bool>,
+    #[serde(default)]
+    pub sans: Option<bool>,
+    #[serde(default)]
+    pub serial_number: Option<bool>,
+    #[serde(default)]
+    pub subject: Option<TraefikDistinguishedName>,
+    #[serde(default)]
+    pub issuer: Option<TraefikDistinguishedName>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikDistinguishedName {
+    #[serde(default)]
+    pub country: Option<bool>,
+    #[serde(default)]
+    pub province: Option<bool>,
+    #[serde(default)]
+    pub locality: Option<bool>,
+    #[serde(default)]
+    pub organization: Option<bool>,
+    #[serde(default)]
+    pub organizational_unit: Option<bool>,
+    #[serde(default)]
+    pub common_name: Option<bool>,
+    #[serde(default)]
+    pub serial_number: Option<bool>,
+    #[serde(default)]
+    pub domain_component: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

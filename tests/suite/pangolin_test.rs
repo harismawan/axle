@@ -3635,3 +3635,1468 @@ http:
     let _ = gw_srv.await;
     up_srv.abort();
 }
+
+#[tokio::test]
+async fn test_pangolin_file_provider_directory_merge_and_transient_error_recovery() {
+    let (svc_a_addr, _stop_a) = spawn_echo_backend("svc-a").await;
+    let (svc_b_addr, _stop_b) = spawn_echo_backend("svc-b").await;
+    let (svc_c_addr, _stop_c) = spawn_echo_backend("svc-c").await;
+
+    // Empty mock Pangolin HTTP endpoint
+    let (pangolin_addr, _stop_pg) = spawn_http_mock(|_req| async move {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from_static(b"{}")))
+            .unwrap()
+    })
+    .await;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "axle_pg_rules_dir_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let sub_dir = tmp_dir.join("sub");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+
+    // 01-base.yml defines shared-router -> svc-a and base-only -> svc-a
+    std::fs::write(
+        tmp_dir.join("01-base.yml"),
+        format!(
+            r#"
+http:
+  routers:
+    shared-router:
+      rule: "Host(`shared.example.com`)"
+      service: svc-a
+      entryPoints: [web]
+    base-only:
+      rule: "Host(`base.example.com`)"
+      service: svc-a
+      entryPoints: [web]
+  services:
+    svc-a:
+      loadBalancer:
+        servers:
+          - url: "http://{svc_a_addr}"
+"#
+        ),
+    )
+    .unwrap();
+
+    // 02-override.yaml lexically follows 01-base.yml and overrides shared-router -> svc-b
+    std::fs::write(
+        tmp_dir.join("02-override.yaml"),
+        format!(
+            r#"
+http:
+  routers:
+    shared-router:
+      rule: "Host(`shared.example.com`)"
+      service: svc-b
+      entryPoints: [web]
+  services:
+    svc-b:
+      loadBalancer:
+        servers:
+          - url: "http://{svc_b_addr}"
+"#
+        ),
+    )
+    .unwrap();
+
+    // sub/03-nested.yml adds nested-router -> svc-c
+    std::fs::write(
+        sub_dir.join("03-nested.yml"),
+        format!(
+            r#"
+http:
+  routers:
+    nested-router:
+      rule: "Host(`nested.example.com`)"
+      service: svc-c
+      entryPoints: [web]
+  services:
+    svc-c:
+      loadBalancer:
+        servers:
+          - url: "http://{svc_c_addr}"
+"#
+        ),
+    )
+    .unwrap();
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+
+    let cfg = PangolinControllerConfig {
+        endpoint: format!("http://{pangolin_addr}/api/v1/traefik-config"),
+        poll_interval: Duration::from_millis(200),
+        config_token: None,
+        api_base_url: format!("http://{pangolin_addr}/api/v1"),
+        dynamic_config_path: Some(tmp_dir.clone()),
+        dashboard_domain: None,
+        dashboard_next_url: String::new(),
+        dashboard_api_url: String::new(),
+        http_entrypoint: "web".into(),
+        https_entrypoint: "websecure".into(),
+        web_middlewares: Vec::new(),
+        websecure_middlewares: Vec::new(),
+        allow_encoded_slash: false,
+        access_log_file: None,
+        insecure_skip_verify: true,
+        trust_ips: Vec::new(),
+        disable_default_cf_ips: true,
+        allow_raw_resources: false,
+        l4_bind_ip: "127.0.0.1".parse().unwrap(),
+        server: ServerConfig::default(),
+        tls_enabled: false,
+        acme: AcmeManagerConfig {
+            enabled: false,
+            tls_enabled: false,
+            email: String::new(),
+            directory_url: String::new(),
+            storage_dir: tmp_dir.clone(),
+            dns_provider: None,
+            static_cert_path: None,
+            static_key_path: None,
+            import_traefik_acme: None,
+        },
+    };
+
+    let handles = spawn_pangolin_reconciler(cfg, stop_rx).unwrap();
+    let gw_state = Arc::clone(&handles.state_holder);
+    let gw_stop = stop_tx.subscribe();
+    tokio::spawn(async move {
+        let mut rx = gw_stop;
+        let _ = serve_with_listener(gw_listener, gw_state, None, async move {
+            let _ = rx.changed().await;
+        })
+        .await;
+    });
+
+    // Wait for first reconciliation
+    tokio::time::timeout(Duration::from_secs(3), handles.reconciled.notified())
+        .await
+        .expect("reconciler should complete initial pass");
+
+    let client = reqwest::Client::new();
+    let get_tag = |host: &'static str| {
+        let c = client.clone();
+        async move {
+            let resp = c
+                .get(format!("http://{gw_addr}/hello"))
+                .header(HOST, host)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            let v: serde_json::Value = resp.json().await.unwrap();
+            v["tag"].as_str().unwrap().to_string()
+        }
+    };
+
+    assert_eq!(get_tag("base.example.com").await, "svc-a");
+    assert_eq!(
+        get_tag("shared.example.com").await,
+        "svc-b",
+        "02-override.yaml must override 01-base.yml deterministically"
+    );
+    assert_eq!(get_tag("nested.example.com").await, "svc-c");
+
+    // Corrupt a file transiently: reconciler must preserve the previous live snapshot safely!
+    std::fs::write(sub_dir.join("03-nested.yml"), "http: [unclosed: yaml::").unwrap();
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    assert_eq!(
+        get_tag("nested.example.com").await,
+        "svc-c",
+        "corrupt YAML in directory must preserve previous live snapshot"
+    );
+
+    // Fix the file and point nested-router to svc-a -> SHA-256 digest changes and hot-reloads!
+    let notified = handles.reconciled.notified();
+    std::fs::write(
+        sub_dir.join("03-nested.yml"),
+        r#"
+http:
+  routers:
+    nested-router:
+      rule: "Host(`nested.example.com`)"
+      service: svc-a
+      entryPoints: [web]
+"#,
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), notified)
+        .await
+        .expect("fixed YAML file should trigger reconciliation");
+    assert_eq!(get_tag("nested.example.com").await, "svc-a");
+
+    let _ = stop_tx.send(true);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn test_pangolin_auth_and_ip_middlewares_basic_digest_forward_ip_allow() {
+    use base64::Engine as _;
+
+    let (echo_addr, _stop_echo) = spawn_echo_backend("protected-echo").await;
+    let (body_echo_addr, _stop_body_echo) = spawn_http_mock(|req| async move {
+        let method = req.method().as_str().to_string();
+        let headers: serde_json::Map<String, serde_json::Value> = req
+            .headers()
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.as_str().to_string(),
+                    serde_json::Value::String(v.to_str().unwrap_or("").to_string()),
+                )
+            })
+            .collect();
+        let body = req.into_body().collect().await.unwrap().to_bytes();
+        let payload = serde_json::json!({
+            "method": method,
+            "body": String::from_utf8_lossy(&body),
+            "headers": headers,
+        });
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(serde_json::to_vec(&payload).unwrap())))
+            .unwrap()
+    })
+    .await;
+
+    // Mock forwardAuth server
+    let (fa_addr, _stop_fa) = spawn_http_mock(|req| async move {
+        let auth_hdr = req
+            .headers()
+            .get("x-token")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let xf_method = req
+            .headers()
+            .get("x-forwarded-method")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let xf_host = req
+            .headers()
+            .get("x-forwarded-host")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let xf_for = req
+            .headers()
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let req_method = req.method().as_str().to_string();
+        let body = req.into_body().collect().await.unwrap().to_bytes();
+        let body_str = String::from_utf8_lossy(&body).to_string();
+
+        if auth_hdr == "allow-me" {
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("X-Auth-User", "alice")
+                .header("X-Custom-Role", "admin")
+                .header("X-Ignored-Auth-Hdr", "should-not-copy")
+                .header("X-Seen-Xf", format!("{req_method}|{xf_method}|{xf_host}|{xf_for}|{body_str}"))
+                .header(SET_COOKIE, "auth_session=tok123; Path=/; HttpOnly")
+                .header(SET_COOKIE, "other_cookie=ignored; Path=/")
+                .body(Full::new(Bytes::new()))
+                .unwrap()
+        } else {
+            Response::builder()
+                .status(StatusCode::PAYMENT_REQUIRED)
+                .header("X-Auth-Denied", "missing-token")
+                .body(Full::new(Bytes::from_static(b"paywall required")))
+                .unwrap()
+        }
+    })
+    .await;
+
+    // Create local usersFile for @file basicAuth
+    let users_file = std::env::temp_dir().join(format!(
+        "axle_basic_users_{}.htpasswd",
+        std::process::id()
+    ));
+    let sha1_b64 = base64::engine::general_purpose::STANDARD.encode(
+        aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY, b"filepass")
+            .as_ref(),
+    );
+    std::fs::write(
+        &users_file,
+        format!(
+            "# comment\nfileuser:{{SHA}}{sha1_b64}\napruser:$apr1$abcd1234$G6QdTfBRDUh1G/ll/vAGn0\nbcryptuser:$2a$06$If6bvum7DFjUnE9p2uDeDu0YHzrHM6tf.iqN8.yx.jNN1ILEf7h0i\n"
+        ),
+    )
+    .unwrap();
+
+    // Precompute SHA-256 HA1 for digestAuth (`duser:drealm:dpass`)
+    let d_ha1 = {
+        let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b"duser:drealm:dpass");
+        d.as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+
+    let file_yaml = format!(
+        r#"
+http:
+  middlewares:
+    ip-allow-local:
+      ipAllowList:
+        sourceRange: ["127.0.0.1/32"]
+    ip-deny-custom:
+      ipWhiteList:
+        sourceRange: ["10.99.0.0/16"]
+        rejectStatusCode: 451
+    ip-depth:
+      ipAllowList:
+        sourceRange: ["198.51.100.0/24"]
+        ipStrategy:
+          depth: 2
+    ip-bad-empty:
+      ipAllowList:
+        sourceRange: []
+    ba-file:
+      basicAuth:
+        usersFile: "{users_file}"
+        realm: "AxleRealm"
+        removeHeader: true
+        headerField: "X-WebAuth-User"
+    da-sha256:
+      digestAuth:
+        users:
+          - "duser:drealm:{d_ha1}"
+        realm: "drealm"
+        removeHeader: true
+        headerField: "X-Digest-User"
+    fa-basic:
+      forwardAuth:
+        address: "http://{fa_addr}/check"
+        trustForwardHeader: false
+        authResponseHeaders: ["X-Auth-User", "X-Seen-Xf"]
+        authResponseHeadersRegex: "^x-custom-"
+        addAuthCookiesToResponse: ["auth_session"]
+    fa-body:
+      forwardAuth:
+        address: "http://{fa_addr}/check-body"
+        forwardBody: true
+        maxBodySize: 1024
+        authResponseHeaders: ["X-Auth-User", "X-Seen-Xf"]
+  routers:
+    r-ip-ok:
+      rule: "Host(`ip-ok.example.com`)"
+      service: echo-svc
+      entryPoints: [web]
+      middlewares: [ip-allow-local]
+    r-ip-deny:
+      rule: "Host(`ip-deny.example.com`)"
+      service: echo-svc
+      entryPoints: [web]
+      middlewares: [ip-deny-custom]
+    r-ip-depth:
+      rule: "Host(`ip-depth.example.com`)"
+      service: echo-svc
+      entryPoints: [web]
+      middlewares: [ip-depth]
+    r-ip-bad:
+      rule: "Host(`ip-bad.example.com`)"
+      service: echo-svc
+      entryPoints: [web]
+      middlewares: [ip-bad-empty]
+    r-ba:
+      rule: "Host(`ba.example.com`)"
+      service: echo-svc
+      entryPoints: [web]
+      middlewares: [ba-file]
+    r-da:
+      rule: "Host(`da.example.com`)"
+      service: echo-svc
+      entryPoints: [web]
+      middlewares: [da-sha256]
+    r-fa:
+      rule: "Host(`fa.example.com`)"
+      service: echo-svc
+      entryPoints: [web]
+      middlewares: [fa-basic]
+    r-fa-body:
+      rule: "Host(`fa-body.example.com`)"
+      service: body-svc
+      entryPoints: [web]
+      middlewares: [fa-body]
+  services:
+    echo-svc:
+      loadBalancer:
+        servers:
+          - url: "http://{echo_addr}"
+    body-svc:
+      loadBalancer:
+        servers:
+          - url: "http://{body_echo_addr}"
+"#,
+        users_file = users_file.display()
+    );
+    let file_cfg: TraefikDynamicConfig = serde_saphyr::from_str(&file_yaml).unwrap();
+
+    // Remote @http config attempting to read local usersFile MUST fail closed with 500!
+    let http_json = serde_json::json!({
+        "http": {
+            "middlewares": {
+                "remote-ba-file": {
+                    "basicAuth": { "usersFile": users_file.to_string_lossy() }
+                }
+            },
+            "routers": {
+                "r-remote-ba": {
+                    "rule": "Host(`remote-ba.example.com`)",
+                    "service": "echo-svc@file",
+                    "entryPoints": ["web"],
+                    "middlewares": ["remote-ba-file"]
+                }
+            }
+        }
+    });
+    let http_cfg: TraefikDynamicConfig = serde_json::from_value(http_json).unwrap();
+
+    let opts = TranslatorOptions {
+        server: ServerConfig::default(),
+        http_entrypoint: "web".into(),
+        https_entrypoint: "websecure".into(),
+        web_middlewares: Vec::new(),
+        websecure_middlewares: Vec::new(),
+        api_base_url: "http://127.0.0.1:3001/api/v1".into(),
+        insecure_skip_verify: true,
+        trust_ips: Vec::new(),
+        disable_default_cf_ips: true,
+        allow_raw_resources: false,
+    };
+
+    let translated = translate_pangolin_configs(&file_cfg, &http_cfg, &opts);
+    let state = GatewayState::from_pangolin(
+        &translated.gateway_config,
+        translated.pangolin_extras,
+        translated.route_specs,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let holder = Arc::new(ArcSwap::from_pointee(state));
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let _ = serve_with_listener(gw_listener, holder, None, async move {
+            let _ = stop_rx.changed().await;
+        })
+        .await;
+    });
+
+    let client = reqwest::Client::new();
+
+    // 1. ipAllowList / ipWhiteList
+    let r = client
+        .get(format!("http://{gw_addr}/"))
+        .header(HOST, "ip-ok.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+
+    let r = client
+        .get(format!("http://{gw_addr}/"))
+        .header(HOST, "ip-deny.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 451);
+
+    let r = client
+        .get(format!("http://{gw_addr}/"))
+        .header(HOST, "ip-depth.example.com")
+        .header("X-Forwarded-For", "198.51.100.7, 10.0.0.1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+
+    let r = client
+        .get(format!("http://{gw_addr}/"))
+        .header(HOST, "ip-depth.example.com")
+        .header("X-Forwarded-For", "203.0.113.9, 10.0.0.1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+
+    // Empty sourceRange fails closed with 500
+    let r = client
+        .get(format!("http://{gw_addr}/"))
+        .header(HOST, "ip-bad.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 500);
+
+    // 2. basicAuth ({SHA}, $apr1$, $2a$ bcrypt, removeHeader, headerField anti-spoofing, remote usersFile 500)
+    let r_unauth = client
+        .get(format!("http://{gw_addr}/"))
+        .header(HOST, "ba.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_unauth.status(), 401);
+    assert_eq!(
+        r_unauth.headers().get(WWW_AUTHENTICATE).unwrap(),
+        "Basic realm=\"AxleRealm\""
+    );
+
+    for (user, pass) in [
+        ("fileuser", "filepass"),
+        ("apruser", "secret123"),
+        ("bcryptuser", "abc"),
+    ] {
+        let cred = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+        let r = client
+            .get(format!("http://{gw_addr}/"))
+            .header(HOST, "ba.example.com")
+            .header("Authorization", format!("Basic {cred}"))
+            .header("X-WebAuth-User", "spoofed-admin")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "basicAuth failed for {user}");
+        let body: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(body["headers"]["x-webauth-user"], user);
+        assert!(
+            body["headers"].get("authorization").is_none(),
+            "removeHeader: true must strip Authorization"
+        );
+    }
+
+    // Remote @http usersFile MUST fail closed with 500
+    let r_remote_ba = client
+        .get(format!("http://{gw_addr}/"))
+        .header(HOST, "remote-ba.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_remote_ba.status(), 500);
+
+    // 3. digestAuth (SHA-256 challenge + response roundtrip)
+    let r_da1 = client
+        .get(format!("http://{gw_addr}/vault"))
+        .header(HOST, "da.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_da1.status(), 401);
+    let challenge = r_da1
+        .headers()
+        .get(WWW_AUTHENTICATE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(challenge.starts_with("Digest "));
+    let nonce = challenge
+        .split("nonce=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let ha2 = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b"GET:/vault")
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let resp_hex = aws_lc_rs::digest::digest(
+        &aws_lc_rs::digest::SHA256,
+        format!("{d_ha1}:{nonce}:00000001:mycnonce:auth:{ha2}").as_bytes(),
+    )
+    .as_ref()
+    .iter()
+    .map(|b| format!("{b:02x}"))
+    .collect::<String>();
+    let r_da2 = client
+        .get(format!("http://{gw_addr}/vault"))
+        .header(HOST, "da.example.com")
+        .header("X-Digest-User", "spoof")
+        .header(
+            "Authorization",
+            format!(
+                "Digest username=\"duser\", realm=\"drealm\", nonce=\"{nonce}\", uri=\"/vault\", qop=auth, nc=00000001, cnonce=\"mycnonce\", response=\"{resp_hex}\", algorithm=SHA-256"
+            ),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_da2.status(), 200);
+    let da_body: serde_json::Value = r_da2.json().await.unwrap();
+    assert_eq!(da_body["headers"]["x-digest-user"], "duser");
+    assert!(da_body["headers"].get("authorization").is_none());
+
+    // 4. forwardAuth (2xx header copy + spoof stripping + cookies + non-2xx passthrough + forwardBody)
+    let r_fa_deny = client
+        .get(format!("http://{gw_addr}/private"))
+        .header(HOST, "fa.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_fa_deny.status(), 402);
+    assert_eq!(r_fa_deny.headers().get("x-auth-denied").unwrap(), "missing-token");
+    assert_eq!(r_fa_deny.text().await.unwrap(), "paywall required");
+
+    let r_fa_ok = client
+        .get(format!("http://{gw_addr}/private"))
+        .header(HOST, "fa.example.com")
+        .header("X-Token", "allow-me")
+        .header("X-Auth-User", "spoofed-user")
+        .header("X-Custom-Spoof", "evil")
+        .header("X-Forwarded-For", "9.9.9.9")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_fa_ok.status(), 200);
+    let set_cookies: Vec<&str> = r_fa_ok
+        .headers()
+        .get_all(SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    assert_eq!(set_cookies, vec!["auth_session=tok123; Path=/; HttpOnly"]);
+    let fa_body: serde_json::Value = r_fa_ok.json().await.unwrap();
+    assert_eq!(fa_body["headers"]["x-auth-user"], "alice");
+    assert_eq!(fa_body["headers"]["x-custom-role"], "admin");
+    assert!(
+        fa_body["headers"].get("x-custom-spoof").is_none(),
+        "spoofed regex-matched header must be stripped"
+    );
+    assert!(
+        fa_body["headers"].get("x-ignored-auth-hdr").is_none(),
+        "unlisted auth response header must not be copied"
+    );
+    assert_eq!(
+        fa_body["headers"]["x-seen-xf"],
+        "GET|GET|fa.example.com|127.0.0.1|"
+    );
+
+    // forwardBody: true sends original method & body to auth server AND delivers body to upstream
+    let r_fa_body = client
+        .post(format!("http://{gw_addr}/submit"))
+        .header(HOST, "fa-body.example.com")
+        .header("X-Token", "allow-me")
+        .body("payload-123")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_fa_body.status(), 200);
+    let fb_json: serde_json::Value = r_fa_body.json().await.unwrap();
+    assert_eq!(fb_json["method"], "POST");
+    assert_eq!(fb_json["body"], "payload-123");
+    assert_eq!(
+        fb_json["headers"]["x-seen-xf"],
+        "POST|POST|fa-body.example.com|127.0.0.1|payload-123"
+    );
+
+    let _ = stop_tx.send(true);
+    let _ = std::fs::remove_file(&users_file);
+}
+
+#[tokio::test]
+async fn test_pangolin_core_middlewares_compress_cors_paths_ratelimit_inflight_buffering_errors_cb_retry() {
+    use std::io::Read as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (echo_addr, _stop_echo) = spawn_echo_backend("echo").await;
+
+    // Large JSON payload backend for compression & buffering tests
+    let big_payload = "{\"msg\":\"hello-compressible-world-0123456789\"}".repeat(20);
+    let big_clone = big_payload.clone();
+    let (comp_addr, _stop_comp) = spawn_http_mock(move |req| {
+        let p = big_clone.clone();
+        async move {
+            let ct = match req.uri().path() {
+                "/csv" => "text/csv",
+                "/no-ct" => "",
+                _ => "application/json",
+            };
+            let mut b = Response::builder().status(StatusCode::OK);
+            if !ct.is_empty() {
+                b = b.header("content-type", ct);
+            }
+            b.body(Full::new(Bytes::from(p))).unwrap()
+        }
+    })
+    .await;
+
+    // Slow backend for inFlightReq concurrency test
+    let (slow_addr, _stop_slow) = spawn_http_mock(|_req| async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        Response::builder()
+            .status(StatusCode::OK)
+            .body(Full::new(Bytes::from_static(b"slow-ok")))
+            .unwrap()
+    })
+    .await;
+
+    // Error-returning upstream + custom error page service
+    let (err_origin_addr, _stop_err_orig) = spawn_http_mock(|req| async move {
+        let st = if req.uri().path() == "/missing" {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::OK
+        };
+        Response::builder()
+            .status(st)
+            .body(Full::new(Bytes::from_static(b"raw-upstream")))
+            .unwrap()
+    })
+    .await;
+    let (err_pages_addr, _stop_err_pages) = spawn_http_mock(|req| async move {
+        let p = req.uri().path().to_string();
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/html")
+            .header("x-error-page", "custom")
+            .body(Full::new(Bytes::from(format!("<h1>Error page for {p}</h1>"))))
+            .unwrap()
+    })
+    .await;
+
+    // Flaky backend for retry (fails twice with 503, then 200)
+    let retry_hits = Arc::new(AtomicUsize::new(0));
+    let rh = Arc::clone(&retry_hits);
+    let (retry_addr, _stop_retry) = spawn_http_mock(move |_req| {
+        let rh = Arc::clone(&rh);
+        async move {
+            let n = rh.fetch_add(1, Ordering::SeqCst);
+            if n < 2 {
+                Response::builder()
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .body(Full::new(Bytes::from_static(b"temp-fail")))
+                    .unwrap()
+            } else {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .body(Full::new(Bytes::from_static(b"recovered")))
+                    .unwrap()
+            }
+        }
+    })
+    .await;
+
+    // Failing backend for circuitBreaker (fails first 2 calls with 500, then succeeds)
+    let cb_hits = Arc::new(AtomicUsize::new(0));
+    let ch = Arc::clone(&cb_hits);
+    let (cb_addr, _stop_cb) = spawn_http_mock(move |_req| {
+        let ch = Arc::clone(&ch);
+        async move {
+            let n = ch.fetch_add(1, Ordering::SeqCst);
+            if n < 2 {
+                Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .body(Full::new(Bytes::from_static(b"boom")))
+                    .unwrap()
+            } else {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .body(Full::new(Bytes::from_static(b"cb-healed")))
+                    .unwrap()
+            }
+        }
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+http:
+  middlewares:
+    mw-compress:
+      compress:
+        excludedContentTypes: ["text/csv"]
+        minResponseBodyBytes: 64
+        defaultEncoding: "gzip"
+    mw-cors:
+      headers:
+        accessControlAllowOriginListRegex: ["^https://[a-z]+\\.allowed\\.test$"]
+        accessControlAllowMethods: ["GET", "POST"]
+        accessControlAllowHeaders: ["X-Custom"]
+        accessControlExposeHeaders: ["X-Out"]
+        accessControlAllowCredentials: true
+        accessControlMaxAge: 600
+        addVaryHeader: true
+    mw-strip-re:
+      stripPrefixRegex:
+        regex: ["/v[0-9]+/[a-z]+"]
+    mw-replace-path:
+      replacePath:
+        path: "/fixed/endpoint"
+    mw-rl:
+      rateLimit:
+        average: 60
+        period: "1m"
+        burst: 1
+        sourceCriterion:
+          requestHeaderName: "X-Tenant"
+    mw-inflight:
+      inFlightReq:
+        amount: 1
+    mw-buf:
+      buffering:
+        maxRequestBodyBytes: 32
+        maxResponseBodyBytes: 64
+    mw-errors:
+      errors:
+        status: ["404", "500-503"]
+        service: err-pages
+        query: "/{{status}}.html"
+    mw-retry:
+      retry:
+        attempts: 3
+        initialInterval: "10ms"
+    mw-cb:
+      circuitBreaker:
+        expression: "NetworkErrorRatio() > 0.20"
+        fallbackDuration: "150ms"
+        responseCode: 429
+    mw-ct-auto:
+      contentType:
+        autoDetect: true
+    mw-ct-off:
+      contentType:
+        autoDetect: false
+  routers:
+    r-comp:
+      rule: "Host(`comp.example.com`)"
+      service: comp-svc
+      entryPoints: [web]
+      middlewares: [mw-compress]
+    r-cors:
+      rule: "Host(`cors.example.com`)"
+      service: echo-svc
+      entryPoints: [web]
+      middlewares: [mw-cors]
+    r-strip-re:
+      rule: "Host(`strip.example.com`)"
+      service: echo-svc
+      entryPoints: [web]
+      middlewares: [mw-strip-re]
+    r-replace:
+      rule: "Host(`replace.example.com`)"
+      service: echo-svc
+      entryPoints: [web]
+      middlewares: [mw-replace-path]
+    r-rl:
+      rule: "Host(`rl.example.com`)"
+      service: echo-svc
+      entryPoints: [web]
+      middlewares: [mw-rl]
+    r-inflight:
+      rule: "Host(`inflight.example.com`)"
+      service: slow-svc
+      entryPoints: [web]
+      middlewares: [mw-inflight]
+    r-buf:
+      rule: "Host(`buf.example.com`)"
+      service: comp-svc
+      entryPoints: [web]
+      middlewares: [mw-buf]
+    r-errors:
+      rule: "Host(`err.example.com`)"
+      service: err-orig
+      entryPoints: [web]
+      middlewares: [mw-errors]
+    r-retry:
+      rule: "Host(`retry.example.com`)"
+      service: retry-svc
+      entryPoints: [web]
+      middlewares: [mw-retry]
+    r-cb:
+      rule: "Host(`cb.example.com`)"
+      service: cb-svc
+      entryPoints: [web]
+      middlewares: [mw-cb]
+    r-ct-auto:
+      rule: "Host(`ct-auto.example.com`)"
+      service: comp-svc
+      entryPoints: [web]
+      middlewares: [mw-ct-auto]
+    r-ct-off:
+      rule: "Host(`ct-off.example.com`)"
+      service: comp-svc
+      entryPoints: [web]
+      middlewares: [mw-ct-off]
+  services:
+    echo-svc:
+      loadBalancer:
+        servers:
+          - url: "http://{echo_addr}"
+    comp-svc:
+      loadBalancer:
+        servers:
+          - url: "http://{comp_addr}"
+    slow-svc:
+      loadBalancer:
+        servers:
+          - url: "http://{slow_addr}"
+    err-orig:
+      loadBalancer:
+        servers:
+          - url: "http://{err_origin_addr}"
+    err-pages:
+      loadBalancer:
+        servers:
+          - url: "http://{err_pages_addr}"
+    retry-svc:
+      loadBalancer:
+        servers:
+          - url: "http://{retry_addr}"
+    cb-svc:
+      loadBalancer:
+        servers:
+          - url: "http://{cb_addr}"
+"#
+    );
+
+    let file_cfg: TraefikDynamicConfig = serde_saphyr::from_str(&yaml).unwrap();
+    let opts = TranslatorOptions {
+        server: ServerConfig::default(),
+        http_entrypoint: "web".into(),
+        https_entrypoint: "websecure".into(),
+        web_middlewares: Vec::new(),
+        websecure_middlewares: Vec::new(),
+        api_base_url: "http://127.0.0.1:3001/api/v1".into(),
+        insecure_skip_verify: true,
+        trust_ips: Vec::new(),
+        disable_default_cf_ips: true,
+        allow_raw_resources: false,
+    };
+    let translated =
+        translate_pangolin_configs(&file_cfg, &TraefikDynamicConfig::default(), &opts);
+    let state = GatewayState::from_pangolin(
+        &translated.gateway_config,
+        translated.pangolin_extras,
+        translated.route_specs,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let holder = Arc::new(ArcSwap::from_pointee(state));
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let _ = serve_with_listener(gw_listener, holder, None, async move {
+            let _ = stop_rx.changed().await;
+        })
+        .await;
+    });
+
+    // Disable automatic decompression in reqwest so we can inspect raw Content-Encoding!
+    let client = reqwest::Client::builder()
+        .no_gzip()
+        .no_brotli()
+        .build()
+        .unwrap();
+
+    // 1. compress (gzip defaultEncoding + excludedContentTypes text/csv)
+    let r_gz = client
+        .get(format!("http://{gw_addr}/json"))
+        .header(HOST, "comp.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_gz.status(), 200);
+    assert_eq!(r_gz.headers().get("content-encoding").unwrap(), "gzip");
+    let raw_gz = r_gz.bytes().await.unwrap();
+    let mut dec = flate2::read::GzDecoder::new(raw_gz.as_ref());
+    let mut plain = String::new();
+    dec.read_to_string(&mut plain).unwrap();
+    assert_eq!(plain, big_payload);
+
+    let r_csv = client
+        .get(format!("http://{gw_addr}/csv"))
+        .header(HOST, "comp.example.com")
+        .header("Accept-Encoding", "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_csv.status(), 200);
+    assert!(
+        r_csv.headers().get("content-encoding").is_none(),
+        "text/csv must be excluded from compression"
+    );
+
+    // 2. headers CORS (preflight OPTIONS 204 + actual GET)
+    let r_pre = client
+        .request(http::Method::OPTIONS, format!("http://{gw_addr}/api"))
+        .header(HOST, "cors.example.com")
+        .header("Origin", "https://app.allowed.test")
+        .header("Access-Control-Request-Method", "POST")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_pre.status(), 204);
+    assert_eq!(
+        r_pre.headers().get("access-control-allow-origin").unwrap(),
+        "https://app.allowed.test"
+    );
+    assert_eq!(
+        r_pre.headers().get("access-control-allow-credentials").unwrap(),
+        "true"
+    );
+    assert_eq!(
+        r_pre.headers().get("access-control-allow-methods").unwrap(),
+        "GET, POST"
+    );
+    assert_eq!(r_pre.headers().get("access-control-max-age").unwrap(), "600");
+
+    let r_cors_bad = client
+        .get(format!("http://{gw_addr}/api"))
+        .header(HOST, "cors.example.com")
+        .header("Origin", "https://evil.example.org")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_cors_bad.status(), 200);
+    assert!(r_cors_bad.headers().get("access-control-allow-origin").is_none());
+
+    // 3. stripPrefixRegex & replacePath
+    let r_sp = client
+        .get(format!("http://{gw_addr}/v2/billing/invoices"))
+        .header(HOST, "strip.example.com")
+        .send()
+        .await
+        .unwrap();
+    let sp_json: serde_json::Value = r_sp.json().await.unwrap();
+    assert_eq!(sp_json["path"], "/invoices");
+
+    let r_rp = client
+        .get(format!("http://{gw_addr}/old/any/path"))
+        .header(HOST, "replace.example.com")
+        .send()
+        .await
+        .unwrap();
+    let rp_json: serde_json::Value = r_rp.json().await.unwrap();
+    assert_eq!(rp_json["path"], "/fixed/endpoint");
+
+    // 4. rateLimit with period: 1m & sourceCriterion.requestHeaderName
+    let r_rl1 = client
+        .get(format!("http://{gw_addr}/"))
+        .header(HOST, "rl.example.com")
+        .header("X-Tenant", "t1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_rl1.status(), 200);
+    let r_rl2 = client
+        .get(format!("http://{gw_addr}/"))
+        .header(HOST, "rl.example.com")
+        .header("X-Tenant", "t1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_rl2.status(), 429);
+    let r_rl_other = client
+        .get(format!("http://{gw_addr}/"))
+        .header(HOST, "rl.example.com")
+        .header("X-Tenant", "t2")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_rl_other.status(), 200);
+
+    // 5. inFlightReq (amount: 1 -> 2nd concurrent gets 429, then slot reclaimed on completion)
+    let c1 = client.clone();
+    let fut1 = tokio::spawn(async move {
+        c1.get(format!("http://{gw_addr}/"))
+            .header(HOST, "inflight.example.com")
+            .send()
+            .await
+            .unwrap()
+            .status()
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let r_if2 = client
+        .get(format!("http://{gw_addr}/"))
+        .header(HOST, "inflight.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_if2.status(), 429);
+    assert_eq!(fut1.await.unwrap(), 200);
+    // Slot must be reclaimed after first request completed
+    let r_if3 = client
+        .get(format!("http://{gw_addr}/"))
+        .header(HOST, "inflight.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_if3.status(), 200);
+
+    // 6. buffering (maxRequestBodyBytes -> 413, maxResponseBodyBytes -> 502)
+    let r_req_big = client
+        .post(format!("http://{gw_addr}/"))
+        .header(HOST, "buf.example.com")
+        .body("x".repeat(64))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_req_big.status(), 413);
+
+    let r_resp_big = client
+        .get(format!("http://{gw_addr}/json"))
+        .header(HOST, "buf.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_resp_big.status(), 502);
+
+    // 7. errors middleware (intercepts 404, fetches /404.html, returns original status 404)
+    let r_err = client
+        .get(format!("http://{gw_addr}/missing"))
+        .header(HOST, "err.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_err.status(), 404);
+    assert_eq!(r_err.headers().get("x-error-page").unwrap(), "custom");
+    assert_eq!(r_err.text().await.unwrap(), "<h1>Error page for /404.html</h1>");
+
+    // 8. contentType (autoDetect: false vs true)
+    let r_ct_off = client
+        .get(format!("http://{gw_addr}/no-ct"))
+        .header(HOST, "ct-off.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ct_off.status(), 200);
+    assert!(r_ct_off.headers().get("content-type").is_none());
+
+    let r_ct_on = client
+        .get(format!("http://{gw_addr}/no-ct"))
+        .header(HOST, "ct-auto.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ct_on.status(), 200);
+    assert_eq!(
+        r_ct_on.headers().get("content-type").unwrap(),
+        "application/json"
+    );
+
+    // 9. retry (3 attempts -> recovers transparently after 2x 503)
+    let r_retry = client
+        .get(format!("http://{gw_addr}/"))
+        .header(HOST, "retry.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_retry.status(), 200);
+    assert_eq!(r_retry.text().await.unwrap(), "recovered");
+    assert_eq!(retry_hits.load(Ordering::SeqCst), 3);
+
+    // 10. circuitBreaker (trips open after 2x 500 -> returns custom 429 -> recovers after 150ms)
+    for _ in 0..2 {
+        let r = client
+            .get(format!("http://{gw_addr}/"))
+            .header(HOST, "cb.example.com")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 500);
+    }
+    let r_open = client
+        .get(format!("http://{gw_addr}/"))
+        .header(HOST, "cb.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_open.status(), 429, "open circuitBreaker must return custom responseCode 429");
+    assert_eq!(cb_hits.load(Ordering::SeqCst), 2, "open breaker must not hit upstream");
+
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    let r_healed = client
+        .get(format!("http://{gw_addr}/"))
+        .header(HOST, "cb.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_healed.status(), 200);
+    assert_eq!(r_healed.text().await.unwrap(), "cb-healed");
+
+    let _ = stop_tx.send(true);
+}
+
+#[tokio::test]
+async fn test_pangolin_pass_tls_client_cert_pem_and_info_filtering() {
+    use base64::Engine as _;
+
+    let (echo_addr, _stop_echo) = spawn_echo_backend("mtls-echo").await;
+
+    // Generate CA, server cert, and client cert with CN, O, OU, SANs
+    let mut ca_params = rcgen::CertificateParams::new(vec![]).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params.distinguished_name.push(rcgen::DnType::CommonName, "Test CA");
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
+
+    let mut srv_params =
+        rcgen::CertificateParams::new(vec!["pem.mtls.test".into(), "pem-only.mtls.test".into()])
+            .unwrap();
+    srv_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "pem.mtls.test");
+    let srv_key = rcgen::KeyPair::generate().unwrap();
+    let srv_cert = srv_params.signed_by(&srv_key, &ca_issuer).unwrap();
+
+    let mut cli_params = rcgen::CertificateParams::new(vec!["alice.client.test".into()]).unwrap();
+    cli_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "alice-cn");
+    cli_params
+        .distinguished_name
+        .push(rcgen::DnType::OrganizationName, "SecretOrg");
+    let cli_key = rcgen::KeyPair::generate().unwrap();
+    let cli_cert = cli_params.signed_by(&cli_key, &ca_issuer).unwrap();
+
+    let expected_pem_b64 =
+        base64::engine::general_purpose::STANDARD.encode(cli_cert.der().as_ref());
+    let expected_pem_encoded: String = expected_pem_b64
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "axle_pg_ptc_pem_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let cert_path = tmp_dir.join("server.crt");
+    let key_path = tmp_dir.join("server.key");
+    let dyn_path = tmp_dir.join("dynamic.yml");
+    std::fs::write(&cert_path, srv_cert.pem()).unwrap();
+    std::fs::write(&key_path, srv_key.serialize_pem()).unwrap();
+
+    let yaml = format!(
+        r#"
+tls:
+  options:
+    mtls-opt:
+      clientAuth:
+        caFiles:
+          - |
+{ca_pem}
+        clientAuthType: RequireAndVerifyClientCert
+http:
+  middlewares:
+    ptc-both:
+      passTLSClientCert:
+        pem: true
+        info:
+          serialNumber: true
+          sans: true
+          subject:
+            commonName: true
+    ptc-pem-only:
+      passTLSClientCert:
+        pem: true
+  routers:
+    r-both:
+      rule: "Host(`pem.mtls.test`)"
+      service: echo
+      entryPoints: [websecure]
+      middlewares: [ptc-both]
+      tls:
+        options: mtls-opt
+    r-pem-only:
+      rule: "Host(`pem-only.mtls.test`)"
+      service: echo
+      entryPoints: [websecure]
+      middlewares: [ptc-pem-only]
+      tls:
+        options: mtls-opt
+  services:
+    echo:
+      loadBalancer:
+        servers:
+          - url: "http://{echo_addr}"
+"#,
+        ca_pem = ca_cert
+            .pem()
+            .lines()
+            .map(|l| format!("            {l}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    std::fs::write(&dyn_path, &yaml).unwrap();
+
+    let (pangolin_addr, _stop_pg) = spawn_http_mock(|_req| async move {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from_static(b"{}")))
+            .unwrap()
+    })
+    .await;
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let ctrl_cfg = PangolinControllerConfig {
+        endpoint: format!("http://{pangolin_addr}/api/v1/traefik-config"),
+        poll_interval: Duration::from_millis(100),
+        config_token: None,
+        api_base_url: format!("http://{pangolin_addr}/api/v1"),
+        dynamic_config_path: Some(dyn_path),
+        dashboard_domain: None,
+        dashboard_next_url: String::new(),
+        dashboard_api_url: String::new(),
+        http_entrypoint: "web".into(),
+        https_entrypoint: "websecure".into(),
+        web_middlewares: Vec::new(),
+        websecure_middlewares: Vec::new(),
+        allow_encoded_slash: false,
+        access_log_file: None,
+        insecure_skip_verify: true,
+        trust_ips: Vec::new(),
+        disable_default_cf_ips: true,
+        allow_raw_resources: false,
+        l4_bind_ip: "127.0.0.1".parse().unwrap(),
+        server: ServerConfig::default(),
+        tls_enabled: true,
+        acme: AcmeManagerConfig {
+            enabled: false,
+            tls_enabled: true,
+            email: String::new(),
+            directory_url: String::new(),
+            storage_dir: tmp_dir.clone(),
+            dns_provider: None,
+            static_cert_path: Some(cert_path),
+            static_key_path: Some(key_path),
+            import_traefik_acme: None,
+        },
+    };
+    let handles = spawn_pangolin_reconciler(ctrl_cfg, stop_rx.clone()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), handles.reconciled.notified())
+        .await
+        .expect("mtls pem reconcile");
+
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    let holder = Arc::clone(&handles.state_holder);
+    let tls_holder = Arc::clone(&handles.tls_holder);
+    let mut srv_stop = stop_rx.clone();
+    tokio::spawn(async move {
+        let _ = serve_with_listener_and_tls_holder(gw_listener, holder, tls_holder, async move {
+            let _ = srv_stop.changed().await;
+        })
+        .await;
+    });
+
+    // Build rustls client presenting cli_cert
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store.add(ca_cert.der().clone()).unwrap();
+    let client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(root_store)
+    .with_client_auth_cert(
+        vec![cli_cert.der().clone()],
+        rustls::pki_types::PrivateKeyDer::try_from(cli_key.serialize_der()).unwrap(),
+    )
+    .unwrap();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_tls));
+
+    let send_mtls_req = |host: &'static str| {
+        let conn = connector.clone();
+        async move {
+            let tcp = TcpStream::connect(gw_addr).await.unwrap();
+            let sn = rustls::pki_types::ServerName::try_from(host.to_string()).unwrap();
+            let tls_stream = conn.connect(sn, tcp).await.unwrap();
+            let (mut sender, h1_conn) =
+                hyper::client::conn::http1::handshake(TokioIo::new(tls_stream))
+                    .await
+                    .unwrap();
+            tokio::spawn(async move {
+                let _ = h1_conn.await;
+            });
+            let req = Request::builder()
+                .method("GET")
+                .uri("/check")
+                .header(HOST, host)
+                .header("X-Forwarded-Tls-Client-Cert", "SPOOFED-PEM")
+                .header("X-Forwarded-Tls-Client-Cert-Info", "SPOOFED-INFO")
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            let resp = sender.send_request(req).await.unwrap();
+            assert_eq!(resp.status(), 200);
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        }
+    };
+
+    // Route 1: pem=true + filtered info (ONLY CN, SN, SAN — no O=, NB, NA, Issuer)
+    let j1 = send_mtls_req("pem.mtls.test").await;
+    assert_eq!(
+        j1["headers"]["x-forwarded-tls-client-cert"],
+        expected_pem_encoded
+    );
+    let info1 = j1["headers"]["x-forwarded-tls-client-cert-info"]
+        .as_str()
+        .unwrap();
+    assert!(info1.contains("CN%3Dalice-cn"), "must include CN: {info1}");
+    assert!(info1.contains("SN%3D"), "must include SN: {info1}");
+    assert!(
+        info1.contains("SAN%3D%22alice.client.test%22"),
+        "must include SAN: {info1}"
+    );
+    assert!(
+        !info1.contains("SecretOrg"),
+        "filtered info must exclude Organization: {info1}"
+    );
+    assert!(!info1.contains("NB%3D"), "filtered info must exclude NB: {info1}");
+    assert!(!info1.contains("NA%3D"), "filtered info must exclude NA: {info1}");
+    assert!(
+        !info1.contains("Issuer%3D"),
+        "filtered info must exclude Issuer: {info1}"
+    );
+
+    // Route 2: pem=true only -> sets X-Forwarded-Tls-Client-Cert and strips spoofed Info!
+    let j2 = send_mtls_req("pem-only.mtls.test").await;
+    assert_eq!(
+        j2["headers"]["x-forwarded-tls-client-cert"],
+        expected_pem_encoded
+    );
+    assert!(
+        j2["headers"].get("x-forwarded-tls-client-cert-info").is_none(),
+        "pem-only route must strip spoofed X-Forwarded-Tls-Client-Cert-Info and not emit info"
+    );
+
+    let _ = stop_tx.send(true);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

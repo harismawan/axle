@@ -9,4 +9,6 @@ pub mod cors;
 pub mod crowdsec;
 pub mod health;
 pub mod rate_limit;
+#[cfg(feature = "pangolin")]
+pub mod traefik_http;
 pub mod trusted_proxy;

@@ -208,7 +208,7 @@ pub(crate) fn acquire_backend_permit<'a>(
                     .circuit_open_rejections
                     .fetch_add(1, Ordering::Relaxed);
                 Err(BackendCallError {
-                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    status: cb.response_code(),
                     message: "upstream circuit breaker is open".into(),
                 })
             }

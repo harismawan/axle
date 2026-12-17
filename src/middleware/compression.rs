@@ -37,6 +37,37 @@ pub struct CompiledCompression {
     pub min_bytes: usize,
     pub gzip: bool,
     pub brotli: bool,
+    pub excluded_content_types: Vec<String>,
+    pub included_content_types: Vec<String>,
+    pub default_encoding: Option<Encoding>,
+}
+
+#[inline]
+fn matches_media_type_pattern(ct: &str, pattern_lower: &str) -> bool {
+    let media = ct.split(';').next().unwrap_or(ct).trim();
+    if pattern_lower == "*" || pattern_lower == "*/*" {
+        return !media.is_empty();
+    }
+    if let Some(prefix) = pattern_lower.strip_suffix('*') {
+        starts_with_ignore_ascii_case(media, prefix)
+    } else {
+        media.eq_ignore_ascii_case(pattern_lower)
+    }
+}
+
+#[inline]
+fn is_default_incompressible_ct(ct: &str) -> bool {
+    (starts_with_ignore_ascii_case(ct, "image/")
+        && !starts_with_ignore_ascii_case(ct, "image/svg+xml"))
+        || starts_with_ignore_ascii_case(ct, "video/")
+        || starts_with_ignore_ascii_case(ct, "audio/")
+        || starts_with_ignore_ascii_case(ct, "font/woff2")
+        || starts_with_ignore_ascii_case(ct, "font/woff")
+        || starts_with_ignore_ascii_case(ct, "application/zip")
+        || starts_with_ignore_ascii_case(ct, "application/gzip")
+        || starts_with_ignore_ascii_case(ct, "application/octet-stream")
+        || starts_with_ignore_ascii_case(ct, "text/event-stream")
+        || starts_with_ignore_ascii_case(ct, "application/grpc")
 }
 
 #[inline]
@@ -163,23 +194,54 @@ fn parse_q_value<'a>(params: impl Iterator<Item = &'a str>) -> Option<u16> {
 
 impl CompiledCompression {
     pub fn compile(cfg: &CompressionConfig) -> Self {
+        let excluded_content_types = cfg
+            .excluded_content_types
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let included_content_types = cfg
+            .included_content_types
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let default_encoding = cfg
+            .default_encoding
+            .as_deref()
+            .map(str::trim)
+            .and_then(|enc| {
+                if enc.eq_ignore_ascii_case("br") || enc.eq_ignore_ascii_case("brotli") {
+                    cfg.brotli.then_some(Encoding::Brotli)
+                } else if enc.eq_ignore_ascii_case("gzip") {
+                    cfg.gzip.then_some(Encoding::Gzip)
+                } else {
+                    None
+                }
+            });
         Self {
             enabled: cfg.enabled,
             min_bytes: cfg.min_bytes,
             gzip: cfg.gzip,
             brotli: cfg.brotli,
+            excluded_content_types,
+            included_content_types,
+            default_encoding,
         }
     }
 
     /// Pick the best enabled encoding accepted by the client, honoring RFC 9110 `q`-weights
     /// across all `Accept-Encoding` headers (ties broken as `br` over `gzip`).
+    /// Falls back to `default_encoding` only when no `Accept-Encoding` header was sent.
     #[inline]
     pub fn negotiate(&self, req_headers: &HeaderMap) -> Option<Encoding> {
         if !self.enabled {
             return None;
         }
         let mut all = req_headers.get_all(ACCEPT_ENCODING).iter();
-        let first = all.next()?;
+        let Some(first) = all.next() else {
+            return self.default_encoding;
+        };
         let second = all.next();
 
         // Ultra-fast paths for the two most common single-header single-token cases
@@ -304,6 +366,75 @@ impl CompiledCompression {
     }
 
     #[inline]
+    fn is_content_type_eligible(&self, ct: Option<&str>) -> bool {
+        if !self.included_content_types.is_empty() {
+            let Some(ct) = ct else {
+                return false;
+            };
+            if !self
+                .included_content_types
+                .iter()
+                .any(|pat| matches_media_type_pattern(ct, pat))
+            {
+                return false;
+            }
+            if self
+                .excluded_content_types
+                .iter()
+                .any(|pat| matches_media_type_pattern(ct, pat))
+            {
+                return false;
+            }
+            return true;
+        }
+        if let Some(ct) = ct {
+            if is_default_incompressible_ct(ct) {
+                return false;
+            }
+            if self
+                .excluded_content_types
+                .iter()
+                .any(|pat| matches_media_type_pattern(ct, pat))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Check response headers alone (before reading a streaming body) to decide whether
+    /// buffering the response for on-the-fly compression is eligible.
+    #[inline]
+    pub fn could_compress_headers(&self, resp_headers: &HeaderMap) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if resp_headers.contains_key(CONTENT_ENCODING) || resp_headers.contains_key(CONTENT_RANGE) {
+            return false;
+        }
+        for cc in resp_headers.get_all(CACHE_CONTROL) {
+            if let Ok(s) = cc.to_str() {
+                if s.split(',')
+                    .any(|d| d.trim().eq_ignore_ascii_case("no-transform"))
+                {
+                    return false;
+                }
+            }
+        }
+        if let Some(cl) = resp_headers
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<usize>().ok())
+        {
+            if cl < self.min_bytes {
+                return false;
+            }
+        }
+        let ct = resp_headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok());
+        self.is_content_type_eligible(ct)
+    }
+
+    #[inline]
     pub fn should_compress(&self, body_len: usize, resp_headers: &HeaderMap) -> bool {
         if !self.enabled || body_len < self.min_bytes {
             return false;
@@ -320,21 +451,8 @@ impl CompiledCompression {
                 }
             }
         }
-        if let Some(ct) = resp_headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
-            if (starts_with_ignore_ascii_case(ct, "image/")
-                && !starts_with_ignore_ascii_case(ct, "image/svg+xml"))
-                || starts_with_ignore_ascii_case(ct, "video/")
-                || starts_with_ignore_ascii_case(ct, "audio/")
-                || starts_with_ignore_ascii_case(ct, "font/woff2")
-                || starts_with_ignore_ascii_case(ct, "font/woff")
-                || starts_with_ignore_ascii_case(ct, "application/zip")
-                || starts_with_ignore_ascii_case(ct, "application/gzip")
-                || starts_with_ignore_ascii_case(ct, "application/octet-stream")
-            {
-                return false;
-            }
-        }
-        true
+        let ct = resp_headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok());
+        self.is_content_type_eligible(ct)
     }
 
     /// Zero-allocation variant of `should_compress` for static files where `Content-Type` and
@@ -357,21 +475,7 @@ impl CompiledCompression {
                 return false;
             }
         }
-        if let Ok(ct) = content_type.to_str() {
-            if (starts_with_ignore_ascii_case(ct, "image/")
-                && !starts_with_ignore_ascii_case(ct, "image/svg+xml"))
-                || starts_with_ignore_ascii_case(ct, "video/")
-                || starts_with_ignore_ascii_case(ct, "audio/")
-                || starts_with_ignore_ascii_case(ct, "font/woff2")
-                || starts_with_ignore_ascii_case(ct, "font/woff")
-                || starts_with_ignore_ascii_case(ct, "application/zip")
-                || starts_with_ignore_ascii_case(ct, "application/gzip")
-                || starts_with_ignore_ascii_case(ct, "application/octet-stream")
-            {
-                return false;
-            }
-        }
-        true
+        self.is_content_type_eligible(content_type.to_str().ok())
     }
 }
 
@@ -570,6 +674,9 @@ mod tests {
             min_bytes: 64,
             gzip: true,
             brotli: true,
+            excluded_content_types: Vec::new(),
+            included_content_types: Vec::new(),
+            default_encoding: None,
         };
 
         // Eligible body, no Accept-Encoding from client -> uncompressed, but Vary: Accept-Encoding set
@@ -607,6 +714,9 @@ mod tests {
             min_bytes: 64,
             gzip: true,
             brotli: true,
+            excluded_content_types: Vec::new(),
+            included_content_types: Vec::new(),
+            default_encoding: None,
         };
         let payload = Bytes::from("{\"k\":\"repeating-json-value-0123456789\"}".repeat(2500));
         assert!(payload.len() > COMPRESS_OFFLOAD_THRESHOLD);
@@ -640,5 +750,42 @@ mod tests {
         let mut br_roundtrip = Vec::new();
         br_dec.read_to_end(&mut br_roundtrip).unwrap();
         assert_eq!(br_roundtrip.as_slice(), payload.as_ref());
+    }
+
+    #[test]
+    fn honors_included_excluded_content_types_and_default_encoding() {
+        let comp = CompiledCompression::compile(&CompressionConfig {
+            enabled: true,
+            min_bytes: 16,
+            gzip: true,
+            brotli: true,
+            excluded_content_types: vec!["text/csv".into()],
+            included_content_types: vec!["application/json".into(), "text/*".into()],
+            default_encoding: Some("gzip".into()),
+        });
+
+        // No Accept-Encoding falls back to default_encoding (gzip)
+        assert_eq!(comp.negotiate(&HeaderMap::new()), Some(Encoding::Gzip));
+        // Explicit Accept-Encoding overrides default_encoding
+        let mut req_br = HeaderMap::new();
+        req_br.insert(ACCEPT_ENCODING, HeaderValue::from_static("br"));
+        assert_eq!(comp.negotiate(&req_br), Some(Encoding::Brotli));
+        // Explicit identity / q=0 disables compression
+        let mut req_id = HeaderMap::new();
+        req_id.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+        assert_eq!(comp.negotiate(&req_id), None);
+
+        // Included matches application/json and text/plain, excludes text/csv and application/xml
+        let mut h_json = HeaderMap::new();
+        h_json.insert(CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
+        assert!(comp.should_compress(64, &h_json));
+
+        let mut h_csv = HeaderMap::new();
+        h_csv.insert(CONTENT_TYPE, HeaderValue::from_static("text/csv"));
+        assert!(!comp.should_compress(64, &h_csv));
+
+        let mut h_xml = HeaderMap::new();
+        h_xml.insert(CONTENT_TYPE, HeaderValue::from_static("application/xml"));
+        assert!(!comp.should_compress(64, &h_xml));
     }
 }
