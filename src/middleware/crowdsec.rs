@@ -597,12 +597,15 @@ struct StreamEntry {
     expires_at: Instant,
 }
 
+const STREAM_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
+
 #[derive(Default)]
 struct StreamDecisionStore {
     exact_ips: HashMap<IpAddr, SmallVec<[StreamEntry; 1]>>,
     v4_ranges: BTreeMap<u8, HashMap<u32, SmallVec<[StreamEntry; 1]>>>,
     v6_ranges: BTreeMap<u8, HashMap<u128, SmallVec<[StreamEntry; 1]>>>,
     total_entries: usize,
+    last_prune: Option<Instant>,
 }
 
 enum StreamTarget {
@@ -695,6 +698,14 @@ impl StreamDecisionStore {
             self.v4_ranges.clear();
             self.v6_ranges.clear();
             self.total_entries = 0;
+            self.last_prune = Some(now);
+        } else if self.total_entries > 0
+            && self
+                .last_prune
+                .is_none_or(|t| now.saturating_duration_since(t) >= STREAM_PRUNE_INTERVAL)
+        {
+            self.prune_expired(now);
+            self.last_prune = Some(now);
         }
 
         if let Some(deleted) = resp.deleted {
@@ -731,6 +742,7 @@ impl StreamDecisionStore {
                 };
                 if self.total_entries >= MAX_STREAM_ENTRIES && !pruned_once {
                     self.prune_expired(now);
+                    self.last_prune = Some(now);
                     pruned_once = true;
                 }
                 self.insert_entry(
@@ -796,7 +808,7 @@ impl StreamDecisionStore {
     fn remove_entry(&mut self, target: StreamTarget, id: i64, action: Option<DecisionAction>) {
         let remove_from = |list: &mut SmallVec<[StreamEntry; 1]>, total: &mut usize| {
             let before = list.len();
-            if id != 0 && list.iter().any(|e| e.id == id) {
+            if id != 0 {
                 list.retain(|e| e.id != id);
             } else if let Some(act) = action {
                 list.retain(|e| e.action != act);
@@ -1000,9 +1012,14 @@ async fn run_stream_poller(state: Arc<StreamPollerState>, mut stop_rx: watch::Re
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
+        if *stop_rx.borrow() {
+            debug!(lapi = %state.lapi_base_url, "stopping CrowdSec stream mode poller");
+            break;
+        }
+
         tokio::select! {
-            _ = stop_rx.changed() => {
-                if *stop_rx.borrow() {
+            res = stop_rx.changed() => {
+                if res.is_err() || *stop_rx.borrow() {
                     debug!(lapi = %state.lapi_base_url, "stopping CrowdSec stream mode poller");
                     break;
                 }
@@ -1011,8 +1028,8 @@ async fn run_stream_poller(state: Arc<StreamPollerState>, mut stop_rx: watch::Re
         }
 
         tokio::select! {
-            _ = stop_rx.changed() => {
-                if *stop_rx.borrow() {
+            res = stop_rx.changed() => {
+                if res.is_err() || *stop_rx.borrow() {
                     debug!(lapi = %state.lapi_base_url, "stopping CrowdSec stream mode poller");
                     break;
                 }
@@ -1020,11 +1037,6 @@ async fn run_stream_poller(state: Arc<StreamPollerState>, mut stop_rx: watch::Re
             _ = poll_stream_once(&state) => {
                 let _ = state.first_poll_tx.send(true);
             }
-        }
-
-        if *stop_rx.borrow() {
-            debug!(lapi = %state.lapi_base_url, "stopping CrowdSec stream mode poller");
-            break;
         }
     }
 }
@@ -3096,6 +3108,119 @@ mod tests {
         assert_eq!(
             store.lookup("198.51.100.43".parse().unwrap(), now),
             DecisionAction::Captcha
+        );
+    }
+
+    #[test]
+    fn stream_decision_store_stale_id_delete_preserves_active_and_overlapping_decisions() {
+        let mut store = StreamDecisionStore::default();
+        let now = Instant::now();
+        let default_ttl = Duration::from_secs(60);
+
+        store.apply_delta(
+            StreamResponse {
+                deleted: None,
+                new: Some(vec![
+                    StreamDecision {
+                        id: 1,
+                        decision_type: "ban".into(),
+                        scope: "Ip".into(),
+                        value: "203.0.113.50".into(),
+                        duration: "1h".into(),
+                    },
+                    StreamDecision {
+                        id: 2,
+                        decision_type: "captcha".into(),
+                        scope: "Ip".into(),
+                        value: "203.0.113.50".into(),
+                        duration: "1h".into(),
+                    },
+                    StreamDecision {
+                        id: 10,
+                        decision_type: "ban".into(),
+                        scope: "Range".into(),
+                        value: "198.51.100.0/24".into(),
+                        duration: "1h".into(),
+                    },
+                ]),
+            },
+            true,
+            now,
+            default_ttl,
+        );
+
+        // (a) Deleting stale/unknown non-zero IDs (both with matching decision_type and empty
+        // decision_type) must NEVER remove unrelated active decisions on the same IP or CIDR!
+        store.apply_delta(
+            StreamResponse {
+                deleted: Some(vec![
+                    StreamDecision {
+                        id: 999,
+                        decision_type: "ban".into(),
+                        scope: "Ip".into(),
+                        value: "203.0.113.50".into(),
+                        duration: "-1s".into(),
+                    },
+                    StreamDecision {
+                        id: 998,
+                        decision_type: "".into(),
+                        scope: "Ip".into(),
+                        value: "203.0.113.50".into(),
+                        duration: "-1s".into(),
+                    },
+                    StreamDecision {
+                        id: 997,
+                        decision_type: "ban".into(),
+                        scope: "Range".into(),
+                        value: "198.51.100.0/24".into(),
+                        duration: "-1s".into(),
+                    },
+                    StreamDecision {
+                        id: 996,
+                        decision_type: "".into(),
+                        scope: "Range".into(),
+                        value: "198.51.100.0/24".into(),
+                        duration: "-1s".into(),
+                    },
+                ]),
+                new: None,
+            },
+            false,
+            now,
+            default_ttl,
+        );
+
+        assert_eq!(
+            store.lookup("203.0.113.50".parse().unwrap(), now),
+            DecisionAction::Ban,
+            "stale non-zero ID delete must not erase active IP ban"
+        );
+        assert_eq!(
+            store.lookup("198.51.100.7".parse().unwrap(), now),
+            DecisionAction::Ban,
+            "stale non-zero ID delete must not erase active CIDR ban"
+        );
+
+        // (b) Deleting id: 1 (ban) on 203.0.113.50 keeps overlapping id: 2 (captcha) active!
+        store.apply_delta(
+            StreamResponse {
+                deleted: Some(vec![StreamDecision {
+                    id: 1,
+                    decision_type: "ban".into(),
+                    scope: "Ip".into(),
+                    value: "203.0.113.50".into(),
+                    duration: "-1s".into(),
+                }]),
+                new: None,
+            },
+            false,
+            now,
+            default_ttl,
+        );
+        assert_eq!(
+            store.lookup("203.0.113.50".parse().unwrap(), now),
+            DecisionAction::Captcha,
+            "deleting id:1 must keep overlapping id:2 active"
         );
     }
 

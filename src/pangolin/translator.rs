@@ -1773,7 +1773,8 @@ fn precompile_crowdsecs(
             }
         };
         // Never allow remotely polled `@http` config to specify arbitrary local filesystem paths
-        // (prevents remote local file reads, `/dev/zero` hangs, or secret exfiltration).
+        // or custom `captchaVerifyUrl` endpoints (prevents remote local file reads, `/dev/zero`
+        // hangs, SSRF, or secret exfiltration).
         if scope == ProviderScope::Http {
             let disallowed_field = if !cfg.crowdsec_lapi_key_file.trim().is_empty() {
                 Some("crowdsecLapiKeyFile")
@@ -1787,14 +1788,16 @@ fn precompile_crowdsecs(
                 .is_empty()
             {
                 Some("crowdsecLapiTLSCertificateAuthorityFile")
+            } else if !cfg.captcha_verify_url.trim().is_empty() {
+                Some("captchaVerifyUrl")
             } else {
                 None
             };
             if let Some(field) = disallowed_field {
                 let err = format!(
-                    "{field} is disallowed in remote @http config (configure local file paths in @file only)"
+                    "{field} is disallowed in remote @http config (configure in local @file only)"
                 );
-                warn!(middleware = %name, field, error = %err, "rejecting remote CrowdSec local file path; failing closed");
+                warn!(middleware = %name, field, error = %err, "rejecting disallowed remote CrowdSec setting; failing closed");
                 map.insert(name.clone(), Err(err));
                 continue;
             }

@@ -117,6 +117,8 @@ pub struct FileStamp {
     #[cfg(unix)]
     pub ino: u64,
     #[cfg(unix)]
+    pub ctime: i64,
+    #[cfg(unix)]
     pub ctime_nsec: i64,
 }
 
@@ -132,6 +134,7 @@ pub(crate) fn current_file_stamp(path: &Path) -> Option<FileStamp> {
             len: meta.len(),
             modified: meta.modified().ok(),
             ino: meta.ino(),
+            ctime: meta.ctime(),
             ctime_nsec: meta.ctime_nsec(),
         })
     }
@@ -295,11 +298,10 @@ impl CompiledGeoBlock {
         if !self.ip_headers.is_empty() {
             for hdr_name in &self.ip_headers {
                 if hdr_name.as_str() == "x-forwarded-for" {
-                    let resolved = active_proxies
-                        .resolve_client_ip(canonical_peer, headers)
-                        .to_canonical();
-                    if resolved != canonical_peer || headers.contains_key(hdr_name) {
-                        return resolved;
+                    if headers.contains_key(hdr_name) {
+                        return active_proxies
+                            .resolve_client_ip(canonical_peer, headers)
+                            .to_canonical();
                     }
                 } else if let Some(ip) = extract_ip_from_header(headers, hdr_name, active_proxies) {
                     return ip.to_canonical();
@@ -409,13 +411,17 @@ fn extract_ip_from_header(
 ) -> Option<IpAddr> {
     let mut last_valid = None;
     for val in headers.get_all(hdr_name).iter().rev() {
-        let s = val.to_str().ok()?;
+        let Ok(s) = val.to_str() else {
+            return last_valid;
+        };
         for part in s.rsplit(',') {
             let trimmed = part.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            let ip = trimmed.parse::<IpAddr>().ok()?;
+            let Ok(ip) = trimmed.parse::<IpAddr>() else {
+                return last_valid;
+            };
             last_valid = Some(ip);
             if !trusted_proxies.is_trusted(ip) {
                 return Some(ip);
@@ -1409,6 +1415,59 @@ mod tests {
             }
             GeoBlockOutcome::Block(_) => panic!("local IP should be allowed"),
         }
+
+        // Absent X-Forwarded-For with ipHeaders: ["X-Forwarded-For", "CF-Connecting-IP"] must
+        // NEVER fall back to unlisted X-Real-IP, and must evaluate CF-Connecting-IP instead!
+        let cfg_multi = GeoBlockConfig {
+            database_file_path: db_path.to_string_lossy().into_owned(),
+            countries: vec!["US".into()],
+            allow_local_requests: false,
+            add_country_header: true,
+            ip_headers: vec!["X-Forwarded-For".into(), "CF-Connecting-IP".into()],
+            forwarded_headers_trusted_ips: vec!["10.0.0.0/8".into()],
+            ..Default::default()
+        };
+        let gb_multi = CompiledGeoBlock::compile(&cfg_multi).unwrap().unwrap();
+        let mut xri_spoof_hdrs = HeaderMap::new();
+        xri_spoof_hdrs.insert("x-real-ip", HeaderValue::from_static("203.0.113.5")); // allowed US
+        xri_spoof_hdrs.insert("cf-connecting-ip", HeaderValue::from_static("198.51.100.9")); // blocked CN
+        match gb_multi.evaluate(trusted_peer, &xri_spoof_hdrs, &no_gw_proxies) {
+            GeoBlockOutcome::Block(resp) => {
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+                assert_eq!(resp.headers().get(HEADER_IP_COUNTRY).unwrap(), "CN");
+            }
+            GeoBlockOutcome::Allow { .. } => {
+                panic!("absent X-Forwarded-For must not fall back to spoofed X-Real-IP")
+            }
+        }
+
+        // Malformed leftward hop in a higher-priority ipHeader must stop fail-closed at last_valid
+        // instead of discarding last_valid and falling through to a lower-priority header.
+        let cfg_malformed = GeoBlockConfig {
+            database_file_path: db_path.to_string_lossy().into_owned(),
+            countries: vec!["US".into()],
+            allow_local_requests: false,
+            ip_headers: vec!["X-Custom-Client-IP".into(), "CF-Connecting-IP".into()],
+            forwarded_headers_trusted_ips: vec!["10.0.0.0/8".into()],
+            ..Default::default()
+        };
+        let gb_malformed = CompiledGeoBlock::compile(&cfg_malformed).unwrap().unwrap();
+        let mut malformed_hdrs = HeaderMap::new();
+        // Right hop is a trusted proxy (10.0.0.9), left hop is malformed -> must stop at 10.0.0.9
+        // and NOT fall through to CF-Connecting-IP (203.0.113.5 = US).
+        malformed_hdrs.insert(
+            "x-custom-client-ip",
+            HeaderValue::from_static("malformed-hop, 10.0.0.9"),
+        );
+        malformed_hdrs.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.5"));
+        assert_eq!(
+            gb_malformed.resolve_client_ip(trusted_peer, &malformed_hdrs, &no_gw_proxies),
+            "10.0.0.9".parse::<IpAddr>().unwrap()
+        );
+        assert!(matches!(
+            gb_malformed.evaluate(trusted_peer, &malformed_hdrs, &no_gw_proxies),
+            GeoBlockOutcome::Block(_)
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

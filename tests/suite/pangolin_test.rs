@@ -3853,6 +3853,19 @@ http:
                             "crowdsecLapiTLSCertificateAuthorityFile": ban_html_path.to_string_lossy()
                         }
                     }
+                },
+                "remote-captcha-verify-url": {
+                    "plugin": {
+                        "crowdsec": {
+                            "enabled": true,
+                            "crowdsecLapiHost": lapi_addr.to_string(),
+                            "crowdsecLapiKey": "k",
+                            "captchaProvider": "turnstile",
+                            "captchaSiteKey": "site",
+                            "captchaSecretKey": "secret",
+                            "captchaVerifyUrl": "http://169.254.169.254/latest/meta-data/"
+                        }
+                    }
                 }
             },
             "routers": {
@@ -3872,6 +3885,12 @@ http:
                     "entryPoints": ["web"],
                     "rule": "Host(`rca.example.com`)",
                     "middlewares": ["remote-ca-file"],
+                    "service": "app-svc@file"
+                },
+                "r-verify": {
+                    "entryPoints": ["web"],
+                    "rule": "Host(`rverify.example.com`)",
+                    "middlewares": ["remote-captcha-verify-url"],
                     "service": "app-svc@file"
                 }
             }
@@ -4040,12 +4059,13 @@ http:
         "stream mode with updateMaxFailure: 0 must fail closed when LAPI stream fails"
     );
 
-    // 7. Unknown plugin key and remote `@http` local file paths all fail closed (500)
+    // 7. Unknown plugin key and remote `@http` local file paths / captchaVerifyUrl all fail closed (500)
     for host in [
         "unknown.example.com",
         "rban.example.com",
         "rcap.example.com",
         "rca.example.com",
+        "rverify.example.com",
     ] {
         let r = client
             .get(format!("http://127.0.0.1:{gw_port}/"))
