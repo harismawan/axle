@@ -1,4 +1,5 @@
 pub mod proxy_protocol;
+pub mod sni;
 pub mod tcp;
 pub mod udp;
 
@@ -10,7 +11,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use tcp::{run_tcp_proxy_listener, TcpTargetSet};
+use tcp::{run_tcp_proxy_listener, L4RuntimeContext, TcpTargetSet};
 use tokio::sync::{watch, Semaphore};
 use tracing::{info, warn};
 use udp::{run_udp_proxy_listener, UdpTargetSet};
@@ -45,6 +46,7 @@ pub(crate) enum L4WorkerCmd {
     ServeTcp {
         socket: std::net::TcpListener,
         targets: Arc<ArcSwap<TcpTargetSet>>,
+        runtime: L4RuntimeContext,
         stop_rx: watch::Receiver<bool>,
     },
     ServeUdp {
@@ -53,6 +55,7 @@ pub(crate) enum L4WorkerCmd {
         target_gen: Arc<AtomicU64>,
         resolved_cache: udp::ResolvedUdpCache,
         per_worker_port_cap: usize,
+        runtime: L4RuntimeContext,
         stop_rx: watch::Receiver<bool>,
     },
 }
@@ -91,6 +94,7 @@ pub(crate) async fn run_l4_worker_dispatcher(
             L4WorkerCmd::ServeTcp {
                 socket,
                 targets,
+                runtime,
                 stop_rx,
             } => {
                 let sem = Arc::clone(&tcp_sem);
@@ -98,7 +102,8 @@ pub(crate) async fn run_l4_worker_dispatcher(
                     match tokio::net::TcpListener::from_std(socket) {
                         Ok(l) => {
                             if let Err(e) =
-                                tcp::serve_tcp_proxy_listener(l, targets, sem, stop_rx).await
+                                tcp::serve_tcp_proxy_listener(l, targets, sem, runtime, stop_rx)
+                                    .await
                             {
                                 warn!(error = %e, "L4 TCP worker listener failed");
                             }
@@ -115,6 +120,7 @@ pub(crate) async fn run_l4_worker_dispatcher(
                 target_gen,
                 resolved_cache,
                 per_worker_port_cap,
+                runtime,
                 stop_rx,
             } => {
                 let sem = Arc::clone(&udp_sem);
@@ -130,6 +136,7 @@ pub(crate) async fn run_l4_worker_dispatcher(
                                 sem,
                                 unverified_sem,
                                 per_worker_port_cap,
+                                runtime,
                                 stop_rx,
                             )
                             .await
@@ -240,6 +247,7 @@ impl L4WorkerPool {
 /// - Removed ports are cleanly stopped.
 pub struct L4Manager {
     bind_ip: IpAddr,
+    runtime: L4RuntimeContext,
     shutting_down: AtomicBool,
     #[cfg(target_os = "linux")]
     num_workers: usize,
@@ -256,20 +264,33 @@ pub struct L4Manager {
 
 impl L4Manager {
     pub fn new(bind_ip: IpAddr) -> Self {
+        Self::new_with_context(bind_ip, L4RuntimeContext::default())
+    }
+
+    pub fn new_with_context(bind_ip: IpAddr, runtime: L4RuntimeContext) -> Self {
         let available = std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(1)
             .max(1);
         let env_workers = std::env::var("TOKIO_WORKER_THREADS").ok();
         let num_workers = crate::server::resolve_worker_count(env_workers.as_deref(), available);
-        Self::with_workers(bind_ip, num_workers)
+        Self::with_workers_and_context(bind_ip, num_workers, runtime)
     }
 
     pub fn with_workers(bind_ip: IpAddr, num_workers: usize) -> Self {
+        Self::with_workers_and_context(bind_ip, num_workers, L4RuntimeContext::default())
+    }
+
+    pub fn with_workers_and_context(
+        bind_ip: IpAddr,
+        num_workers: usize,
+        runtime: L4RuntimeContext,
+    ) -> Self {
         #[cfg(not(target_os = "linux"))]
         let _ = num_workers;
         Self {
             bind_ip,
+            runtime,
             shutting_down: AtomicBool::new(false),
             #[cfg(target_os = "linux")]
             num_workers: num_workers.max(1),
@@ -296,6 +317,7 @@ impl L4Manager {
         let num_workers = senders.len().max(1);
         Self {
             bind_ip,
+            runtime: L4RuntimeContext::default(),
             shutting_down: AtomicBool::new(false),
             num_workers,
             external_senders: Mutex::new(Some(senders)),
@@ -338,6 +360,7 @@ impl L4Manager {
                         servers: entry.backends.clone(),
                         proxy_protocol,
                         sticky_ip: entry.sticky_ip,
+                        ..Default::default()
                     },
                 );
             }
@@ -350,6 +373,7 @@ impl L4Manager {
                     UdpTargetSet {
                         servers: entry.backends.clone(),
                         sticky_ip: entry.sticky_ip,
+                        ..Default::default()
                     },
                 );
             }
@@ -423,6 +447,7 @@ impl L4Manager {
                     let targets = Arc::new(ArcSwap::from_pointee(target_set.clone()));
                     let (stop_tx, stop_rx) = watch::channel(false);
                     let task_targets = Arc::clone(&targets);
+                    let task_runtime = self.runtime.clone();
 
                     #[cfg(target_os = "linux")]
                     let worker_senders = if addr.port() != 0 {
@@ -473,6 +498,7 @@ impl L4Manager {
                                     .send(L4WorkerCmd::ServeTcp {
                                         socket: sock,
                                         targets: Arc::clone(&task_targets),
+                                        runtime: task_runtime.clone(),
                                         stop_rx: stop_rx.clone(),
                                     })
                                     .is_ok()
@@ -489,8 +515,14 @@ impl L4Manager {
                     } else {
                         let sem = Arc::clone(&self.tcp_sem);
                         tokio::spawn(async move {
-                            if let Err(e) =
-                                run_tcp_proxy_listener(addr, task_targets, sem, stop_rx).await
+                            if let Err(e) = run_tcp_proxy_listener(
+                                addr,
+                                task_targets,
+                                sem,
+                                task_runtime,
+                                stop_rx,
+                            )
+                            .await
                             {
                                 warn!(listen = %addr, error = %e, "L4 TCP listener failed");
                             }
@@ -501,8 +533,14 @@ impl L4Manager {
                     let task = {
                         let sem = Arc::clone(&self.tcp_sem);
                         tokio::spawn(async move {
-                            if let Err(e) =
-                                run_tcp_proxy_listener(addr, task_targets, sem, stop_rx).await
+                            if let Err(e) = run_tcp_proxy_listener(
+                                addr,
+                                task_targets,
+                                sem,
+                                task_runtime,
+                                stop_rx,
+                            )
+                            .await
                             {
                                 warn!(listen = %addr, error = %e, "L4 TCP listener failed");
                             }
@@ -557,6 +595,7 @@ impl L4Manager {
                     let (stop_tx, stop_rx) = watch::channel(false);
                     let task_targets = Arc::clone(&targets);
                     let task_gen = Arc::clone(&target_gen);
+                    let task_runtime = self.runtime.clone();
 
                     #[cfg(target_os = "linux")]
                     let worker_senders = if addr.port() != 0 {
@@ -619,6 +658,7 @@ impl L4Manager {
                                         target_gen: Arc::clone(&task_gen),
                                         resolved_cache: Arc::clone(&resolved_cache),
                                         per_worker_port_cap,
+                                        runtime: task_runtime.clone(),
                                         stop_rx: stop_rx.clone(),
                                     })
                                     .is_ok()
@@ -642,6 +682,7 @@ impl L4Manager {
                                 task_gen,
                                 sem,
                                 unverified_sem,
+                                task_runtime,
                                 stop_rx,
                             )
                             .await
@@ -662,6 +703,7 @@ impl L4Manager {
                                 task_gen,
                                 sem,
                                 unverified_sem,
+                                task_runtime,
                                 stop_rx,
                             )
                             .await
@@ -804,6 +846,7 @@ mod tests {
                 servers: vec![up_tcp_1_addr.to_string()],
                 proxy_protocol: None,
                 sticky_ip: false,
+                ..Default::default()
             },
         );
         let mut udp_map = HashMap::new();
@@ -812,6 +855,7 @@ mod tests {
             UdpTargetSet {
                 servers: vec![up_udp_addr.to_string()],
                 sticky_ip: false,
+                ..Default::default()
             },
         );
         mgr.reconcile_addrs(&tcp_map, &udp_map);

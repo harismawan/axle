@@ -1865,6 +1865,107 @@ async fn serve_stream_with_optional_tls<S>(
     stream: S,
     holder: Arc<ArcSwap<GatewayState>>,
     peer_addr: SocketAddr,
+    local_addr: SocketAddr,
+    acceptor: Arc<Option<TlsAcceptor>>,
+    tls_handshake_timeout: Duration,
+    allow_l7_proxy_trust: bool,
+    mode: ListenerMode,
+    conn_timeouts: ConnTimeouts,
+    #[cfg_attr(not(feature = "pangolin"), allow(unused_mut))] mut conn_shutdown: watch::Receiver<
+        bool,
+    >,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    #[cfg(not(feature = "pangolin"))]
+    let _ = local_addr;
+
+    #[cfg(feature = "pangolin")]
+    if acceptor.is_some() && matches!(mode, ListenerMode::Public { .. }) {
+        let passthrough_routes = {
+            let st = holder.load();
+            if st.https_tcp_passthrough.is_empty() {
+                None
+            } else {
+                Some(Arc::clone(&st.https_tcp_passthrough))
+            }
+        };
+        if let Some(routes) = passthrough_routes {
+            let mut stream = stream;
+            let peek_timeout =
+                tls_handshake_timeout.min(crate::proxy::l4::sni::DEFAULT_SNI_PEEK_TIMEOUT);
+            let peek_started = Instant::now();
+            let peek_res = tokio::select! {
+                _ = conn_shutdown.changed() => return,
+                res = crate::proxy::l4::sni::peek_client_hello_sni(&mut stream, peek_timeout) => res,
+            };
+            let (sni, peeked) = match peek_res {
+                Ok(pair) => pair,
+                Err(err) => {
+                    debug!(peer = %peer_addr, error = %err, "HTTPS listener SNI peek failed");
+                    return;
+                }
+            };
+            if let Some(route) = routes
+                .iter()
+                .find(|r| r.rule.matches(sni.as_deref(), peer_addr.ip()))
+            {
+                let access_log = holder.load().pangolin_access_log.clone();
+                crate::proxy::l4::tcp::serve_matched_passthrough_stream(
+                    stream,
+                    peeked,
+                    peer_addr,
+                    local_addr,
+                    route,
+                    sni.as_deref(),
+                    access_log.as_deref(),
+                    conn_shutdown,
+                )
+                .await;
+                return;
+            }
+            let remaining_tls_timeout = tls_handshake_timeout
+                .saturating_sub(peek_started.elapsed())
+                .max(Duration::from_millis(100));
+            let prefixed = crate::proxy_protocol::PrefixedStream::new(
+                bytes::BytesMut::from(peeked.as_slice()),
+                stream,
+            );
+            serve_stream_with_tls_inner(
+                prefixed,
+                holder,
+                peer_addr,
+                acceptor,
+                remaining_tls_timeout,
+                allow_l7_proxy_trust,
+                mode,
+                conn_timeouts,
+                conn_shutdown,
+            )
+            .await;
+            return;
+        }
+    }
+
+    serve_stream_with_tls_inner(
+        stream,
+        holder,
+        peer_addr,
+        acceptor,
+        tls_handshake_timeout,
+        allow_l7_proxy_trust,
+        mode,
+        conn_timeouts,
+        conn_shutdown,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_stream_with_tls_inner<S>(
+    stream: S,
+    holder: Arc<ArcSwap<GatewayState>>,
+    peer_addr: SocketAddr,
     acceptor: Arc<Option<TlsAcceptor>>,
     tls_handshake_timeout: Duration,
     allow_l7_proxy_trust: bool,
@@ -2017,6 +2118,9 @@ async fn serve_listener_inner(
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let listener_local_addr = listener
+        .local_addr()
+        .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
     let initial = state_holder.load();
     let tcp_nodelay = initial.config.server.tcp_nodelay;
     let shutdown_timeout = initial.config.server.shutdown_timeout;
@@ -2155,6 +2259,7 @@ async fn serve_listener_inner(
                             prefixed,
                             holder,
                             effective_peer,
+                            listener_local_addr,
                             acceptor,
                             tls_handshake_timeout,
                             allow_l7_proxy_trust,
@@ -2168,6 +2273,7 @@ async fn serve_listener_inner(
                             stream,
                             holder,
                             peer_addr,
+                            listener_local_addr,
                             acceptor,
                             tls_handshake_timeout,
                             true,

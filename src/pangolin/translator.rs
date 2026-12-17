@@ -11,19 +11,25 @@ use crate::config::{
     ListenerProtocol, OutputEncoding, PathType, RateLimitConfig, RateLimitStrategy, RedirectConfig,
     ServerConfig,
 };
-use crate::middleware::badger::{BadgerConfig, CompiledBadger};
+use crate::middleware::badger::{canonicalize_ip_net, BadgerConfig, CompiledBadger};
 use crate::middleware::crowdsec::CompiledCrowdSec;
 use crate::pangolin::regex::SimpleRegex;
 use crate::pangolin::rule::TraefikRule;
+use crate::pangolin::tcp_rule::TraefikTcpRule;
 use crate::pangolin::traefik_types::{
     strip_provider_suffix, TraefikDynamicConfig, TraefikHttpConfig, TraefikHttpMiddleware,
-    TraefikHttpServersTransport, TraefikHttpService, TraefikTcpServersTransport, TraefikTlsOption,
+    TraefikHttpServersTransport, TraefikHttpService, TraefikTcpMiddleware,
+    TraefikTcpServersTransport, TraefikTlsDomain, TraefikTlsOption,
 };
 use crate::proxy::l4::proxy_protocol::ProxyProtocolOutVersion;
-use crate::proxy::l4::tcp::TcpTargetSet;
+use crate::proxy::l4::tcp::{
+    CompiledTcpMiddleware, TcpInFlightLimiter, TcpRoute, TcpTargetSet, TcpTlsMode,
+};
 use crate::proxy::l4::udp::UdpTargetSet;
 use crate::proxy::l4::L4DesiredState;
+use ipnet::IpNet;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::net::IpAddr;
 use std::sync::Arc;
 use tracing::warn;
 
@@ -54,6 +60,10 @@ pub struct TranslatorOptions {
     pub trust_ips: Vec<String>,
     pub disable_default_cf_ips: bool,
     pub allow_raw_resources: bool,
+    /// Custom TCP entrypoint name -> port mappings (e.g. `ssh=2222`, `postgres=5432`).
+    pub tcp_entrypoints: BTreeMap<String, u16>,
+    /// Custom UDP entrypoint name -> port mappings (e.g. `wg=51820`).
+    pub udp_entrypoints: BTreeMap<String, u16>,
 }
 
 /// Reusable CrowdSec instances keyed by `(provider_tag, middleware_name)` so unrelated
@@ -68,6 +78,9 @@ pub struct TranslatedPangolin {
     pub mtls_hosts: Vec<(String, Vec<String>, bool)>,
     pub default_tls_options: crate::tls::TlsServerOptions,
     pub l4_state: L4DesiredState,
+    /// TCP TLS passthrough routes bound to the HTTPS entrypoint (e.g. `websecure` on `:443`),
+    /// sorted by priority descending.
+    pub https_tcp_passthrough: Vec<TcpRoute>,
     pub compiled_crowdsecs: CrowdSecStateCache,
 }
 
@@ -208,6 +221,7 @@ pub fn synthesize_dashboard_config(
         tcp: Some(TraefikTcpConfig {
             routers: HashMap::new(),
             services: HashMap::new(),
+            middlewares: HashMap::new(),
             servers_transports: tcp_transports,
         }),
         udp: None,
@@ -537,6 +551,26 @@ impl<'a> ScopedRegistry<'a> {
         lookup_default(ProviderScope::File)
             .or_else(|| lookup_default(owner))
             .or_else(|| lookup_default(Self::other_scope(owner)))
+    }
+
+    fn resolve_tcp_middleware(
+        &self,
+        raw_ref: &str,
+        owner: ProviderScope,
+    ) -> Option<(&'a TraefikTcpMiddleware, ProviderScope, String)> {
+        let lookup = |scope: ProviderScope, n: &str| {
+            let map = match scope {
+                ProviderScope::File => self.file.tcp.as_ref().map(|t| &t.middlewares),
+                ProviderScope::Http => self.http.tcp.as_ref().map(|t| &t.middlewares),
+            }?;
+            map.get(n).map(|m| (m, scope, n.to_string()))
+        };
+        let name = match split_provider_ref(raw_ref) {
+            ProviderRef::External(_, _) => return None,
+            ProviderRef::Scoped(n, target) => return lookup(target, n),
+            ProviderRef::Unqualified(n) => n,
+        };
+        lookup(owner, name).or_else(|| lookup(Self::other_scope(owner), name))
     }
 
     fn resolve_tcp_transport(
@@ -1356,10 +1390,17 @@ pub fn translate_pangolin_configs_with_cache(
         }
     }
 
-    let l4_state = if opts.allow_raw_resources {
-        translate_l4_state(file_cfg, http_cfg, &reg)
+    let (l4_state, https_tcp_passthrough) = if opts.allow_raw_resources {
+        translate_l4_state(
+            file_cfg,
+            http_cfg,
+            &reg,
+            opts,
+            &mut cert_orders,
+            &mut mtls_host_map,
+        )
     } else {
-        L4DesiredState::default()
+        (L4DesiredState::default(), Vec::new())
     };
 
     let mtls_hosts: Vec<(String, Vec<String>, bool)> = mtls_host_map
@@ -1401,6 +1442,7 @@ pub fn translate_pangolin_configs_with_cache(
         mtls_hosts,
         default_tls_options,
         l4_state,
+        https_tcp_passthrough,
         compiled_crowdsecs,
     }
 }
@@ -1690,13 +1732,13 @@ fn resolve_listener_protocol(
     }
 }
 
-fn collect_cert_orders(
-    tls: &crate::pangolin::traefik_types::TraefikRouterTls,
-    rule: &TraefikRule,
+fn collect_cert_orders_from_domains(
+    tls_domains: &[TraefikTlsDomain],
+    rule_domains: &[String],
     out: &mut BTreeSet<DesiredCertOrder>,
 ) {
-    if !tls.domains.is_empty() {
-        for d in &tls.domains {
+    if !tls_domains.is_empty() {
+        for d in tls_domains {
             let main = d.main.trim().trim_end_matches('.').to_ascii_lowercase();
             if main.is_empty() {
                 continue;
@@ -1712,14 +1754,22 @@ fn collect_cert_orders(
         return;
     }
 
-    let domains = rule.extract_domains();
-    if let Some(first) = domains.first() {
-        let sans = domains[1..].to_vec();
+    if let Some(first) = rule_domains.first() {
+        let sans = rule_domains[1..].to_vec();
         out.insert(DesiredCertOrder {
             main: first.clone(),
             sans,
         });
     }
+}
+
+fn collect_cert_orders(
+    tls: &crate::pangolin::traefik_types::TraefikRouterTls,
+    rule: &TraefikRule,
+    out: &mut BTreeSet<DesiredCertOrder>,
+) {
+    let domains = rule.extract_domains();
+    collect_cert_orders_from_domains(&tls.domains, &domains, out);
 }
 
 fn merge_mtls_host_entry(
@@ -1758,8 +1808,19 @@ fn collect_mtls_hosts(
     reg: &ScopedRegistry<'_>,
     out: &mut BTreeMap<String, (Vec<String>, bool)>,
 ) -> Option<bool> {
-    let mut domains = rule.extract_domains();
-    for d in &tls.domains {
+    let rule_domains = rule.extract_domains();
+    collect_mtls_hosts_for_domains(explicit_opt, owner, &tls.domains, rule_domains, reg, out)
+}
+
+fn collect_mtls_hosts_for_domains(
+    explicit_opt: Option<&str>,
+    owner: ProviderScope,
+    tls_domains: &[TraefikTlsDomain],
+    mut domains: Vec<String>,
+    reg: &ScopedRegistry<'_>,
+    out: &mut BTreeMap<String, (Vec<String>, bool)>,
+) -> Option<bool> {
+    for d in tls_domains {
         let main = d.main.trim().trim_end_matches('.').to_ascii_lowercase();
         if !main.is_empty() && !domains.contains(&main) {
             domains.push(main);
@@ -2014,12 +2075,132 @@ fn build_backend_for_service(
     (vec![backend], sticky_cookie, None)
 }
 
+fn compile_tcp_ip_allow_list(
+    source_range: &[String],
+    router_name: &str,
+    mw_ref: &str,
+) -> CompiledTcpMiddleware {
+    if source_range.is_empty() {
+        warn!(
+            router = %router_name,
+            middleware = %mw_ref,
+            "TCP ipAllowList/ipWhiteList has empty sourceRange; failing closed"
+        );
+        return CompiledTcpMiddleware::RejectAll;
+    }
+    let mut nets = Vec::with_capacity(source_range.len());
+    for raw in source_range {
+        let trimmed = raw.trim();
+        let net = if let Ok(n) = trimmed.parse::<IpNet>() {
+            canonicalize_ip_net(n)
+        } else if let Ok(ip) = trimmed.parse::<IpAddr>() {
+            IpNet::from(ip.to_canonical())
+        } else {
+            warn!(
+                router = %router_name,
+                middleware = %mw_ref,
+                entry = %raw,
+                "TCP ipAllowList/ipWhiteList contains invalid IP/CIDR; failing closed"
+            );
+            return CompiledTcpMiddleware::RejectAll;
+        };
+        nets.push(net);
+    }
+    CompiledTcpMiddleware::IpAllowList(nets)
+}
+
+fn compile_tcp_middlewares(
+    mw_refs: &[String],
+    owner: ProviderScope,
+    reg: &ScopedRegistry<'_>,
+    router_name: &str,
+    inflight_cache: &mut HashMap<(String, String), Arc<TcpInFlightLimiter>>,
+) -> Vec<CompiledTcpMiddleware> {
+    let mut out = Vec::with_capacity(mw_refs.len());
+    for mw_ref in mw_refs {
+        let Some((mw, mw_scope, mw_name)) = reg.resolve_tcp_middleware(mw_ref, owner) else {
+            warn!(
+                router = %router_name,
+                provider = owner.tag(),
+                middleware = %mw_ref,
+                "referenced TCP middleware could not be resolved; failing closed"
+            );
+            out.push(CompiledTcpMiddleware::RejectAll);
+            continue;
+        };
+        if !mw.extra.is_empty() {
+            let mut unknown: Vec<&str> = mw.extra.keys().map(String::as_str).collect();
+            unknown.sort_unstable();
+            warn!(
+                router = %router_name,
+                provider = mw_scope.tag(),
+                middleware = %mw_ref,
+                unsupported_keys = ?unknown,
+                "TCP middleware uses unsupported type(s); failing closed"
+            );
+            out.push(CompiledTcpMiddleware::RejectAll);
+            continue;
+        }
+        let mut matched_any = false;
+        if let Some(ref al) = mw.ip_allow_list {
+            matched_any = true;
+            out.push(compile_tcp_ip_allow_list(
+                &al.source_range,
+                router_name,
+                mw_ref,
+            ));
+        }
+        if let Some(ref wl) = mw.ip_white_list {
+            matched_any = true;
+            out.push(compile_tcp_ip_allow_list(
+                &wl.source_range,
+                router_name,
+                mw_ref,
+            ));
+        }
+        if let Some(ref ifc) = mw.in_flight_conn {
+            matched_any = true;
+            if ifc.amount == 0 {
+                warn!(
+                    router = %router_name,
+                    provider = mw_scope.tag(),
+                    middleware = %mw_ref,
+                    "TCP inFlightConn has amount=0; failing closed"
+                );
+                out.push(CompiledTcpMiddleware::RejectAll);
+            } else {
+                let key = (mw_scope.tag().to_string(), mw_name);
+                let limiter = inflight_cache
+                    .entry(key)
+                    .or_insert_with(|| Arc::new(TcpInFlightLimiter::new(ifc.amount)));
+                out.push(CompiledTcpMiddleware::InFlightConn(Arc::clone(limiter)));
+            }
+        }
+        if !matched_any {
+            warn!(
+                router = %router_name,
+                provider = mw_scope.tag(),
+                middleware = %mw_ref,
+                "TCP middleware has no recognized configuration; failing closed"
+            );
+            out.push(CompiledTcpMiddleware::RejectAll);
+        }
+    }
+    out
+}
+
 fn translate_l4_state(
     file_cfg: &TraefikDynamicConfig,
     http_cfg: &TraefikDynamicConfig,
     reg: &ScopedRegistry<'_>,
-) -> L4DesiredState {
+    opts: &TranslatorOptions,
+    cert_orders: &mut BTreeSet<DesiredCertOrder>,
+    mtls_host_map: &mut BTreeMap<String, (Vec<String>, bool)>,
+) -> (L4DesiredState, Vec<TcpRoute>) {
     let mut state = L4DesiredState::default();
+    let mut tcp_routes_by_port: BTreeMap<u16, Vec<TcpRoute>> = BTreeMap::new();
+    let mut https_passthrough_routes: Vec<TcpRoute> = Vec::new();
+    let mut inflight_cache: HashMap<(String, String), Arc<TcpInFlightLimiter>> = HashMap::new();
 
     let resolve_tcp_svc = |raw: &str, owner: ProviderScope| {
         let lookup = |s: ProviderScope, name: &str| match s {
@@ -2058,6 +2239,27 @@ fn translate_l4_state(
             tcp_names.sort();
             for router_name in tcp_names {
                 let router = &tcp.routers[router_name];
+                if router.rule.trim().is_empty() {
+                    warn!(
+                        router = %router_name,
+                        provider = scope.tag(),
+                        "skipping Traefik TCP router with empty rule"
+                    );
+                    continue;
+                }
+                let rule = match TraefikTcpRule::parse(&router.rule) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        warn!(
+                            router = %router_name,
+                            provider = scope.tag(),
+                            rule = %router.rule,
+                            error = %e,
+                            "skipping Traefik TCP router with unparseable rule"
+                        );
+                        continue;
+                    }
+                };
                 let Some(lb) =
                     resolve_tcp_svc(&router.service, scope).and_then(|s| s.load_balancer.as_ref())
                 else {
@@ -2091,17 +2293,88 @@ fn translate_l4_state(
                     }
                 });
 
-                let target_set = TcpTargetSet {
-                    servers,
-                    proxy_protocol,
-                    sticky_ip: lb.sticky.is_some(),
+                let tls_mode = match &router.tls {
+                    None => TcpTlsMode::None,
+                    Some(t) if t.passthrough => TcpTlsMode::Passthrough,
+                    Some(_) => TcpTlsMode::Terminate,
                 };
+                let priority = router.priority.unwrap_or_else(|| rule.default_priority());
+                let qualified_name = format!("{router_name}@{}", scope.tag());
+                let compiled_mws = compile_tcp_middlewares(
+                    &router.middlewares,
+                    scope,
+                    reg,
+                    router_name,
+                    &mut inflight_cache,
+                );
 
+                let mut bound_terminating_tcp_port = false;
                 for ep in &router.entry_points {
-                    if let Some(port) = parse_l4_entrypoint_port(ep, "tcp-") {
-                        state.tcp_ports.insert(port, target_set.clone());
+                    if ep == &opts.https_entrypoint {
+                        if tls_mode == TcpTlsMode::Passthrough {
+                            https_passthrough_routes.push(TcpRoute::new(
+                                qualified_name.clone(),
+                                ep.clone(),
+                                rule.clone(),
+                                priority,
+                                servers.clone(),
+                                proxy_protocol,
+                                lb.sticky.is_some(),
+                                TcpTlsMode::Passthrough,
+                                compiled_mws.clone(),
+                            ));
+                        } else {
+                            warn!(
+                                router = %router_name,
+                                entrypoint = %ep,
+                                "ignoring non-passthrough TCP router on HTTPS entrypoint (set tls.passthrough: true to multiplex on HTTPS port)"
+                            );
+                        }
+                    } else if let Some(port) =
+                        resolve_l4_entrypoint_port(ep, "tcp-", &opts.tcp_entrypoints)
+                    {
+                        if tls_mode == TcpTlsMode::Terminate {
+                            bound_terminating_tcp_port = true;
+                        }
+                        tcp_routes_by_port
+                            .entry(port)
+                            .or_default()
+                            .push(TcpRoute::new(
+                                qualified_name.clone(),
+                                ep.clone(),
+                                rule.clone(),
+                                priority,
+                                servers.clone(),
+                                proxy_protocol,
+                                lb.sticky.is_some(),
+                                tls_mode,
+                                compiled_mws.clone(),
+                            ));
                     } else {
-                        warn!(router = %router_name, entrypoint = %ep, "ignoring TCP entrypoint without valid port number");
+                        warn!(
+                            router = %router_name,
+                            entrypoint = %ep,
+                            "ignoring TCP entrypoint without valid port number or --tcp-entrypoint mapping"
+                        );
+                    }
+                }
+
+                if bound_terminating_tcp_port {
+                    if let Some(ref tcp_tls) = router.tls {
+                        let rule_domains = rule.extract_domains();
+                        collect_cert_orders_from_domains(
+                            &tcp_tls.domains,
+                            &rule_domains,
+                            cert_orders,
+                        );
+                        collect_mtls_hosts_for_domains(
+                            tcp_tls.options.as_deref(),
+                            scope,
+                            &tcp_tls.domains,
+                            rule_domains,
+                            reg,
+                            mtls_host_map,
+                        );
                     }
                 }
             }
@@ -2126,22 +2399,83 @@ fn translate_l4_state(
                 if servers.is_empty() {
                     continue;
                 }
-                let target_set = UdpTargetSet {
-                    servers,
-                    sticky_ip: lb.sticky.is_some(),
-                };
+                let qualified_name = format!("{router_name}@{}", scope.tag());
                 for ep in &router.entry_points {
-                    if let Some(port) = parse_l4_entrypoint_port(ep, "udp-") {
-                        state.udp_ports.insert(port, target_set.clone());
+                    if let Some(port) =
+                        resolve_l4_entrypoint_port(ep, "udp-", &opts.udp_entrypoints)
+                    {
+                        let target_set = UdpTargetSet {
+                            servers: servers.clone(),
+                            sticky_ip: lb.sticky.is_some(),
+                            router_name: Some(qualified_name.clone()),
+                            entrypoint: Some(ep.clone()),
+                        };
+                        state.udp_ports.insert(port, target_set);
                     } else {
-                        warn!(router = %router_name, entrypoint = %ep, "ignoring UDP entrypoint without valid port number");
+                        warn!(
+                            router = %router_name,
+                            entrypoint = %ep,
+                            "ignoring UDP entrypoint without valid port number or --udp-entrypoint mapping"
+                        );
                     }
                 }
             }
         }
     }
 
-    state
+    https_passthrough_routes.sort_by(|a, b| {
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| a.router_name.cmp(&b.router_name))
+    });
+
+    for (port, mut routes) in tcp_routes_by_port {
+        routes.sort_by(|a, b| {
+            b.priority
+                .cmp(&a.priority)
+                .then_with(|| a.router_name.cmp(&b.router_name))
+        });
+        let target_set = if routes.len() == 1
+            && routes[0].rule.is_unconditional_wildcard()
+            && routes[0].tls_mode == TcpTlsMode::None
+            && routes[0].middlewares.is_empty()
+        {
+            let r = routes.pop().unwrap();
+            TcpTargetSet {
+                servers: r.servers,
+                proxy_protocol: r.proxy_protocol,
+                sticky_ip: r.sticky_ip,
+                router_name: Some(r.router_name),
+                entrypoint: Some(r.entrypoint),
+                routes: Vec::new(),
+            }
+        } else {
+            TcpTargetSet {
+                servers: Vec::new(),
+                proxy_protocol: None,
+                sticky_ip: false,
+                router_name: None,
+                entrypoint: None,
+                routes,
+            }
+        };
+        state.tcp_ports.insert(port, target_set);
+    }
+
+    (state, https_passthrough_routes)
+}
+
+fn resolve_l4_entrypoint_port(
+    ep: &str,
+    prefix: &str,
+    custom_map: &BTreeMap<String, u16>,
+) -> Option<u16> {
+    if let Some(&port) = custom_map.get(ep) {
+        if port > 0 {
+            return Some(port);
+        }
+    }
+    parse_l4_entrypoint_port(ep, prefix)
 }
 
 fn parse_l4_entrypoint_port(ep: &str, prefix: &str) -> Option<u16> {
@@ -2226,6 +2560,8 @@ http:
             trust_ips: vec![],
             disable_default_cf_ips: false,
             allow_raw_resources: true,
+            tcp_entrypoints: BTreeMap::new(),
+            udp_entrypoints: BTreeMap::new(),
         };
 
         let out = translate_pangolin_configs(&file_cfg, &http_cfg, &opts);

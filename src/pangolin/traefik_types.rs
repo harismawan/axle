@@ -33,6 +33,7 @@ impl TraefikDynamicConfig {
             let dst = self.tcp.get_or_insert_with(Default::default);
             dst.routers.extend(o_tcp.routers);
             dst.services.extend(o_tcp.services);
+            dst.middlewares.extend(o_tcp.middlewares);
             dst.servers_transports.extend(o_tcp.servers_transports);
         }
         if let Some(o_udp) = other.udp {
@@ -302,6 +303,8 @@ pub struct TraefikTcpConfig {
     #[serde(default)]
     pub services: HashMap<String, TraefikTcpService>,
     #[serde(default)]
+    pub middlewares: HashMap<String, TraefikTcpMiddleware>,
+    #[serde(default)]
     pub servers_transports: HashMap<String, TraefikTcpServersTransport>,
 }
 
@@ -314,6 +317,54 @@ pub struct TraefikTcpRouter {
     pub service: String,
     #[serde(default)]
     pub entry_points: Vec<String>,
+    #[serde(default)]
+    pub middlewares: Vec<String>,
+    #[serde(default)]
+    pub priority: Option<i64>,
+    #[serde(default)]
+    pub tls: Option<TraefikTcpRouterTls>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikTcpRouterTls {
+    #[serde(default)]
+    pub passthrough: bool,
+    #[serde(default)]
+    pub cert_resolver: Option<String>,
+    #[serde(default)]
+    pub options: Option<String>,
+    #[serde(default)]
+    pub domains: Vec<TraefikTlsDomain>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikTcpMiddleware {
+    #[serde(default)]
+    pub ip_allow_list: Option<TraefikTcpIpAllowList>,
+    #[serde(default)]
+    pub ip_white_list: Option<TraefikTcpIpAllowList>,
+    #[serde(default)]
+    pub in_flight_conn: Option<TraefikTcpInFlightConn>,
+    /// Capture unrecognized TCP middleware types so we fail closed (drop/reject) instead of
+    /// silently bypassing security controls.
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikTcpIpAllowList {
+    #[serde(default)]
+    pub source_range: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikTcpInFlightConn {
+    #[serde(default)]
+    pub amount: usize,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
