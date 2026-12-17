@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-17
+
+### Security & Fixed
+- **Hardened proxy data plane, controllers, and runtime panic resilience (#32)**:
+  - HTTP/3: clamped field section size to 192 KiB to avoid `HeaderMap` growth panics, single-pass header validation, `timeout_fast` empty-body probe, and `RESET_STREAM` on write timeout.
+  - L7/L4 & TLS: fail-closed `HeaderMap` writes, `fast_http1` multi-socket stale retry and `408` non-pooling, bounded semaphores/workers, and strict proxy/mTLS/reload isolation.
+  - Middleware: capped Badger response headers, clamped CrowdSec TTL and isolated AppSec headers, atomic compression fallback, and safe timer intervals.
+  - Control planes & infra: K8s SSRF/loopback guard with opt-in `--allow-loopback-endpoints` flag, fallible reconciler spawn, saturating leader transitions, Pangolin regex/rule bounds, `aws-lc-rs` ACME crypto, hardened RBAC/NetworkPolicy, and HTTPS-enforced `install.sh` (requiring `AXLE_ALLOW_INSECURE_HTTP=1` for cleartext URLs).
+
+### Changed
+- **Build, test, and CI optimizations (zero release runtime impact)**:
+  - Configured `[profile.dev]` with `debug = "line-tables-only"` for `axle` and `debug = false` for dependencies, cutting `target/` disk footprint by ~60%.
+  - Consolidated 6 in-process integration test binaries into `tests/suite/main.rs` with a layout guard (`every_integration_test_file_is_built_once`), child-process isolation for `rediss_insecure_connects_without_prior_crypto_init`, and `interpolate_env_with` / `GatewayConfig::from_yaml_str_with_env` lookup helpers to remove process-global env mutation in tests.
+  - Switched dev-dependency `rcgen` to `aws_lc_rs` so `ring` is no longer compiled on Linux/macOS targets.
+  - Added `[profile.ci-release]` (thin LTO, 16 codegen units) and `CARGO_INCREMENTAL=0` for faster PR CI validation, and improved `Dockerfile` dependency layer sharing across full/standalone/PGO builds while preserving full fat-LTO + LLVM PGO releases.
+
 ## [0.1.5] - 2026-12-13
 
 ### Added
