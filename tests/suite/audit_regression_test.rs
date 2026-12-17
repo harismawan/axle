@@ -1945,6 +1945,7 @@ fn pangolin_default_tls_options_precedence_hash_and_router_path_collision() {
         min_tls13: true,
         curve_preferences: Vec::new(),
         default_client_auth: Some((vec!["not-a-valid-pem".into()], false)),
+        ..Default::default()
     };
     let acceptor = build_tls_acceptor_with_resolver_and_options(
         Arc::new(SniCertResolver::empty()),
@@ -1964,6 +1965,7 @@ fn pangolin_default_tls_options_precedence_hash_and_router_path_collision() {
         min_tls13: true,
         curve_preferences: Vec::new(),
         default_client_auth: Some((vec![ca.cert.pem()], true)),
+        ..Default::default()
     };
     let valid_acceptor = build_tls_acceptor_with_resolver_and_options(
         Arc::new(SniCertResolver::empty()),

@@ -1,9 +1,9 @@
-//! Pure-Rust RFC 8555 ACME v2 client supporting HTTP-01 and DNS-01 challenges
-//! over Axle's existing `hyper` + `rustls` `UpstreamClient`.
+//! Pure-Rust RFC 8555 ACME v2 client supporting HTTP-01, TLS-ALPN-01 (RFC 8737), DNS-01
+//! challenges, and External Account Binding (RFC 8555 §7.3.4) over Axle's `UpstreamClient`.
 
 use crate::acme::challenge::AcmeChallengeStore;
-use crate::acme::crypto::P256Key;
-use crate::acme::dns::Dns01Provider;
+use crate::acme::crypto::{build_eab_jws, generate_tls_alpn01_cert, AcmeEabConfig, P256Key};
+use crate::acme::dns::{Dns01Provider, DEFAULT_DNS_PROPAGATION_DELAY};
 use crate::proxy::l7::aggregate::read_limited_body;
 use crate::proxy::l7::client::{UpstreamBody, UpstreamClient};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL;
@@ -24,7 +24,60 @@ const ACME_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ACME_BODY_BYTES: usize = 2 * 1024 * 1024;
 const AUTHZ_POLL_ATTEMPTS: usize = 30;
 const AUTHZ_POLL_INTERVAL: Duration = Duration::from_secs(2);
-const DNS_PROPAGATION_WAIT: Duration = Duration::from_secs(12);
+
+/// ACME challenge validation method selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AcmeChallengeType {
+    /// Automatically choose `dns-01` for wildcards or when a DNS provider is configured, else
+    /// `http-01` when plain HTTP listener is enabled, else `tls-alpn-01`.
+    #[default]
+    Auto,
+    Http01,
+    TlsAlpn01,
+    Dns01,
+}
+
+impl AcmeChallengeType {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "http01" | "http-01" => Ok(Self::Http01),
+            "tlsalpn01" | "tls-alpn-01" | "alpn01" | "alpn-01" => Ok(Self::TlsAlpn01),
+            "dns01" | "dns-01" => Ok(Self::Dns01),
+            other => Err(format!(
+                "invalid ACME challenge '{other}' (expected auto, http01, tlsalpn01, or dns01)"
+            )),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Http01 => "http01",
+            Self::TlsAlpn01 => "tlsalpn01",
+            Self::Dns01 => "dns01",
+        }
+    }
+}
+
+/// Options controlling how [`AcmeClient::issue_certificate_with_options`] selects and executes
+/// authorization challenges.
+#[derive(Debug, Clone, Copy)]
+pub struct AcmeIssueOptions {
+    pub challenge_type: AcmeChallengeType,
+    pub http_listener_enabled: bool,
+    pub dns_propagation_delay: Duration,
+}
+
+impl Default for AcmeIssueOptions {
+    fn default() -> Self {
+        Self {
+            challenge_type: AcmeChallengeType::Auto,
+            http_listener_enabled: true,
+            dns_propagation_delay: DEFAULT_DNS_PROPAGATION_DELAY,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AcmeDirectory {
@@ -167,6 +220,18 @@ impl AcmeClient {
         account_key: P256Key,
         existing_kid: Option<String>,
     ) -> Result<Self, String> {
+        Self::init_with_eab(http, directory_url, email, account_key, existing_kid, None).await
+    }
+
+    /// Initialize an ACME v2 client with optional External Account Binding (RFC 8555 §7.3.4).
+    pub async fn init_with_eab(
+        http: UpstreamClient,
+        directory_url: &str,
+        email: &str,
+        account_key: P256Key,
+        existing_kid: Option<String>,
+        eab: Option<&AcmeEabConfig>,
+    ) -> Result<Self, String> {
         let (expected_scheme, expected_authority) = validate_acme_directory_url(directory_url)?;
         let dir_resp = raw_get(&http, directory_url).await?;
         if !dir_resp.status.is_success() {
@@ -200,11 +265,15 @@ impl AcmeClient {
             } else {
                 vec![format!("mailto:{}", email.trim())]
             };
-            let payload = serde_json::json!({
+            let url = client.directory.new_account.clone();
+            let mut payload = serde_json::json!({
                 "termsOfServiceAgreed": true,
                 "contact": contact,
             });
-            let url = client.directory.new_account.clone();
+            if let Some(eab_cfg) = eab {
+                let eab_jws = build_eab_jws(eab_cfg, &url, &client.account_key.jwk_json())?;
+                payload["externalAccountBinding"] = eab_jws;
+            }
             let resp = client.jws_post(&url, Some(&payload), true).await?;
             if !resp.status.is_success() {
                 return Err(format!(
@@ -243,13 +312,30 @@ impl AcmeClient {
         &self.directory_url
     }
 
-    /// Issue a certificate covering `domains` (e.g. `["app.example.com"]` or
-    /// `["*.example.com", "example.com"]`) returning `(cert_chain_pem, leaf_key_pem)`.
+    /// Issue a certificate covering `domains` using default `Auto` challenge selection.
     pub async fn issue_certificate(
         &self,
         domains: &[String],
         challenge_store: &AcmeChallengeStore,
         dns_provider: Option<&Dns01Provider>,
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
+        self.issue_certificate_with_options(
+            domains,
+            challenge_store,
+            dns_provider,
+            AcmeIssueOptions::default(),
+        )
+        .await
+    }
+
+    /// Issue a certificate covering `domains` (e.g. `["app.example.com"]` or
+    /// `["*.example.com", "example.com"]`) returning `(cert_chain_pem, leaf_key_pem)`.
+    pub async fn issue_certificate_with_options(
+        &self,
+        domains: &[String],
+        challenge_store: &AcmeChallengeStore,
+        dns_provider: Option<&Dns01Provider>,
+        opts: AcmeIssueOptions,
     ) -> Result<(Vec<u8>, Vec<u8>), String> {
         if domains.is_empty() {
             return Err("cannot issue ACME certificate for empty domain list".to_string());
@@ -322,72 +408,123 @@ impl AcmeClient {
                     norm.strip_prefix("*.") == Some(authz_domain.as_str())
                 });
 
-            // Prefer DNS-01 whenever the authorization is a wildcard OR a DNS-01 provider
-            // is explicitly configured (supporting port-80-blocked environments).
-            let prefer_dns = is_wildcard || dns_provider.is_some();
-
-            if prefer_dns {
-                let dns = dns_provider.ok_or_else(|| {
-                    format!(
-                        "domain '{}' requires DNS-01 challenge (wildcard), but no DNS-01 provider is configured (set --acme-cf-api-token / CF_DNS_API_TOKEN or --acme-dns-hook)",
-                        authz.identifier.value
-                    )
-                })?;
-                let chal = authz
-                    .challenges
-                    .iter()
-                    .find(|c| c.challenge_type == "dns-01")
-                    .ok_or_else(|| {
-                        format!(
-                            "ACME server offered no dns-01 challenge for '{}'",
-                            authz.identifier.value
-                        )
-                    })?;
-                if !crate::acme::challenge::is_valid_acme_token(&chal.token) {
+            let selected = if is_wildcard {
+                if matches!(
+                    opts.challenge_type,
+                    AcmeChallengeType::Http01 | AcmeChallengeType::TlsAlpn01
+                ) {
                     return Err(format!(
-                        "ACME server returned invalid dns-01 challenge token for '{}'",
-                        authz.identifier.value
+                        "wildcard domain '{}' requires dns-01 challenge (cannot use {})",
+                        authz.identifier.value,
+                        opts.challenge_type.as_str()
                     ));
                 }
-                let key_auth = format!("{}.{thumbprint}", chal.token);
-                let txt_value = BASE64_URL.encode(Sha256::digest(key_auth.as_bytes()));
-                let handle = dns
-                    .present(&self.http, &authz.identifier.value, &txt_value)
-                    .await?;
-
-                tokio::time::sleep(DNS_PROPAGATION_WAIT).await;
-                let res = self.trigger_and_poll_authz(&chal.url, authz_url).await;
-                dns.cleanup(&self.http, handle).await;
-                res?;
+                AcmeChallengeType::Dns01
             } else {
-                let chal = authz
-                    .challenges
-                    .iter()
-                    .find(|c| c.challenge_type == "http-01")
-                    .ok_or_else(|| {
+                match opts.challenge_type {
+                    AcmeChallengeType::Auto => {
+                        if dns_provider.is_some() {
+                            AcmeChallengeType::Dns01
+                        } else if opts.http_listener_enabled {
+                            AcmeChallengeType::Http01
+                        } else {
+                            AcmeChallengeType::TlsAlpn01
+                        }
+                    }
+                    explicit => explicit,
+                }
+            };
+
+            match selected {
+                AcmeChallengeType::Dns01 => {
+                    let dns = dns_provider.ok_or_else(|| {
                         format!(
-                            "ACME server offered no http-01 challenge for '{}'",
+                            "domain '{}' requires DNS-01 challenge, but no DNS-01 provider is configured (set --acme-dns-provider / provider env vars, --acme-dns-webhook-url, or --acme-dns-hook)",
                             authz.identifier.value
                         )
                     })?;
-                if !crate::acme::challenge::is_valid_acme_token(&chal.token) {
-                    return Err(format!(
-                        "ACME server returned invalid http-01 challenge token for '{}'",
-                        authz.identifier.value
-                    ));
+                    let chal = authz
+                        .challenges
+                        .iter()
+                        .find(|c| c.challenge_type == "dns-01")
+                        .ok_or_else(|| {
+                            format!(
+                                "ACME server offered no dns-01 challenge for '{}'",
+                                authz.identifier.value
+                            )
+                        })?;
+                    if !crate::acme::challenge::is_valid_acme_token(&chal.token) {
+                        return Err(format!(
+                            "ACME server returned invalid dns-01 challenge token for '{}'",
+                            authz.identifier.value
+                        ));
+                    }
+                    let key_auth = format!("{}.{thumbprint}", chal.token);
+                    let txt_value = BASE64_URL.encode(Sha256::digest(key_auth.as_bytes()));
+                    let handle = dns
+                        .present(&self.http, &authz.identifier.value, &txt_value)
+                        .await?;
+
+                    if !opts.dns_propagation_delay.is_zero() {
+                        tokio::time::sleep(opts.dns_propagation_delay).await;
+                    }
+                    let res = self.trigger_and_poll_authz(&chal.url, authz_url).await;
+                    dns.cleanup(&self.http, handle).await;
+                    res?;
                 }
-                let key_auth = format!("{}.{thumbprint}", chal.token);
-                challenge_store.insert_for_domain(
-                    &authz.identifier.value,
-                    chal.token.clone(),
-                    key_auth,
-                );
-                let _cleanup_guard = ChallengeCleanupGuard {
-                    store: challenge_store,
-                    domain: authz.identifier.value.clone(),
-                    token: chal.token.clone(),
-                };
-                self.trigger_and_poll_authz(&chal.url, authz_url).await?;
+                AcmeChallengeType::TlsAlpn01 => {
+                    let chal = authz
+                        .challenges
+                        .iter()
+                        .find(|c| c.challenge_type == "tls-alpn-01")
+                        .ok_or_else(|| {
+                            format!(
+                                "ACME server offered no tls-alpn-01 challenge for '{}'",
+                                authz.identifier.value
+                            )
+                        })?;
+                    if !crate::acme::challenge::is_valid_acme_token(&chal.token) {
+                        return Err(format!(
+                            "ACME server returned invalid tls-alpn-01 challenge token for '{}'",
+                            authz.identifier.value
+                        ));
+                    }
+                    let key_auth = format!("{}.{thumbprint}", chal.token);
+                    let cert = generate_tls_alpn01_cert(&authz.identifier.value, &key_auth)?;
+                    let _alpn_guard =
+                        challenge_store.insert_tls_alpn_guarded(&authz.identifier.value, cert);
+                    self.trigger_and_poll_authz(&chal.url, authz_url).await?;
+                }
+                AcmeChallengeType::Http01 | AcmeChallengeType::Auto => {
+                    let chal = authz
+                        .challenges
+                        .iter()
+                        .find(|c| c.challenge_type == "http-01")
+                        .ok_or_else(|| {
+                            format!(
+                                "ACME server offered no http-01 challenge for '{}'",
+                                authz.identifier.value
+                            )
+                        })?;
+                    if !crate::acme::challenge::is_valid_acme_token(&chal.token) {
+                        return Err(format!(
+                            "ACME server returned invalid http-01 challenge token for '{}'",
+                            authz.identifier.value
+                        ));
+                    }
+                    let key_auth = format!("{}.{thumbprint}", chal.token);
+                    challenge_store.insert_for_domain(
+                        &authz.identifier.value,
+                        chal.token.clone(),
+                        key_auth,
+                    );
+                    let _cleanup_guard = ChallengeCleanupGuard {
+                        store: challenge_store,
+                        domain: authz.identifier.value.clone(),
+                        token: chal.token.clone(),
+                    };
+                    self.trigger_and_poll_authz(&chal.url, authz_url).await?;
+                }
             }
         }
 

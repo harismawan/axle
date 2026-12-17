@@ -40,6 +40,8 @@ pub struct StoredCert {
     pub cert_pem: Vec<u8>,
     pub key_pem: Vec<u8>,
     pub not_after_unix: u64,
+    /// Optional Traefik `certificatesResolver` name associated with this ACME certificate.
+    pub resolver: Option<String>,
 }
 
 impl std::fmt::Debug for StoredCert {
@@ -51,6 +53,7 @@ impl std::fmt::Debug for StoredCert {
             .field("cert_pem_bytes", &self.cert_pem.len())
             .field("key_pem", &"[REDACTED]")
             .field("not_after_unix", &self.not_after_unix)
+            .field("resolver", &self.resolver)
             .finish()
     }
 }
@@ -296,6 +299,100 @@ impl AcmeStorage {
     }
 }
 
+/// Atomically export active non-expired ACME certificates to a Traefik v2/v3-compatible
+/// `acme.json` file with `0600` permissions on Unix (via temp file + `sync_all` + `rename`).
+pub fn export_traefik_acme_json(
+    path: &Path,
+    default_resolver: &str,
+    account_email: &str,
+    account_kid: Option<&str>,
+    certs: &[&StoredCert],
+) -> std::io::Result<()> {
+    use std::collections::BTreeMap;
+
+    let default_res = if default_resolver.trim().is_empty() {
+        "letsencrypt"
+    } else {
+        default_resolver.trim()
+    };
+
+    let mut by_resolver: BTreeMap<String, Vec<&StoredCert>> = BTreeMap::new();
+    for cert in certs {
+        if cert.is_expired() {
+            continue;
+        }
+        let resolver_name = cert
+            .resolver
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_res)
+            .to_string();
+        by_resolver.entry(resolver_name).or_default().push(*cert);
+    }
+    // Always emit at least the default resolver bucket so external cert-dumpers see valid schema.
+    by_resolver.entry(default_res.to_string()).or_default();
+
+    let mut root = serde_json::Map::new();
+    for (resolver_name, mut list) in by_resolver {
+        list.sort_by(|a, b| {
+            a.main_domain
+                .cmp(&b.main_domain)
+                .then_with(|| a.fingerprint.cmp(&b.fingerprint))
+        });
+
+        let cert_entries: Vec<serde_json::Value> = list
+            .into_iter()
+            .map(|c| {
+                let sans: Vec<&str> = c
+                    .sans
+                    .iter()
+                    .filter(|s| s.as_str() != c.main_domain)
+                    .map(String::as_str)
+                    .collect();
+                serde_json::json!({
+                    "domain": {
+                        "main": c.main_domain,
+                        "sans": sans,
+                    },
+                    "certificate": BASE64_STD.encode(&c.cert_pem),
+                    "key": BASE64_STD.encode(&c.key_pem),
+                    "Store": "default",
+                })
+            })
+            .collect();
+
+        let registration = match account_kid.filter(|s| !s.is_empty()) {
+            Some(uri) => serde_json::json!({
+                "body": { "status": "valid" },
+                "uri": uri,
+            }),
+            None => serde_json::Value::Null,
+        };
+
+        root.insert(
+            resolver_name,
+            serde_json::json!({
+                "Account": {
+                    "Email": account_email,
+                    "Registration": registration,
+                    "KeyType": "EC256",
+                },
+                "Certificates": cert_entries,
+            }),
+        );
+    }
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(root))
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    write_atomic(path, &bytes, true)
+}
+
 fn san_list_covers_domain(cert_sans: &[String], needed: &str) -> bool {
     let lower = needed.trim().trim_end_matches('.').to_ascii_lowercase();
     if cert_sans.iter().any(|s| s == &lower) {
@@ -427,6 +524,7 @@ pub fn parse_cert_metadata(cert_pem: &[u8], key_pem: &[u8]) -> Result<StoredCert
         cert_pem: cert_pem.to_vec(),
         key_pem: key_pem.to_vec(),
         not_after_unix,
+        resolver: None,
     })
 }
 
@@ -539,6 +637,77 @@ mod tests {
         assert!(loaded[0].sans.contains(&"app.example.com".to_string()));
         assert!(loaded[0].sans.contains(&"*.example.com".to_string()));
         assert!(!loaded[0].is_expired());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exports_traefik_acme_json_with_0600_and_roundtrips_via_import() {
+        let dir =
+            std::env::temp_dir().join(format!("axle_acme_export_roundtrip_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let ck1 = rcgen::generate_simple_self_signed(vec![
+            "app.example.com".into(),
+            "www.example.com".into(),
+        ])
+        .unwrap();
+        let mut cert1 = parse_cert_metadata(
+            ck1.cert.pem().as_bytes(),
+            ck1.signing_key.serialize_pem().as_bytes(),
+        )
+        .unwrap();
+        cert1.resolver = Some("letsencrypt".to_string());
+
+        let ck2 = rcgen::generate_simple_self_signed(vec!["*.wild.example.com".into()]).unwrap();
+        let mut cert2 = parse_cert_metadata(
+            ck2.cert.pem().as_bytes(),
+            ck2.signing_key.serialize_pem().as_bytes(),
+        )
+        .unwrap();
+        cert2.resolver = Some("letsencrypt-dns".to_string());
+
+        let export_path = dir.join("exported/acme.json");
+        export_traefik_acme_json(
+            &export_path,
+            "letsencrypt",
+            "ops@example.com",
+            Some("https://acme-v02.api.letsencrypt.org/acme/acct/42"),
+            &[&cert1, &cert2],
+        )
+        .expect("export acme.json");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&export_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "exported acme.json MUST be mode 0600");
+        }
+
+        let json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&export_path).unwrap()).unwrap();
+        assert_eq!(json["letsencrypt"]["Account"]["Email"], "ops@example.com");
+        assert_eq!(
+            json["letsencrypt"]["Certificates"][0]["domain"]["main"],
+            "app.example.com"
+        );
+        assert_eq!(
+            json["letsencrypt"]["Certificates"][0]["domain"]["sans"],
+            serde_json::json!(["www.example.com"])
+        );
+        assert_eq!(
+            json["letsencrypt-dns"]["Certificates"][0]["domain"]["main"],
+            "*.wild.example.com"
+        );
+
+        // Round-trip re-import into a fresh AcmeStorage
+        let import_dir = dir.join("reimport");
+        let storage = AcmeStorage::new(import_dir.clone()).unwrap();
+        let count = storage.import_traefik_acme_json(&export_path);
+        assert_eq!(count, 2);
+        let reloaded = storage.load_all_certs();
+        assert_eq!(reloaded.len(), 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

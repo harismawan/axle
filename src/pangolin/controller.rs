@@ -154,6 +154,7 @@ pub fn spawn_pangolin_reconciler(
 ) -> std::io::Result<PangolinControllerHandles> {
     let tls_mode = cfg.tls_enabled || cfg.server.http_listen.is_some() || cfg.server.tls.is_some();
     cfg.acme.tls_enabled = tls_mode;
+    cfg.acme.http_listener_enabled = cfg.server.http_listen.is_some();
 
     let challenge_store = Arc::new(AcmeChallengeStore::new());
     let initial_acceptor = if tls_mode {
@@ -226,14 +227,16 @@ pub fn spawn_pangolin_reconciler(
         translate_pangolin_configs(&initial_file_cfg, &empty_http_cfg, &translator_opts);
 
     if tls_mode {
-        let has_initial_tls_changes = !initial_translated.mtls_hosts.is_empty()
+        let has_initial_tls_changes = !initial_translated.host_tls_entries.is_empty()
+            || !initial_translated.file_tls_certs.is_empty()
             || initial_translated.default_tls_options != crate::tls::TlsServerOptions::default();
-        acme_manager.update_desired_with_options(
+        acme_manager.update_desired_full(
             initial_translated.cert_orders.clone(),
-            initial_translated.mtls_hosts.clone(),
+            initial_translated.host_tls_entries.clone(),
             Some(initial_translated.default_tls_options.clone()),
+            initial_translated.file_tls_certs.clone(),
         );
-        // `update_desired_with_options` already rebuilds when mTLS or TLS options changed; avoid duplicate rebuild.
+        // `update_desired_full` already rebuilds when TLS state changed; avoid duplicate rebuild.
         if !has_initial_tls_changes {
             acme_manager.rebuild_tls_acceptor();
         }
@@ -244,6 +247,7 @@ pub fn spawn_pangolin_reconciler(
     let initial_l4_state = initial_translated.l4_state;
     let initial_crowdsecs = initial_translated.compiled_crowdsecs;
     let initial_key_files = collect_crowdsec_key_files(&initial_file_cfg, &empty_http_cfg);
+    let initial_tls_cert_files = collect_watched_tls_cert_files(&initial_file_cfg);
 
     let mut initial_state = GatewayState::from_pangolin(
         &initial_translated.gateway_config,
@@ -290,6 +294,7 @@ pub fn spawn_pangolin_reconciler(
         let mut last_l4_state = initial_l4_state;
         let mut last_crowdsecs = initial_crowdsecs;
         let mut last_key_files = initial_key_files;
+        let mut last_tls_cert_files = initial_tls_cert_files;
         let mut interval = tokio::time::interval(cfg.poll_interval.max(Duration::from_millis(200)));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -383,6 +388,31 @@ pub fn spawn_pangolin_reconciler(
                 .unwrap_or_default()
             };
 
+            // Hash any local `@file`-referenced `tls.certificates` / `tls.stores` cert/key files
+            // using bounded regular-file `O_NONBLOCK` reads so cert rotations hot-reload automatically.
+            let tls_cert_file_digests: Vec<Option<Vec<u8>>> = if last_tls_cert_files.is_empty() {
+                Vec::new()
+            } else {
+                let paths = last_tls_cert_files.clone();
+                tokio::task::spawn_blocking(move || {
+                    paths
+                        .into_iter()
+                        .map(|p| {
+                            p.to_str().and_then(|s| {
+                                crate::tls::read_bounded_tls_file(
+                                    s,
+                                    "tls.certificates",
+                                    crate::tls::MAX_TLS_FILE_BYTES,
+                                )
+                                .ok()
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await
+                .unwrap_or_default()
+            };
+
             let mut hasher = Sha256::new();
             if let Some(ref sb) = static_bytes {
                 hasher.update(sb);
@@ -392,6 +422,13 @@ pub fn spawn_pangolin_reconciler(
             for kf in &key_file_digests {
                 hasher.update(b"\x00");
                 if let Some(bytes) = kf {
+                    hasher.update(bytes);
+                }
+            }
+            hasher.update(b"\x01");
+            for tf in &tls_cert_file_digests {
+                hasher.update(b"\x00");
+                if let Some(bytes) = tf {
                     hasher.update(bytes);
                 }
             }
@@ -428,6 +465,7 @@ pub fn spawn_pangolin_reconciler(
                 }
             };
             let next_key_files = collect_crowdsec_key_files(&file_cfg, &http_cfg);
+            let next_tls_cert_files = collect_watched_tls_cert_files(&file_cfg);
             let prev_cs_clone = last_crowdsecs.clone();
             let opts_clone = translator_opts.clone();
             let translated = match tokio::task::spawn_blocking(move || {
@@ -471,13 +509,15 @@ pub fn spawn_pangolin_reconciler(
                     if tls_mode {
                         let acme_bg = Arc::clone(&worker_acme);
                         let cert_orders = translated.cert_orders;
-                        let mtls_hosts = translated.mtls_hosts;
+                        let host_tls_entries = translated.host_tls_entries;
                         let default_tls_options = translated.default_tls_options;
+                        let file_tls_certs = translated.file_tls_certs;
                         let _ = tokio::task::spawn_blocking(move || {
-                            acme_bg.update_desired_with_options(
+                            acme_bg.update_desired_full(
                                 cert_orders,
-                                mtls_hosts,
+                                host_tls_entries,
                                 Some(default_tls_options),
+                                file_tls_certs,
                             );
                         })
                         .await;
@@ -486,6 +526,7 @@ pub fn spawn_pangolin_reconciler(
                     last_l4_state = translated.l4_state;
                     last_crowdsecs = translated.compiled_crowdsecs;
                     last_key_files = next_key_files;
+                    last_tls_cert_files = next_tls_cert_files;
                     worker_state.store(Arc::new(next_state));
                     metrics_ref.set_ready(true);
                     last_hash = Some(digest);
@@ -616,6 +657,36 @@ fn collect_crowdsec_key_files(
                 let p = cs.crowdsec_lapi_key_file.trim();
                 if !p.is_empty() {
                     set.insert(PathBuf::from(p));
+                }
+            }
+        }
+    }
+    set.into_iter().collect()
+}
+
+fn collect_watched_tls_cert_files(file_cfg: &TraefikDynamicConfig) -> Vec<PathBuf> {
+    // Only watch local TLS cert/key files referenced by trusted `@file` config — NEVER `@http`.
+    let mut set = std::collections::BTreeSet::new();
+    if let Some(tls) = &file_cfg.tls {
+        for cert in &tls.certificates {
+            let cf = cert.cert_file.trim();
+            let kf = cert.key_file.trim();
+            if !cf.is_empty() {
+                set.insert(PathBuf::from(cf));
+            }
+            if !kf.is_empty() {
+                set.insert(PathBuf::from(kf));
+            }
+        }
+        for store in tls.stores.values() {
+            if let Some(def_cert) = &store.default_certificate {
+                let cf = def_cert.cert_file.trim();
+                let kf = def_cert.key_file.trim();
+                if !cf.is_empty() {
+                    set.insert(PathBuf::from(cf));
+                }
+                if !kf.is_empty() {
+                    set.insert(PathBuf::from(kf));
                 }
             }
         }
