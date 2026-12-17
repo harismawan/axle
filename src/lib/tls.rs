@@ -159,7 +159,7 @@ fn build_server_config_builder(
 }
 
 /// Parse one or more PEM-encoded CA certificates from raw bytes into a `RootCertStore`.
-fn load_root_cert_store_from_bytes(
+pub(crate) fn load_root_cert_store_from_bytes(
     pem_bytes: &[u8],
     path: &str,
     label: &str,

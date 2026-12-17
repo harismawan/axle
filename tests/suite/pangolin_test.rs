@@ -3635,3 +3635,1152 @@ http:
     let _ = gw_srv.await;
     up_srv.abort();
 }
+
+#[tokio::test]
+async fn test_pangolin_crowdsec_stream_mode_deltas_whitelist_and_fail_closed() {
+    use axle::config::ServerConfig;
+    use axle::pangolin::traefik_types::TraefikDynamicConfig;
+    use axle::pangolin::translator::{translate_pangolin_configs, TranslatorOptions};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "axle_cs_stream_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let ban_html_path = tmp_dir.join("ban.html");
+    std::fs::write(&ban_html_path, "<html><body>Custom Banned!</body></html>").unwrap();
+
+    // Mock CrowdSec LAPI stream server:
+    // phase 0: startup=true returns exact IP ban (203.0.113.10), CIDR ban (198.51.100.0/24),
+    //          and whitelisted IP ban (203.0.113.99).
+    // phase 1: incremental delta deletes 203.0.113.10 and bans 203.0.113.5.
+    // phase 2: returns 500 to verify `updateMaxFailure: 0` fails closed.
+    let stream_phase = Arc::new(AtomicUsize::new(0));
+    let stream_calls = Arc::new(AtomicUsize::new(0));
+    let saw_startup = Arc::new(AtomicUsize::new(0));
+    let lapi_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let lapi_addr = lapi_listener.local_addr().unwrap();
+    let p_clone = Arc::clone(&stream_phase);
+    let c_clone = Arc::clone(&stream_calls);
+    let s_clone = Arc::clone(&saw_startup);
+    let lapi_srv = tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = lapi_listener.accept().await else {
+                break;
+            };
+            let phase = Arc::clone(&p_clone);
+            let calls = Arc::clone(&c_clone);
+            let startup_hits = Arc::clone(&s_clone);
+            tokio::spawn(async move {
+                let io = hyper_util::rt::TokioIo::new(sock);
+                let svc = hyper::service::service_fn(
+                    move |req: hyper::Request<hyper::body::Incoming>| {
+                        let phase = Arc::clone(&phase);
+                        let calls = Arc::clone(&calls);
+                        let startup_hits = Arc::clone(&startup_hits);
+                        async move {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            let path_q = req
+                                .uri()
+                                .path_and_query()
+                                .map(|pq| pq.as_str())
+                                .unwrap_or("");
+                            if path_q.contains("startup=true") {
+                                startup_hits.fetch_add(1, Ordering::SeqCst);
+                            }
+                            let cur_phase = phase.load(Ordering::SeqCst);
+                            let resp = match cur_phase {
+                                0 => {
+                                    let body = serde_json::json!({
+                                        "deleted": null,
+                                        "new": [
+                                            {"id": 1, "origin": "crowdsec", "type": "ban", "scope": "Ip", "value": "203.0.113.10", "duration": "1h"},
+                                            {"id": 2, "origin": "crowdsec", "type": "ban", "scope": "Range", "value": "198.51.100.0/24", "duration": "1h"},
+                                            {"id": 3, "origin": "crowdsec", "type": "ban", "scope": "Ip", "value": "203.0.113.99", "duration": "1h"}
+                                        ]
+                                    });
+                                    hyper::Response::builder()
+                                        .status(200)
+                                        .body(http_body_util::Full::new(bytes::Bytes::from(
+                                            body.to_string(),
+                                        )))
+                                        .unwrap()
+                                }
+                                1 => {
+                                    let body = serde_json::json!({
+                                        "deleted": [
+                                            {"id": 1, "origin": "crowdsec", "type": "ban", "scope": "Ip", "value": "203.0.113.10", "duration": "-1s"}
+                                        ],
+                                        "new": [
+                                            {"id": 4, "origin": "crowdsec", "type": "ban", "scope": "Ip", "value": "203.0.113.5", "duration": "1h"}
+                                        ]
+                                    });
+                                    hyper::Response::builder()
+                                        .status(200)
+                                        .body(http_body_util::Full::new(bytes::Bytes::from(
+                                            body.to_string(),
+                                        )))
+                                        .unwrap()
+                                }
+                                _ => hyper::Response::builder()
+                                    .status(500)
+                                    .body(http_body_util::Full::new(bytes::Bytes::from_static(
+                                        b"lapi down",
+                                    )))
+                                    .unwrap(),
+                            };
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }
+                    },
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    // Mock upstream backend
+    let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    let up_srv = tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = up_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let io = hyper_util::rt::TokioIo::new(sock);
+                let svc = hyper::service::service_fn(
+                    |_req: hyper::Request<hyper::body::Incoming>| async {
+                        Ok::<_, std::convert::Infallible>(
+                            hyper::Response::builder()
+                                .status(200)
+                                .body(http_body_util::Full::new(bytes::Bytes::from_static(
+                                    b"upstream-ok",
+                                )))
+                                .unwrap(),
+                        )
+                    },
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    let gw_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let file_yaml = format!(
+        r#"
+http:
+  middlewares:
+    cs-stream:
+      plugin:
+        bouncer:
+          enabled: true
+          crowdsecMode: stream
+          updateIntervalSeconds: 1
+          updateMaxFailure: 0
+          crowdsecLapiHost: "{lapi_addr}"
+          crowdsecLapiKey: "stream-secret"
+          forwardedHeadersTrustedIPs:
+            - "127.0.0.1/32"
+          clientTrustedIPs:
+            - "203.0.113.99/32"
+          banHTMLFilePath: "{ban_path}"
+          banStatusCode: 429
+    genuinely-unknown:
+      plugin:
+        someRandomUnknownPlugin:
+          enabled: true
+  routers:
+    stream-app:
+      entryPoints: [web]
+      rule: "Host(`stream.example.com`)"
+      middlewares: [cs-stream]
+      service: app-svc
+    unknown-app:
+      entryPoints: [web]
+      rule: "Host(`unknown.example.com`)"
+      middlewares: [genuinely-unknown]
+      service: app-svc
+  services:
+    app-svc:
+      loadBalancer:
+        servers:
+          - url: "http://{up_addr}"
+"#,
+        ban_path = ban_html_path.display()
+    );
+    // Remote `@http` attempting to read local banHTMLFilePath / captchaHTMLFilePath / CA file must fail closed (500)!
+    let http_json = serde_json::json!({
+        "http": {
+            "middlewares": {
+                "remote-ban-file": {
+                    "plugin": {
+                        "crowdsec": {
+                            "enabled": true,
+                            "crowdsecLapiHost": lapi_addr.to_string(),
+                            "crowdsecLapiKey": "k",
+                            "banHTMLFilePath": ban_html_path.to_string_lossy()
+                        }
+                    }
+                },
+                "remote-captcha-file": {
+                    "plugin": {
+                        "crowdsec": {
+                            "enabled": true,
+                            "crowdsecLapiHost": lapi_addr.to_string(),
+                            "crowdsecLapiKey": "k",
+                            "captchaHTMLFilePath": ban_html_path.to_string_lossy()
+                        }
+                    }
+                },
+                "remote-ca-file": {
+                    "plugin": {
+                        "crowdsec": {
+                            "enabled": true,
+                            "crowdsecLapiHost": lapi_addr.to_string(),
+                            "crowdsecLapiKey": "k",
+                            "crowdsecLapiTLSCertificateAuthorityFile": ban_html_path.to_string_lossy()
+                        }
+                    }
+                }
+            },
+            "routers": {
+                "r-ban": {
+                    "entryPoints": ["web"],
+                    "rule": "Host(`rban.example.com`)",
+                    "middlewares": ["remote-ban-file"],
+                    "service": "app-svc@file"
+                },
+                "r-cap": {
+                    "entryPoints": ["web"],
+                    "rule": "Host(`rcap.example.com`)",
+                    "middlewares": ["remote-captcha-file"],
+                    "service": "app-svc@file"
+                },
+                "r-ca": {
+                    "entryPoints": ["web"],
+                    "rule": "Host(`rca.example.com`)",
+                    "middlewares": ["remote-ca-file"],
+                    "service": "app-svc@file"
+                }
+            }
+        }
+    });
+
+    let file_cfg: TraefikDynamicConfig = serde_saphyr::from_str(&file_yaml).unwrap();
+    let http_cfg: TraefikDynamicConfig = serde_json::from_value(http_json).unwrap();
+    let opts = TranslatorOptions {
+        server: ServerConfig {
+            listen: format!("127.0.0.1:{gw_port}"),
+            ..Default::default()
+        },
+        http_entrypoint: "web".into(),
+        https_entrypoint: "websecure".into(),
+        web_middlewares: vec![],
+        websecure_middlewares: vec![],
+        api_base_url: "http://127.0.0.1:1".into(),
+        insecure_skip_verify: false,
+        trust_ips: vec![],
+        disable_default_cf_ips: true,
+        allow_raw_resources: false,
+    };
+    let tr = translate_pangolin_configs(&file_cfg, &http_cfg, &opts);
+    let state = axle::proxy::l7::GatewayState::from_pangolin(
+        &tr.gateway_config,
+        tr.pangolin_extras,
+        tr.route_specs,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let holder = Arc::new(ArcSwap::from_pointee(state));
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let gw_srv = tokio::spawn(async move {
+        axle::server::run_server(holder, async move {
+            let _ = stop_rx.await;
+        })
+        .await
+    });
+    for _ in 0..40 {
+        if tokio::net::TcpStream::connect(("127.0.0.1", gw_port))
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let client = reqwest::Client::new();
+
+    // 1. Exact IP ban -> 429 + custom HTML template
+    let r_ip_ban = client
+        .get(format!("http://127.0.0.1:{gw_port}/"))
+        .header("Host", "stream.example.com")
+        .header("X-Forwarded-For", "203.0.113.10")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ip_ban.status(), 429);
+    assert!(r_ip_ban
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("text/html"));
+    assert_eq!(
+        r_ip_ban.text().await.unwrap(),
+        "<html><body>Custom Banned!</body></html>"
+    );
+    assert!(
+        saw_startup.load(Ordering::SeqCst) >= 1,
+        "stream mode must issue initial startup=true poll"
+    );
+
+    // 2. CIDR range ban (198.51.100.0/24) -> 429
+    let r_cidr_ban = client
+        .get(format!("http://127.0.0.1:{gw_port}/"))
+        .header("Host", "stream.example.com")
+        .header("X-Forwarded-For", "198.51.100.77")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_cidr_ban.status(), 429);
+
+    // 3. clientTrustedIPs (203.0.113.99) bypasses ban even though LAPI listed it!
+    let r_whitelist = client
+        .get(format!("http://127.0.0.1:{gw_port}/"))
+        .header("Host", "stream.example.com")
+        .header("X-Forwarded-For", "203.0.113.99")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_whitelist.status(), 200);
+    assert_eq!(r_whitelist.text().await.unwrap(), "upstream-ok");
+
+    // 4. Clean IP passes with ZERO per-request LAPI round-trips
+    let calls_before = stream_calls.load(Ordering::SeqCst);
+    for _ in 0..5 {
+        let r_ok = client
+            .get(format!("http://127.0.0.1:{gw_port}/"))
+            .header("Host", "stream.example.com")
+            .header("X-Forwarded-For", "203.0.113.5")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ok.status(), 200);
+    }
+    let calls_after = stream_calls.load(Ordering::SeqCst);
+    assert!(
+        calls_after <= calls_before + 1,
+        "stream mode must not issue per-request LAPI calls (before={calls_before}, after={calls_after})"
+    );
+
+    // 5. Incremental delta update: delete 203.0.113.10 and ban 203.0.113.5
+    stream_phase.store(1, Ordering::SeqCst);
+    let mut delta_applied = false;
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let r1 = client
+            .get(format!("http://127.0.0.1:{gw_port}/"))
+            .header("Host", "stream.example.com")
+            .header("X-Forwarded-For", "203.0.113.10")
+            .send()
+            .await
+            .unwrap();
+        let r2 = client
+            .get(format!("http://127.0.0.1:{gw_port}/"))
+            .header("Host", "stream.example.com")
+            .header("X-Forwarded-For", "203.0.113.5")
+            .send()
+            .await
+            .unwrap();
+        if r1.status() == 200 && r2.status() == 429 {
+            delta_applied = true;
+            break;
+        }
+    }
+    assert!(
+        delta_applied,
+        "stream mode must apply incremental deleted/new delta updates"
+    );
+
+    // 6. Stream LAPI failure with updateMaxFailure: 0 fails closed
+    stream_phase.store(2, Ordering::SeqCst);
+    let mut failed_closed = false;
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let r = client
+            .get(format!("http://127.0.0.1:{gw_port}/"))
+            .header("Host", "stream.example.com")
+            .header("X-Forwarded-For", "203.0.113.7")
+            .send()
+            .await
+            .unwrap();
+        if r.status() == 429 {
+            failed_closed = true;
+            break;
+        }
+    }
+    assert!(
+        failed_closed,
+        "stream mode with updateMaxFailure: 0 must fail closed when LAPI stream fails"
+    );
+
+    // 7. Unknown plugin key and remote `@http` local file paths all fail closed (500)
+    for host in [
+        "unknown.example.com",
+        "rban.example.com",
+        "rcap.example.com",
+        "rca.example.com",
+    ] {
+        let r = client
+            .get(format!("http://127.0.0.1:{gw_port}/"))
+            .header("Host", host)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 500, "host {host} must fail closed with 500");
+    }
+
+    let _ = stop_tx.send(());
+    let _ = gw_srv.await;
+    lapi_srv.abort();
+    up_srv.abort();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn test_pangolin_crowdsec_captcha_flow_custom_tls_and_fail_closed() {
+    use axle::config::ServerConfig;
+    use axle::pangolin::traefik_types::TraefikDynamicConfig;
+    use axle::pangolin::translator::{translate_pangolin_configs, TranslatorOptions};
+
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "axle_cs_captcha_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // Generate a custom CA + HTTPS LAPI server cert using rcgen
+    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_pem = ca_cert.pem();
+    let ca_issuer = rcgen::Issuer::new(ca_params, ca_key);
+    let ca_path = tmp_dir.join("lapi-ca.pem");
+    std::fs::write(&ca_path, &ca_pem).unwrap();
+
+    let mut srv_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    srv_params
+        .subject_alt_names
+        .push(rcgen::SanType::IpAddress(std::net::IpAddr::V4(
+            std::net::Ipv4Addr::LOCALHOST,
+        )));
+    let srv_key = rcgen::KeyPair::generate().unwrap();
+    let srv_cert = srv_params.signed_by(&srv_key, &ca_issuer).unwrap();
+
+    let lapi_tls_cfg = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![srv_cert.der().clone()],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(srv_key.serialize_der().into()),
+        )
+        .unwrap();
+    let lapi_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(lapi_tls_cfg));
+    let lapi_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let lapi_addr = lapi_listener.local_addr().unwrap();
+    let lapi_srv = tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = lapi_listener.accept().await else {
+                break;
+            };
+            let acc = lapi_acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(tls_stream) = acc.accept(sock).await else {
+                    return;
+                };
+                let io = hyper_util::rt::TokioIo::new(tls_stream);
+                let svc = hyper::service::service_fn(
+                    |req: hyper::Request<hyper::body::Incoming>| async move {
+                        let q = req.uri().query().unwrap_or("");
+                        let body = if q.contains("198.51.100.20") || q.contains("198.51.100.22") {
+                            r#"[{"id":1,"type":"captcha"}]"#
+                        } else if q.contains("198.51.100.21") {
+                            // Both captcha and ban -> ban MUST win!
+                            r#"[{"id":2,"type":"captcha"},{"id":3,"type":"ban"}]"#
+                        } else {
+                            "null"
+                        };
+                        Ok::<_, std::convert::Infallible>(
+                            hyper::Response::builder()
+                                .status(200)
+                                .body(http_body_util::Full::new(bytes::Bytes::from_static(
+                                    body.as_bytes(),
+                                )))
+                                .unwrap(),
+                        )
+                    },
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    // Mock Captcha Verify API server
+    let verify_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let verify_addr = verify_listener.local_addr().unwrap();
+    let verify_srv = tokio::spawn(async move {
+        use http_body_util::BodyExt as _;
+        loop {
+            let Ok((sock, _)) = verify_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let io = hyper_util::rt::TokioIo::new(sock);
+                let svc = hyper::service::service_fn(
+                    |req: hyper::Request<hyper::body::Incoming>| async move {
+                        let bytes = req
+                            .into_body()
+                            .collect()
+                            .await
+                            .map(|c| c.to_bytes())
+                            .unwrap_or_default();
+                        let s = String::from_utf8_lossy(&bytes);
+                        let ok = s.contains("secret=captcha-secret-key")
+                            && s.contains("response=valid-turnstile-token")
+                            && s.contains("remoteip=198.51.100.20");
+                        let resp_json = if ok {
+                            r#"{"success":true}"#
+                        } else {
+                            r#"{"success":false}"#
+                        };
+                        Ok::<_, std::convert::Infallible>(
+                            hyper::Response::builder()
+                                .status(200)
+                                .body(http_body_util::Full::new(bytes::Bytes::from_static(
+                                    resp_json.as_bytes(),
+                                )))
+                                .unwrap(),
+                        )
+                    },
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    // Mock upstream backend
+    let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    let up_srv = tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = up_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let io = hyper_util::rt::TokioIo::new(sock);
+                let svc = hyper::service::service_fn(
+                    |req: hyper::Request<hyper::body::Incoming>| async move {
+                        let body = format!(
+                            "reached-upstream:{}",
+                            req.uri()
+                                .path_and_query()
+                                .map(|p| p.as_str())
+                                .unwrap_or("/")
+                        );
+                        Ok::<_, std::convert::Infallible>(
+                            hyper::Response::builder()
+                                .status(200)
+                                .body(http_body_util::Full::new(bytes::Bytes::from(body)))
+                                .unwrap(),
+                        )
+                    },
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    let captcha_html_path = tmp_dir.join("captcha.html");
+    std::fs::write(
+        &captcha_html_path,
+        "<html><body>CUSTOM_CAPTCHA provider={{ .Provider }} key={{ .SiteKey }} next={{ .Redirect }}</body></html>",
+    )
+    .unwrap();
+
+    let gw_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+
+    let file_yaml = format!(
+        r#"
+http:
+  middlewares:
+    cs-captcha:
+      plugin:
+        crowdsec:
+          enabled: true
+          crowdsecMode: live
+          crowdsecLapiScheme: https
+          crowdsecLapiHost: "{lapi_addr}"
+          crowdsecLapiKey: "tls-lapi-key"
+          crowdsecLapiTLSCertificateAuthorityFile: "{ca_path}"
+          forwardedHeadersTrustedIPs:
+            - "127.0.0.1/32"
+          captchaProvider: turnstile
+          captchaSiteKey: "site-<key>&1"
+          captchaSecretKey: "captcha-secret-key"
+          captchaGracePeriodSeconds: 600
+          captchaHTMLFilePath: "{cap_html}"
+          captchaVerifyUrl: "http://{verify_addr}/siteverify"
+    cs-no-captcha:
+      plugin:
+        crowdsec:
+          enabled: true
+          crowdsecMode: live
+          crowdsecLapiScheme: https
+          crowdsecLapiHost: "{lapi_addr}"
+          crowdsecLapiKey: "tls-lapi-key"
+          crowdsecLapiTLSCertificateAuthority: |
+{ca_indented}
+          forwardedHeadersTrustedIPs:
+            - "127.0.0.1/32"
+  routers:
+    captcha-app:
+      entryPoints: [web]
+      rule: "Host(`cap.example.com`)"
+      middlewares: [cs-captcha]
+      service: app-svc
+    nocap-app:
+      entryPoints: [web]
+      rule: "Host(`nocap.example.com`)"
+      middlewares: [cs-no-captcha]
+      service: app-svc
+  services:
+    app-svc:
+      loadBalancer:
+        servers:
+          - url: "http://{up_addr}"
+"#,
+        ca_path = ca_path.display(),
+        cap_html = captcha_html_path.display(),
+        ca_indented = ca_pem
+            .lines()
+            .map(|l| format!("            {l}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+
+    let file_cfg: TraefikDynamicConfig = serde_saphyr::from_str(&file_yaml).unwrap();
+    let opts = TranslatorOptions {
+        server: ServerConfig {
+            listen: format!("127.0.0.1:{gw_port}"),
+            ..Default::default()
+        },
+        http_entrypoint: "web".into(),
+        https_entrypoint: "websecure".into(),
+        web_middlewares: vec![],
+        websecure_middlewares: vec![],
+        api_base_url: "http://127.0.0.1:1".into(),
+        insecure_skip_verify: false,
+        trust_ips: vec![],
+        disable_default_cf_ips: true,
+        allow_raw_resources: false,
+    };
+    let tr = translate_pangolin_configs(&file_cfg, &TraefikDynamicConfig::default(), &opts);
+    let state = axle::proxy::l7::GatewayState::from_pangolin(
+        &tr.gateway_config,
+        tr.pangolin_extras,
+        tr.route_specs,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let holder = Arc::new(ArcSwap::from_pointee(state));
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let gw_srv = tokio::spawn(async move {
+        axle::server::run_server(holder, async move {
+            let _ = stop_rx.await;
+        })
+        .await
+    });
+    for _ in 0..40 {
+        if tokio::net::TcpStream::connect(("127.0.0.1", gw_port))
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // 1. Unverified client with `captcha` decision gets 200 HTML challenge with HTML-escaped SiteKey
+    let r_chal = client
+        .get(format!("http://127.0.0.1:{gw_port}/protected?k=1"))
+        .header("Host", "cap.example.com")
+        .header("X-Forwarded-For", "198.51.100.20")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_chal.status(), 200);
+    assert_eq!(r_chal.headers().get("cache-control").unwrap(), "no-store");
+    let chal_body = r_chal.text().await.unwrap();
+    assert!(chal_body.contains("CUSTOM_CAPTCHA provider=turnstile"));
+    assert!(
+        chal_body.contains("key=site-&lt;key&gt;&amp;1"),
+        "site key must be HTML escaped: {chal_body}"
+    );
+
+    // 2. Client with BOTH `captcha` and `ban` gets 403 (`ban` takes precedence over `captcha`)
+    let r_ban_wins = client
+        .get(format!("http://127.0.0.1:{gw_port}/protected"))
+        .header("Host", "cap.example.com")
+        .header("X-Forwarded-For", "198.51.100.21")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ban_wins.status(), 403);
+
+    // 3. Invalid captcha token POST returns challenge HTML without Set-Cookie
+    let r_bad_tok = client
+        .post(format!("http://127.0.0.1:{gw_port}/protected?k=1"))
+        .header("Host", "cap.example.com")
+        .header("X-Forwarded-For", "198.51.100.20")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body("cf-turnstile-response=wrong-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bad_tok.status(), 200);
+    assert!(r_bad_tok.headers().get("set-cookie").is_none());
+
+    // 4. Valid captcha token POST verifies against mock API -> 302 + HttpOnly HMAC-signed cookie
+    let r_ok_tok = client
+        .post(format!("http://127.0.0.1:{gw_port}/protected?k=1"))
+        .header("Host", "cap.example.com")
+        .header("X-Forwarded-For", "198.51.100.20")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body("cf-turnstile-response=valid-turnstile-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ok_tok.status(), 302);
+    assert_eq!(
+        r_ok_tok.headers().get("location").unwrap(),
+        "/protected?k=1"
+    );
+    let set_cookie = r_ok_tok
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(set_cookie.contains("crowdsec_captcha_session="));
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Lax"));
+    let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+    // 5. Subsequent request with valid cookie from SAME IP passes straight to upstream!
+    let r_pass = client
+        .get(format!("http://127.0.0.1:{gw_port}/protected?k=1"))
+        .header("Host", "cap.example.com")
+        .header("X-Forwarded-For", "198.51.100.20")
+        .header("Cookie", &cookie_pair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_pass.status(), 200);
+    assert_eq!(
+        r_pass.text().await.unwrap(),
+        "reached-upstream:/protected?k=1"
+    );
+
+    // 6. Replaying cookie from a DIFFERENT IP (198.51.100.22) or tampering fails -> challenge HTML!
+    let r_wrong_ip = client
+        .get(format!("http://127.0.0.1:{gw_port}/protected?k=1"))
+        .header("Host", "cap.example.com")
+        .header("X-Forwarded-For", "198.51.100.22")
+        .header("Cookie", &cookie_pair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_wrong_ip.status(), 200);
+    assert!(r_wrong_ip.text().await.unwrap().contains("CUSTOM_CAPTCHA"));
+
+    let r_tampered = client
+        .get(format!("http://127.0.0.1:{gw_port}/protected?k=1"))
+        .header("Host", "cap.example.com")
+        .header("X-Forwarded-For", "198.51.100.20")
+        .header("Cookie", format!("{cookie_pair}tamper"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_tampered.status(), 200);
+    assert!(r_tampered.text().await.unwrap().contains("CUSTOM_CAPTCHA"));
+
+    // 7. Unconfigured captcha + `captcha` decision from HTTPS LAPI (with inline CA PEM) fails closed 403!
+    let r_nocap = client
+        .get(format!("http://127.0.0.1:{gw_port}/protected"))
+        .header("Host", "nocap.example.com")
+        .header("X-Forwarded-For", "198.51.100.20")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_nocap.status(), 403);
+
+    let _ = stop_tx.send(());
+    let _ = gw_srv.await;
+    lapi_srv.abort();
+    verify_srv.abort();
+    up_srv.abort();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn test_pangolin_geoblock_mmdb_allowlist_blacklist_headers_and_isolation() {
+    use axle::config::ServerConfig;
+    use axle::middleware::geoblock::build_synthetic_mmdb;
+    use axle::pangolin::traefik_types::TraefikDynamicConfig;
+    use axle::pangolin::translator::{
+        translate_pangolin_configs, translate_pangolin_configs_with_caches, TranslatorOptions,
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "axle_geoblock_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let db_path = tmp_dir.join("GeoLite2-Country.mmdb");
+    let mmdb_bytes = build_synthetic_mmdb(
+        6,
+        28,
+        &[
+            ("203.0.113.0/24".parse().unwrap(), "US"),
+            ("198.51.100.0/24".parse().unwrap(), "DE"),
+            ("192.0.2.0/24".parse().unwrap(), "CN"),
+            ("2001:db8:abcd::/48".parse().unwrap(), "JP"),
+        ],
+    );
+    std::fs::write(&db_path, &mmdb_bytes).unwrap();
+
+    // Upstream echoing X-IPCountry & X-Geoblock-Decision headers
+    let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    let up_srv = tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = up_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let io = hyper_util::rt::TokioIo::new(sock);
+                let svc = hyper::service::service_fn(
+                    |req: hyper::Request<hyper::body::Incoming>| async move {
+                        let c = req
+                            .headers()
+                            .get("x-ipcountry")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("<none>");
+                        let d = req
+                            .headers()
+                            .get("x-geoblock-decision")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("<none>");
+                        let body = format!("country={c};decision={d}");
+                        Ok::<_, std::convert::Infallible>(
+                            hyper::Response::builder()
+                                .status(200)
+                                .body(http_body_util::Full::new(bytes::Bytes::from(body)))
+                                .unwrap(),
+                        )
+                    },
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    let gw_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+
+    let file_yaml = format!(
+        r#"
+http:
+  middlewares:
+    geo-allow:
+      plugin:
+        geoblock:
+          enabled: true
+          silentStartUp: true
+          allowLocalRequests: true
+          countries: ["US"]
+          blackListMode: false
+          databaseFilePath: "{db}"
+          addCountryHeader: true
+          ipHeaders: ["CF-Connecting-IP"]
+          forwardedHeadersTrustedIPs: ["127.0.0.1/32"]
+          forceMonthlyUpdate: true
+    geo-block:
+      plugin:
+        geoBlock:
+          enabled: true
+          countries: ["CN"]
+          blackListMode: true
+          defaultAllow: true
+          disallowedStatusCode: 451
+          databaseFilePath: "{db}"
+          addCountryHeader: true
+          forwardedHeadersTrustedIPs: ["127.0.0.1/32"]
+    geo-edge:
+      plugin:
+        traefik-geoblock:
+          enabled: true
+          allowLocalRequests: false
+          countries: ["US"]
+          databaseFilePath: "{db}"
+          ipHeaders: ["CF-Connecting-IP"]
+  routers:
+    allow-app:
+      entryPoints: [web]
+      rule: "Host(`allow.geo.example.com`)"
+      middlewares: [geo-allow]
+      service: echo-svc
+    block-app:
+      entryPoints: [web]
+      rule: "Host(`block.geo.example.com`)"
+      middlewares: [geo-block]
+      service: echo-svc
+    edge-app:
+      entryPoints: [web]
+      rule: "Host(`edge.geo.example.com`)"
+      middlewares: [geo-edge]
+      service: echo-svc
+  services:
+    echo-svc:
+      loadBalancer:
+        servers:
+          - url: "http://{up_addr}"
+"#,
+        db = db_path.display()
+    );
+
+    // Remote `@http` attempting to pass local `databaseFilePath` MUST fail closed with 500!
+    let http_json = serde_json::json!({
+        "http": {
+            "middlewares": {
+                "remote-geo": {
+                    "plugin": {
+                        "geoblock": {
+                            "enabled": true,
+                            "countries": ["US"],
+                            "databaseFilePath": db_path.to_string_lossy()
+                        }
+                    }
+                }
+            },
+            "routers": {
+                "remote-geo-app": {
+                    "entryPoints": ["web"],
+                    "rule": "Host(`remote.geo.example.com`)",
+                    "middlewares": ["remote-geo"],
+                    "service": "echo-svc@file"
+                }
+            }
+        }
+    });
+
+    let file_cfg: TraefikDynamicConfig = serde_saphyr::from_str(&file_yaml).unwrap();
+    let http_cfg: TraefikDynamicConfig = serde_json::from_value(http_json).unwrap();
+    let opts = TranslatorOptions {
+        server: ServerConfig {
+            listen: format!("127.0.0.1:{gw_port}"),
+            ..Default::default()
+        },
+        http_entrypoint: "web".into(),
+        https_entrypoint: "websecure".into(),
+        web_middlewares: vec![],
+        websecure_middlewares: vec![],
+        api_base_url: "http://127.0.0.1:1".into(),
+        insecure_skip_verify: false,
+        trust_ips: vec![],
+        disable_default_cf_ips: true,
+        allow_raw_resources: false,
+    };
+
+    let tr = translate_pangolin_configs(&file_cfg, &http_cfg, &opts);
+
+    // Verify reload caching reuses the exact same CompiledGeoBlock Arc when DB stamp is unchanged
+    let tr2 = translate_pangolin_configs_with_caches(
+        &file_cfg,
+        &http_cfg,
+        &opts,
+        Some(&tr.compiled_crowdsecs),
+        Some(&tr.compiled_geoblocks),
+    );
+    let gb1 = tr
+        .compiled_geoblocks
+        .get(&("file".to_string(), "geo-allow".to_string()))
+        .unwrap();
+    let gb2 = tr2
+        .compiled_geoblocks
+        .get(&("file".to_string(), "geo-allow".to_string()))
+        .unwrap();
+    assert!(
+        Arc::ptr_eq(gb1, gb2),
+        "GeoBlock reload cache must reuse CompiledGeoBlock when .mmdb stamp is unchanged"
+    );
+
+    let state = axle::proxy::l7::GatewayState::from_pangolin(
+        &tr.gateway_config,
+        tr.pangolin_extras,
+        tr.route_specs,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let holder = Arc::new(ArcSwap::from_pointee(state));
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let gw_srv = tokio::spawn(async move {
+        axle::server::run_server(holder, async move {
+            let _ = stop_rx.await;
+        })
+        .await
+    });
+    for _ in 0..40 {
+        if tokio::net::TcpStream::connect(("127.0.0.1", gw_port))
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let client = reqwest::Client::new();
+
+    // 1. Allowlist mode: US allowed, spoofed client X-IPCountry / X-Geoblock-Decision stripped & replaced!
+    let r_us = client
+        .get(format!("http://127.0.0.1:{gw_port}/"))
+        .header("Host", "allow.geo.example.com")
+        .header("CF-Connecting-IP", "203.0.113.5")
+        .header("X-IPCountry", "SPOOFED")
+        .header("X-Geoblock-Decision", "block")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_us.status(), 200);
+    assert_eq!(r_us.text().await.unwrap(), "country=US;decision=allow");
+
+    // 2. Allowlist mode: DE blocked with 403 + X-IPCountry: DE + X-Geoblock-Decision: block
+    let r_de = client
+        .get(format!("http://127.0.0.1:{gw_port}/"))
+        .header("Host", "allow.geo.example.com")
+        .header("CF-Connecting-IP", "198.51.100.9")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_de.status(), 403);
+    assert_eq!(r_de.headers().get("x-ipcountry").unwrap(), "DE");
+    assert_eq!(r_de.headers().get("x-geoblock-decision").unwrap(), "block");
+
+    // 3. allowLocalRequests: private IP allowed with X-IPCountry: LOCAL
+    let r_local = client
+        .get(format!("http://127.0.0.1:{gw_port}/"))
+        .header("Host", "allow.geo.example.com")
+        .header("CF-Connecting-IP", "10.20.30.40")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_local.status(), 200);
+    assert_eq!(
+        r_local.text().await.unwrap(),
+        "country=LOCAL;decision=allow"
+    );
+
+    // 4. Blacklist mode (`geoBlock` alias): CN blocked with custom status 451; JP IPv6 allowed
+    let r_cn = client
+        .get(format!("http://127.0.0.1:{gw_port}/"))
+        .header("Host", "block.geo.example.com")
+        .header("X-Forwarded-For", "192.0.2.88")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_cn.status(), 451);
+
+    let r_jp = client
+        .get(format!("http://127.0.0.1:{gw_port}/"))
+        .header("Host", "block.geo.example.com")
+        .header("X-Forwarded-For", "2001:db8:abcd::42")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_jp.status(), 200);
+    assert_eq!(r_jp.text().await.unwrap(), "country=JP;decision=allow");
+
+    // 5. Untrusted peer spoofing CF-Connecting-IP (`traefik-geoblock` alias): header ignored -> 403!
+    let r_spoof = client
+        .get(format!("http://127.0.0.1:{gw_port}/"))
+        .header("Host", "edge.geo.example.com")
+        .header("CF-Connecting-IP", "203.0.113.5")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_spoof.status(), 403);
+
+    // 6. Remote `@http` specifying local `databaseFilePath` fails closed with 500!
+    let r_remote = client
+        .get(format!("http://127.0.0.1:{gw_port}/"))
+        .header("Host", "remote.geo.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_remote.status(), 500);
+
+    let _ = stop_tx.send(());
+    let _ = gw_srv.await;
+    up_srv.abort();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

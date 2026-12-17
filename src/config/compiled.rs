@@ -2155,6 +2155,7 @@ impl CompiledRedirectRegex {
 pub struct CompiledPangolinEndpoint {
     pub router_name: String,
     pub crowdsecs: Vec<Arc<crate::middleware::crowdsec::CompiledCrowdSec>>,
+    pub geoblocks: Vec<Arc<crate::middleware::geoblock::CompiledGeoBlock>>,
     pub badgers: Vec<Arc<crate::middleware::badger::CompiledBadger>>,
     pub pass_tls_client_cert: bool,
     pub require_client_cert: bool,

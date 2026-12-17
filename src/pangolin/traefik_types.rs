@@ -3,6 +3,7 @@
 
 use crate::middleware::badger::BadgerConfig;
 use crate::middleware::crowdsec::CrowdSecConfig;
+use crate::middleware::geoblock::GeoBlockConfig;
 use serde::Deserialize;
 use std::collections::HashMap;
 
@@ -192,10 +193,111 @@ pub struct TraefikPluginMiddleware {
     pub badger: Option<BadgerConfig>,
     #[serde(default)]
     pub crowdsec: Option<CrowdSecConfig>,
-    /// Capture any unrecognized plugin keys (e.g. `plugin.bouncer:`) so the translator can
-    /// warn operators and fail closed when referenced as an injected entrypoint middleware.
+    #[serde(default)]
+    pub geoblock: Option<GeoBlockConfig>,
+    /// Capture aliased or unrecognized plugin keys (e.g. `plugin.bouncer:`, `plugin.geoBlock:`)
+    /// so the translator can recognize known aliases / structural CrowdSec blocks while still
+    /// failing closed on genuinely unknown plugins.
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
+}
+
+impl TraefikPluginMiddleware {
+    #[inline]
+    fn is_crowdsec_key_alias(key: &str) -> bool {
+        let lower = key.trim().to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "crowdsec"
+                | "bouncer"
+                | "crowdsec-bouncer"
+                | "crowdsec-bouncer-traefik-plugin"
+                | "crowdsecbouncer"
+                | "crowdsec_bouncer"
+        )
+    }
+
+    #[inline]
+    fn looks_like_crowdsec_object(val: &serde_json::Value) -> bool {
+        let Some(obj) = val.as_object() else {
+            return false;
+        };
+        const MARKERS: &[&str] = &[
+            "crowdsecLapiHost",
+            "crowdsecLapiKey",
+            "crowdsecLapiKeyFile",
+            "crowdsecMode",
+            "crowdsecAppsecHost",
+            "crowdsecAppsecEnabled",
+        ];
+        MARKERS.iter().any(|k| obj.contains_key(*k))
+    }
+
+    #[inline]
+    fn is_geoblock_key_alias(key: &str) -> bool {
+        let lower = key.trim().to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "geoblock" | "geo-block" | "traefik-geoblock" | "geoblock-traefik-plugin"
+        )
+    }
+
+    /// Extract a `CrowdSecConfig` from `plugin.crowdsec`, a known CrowdSec alias (`bouncer`,
+    /// `crowdsec-bouncer`, `crowdsec-bouncer-traefik-plugin`, `crowdsecBouncer`), or a plugin
+    /// block structurally containing CrowdSec config keys.
+    pub fn extract_crowdsec(&self) -> Option<Result<CrowdSecConfig, String>> {
+        if let Some(ref cfg) = self.crowdsec {
+            return Some(Ok(cfg.clone()));
+        }
+        let mut keys: Vec<&String> = self.extra.keys().collect();
+        keys.sort();
+        for key in keys {
+            let val = &self.extra[key];
+            if Self::is_crowdsec_key_alias(key) || Self::looks_like_crowdsec_object(val) {
+                return Some(
+                    serde_json::from_value::<CrowdSecConfig>(val.clone())
+                        .map_err(|e| format!("invalid CrowdSec plugin config under '{key}': {e}")),
+                );
+            }
+        }
+        None
+    }
+
+    /// Extract a `GeoBlockConfig` from `plugin.geoblock` or a known GeoBlock alias (`geoBlock`,
+    /// `traefik-geoblock`, `geo-block`, `geoblock-traefik-plugin`).
+    pub fn extract_geoblock(&self) -> Option<Result<GeoBlockConfig, String>> {
+        if let Some(ref cfg) = self.geoblock {
+            return Some(Ok(cfg.clone()));
+        }
+        let mut keys: Vec<&String> = self.extra.keys().collect();
+        keys.sort();
+        for key in keys {
+            if Self::is_geoblock_key_alias(key) {
+                let val = &self.extra[key];
+                return Some(
+                    serde_json::from_value::<GeoBlockConfig>(val.clone())
+                        .map_err(|e| format!("invalid GeoBlock plugin config under '{key}': {e}")),
+                );
+            }
+        }
+        None
+    }
+
+    /// Return any keys in `plugin.extra` that are NOT recognized as CrowdSec or GeoBlock plugins.
+    pub fn unknown_plugin_keys(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = self
+            .extra
+            .iter()
+            .filter(|(k, v)| {
+                !Self::is_crowdsec_key_alias(k)
+                    && !Self::looks_like_crowdsec_object(v)
+                    && !Self::is_geoblock_key_alias(k)
+            })
+            .map(|(k, _)| k.as_str())
+            .collect();
+        out.sort_unstable();
+        out
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

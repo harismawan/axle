@@ -2993,6 +2993,7 @@ async fn dispatch_request<'a>(
                     incoming_body,
                     peer_ip,
                     host_str,
+                    is_tls,
                     &state.client,
                     endpoint.max_body_bytes,
                     cs_deadline,
@@ -3006,6 +3007,60 @@ async fn dispatch_request<'a>(
                         endpoint.apply_response_headers(resp.headers_mut());
                         return (resp, matched_ep);
                     }
+                }
+            }
+        }
+
+        // Native GeoBlock middleware(s) run alongside CrowdSec, before mTLS/Badger/upstream.
+        // Always strip client-supplied `X-IPCountry` and `X-Geoblock-Decision` headers to prevent spoofing.
+        if !pg.geoblocks.is_empty() {
+            use crate::middleware::geoblock::{
+                GeoBlockOutcome, HEADER_GEOBLOCK_DECISION, HEADER_IP_COUNTRY,
+            };
+            let has_spoofed_geo_hdr = parts.headers.contains_key(&HEADER_IP_COUNTRY)
+                || parts.headers.contains_key(&HEADER_GEOBLOCK_DECISION);
+            let mut geo_country_hv: Option<HeaderValue> = None;
+            let mut geo_decision_hv: Option<HeaderValue> = None;
+            for gb in &pg.geoblocks {
+                match gb.evaluate(peer_ip, &parts.headers, &state.config.trusted_proxies) {
+                    GeoBlockOutcome::Allow {
+                        country_header,
+                        decision_header,
+                    } => {
+                        if let Some(c) = country_header {
+                            geo_country_hv = Some(c);
+                        }
+                        if let Some(d) = decision_header {
+                            geo_decision_hv = Some(d);
+                        }
+                    }
+                    GeoBlockOutcome::Block(mut resp) => {
+                        endpoint.apply_response_headers(resp.headers_mut());
+                        return (resp, matched_ep);
+                    }
+                }
+            }
+            if has_spoofed_geo_hdr || geo_country_hv.is_some() || geo_decision_hv.is_some() {
+                let ov = pangolin_ov.get_or_insert_with(|| {
+                    Box::new(PangolinOverrides {
+                        headers: None,
+                        query: None,
+                        path: None,
+                        resp_headers: Vec::new(),
+                    })
+                });
+                let hdrs = ov.headers.get_or_insert_with(|| parts.headers.clone());
+                hdrs.remove(&HEADER_IP_COUNTRY);
+                hdrs.remove(&HEADER_GEOBLOCK_DECISION);
+                if let Some(c) = geo_country_hv {
+                    let _ = hdrs.try_insert(HEADER_IP_COUNTRY, c.clone());
+                    propagated_headers.retain(|(k, _)| k != &HEADER_IP_COUNTRY);
+                    propagated_headers.push((HEADER_IP_COUNTRY, c));
+                }
+                if let Some(d) = geo_decision_hv {
+                    let _ = hdrs.try_insert(HEADER_GEOBLOCK_DECISION, d.clone());
+                    propagated_headers.retain(|(k, _)| k != &HEADER_GEOBLOCK_DECISION);
+                    propagated_headers.push((HEADER_GEOBLOCK_DECISION, d));
                 }
             }
         }
@@ -3035,23 +3090,21 @@ async fn dispatch_request<'a>(
             None
         };
         if has_client_tls_hdr || verified_cert_info.is_some() {
-            let mut hdrs = parts.headers.clone();
+            let ov = pangolin_ov.get_or_insert_with(|| {
+                Box::new(PangolinOverrides {
+                    headers: None,
+                    query: None,
+                    path: None,
+                    resp_headers: Vec::new(),
+                })
+            });
+            let hdrs = ov.headers.get_or_insert_with(|| parts.headers.clone());
             hdrs.remove(&XF_TLS_CERT);
             hdrs.remove(&XF_TLS_CERT_INFO);
             if let Some(info_hv) = verified_cert_info {
                 let _ = hdrs.try_insert(XF_TLS_CERT_INFO, info_hv.clone());
                 propagated_headers.push((XF_TLS_CERT_INFO, info_hv.clone()));
             }
-            pangolin_ov
-                .get_or_insert_with(|| {
-                    Box::new(PangolinOverrides {
-                        headers: None,
-                        query: None,
-                        path: None,
-                        resp_headers: Vec::new(),
-                    })
-                })
-                .headers = Some(hdrs);
         }
 
         for (badger_idx, badger) in pg.badgers.iter().enumerate() {

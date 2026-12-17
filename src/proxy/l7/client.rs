@@ -510,6 +510,43 @@ pub fn build_custom_upstream_client_with_mode(
     Ok(builder.build(https))
 }
 
+/// Build an `UpstreamClient` with optional inline PEM CA bundle and/or `insecure_skip_verify`.
+/// Used by middleware HTTP clients (e.g. CrowdSec LAPI / AppSec custom TLS).
+pub fn build_upstream_client_with_tls(
+    cfg: &ServerConfig,
+    ca_pem: Option<&[u8]>,
+    insecure_skip_verify: bool,
+) -> Result<UpstreamClient, ConfigError> {
+    crate::tls::ensure_crypto_provider();
+
+    let wants_auth = if insecure_skip_verify {
+        warn!("middleware HTTPS client has insecure_skip_verify enabled; server certificate verification is disabled");
+        rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
+    } else if let Some(pem_bytes) = ca_pem {
+        let roots =
+            crate::tls::load_root_cert_store_from_bytes(pem_bytes, "<inline>", "middleware TLS CA")
+                .map_err(|e| ConfigError::Compile(e.to_string()))?;
+        rustls::ClientConfig::builder().with_root_certificates(roots)
+    } else {
+        rustls::ClientConfig::builder().with_webpki_roots()
+    };
+
+    let client_tls_cfg = wants_auth.with_no_client_auth();
+
+    let mut http = HttpConnector::new();
+    let mut builder = Client::builder(TokioExecutor::new());
+    apply_upstream_client_options(cfg, &mut http, &mut builder, false);
+
+    let connector_builder = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_tls_config(client_tls_cfg)
+        .https_or_http();
+    let https = finish_https_connector(connector_builder, http, UpstreamProtocolMode::Auto);
+
+    Ok(builder.build(https))
+}
+
 /// Hop-by-hop headers defined by RFC 7230 that must not be forwarded by a proxy.
 #[inline]
 pub fn is_hop_by_hop_header(name: &str) -> bool {

@@ -9,8 +9,8 @@ use crate::acme::manager::{AcmeManager, AcmeManagerConfig};
 use crate::config::ServerConfig;
 use crate::pangolin::traefik_types::TraefikDynamicConfig;
 use crate::pangolin::translator::{
-    synthesize_dashboard_config, translate_pangolin_configs, translate_pangolin_configs_with_cache,
-    TranslatorOptions,
+    synthesize_dashboard_config, translate_pangolin_configs,
+    translate_pangolin_configs_with_caches, TranslatorOptions,
 };
 use crate::proxy::l4::L4Manager;
 use crate::proxy::l7::aggregate::read_limited_body;
@@ -243,7 +243,8 @@ pub fn spawn_pangolin_reconciler(
     l4_manager.reconcile(&initial_translated.l4_state);
     let initial_l4_state = initial_translated.l4_state;
     let initial_crowdsecs = initial_translated.compiled_crowdsecs;
-    let initial_key_files = collect_crowdsec_key_files(&initial_file_cfg, &empty_http_cfg);
+    let initial_geoblocks = initial_translated.compiled_geoblocks;
+    let initial_watched_files = collect_watched_plugin_files(&initial_file_cfg, &empty_http_cfg);
 
     let mut initial_state = GatewayState::from_pangolin(
         &initial_translated.gateway_config,
@@ -289,7 +290,8 @@ pub fn spawn_pangolin_reconciler(
         let mut last_hash: Option<[u8; 32]> = None;
         let mut last_l4_state = initial_l4_state;
         let mut last_crowdsecs = initial_crowdsecs;
-        let mut last_key_files = initial_key_files;
+        let mut last_geoblocks = initial_geoblocks;
+        let mut last_watched_files = initial_watched_files;
         let mut interval = tokio::time::interval(cfg.poll_interval.max(Duration::from_millis(200)));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -362,20 +364,29 @@ pub fn spawn_pangolin_reconciler(
                 None => None,
             };
 
-            // Hash any local `@file`-referenced `crowdsecLapiKeyFile` contents into the config
-            // digest using bounded regular-file reads so key rotations trigger reconciliation
-            // without risking `/dev/zero` hangs or OOM.
-            let key_file_digests: Vec<Option<Vec<u8>>> = if last_key_files.is_empty() {
+            // Hash any local `@file`-referenced CrowdSec files (API key, ban/captcha HTML, LAPI CA)
+            // using bounded regular-file reads and GeoBlock `.mmdb` file stamps into the config
+            // digest so rotations trigger reconciliation without risking `/dev/zero` hangs or OOM.
+            let watched_file_digests: Vec<Option<Vec<u8>>> = if last_watched_files.is_empty() {
                 Vec::new()
             } else {
-                let paths = last_key_files.clone();
+                let entries = last_watched_files.clone();
                 tokio::task::spawn_blocking(move || {
-                    paths
+                    entries
                         .into_iter()
-                        .map(|p| {
-                            crate::middleware::crowdsec::read_bounded_key_file(&p)
+                        .map(|entry| match entry {
+                            WatchedPluginFile::BoundedContent(p, max_bytes) => {
+                                crate::middleware::crowdsec::read_bounded_regular_file(
+                                    &p,
+                                    "crowdsec watched file",
+                                    max_bytes,
+                                )
                                 .ok()
-                                .map(String::into_bytes)
+                            }
+                            WatchedPluginFile::MetadataStamp(p) => {
+                                crate::middleware::geoblock::current_file_stamp(&p)
+                                    .map(|st| format!("{st:?}").into_bytes())
+                            }
                         })
                         .collect::<Vec<_>>()
                 })
@@ -389,9 +400,9 @@ pub fn spawn_pangolin_reconciler(
             }
             hasher.update(b"\x00");
             hasher.update(&polled_bytes);
-            for kf in &key_file_digests {
+            for wf in &watched_file_digests {
                 hasher.update(b"\x00");
-                if let Some(bytes) = kf {
+                if let Some(bytes) = wf {
                     hasher.update(bytes);
                 }
             }
@@ -427,15 +438,17 @@ pub fn spawn_pangolin_reconciler(
                     continue;
                 }
             };
-            let next_key_files = collect_crowdsec_key_files(&file_cfg, &http_cfg);
+            let next_watched_files = collect_watched_plugin_files(&file_cfg, &http_cfg);
             let prev_cs_clone = last_crowdsecs.clone();
+            let prev_gb_clone = last_geoblocks.clone();
             let opts_clone = translator_opts.clone();
             let translated = match tokio::task::spawn_blocking(move || {
-                translate_pangolin_configs_with_cache(
+                translate_pangolin_configs_with_caches(
                     &file_cfg,
                     &http_cfg,
                     &opts_clone,
                     Some(&prev_cs_clone),
+                    Some(&prev_gb_clone),
                 )
             })
             .await
@@ -485,7 +498,8 @@ pub fn spawn_pangolin_reconciler(
                     worker_l4.reconcile(&translated.l4_state);
                     last_l4_state = translated.l4_state;
                     last_crowdsecs = translated.compiled_crowdsecs;
-                    last_key_files = next_key_files;
+                    last_geoblocks = translated.compiled_geoblocks;
+                    last_watched_files = next_watched_files;
                     worker_state.store(Arc::new(next_state));
                     metrics_ref.set_ready(true);
                     last_hash = Some(digest);
@@ -603,19 +617,58 @@ async fn fetch_pangolin_config(
     Ok(body.to_vec())
 }
 
-fn collect_crowdsec_key_files(
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum WatchedPluginFile {
+    BoundedContent(PathBuf, u64),
+    MetadataStamp(PathBuf),
+}
+
+fn collect_watched_plugin_files(
     file_cfg: &TraefikDynamicConfig,
     _http_cfg: &TraefikDynamicConfig,
-) -> Vec<PathBuf> {
-    // Only watch `crowdsecLapiKeyFile` paths from trusted local `@file` config — never from
-    // remotely polled `@http` config (prevents remote arbitrary local file reads).
+) -> Vec<WatchedPluginFile> {
+    // Only watch local file paths from trusted `@file` config — never from remotely polled
+    // `@http` config (prevents remote arbitrary local file reads).
     let mut set = std::collections::BTreeSet::new();
     if let Some(http) = &file_cfg.http {
         for mw in http.middlewares.values() {
-            if let Some(cs) = mw.plugin.as_ref().and_then(|p| p.crowdsec.as_ref()) {
-                let p = cs.crowdsec_lapi_key_file.trim();
-                if !p.is_empty() {
-                    set.insert(PathBuf::from(p));
+            let Some(plugin) = mw.plugin.as_ref() else {
+                continue;
+            };
+            if let Some(Ok(cs)) = plugin.extract_crowdsec() {
+                let key_p = cs.crowdsec_lapi_key_file.trim();
+                if !key_p.is_empty() {
+                    set.insert(WatchedPluginFile::BoundedContent(
+                        PathBuf::from(key_p),
+                        crate::middleware::crowdsec::MAX_KEY_FILE_BYTES,
+                    ));
+                }
+                let ban_p = cs.ban_html_file_path.trim();
+                if !ban_p.is_empty() {
+                    set.insert(WatchedPluginFile::BoundedContent(
+                        PathBuf::from(ban_p),
+                        crate::middleware::crowdsec::MAX_TEMPLATE_FILE_BYTES,
+                    ));
+                }
+                let cap_p = cs.captcha_html_file_path.trim();
+                if !cap_p.is_empty() {
+                    set.insert(WatchedPluginFile::BoundedContent(
+                        PathBuf::from(cap_p),
+                        crate::middleware::crowdsec::MAX_TEMPLATE_FILE_BYTES,
+                    ));
+                }
+                let ca_p = cs.crowdsec_lapi_tls_certificate_authority_file.trim();
+                if !ca_p.is_empty() {
+                    set.insert(WatchedPluginFile::BoundedContent(
+                        PathBuf::from(ca_p),
+                        crate::middleware::crowdsec::MAX_CA_FILE_BYTES,
+                    ));
+                }
+            }
+            if let Some(Ok(gb)) = plugin.extract_geoblock() {
+                let db_p = gb.database_file_path.trim();
+                if !db_p.is_empty() {
+                    set.insert(WatchedPluginFile::MetadataStamp(PathBuf::from(db_p)));
                 }
             }
         }
