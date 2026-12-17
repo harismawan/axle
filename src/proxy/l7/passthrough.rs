@@ -1,4 +1,4 @@
-use crate::config::compiled::CompiledEndpoint;
+use crate::config::compiled::{CompiledBackend, CompiledEndpoint};
 use crate::metrics::Metrics;
 use crate::middleware::circuit_breaker::CircuitPermit;
 use crate::proxy::l7::aggregate::{read_limited_body, BackendCallError};
@@ -416,6 +416,66 @@ pub async fn execute_passthrough(
             message: "no upstream backends configured".into(),
         });
     };
+    execute_passthrough_backend(
+        client,
+        fast_pool,
+        metrics,
+        metrics_enabled,
+        endpoint,
+        backend,
+        true,
+        req_method,
+        req_path,
+        req_headers,
+        req_authority,
+        forwarding_headers,
+        propagated_headers,
+        params,
+        filtered_query,
+        req_body,
+        client_upgrade,
+        ws_mode,
+        ws_tracker,
+        buffer_for_cache,
+        preserve_content_length,
+        max_body_bytes,
+        endpoint_deadline,
+        tracing_enabled,
+    )
+    .await
+}
+
+/// Same as `execute_passthrough`, targeting a specific `CompiledBackend` (used by both primary
+/// passthrough and Traefik `failover` fallback execution).
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_passthrough_backend(
+    client: &UpstreamClient,
+    fast_pool: Option<&FastPoolHandle>,
+    metrics: &Metrics,
+    metrics_enabled: bool,
+    endpoint: &CompiledEndpoint,
+    backend: &CompiledBackend,
+    apply_sticky: bool,
+    req_method: &Method,
+    req_path: &str,
+    req_headers: &HeaderMap,
+    req_authority: Option<&http::uri::Authority>,
+    forwarding_headers: &[(HeaderName, HeaderValue)],
+    propagated_headers: &[(HeaderName, HeaderValue)],
+    params: &[(&str, &str)],
+    filtered_query: Option<&str>,
+    req_body: PassthroughReqBody,
+    client_upgrade: Option<OnUpgrade>,
+    ws_mode: WsUpgradeMode,
+    ws_tracker: Option<&WsTunnelTracker>,
+    buffer_for_cache: bool,
+    preserve_content_length: bool,
+    max_body_bytes: usize,
+    endpoint_deadline: tokio::time::Instant,
+    tracing_enabled: bool,
+) -> Result<PassthroughResponse, BackendCallError> {
+    #[cfg(not(feature = "pangolin"))]
+    let _ = apply_sticky;
     let mut cb_permit = upstream::acquire_backend_permit(backend, metrics, endpoint_deadline)?;
 
     let is_ws = client_upgrade.is_some()
@@ -466,11 +526,15 @@ pub async fn execute_passthrough(
     };
 
     #[cfg(feature = "pangolin")]
-    let sticky_cookie = endpoint
-        .pangolin
-        .as_ref()
-        .and_then(|p| p.sticky_cookie.as_ref())
-        .filter(|_| backend.hosts.len() > 1);
+    let sticky_cookie = if apply_sticky {
+        endpoint
+            .pangolin
+            .as_ref()
+            .and_then(|p| p.sticky_cookie.as_ref())
+            .filter(|_| backend.hosts.len() > 1)
+    } else {
+        None
+    };
 
     #[cfg(feature = "pangolin")]
     let sticky_matched_idx: Option<usize> = sticky_cookie.and_then(|sc| {

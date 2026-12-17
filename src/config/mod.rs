@@ -1421,6 +1421,9 @@ pub struct MirrorConfig {
     /// Percentage of requests to mirror in `0.0..=100.0` (default: 100.0)
     #[serde(default = "default_mirror_percentage")]
     pub percentage: f64,
+    /// Optional per-mirror maximum buffered request body size in bytes (always capped at 1 MiB)
+    #[serde(default)]
+    pub max_body_size: Option<usize>,
 }
 
 fn default_mirror_percentage() -> f64 {
@@ -1577,9 +1580,15 @@ pub struct EndpointConfig {
     /// Optional async fire-and-forget traffic mirror target (Gateway API `RequestMirror` filter)
     #[serde(default)]
     pub mirror: Option<MirrorConfig>,
+    /// Optional additional traffic mirror targets (used by Traefik `mirroring` services with multiple mirrors)
+    #[serde(skip)]
+    pub extra_mirrors: Vec<MirrorConfig>,
     /// Upstream backend definitions (executed concurrently on fan-out; omitted when `redirect` or `static_status` is configured)
     #[serde(default)]
     pub backends: Vec<BackendConfig>,
+    /// Optional ordered failover fallback backends (used by Traefik `failover` services when primary has no healthy targets or fails)
+    #[serde(skip)]
+    pub fallback_backends: Vec<BackendConfig>,
 }
 
 fn default_method() -> String {
@@ -1620,7 +1629,9 @@ impl Default for EndpointConfig {
             static_status: None,
             static_files: None,
             mirror: None,
+            extra_mirrors: Vec::new(),
             backends: Vec::new(),
+            fallback_backends: Vec::new(),
         }
     }
 }
@@ -1744,6 +1755,12 @@ pub struct BackendTlsConfig {
     /// Path to a PEM CA certificate bundle trusted when verifying upstream TLS certificates
     #[serde(default)]
     pub ca_file: Option<String>,
+    /// Additional paths to PEM CA certificate bundles trusted when verifying upstream TLS certificates
+    #[serde(default)]
+    pub ca_files: Vec<String>,
+    /// Inline PEM-encoded CA certificate bundles trusted when verifying upstream TLS certificates
+    #[serde(default)]
+    pub ca_pems: Vec<String>,
     /// Path to a PEM client certificate chain for upstream mTLS
     #[serde(default)]
     pub client_cert_file: Option<String>,
@@ -1778,6 +1795,43 @@ pub struct HealthCheckConfig {
     /// Expected HTTP status code for a healthy probe (default: 200)
     #[serde(default = "default_hc_expected_status")]
     pub expected_status: u16,
+    /// Optional scheme override for probe requests ("http" or "https")
+    #[serde(default)]
+    pub scheme: Option<String>,
+    /// Optional TCP port override for probe requests
+    #[serde(default)]
+    pub port: Option<u16>,
+    /// Optional Host header override for probe requests
+    #[serde(default)]
+    pub hostname: Option<String>,
+    /// Optional extra HTTP headers sent on probe requests
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    /// When `true`, accept any 2xx or 3xx (`200..400`) response as healthy instead of exact `expected_status`
+    #[serde(default)]
+    pub accept_2xx_3xx: bool,
+    /// Follow same-origin HTTP 3xx redirects during active health checks (up to 5 hops)
+    #[serde(default)]
+    pub follow_redirects: bool,
+}
+
+impl Default for HealthCheckConfig {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            interval: default_hc_interval(),
+            timeout: default_hc_timeout(),
+            healthy_threshold: default_hc_healthy_threshold(),
+            unhealthy_threshold: default_hc_unhealthy_threshold(),
+            expected_status: default_hc_expected_status(),
+            scheme: None,
+            port: None,
+            hostname: None,
+            headers: HashMap::new(),
+            accept_2xx_3xx: false,
+            follow_redirects: false,
+        }
+    }
 }
 
 fn default_hc_interval() -> Duration {
@@ -1992,6 +2046,24 @@ pub struct BackendConfig {
     /// Use prior-knowledge HTTP/2 (h2c for http:// upstreams, HTTP/2-only for https://)
     #[serde(default)]
     pub http2_only: bool,
+    /// Force HTTP/1.1 ALPN only (disables HTTP/2 negotiation; mutually exclusive with `http2_only`)
+    #[serde(default)]
+    pub http1_only: bool,
+    /// Optional per-backend TCP connect timeout override
+    #[serde(default, with = "duration_serde")]
+    pub connect_timeout: Option<Duration>,
+    /// Optional per-backend max idle connections per host override
+    #[serde(default)]
+    pub pool_max_idle_per_host: Option<usize>,
+    /// Optional per-backend idle connection pool timeout override
+    #[serde(default, with = "duration_serde")]
+    pub pool_idle_timeout: Option<Duration>,
+    /// Optional per-backend HTTP/2 keep-alive ping interval override
+    #[serde(default, with = "duration_serde")]
+    pub http2_keep_alive_interval: Option<Duration>,
+    /// Optional per-backend HTTP/2 keep-alive ping timeout override
+    #[serde(default, with = "duration_serde")]
+    pub http2_keep_alive_timeout: Option<Duration>,
     /// Optional per-backend upstream TLS / mTLS configuration
     #[serde(default)]
     pub tls: Option<BackendTlsConfig>,
@@ -2041,6 +2113,12 @@ impl Default for BackendConfig {
             retry_budget: None,
             circuit_breaker: None,
             http2_only: false,
+            http1_only: false,
+            connect_timeout: None,
+            pool_max_idle_per_host: None,
+            pool_idle_timeout: None,
+            http2_keep_alive_interval: None,
+            http2_keep_alive_timeout: None,
             tls: None,
             host_header: None,
             preserve_host: false,

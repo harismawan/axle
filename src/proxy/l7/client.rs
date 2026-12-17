@@ -13,7 +13,6 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use smallvec::SmallVec;
 use std::fmt;
-use std::fs::File;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
@@ -427,6 +426,8 @@ pub fn build_custom_upstream_client_with_mode(
 ) -> Result<UpstreamClient, ConfigError> {
     crate::tls::ensure_crypto_provider();
 
+    let has_custom_cas =
+        tls.ca_file.is_some() || !tls.ca_files.is_empty() || !tls.ca_pems.is_empty();
     let wants_auth = if tls.insecure_skip_verify {
         warn!(
             server_name = ?tls.server_name,
@@ -435,9 +436,14 @@ pub fn build_custom_upstream_client_with_mode(
         rustls::ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
-    } else if let Some(ca_path) = &tls.ca_file {
-        let roots = crate::tls::load_root_cert_store(ca_path, "backend tls.ca_file")
-            .map_err(|e| ConfigError::Compile(e.to_string()))?;
+    } else if has_custom_cas {
+        let roots = crate::tls::load_root_cert_store_from_sources(
+            tls.ca_file.as_deref(),
+            &tls.ca_files,
+            &tls.ca_pems,
+            "backend tls root CAs",
+        )
+        .map_err(|e| ConfigError::Compile(e.to_string()))?;
         rustls::ClientConfig::builder().with_root_certificates(roots)
     } else {
         rustls::ClientConfig::builder().with_webpki_roots()
@@ -445,12 +451,13 @@ pub fn build_custom_upstream_client_with_mode(
 
     let client_tls_cfg = match (&tls.client_cert_file, &tls.client_key_file) {
         (Some(cert_path), Some(key_path)) => {
-            let cf = File::open(cert_path).map_err(|e| {
-                ConfigError::Compile(format!(
-                    "failed to open backend tls.client_cert_file '{cert_path}': {e}"
-                ))
-            })?;
-            let certs: Vec<_> = CertificateDer::pem_reader_iter(cf)
+            let cert_bytes = crate::tls::read_bounded_tls_file(
+                cert_path,
+                "backend tls.client_cert_file",
+                crate::tls::MAX_TLS_FILE_BYTES,
+            )
+            .map_err(|e| ConfigError::Compile(e.to_string()))?;
+            let certs: Vec<_> = CertificateDer::pem_slice_iter(&cert_bytes)
                 .collect::<Result<_, _>>()
                 .map_err(|e| {
                     ConfigError::Compile(format!(
@@ -463,12 +470,13 @@ pub fn build_custom_upstream_client_with_mode(
                 )));
             }
 
-            let kf = File::open(key_path).map_err(|e| {
-                ConfigError::Compile(format!(
-                    "failed to open backend tls.client_key_file '{key_path}': {e}"
-                ))
-            })?;
-            let key = PrivateKeyDer::from_pem_reader(kf).map_err(|e| match e {
+            let key_bytes = crate::tls::read_bounded_tls_file(
+                key_path,
+                "backend tls.client_key_file",
+                crate::tls::MAX_TLS_FILE_BYTES,
+            )
+            .map_err(|e| ConfigError::Compile(e.to_string()))?;
+            let key = PrivateKeyDer::from_pem_slice(&key_bytes).map_err(|e| match e {
                 pem::Error::NoItemsFound => ConfigError::Compile(format!(
                     "no private key found in backend tls.client_key_file '{key_path}'"
                 )),

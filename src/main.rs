@@ -55,6 +55,9 @@ Options:
   --http3                               Enable HTTP/3 (QUIC) on --listen UDP port and advertise Alt-Svc
   --http3-advertised-port <PORT>        Override UDP port advertised in Alt-Svc header
   --admin-listen <IP:PORT>              Optional dedicated listener for /__health, /__ready, /__metrics
+  --proxy-protocol                      Enable HAProxy PROXY protocol v1/v2 on public listeners
+  --trusted-proxies <CIDR,...>          Comma-separated trusted proxy IPs/CIDRs
+  --proxy-protocol-trusted-proxies <..> Separate L4 PROXY protocol trusted IPs/CIDRs
   --http-entrypoint <NAME>              Traefik HTTP entryPoint name [default: web]
   --https-entrypoint <NAME>             Traefik HTTPS entryPoint name [default: websecure]
   --web-middlewares <NAME,...>          Middlewares prepended to every HTTP entryPoint router
@@ -153,6 +156,9 @@ struct PangolinCliArgs {
     http3: bool,
     http3_advertised_port: Option<u16>,
     admin_listen: Option<String>,
+    proxy_protocol: bool,
+    trusted_proxies: Vec<String>,
+    proxy_protocol_trusted_proxies: Vec<String>,
     http_entrypoint: String,
     https_entrypoint: String,
     web_middlewares: Vec<String>,
@@ -208,6 +214,12 @@ impl std::fmt::Debug for PangolinCliArgs {
             .field("no_tls", &self.no_tls)
             .field("http3", &self.http3)
             .field("admin_listen", &self.admin_listen)
+            .field("proxy_protocol", &self.proxy_protocol)
+            .field("trusted_proxies", &self.trusted_proxies)
+            .field(
+                "proxy_protocol_trusted_proxies",
+                &self.proxy_protocol_trusted_proxies,
+            )
             .field(
                 "acme_cf_api_token",
                 &self.acme_cf_api_token.as_ref().map(|_| "[REDACTED]"),
@@ -699,6 +711,9 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
     let mut http3 = false;
     let mut http3_advertised_port = None;
     let mut admin_listen = None;
+    let mut proxy_protocol = false;
+    let mut trusted_proxies = Vec::new();
+    let mut proxy_protocol_trusted_proxies = Vec::new();
     let mut http_entrypoint = "web".to_string();
     let mut https_entrypoint = "websecure".to_string();
     let mut web_middlewares = Vec::new();
@@ -776,6 +791,10 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
             allow_encoded_slash = true;
             continue;
         }
+        if arg == "--proxy-protocol" {
+            proxy_protocol = true;
+            continue;
+        }
 
         let s = arg.to_string_lossy();
         let (flag, inline_val) = match s.split_once('=') {
@@ -831,6 +850,22 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
                 };
             }
             "--admin-listen" => admin_listen = Some(next_val("--admin-listen")?),
+            "--trusted-proxies" => {
+                let v = next_val("--trusted-proxies")?;
+                trusted_proxies.extend(
+                    v.split(',')
+                        .map(|x| x.trim().to_string())
+                        .filter(|x| !x.is_empty()),
+                );
+            }
+            "--proxy-protocol-trusted-proxies" => {
+                let v = next_val("--proxy-protocol-trusted-proxies")?;
+                proxy_protocol_trusted_proxies.extend(
+                    v.split(',')
+                        .map(|x| x.trim().to_string())
+                        .filter(|x| !x.is_empty()),
+                );
+            }
             "--http-entrypoint" => http_entrypoint = next_val("--http-entrypoint")?,
             "--https-entrypoint" => https_entrypoint = next_val("--https-entrypoint")?,
             "--web-middlewares" => {
@@ -949,6 +984,21 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
         eprintln!("error: --static-cert and --static-key must be provided together");
         return Err(2);
     }
+    if proxy_protocol && trusted_proxies.is_empty() && proxy_protocol_trusted_proxies.is_empty() {
+        eprintln!(
+            "error: --proxy-protocol requires --trusted-proxies or --proxy-protocol-trusted-proxies"
+        );
+        return Err(2);
+    }
+    for cidr in trusted_proxies
+        .iter()
+        .chain(proxy_protocol_trusted_proxies.iter())
+    {
+        if cidr.parse::<ipnet::IpNet>().is_err() && cidr.parse::<std::net::IpAddr>().is_err() {
+            eprintln!("error: invalid proxy CIDR/IP '{cidr}'");
+            return Err(2);
+        }
+    }
     for cidr in &trust_ips {
         let valid =
             cidr.parse::<ipnet::IpNet>().is_ok() || cidr.parse::<std::net::IpAddr>().is_ok();
@@ -986,6 +1036,9 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
         http3,
         http3_advertised_port,
         admin_listen,
+        proxy_protocol,
+        trusted_proxies,
+        proxy_protocol_trusted_proxies,
         http_entrypoint,
         https_entrypoint,
         web_middlewares,
@@ -1401,6 +1454,9 @@ async fn main() -> ExitCode {
                 write_timeout: cli.write_timeout,
                 http3: cli.http3 && !cli.no_tls,
                 http3_advertised_port: cli.http3_advertised_port,
+                proxy_protocol: cli.proxy_protocol,
+                trusted_proxies: cli.trusted_proxies,
+                proxy_protocol_trusted_proxies: cli.proxy_protocol_trusted_proxies,
                 ..Default::default()
             };
 
@@ -1450,6 +1506,7 @@ async fn main() -> ExitCode {
                 http_listen = ?ctrl_cfg.server.http_listen,
                 tls = ctrl_cfg.tls_enabled,
                 acme = ctrl_cfg.acme.enabled,
+                proxy_protocol = ctrl_cfg.server.proxy_protocol,
                 raw_resources = ctrl_cfg.allow_raw_resources,
                 "starting Axle Pangolin DMZ edge proxy"
             );
@@ -1662,6 +1719,9 @@ mod tests {
             "--http-listen=127.0.0.1:8080",
             "--admin-listen=127.0.0.1:9090",
             "--trust-ips=10.0.0.0/8,192.168.1.1",
+            "--proxy-protocol",
+            "--trusted-proxies=10.10.0.0/16",
+            "--proxy-protocol-trusted-proxies=127.0.0.1,172.16.0.0/12",
             "--log-format=pretty",
         ]))
         .expect("valid pangolin CLI flags");
@@ -1671,10 +1731,30 @@ mod tests {
                 assert_eq!(p.http_listen.as_deref(), Some("127.0.0.1:8080"));
                 assert_eq!(p.admin_listen.as_deref(), Some("127.0.0.1:9090"));
                 assert_eq!(p.trust_ips, vec!["10.0.0.0/8", "192.168.1.1"]);
+                assert!(p.proxy_protocol);
+                assert_eq!(p.trusted_proxies, vec!["10.10.0.0/16"]);
+                assert_eq!(
+                    p.proxy_protocol_trusted_proxies,
+                    vec!["127.0.0.1", "172.16.0.0/12"]
+                );
                 assert_eq!(p.log_format, "pretty");
             }
             other => panic!("expected Pangolin, got {other:?}"),
         }
+
+        // --proxy-protocol works with only --trusted-proxies OR only --proxy-protocol-trusted-proxies
+        assert!(parse_cli_from(os(&[
+            "pangolin",
+            "--proxy-protocol",
+            "--trusted-proxies=10.0.0.0/8",
+        ]))
+        .is_ok());
+        assert!(parse_cli_from(os(&[
+            "pangolin",
+            "--proxy-protocol",
+            "--proxy-protocol-trusted-proxies=10.0.0.1",
+        ]))
+        .is_ok());
 
         for bad in [
             &["pangolin", "--listen=not-an-addr"][..],
@@ -1691,6 +1771,13 @@ mod tests {
             &["pangolin", "--static-cert=/tmp/a.crt"][..],
             &["pangolin", "--static-key=/tmp/a.key"][..],
             &["pangolin", "--trust-ips=bad-cidr"][..],
+            &["pangolin", "--proxy-protocol"][..],
+            &["pangolin", "--trusted-proxies=not-a-cidr"][..],
+            &[
+                "pangolin",
+                "--proxy-protocol",
+                "--proxy-protocol-trusted-proxies=999.999.999.999",
+            ][..],
             &["pangolin", "--max-body-bytes=0"][..],
             &["pangolin", "--log-level=verbose"][..],
             &["pangolin", "--log-format=text"][..],

@@ -102,6 +102,61 @@ pub struct TraefikTlsDomain {
 pub struct TraefikHttpService {
     #[serde(default)]
     pub load_balancer: Option<TraefikHttpLoadBalancer>,
+    #[serde(default)]
+    pub weighted: Option<TraefikWeightedService>,
+    #[serde(default)]
+    pub mirroring: Option<TraefikMirroringService>,
+    #[serde(default)]
+    pub failover: Option<TraefikFailoverService>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikWeightedService {
+    #[serde(default)]
+    pub services: Vec<TraefikWeightedServiceEntry>,
+    #[serde(default)]
+    pub sticky: Option<TraefikHttpSticky>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikWeightedServiceEntry {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub weight: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikMirroringService {
+    #[serde(default)]
+    pub service: String,
+    #[serde(default)]
+    pub mirrors: Vec<TraefikMirrorEntry>,
+    #[serde(default)]
+    pub max_body_size: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikMirrorEntry {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub percent: u32,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikFailoverService {
+    #[serde(default)]
+    pub service: String,
+    #[serde(default)]
+    pub fallback: String,
+    #[serde(default)]
+    pub health_check: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -117,6 +172,42 @@ pub struct TraefikHttpLoadBalancer {
     pub servers_transport: Option<String>,
     #[serde(default)]
     pub sticky: Option<TraefikHttpSticky>,
+    #[serde(default)]
+    pub health_check: Option<TraefikHealthCheck>,
+    #[serde(default)]
+    pub response_forwarding: Option<TraefikResponseForwarding>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikHealthCheck {
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub scheme: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub hostname: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub interval: Option<String>,
+    #[serde(default)]
+    pub timeout: Option<String>,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    #[serde(default)]
+    pub status: Option<u16>,
+    #[serde(default)]
+    pub follow_redirects: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikResponseForwarding {
+    #[serde(default)]
+    pub flush_interval: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -126,6 +217,8 @@ pub struct TraefikHttpServer {
     pub url: String,
     #[serde(default)]
     pub weight: Option<u32>,
+    #[serde(default)]
+    pub preserve_path: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -144,6 +237,38 @@ pub struct TraefikStickyCookie {
     pub secure: Option<bool>,
     #[serde(default)]
     pub http_only: Option<bool>,
+    #[serde(default)]
+    pub same_site: Option<String>,
+    #[serde(default)]
+    pub max_age: Option<i64>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub domain: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikTransportCert {
+    #[serde(default)]
+    pub cert_file: String,
+    #[serde(default)]
+    pub key_file: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikForwardingTimeouts {
+    #[serde(default)]
+    pub dial_timeout: Option<String>,
+    #[serde(default)]
+    pub response_header_timeout: Option<String>,
+    #[serde(default)]
+    pub idle_conn_timeout: Option<String>,
+    #[serde(default)]
+    pub ping_timeout: Option<String>,
+    #[serde(default)]
+    pub read_idle_timeout: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -153,6 +278,16 @@ pub struct TraefikHttpServersTransport {
     pub server_name: Option<String>,
     #[serde(default)]
     pub insecure_skip_verify: Option<bool>,
+    #[serde(default, rename = "rootCAs", alias = "rootCas")]
+    pub root_cas: Vec<String>,
+    #[serde(default)]
+    pub certificates: Vec<TraefikTransportCert>,
+    #[serde(default, rename = "disableHTTP2", alias = "disableHttp2")]
+    pub disable_http2: Option<bool>,
+    #[serde(default)]
+    pub max_idle_conns_per_host: Option<usize>,
+    #[serde(default)]
+    pub forwarding_timeouts: Option<TraefikForwardingTimeouts>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
