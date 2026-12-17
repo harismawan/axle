@@ -1,5 +1,3 @@
-#![cfg(feature = "pangolin")]
-
 use arc_swap::ArcSwap;
 use axle::acme::manager::AcmeManagerConfig;
 use axle::config::ServerConfig;

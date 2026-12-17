@@ -1,13 +1,11 @@
-mod common;
-
+use crate::common::{build_insecure_tls_connector, spawn_mock_server, start_gateway, TestCa};
 use arc_swap::ArcSwap;
-use axle::config::{interpolate_env, GatewayConfig, TlsConfig};
+use axle::config::{interpolate_env_with, GatewayConfig, TlsConfig};
 use axle::proxy::l7::GatewayState;
 use axle::server::{build_tls_acceptor, reload_state_from_config, serve_with_listener};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use bytes::Bytes;
-use common::{build_insecure_tls_connector, spawn_mock_server, start_gateway, TestCa};
 use http::header::{HeaderValue, CONTENT_ENCODING, CONTENT_TYPE};
 use http::{Request, Response, StatusCode};
 use http_body_util::Full;
@@ -29,7 +27,7 @@ use tokio::sync::oneshot;
 async fn start_gateway_with_holder(
     yaml: &str,
 ) -> (String, Arc<ArcSwap<GatewayState>>, oneshot::Sender<()>) {
-    let (url, tx, holder) = common::start_gateway_with_holder(yaml).await;
+    let (url, tx, holder) = crate::common::start_gateway_with_holder(yaml).await;
     (url, holder, tx)
 }
 
@@ -536,9 +534,13 @@ endpoints:
 
 #[test]
 fn test_config_validation_and_env_interpolation() {
-    std::env::set_var("AXLE_TEST_HOST", "http://127.0.0.1:9999");
-    let rendered =
-        interpolate_env("host: ${AXLE_TEST_HOST} fallback: ${AXLE_MISSING:-default_val}");
+    let rendered = interpolate_env_with(
+        "host: ${AXLE_TEST_HOST} fallback: ${AXLE_MISSING:-default_val}",
+        |name| match name {
+            "AXLE_TEST_HOST" => Some("http://127.0.0.1:9999".to_string()),
+            _ => None,
+        },
+    );
     assert_eq!(
         rendered,
         "host: http://127.0.0.1:9999 fallback: default_val"
