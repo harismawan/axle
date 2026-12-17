@@ -1047,6 +1047,31 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
         eprintln!("error: --static-cert and --static-key must be provided together");
         return Err(2);
     }
+    if !no_tls && !acme_disable && http_listen.is_none() {
+        if acme_challenge == axle::acme::client::AcmeChallengeType::Http01 {
+            eprintln!(
+                "error: --acme-challenge=http01 cannot be used with --http-listen=none (use tlsalpn01, dns01, or auto)"
+            );
+            return Err(2);
+        }
+        if let Some((res_name, _)) = acme_resolvers
+            .iter()
+            .find(|(_, &ch)| ch == axle::acme::client::AcmeChallengeType::Http01)
+        {
+            eprintln!(
+                "error: --acme-resolver={res_name}=http01 cannot be used with --http-listen=none (use tlsalpn01 or dns01)"
+            );
+            return Err(2);
+        }
+    }
+    if let (Some(ref imp), Some(ref exp)) = (&import_traefik_acme, &acme_export_traefik_json) {
+        if paths_equivalent(imp, exp) {
+            eprintln!(
+                "error: --import-traefik-acme and --acme-export-traefik-json must not point to the same path"
+            );
+            return Err(2);
+        }
+    }
     let acme_eab = match (acme_eab_kid, acme_eab_hmac) {
         (None, None) => None,
         (Some(kid), Some(hmac)) => {
@@ -1157,6 +1182,41 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
         log_level,
         log_format,
     })
+}
+
+#[cfg(feature = "pangolin")]
+fn normalize_path_for_compare(path: &std::path::Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    if let (Some(parent), Some(fname)) = (abs.parent(), abs.file_name()) {
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            return canon_parent.join(fname);
+        }
+    }
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+#[cfg(feature = "pangolin")]
+fn paths_equivalent(a: &std::path::Path, b: &std::path::Path) -> bool {
+    normalize_path_for_compare(a) == normalize_path_for_compare(b)
 }
 
 #[cfg(feature = "pangolin")]
@@ -2113,6 +2173,19 @@ mod tests {
             &["pangolin", "--acme-dns-webhook-url=ftp://bad/url"][..],
             &["pangolin", "--acme-dns-propagation-delay=500ms"][..],
             &["pangolin", "--acme-dns-propagation-delay=10m"][..],
+            // Explicit http01 with --http-listen=none must fail fast
+            &["pangolin", "--http-listen=none", "--acme-challenge=http01"][..],
+            &[
+                "pangolin",
+                "--http-listen=none",
+                "--acme-resolver=le=http01",
+            ][..],
+            // Colliding --import-traefik-acme and --acme-export-traefik-json must be rejected
+            &[
+                "pangolin",
+                "--import-traefik-acme=/tmp/acme.json",
+                "--acme-export-traefik-json=/tmp/./acme.json",
+            ][..],
         ] {
             assert_eq!(
                 parse_cli_from(os(bad_acme)),

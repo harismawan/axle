@@ -114,8 +114,9 @@ pub struct AcmeManager {
     tls_holder: TlsAcceptorHolder,
     /// Keyed by unique cert fingerprint (`__static__:<fp>` for CLI static certs) to avoid SAN[0] collisions.
     certs: RwLock<BTreeMap<String, StoredCert>>,
-    /// Locally-loaded certificates from `@file` `tls.certificates` and `tls.stores.default.defaultCertificate`.
-    file_certs: RwLock<Vec<(StoredCert, bool)>>,
+    /// Locally-loaded certificates from `@file` `tls.certificates` and `tls.stores.default.defaultCertificate`,
+    /// retaining `(cert_file, key_file)` metadata so transient non-atomic rotations keep the previous valid cert.
+    file_certs: RwLock<Vec<(FileTlsCertRef, StoredCert)>>,
     desired_orders: RwLock<BTreeSet<DesiredCertOrder>>,
     host_tls_entries: RwLock<Vec<PerHostTlsEntry>>,
     tls_options: RwLock<TlsServerOptions>,
@@ -135,7 +136,15 @@ impl AcmeManager {
                 .import_traefik_acme
                 .clone()
                 .unwrap_or_else(|| cfg.storage_dir.join("acme.json"));
-            if traefik_path.exists() {
+            // Avoid re-importing our own export file over already-present native `certs/`
+            // when `--import-traefik-acme` was not explicitly set.
+            let skip_default_import = cfg.import_traefik_acme.is_none()
+                && cfg
+                    .export_traefik_acme
+                    .as_ref()
+                    .is_some_and(|exp| paths_equivalent(exp, &traefik_path))
+                && !st.load_all_certs().is_empty();
+            if !skip_default_import && traefik_path.exists() {
                 st.import_traefik_acme_json(&traefik_path);
             }
             Some(st)
@@ -188,7 +197,7 @@ impl AcmeManager {
         });
         if mgr.cfg.tls_enabled {
             mgr.rebuild_tls_acceptor();
-            if mgr.cfg.enabled {
+            if mgr.cfg.enabled && mgr.has_active_acme_certs() {
                 let saved_kid = mgr
                     .storage
                     .as_ref()
@@ -198,6 +207,13 @@ impl AcmeManager {
             }
         }
         Ok(mgr)
+    }
+
+    fn has_active_acme_certs(&self) -> bool {
+        self.certs
+            .read()
+            .iter()
+            .any(|(k, c)| !k.starts_with("__static__:") && !c.is_expired())
     }
 
     /// Resolve which ACME challenge type to use for a given Traefik `certResolver` name.
@@ -240,6 +256,13 @@ impl AcmeManager {
             .filter(|(k, c)| !k.starts_with("__static__:") && !c.is_expired())
             .map(|(_, c)| c)
             .collect();
+        if active_acme_certs.is_empty() && export_path.exists() {
+            debug!(
+                path = %export_path.display(),
+                "skipping Traefik acme.json export with zero active ACME certs to preserve existing file"
+            );
+            return;
+        }
         let default_res = self.default_export_resolver_name();
         match export_traefik_acme_json(
             export_path,
@@ -318,9 +341,18 @@ impl AcmeManager {
         if !self.cfg.tls_enabled {
             return;
         }
-        let mut loaded_file_certs: Vec<(StoredCert, bool)> =
+        let prev_file_certs: Vec<(FileTlsCertRef, StoredCert)> = self.file_certs.read().clone();
+        let mut loaded_file_certs: Vec<(FileTlsCertRef, StoredCert)> =
             Vec::with_capacity(file_tls_certs.len());
         for cert_ref in &file_tls_certs {
+            let prev_for_pair = || {
+                prev_file_certs
+                    .iter()
+                    .find(|(r, _)| {
+                        r.cert_file == cert_ref.cert_file && r.key_file == cert_ref.key_file
+                    })
+                    .map(|(_, c)| c.clone())
+            };
             match (
                 read_bounded_tls_file(
                     &cert_ref.cert_file,
@@ -335,23 +367,42 @@ impl AcmeManager {
             ) {
                 (Ok(cert_pem), Ok(key_pem)) => match parse_cert_metadata(&cert_pem, &key_pem) {
                     Ok(cert) => {
-                        loaded_file_certs.push((cert, cert_ref.is_default));
+                        loaded_file_certs.push((cert_ref.clone(), cert));
                     }
                     Err(e) => {
-                        warn!(
-                            cert = %cert_ref.cert_file,
-                            error = %e,
-                            "skipping invalid @file TLS certificate"
-                        );
+                        if let Some(prev) = prev_for_pair() {
+                            warn!(
+                                cert = %cert_ref.cert_file,
+                                error = %e,
+                                "transient invalid @file TLS certificate (possible non-atomic rotation); retaining previous valid certificate"
+                            );
+                            loaded_file_certs.push((cert_ref.clone(), prev));
+                        } else {
+                            warn!(
+                                cert = %cert_ref.cert_file,
+                                error = %e,
+                                "skipping invalid @file TLS certificate"
+                            );
+                        }
                     }
                 },
                 (Err(e), _) | (_, Err(e)) => {
-                    warn!(
-                        cert = %cert_ref.cert_file,
-                        key = %cert_ref.key_file,
-                        error = %e,
-                        "failed to read @file TLS cert/key files"
-                    );
+                    if let Some(prev) = prev_for_pair() {
+                        warn!(
+                            cert = %cert_ref.cert_file,
+                            key = %cert_ref.key_file,
+                            error = %e,
+                            "failed to read @file TLS cert/key files during reload; retaining previous valid certificate"
+                        );
+                        loaded_file_certs.push((cert_ref.clone(), prev));
+                    } else {
+                        warn!(
+                            cert = %cert_ref.cert_file,
+                            key = %cert_ref.key_file,
+                            error = %e,
+                            "failed to read @file TLS cert/key files"
+                        );
+                    }
                 }
             }
         }
@@ -362,8 +413,10 @@ impl AcmeManager {
                 && guard
                     .iter()
                     .zip(loaded_file_certs.iter())
-                    .all(|((a, ad), (b, bd))| {
-                        ad == bd && a.fingerprint == b.fingerprint && a.cert_pem == b.cert_pem
+                    .all(|((ar, a), (br, b))| {
+                        ar.is_default == br.is_default
+                            && a.fingerprint == b.fingerprint
+                            && a.cert_pem == b.cert_pem
                     });
             if !same {
                 *guard = loaded_file_certs;
@@ -425,9 +478,9 @@ impl AcmeManager {
         // priority tier: 2 = explicit default store cert, 1 = @file/CLI static cert, 0 = ACME cert
         let mut active: Vec<(u8, String, &StoredCert)> =
             Vec::with_capacity(certs_guard.len() + file_certs_guard.len());
-        for (idx, (cert, is_store_default)) in file_certs_guard.iter().enumerate() {
+        for (idx, (cert_ref, cert)) in file_certs_guard.iter().enumerate() {
             if !cert.is_expired() {
-                let tier = if *is_store_default { 2 } else { 1 };
+                let tier = if cert_ref.is_default { 2 } else { 1 };
                 active.push((tier, format!("__file__{idx}:{}", cert.fingerprint), cert));
             }
         }
@@ -540,7 +593,10 @@ impl AcmeManager {
             self.tls_holder.store(Arc::new(Some(acceptor)));
         }
 
-        let per_host = if !host_tls_guard.is_empty() || tls_opts.default_client_auth.is_some() {
+        let per_host = if !host_tls_guard.is_empty()
+            || tls_opts.default_client_auth.is_some()
+            || tls_opts.fail_closed
+        {
             let ph =
                 PerHostTlsConfig::build_with_per_host_options(resolver, &host_tls_guard, &tls_opts);
             ph.has_mtls_hosts().then(|| Arc::new(ph))
@@ -563,7 +619,7 @@ impl AcmeManager {
                 .any(|c| !c.needs_renewal() && cert_covers_domain(&c.sans, needed))
                 || file_certs
                     .iter()
-                    .any(|(c, _)| !c.is_expired() && cert_covers_domain(&c.sans, needed))
+                    .any(|(_, c)| !c.is_expired() && cert_covers_domain(&c.sans, needed))
         })
     }
 
@@ -816,4 +872,37 @@ fn cert_covers_domain(cert_sans: &[String], needed: &str) -> bool {
         }
     }
     false
+}
+
+fn normalize_path_for_compare(path: &std::path::Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    if let (Some(parent), Some(fname)) = (abs.parent(), abs.file_name()) {
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            return canon_parent.join(fname);
+        }
+    }
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn paths_equivalent(a: &std::path::Path, b: &std::path::Path) -> bool {
+    normalize_path_for_compare(a) == normalize_path_for_compare(b)
 }

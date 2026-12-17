@@ -4333,13 +4333,16 @@ async fn pangolin_dns01_native_providers_mock_servers() {
                 return Response::builder().status(200).body(full_body("OK")).unwrap();
             }
 
-            // deSEC
+            // deSEC (PUT upsert resilient to stale records, with 404->POST fallback)
             if path_q == "/desec/domains/example.com/" && method == "GET" {
                 assert_eq!(auth, "Token ds-tok");
                 return Response::builder().status(200).body(full_body("{}")).unwrap();
             }
-            if path_q == "/desec/domains/example.com/rrsets/" && method == "POST" {
-                return Response::builder().status(201).body(full_body("{}")).unwrap();
+            if path_q == "/desec/domains/example.com/rrsets/_acme-challenge.app/TXT/"
+                && method == "PUT"
+            {
+                assert_eq!(auth, "Token ds-tok");
+                return Response::builder().status(200).body(full_body("{}")).unwrap();
             }
             if path_q == "/desec/domains/example.com/rrsets/_acme-challenge.app/TXT/"
                 && method == "DELETE"
@@ -4911,5 +4914,375 @@ async fn pangolin_per_router_named_tls_options_versions_sni_strict_and_mtls() {
     );
 
     let _ = stop_tx.send(true);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn pangolin_phase4_blocker_and_polish_regressions() {
+    use axle::acme::challenge::AcmeChallengeStore;
+    use axle::acme::client::{AcmeChallengeType, AcmeClient, AcmeIssueOptions};
+    use axle::acme::crypto::P256Key;
+    use axle::acme::manager::{AcmeManager, FileTlsCertRef};
+    use axle::acme::storage::AcmeStorage;
+    use axle::proxy::l7::client::build_upstream_client;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // -----------------------------------------------------------------------
+    // 1. [BLOCKER 1] Explicit Http01 with http_listener_enabled=false must fail
+    //    fast WITHOUT triggering /chal/... on the ACME server.
+    // -----------------------------------------------------------------------
+    let chal_triggered = Arc::new(AtomicBool::new(false));
+    let chal_flag = Arc::clone(&chal_triggered);
+    let addr_holder: Arc<parking_lot::Mutex<Option<SocketAddr>>> =
+        Arc::new(parking_lot::Mutex::new(None));
+    let addr_ref = Arc::clone(&addr_holder);
+
+    let mock_acme_addr = spawn_mock_http(move |req| {
+        let chal_flag = Arc::clone(&chal_flag);
+        let base = format!("http://{}", addr_ref.lock().unwrap());
+        async move {
+            let path = req.uri().path().to_string();
+            if req.method() == http::Method::HEAD && path == "/new-nonce" {
+                return Response::builder()
+                    .status(200)
+                    .header("replay-nonce", "nonce-1")
+                    .body(full_body(""))
+                    .unwrap();
+            }
+            if path == "/directory" {
+                let dir = serde_json::json!({
+                    "newNonce": format!("{base}/new-nonce"),
+                    "newAccount": format!("{base}/new-account"),
+                    "newOrder": format!("{base}/new-order"),
+                });
+                return Response::builder()
+                    .status(200)
+                    .body(full_body(serde_json::to_vec(&dir).unwrap()))
+                    .unwrap();
+            }
+            if path == "/new-account" {
+                return Response::builder()
+                    .status(201)
+                    .header("replay-nonce", "nonce-2")
+                    .header("location", format!("{base}/acct/1"))
+                    .body(full_body(r#"{"status":"valid"}"#))
+                    .unwrap();
+            }
+            if path == "/new-order" {
+                let ord = serde_json::json!({
+                    "status": "pending",
+                    "authorizations": [format!("{base}/authz/1")],
+                    "finalize": format!("{base}/finalize/1"),
+                });
+                return Response::builder()
+                    .status(201)
+                    .header("replay-nonce", "nonce-3")
+                    .header("location", format!("{base}/order/1"))
+                    .body(full_body(serde_json::to_vec(&ord).unwrap()))
+                    .unwrap();
+            }
+            if path == "/authz/1" {
+                let authz = serde_json::json!({
+                    "status": "pending",
+                    "identifier": { "type": "dns", "value": "nohttp.example.com" },
+                    "challenges": [
+                        {
+                            "type": "http-01",
+                            "url": format!("{base}/chal/http01"),
+                            "token": "http01Token0123456789abcdef",
+                            "status": "pending"
+                        }
+                    ]
+                });
+                return Response::builder()
+                    .status(200)
+                    .header("replay-nonce", "nonce-4")
+                    .body(full_body(serde_json::to_vec(&authz).unwrap()))
+                    .unwrap();
+            }
+            if path.starts_with("/chal/") {
+                chal_flag.store(true, Ordering::SeqCst);
+                return Response::builder()
+                    .status(200)
+                    .header("replay-nonce", "nonce-5")
+                    .body(full_body(r#"{"status":"valid"}"#))
+                    .unwrap();
+            }
+            Response::builder()
+                .status(404)
+                .body(full_body("not found"))
+                .unwrap()
+        }
+    })
+    .await;
+    *addr_holder.lock() = Some(mock_acme_addr);
+
+    let http = build_upstream_client(&ServerConfig::default());
+    let key = P256Key::generate().unwrap();
+    let acme_client = AcmeClient::init(
+        http,
+        &format!("http://{mock_acme_addr}/directory"),
+        "ops@example.com",
+        key,
+        None,
+    )
+    .await
+    .unwrap();
+    let store = AcmeChallengeStore::new();
+    let err = acme_client
+        .issue_certificate_with_options(
+            &["nohttp.example.com".into()],
+            &store,
+            None,
+            AcmeIssueOptions {
+                challenge_type: AcmeChallengeType::Http01,
+                http_listener_enabled: false,
+                dns_propagation_delay: Duration::ZERO,
+            },
+        )
+        .await
+        .expect_err("explicit Http01 with http_listener_enabled=false MUST fail fast");
+    assert!(
+        err.contains("--http-listen=none"),
+        "expected clear error mentioning --http-listen=none, got: {err}"
+    );
+    assert!(
+        !chal_triggered.load(Ordering::SeqCst),
+        "ACME /chal/ endpoint must NEVER be triggered when http_listener_enabled=false"
+    );
+
+    // -----------------------------------------------------------------------
+    // 2. [BLOCKER 2] Empty startup must NOT wipe an existing acme.json, and
+    //    static / @file tls.certificates private keys must NEVER be exported.
+    // -----------------------------------------------------------------------
+    let tmp_dir = std::env::temp_dir().join(format!("axle_p4_reg2_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let static_ck = rcgen::generate_simple_self_signed(vec!["static.example.com".into()]).unwrap();
+    let file_ck = rcgen::generate_simple_self_signed(vec!["file.example.com".into()]).unwrap();
+    let static_cert = tmp_dir.join("static.crt");
+    let static_key = tmp_dir.join("static.key");
+    let file_cert = tmp_dir.join("file.crt");
+    let file_key = tmp_dir.join("file.key");
+    std::fs::write(&static_cert, static_ck.cert.pem()).unwrap();
+    std::fs::write(&static_key, static_ck.signing_key.serialize_pem()).unwrap();
+    std::fs::write(&file_cert, file_ck.cert.pem()).unwrap();
+    std::fs::write(&file_key, file_ck.signing_key.serialize_pem()).unwrap();
+
+    let export_path = tmp_dir.join("existing-acme.json");
+    let sentinel = r#"{"sentinel":"must-not-be-wiped"}"#;
+    std::fs::write(&export_path, sentinel).unwrap();
+
+    let tls_holder = Arc::new(arc_swap::ArcSwap::from_pointee(None));
+    let mgr_empty = AcmeManager::new(
+        AcmeManagerConfig {
+            tls_enabled: true,
+            enabled: true,
+            email: "ops@example.com".into(),
+            storage_dir: tmp_dir.join("empty-storage"),
+            static_cert_path: Some(static_cert.clone()),
+            static_key_path: Some(static_key.clone()),
+            export_traefik_acme: Some(export_path.clone()),
+            ..Default::default()
+        },
+        Arc::new(AcmeChallengeStore::new()),
+        Arc::clone(&tls_holder),
+    )
+    .unwrap();
+    // Existing acme.json MUST be untouched on empty ACME startup (even with static cert loaded!)
+    assert_eq!(
+        std::fs::read_to_string(&export_path).unwrap(),
+        sentinel,
+        "empty ACME startup must NOT overwrite existing acme.json"
+    );
+
+    // Now test export with 1 real ACME cert + static cert + @file cert: only the ACME cert is exported!
+    let acme_storage_dir = tmp_dir.join("populated-storage");
+    let st = AcmeStorage::new(acme_storage_dir.clone()).unwrap();
+    let acme_ck = rcgen::generate_simple_self_signed(vec!["acme-only.example.com".into()]).unwrap();
+    st.save_cert(
+        "acme-only.example.com",
+        acme_ck.cert.pem().as_bytes(),
+        acme_ck.signing_key.serialize_pem().as_bytes(),
+    )
+    .unwrap();
+    let export_path2 = tmp_dir.join("populated-export.json");
+    let mgr_pop = AcmeManager::new(
+        AcmeManagerConfig {
+            tls_enabled: true,
+            enabled: true,
+            email: "ops@example.com".into(),
+            storage_dir: acme_storage_dir,
+            static_cert_path: Some(static_cert.clone()),
+            static_key_path: Some(static_key.clone()),
+            export_traefik_acme: Some(export_path2.clone()),
+            ..Default::default()
+        },
+        Arc::new(AcmeChallengeStore::new()),
+        Arc::clone(&tls_holder),
+    )
+    .unwrap();
+    // Attach a @file cert too
+    mgr_pop.update_desired_full(
+        std::collections::BTreeSet::new(),
+        vec![],
+        None,
+        vec![FileTlsCertRef {
+            cert_file: file_cert.to_string_lossy().into_owned(),
+            key_file: file_key.to_string_lossy().into_owned(),
+            is_default: false,
+        }],
+    );
+    let exported_str = std::fs::read_to_string(&export_path2).unwrap();
+    let exported_json: serde_json::Value = serde_json::from_str(&exported_str).unwrap();
+    let exported_certs = exported_json["letsencrypt"]["Certificates"]
+        .as_array()
+        .unwrap();
+    assert_eq!(exported_certs.len(), 1);
+    assert_eq!(exported_certs[0]["domain"]["main"], "acme-only.example.com");
+    assert!(
+        !exported_str.contains("static.example.com") && !exported_str.contains("file.example.com"),
+        "static and @file tls.certificates MUST be excluded from exported acme.json"
+    );
+
+    // -----------------------------------------------------------------------
+    // 3. [POLISH] Non-atomic @file cert rotation (mismatched cert/key) retains
+    //    the previous valid certificate instead of dropping it.
+    // -----------------------------------------------------------------------
+    let cert_other = rcgen::generate_simple_self_signed(vec!["file.example.com".into()]).unwrap();
+    // Overwrite ONLY cert file while keeping old key file -> keys mismatch!
+    std::fs::write(&file_cert, cert_other.cert.pem()).unwrap();
+    mgr_pop.update_desired_full(
+        std::collections::BTreeSet::new(),
+        vec![],
+        None,
+        vec![FileTlsCertRef {
+            cert_file: file_cert.to_string_lossy().into_owned(),
+            key_file: file_key.to_string_lossy().into_owned(),
+            is_default: false,
+        }],
+    );
+    // Start a temporary TLS listener on tls_holder and verify file.example.com still serves file_ck!
+    let prev_acceptor = tls_holder.load().as_ref().clone().unwrap();
+    let check_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let check_addr = check_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((s, _)) = check_listener.accept().await {
+            let _ = prev_acceptor.accept(s).await;
+        }
+    });
+    let conn = make_tls_connector(rustls::ALL_VERSIONS, vec![b"http/1.1".to_vec()]);
+    let tcp = tokio::net::TcpStream::connect(check_addr).await.unwrap();
+    let tls_s = conn
+        .connect(
+            rustls::pki_types::ServerName::try_from("file.example.com").unwrap(),
+            tcp,
+        )
+        .await
+        .expect("previous valid @file cert must still be served during transient key mismatch");
+    assert_eq!(
+        tls_s.get_ref().1.peer_certificates().unwrap()[0].as_ref(),
+        file_ck.cert.der().as_ref()
+    );
+
+    // -----------------------------------------------------------------------
+    // 4. [BLOCKER 3] Invalid tls.options.default.minVersion / minVersion > maxVersion
+    //    must fail closed, @http cannot override invalid @file minVersion, and
+    //    AcmeManager must publish PerHostTlsConfig when default transitions to fail_closed.
+    // -----------------------------------------------------------------------
+    let file_invalid_min: TraefikDynamicConfig = serde_json::from_value(serde_json::json!({
+        "tls": {
+            "options": {
+                "default": { "minVersion": "VersionTLS10" }
+            }
+        }
+    }))
+    .unwrap();
+    let http_override: TraefikDynamicConfig = serde_json::from_value(serde_json::json!({
+        "tls": {
+            "options": {
+                "default": { "minVersion": "VersionTLS12" }
+            }
+        }
+    }))
+    .unwrap();
+    let t_opts = TranslatorOptions {
+        server: ServerConfig::default(),
+        http_entrypoint: "web".into(),
+        https_entrypoint: "websecure".into(),
+        web_middlewares: vec![],
+        websecure_middlewares: vec![],
+        api_base_url: String::new(),
+        insecure_skip_verify: true,
+        trust_ips: vec![],
+        disable_default_cf_ips: false,
+        allow_raw_resources: false,
+    };
+    let translated_inv = translate_pangolin_configs(&file_invalid_min, &http_override, &t_opts);
+    assert!(
+        translated_inv.default_tls_options.fail_closed,
+        "invalid @file tls.options.default.minVersion must fail closed and NOT be overridden by @http"
+    );
+
+    let file_conflict_ver: TraefikDynamicConfig = serde_json::from_value(serde_json::json!({
+        "tls": {
+            "options": {
+                "default": {
+                    "minVersion": "VersionTLS13",
+                    "maxVersion": "VersionTLS12"
+                }
+            }
+        }
+    }))
+    .unwrap();
+    let translated_conflict = translate_pangolin_configs(
+        &file_conflict_ver,
+        &TraefikDynamicConfig::default(),
+        &t_opts,
+    );
+    assert!(
+        translated_conflict.default_tls_options.fail_closed,
+        "minVersion=1.3 > maxVersion=1.2 must fail closed"
+    );
+
+    // Verify AcmeManager publishes PerHostTlsConfig when default_tls_options.fail_closed == true
+    let per_host_seen = Arc::new(AtomicBool::new(false));
+    let ph_flag = Arc::clone(&per_host_seen);
+    mgr_empty.set_per_host_tls_callback(move |ph| {
+        if ph.is_some() {
+            ph_flag.store(true, Ordering::SeqCst);
+        }
+    });
+    mgr_empty.update_desired_full(
+        std::collections::BTreeSet::new(),
+        vec![],
+        Some(translated_inv.default_tls_options),
+        vec![],
+    );
+    assert!(
+        per_host_seen.load(Ordering::SeqCst),
+        "AcmeManager must publish PerHostTlsConfig on fail_closed default_tls_options so persistent connections get 421"
+    );
+    // And new TLS handshakes against the fail-closed acceptor MUST fail!
+    let fail_acceptor = tls_holder.load().as_ref().clone().unwrap();
+    let fail_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fail_addr = fail_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((s, _)) = fail_listener.accept().await {
+            let _ = fail_acceptor.accept(s).await;
+        }
+    });
+    let tcp_fail = tokio::net::TcpStream::connect(fail_addr).await.unwrap();
+    assert!(
+        conn.connect(
+            rustls::pki_types::ServerName::try_from("static.example.com").unwrap(),
+            tcp_fail,
+        )
+        .await
+        .is_err(),
+        "fail-closed tls.options.default must reject TLS handshakes"
+    );
+
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

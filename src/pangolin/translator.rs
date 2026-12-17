@@ -1617,7 +1617,15 @@ fn extract_default_tls_options(
                         }
                     }
                     Err(e) => {
-                        warn!(error = %e, "ignoring invalid tls.options.default.minVersion")
+                        warn!(
+                            error = %e,
+                            provider = scope.tag(),
+                            "invalid tls.options.default.minVersion; failing closed"
+                        );
+                        out.fail_closed = true;
+                        if scope == ProviderScope::File {
+                            file_set_min_version = true;
+                        }
                     }
                 }
             }
@@ -1632,7 +1640,15 @@ fn extract_default_tls_options(
                         }
                     }
                     Err(e) => {
-                        warn!(error = %e, "ignoring invalid tls.options.default.maxVersion")
+                        warn!(
+                            error = %e,
+                            provider = scope.tag(),
+                            "invalid tls.options.default.maxVersion; failing closed"
+                        );
+                        out.fail_closed = true;
+                        if scope == ProviderScope::File {
+                            file_set_max_version = true;
+                        }
                     }
                 }
             }
@@ -2127,6 +2143,7 @@ fn collect_host_tls_options(
         compiled.curve_preferences = default_tls_options.curve_preferences.clone();
         compiled.sni_strict = default_tls_options.sni_strict;
         compiled.alpn_protocols = default_tls_options.alpn_protocols.clone();
+        compiled.fail_closed |= default_tls_options.fail_closed;
         if let Some((ref cas, req)) = compiled.default_client_auth {
             for domain in &domains {
                 merge_mtls_host_entry(mtls_out, domain.clone(), cas.clone(), req);

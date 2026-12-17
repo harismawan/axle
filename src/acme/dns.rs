@@ -540,7 +540,11 @@ impl Dns01Provider {
                     .as_deref()
                     .unwrap_or(CF_API_BASE)
                     .trim_end_matches('/');
-                let url = format!("{base}/zones/{zone_id}/dns_records/{record_id}");
+                let url = format!(
+                    "{base}/zones/{}/dns_records/{}",
+                    percent_encode(&zone_id),
+                    percent_encode(&record_id)
+                );
                 if let Ok(req) = Request::builder()
                     .method(Method::DELETE)
                     .uri(&url)
@@ -562,7 +566,11 @@ impl Dns01Provider {
                     .as_deref()
                     .unwrap_or(DO_API_BASE)
                     .trim_end_matches('/');
-                let url = format!("{base}/domains/{zone}/records/{record_id}");
+                let url = format!(
+                    "{base}/domains/{}/records/{}",
+                    percent_encode(&zone),
+                    percent_encode(&record_id)
+                );
                 if let Ok(req) = Request::builder()
                     .method(Method::DELETE)
                     .uri(&url)
@@ -585,7 +593,11 @@ impl Dns01Provider {
                     .as_deref()
                     .unwrap_or(PORKBUN_API_BASE)
                     .trim_end_matches('/');
-                let url = format!("{base}/dns/delete/{zone}/{record_id}");
+                let url = format!(
+                    "{base}/dns/delete/{}/{}",
+                    percent_encode(&zone),
+                    percent_encode(&record_id)
+                );
                 let payload = serde_json::json!({
                     "apikey": api_key,
                     "secretapikey": secret_api_key,
@@ -607,7 +619,7 @@ impl Dns01Provider {
                     .as_deref()
                     .unwrap_or(HETZNER_API_BASE)
                     .trim_end_matches('/');
-                let url = format!("{base}/records/{record_id}");
+                let url = format!("{base}/records/{}", percent_encode(&record_id));
                 if let Ok(req) = Request::builder()
                     .method(Method::DELETE)
                     .uri(&url)
@@ -631,7 +643,11 @@ impl Dns01Provider {
                     .as_deref()
                     .unwrap_or(DESEC_API_BASE)
                     .trim_end_matches('/');
-                let url = format!("{base}/domains/{zone}/rrsets/{subname}/TXT/");
+                let url = format!(
+                    "{base}/domains/{}/rrsets/{}/TXT/",
+                    percent_encode(&zone),
+                    percent_encode(&subname)
+                );
                 if let Ok(req) = Request::builder()
                     .method(Method::DELETE)
                     .uri(&url)
@@ -752,7 +768,7 @@ async fn cf_create_txt_record(
     fqdn: &str,
     txt_value: &str,
 ) -> Result<String, String> {
-    let url = format!("{base}/zones/{zone_id}/dns_records");
+    let url = format!("{base}/zones/{}/dns_records", percent_encode(zone_id));
     let payload = serde_json::json!({
         "type": "TXT",
         "name": fqdn,
@@ -817,7 +833,7 @@ async fn do_create_txt_record(
     rel_name: &str,
     txt_value: &str,
 ) -> Result<String, String> {
-    let url = format!("{base}/domains/{zone}/records");
+    let url = format!("{base}/domains/{}/records", percent_encode(zone));
     let payload = serde_json::json!({
         "type": "TXT",
         "name": rel_name,
@@ -897,7 +913,7 @@ async fn porkbun_create_txt_record(
     rel_name: &str,
     txt_value: &str,
 ) -> Result<String, String> {
-    let url = format!("{base}/dns/create/{zone}");
+    let url = format!("{base}/dns/create/{}", percent_encode(zone));
     let payload = serde_json::json!({
         "apikey": api_key,
         "secretapikey": secret_api_key,
@@ -1114,23 +1130,53 @@ async fn desec_create_txt_rrset(
     subname: &str,
     txt_value: &str,
 ) -> Result<(), String> {
-    let url = format!("{base}/domains/{zone}/rrsets/");
     let quoted = format!("\"{txt_value}\"");
-    let payload = serde_json::json!({
+    let enc_zone = percent_encode(zone);
+    let enc_subname = percent_encode(subname);
+
+    // Upsert via `PUT /domains/{zone}/rrsets/{subname}/TXT/` first so stale TXT records left
+    // behind by a prior crash are replaced cleanly without 400 conflict errors.
+    let put_url = format!("{base}/domains/{enc_zone}/rrsets/{enc_subname}/TXT/");
+    let put_payload = serde_json::json!({
+        "ttl": 3600,
+        "records": [quoted],
+    });
+    let put_bytes = serde_json::to_vec(&put_payload).unwrap();
+    let put_req = Request::builder()
+        .method(Method::PUT)
+        .uri(&put_url)
+        .header(AUTHORIZATION, format!("Token {token}"))
+        .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+        .body(UpstreamBody::full(Bytes::from(put_bytes)))
+        .map_err(|e| format!("failed to build deSEC RRset PUT request: {e}"))?;
+    let (put_status, put_body) = send_dns_request(client, put_req, "deSEC RRset PUT API").await?;
+    if put_status.is_success() {
+        return Ok(());
+    }
+    if put_status != StatusCode::NOT_FOUND {
+        return Err(format!(
+            "deSEC rejected TXT RRset upsert ({put_status}): {}",
+            String::from_utf8_lossy(&put_body)
+        ));
+    }
+
+    // If the RRset did not exist yet (404), create it via POST.
+    let post_url = format!("{base}/domains/{enc_zone}/rrsets/");
+    let post_payload = serde_json::json!({
         "subname": subname,
         "type": "TXT",
         "ttl": 3600,
         "records": [quoted],
     });
-    let bytes = serde_json::to_vec(&payload).unwrap();
-    let req = Request::builder()
+    let post_bytes = serde_json::to_vec(&post_payload).unwrap();
+    let post_req = Request::builder()
         .method(Method::POST)
-        .uri(&url)
+        .uri(&post_url)
         .header(AUTHORIZATION, format!("Token {token}"))
         .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
-        .body(UpstreamBody::full(Bytes::from(bytes)))
-        .map_err(|e| format!("failed to build deSEC RRset request: {e}"))?;
-    let (status, body) = send_dns_request(client, req, "deSEC RRset create API").await?;
+        .body(UpstreamBody::full(Bytes::from(post_bytes)))
+        .map_err(|e| format!("failed to build deSEC RRset POST request: {e}"))?;
+    let (status, body) = send_dns_request(client, post_req, "deSEC RRset create API").await?;
     if !status.is_success() {
         return Err(format!(
             "deSEC rejected TXT RRset creation ({status}): {}",
@@ -1368,7 +1414,10 @@ async fn route53_change_txt_record(
     fqdn: &str,
     txt_value: &str,
 ) -> Result<(), String> {
-    let url = format!("{base}/2013-04-01/hostedzone/{zone_id}/rrset");
+    let url = format!(
+        "{base}/2013-04-01/hostedzone/{}/rrset",
+        percent_encode(zone_id)
+    );
     let xml_body = build_route53_change_xml(action, fqdn, txt_value);
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)

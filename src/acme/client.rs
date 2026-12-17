@@ -496,6 +496,12 @@ impl AcmeClient {
                     self.trigger_and_poll_authz(&chal.url, authz_url).await?;
                 }
                 AcmeChallengeType::Http01 | AcmeChallengeType::Auto => {
+                    if !opts.http_listener_enabled {
+                        return Err(format!(
+                            "domain '{}' selected http-01 ACME challenge, but plain HTTP listener is disabled (--http-listen=none); configure --acme-challenge=tlsalpn01 or dns01",
+                            authz.identifier.value
+                        ));
+                    }
                     let chal = authz
                         .challenges
                         .iter()
