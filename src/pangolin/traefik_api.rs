@@ -977,11 +977,12 @@ fn populate_entrypoints(
     let mut covered_tcp_ports = BTreeSet::new();
     for (ep_name, &port) in active_tcp_ep_names {
         covered_tcp_ports.insert(port);
+        let bind_sa = std::net::SocketAddr::new(meta.l4_bind_ip, port);
         entrypoints.insert(
             ep_name.clone(),
             ApiEntryPoint {
                 name: ep_name.clone(),
-                address: format!("{}:{port}/tcp", meta.l4_bind_ip),
+                address: format!("{bind_sa}/tcp"),
                 http: None,
                 http3: None,
                 transport: None,
@@ -991,11 +992,12 @@ fn populate_entrypoints(
     for &port in l4_state.tcp_ports.keys() {
         if !covered_tcp_ports.contains(&port) {
             let name = format!("tcp-{port}");
+            let bind_sa = std::net::SocketAddr::new(meta.l4_bind_ip, port);
             entrypoints.insert(
                 name.clone(),
                 ApiEntryPoint {
                     name,
-                    address: format!("{}:{port}/tcp", meta.l4_bind_ip),
+                    address: format!("{bind_sa}/tcp"),
                     http: None,
                     http3: None,
                     transport: None,
@@ -1007,11 +1009,12 @@ fn populate_entrypoints(
     let mut covered_udp_ports = BTreeSet::new();
     for (ep_name, &port) in active_udp_ep_names {
         covered_udp_ports.insert(port);
+        let bind_sa = std::net::SocketAddr::new(meta.l4_bind_ip, port);
         entrypoints.insert(
             ep_name.clone(),
             ApiEntryPoint {
                 name: ep_name.clone(),
-                address: format!("{}:{port}/udp", meta.l4_bind_ip),
+                address: format!("{bind_sa}/udp"),
                 http: None,
                 http3: None,
                 transport: None,
@@ -1021,11 +1024,12 @@ fn populate_entrypoints(
     for &port in l4_state.udp_ports.keys() {
         if !covered_udp_ports.contains(&port) {
             let name = format!("udp-{port}");
+            let bind_sa = std::net::SocketAddr::new(meta.l4_bind_ip, port);
             entrypoints.insert(
                 name.clone(),
                 ApiEntryPoint {
                     name,
-                    address: format!("{}:{port}/udp", meta.l4_bind_ip),
+                    address: format!("{bind_sa}/udp"),
                     http: None,
                     http3: None,
                     transport: None,
@@ -1657,13 +1661,7 @@ fn sanitize_header_map(headers: &HashMap<String, String>) -> serde_json::Value {
     keys.sort();
     for k in keys {
         let v = &headers[k];
-        let safe_val = if v.is_empty() {
-            String::new()
-        } else if is_sensitive_header_name(k) || looks_like_secret_value(v) {
-            REDACTED.to_string()
-        } else {
-            v.clone()
-        };
+        let safe_val = sanitize_string_value(v, is_sensitive_header_name(k));
         out.insert(k.clone(), serde_json::Value::String(safe_val));
     }
     serde_json::Value::Object(out)
@@ -1702,6 +1700,12 @@ fn is_sensitive_json_key(key: &str) -> bool {
         || lower.contains("privatekey")
         || lower.contains("private_key")
         || lower.contains("keyfile")
+        || lower.contains("key_file")
+        || lower.contains("key-file")
+        || lower.contains("users_file")
+        || lower.contains("users-file")
+        || lower.contains("set-cookie")
+        || lower.contains("set_cookie")
         || lower.contains("credential")
         || lower.contains("bearer")
         || lower.contains("authorization")
@@ -1716,8 +1720,19 @@ fn is_header_map_key(key: &str) -> bool {
 }
 
 fn looks_like_secret_value(val: &str) -> bool {
-    let upper = val.to_ascii_uppercase();
-    upper.contains("-----BEGIN ") && upper.contains("PRIVATE KEY")
+    let trimmed = val.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.contains("-----BEGIN ") && upper.contains("PRIVATE KEY") {
+        return true;
+    }
+    for prefix in ["BEARER ", "BASIC ", "DIGEST "] {
+        if let Some(rest) = upper.strip_prefix(prefix) {
+            if rest.chars().any(|c| !c.is_whitespace()) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn sanitize_string_value(val: &str, force_redact: bool) -> String {
@@ -1738,21 +1753,22 @@ pub(crate) fn sanitize_json_value(
     key_hint: Option<&str>,
     val: &serde_json::Value,
 ) -> serde_json::Value {
-    let sensitive_key = key_hint.is_some_and(is_sensitive_json_key);
+    sanitize_json_value_inner(key_hint, val, false)
+}
+
+fn sanitize_json_value_inner(
+    key_hint: Option<&str>,
+    val: &serde_json::Value,
+    force_redact: bool,
+) -> serde_json::Value {
+    let redact = force_redact || key_hint.is_some_and(is_sensitive_json_key);
     let header_map_key = key_hint.is_some_and(is_header_map_key);
 
     match val {
-        serde_json::Value::String(s) => {
-            serde_json::Value::String(sanitize_string_value(s, sensitive_key))
-        }
+        serde_json::Value::String(s) => serde_json::Value::String(sanitize_string_value(s, redact)),
         serde_json::Value::Array(arr) => serde_json::Value::Array(
             arr.iter()
-                .map(|elem| match elem {
-                    serde_json::Value::String(s) => {
-                        serde_json::Value::String(sanitize_string_value(s, sensitive_key))
-                    }
-                    other => sanitize_json_value(None, other),
-                })
+                .map(|elem| sanitize_json_value_inner(None, elem, redact))
                 .collect(),
         ),
         serde_json::Value::Object(obj) => {
@@ -1761,22 +1777,11 @@ pub(crate) fn sanitize_json_value(
             keys.sort();
             for k in keys {
                 let child = &obj[k];
-                if header_map_key {
-                    if let serde_json::Value::String(s) = child {
-                        let redact = !s.is_empty()
-                            && (is_sensitive_header_name(k) || looks_like_secret_value(s));
-                        out.insert(
-                            k.clone(),
-                            serde_json::Value::String(if redact {
-                                REDACTED.to_string()
-                            } else {
-                                s.clone()
-                            }),
-                        );
-                        continue;
-                    }
-                }
-                out.insert(k.clone(), sanitize_json_value(Some(k), child));
+                let child_redact = redact || (header_map_key && is_sensitive_header_name(k));
+                out.insert(
+                    k.clone(),
+                    sanitize_json_value_inner(Some(k), child, child_redact),
+                );
             }
             serde_json::Value::Object(out)
         }
@@ -1802,6 +1807,16 @@ struct LiveHostHealth {
     by_host: HashMap<String, bool>,
 }
 
+fn normalize_server_health_key(raw_url: &str) -> String {
+    let clean = redact_url_userinfo(raw_url.trim());
+    let trimmed = clean.trim_end_matches('/');
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        format!("{}://{rest}", scheme.to_ascii_lowercase())
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn collect_live_host_health(state: &GatewayState) -> LiveHostHealth {
     let mut by_service_and_host: HashMap<(String, String), bool> = HashMap::new();
     let mut by_host: HashMap<String, bool> = HashMap::new();
@@ -1816,15 +1831,15 @@ fn collect_live_host_health(state: &GatewayState) -> LiveHostHealth {
         for backend in &ep.backends {
             if let Some(pool) = &backend.health_pool {
                 for (host, healthy) in pool.metrics_snapshot() {
-                    let clean_host = redact_url_userinfo(host.trim()).into_owned();
+                    let norm_host = normalize_server_health_key(&host);
                     if let Some(svc) = svc_name {
                         by_service_and_host
-                            .entry((svc.to_string(), clean_host.clone()))
+                            .entry((svc.to_string(), norm_host.clone()))
                             .and_modify(|h| *h = *h && healthy)
                             .or_insert(healthy);
                     }
                     by_host
-                        .entry(clean_host)
+                        .entry(norm_host)
                         .and_modify(|h| *h = *h && healthy)
                         .or_insert(healthy);
                 }
@@ -1846,10 +1861,11 @@ fn apply_live_server_status(svc: &ApiHttpService, health: &LiveHostHealth) -> Ap
             if server.url.is_empty() {
                 continue;
             }
+            let norm_url = normalize_server_health_key(&server.url);
             let healthy = health
                 .by_service_and_host
-                .get(&(out.name.clone(), server.url.clone()))
-                .or_else(|| health.by_host.get(&server.url))
+                .get(&(out.name.clone(), norm_url.clone()))
+                .or_else(|| health.by_host.get(&norm_url))
                 .copied()
                 .unwrap_or(true);
             status_map.insert(
@@ -2565,5 +2581,220 @@ mod tests {
             snap.http_services["dash-svc@file"].used_by,
             vec!["dash@file".to_string()]
         );
+    }
+
+    #[test]
+    fn sanitize_json_propagates_recursively_through_nested_structures_and_snake_kebab_keys() {
+        let raw = serde_json::json!({
+            "credentials": {
+                "value": "nested-cred-secret",
+                "nested": { "inner": "deep-cred-secret" }
+            },
+            "tokens": [
+                { "value": "arr-obj-token-secret" },
+                { "id": "tok-id-secret" }
+            ],
+            "users": [["nested-array-htpasswd-1", "nested-array-htpasswd-2"]],
+            "key_file": "/run/secrets/a.key",
+            "key-file": "/run/secrets/b.key",
+            "users_file": "/etc/htpasswd-1",
+            "users-file": "/etc/htpasswd-2",
+            "set-cookie": "sid=kebab-cookie-secret",
+            "set_cookie": "sid=snake-cookie-secret",
+            "customHeaders": {
+                "X-Auth-Custom": ["hdr-arr-secret-1", "hdr-arr-secret-2"],
+                "X-Safe": ["public-arr-val"]
+            },
+            "benign": "still-visible"
+        });
+
+        let sanitized = sanitize_json_value(None, &raw);
+        let serialized = serde_json::to_string(&sanitized).unwrap();
+
+        for secret in [
+            "nested-cred-secret",
+            "deep-cred-secret",
+            "arr-obj-token-secret",
+            "tok-id-secret",
+            "nested-array-htpasswd-1",
+            "nested-array-htpasswd-2",
+            "/run/secrets/a.key",
+            "/run/secrets/b.key",
+            "/etc/htpasswd-1",
+            "/etc/htpasswd-2",
+            "kebab-cookie-secret",
+            "snake-cookie-secret",
+            "hdr-arr-secret-1",
+            "hdr-arr-secret-2",
+        ] {
+            assert!(
+                !serialized.contains(secret),
+                "secret '{secret}' leaked into sanitized JSON: {serialized}"
+            );
+        }
+
+        assert_eq!(sanitized["credentials"]["value"], REDACTED);
+        assert_eq!(sanitized["credentials"]["nested"]["inner"], REDACTED);
+        assert_eq!(sanitized["tokens"][0]["value"], REDACTED);
+        assert_eq!(sanitized["users"][0][0], REDACTED);
+        assert_eq!(sanitized["customHeaders"]["X-Auth-Custom"][0], REDACTED);
+        assert_eq!(sanitized["customHeaders"]["X-Auth-Custom"][1], REDACTED);
+        assert_eq!(sanitized["customHeaders"]["X-Safe"][0], "public-arr-val");
+        assert_eq!(sanitized["benign"], "still-visible");
+    }
+
+    #[test]
+    fn sanitize_headers_redacts_bearer_basic_digest_url_userinfo_and_case_variants() {
+        let mut hdrs = HashMap::new();
+        hdrs.insert(
+            "X-Custom".to_string(),
+            "Bearer my-bearer-secret".to_string(),
+        );
+        hdrs.insert(
+            "X-Custom-Lower".to_string(),
+            "bearer lower-secret".to_string(),
+        );
+        hdrs.insert(
+            "X-Custom-Basic".to_string(),
+            "Basic dXNlcjpwYXNz".to_string(),
+        );
+        hdrs.insert(
+            "X-Custom-Digest".to_string(),
+            "Digest username=\"admin\", response=\"deadbeef\"".to_string(),
+        );
+        hdrs.insert(
+            "X-Target".to_string(),
+            "https://user:pass@backend.internal/api".to_string(),
+        );
+        hdrs.insert(
+            "PROXY-AUTHORIZATION".to_string(),
+            "Basic cHJveHk6c2VjcmV0".to_string(),
+        );
+        hdrs.insert("x-auth-token".to_string(), "tok-case-variant".to_string());
+        hdrs.insert("X-Served-By".to_string(), "axle".to_string());
+        hdrs.insert("X-Delete".to_string(), String::new());
+        hdrs.insert("X-Benign-Word".to_string(), "Bearer".to_string());
+
+        let sanitized = sanitize_header_map(&hdrs);
+        let serialized = serde_json::to_string(&sanitized).unwrap();
+
+        for secret in [
+            "my-bearer-secret",
+            "lower-secret",
+            "dXNlcjpwYXNz",
+            "deadbeef",
+            "user:pass",
+            "cHJveHk6c2VjcmV0",
+            "tok-case-variant",
+        ] {
+            assert!(
+                !serialized.contains(secret),
+                "secret '{secret}' leaked into sanitized headers: {serialized}"
+            );
+        }
+
+        assert_eq!(sanitized["X-Custom"], REDACTED);
+        assert_eq!(sanitized["X-Custom-Lower"], REDACTED);
+        assert_eq!(sanitized["X-Custom-Basic"], REDACTED);
+        assert_eq!(sanitized["X-Custom-Digest"], REDACTED);
+        assert_eq!(sanitized["PROXY-AUTHORIZATION"], REDACTED);
+        assert_eq!(sanitized["x-auth-token"], REDACTED);
+        assert_eq!(
+            sanitized["X-Target"],
+            "https://[REDACTED]@backend.internal/api"
+        );
+        assert_eq!(sanitized["X-Served-By"], "axle");
+        assert_eq!(sanitized["X-Delete"], "");
+        assert_eq!(sanitized["X-Benign-Word"], "Bearer");
+    }
+
+    #[test]
+    fn normalizes_server_health_keys_and_brackets_ipv6_l4_entrypoints() {
+        assert_eq!(
+            normalize_server_health_key("HTTP://127.0.0.1:8080/"),
+            normalize_server_health_key("http://127.0.0.1:8080")
+        );
+        assert_eq!(
+            normalize_server_health_key("HTTPS://u:p@backend.local:8443///"),
+            "https://[REDACTED]@backend.local:8443"
+        );
+
+        let svc = ApiHttpService {
+            load_balancer: Some(ApiHttpLoadBalancer {
+                servers: vec![ApiHttpServer {
+                    url: "HTTP://127.0.0.1:8080/".to_string(),
+                    weight: None,
+                }],
+                strategy: None,
+                pass_host_header: None,
+                servers_transport: None,
+                sticky: None,
+            }),
+            status: "enabled".to_string(),
+            used_by: Vec::new(),
+            server_status: BTreeMap::new(),
+            name: "svc@http".to_string(),
+            provider: "http".to_string(),
+            kind: "loadbalancer".to_string(),
+            error: Vec::new(),
+        };
+        let mut by_host = HashMap::new();
+        by_host.insert("http://127.0.0.1:8080".to_string(), false);
+        let health = LiveHostHealth {
+            by_service_and_host: HashMap::new(),
+            by_host,
+        };
+        let overlaid = apply_live_server_status(&svc, &health);
+        assert_eq!(
+            overlaid
+                .server_status
+                .get("HTTP://127.0.0.1:8080/")
+                .map(String::as_str),
+            Some("DOWN")
+        );
+
+        // IPv6 L4 bind IP must be bracketed as `[::]:5432/tcp` and `[::]:51820/udp`
+        let mut l4_state = L4DesiredState::default();
+        l4_state.tcp_ports.insert(
+            5432,
+            crate::proxy::l4::tcp::TcpTargetSet {
+                servers: vec!["127.0.0.1:5432".to_string()],
+                proxy_protocol: None,
+                sticky_ip: false,
+            },
+        );
+        l4_state.udp_ports.insert(
+            51820,
+            crate::proxy::l4::udp::UdpTargetSet {
+                servers: vec!["127.0.0.1:51820".to_string()],
+                sticky_ip: false,
+            },
+        );
+        let opts = TranslatorOptions {
+            server: ServerConfig::default(),
+            http_entrypoint: "web".to_string(),
+            https_entrypoint: "websecure".to_string(),
+            web_middlewares: Vec::new(),
+            websecure_middlewares: Vec::new(),
+            api_base_url: "http://pangolin:3001/api/v1".to_string(),
+            insecure_skip_verify: true,
+            trust_ips: Vec::new(),
+            disable_default_cf_ips: false,
+            allow_raw_resources: true,
+        };
+        let mut snap = TraefikApiSnapshot::build(
+            &TraefikDynamicConfig::default(),
+            &TraefikDynamicConfig::default(),
+            &opts,
+            &l4_state,
+            &HashMap::new(),
+        );
+        let meta = TraefikApiRuntimeMeta {
+            l4_bind_ip: IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+            ..Default::default()
+        };
+        snap.apply_runtime_meta(&opts, &l4_state, &meta);
+        assert_eq!(snap.entrypoints["tcp-5432"].address, "[::]:5432/tcp");
+        assert_eq!(snap.entrypoints["udp-51820"].address, "[::]:51820/udp");
     }
 }

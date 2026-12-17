@@ -1246,16 +1246,19 @@ impl TraefikMetrics {
             .store(now_secs, Ordering::Relaxed);
     }
 
-    /// Prune router and service series removed during a live Pangolin config reload.
+    /// Prune router and service series removed (or re-pointed to a different service) during a
+    /// live Pangolin config reload.
     pub fn prune_unused(
         &self,
         active_routers: &HashSet<String>,
         active_services: &HashSet<String>,
     ) {
-        self.router_requests
-            .retain(|k, _| active_routers.contains(k.router.as_ref()));
-        self.router_durations
-            .retain(|k, _| active_routers.contains(k.router.as_ref()));
+        let keep_router = |k: &TraefikRouterKey| {
+            active_routers.contains(k.router.as_ref())
+                && (k.service.is_empty() || active_services.contains(k.service.as_ref()))
+        };
+        self.router_requests.retain(|k, _| keep_router(k));
+        self.router_durations.retain(|k, _| keep_router(k));
         self.service_requests
             .retain(|k, _| active_services.contains(k.service.as_ref()));
     }
@@ -1556,5 +1559,15 @@ mod tests {
         assert!(!after.contains("router=\"r2@http\""));
         assert!(!after.contains("service=\"s2@http\""));
         assert!(after.contains("traefik_open_connections{entrypoint=\"web\",protocol=\"tcp\"} 0\n"));
+
+        // Re-pointing r1@http from s1@http to s3@http must prune stale (r1@http, s1@http) series
+        let active_s_repointed: HashSet<String> = ["s3@http".to_string()].into_iter().collect();
+        m.prune_traefik_unused(&active_r, &active_s_repointed);
+        let mut after_repoint = String::new();
+        m.append_traefik_prometheus(&mut after_repoint, &[]);
+        assert!(
+            !after_repoint.contains("router=\"r1@http\",service=\"s1@http\""),
+            "stale (router, old_service) series must be pruned: {after_repoint}"
+        );
     }
 }
