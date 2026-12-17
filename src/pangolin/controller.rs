@@ -347,7 +347,8 @@ pub fn spawn_pangolin_reconciler(
             let static_files: Option<Vec<(String, Vec<u8>)>> = match &cfg.dynamic_config_path {
                 Some(path) => {
                     let p = path.clone();
-                    match tokio::task::spawn_blocking(move || read_dynamic_config_source(&p)).await {
+                    match tokio::task::spawn_blocking(move || read_dynamic_config_source(&p)).await
+                    {
                         Ok(Ok(files)) => Some(files),
                         Ok(Err(e)) => {
                             warn!(
@@ -536,7 +537,9 @@ pub fn spawn_pangolin_reconciler(
 /// Read `--dynamic-config` whether it points to a single YAML file or a directory of
 /// `.yml`/`.yaml` files (recursively bounded by depth, file count, and byte size, sorted
 /// deterministically by normalized relative path).
-pub fn read_dynamic_config_source(path: &std::path::Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+pub fn read_dynamic_config_source(
+    path: &std::path::Path,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
     let meta = std::fs::metadata(path)
         .map_err(|e| format!("failed to stat dynamic config '{}': {e}", path.display()))?;
     if meta.is_dir() {
@@ -669,7 +672,9 @@ fn build_file_provider_config(
             opts.strict_booleans = true;
             let file_cfg =
                 serde_saphyr::from_str_with_options::<TraefikDynamicConfig>(content, opts)
-                    .map_err(|e| format!("invalid YAML in static dynamic config '{rel_path}': {e}"))?;
+                    .map_err(|e| {
+                        format!("invalid YAML in static dynamic config '{rel_path}': {e}")
+                    })?;
             base.merge(file_cfg);
         }
     }
@@ -749,7 +754,12 @@ fn collect_watched_local_files(
                 }
             }
             if let Some(ba) = &mw.basic_auth {
-                if let Some(p) = ba.users_file.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(p) = ba
+                    .users_file
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     map.insert(
                         PathBuf::from(p),
                         crate::middleware::traefik_http::MAX_USERS_FILE_BYTES,
@@ -757,7 +767,12 @@ fn collect_watched_local_files(
                 }
             }
             if let Some(da) = &mw.digest_auth {
-                if let Some(p) = da.users_file.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(p) = da
+                    .users_file
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     map.insert(
                         PathBuf::from(p),
                         crate::middleware::traefik_http::MAX_USERS_FILE_BYTES,

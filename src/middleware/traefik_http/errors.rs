@@ -194,21 +194,22 @@ impl CompiledErrors {
                 return None;
             }
             Err(_) => {
-                warn!(status = original_status.as_u16(), "errors middleware timed out fetching custom error page");
+                warn!(
+                    status = original_status.as_u16(),
+                    "errors middleware timed out fetching custom error page"
+                );
                 return None;
             }
         };
 
         let (resp_parts, resp_body) = resp.into_parts();
-        let body_bytes = match tokio::time::timeout_at(
-            dl,
-            read_limited_body(resp_body, MAX_ERROR_PAGE_BYTES),
-        )
-        .await
-        {
-            Ok(Ok(b)) => b,
-            _ => return None,
-        };
+        let body_bytes =
+            match tokio::time::timeout_at(dl, read_limited_body(resp_body, MAX_ERROR_PAGE_BYTES))
+                .await
+            {
+                Ok(Ok(b)) => b,
+                _ => return None,
+            };
 
         let resp_conn_nominated = parse_connection_headers(&resp_parts.headers);
         let mut out_resp = Response::new(full_body(body_bytes));

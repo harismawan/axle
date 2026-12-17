@@ -42,9 +42,13 @@ impl CompiledIpAllowList {
         &self,
         peer_ip: IpAddr,
         client_ip: IpAddr,
+        is_l7_trusted: bool,
         headers: &HeaderMap,
     ) -> Result<(), StatusCode> {
-        let Some(ip) = self.ip_strategy.extract_ip(peer_ip, client_ip, headers) else {
+        let Some(ip) = self
+            .ip_strategy
+            .extract_ip(peer_ip, client_ip, is_l7_trusted, headers)
+        else {
             return Err(self.reject_status_code);
         };
         if self.source_range.iter().any(|net| net.contains(&ip)) {
@@ -84,17 +88,20 @@ mod tests {
         let denied = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
         let v6_denied = IpAddr::V6(Ipv6Addr::LOCALHOST);
 
-        assert!(mw.check(v4, v4, &headers).is_ok());
-        assert!(mw.check(v4_mapped, v4_mapped, &headers).is_ok());
-        assert_eq!(mw.check(denied, denied, &headers), Err(StatusCode::FORBIDDEN));
+        assert!(mw.check(v4, v4, false, &headers).is_ok());
+        assert!(mw.check(v4_mapped, v4_mapped, false, &headers).is_ok());
         assert_eq!(
-            mw.check(v6_denied, v6_denied, &headers),
+            mw.check(denied, denied, false, &headers),
+            Err(StatusCode::FORBIDDEN)
+        );
+        assert_eq!(
+            mw.check(v6_denied, v6_denied, false, &headers),
             Err(StatusCode::FORBIDDEN)
         );
     }
 
     #[test]
-    fn depth_and_excluded_ips_strategies_and_custom_status() {
+    fn depth_and_excluded_ips_strategies_block_untrusted_xff_spoofing() {
         let depth_mw = CompiledIpAllowList::compile(&TraefikIpAllowList {
             source_range: vec!["10.20.0.0/16".into()],
             ip_strategy: Some(TraefikIpStrategy {
@@ -105,14 +112,49 @@ mod tests {
         })
         .unwrap();
 
-        let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let trusted_peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let untrusted_peer = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 55));
         let mut h = HeaderMap::new();
-        h.insert("x-forwarded-for", HeaderValue::from_static("10.20.1.2, 172.16.0.1"));
-        assert!(depth_mw.check(peer, peer, &h).is_ok());
+        h.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("10.20.1.2, 172.16.0.1"),
+        );
+
+        // Trusted proxy honors XFF depth
+        assert!(depth_mw.check(trusted_peer, trusted_peer, true, &h).is_ok());
+        // Direct untrusted peer CANNOT spoof XFF to bypass depth=2
+        assert_eq!(
+            depth_mw.check(untrusted_peer, untrusted_peer, false, &h),
+            Err(StatusCode::NOT_FOUND)
+        );
+
+        // depth=1 on untrusted peer only evaluates peer_ip itself (ignoring forged XFF)
+        let depth1_mw = CompiledIpAllowList::compile(&TraefikIpAllowList {
+            source_range: vec!["10.20.0.0/16".into()],
+            ip_strategy: Some(TraefikIpStrategy {
+                depth: Some(1),
+                excluded_ips: Vec::new(),
+            }),
+            reject_status_code: Some(403),
+        })
+        .unwrap();
+        let mut h_spoof = HeaderMap::new();
+        h_spoof.insert("x-forwarded-for", HeaderValue::from_static("10.20.1.2"));
+        assert_eq!(
+            depth1_mw.check(untrusted_peer, untrusted_peer, false, &h_spoof),
+            Err(StatusCode::FORBIDDEN)
+        );
+        let allowed_peer = IpAddr::V4(Ipv4Addr::new(10, 20, 5, 6));
+        assert!(depth1_mw
+            .check(allowed_peer, allowed_peer, false, &HeaderMap::new())
+            .is_ok());
 
         let mut h_short = HeaderMap::new();
         h_short.insert("x-forwarded-for", HeaderValue::from_static("10.20.1.2"));
-        assert_eq!(depth_mw.check(peer, peer, &h_short), Err(StatusCode::NOT_FOUND));
+        assert_eq!(
+            depth_mw.check(trusted_peer, trusted_peer, true, &h_short),
+            Err(StatusCode::NOT_FOUND)
+        );
 
         let excl_mw = CompiledIpAllowList::compile(&TraefikIpAllowList {
             source_range: vec!["10.20.0.0/16".into()],
@@ -123,6 +165,16 @@ mod tests {
             reject_status_code: None,
         })
         .unwrap();
-        assert!(excl_mw.check(peer, peer, &h).is_ok());
+        // Peer inside excludedIPs (or L7-trusted proxy) can walk XFF
+        let excluded_peer = IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1));
+        assert!(excl_mw
+            .check(excluded_peer, excluded_peer, false, &h)
+            .is_ok());
+        assert!(excl_mw.check(trusted_peer, trusted_peer, true, &h).is_ok());
+        // Direct untrusted peer NOT in excludedIPs CANNOT spoof XFF!
+        assert_eq!(
+            excl_mw.check(untrusted_peer, untrusted_peer, false, &h),
+            Err(StatusCode::FORBIDDEN)
+        );
     }
 }

@@ -1302,7 +1302,9 @@ pub fn translate_pangolin_configs_with_cache(
 
                     if let Some(rp) = &mw.replace_path {
                         let p = rp.path.trim();
-                        if p.bytes().any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace()) {
+                        if p.bytes()
+                            .any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
+                        {
                             warn!(
                                 router = %router_name,
                                 provider = scope.tag(),
@@ -1586,33 +1588,49 @@ pub fn translate_pangolin_configs_with_cache(
 
                     if let Some(buf) = &mw.buffering {
                         if let Some(max_req) = buf.max_request_body_bytes {
-                            if max_req < 0 {
-                                warn!(
-                                    router = %router_name,
-                                    middleware = %mw_ref,
-                                    "negative buffering.maxRequestBodyBytes; failing closed with 500"
-                                );
-                                injected_mw_failed = true;
-                            } else if max_req > 0 {
-                                let lim = max_req as usize;
-                                max_request_body_bytes = Some(
-                                    max_request_body_bytes.map_or(lim, |prev| prev.min(lim)),
-                                );
+                            match usize::try_from(max_req) {
+                                Err(_) => {
+                                    warn!(
+                                        router = %router_name,
+                                        middleware = %mw_ref,
+                                        value = max_req,
+                                        "invalid/overflowing buffering.maxRequestBodyBytes; failing closed with 500"
+                                    );
+                                    injected_mw_failed = true;
+                                }
+                                Ok(0) => {}
+                                Ok(raw_lim) => {
+                                    // Remote `@http` config can only tighten (never raise) server max_body_bytes.
+                                    let lim = if mw_scope == ProviderScope::Http {
+                                        raw_lim.min(opts.server.max_body_bytes)
+                                    } else {
+                                        raw_lim
+                                    };
+                                    max_request_body_bytes = Some(
+                                        max_request_body_bytes.map_or(lim, |prev| prev.min(lim)),
+                                    );
+                                }
                             }
                         }
                         if let Some(max_resp) = buf.max_response_body_bytes {
-                            if max_resp < 0 {
-                                warn!(
-                                    router = %router_name,
-                                    middleware = %mw_ref,
-                                    "negative buffering.maxResponseBodyBytes; failing closed with 500"
-                                );
-                                injected_mw_failed = true;
-                            } else if max_resp > 0 {
-                                let lim = max_resp as usize;
-                                max_response_body_bytes = Some(
-                                    max_response_body_bytes.map_or(lim, |prev| prev.min(lim)),
-                                );
+                            match usize::try_from(max_resp) {
+                                Err(_) => {
+                                    warn!(
+                                        router = %router_name,
+                                        middleware = %mw_ref,
+                                        value = max_resp,
+                                        "invalid/overflowing buffering.maxResponseBodyBytes; failing closed with 500"
+                                    );
+                                    injected_mw_failed = true;
+                                }
+                                Ok(0) => {}
+                                Ok(raw_lim) => {
+                                    // Cap response buffering limit at server.max_body_bytes to prevent OOM.
+                                    let lim = raw_lim.min(opts.server.max_body_bytes);
+                                    max_response_body_bytes = Some(
+                                        max_response_body_bytes.map_or(lim, |prev| prev.min(lim)),
+                                    );
+                                }
                             }
                         }
                     }
@@ -1714,6 +1732,7 @@ pub fn translate_pangolin_configs_with_cache(
                 let (mut backends, sticky_cookie, static_status) =
                     if badger_failed || crowdsec_failed || injected_mw_failed {
                         redirect_cfg = None;
+                        cors = None;
                         (Vec::new(), None, Some(500))
                     } else if redirect_cfg.is_some() || is_noop_service {
                         (Vec::new(), None, None)
@@ -2114,7 +2133,8 @@ fn build_cors_from_traefik_headers(
                 .to_string(),
         );
     }
-    let mut allow_origin_regexes = Vec::with_capacity(hdrs.access_control_allow_origin_list_regex.len());
+    let mut allow_origin_regexes =
+        Vec::with_capacity(hdrs.access_control_allow_origin_list_regex.len());
     for pat in &hdrs.access_control_allow_origin_list_regex {
         let trimmed = pat.trim();
         if trimmed.is_empty() {
@@ -2130,7 +2150,8 @@ fn build_cors_from_traefik_headers(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    if !allow_methods.is_empty() && http::HeaderValue::from_str(&allow_methods.join(", ")).is_err() {
+    if !allow_methods.is_empty() && http::HeaderValue::from_str(&allow_methods.join(", ")).is_err()
+    {
         return Err("invalid accessControlAllowMethods header value".to_string());
     }
     let allow_headers: Vec<String> = hdrs
@@ -2139,7 +2160,8 @@ fn build_cors_from_traefik_headers(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    if !allow_headers.is_empty() && http::HeaderValue::from_str(&allow_headers.join(", ")).is_err() {
+    if !allow_headers.is_empty() && http::HeaderValue::from_str(&allow_headers.join(", ")).is_err()
+    {
         return Err("invalid accessControlAllowHeaders header value".to_string());
     }
     let expose_headers: Vec<String> = hdrs
@@ -2192,10 +2214,14 @@ fn parse_circuit_breaker_config(
         parse_traefik_duration(cp, false)?;
     }
 
+    let parsed_recovery = match cb.recovery_duration.as_deref() {
+        Some(rec) => Some(parse_traefik_duration(rec, false)?),
+        None => None,
+    };
     let timeout = if let Some(fb) = cb.fallback_duration.as_deref() {
         parse_traefik_duration(fb, false)?
-    } else if let Some(rec) = cb.recovery_duration.as_deref() {
-        parse_traefik_duration(rec, false)?
+    } else if let Some(rec) = parsed_recovery {
+        rec
     } else {
         std::time::Duration::from_secs(10)
     };
@@ -2940,9 +2966,10 @@ http:
         // stripPrefixRegex and replacePath in ordered path_ops
         let ep2 = CompiledPangolinEndpoint {
             path_ops: vec![
-                CompiledPathOp::StripPrefixRegex(vec![
-                    SimpleRegex::new(r"^(?:/api/v[0-9]+/[a-z]+)").unwrap(),
-                ]),
+                CompiledPathOp::StripPrefixRegex(vec![SimpleRegex::new(
+                    r"^(?:/api/v[0-9]+/[a-z]+)",
+                )
+                .unwrap()]),
                 CompiledPathOp::AddPrefix("/svc".into()),
             ],
             ..Default::default()
@@ -2991,6 +3018,15 @@ http:
         })
         .is_err());
 
+        // Malformed recoveryDuration must fail closed even when fallbackDuration is also set
+        assert!(parse_circuit_breaker_config(&TraefikCircuitBreaker {
+            expression: "NetworkErrorRatio() > 0.3".into(),
+            fallback_duration: Some("10s".into()),
+            recovery_duration: Some("not-a-duration".into()),
+            ..Default::default()
+        })
+        .is_err());
+
         // Remote @http basicAuth.usersFile MUST fail closed (static_status == Some(500))
         let http_json = r#"{
             "http": {
@@ -3033,5 +3069,45 @@ http:
                 "remote @http usersFile must fail closed with 500"
             );
         }
+
+        // Remote @http buffering MUST NOT raise maxRequestBodyBytes or maxResponseBodyBytes
+        // above server.max_body_bytes.
+        let http_buf_json = r#"{
+            "http": {
+                "middlewares": {
+                    "huge-buf": {
+                        "buffering": {
+                            "maxRequestBodyBytes": 999999999,
+                            "maxResponseBodyBytes": 999999999
+                        }
+                    }
+                },
+                "routers": {
+                    "r-buf": { "rule": "Host(`buf.example.com`)", "service": "s1", "middlewares": ["huge-buf"] }
+                },
+                "services": {
+                    "s1": { "loadBalancer": { "servers": [{ "url": "http://127.0.0.1:9001" }] } }
+                }
+            }
+        }"#;
+        let http_buf_cfg: TraefikDynamicConfig = serde_json::from_str(http_buf_json).unwrap();
+        let mut bounded_opts = opts.clone();
+        bounded_opts.server.max_body_bytes = 4096;
+        let out_buf = translate_pangolin_configs(
+            &TraefikDynamicConfig::default(),
+            &http_buf_cfg,
+            &bounded_opts,
+        );
+        assert_eq!(
+            out_buf.gateway_config.endpoints[0].max_body_bytes,
+            Some(4096)
+        );
+        assert_eq!(
+            out_buf.pangolin_extras[0]
+                .as_ref()
+                .unwrap()
+                .max_response_body_bytes,
+            Some(4096)
+        );
     }
 }

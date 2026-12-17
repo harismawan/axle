@@ -367,6 +367,15 @@ impl CompiledCompression {
 
     #[inline]
     fn is_content_type_eligible(&self, ct: Option<&str>) -> bool {
+        // Never buffer or compress streaming protocols (SSE / gRPC), even when `included_content_types`
+        // contains broad patterns like `text/*` or `*/*`.
+        if let Some(ct) = ct {
+            if starts_with_ignore_ascii_case(ct, "text/event-stream")
+                || starts_with_ignore_ascii_case(ct, "application/grpc")
+            {
+                return false;
+            }
+        }
         if !self.included_content_types.is_empty() {
             let Some(ct) = ct else {
                 return false;
@@ -777,7 +786,10 @@ mod tests {
 
         // Included matches application/json and text/plain, excludes text/csv and application/xml
         let mut h_json = HeaderMap::new();
-        h_json.insert(CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
+        h_json.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        );
         assert!(comp.should_compress(64, &h_json));
 
         let mut h_csv = HeaderMap::new();
@@ -787,5 +799,28 @@ mod tests {
         let mut h_xml = HeaderMap::new();
         h_xml.insert(CONTENT_TYPE, HeaderValue::from_static("application/xml"));
         assert!(!comp.should_compress(64, &h_xml));
+
+        // SSE and gRPC must NEVER be compressed even with wildcard included_content_types
+        let broad = CompiledCompression::compile(&CompressionConfig {
+            enabled: true,
+            min_bytes: 16,
+            gzip: true,
+            brotli: true,
+            excluded_content_types: Vec::new(),
+            included_content_types: vec!["text/*".into(), "*/*".into()],
+            default_encoding: None,
+        });
+        let mut h_sse = HeaderMap::new();
+        h_sse.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+        assert!(!broad.should_compress(256, &h_sse));
+        assert!(!broad.could_compress_headers(&h_sse));
+
+        let mut h_grpc = HeaderMap::new();
+        h_grpc.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/grpc+proto"),
+        );
+        assert!(!broad.should_compress(256, &h_grpc));
+        assert!(!broad.could_compress_headers(&h_grpc));
     }
 }

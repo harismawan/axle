@@ -2158,7 +2158,8 @@ pub struct CompiledPangolinEndpoint {
     pub router_name: String,
     pub crowdsecs: Vec<Arc<crate::middleware::crowdsec::CompiledCrowdSec>>,
     pub badgers: Vec<Arc<crate::middleware::badger::CompiledBadger>>,
-    pub ip_allow_lists: Vec<Arc<crate::middleware::traefik_http::ip_allow_list::CompiledIpAllowList>>,
+    pub ip_allow_lists:
+        Vec<Arc<crate::middleware::traefik_http::ip_allow_list::CompiledIpAllowList>>,
     pub basic_auths: Vec<Arc<crate::middleware::traefik_http::basic_auth::CompiledBasicAuth>>,
     pub digest_auths: Vec<Arc<crate::middleware::traefik_http::digest_auth::CompiledDigestAuth>>,
     pub forward_auths: Vec<Arc<crate::middleware::traefik_http::forward_auth::CompiledForwardAuth>>,
@@ -2227,8 +2228,7 @@ impl CompiledPangolinEndpoint {
                 CompiledPathOp::StripPrefixRegex(regexes) => {
                     for re in regexes {
                         let raw_end = if allow_encoded_slash {
-                            if let Some((decoded, byte_map)) =
-                                decode_encoded_slashes_with_map(&cur)
+                            if let Some((decoded, byte_map)) = decode_encoded_slashes_with_map(&cur)
                             {
                                 re.captures(&decoded)
                                     .and_then(|c| c.first().copied().flatten())

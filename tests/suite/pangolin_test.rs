@@ -3867,7 +3867,9 @@ async fn test_pangolin_auth_and_ip_middlewares_basic_digest_forward_ip_allow() {
         Response::builder()
             .status(StatusCode::OK)
             .header("content-type", "application/json")
-            .body(Full::new(Bytes::from(serde_json::to_vec(&payload).unwrap())))
+            .body(Full::new(Bytes::from(
+                serde_json::to_vec(&payload).unwrap(),
+            )))
             .unwrap()
     })
     .await;
@@ -3908,7 +3910,10 @@ async fn test_pangolin_auth_and_ip_middlewares_basic_digest_forward_ip_allow() {
                 .header("X-Auth-User", "alice")
                 .header("X-Custom-Role", "admin")
                 .header("X-Ignored-Auth-Hdr", "should-not-copy")
-                .header("X-Seen-Xf", format!("{req_method}|{xf_method}|{xf_host}|{xf_for}|{body_str}"))
+                .header(
+                    "X-Seen-Xf",
+                    format!("{req_method}|{xf_method}|{xf_host}|{xf_for}|{body_str}"),
+                )
                 .header(SET_COOKIE, "auth_session=tok123; Path=/; HttpOnly")
                 .header(SET_COOKIE, "other_cookie=ignored; Path=/")
                 .body(Full::new(Bytes::new()))
@@ -3924,10 +3929,8 @@ async fn test_pangolin_auth_and_ip_middlewares_basic_digest_forward_ip_allow() {
     .await;
 
     // Create local usersFile for @file basicAuth
-    let users_file = std::env::temp_dir().join(format!(
-        "axle_basic_users_{}.htpasswd",
-        std::process::id()
-    ));
+    let users_file =
+        std::env::temp_dir().join(format!("axle_basic_users_{}.htpasswd", std::process::id()));
     let sha1_b64 = base64::engine::general_purpose::STANDARD.encode(
         aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY, b"filepass")
             .as_ref(),
@@ -3986,7 +3989,7 @@ http:
         address: "http://{fa_addr}/check"
         trustForwardHeader: false
         authResponseHeaders: ["X-Auth-User", "X-Seen-Xf"]
-        authResponseHeadersRegex: "^x-custom-"
+        authResponseHeadersRegex: "^X-Custom-"
         addAuthCookiesToResponse: ["auth_session"]
     fa-body:
       forwardAuth:
@@ -4122,6 +4125,7 @@ http:
         .unwrap();
     assert_eq!(r.status(), 451);
 
+    // Direct untrusted peer CANNOT bypass ipAllowList depth=2 via forged X-Forwarded-For
     let r = client
         .get(format!("http://{gw_addr}/"))
         .header(HOST, "ip-depth.example.com")
@@ -4129,16 +4133,11 @@ http:
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), 200);
-
-    let r = client
-        .get(format!("http://{gw_addr}/"))
-        .header(HOST, "ip-depth.example.com")
-        .header("X-Forwarded-For", "203.0.113.9, 10.0.0.1")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 403);
+    assert_eq!(
+        r.status(),
+        403,
+        "untrusted direct peer must not bypass ipAllowList depth via forged XFF"
+    );
 
     // Empty sourceRange fails closed with 500
     let r = client
@@ -4248,6 +4247,25 @@ http:
     assert_eq!(da_body["headers"]["x-digest-user"], "duser");
     assert!(da_body["headers"].get("authorization").is_none());
 
+    // Query-string tampering replay: Digest computed for `/vault` MUST be rejected on `/vault?tampered=1`
+    let r_da_tampered = client
+        .get(format!("http://{gw_addr}/vault?tampered=1"))
+        .header(HOST, "da.example.com")
+        .header(
+            "Authorization",
+            format!(
+                "Digest username=\"duser\", realm=\"drealm\", nonce=\"{nonce}\", uri=\"/vault\", qop=auth, nc=00000001, cnonce=\"mycnonce\", response=\"{resp_hex}\", algorithm=SHA-256"
+            ),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r_da_tampered.status(),
+        401,
+        "Digest computed for /vault must be rejected on /vault?tampered=1"
+    );
+
     // 4. forwardAuth (2xx header copy + spoof stripping + cookies + non-2xx passthrough + forwardBody)
     let r_fa_deny = client
         .get(format!("http://{gw_addr}/private"))
@@ -4256,7 +4274,10 @@ http:
         .await
         .unwrap();
     assert_eq!(r_fa_deny.status(), 402);
-    assert_eq!(r_fa_deny.headers().get("x-auth-denied").unwrap(), "missing-token");
+    assert_eq!(
+        r_fa_deny.headers().get("x-auth-denied").unwrap(),
+        "missing-token"
+    );
     assert_eq!(r_fa_deny.text().await.unwrap(), "paywall required");
 
     let r_fa_ok = client
@@ -4311,12 +4332,142 @@ http:
         "POST|POST|fa-body.example.com|127.0.0.1|payload-123"
     );
 
+    // 5. Trusted proxy honors ipAllowList depth & excludedIPs, while untrusted direct peer is denied
+    let ip_strat_yaml = format!(
+        r#"
+http:
+  middlewares:
+    ip-depth:
+      ipAllowList:
+        sourceRange: ["198.51.100.0/24"]
+        ipStrategy:
+          depth: 2
+    ip-excl:
+      ipAllowList:
+        sourceRange: ["198.51.100.0/24"]
+        ipStrategy:
+          excludedIPs: ["10.0.0.0/8"]
+  routers:
+    r-depth:
+      rule: "Host(`strat-depth.example.com`)"
+      service: echo-svc
+      entryPoints: [web]
+      middlewares: [ip-depth]
+    r-excl:
+      rule: "Host(`strat-excl.example.com`)"
+      service: echo-svc
+      entryPoints: [web]
+      middlewares: [ip-excl]
+  services:
+    echo-svc:
+      loadBalancer:
+        servers:
+          - url: "http://{echo_addr}"
+"#
+    );
+    let strat_cfg: TraefikDynamicConfig = serde_saphyr::from_str(&ip_strat_yaml).unwrap();
+
+    // 5a. Untrusted direct peer (not in trusted_proxies and not in excludedIPs) cannot spoof XFF
+    let ut_tr = translate_pangolin_configs(&strat_cfg, &TraefikDynamicConfig::default(), &opts);
+    let ut_state = GatewayState::from_pangolin(
+        &ut_tr.gateway_config,
+        ut_tr.pangolin_extras,
+        ut_tr.route_specs,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let ut_holder = Arc::new(ArcSwap::from_pointee(ut_state));
+    let ut_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ut_addr = ut_listener.local_addr().unwrap();
+    let (ut_stop_tx, mut ut_stop_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let _ = serve_with_listener(ut_listener, ut_holder, None, async move {
+            let _ = ut_stop_rx.changed().await;
+        })
+        .await;
+    });
+
+    let r_spoof_excl = client
+        .get(format!("http://{ut_addr}/"))
+        .header(HOST, "strat-excl.example.com")
+        .header("X-Forwarded-For", "198.51.100.7, 10.0.0.1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r_spoof_excl.status(),
+        403,
+        "untrusted direct peer not in excludedIPs must not bypass ipAllowList via forged XFF"
+    );
+    let _ = ut_stop_tx.send(true);
+
+    // 5b. L7-trusted proxy (127.0.0.1/32 in server.trusted_proxies) honors depth & excludedIPs
+    let trusted_opts = TranslatorOptions {
+        server: ServerConfig {
+            trusted_proxies: vec!["127.0.0.1/32".into()],
+            ..Default::default()
+        },
+        ..opts
+    };
+    let tp_tr =
+        translate_pangolin_configs(&strat_cfg, &TraefikDynamicConfig::default(), &trusted_opts);
+    let tp_state = GatewayState::from_pangolin(
+        &tp_tr.gateway_config,
+        tp_tr.pangolin_extras,
+        tp_tr.route_specs,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let tp_holder = Arc::new(ArcSwap::from_pointee(tp_state));
+    let tp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tp_addr = tp_listener.local_addr().unwrap();
+    let (tp_stop_tx, mut tp_stop_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let _ = serve_with_listener(tp_listener, tp_holder, None, async move {
+            let _ = tp_stop_rx.changed().await;
+        })
+        .await;
+    });
+
+    let r_tp_depth_ok = client
+        .get(format!("http://{tp_addr}/"))
+        .header(HOST, "strat-depth.example.com")
+        .header("X-Forwarded-For", "198.51.100.7, 10.0.0.1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_tp_depth_ok.status(), 200);
+
+    let r_tp_depth_deny = client
+        .get(format!("http://{tp_addr}/"))
+        .header(HOST, "strat-depth.example.com")
+        .header("X-Forwarded-For", "203.0.113.9, 10.0.0.1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_tp_depth_deny.status(), 403);
+
+    let r_tp_excl_ok = client
+        .get(format!("http://{tp_addr}/"))
+        .header(HOST, "strat-excl.example.com")
+        .header("X-Forwarded-For", "198.51.100.7, 10.0.0.1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_tp_excl_ok.status(), 200);
+
+    let _ = tp_stop_tx.send(true);
     let _ = stop_tx.send(true);
     let _ = std::fs::remove_file(&users_file);
 }
 
 #[tokio::test]
-async fn test_pangolin_core_middlewares_compress_cors_paths_ratelimit_inflight_buffering_errors_cb_retry() {
+async fn test_pangolin_core_middlewares_compress_cors_paths_ratelimit_inflight_buffering_errors_cb_retry(
+) {
     use std::io::Read as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -4371,7 +4522,9 @@ async fn test_pangolin_core_middlewares_compress_cors_paths_ratelimit_inflight_b
             .status(StatusCode::OK)
             .header("content-type", "text/html")
             .header("x-error-page", "custom")
-            .body(Full::new(Bytes::from(format!("<h1>Error page for {p}</h1>"))))
+            .body(Full::new(Bytes::from(format!(
+                "<h1>Error page for {p}</h1>"
+            ))))
             .unwrap()
     })
     .await;
@@ -4397,6 +4550,26 @@ async fn test_pangolin_core_middlewares_compress_cors_paths_ratelimit_inflight_b
         }
     })
     .await;
+
+    // Raw TCP chunked HTTP/1.1 upstream without Content-Type for contentType.autoDetect chunked test
+    let chunked_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let chunked_addr = chunked_listener.local_addr().unwrap();
+    let (chunked_stop_tx, mut chunked_stop_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                _ = chunked_stop_rx.changed() => break,
+                res = chunked_listener.accept() => res,
+            };
+            let Ok((mut stream, _)) = accepted else { break };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let resp = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n10\r\n{\"chunked\":true}\r\n0\r\n\r\n";
+                let _ = stream.write_all(resp).await;
+            });
+        }
+    });
 
     // Failing backend for circuitBreaker (fails first 2 calls with 500, then succeeds)
     let cb_hits = Arc::new(AtomicUsize::new(0));
@@ -4451,6 +4624,16 @@ http:
         burst: 1
         sourceCriterion:
           requestHeaderName: "X-Tenant"
+    mw-rl-host:
+      rateLimit:
+        average: 60
+        period: "1m"
+        burst: 1
+        sourceCriterion:
+          requestHost: true
+    mw-bad-ip:
+      ipAllowList:
+        sourceRange: []
     mw-inflight:
       inFlightReq:
         amount: 1
@@ -4539,6 +4722,21 @@ http:
       service: comp-svc
       entryPoints: [web]
       middlewares: [mw-ct-off]
+    r-ct-chunked:
+      rule: "Host(`ct-chunked.example.com`)"
+      service: chunked-svc
+      entryPoints: [web]
+      middlewares: [mw-ct-auto]
+    r-rl-host:
+      rule: "Host(`hostrl.example.com`)"
+      service: echo-svc
+      entryPoints: [web]
+      middlewares: [mw-rl-host]
+    r-broken-cors:
+      rule: "Host(`broken-cors.example.com`)"
+      service: echo-svc
+      entryPoints: [web]
+      middlewares: [mw-cors, mw-bad-ip]
   services:
     echo-svc:
       loadBalancer:
@@ -4568,6 +4766,10 @@ http:
       loadBalancer:
         servers:
           - url: "http://{cb_addr}"
+    chunked-svc:
+      loadBalancer:
+        servers:
+          - url: "http://{chunked_addr}"
 "#
     );
 
@@ -4584,8 +4786,7 @@ http:
         disable_default_cf_ips: true,
         allow_raw_resources: false,
     };
-    let translated =
-        translate_pangolin_configs(&file_cfg, &TraefikDynamicConfig::default(), &opts);
+    let translated = translate_pangolin_configs(&file_cfg, &TraefikDynamicConfig::default(), &opts);
     let state = GatewayState::from_pangolin(
         &translated.gateway_config,
         translated.pangolin_extras,
@@ -4656,14 +4857,20 @@ http:
         "https://app.allowed.test"
     );
     assert_eq!(
-        r_pre.headers().get("access-control-allow-credentials").unwrap(),
+        r_pre
+            .headers()
+            .get("access-control-allow-credentials")
+            .unwrap(),
         "true"
     );
     assert_eq!(
         r_pre.headers().get("access-control-allow-methods").unwrap(),
         "GET, POST"
     );
-    assert_eq!(r_pre.headers().get("access-control-max-age").unwrap(), "600");
+    assert_eq!(
+        r_pre.headers().get("access-control-max-age").unwrap(),
+        "600"
+    );
 
     let r_cors_bad = client
         .get(format!("http://{gw_addr}/api"))
@@ -4673,7 +4880,10 @@ http:
         .await
         .unwrap();
     assert_eq!(r_cors_bad.status(), 200);
-    assert!(r_cors_bad.headers().get("access-control-allow-origin").is_none());
+    assert!(r_cors_bad
+        .headers()
+        .get("access-control-allow-origin")
+        .is_none());
 
     // 3. stripPrefixRegex & replacePath
     let r_sp = client
@@ -4775,9 +4985,12 @@ http:
         .unwrap();
     assert_eq!(r_err.status(), 404);
     assert_eq!(r_err.headers().get("x-error-page").unwrap(), "custom");
-    assert_eq!(r_err.text().await.unwrap(), "<h1>Error page for /404.html</h1>");
+    assert_eq!(
+        r_err.text().await.unwrap(),
+        "<h1>Error page for /404.html</h1>"
+    );
 
-    // 8. contentType (autoDetect: false vs true)
+    // 8. contentType (autoDetect: false vs true, including chunked HTTP/1.1 without Content-Type)
     let r_ct_off = client
         .get(format!("http://{gw_addr}/no-ct"))
         .header(HOST, "ct-off.example.com")
@@ -4797,6 +5010,74 @@ http:
     assert_eq!(
         r_ct_on.headers().get("content-type").unwrap(),
         "application/json"
+    );
+
+    let r_ct_chunked = client
+        .get(format!("http://{gw_addr}/"))
+        .header(HOST, "ct-chunked.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ct_chunked.status(), 200);
+    assert_eq!(
+        r_ct_chunked.headers().get("content-type").unwrap(),
+        "application/json",
+        "chunked HTTP/1.1 response without Content-Type must be auto-detected when autoDetect: true"
+    );
+    assert_eq!(r_ct_chunked.text().await.unwrap(), "{\"chunked\":true}");
+
+    // 8b. HEAD through errors middleware preserves Content-Length with empty body
+    let r_err_head = client
+        .head(format!("http://{gw_addr}/missing"))
+        .header(HOST, "err.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_err_head.status(), 404);
+    assert!(
+        r_err_head
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0)
+            > 0
+    );
+    assert!(r_err_head.bytes().await.unwrap().is_empty());
+
+    // 8c. rateLimit sourceCriterion.requestHost: true is case-insensitive on HTTP/1.1
+    let r_hrl1 = client
+        .get(format!("http://{gw_addr}/"))
+        .header(HOST, "hostrl.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_hrl1.status(), 200);
+    let r_hrl2 = client
+        .get(format!("http://{gw_addr}/"))
+        .header(HOST, "HOSTRL.EXAMPLE.COM")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r_hrl2.status(),
+        429,
+        "uppercase Host must share the same requestHost rate-limit bucket"
+    );
+
+    // 8d. Fail-closed router (static_status: 500) with CORS must NOT answer OPTIONS preflight with 204
+    let r_broken_pre = client
+        .request(http::Method::OPTIONS, format!("http://{gw_addr}/api"))
+        .header(HOST, "broken-cors.example.com")
+        .header("Origin", "https://app.allowed.test")
+        .header("Access-Control-Request-Method", "POST")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r_broken_pre.status(),
+        500,
+        "fail-closed router must return 500 on OPTIONS preflight, not 204"
     );
 
     // 9. retry (3 attempts -> recovers transparently after 2x 503)
@@ -4826,8 +5107,16 @@ http:
         .send()
         .await
         .unwrap();
-    assert_eq!(r_open.status(), 429, "open circuitBreaker must return custom responseCode 429");
-    assert_eq!(cb_hits.load(Ordering::SeqCst), 2, "open breaker must not hit upstream");
+    assert_eq!(
+        r_open.status(),
+        429,
+        "open circuitBreaker must return custom responseCode 429"
+    );
+    assert_eq!(
+        cb_hits.load(Ordering::SeqCst),
+        2,
+        "open breaker must not hit upstream"
+    );
 
     tokio::time::sleep(Duration::from_millis(180)).await;
     let r_healed = client
@@ -4839,6 +5128,7 @@ http:
     assert_eq!(r_healed.status(), 200);
     assert_eq!(r_healed.text().await.unwrap(), "cb-healed");
 
+    let _ = chunked_stop_tx.send(true);
     let _ = stop_tx.send(true);
 }
 
@@ -4851,7 +5141,9 @@ async fn test_pangolin_pass_tls_client_cert_pem_and_info_filtering() {
     // Generate CA, server cert, and client cert with CN, O, OU, SANs
     let mut ca_params = rcgen::CertificateParams::new(vec![]).unwrap();
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    ca_params.distinguished_name.push(rcgen::DnType::CommonName, "Test CA");
+    ca_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "Test CA");
     let ca_key = rcgen::KeyPair::generate().unwrap();
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
     let ca_issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
@@ -5079,8 +5371,14 @@ http:
         !info1.contains("SecretOrg"),
         "filtered info must exclude Organization: {info1}"
     );
-    assert!(!info1.contains("NB%3D"), "filtered info must exclude NB: {info1}");
-    assert!(!info1.contains("NA%3D"), "filtered info must exclude NA: {info1}");
+    assert!(
+        !info1.contains("NB%3D"),
+        "filtered info must exclude NB: {info1}"
+    );
+    assert!(
+        !info1.contains("NA%3D"),
+        "filtered info must exclude NA: {info1}"
+    );
     assert!(
         !info1.contains("Issuer%3D"),
         "filtered info must exclude Issuer: {info1}"
@@ -5093,7 +5391,9 @@ http:
         expected_pem_encoded
     );
     assert!(
-        j2["headers"].get("x-forwarded-tls-client-cert-info").is_none(),
+        j2["headers"]
+            .get("x-forwarded-tls-client-cert-info")
+            .is_none(),
         "pem-only route must strip spoofed X-Forwarded-Tls-Client-Cert-Info and not emit info"
     );
 

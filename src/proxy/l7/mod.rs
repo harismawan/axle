@@ -1636,6 +1636,7 @@ async fn handle_request_parts(
                 )
             };
             let effective_cors = match preflight_ep {
+                Some(ep) if ep.static_status.is_some() => None,
                 Some(ep) => ep.cors.as_ref(),
                 None => state.config.cors.as_ref(),
             };
@@ -2787,7 +2788,9 @@ async fn dispatch_request<'a>(
                 .pangolin
                 .as_ref()
                 .and_then(|pg| pg.rate_limit_ip_strategy.as_ref())
-                .and_then(|strat| strat.extract_ip(peer_ip, client_ip, &parts.headers))
+                .and_then(|strat| {
+                    strat.extract_ip(peer_ip, client_ip, is_l7_trusted, &parts.headers)
+                })
                 .unwrap_or(client_ip);
             #[cfg(not(feature = "pangolin"))]
             let rl_client_ip = client_ip;
@@ -2796,17 +2799,17 @@ async fn dispatch_request<'a>(
             let rl_host_override = endpoint
                 .pangolin
                 .as_ref()
-                .is_some_and(|pg| pg.rate_limit_use_host)
-                && !parts.headers.contains_key(http::header::HOST);
+                .is_some_and(|pg| pg.rate_limit_use_host);
             #[cfg(not(feature = "pangolin"))]
             let rl_host_override = false;
 
             let rl_resp = if rl_host_override {
-                let host_bytes = validated_host
+                let host_norm = validated_host
                     .or_else(|| extract_request_host(parts))
                     .unwrap_or("")
-                    .as_bytes();
-                let key = IdentityBucketKey::from_identity_bytes(host_bytes);
+                    .trim()
+                    .to_ascii_lowercase();
+                let key = IdentityBucketKey::from_identity_bytes(host_norm.as_bytes());
                 let decision = match rl {
                     EffectiveRateLimiter::Local(l) => l.check_with_identity(key),
                     EffectiveRateLimiter::Cluster(c) => match c.try_check_identity_sync(key) {
@@ -3072,7 +3075,7 @@ async fn dispatch_request<'a>(
         if !pg.in_flight_reqs.is_empty() {
             let host_opt = validated_host.or_else(|| extract_request_host(parts));
             for ifr in &pg.in_flight_reqs {
-                match ifr.try_acquire(peer_ip, client_ip, &parts.headers, host_opt) {
+                match ifr.try_acquire(peer_ip, client_ip, is_l7_trusted, &parts.headers, host_opt) {
                     Some(guard) => _in_flight_guards.push(guard),
                     None => {
                         state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
@@ -3138,7 +3141,9 @@ async fn dispatch_request<'a>(
         // Native Traefik `ipAllowList` / `ipWhiteList` check.
         if !pg.ip_allow_lists.is_empty() {
             for ip_mw in &pg.ip_allow_lists {
-                if let Err(reject_status) = ip_mw.check(peer_ip, client_ip, &parts.headers) {
+                if let Err(reject_status) =
+                    ip_mw.check(peer_ip, client_ip, is_l7_trusted, &parts.headers)
+                {
                     let mut resp = error_json(
                         reject_status,
                         reject_status.canonical_reason().unwrap_or("forbidden"),
@@ -3291,7 +3296,7 @@ async fn dispatch_request<'a>(
                 .path_and_query()
                 .map(|pq| pq.as_str())
                 .unwrap_or(path);
-            match da.authenticate(parts.method.as_str(), req_pq, path, cur_hdrs) {
+            match da.authenticate(parts.method.as_str(), req_pq, cur_hdrs) {
                 crate::middleware::traefik_http::digest_auth::DigestAuthResult::Authenticated {
                     username,
                     remove_authorization,
@@ -3412,10 +3417,14 @@ async fn dispatch_request<'a>(
                             hdrs.remove(rm);
                             propagated_headers.retain(|(k, _)| k != rm);
                         }
+                        // Remove each distinct auth response header name once before appending
+                        // all values so multi-value headers from the auth server are preserved.
+                        for (k, _) in &mut_data.set_request_headers {
+                            hdrs.remove(k);
+                            propagated_headers.retain(|(existing, _)| existing != k);
+                        }
                         for (k, v) in mut_data.set_request_headers {
-                            hdrs.remove(&k);
-                            let _ = hdrs.try_insert(k.clone(), v.clone());
-                            propagated_headers.retain(|(existing, _)| existing != &k);
+                            let _ = hdrs.try_append(k.clone(), v.clone());
                             propagated_headers.push((k, v));
                         }
                         ov.resp_headers
@@ -4001,6 +4010,14 @@ async fn dispatch_request<'a>(
                             }
                         }
                         endpoint.apply_response_headers(custom_resp.headers_mut());
+                        if is_head {
+                            let len = custom_resp.body().size_hint().exact().unwrap_or(0);
+                            custom_resp.headers_mut().remove(CONTENT_LENGTH);
+                            let _ = custom_resp
+                                .headers_mut()
+                                .try_insert(CONTENT_LENGTH, HeaderValue::from(len));
+                            *custom_resp.body_mut() = full_body(Bytes::new());
+                        }
                         return (custom_resp, matched_ep);
                     }
                 }

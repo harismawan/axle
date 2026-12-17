@@ -19,10 +19,7 @@ const APR1_ALPHABET: &[u8; 64] =
 enum PasswordHash {
     Sha1([u8; 20]),
     Sha256([u8; 32]),
-    Apr1 {
-        salt: String,
-        expected: [u8; 22],
-    },
+    Apr1 { salt: String, expected: [u8; 22] },
     Bcrypt(ParsedBcryptHash),
 }
 
@@ -64,9 +61,7 @@ impl PasswordHash {
             if salt.is_empty() || salt.len() > 8 {
                 return Err("invalid $apr1$ salt length (expected 1..=8)".to_string());
             }
-            if hash_part.len() != 22
-                || !hash_part.bytes().all(|b| APR1_ALPHABET.contains(&b))
-            {
+            if hash_part.len() != 22 || !hash_part.bytes().all(|b| APR1_ALPHABET.contains(&b)) {
                 return Err("malformed $apr1$ digest encoding".to_string());
             }
             let expected: [u8; 22] = hash_part
@@ -85,7 +80,7 @@ impl PasswordHash {
     }
 
     fn is_expensive(&self) -> bool {
-        matches!(self, Self::Bcrypt(b) if b.cost >= 7)
+        matches!(self, Self::Apr1 { .. }) || matches!(self, Self::Bcrypt(b) if b.cost >= 7)
     }
 
     fn verify(&self, password: &[u8]) -> bool {
@@ -239,7 +234,12 @@ impl CompiledBasicAuth {
                 raw_entries.push(trimmed.to_string());
             }
         }
-        if let Some(uf) = cfg.users_file.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(uf) = cfg
+            .users_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             if !allow_users_file {
                 return Err(
                     "basicAuth.usersFile is disallowed in remote @http config (only allowed in local @file)"
@@ -388,9 +388,8 @@ mod tests {
             aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY, b"s3cr3t")
                 .as_ref(),
         );
-        let sha256_b64 = base64::engine::general_purpose::STANDARD.encode(
-            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b"sha256pass").as_ref(),
-        );
+        let sha256_b64 = base64::engine::general_purpose::STANDARD
+            .encode(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b"sha256pass").as_ref());
         // OpenSSL reference apr1 vectors verified above:
         // openssl passwd -apr1 -salt "abcd1234" "secret123" -> $apr1$abcd1234$G6QdTfBRDUh1G/ll/vAGn0
         // Official OpenBSD bcrypt vector for "abc":
@@ -420,12 +419,39 @@ mod tests {
             h
         };
 
-        assert_eq!(mw.authenticate(&make_hdr("alice:s3cr3t")).await.unwrap().username, "alice");
+        assert_eq!(
+            mw.authenticate(&make_hdr("alice:s3cr3t"))
+                .await
+                .unwrap()
+                .username,
+            "alice"
+        );
         assert!(mw.authenticate(&make_hdr("alice:wrong")).await.is_none());
-        assert_eq!(mw.authenticate(&make_hdr("bob:sha256pass")).await.unwrap().username, "bob");
-        assert_eq!(mw.authenticate(&make_hdr("carol:secret123")).await.unwrap().username, "carol");
-        assert!(mw.authenticate(&make_hdr("carol:secret124")).await.is_none());
-        assert_eq!(mw.authenticate(&make_hdr("dave:abc")).await.unwrap().username, "dave");
+        assert_eq!(
+            mw.authenticate(&make_hdr("bob:sha256pass"))
+                .await
+                .unwrap()
+                .username,
+            "bob"
+        );
+        assert_eq!(
+            mw.authenticate(&make_hdr("carol:secret123"))
+                .await
+                .unwrap()
+                .username,
+            "carol"
+        );
+        assert!(mw
+            .authenticate(&make_hdr("carol:secret124"))
+            .await
+            .is_none());
+        assert_eq!(
+            mw.authenticate(&make_hdr("dave:abc"))
+                .await
+                .unwrap()
+                .username,
+            "dave"
+        );
         assert_eq!(
             mw.authenticate(&make_hdr("eve:abcdefghijklmnopqrstuvwxyz"))
                 .await

@@ -692,10 +692,9 @@ pub async fn execute_passthrough(
 
                         let want_buffered = must_buffer_resp
                             || (!is_ws
-                                && endpoint
-                                    .compression
-                                    .as_ref()
-                                    .is_some_and(|c| c.enabled && c.could_compress_headers(&fresp.headers)))
+                                && endpoint.compression.as_ref().is_some_and(|c| {
+                                    c.enabled && c.could_compress_headers(&fresp.headers)
+                                }))
                             || (content_type_auto_detect
                                 && !fresp.headers.contains_key(http::header::CONTENT_TYPE));
                         let body = match fresp.body {
@@ -704,8 +703,9 @@ pub async fn execute_passthrough(
                                     if b.len() > lim {
                                         return Err(BackendCallError {
                                             status: StatusCode::BAD_GATEWAY,
-                                            message: "upstream response exceeded max_response_body_bytes"
-                                                .into(),
+                                            message:
+                                                "upstream response exceeded max_response_body_bytes"
+                                                    .into(),
                                         });
                                     }
                                 }

@@ -293,7 +293,6 @@ impl CompiledDigestAuth {
         &self,
         method: &str,
         req_uri_pq: &str,
-        req_path: &str,
         headers: &HeaderMap,
     ) -> DigestAuthResult {
         let mut auth_iter = headers.get_all(AUTHORIZATION).iter();
@@ -347,8 +346,8 @@ impl CompiledDigestAuth {
             };
         }
 
-        // Digest URI must match the incoming request target path+query (or path).
-        if uri != req_uri_pq && uri != req_path {
+        // Digest URI must match the exact incoming request target path+query (prevents query-string tampering/replay).
+        if uri != req_uri_pq {
             return DigestAuthResult::Challenge {
                 www_authenticate: self.build_challenges(false),
             };
@@ -383,7 +382,8 @@ impl CompiledDigestAuth {
                         www_authenticate: self.build_challenges(false),
                     };
                 };
-                if nc.is_empty() || cnonce.is_empty() {
+                if nc.len() != 8 || !nc.bytes().all(|b| b.is_ascii_hexdigit()) || cnonce.is_empty()
+                {
                     return DigestAuthResult::Challenge {
                         www_authenticate: self.build_challenges(false),
                     };
@@ -502,7 +502,7 @@ mod tests {
 
         // 1. Unauthenticated returns challenges for both SHA-256 and MD5
         let empty = HeaderMap::new();
-        let nonce = match mw.authenticate("GET", "/secret", "/secret", &empty) {
+        let nonce = match mw.authenticate("GET", "/secret", &empty) {
             DigestAuthResult::Challenge { www_authenticate } => {
                 assert_eq!(www_authenticate.len(), 2);
                 let s = www_authenticate[0].to_str().unwrap();
@@ -525,7 +525,7 @@ mod tests {
             ))
             .unwrap(),
         );
-        match mw.authenticate("GET", "/secret", "/secret", &h_md5) {
+        match mw.authenticate("GET", "/secret", &h_md5) {
             DigestAuthResult::Authenticated { username, .. } => assert_eq!(username, "alice"),
             _ => panic!("expected MD5 auth success"),
         }
@@ -549,7 +549,7 @@ mod tests {
             ))
             .unwrap(),
         );
-        match mw.authenticate("GET", "/secret", "/secret", &h_sha) {
+        match mw.authenticate("GET", "/secret", &h_sha) {
             DigestAuthResult::Authenticated { username, .. } => assert_eq!(username, "bob"),
             _ => panic!("expected SHA-256 auth success"),
         }
@@ -564,7 +564,30 @@ mod tests {
             .unwrap(),
         );
         assert!(matches!(
-            mw.authenticate("GET", "/secret", "/secret", &h_bad_nonce),
+            mw.authenticate("GET", "/secret", &h_bad_nonce),
+            DigestAuthResult::Challenge { .. }
+        ));
+
+        // 5. Query-string tampering: Digest computed for `/secret` must be rejected on `/secret?tampered=1`
+        assert!(matches!(
+            mw.authenticate("GET", "/secret?tampered=1", &h_md5),
+            DigestAuthResult::Challenge { .. }
+        ));
+
+        // 6. Malformed nc (must be exactly 8 hex digits) must be rejected
+        let resp_bad_nc = bytes_to_lower_hex(&md5_digest(
+            format!("{md5_ha1}:{nonce}:1:cnonce1:auth:{ha2_md5}").as_bytes(),
+        ));
+        let mut h_bad_nc = HeaderMap::new();
+        h_bad_nc.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!(
+                "Digest username=\"alice\", realm=\"myrealm\", nonce=\"{nonce}\", uri=\"/secret\", qop=auth, nc=1, cnonce=\"cnonce1\", response=\"{resp_bad_nc}\", algorithm=MD5"
+            ))
+            .unwrap(),
+        );
+        assert!(matches!(
+            mw.authenticate("GET", "/secret", &h_bad_nc),
             DigestAuthResult::Challenge { .. }
         ));
     }

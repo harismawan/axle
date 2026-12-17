@@ -115,7 +115,8 @@ impl CompiledCors {
             (Some(v), None) => v.to_str().ok(),
             _ => None,
         };
-        let varies_by_origin = !self.allow_any_origin || self.allow_credentials || self.add_vary_header;
+        let varies_by_origin =
+            !self.allow_any_origin || self.allow_credentials || self.add_vary_header;
 
         // Always advertise `Vary: Origin` whenever ACAO varies by request Origin (or add_vary_header is set),
         // even on unmatched/absent Origin, so shared caches/CDNs never serve a non-CORS response to
@@ -128,7 +129,10 @@ impl CompiledCors {
             Some(HeaderValue::from_static("*"))
         } else if let Some(orig) = origin {
             if self.allowed_origins.contains(orig)
-                || self.allowed_origin_regexes.iter().any(|re| re.is_match(orig))
+                || self
+                    .allowed_origin_regexes
+                    .iter()
+                    .any(|re| re.is_match(orig))
             {
                 HeaderValue::from_str(orig).ok()
             } else {
@@ -243,15 +247,24 @@ mod tests {
         .unwrap();
 
         let mut req_ok = HeaderMap::new();
-        req_ok.insert(ORIGIN, HeaderValue::from_static("https://app-1.example.com"));
+        req_ok.insert(
+            ORIGIN,
+            HeaderValue::from_static("https://app-1.example.com"),
+        );
         let mut resp_ok = HeaderMap::new();
         cors.apply_headers(&req_ok, &mut resp_ok, true);
         assert_eq!(
             resp_ok.get(ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
             "https://app-1.example.com"
         );
-        assert_eq!(resp_ok.get(ACCESS_CONTROL_ALLOW_CREDENTIALS).unwrap(), "true");
-        assert_eq!(resp_ok.get(ACCESS_CONTROL_ALLOW_METHODS).unwrap(), "GET, POST");
+        assert_eq!(
+            resp_ok.get(ACCESS_CONTROL_ALLOW_CREDENTIALS).unwrap(),
+            "true"
+        );
+        assert_eq!(
+            resp_ok.get(ACCESS_CONTROL_ALLOW_METHODS).unwrap(),
+            "GET, POST"
+        );
         assert_eq!(resp_ok.get(ACCESS_CONTROL_MAX_AGE).unwrap(), "300");
 
         let mut req_bad = HeaderMap::new();

@@ -111,10 +111,19 @@ impl CompiledForwardAuth {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(pat) => Some(
+            Some(pat) => {
+                // Validate raw pattern first so syntax errors report cleanly and unbalanced
+                // parentheses cannot escape the `(?i:...)` wrapper, then compile case-insensitively
+                // because `http::HeaderName` stores canonical lowercase ASCII names.
                 SimpleRegex::new(pat)
-                    .map_err(|e| format!("invalid forwardAuth.authResponseHeadersRegex: {e}"))?,
-            ),
+                    .map_err(|e| format!("invalid forwardAuth.authResponseHeadersRegex: {e}"))?;
+                let ci_pat = format!("(?i:{pat})");
+                Some(
+                    SimpleRegex::new(&ci_pat).map_err(|e| {
+                        format!("invalid forwardAuth.authResponseHeadersRegex: {e}")
+                    })?,
+                )
+            }
             None => None,
         };
 
@@ -272,7 +281,12 @@ impl CompiledForwardAuth {
         const XF_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 
         let set_xf = |dst: &mut HeaderMap, hn: HeaderName, val: &str, trust: bool| {
-            if trust && dst.contains_key(&hn) {
+            if trust && effective_headers.contains_key(&hn) {
+                if !dst.contains_key(&hn) {
+                    for v in effective_headers.get_all(&hn) {
+                        let _ = dst.try_append(hn.clone(), v.clone());
+                    }
+                }
                 return;
             }
             dst.remove(&hn);
@@ -281,7 +295,12 @@ impl CompiledForwardAuth {
             }
         };
 
-        set_xf(dst, XF_METHOD, parts.method.as_str(), self.trust_forward_header);
+        set_xf(
+            dst,
+            XF_METHOD,
+            parts.method.as_str(),
+            self.trust_forward_header,
+        );
         set_xf(dst, XF_PROTO, effective_scheme, self.trust_forward_header);
         if !host_str.is_empty() {
             set_xf(dst, XF_HOST, host_str, self.trust_forward_header);
@@ -311,11 +330,9 @@ impl CompiledForwardAuth {
         }
 
         let client = self.custom_client.as_ref().unwrap_or(default_client);
-        let auth_deadline = crate::proxy::l7::upstream::deadline_after(
-            tokio::time::Instant::now(),
-            self.timeout,
-        )
-        .min(endpoint_deadline);
+        let auth_deadline =
+            crate::proxy::l7::upstream::deadline_after(tokio::time::Instant::now(), self.timeout)
+                .min(endpoint_deadline);
 
         let resp = match tokio::time::timeout_at(auth_deadline, client.request(auth_req)).await {
             Ok(Ok(r)) => r,

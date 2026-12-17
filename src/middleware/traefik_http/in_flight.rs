@@ -121,6 +121,7 @@ impl CompiledInFlightReq {
         &self,
         peer_ip: IpAddr,
         client_ip: IpAddr,
+        is_l7_trusted: bool,
         headers: &HeaderMap,
         host: Option<&str>,
     ) -> InFlightKey {
@@ -128,7 +129,7 @@ impl CompiledInFlightReq {
             KeyExtractor::Global => InFlightKey::Global,
             KeyExtractor::Ip(strat) => {
                 let ip = strat
-                    .extract_ip(peer_ip, client_ip, headers)
+                    .extract_ip(peer_ip, client_ip, is_l7_trusted, headers)
                     .unwrap_or_else(|| client_ip.to_canonical());
                 InFlightKey::Ip(ip)
             }
@@ -151,10 +152,11 @@ impl CompiledInFlightReq {
         self: &Arc<Self>,
         peer_ip: IpAddr,
         client_ip: IpAddr,
+        is_l7_trusted: bool,
         headers: &HeaderMap,
         host: Option<&str>,
     ) -> Option<InFlightGuard> {
-        let key = self.resolve_key(peer_ip, client_ip, headers, host);
+        let key = self.resolve_key(peer_ip, client_ip, is_l7_trusted, headers, host);
         if matches!(key, InFlightKey::Global) {
             let mut cur = self.global_count.load(Ordering::Acquire);
             loop {
@@ -232,11 +234,16 @@ mod tests {
         );
         let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let h = HeaderMap::new();
-        let g1 = lim.try_acquire(ip, ip, &h, None).expect("slot 1");
-        let g2 = lim.try_acquire(ip, ip, &h, None).expect("slot 2");
-        assert!(lim.try_acquire(ip, ip, &h, None).is_none(), "3rd must be rejected");
+        let g1 = lim.try_acquire(ip, ip, false, &h, None).expect("slot 1");
+        let g2 = lim.try_acquire(ip, ip, false, &h, None).expect("slot 2");
+        assert!(
+            lim.try_acquire(ip, ip, false, &h, None).is_none(),
+            "3rd must be rejected"
+        );
         drop(g1);
-        let g3 = lim.try_acquire(ip, ip, &h, None).expect("reclaimed slot");
+        let g3 = lim
+            .try_acquire(ip, ip, false, &h, None)
+            .expect("reclaimed slot");
         drop(g2);
         drop(g3);
         assert_eq!(lim.global_count.load(Ordering::Acquire), 0);
@@ -260,9 +267,9 @@ mod tests {
         let mut h2 = HeaderMap::new();
         h2.insert("x-tenant", HeaderValue::from_static("b"));
 
-        let g1 = lim.try_acquire(ip, ip, &h1, None).expect("tenant a");
-        assert!(lim.try_acquire(ip, ip, &h1, None).is_none());
-        let g2 = lim.try_acquire(ip, ip, &h2, None).expect("tenant b");
+        let g1 = lim.try_acquire(ip, ip, false, &h1, None).expect("tenant a");
+        assert!(lim.try_acquire(ip, ip, false, &h1, None).is_none());
+        let g2 = lim.try_acquire(ip, ip, false, &h2, None).expect("tenant b");
         drop(g1);
         drop(g2);
         assert!(lim.shards.iter().all(|s| s.lock().is_empty()));

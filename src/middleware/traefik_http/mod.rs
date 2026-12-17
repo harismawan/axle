@@ -54,7 +54,10 @@ pub(crate) fn read_bounded_regular_file(
         .metadata()
         .map_err(|e| format!("failed to stat {label} '{}': {e}", path.display()))?;
     if !meta.is_file() {
-        return Err(format!("{label} '{}' is not a regular file", path.display()));
+        return Err(format!(
+            "{label} '{}' is not a regular file",
+            path.display()
+        ));
     }
     let mut buf = Vec::with_capacity(meta.len().min(max_bytes) as usize);
     file.take(max_bytes.saturating_add(1))
@@ -146,16 +149,26 @@ impl CompiledIpStrategy {
     }
 
     /// Resolve the effective canonical client IP according to the compiled strategy.
-    /// Returns `None` if `Depth(d)` cannot find `d` valid entries in `X-Forwarded-For`.
+    ///
+    /// Security invariant:
+    /// - `Depth(d)` only trusts `X-Forwarded-For` when `is_l7_trusted == true`; direct untrusted
+    ///   peers are treated as a single-hop chain `[peer_ip]` (only `depth == 1` yields `peer_ip`).
+    /// - `ExcludedIps(excluded)` only walks `X-Forwarded-For` when `is_l7_trusted == true` OR
+    ///   `peer_ip` itself matches `excluded`; untrusted direct peers always resolve to `peer_ip`.
     pub fn extract_ip(
         &self,
         peer_ip: IpAddr,
         client_ip: IpAddr,
+        is_l7_trusted: bool,
         headers: &HeaderMap,
     ) -> Option<IpAddr> {
+        let canon_peer = peer_ip.to_canonical();
         match self {
             Self::Default => Some(client_ip.to_canonical()),
             Self::Depth(depth) => {
+                if !is_l7_trusted {
+                    return if *depth == 1 { Some(canon_peer) } else { None };
+                }
                 let mut seen = 0usize;
                 for hv in headers.get_all("x-forwarded-for").iter().rev() {
                     let Ok(raw) = hv.to_str() else {
@@ -176,6 +189,9 @@ impl CompiledIpStrategy {
                 None
             }
             Self::ExcludedIps(excluded) => {
+                if !(is_l7_trusted || excluded.iter().any(|net| net.contains(&canon_peer))) {
+                    return Some(canon_peer);
+                }
                 for hv in headers.get_all("x-forwarded-for").iter().rev() {
                     let Ok(raw) = hv.to_str() else {
                         return None;
@@ -191,7 +207,7 @@ impl CompiledIpStrategy {
                         }
                     }
                 }
-                Some(peer_ip.to_canonical())
+                Some(canon_peer)
             }
         }
     }
@@ -233,10 +249,7 @@ pub(crate) fn parse_safe_header_name(raw: &str, label: &str) -> Result<HeaderNam
 
 /// Validate & escape a header parameter string for quoted-string contexts (`WWW-Authenticate`).
 pub(crate) fn escape_quoted_header_param(raw: &str) -> Result<String, String> {
-    if raw
-        .bytes()
-        .any(|b| b < 0x20 || b == 0x7f || !b.is_ascii())
-    {
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f || !b.is_ascii()) {
         return Err("header parameter contains invalid control or non-ASCII bytes".to_string());
     }
     let mut out = String::with_capacity(raw.len());
@@ -315,8 +328,14 @@ impl CompiledPassTlsClientCert {
                 not_before: i.not_before.unwrap_or(false),
                 sans: i.sans.unwrap_or(false),
                 serial_number: i.serial_number.unwrap_or(false),
-                subject: i.subject.as_ref().map(CompiledDistinguishedName::from_traefik),
-                issuer: i.issuer.as_ref().map(CompiledDistinguishedName::from_traefik),
+                subject: i
+                    .subject
+                    .as_ref()
+                    .map(CompiledDistinguishedName::from_traefik),
+                issuer: i
+                    .issuer
+                    .as_ref()
+                    .map(CompiledDistinguishedName::from_traefik),
             }
         });
         Self {

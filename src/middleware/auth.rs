@@ -439,16 +439,8 @@ impl ClientCertIdentity {
     fn extract_traefik_cert_details(cert: &x509_cert::Certificate) -> TraefikCertDetails {
         let tbs = cert.tbs_certificate();
         let extract_dn = |name: &x509_cert::name::Name| -> Vec<(String, String)> {
-            const ALLOWED_PREFIXES: &[&str] = &[
-                "CN",
-                "O",
-                "OU",
-                "C",
-                "L",
-                "ST",
-                "SERIALNUMBER",
-                "DC",
-            ];
+            const ALLOWED_PREFIXES: &[&str] =
+                &["CN", "O", "OU", "C", "L", "ST", "SERIALNUMBER", "DC"];
             let mut attrs = Vec::new();
             for rdn in name.as_ref().iter() {
                 for atv in rdn.as_ref().iter() {
@@ -490,18 +482,17 @@ impl ClientCertIdentity {
             out
         };
 
-        let format_attrs = |attrs: &[(String, String)],
-                            dn_filter: Option<
-            &crate::middleware::traefik_http::CompiledDistinguishedName,
-        >|
-         -> String {
-            let parts: Vec<&str> = attrs
-                .iter()
-                .filter(|(k, _)| dn_filter.is_none_or(|f| f.allows_attr(k)))
-                .map(|(_, full)| full.as_str())
-                .collect();
-            escape_quoted(&parts.join(","))
-        };
+        let format_attrs =
+            |attrs: &[(String, String)],
+             dn_filter: Option<&crate::middleware::traefik_http::CompiledDistinguishedName>|
+             -> String {
+                let parts: Vec<&str> = attrs
+                    .iter()
+                    .filter(|(k, _)| dn_filter.is_none_or(|f| f.allows_attr(k)))
+                    .map(|(_, full)| full.as_str())
+                    .collect();
+                escape_quoted(&parts.join(","))
+            };
 
         let mut fields = Vec::with_capacity(6);
         match filter {
@@ -581,10 +572,9 @@ impl ClientCertIdentity {
                     self.traefik_cert_info.clone()
                 }
             }
-            Some(info_cfg) => self
-                .traefik_cert_details
-                .as_deref()
-                .and_then(|d| Self::format_traefik_cert_info_from_details(d, &self.sans, Some(info_cfg))),
+            Some(info_cfg) => self.traefik_cert_details.as_deref().and_then(|d| {
+                Self::format_traefik_cert_info_from_details(d, &self.sans, Some(info_cfg))
+            }),
         };
         (pem, info)
     }
