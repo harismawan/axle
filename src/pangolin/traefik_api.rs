@@ -1331,9 +1331,10 @@ fn build_api_http_middleware(
         }
     }
     if let Some(ptcc) = &mw.pass_tls_client_cert {
+        let ptcc_val = serde_json::to_value(ptcc).unwrap_or(serde_json::Value::Null);
         cfg.insert(
             "passTLSClientCert".to_string(),
-            sanitize_json_value(Some("passTLSClientCert"), ptcc),
+            sanitize_json_value(Some("passTLSClientCert"), &ptcc_val),
         );
         if kind.is_empty() {
             kind = "passTLSClientCert".to_string();
@@ -1954,8 +1955,8 @@ fn percent_decode_inner(input: &str, plus_as_space: bool) -> Result<String, ()> 
                 if i + 2 >= bytes.len() {
                     return Err(());
                 }
-                let hi = hex_nibble(bytes[i + 1]).ok_or(())?;
-                let lo = hex_nibble(bytes[i + 2]).ok_or(())?;
+                let hi = crate::util::hex_nibble(bytes[i + 1]).ok_or(())?;
+                let lo = crate::util::hex_nibble(bytes[i + 2]).ok_or(())?;
                 out.push((hi << 4) | lo);
                 i += 3;
             }
@@ -1970,16 +1971,6 @@ fn percent_decode_inner(input: &str, plus_as_space: bool) -> Result<String, ()> 
         }
     }
     String::from_utf8(out).map_err(|_| ())
-}
-
-#[inline]
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn matches_name_filter(candidate: &str, filter: &str) -> bool {
@@ -2537,6 +2528,8 @@ mod tests {
             trust_ips: Vec::new(),
             disable_default_cf_ips: false,
             allow_raw_resources: true,
+            tcp_entrypoints: Default::default(),
+            udp_entrypoints: Default::default(),
         };
 
         let snap = TraefikApiSnapshot::build(
@@ -2761,6 +2754,9 @@ mod tests {
                 servers: vec!["127.0.0.1:5432".to_string()],
                 proxy_protocol: None,
                 sticky_ip: false,
+                entrypoint: Some("tcp-5432".to_string()),
+                router_name: Some("pg-router".to_string()),
+                routes: Vec::new(),
             },
         );
         l4_state.udp_ports.insert(
@@ -2768,6 +2764,8 @@ mod tests {
             crate::proxy::l4::udp::UdpTargetSet {
                 servers: vec!["127.0.0.1:51820".to_string()],
                 sticky_ip: false,
+                entrypoint: Some("udp-51820".to_string()),
+                router_name: Some("wg-router".to_string()),
             },
         );
         let opts = TranslatorOptions {
@@ -2781,6 +2779,8 @@ mod tests {
             trust_ips: Vec::new(),
             disable_default_cf_ips: false,
             allow_raw_resources: true,
+            tcp_entrypoints: Default::default(),
+            udp_entrypoints: Default::default(),
         };
         let mut snap = TraefikApiSnapshot::build(
             &TraefikDynamicConfig::default(),

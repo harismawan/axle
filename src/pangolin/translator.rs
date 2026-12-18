@@ -1883,7 +1883,7 @@ pub fn translate_pangolin_configs_with_caches(
                     if let Some(err_mw) = &mw.errors {
                         match reg.resolve_service(&err_mw.service, mw_scope) {
                             Some((err_svc, err_svc_scope)) => {
-                                let (err_backends, _, err_status) = build_backend_for_service(
+                                let err_plan = build_backend_for_service(
                                     err_svc,
                                     err_svc_scope,
                                     &reg,
@@ -1892,7 +1892,7 @@ pub fn translate_pangolin_configs_with_caches(
                                     false,
                                 );
                                 if let (None, Some(err_backend)) =
-                                    (err_status, err_backends.first())
+                                    (err_plan.static_status, err_plan.backends.first())
                                 {
                                     match CompiledErrors::compile(err_mw, err_backend, &opts.server)
                                     {
@@ -2447,15 +2447,7 @@ fn extract_default_tls_options(
                 // Keep operator `@file` default.clientAuth authoritative over `@http`.
                 continue;
             }
-            let require = if auth_type.eq_ignore_ascii_case("RequireAndVerifyClientCert")
-                || auth_type.eq_ignore_ascii_case("RequireAnyClientCert")
-            {
-                true
-            } else if auth_type.eq_ignore_ascii_case("VerifyClientCertIfGiven")
-                || auth_type.eq_ignore_ascii_case("RequestClientCert")
-            {
-                false
-            } else {
+            let Some(require) = parse_client_auth_type(auth_type) else {
                 warn!(
                     client_auth_type = %auth_type,
                     provider = scope.tag(),
@@ -3066,15 +3058,7 @@ fn translate_named_tls_option(
     if let Some(ca) = &opt.client_auth {
         let auth_type = ca.client_auth_type.trim();
         if !auth_type.is_empty() && !auth_type.eq_ignore_ascii_case("NoClientCert") {
-            let require = if auth_type.eq_ignore_ascii_case("RequireAndVerifyClientCert")
-                || auth_type.eq_ignore_ascii_case("RequireAnyClientCert")
-            {
-                true
-            } else if auth_type.eq_ignore_ascii_case("VerifyClientCertIfGiven")
-                || auth_type.eq_ignore_ascii_case("RequestClientCert")
-            {
-                false
-            } else {
+            let Some(require) = parse_client_auth_type(auth_type) else {
                 warn!(
                     option = %opt_label,
                     client_auth_type = %auth_type,
@@ -3118,6 +3102,21 @@ fn translate_named_tls_option(
     (compiled, mtls_req)
 }
 
+/// Parse Traefik `clientAuthType` into `Some(require_client_cert)`, or `None` if unrecognized.
+fn parse_client_auth_type(auth_type: &str) -> Option<bool> {
+    if auth_type.eq_ignore_ascii_case("RequireAndVerifyClientCert")
+        || auth_type.eq_ignore_ascii_case("RequireAnyClientCert")
+    {
+        Some(true)
+    } else if auth_type.eq_ignore_ascii_case("VerifyClientCertIfGiven")
+        || auth_type.eq_ignore_ascii_case("RequestClientCert")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_host_tls_options(
     explicit_opt: Option<&str>,
@@ -3129,19 +3128,8 @@ fn collect_host_tls_options(
     mtls_out: &mut BTreeMap<String, (Vec<String>, bool)>,
     host_tls_out: &mut BTreeMap<String, crate::tls::TlsServerOptions>,
 ) -> Option<bool> {
-    let rule_domains = rule.extract_domains();
-    collect_mtls_hosts_for_domains(explicit_opt, owner, &tls.domains, rule_domains, reg, out)
-}
-
-fn collect_mtls_hosts_for_domains(
-    explicit_opt: Option<&str>,
-    owner: ProviderScope,
-    tls_domains: &[TraefikTlsDomain],
-    mut domains: Vec<String>,
-    reg: &ScopedRegistry<'_>,
-    out: &mut BTreeMap<String, (Vec<String>, bool)>,
-) -> Option<bool> {
-    for d in tls_domains {
+    let mut domains = rule.extract_domains();
+    for d in &tls.domains {
         let main = d.main.trim().trim_end_matches('.').to_ascii_lowercase();
         if !main.is_empty() && !domains.contains(&main) {
             domains.push(main);
@@ -3247,26 +3235,14 @@ impl ServicePlan {
 
 const MAX_SERVICE_RESOLUTION_DEPTH: usize = 8;
 
-/// Parse a Traefik duration string into a bounded `Duration` (allowing zero when `allow_zero` is true).
-fn parse_traefik_duration(raw: &str, allow_zero: bool, label: &str) -> Option<Duration> {
+/// Parse a Traefik duration string into a bounded `Duration` (logging a warning on failure).
+fn parse_traefik_duration_opt(raw: &str, allow_zero: bool, label: &str) -> Option<Duration> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    match crate::config::duration::parse_duration(trimmed) {
-        Ok(d)
-            if d <= crate::config::duration::MAX_SAFE_DURATION && (allow_zero || !d.is_zero()) =>
-        {
-            Some(d)
-        }
-        Ok(d) if d.is_zero() => {
-            warn!(label, value = %trimmed, "ignoring zero Traefik duration");
-            None
-        }
-        Ok(_) => {
-            warn!(label, value = %trimmed, "ignoring Traefik duration exceeding MAX_SAFE_DURATION");
-            None
-        }
+    match parse_traefik_duration(trimmed, allow_zero) {
+        Ok(d) => Some(d),
         Err(err) => {
             warn!(label, value = %trimmed, error = %err, "ignoring invalid Traefik duration");
             None
@@ -3414,12 +3390,12 @@ fn translate_health_check(hc: &TraefikHealthCheck) -> Option<HealthCheckConfig> 
     let interval = hc
         .interval
         .as_deref()
-        .and_then(|s| parse_traefik_duration(s, false, "healthCheck.interval"))
+        .and_then(|s| parse_traefik_duration_opt(s, false, "healthCheck.interval"))
         .unwrap_or(Duration::from_secs(30));
     let timeout = hc
         .timeout
         .as_deref()
-        .and_then(|s| parse_traefik_duration(s, false, "healthCheck.timeout"))
+        .and_then(|s| parse_traefik_duration_opt(s, false, "healthCheck.timeout"))
         .unwrap_or(Duration::from_secs(5));
 
     let scheme = hc
@@ -3751,7 +3727,7 @@ fn build_load_balancer_plan(
             .filter(|s| !s.is_empty())
         {
             if !matches!(fi, "-1" | "-1ms" | "-1ns" | "0" | "0s") {
-                let _ = parse_traefik_duration(fi, true, "responseForwarding.flushInterval");
+                let _ = parse_traefik_duration_opt(fi, true, "responseForwarding.flushInterval");
             }
         }
     }
@@ -3914,12 +3890,14 @@ fn build_load_balancer_plan(
         if let Some(ft) = &t.forwarding_timeouts {
             if let Some(ref raw) = ft.dial_timeout {
                 connect_timeout =
-                    parse_traefik_duration(raw, false, "forwardingTimeouts.dialTimeout");
+                    parse_traefik_duration_opt(raw, false, "forwardingTimeouts.dialTimeout");
             }
             if let Some(ref raw) = ft.response_header_timeout {
-                if let Some(d) =
-                    parse_traefik_duration(raw, false, "forwardingTimeouts.responseHeaderTimeout")
-                {
+                if let Some(d) = parse_traefik_duration_opt(
+                    raw,
+                    false,
+                    "forwardingTimeouts.responseHeaderTimeout",
+                ) {
                     backend_timeout = Some(d);
                     if d > opts.server.timeout {
                         endpoint_timeout = Some(d);
@@ -3928,15 +3906,15 @@ fn build_load_balancer_plan(
             }
             if let Some(ref raw) = ft.idle_conn_timeout {
                 pool_idle_timeout =
-                    parse_traefik_duration(raw, true, "forwardingTimeouts.idleConnTimeout");
+                    parse_traefik_duration_opt(raw, true, "forwardingTimeouts.idleConnTimeout");
             }
             if let Some(ref raw) = ft.read_idle_timeout {
                 http2_keep_alive_interval =
-                    parse_traefik_duration(raw, true, "forwardingTimeouts.readIdleTimeout");
+                    parse_traefik_duration_opt(raw, true, "forwardingTimeouts.readIdleTimeout");
             }
             if let Some(ref raw) = ft.ping_timeout {
                 http2_keep_alive_timeout =
-                    parse_traefik_duration(raw, false, "forwardingTimeouts.pingTimeout");
+                    parse_traefik_duration_opt(raw, false, "forwardingTimeouts.pingTimeout");
             }
         }
     }
@@ -4538,15 +4516,7 @@ fn resolve_tcp_route_tls_auth(
             if auth_type.is_empty() || auth_type.eq_ignore_ascii_case("NoClientCert") {
                 return TcpRouteTlsAuth::NoClientAuth;
             }
-            let require = if auth_type.eq_ignore_ascii_case("RequireAndVerifyClientCert")
-                || auth_type.eq_ignore_ascii_case("RequireAnyClientCert")
-            {
-                true
-            } else if auth_type.eq_ignore_ascii_case("VerifyClientCertIfGiven")
-                || auth_type.eq_ignore_ascii_case("RequestClientCert")
-            {
-                false
-            } else {
+            let Some(require) = parse_client_auth_type(auth_type) else {
                 warn!(
                     router = %router_name,
                     option = %raw,
@@ -5137,6 +5107,8 @@ http:
             trust_ips: vec![],
             disable_default_cf_ips: false,
             allow_raw_resources: false,
+            tcp_entrypoints: Default::default(),
+            udp_entrypoints: Default::default(),
         };
         let out = translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &opts);
         assert_eq!(out.gateway_config.endpoints.len(), 2);
@@ -5201,6 +5173,8 @@ http:
             trust_ips: vec![],
             disable_default_cf_ips: false,
             allow_raw_resources: true,
+            tcp_entrypoints: Default::default(),
+            udp_entrypoints: Default::default(),
         }
     }
 

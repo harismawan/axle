@@ -757,34 +757,19 @@ async fn serve_multi_router_tcp_conn(
         else {
             return;
         };
-        let Some(mut outbound) = connect_upstream_tcp(target_addr, &mut conn_shutdown).await else {
+        let Some(outbound) = connect_and_prepare_upstream(
+            target_addr,
+            peer_addr,
+            dst_local,
+            route,
+            sni.as_deref(),
+            &runtime,
+            &mut conn_shutdown,
+        )
+        .await
+        else {
             return;
         };
-        if let Some(ref log) = runtime.access_log {
-            let dst = outbound.peer_addr().unwrap_or(dst_local);
-            log.record_l4(
-                "tcp",
-                peer_addr,
-                dst,
-                Some(&route.router_name),
-                Some(&route.entrypoint),
-                sni.as_deref(),
-            );
-        }
-        if let Some(pp_ver) = route.proxy_protocol {
-            let hdr = encode_proxy_header(pp_ver, peer_addr, dst_local);
-            if !write_bounded(
-                &mut outbound,
-                &hdr,
-                target_addr,
-                "PROXY protocol header",
-                &mut conn_shutdown,
-            )
-            .await
-            {
-                return;
-            }
-        }
         pump_bidirectional(
             tls_stream,
             outbound,
@@ -794,34 +779,19 @@ async fn serve_multi_router_tcp_conn(
         )
         .await;
     } else {
-        let Some(mut outbound) = connect_upstream_tcp(target_addr, &mut conn_shutdown).await else {
+        let Some(mut outbound) = connect_and_prepare_upstream(
+            target_addr,
+            peer_addr,
+            dst_local,
+            route,
+            sni.as_deref(),
+            &runtime,
+            &mut conn_shutdown,
+        )
+        .await
+        else {
             return;
         };
-        if let Some(ref log) = runtime.access_log {
-            let dst = outbound.peer_addr().unwrap_or(dst_local);
-            log.record_l4(
-                "tcp",
-                peer_addr,
-                dst,
-                Some(&route.router_name),
-                Some(&route.entrypoint),
-                sni.as_deref(),
-            );
-        }
-        if let Some(pp_ver) = route.proxy_protocol {
-            let hdr = encode_proxy_header(pp_ver, peer_addr, dst_local);
-            if !write_bounded(
-                &mut outbound,
-                &hdr,
-                target_addr,
-                "PROXY protocol header",
-                &mut conn_shutdown,
-            )
-            .await
-            {
-                return;
-            }
-        }
         if !write_bounded(
             &mut outbound,
             &peeked_bytes,
@@ -842,6 +812,45 @@ async fn serve_multi_router_tcp_conn(
         )
         .await;
     }
+}
+
+#[cfg(feature = "pangolin")]
+async fn connect_and_prepare_upstream(
+    target_addr: &str,
+    peer_addr: SocketAddr,
+    dst_local: SocketAddr,
+    route: &TcpRoute,
+    sni: Option<&str>,
+    runtime: &L4RuntimeContext,
+    conn_shutdown: &mut watch::Receiver<bool>,
+) -> Option<TcpStream> {
+    let mut outbound = connect_upstream_tcp(target_addr, conn_shutdown).await?;
+    if let Some(ref log) = runtime.access_log {
+        let dst = outbound.peer_addr().unwrap_or(dst_local);
+        log.record_l4(
+            "tcp",
+            peer_addr,
+            dst,
+            Some(&route.router_name),
+            Some(&route.entrypoint),
+            sni,
+        );
+    }
+    if let Some(pp_ver) = route.proxy_protocol {
+        let hdr = encode_proxy_header(pp_ver, peer_addr, dst_local);
+        if !write_bounded(
+            &mut outbound,
+            &hdr,
+            target_addr,
+            "PROXY protocol header",
+            conn_shutdown,
+        )
+        .await
+        {
+            return None;
+        }
+    }
+    Some(outbound)
 }
 
 /// Serve an already-bound `TcpListener` (either single-listener fallback or a per-core

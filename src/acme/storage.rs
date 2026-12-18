@@ -316,72 +316,149 @@ impl AcmeStorage {
         path: &Path,
         active_certs: &[&StoredCert],
     ) -> std::io::Result<bool> {
-        let mut best_by_set: std::collections::BTreeMap<
-            std::collections::BTreeSet<String>,
-            &StoredCert,
-        > = std::collections::BTreeMap::new();
-        for cert in active_certs {
-            if cert.is_expired() || cert.sans.is_empty() {
-                continue;
-            }
-            let domain_set: std::collections::BTreeSet<String> = cert
-                .sans
-                .iter()
-                .map(|s| normalize_domain(s))
-                .filter(|s| !s.is_empty())
-                .collect();
-            if domain_set.is_empty() {
-                continue;
-            }
-            let replace = best_by_set
-                .get(&domain_set)
-                .is_none_or(|cur| cert.not_after_unix > cur.not_after_unix);
-            if replace {
-                best_by_set.insert(domain_set, cert);
-            }
+        sync_traefik_acme_json_with_options(path, "letsencrypt", None, active_certs, false)
+    }
+}
+
+/// Unified merge-preserving atomic writer for Traefik v2/v3-compatible `acme.json` files
+/// (mode `0600` on Unix via temp file + `sync_all` + `rename`).
+///
+/// Groups active non-expired SAN-bearing certificates by resolver (`cert.resolver`, falling back
+/// to `default_resolver`), preserves existing `Account` metadata, unrelated resolvers, and
+/// unrelated/broader certificates, and reads any existing file with `O_NOFOLLOW | O_NONBLOCK`
+/// capped at 16 MiB.
+pub fn sync_traefik_acme_json_with_options(
+    path: &Path,
+    default_resolver: &str,
+    account_meta: Option<(&str, Option<&str>)>,
+    active_certs: &[&StoredCert],
+    ensure_default_bucket: bool,
+) -> std::io::Result<bool> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let default_res = if default_resolver.trim().is_empty() {
+        "letsencrypt"
+    } else {
+        default_resolver.trim()
+    };
+
+    let mut by_resolver: BTreeMap<String, BTreeMap<BTreeSet<String>, &StoredCert>> =
+        BTreeMap::new();
+    for cert in active_certs {
+        if cert.is_expired() || cert.sans.is_empty() {
+            continue;
         }
-        if best_by_set.is_empty() {
+        let domain_set: BTreeSet<String> = cert
+            .sans
+            .iter()
+            .map(|s| normalize_domain(s))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if domain_set.is_empty() {
+            continue;
+        }
+        let resolver_name = cert
+            .resolver
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_res)
+            .to_string();
+        let best_by_set = by_resolver.entry(resolver_name).or_default();
+        let replace = best_by_set
+            .get(&domain_set)
+            .is_none_or(|cur| cert.not_after_unix > cur.not_after_unix);
+        if replace {
+            best_by_set.insert(domain_set, *cert);
+        }
+    }
+
+    if by_resolver.is_empty() {
+        if !ensure_default_bucket {
             return Ok(false);
         }
+        by_resolver.entry(default_res.to_string()).or_default();
+    } else if ensure_default_bucket {
+        by_resolver.entry(default_res.to_string()).or_default();
+    }
 
-        let (file_existed, mut root) = match read_regular_file_capped(path, MAX_ACME_JSON_BYTES)? {
-            None => (false, serde_json::Map::new()),
-            Some(existing_bytes) if existing_bytes.trim_ascii().is_empty() => {
-                (true, serde_json::Map::new())
-            }
-            Some(existing_bytes) => {
-                let parsed: serde_json::Value =
-                    serde_json::from_slice(&existing_bytes).map_err(|e| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!("existing acme.json is not valid JSON: {e}"),
-                        )
-                    })?;
-                let obj = parsed.as_object().cloned().ok_or_else(|| {
+    let (file_existed, mut root) = match read_regular_file_capped(path, MAX_ACME_JSON_BYTES)? {
+        None => (false, serde_json::Map::new()),
+        Some(existing_bytes) if existing_bytes.trim_ascii().is_empty() => {
+            (true, serde_json::Map::new())
+        }
+        Some(existing_bytes) => {
+            let parsed: serde_json::Value =
+                serde_json::from_slice(&existing_bytes).map_err(|e| {
                     std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
-                        "existing acme.json root is not a JSON object",
+                        format!("existing acme.json is not valid JSON: {e}"),
                     )
                 })?;
-                (true, obj)
-            }
-        };
+            let obj = parsed.as_object().cloned().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "existing acme.json root is not a JSON object",
+                )
+            })?;
+            (true, obj)
+        }
+    };
 
-        // Reuse an existing resolver block matching "letsencrypt" case-insensitively (e.g. "LetsEncrypt").
+    let build_default_account = || -> serde_json::Value {
+        if let Some((email, kid)) = account_meta {
+            let registration = match kid.filter(|s| !s.is_empty()) {
+                Some(uri) => serde_json::json!({
+                    "body": { "status": "valid" },
+                    "uri": uri,
+                }),
+                None => serde_json::Value::Null,
+            };
+            serde_json::json!({
+                "Email": email,
+                "Registration": registration,
+                "KeyType": "EC256",
+            })
+        } else {
+            serde_json::json!({})
+        }
+    };
+
+    let mut changed = !file_existed;
+    let mut synced_total = 0usize;
+
+    for (resolver_name, best_by_set) in &by_resolver {
+        // Reuse an existing resolver block matching case-insensitively (e.g. "LetsEncrypt").
         let resolver_key = root
             .keys()
-            .find(|k| k.eq_ignore_ascii_case("letsencrypt"))
+            .find(|k| k.eq_ignore_ascii_case(resolver_name))
             .cloned()
-            .unwrap_or_else(|| "letsencrypt".to_string());
-        let resolver_val = root
-            .entry(resolver_key)
-            .or_insert_with(|| serde_json::json!({ "Account": {}, "Certificates": [] }));
+            .unwrap_or_else(|| resolver_name.clone());
+        let existed_resolver = root.contains_key(&resolver_key);
+        let resolver_val = root.entry(resolver_key.clone()).or_insert_with(
+            || serde_json::json!({ "Account": build_default_account(), "Certificates": [] }),
+        );
+        if !existed_resolver {
+            changed = true;
+        }
         let resolver_obj = resolver_val.as_object_mut().ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "acme.json 'letsencrypt' entry is not a JSON object",
+                format!("acme.json '{resolver_key}' entry is not a JSON object"),
             )
         })?;
+        if account_meta.is_some() {
+            let needs_account = match resolver_obj.get("Account") {
+                None => true,
+                Some(serde_json::Value::Null) => true,
+                Some(serde_json::Value::Object(m)) => m.is_empty(),
+                Some(_) => false,
+            };
+            if needs_account {
+                resolver_obj.insert("Account".to_string(), build_default_account());
+                changed = true;
+            }
+        }
         let certs_val = resolver_obj
             .entry("Certificates".to_string())
             .or_insert_with(|| serde_json::Value::Array(Vec::new()));
@@ -395,8 +472,8 @@ impl AcmeStorage {
             )
         })?;
 
-        let mut changed = !file_existed;
-        for (domain_set, cert) in &best_by_set {
+        for (domain_set, cert) in best_by_set {
+            synced_total += 1;
             let cert_b64 = BASE64_STD.encode(&cert.cert_pem);
             let key_b64 = BASE64_STD.encode(&cert.key_pem);
 
@@ -464,21 +541,26 @@ impl AcmeStorage {
                 changed = true;
             }
         }
-
-        if !changed {
-            return Ok(false);
-        }
-
-        let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(root))
-            .map_err(|e| std::io::Error::other(format!("failed to serialize acme.json: {e}")))?;
-        write_atomic(path, &bytes, true)?;
-        info!(
-            count = best_by_set.len(),
-            path = %path.display(),
-            "synced ACME TLS certificates to Traefik acme.json for Pangolin acmeCertSync"
-        );
-        Ok(true)
     }
+
+    if !changed {
+        return Ok(false);
+    }
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(root))
+        .map_err(|e| std::io::Error::other(format!("failed to serialize acme.json: {e}")))?;
+    write_atomic(path, &bytes, true)?;
+    info!(
+        count = synced_total,
+        path = %path.display(),
+        "synced ACME TLS certificates to Traefik acme.json"
+    );
+    Ok(true)
 }
 
 fn normalize_domain(raw: &str) -> String {
@@ -538,45 +620,15 @@ fn build_traefik_cert_entry(
 /// Open `path` directly without following symlinks or blocking on FIFOs/device nodes, verify it is
 /// a regular file, and read up to `max_bytes`. Returns `Ok(None)` when `path` does not exist.
 fn read_regular_file_capped(path: &Path, max_bytes: u64) -> std::io::Result<Option<Vec<u8>>> {
-    use std::io::Read as _;
-
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    match crate::util::read_bounded_regular_file(path, "acme.json", max_bytes, false) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
-    let file = match opts.open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("'{}' is not a regular file", path.display()),
-        ));
-    }
-    let mut buf = Vec::new();
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut buf)?;
-    if buf.len() as u64 > max_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "'{}' exceeds maximum allowed size of {} bytes",
-                path.display(),
-                max_bytes
-            ),
-        ));
-    }
-    Ok(Some(buf))
 }
 
 /// Atomically export active non-expired ACME certificates to a Traefik v2/v3-compatible
-/// `acme.json` file with `0600` permissions on Unix (via temp file + `sync_all` + `rename`).
+/// `acme.json` file with `0600` permissions on Unix (via merge-preserving temp file + `sync_all` + `rename`).
 pub fn export_traefik_acme_json(
     path: &Path,
     default_resolver: &str,
@@ -584,89 +636,14 @@ pub fn export_traefik_acme_json(
     account_kid: Option<&str>,
     certs: &[&StoredCert],
 ) -> std::io::Result<()> {
-    use std::collections::BTreeMap;
-
-    let default_res = if default_resolver.trim().is_empty() {
-        "letsencrypt"
-    } else {
-        default_resolver.trim()
-    };
-
-    let mut by_resolver: BTreeMap<String, Vec<&StoredCert>> = BTreeMap::new();
-    for cert in certs {
-        if cert.is_expired() {
-            continue;
-        }
-        let resolver_name = cert
-            .resolver
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(default_res)
-            .to_string();
-        by_resolver.entry(resolver_name).or_default().push(*cert);
-    }
-    // Always emit at least the default resolver bucket so external cert-dumpers see valid schema.
-    by_resolver.entry(default_res.to_string()).or_default();
-
-    let mut root = serde_json::Map::new();
-    for (resolver_name, mut list) in by_resolver {
-        list.sort_by(|a, b| {
-            a.main_domain
-                .cmp(&b.main_domain)
-                .then_with(|| a.fingerprint.cmp(&b.fingerprint))
-        });
-
-        let cert_entries: Vec<serde_json::Value> = list
-            .into_iter()
-            .map(|c| {
-                let sans: Vec<&str> = c
-                    .sans
-                    .iter()
-                    .filter(|s| s.as_str() != c.main_domain)
-                    .map(String::as_str)
-                    .collect();
-                serde_json::json!({
-                    "domain": {
-                        "main": c.main_domain,
-                        "sans": sans,
-                    },
-                    "certificate": BASE64_STD.encode(&c.cert_pem),
-                    "key": BASE64_STD.encode(&c.key_pem),
-                    "Store": "default",
-                })
-            })
-            .collect();
-
-        let registration = match account_kid.filter(|s| !s.is_empty()) {
-            Some(uri) => serde_json::json!({
-                "body": { "status": "valid" },
-                "uri": uri,
-            }),
-            None => serde_json::Value::Null,
-        };
-
-        root.insert(
-            resolver_name,
-            serde_json::json!({
-                "Account": {
-                    "Email": account_email,
-                    "Registration": registration,
-                    "KeyType": "EC256",
-                },
-                "Certificates": cert_entries,
-            }),
-        );
-    }
-
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(root))
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    write_atomic(path, &bytes, true)
+    sync_traefik_acme_json_with_options(
+        path,
+        default_resolver,
+        Some((account_email, account_kid)),
+        certs,
+        true,
+    )?;
+    Ok(())
 }
 
 fn san_list_covers_domain(cert_sans: &[String], needed: &str) -> bool {

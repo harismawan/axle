@@ -166,11 +166,8 @@ impl CompiledForwardAuth {
                 .unwrap_or(false)
         {
             let tls_cfg = BackendTlsConfig {
-                ca_file: None,
-                client_cert_file: None,
-                client_key_file: None,
-                server_name: None,
                 insecure_skip_verify: true,
+                ..Default::default()
             };
             let c = build_custom_upstream_client_with_mode(
                 server_cfg,

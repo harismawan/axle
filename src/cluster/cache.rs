@@ -1,10 +1,8 @@
-use crate::cluster::ids::hex_encode;
 use crate::cluster::{id_hash, ClusterHandle, RedisStore};
 use crate::middleware::cache::CachedResponse;
 use bytes::{BufMut, Bytes, BytesMut};
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 use http::StatusCode;
-use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -21,7 +19,7 @@ pub struct L2Entry {
 }
 
 fn sha256_hex(input: &str) -> String {
-    hex_encode(&Sha256::digest(input.as_bytes()))
+    crate::util::sha256_hex(input.as_bytes())
 }
 
 fn read_u16(cur: &mut &[u8]) -> Option<u16> {

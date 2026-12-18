@@ -3261,6 +3261,73 @@ async fn dispatch_request<'a>(
     }
 
     #[cfg(feature = "pangolin")]
+    fn current_pangolin_headers<'a>(
+        ov: &'a Option<Box<PangolinOverrides>>,
+        orig: &'a HeaderMap,
+    ) -> &'a HeaderMap {
+        ov.as_deref()
+            .and_then(|o| o.headers.as_ref())
+            .unwrap_or(orig)
+    }
+
+    #[cfg(feature = "pangolin")]
+    fn ensure_pangolin_override_headers<'a>(
+        ov: &'a mut Option<Box<PangolinOverrides>>,
+        orig: &HeaderMap,
+    ) -> &'a mut HeaderMap {
+        let b = ov.get_or_insert_with(|| {
+            Box::new(PangolinOverrides {
+                headers: None,
+                query: None,
+                path: None,
+                resp_headers: Vec::new(),
+            })
+        });
+        b.headers.get_or_insert_with(|| orig.clone())
+    }
+
+    #[cfg(feature = "pangolin")]
+    fn strip_spoofed_auth_header(
+        header_field: Option<&HeaderName>,
+        ov: &mut Option<Box<PangolinOverrides>>,
+        orig: &HeaderMap,
+        propagated_headers: &mut SmallVec<[(HeaderName, HeaderValue); 4]>,
+    ) {
+        if let Some(hf) = header_field {
+            propagated_headers.retain(|(k, _)| k != hf);
+            if current_pangolin_headers(ov, orig).contains_key(hf) {
+                ensure_pangolin_override_headers(ov, orig).remove(hf);
+            }
+        }
+    }
+
+    #[cfg(feature = "pangolin")]
+    fn apply_authenticated_user_headers(
+        username: &str,
+        remove_authorization: bool,
+        header_field: Option<HeaderName>,
+        ov: &mut Option<Box<PangolinOverrides>>,
+        orig: &HeaderMap,
+        propagated_headers: &mut SmallVec<[(HeaderName, HeaderValue); 4]>,
+    ) {
+        if remove_authorization || header_field.is_some() {
+            let hdrs = ensure_pangolin_override_headers(ov, orig);
+            if remove_authorization {
+                hdrs.remove(http::header::AUTHORIZATION);
+                propagated_headers.retain(|(k, _)| *k != http::header::AUTHORIZATION);
+            }
+            if let Some(hf) = header_field {
+                hdrs.remove(&hf);
+                propagated_headers.retain(|(k, _)| k != &hf);
+                if let Ok(hv) = HeaderValue::from_str(username) {
+                    let _ = hdrs.try_insert(hf.clone(), hv.clone());
+                    propagated_headers.push((hf, hv));
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "pangolin")]
     let mut pangolin_ov: Option<Box<PangolinOverrides>> = None;
     #[cfg(feature = "pangolin")]
     let mut _in_flight_guards: SmallVec<
@@ -3368,15 +3435,7 @@ async fn dispatch_request<'a>(
                 }
             }
             if has_spoofed_geo_hdr || geo_country_hv.is_some() || geo_decision_hv.is_some() {
-                let ov = pangolin_ov.get_or_insert_with(|| {
-                    Box::new(PangolinOverrides {
-                        headers: None,
-                        query: None,
-                        path: None,
-                        resp_headers: Vec::new(),
-                    })
-                });
-                let hdrs = ov.headers.get_or_insert_with(|| parts.headers.clone());
+                let hdrs = ensure_pangolin_override_headers(&mut pangolin_ov, &parts.headers);
                 hdrs.remove(&HEADER_IP_COUNTRY);
                 hdrs.remove(&HEADER_GEOBLOCK_DECISION);
                 if let Some(c) = geo_country_hv {
@@ -3431,15 +3490,7 @@ async fn dispatch_request<'a>(
             _ => (None, None),
         };
         if has_client_tls_hdr || verified_cert_pem.is_some() || verified_cert_info.is_some() {
-            let ov = pangolin_ov.get_or_insert_with(|| {
-                Box::new(PangolinOverrides {
-                    headers: None,
-                    query: None,
-                    path: None,
-                    resp_headers: Vec::new(),
-                })
-            });
-            let hdrs = ov.headers.get_or_insert_with(|| parts.headers.clone());
+            let hdrs = ensure_pangolin_override_headers(&mut pangolin_ov, &parts.headers);
             hdrs.remove(&XF_TLS_CERT);
             hdrs.remove(&XF_TLS_CERT_INFO);
             if let Some(pem_hv) = verified_cert_pem {
@@ -3454,57 +3505,22 @@ async fn dispatch_request<'a>(
 
         // Native Traefik `basicAuth` middleware(s).
         for ba in &pg.basic_auths {
-            // Strip spoofable client-supplied `headerField` before auth runs.
-            if let Some(hf) = ba.header_field() {
-                propagated_headers.retain(|(k, _)| k != hf);
-                let has_spoof = pangolin_ov
-                    .as_deref()
-                    .and_then(|o| o.headers.as_ref())
-                    .unwrap_or(&parts.headers)
-                    .contains_key(hf);
-                if has_spoof {
-                    let ov = pangolin_ov.get_or_insert_with(|| {
-                        Box::new(PangolinOverrides {
-                            headers: None,
-                            query: None,
-                            path: None,
-                            resp_headers: Vec::new(),
-                        })
-                    });
-                    let hdrs = ov.headers.get_or_insert_with(|| parts.headers.clone());
-                    hdrs.remove(hf);
-                }
-            }
-            let cur_hdrs = pangolin_ov
-                .as_deref()
-                .and_then(|o| o.headers.as_ref())
-                .unwrap_or(&parts.headers);
+            strip_spoofed_auth_header(
+                ba.header_field(),
+                &mut pangolin_ov,
+                &parts.headers,
+                &mut propagated_headers,
+            );
+            let cur_hdrs = current_pangolin_headers(&pangolin_ov, &parts.headers);
             match Box::pin(ba.authenticate(cur_hdrs)).await {
-                Some(ok) => {
-                    if ok.remove_authorization || ok.header_field.is_some() {
-                        let ov = pangolin_ov.get_or_insert_with(|| {
-                            Box::new(PangolinOverrides {
-                                headers: None,
-                                query: None,
-                                path: None,
-                                resp_headers: Vec::new(),
-                            })
-                        });
-                        let hdrs = ov.headers.get_or_insert_with(|| parts.headers.clone());
-                        if ok.remove_authorization {
-                            hdrs.remove(http::header::AUTHORIZATION);
-                            propagated_headers.retain(|(k, _)| *k != http::header::AUTHORIZATION);
-                        }
-                        if let Some(hf) = ok.header_field {
-                            hdrs.remove(&hf);
-                            propagated_headers.retain(|(k, _)| k != &hf);
-                            if let Ok(hv) = HeaderValue::from_str(&ok.username) {
-                                let _ = hdrs.try_insert(hf.clone(), hv.clone());
-                                propagated_headers.push((hf, hv));
-                            }
-                        }
-                    }
-                }
+                Some(ok) => apply_authenticated_user_headers(
+                    &ok.username,
+                    ok.remove_authorization,
+                    ok.header_field,
+                    &mut pangolin_ov,
+                    &parts.headers,
+                    &mut propagated_headers,
+                ),
                 None => {
                     state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
                     let mut resp = error_json(StatusCode::UNAUTHORIZED, "unauthorized");
@@ -3519,30 +3535,13 @@ async fn dispatch_request<'a>(
 
         // Native Traefik `digestAuth` middleware(s).
         for da in &pg.digest_auths {
-            if let Some(hf) = da.header_field() {
-                propagated_headers.retain(|(k, _)| k != hf);
-                let has_spoof = pangolin_ov
-                    .as_deref()
-                    .and_then(|o| o.headers.as_ref())
-                    .unwrap_or(&parts.headers)
-                    .contains_key(hf);
-                if has_spoof {
-                    let ov = pangolin_ov.get_or_insert_with(|| {
-                        Box::new(PangolinOverrides {
-                            headers: None,
-                            query: None,
-                            path: None,
-                            resp_headers: Vec::new(),
-                        })
-                    });
-                    let hdrs = ov.headers.get_or_insert_with(|| parts.headers.clone());
-                    hdrs.remove(hf);
-                }
-            }
-            let cur_hdrs = pangolin_ov
-                .as_deref()
-                .and_then(|o| o.headers.as_ref())
-                .unwrap_or(&parts.headers);
+            strip_spoofed_auth_header(
+                da.header_field(),
+                &mut pangolin_ov,
+                &parts.headers,
+                &mut propagated_headers,
+            );
+            let cur_hdrs = current_pangolin_headers(&pangolin_ov, &parts.headers);
             let req_pq = parts
                 .uri
                 .path_and_query()
@@ -3553,31 +3552,14 @@ async fn dispatch_request<'a>(
                     username,
                     remove_authorization,
                     header_field,
-                } => {
-                    if remove_authorization || header_field.is_some() {
-                        let ov = pangolin_ov.get_or_insert_with(|| {
-                            Box::new(PangolinOverrides {
-                                headers: None,
-                                query: None,
-                                path: None,
-                                resp_headers: Vec::new(),
-                            })
-                        });
-                        let hdrs = ov.headers.get_or_insert_with(|| parts.headers.clone());
-                        if remove_authorization {
-                            hdrs.remove(http::header::AUTHORIZATION);
-                            propagated_headers.retain(|(k, _)| *k != http::header::AUTHORIZATION);
-                        }
-                        if let Some(hf) = header_field {
-                            hdrs.remove(&hf);
-                            propagated_headers.retain(|(k, _)| k != &hf);
-                            if let Ok(hv) = HeaderValue::from_str(&username) {
-                                let _ = hdrs.try_insert(hf.clone(), hv.clone());
-                                propagated_headers.push((hf, hv));
-                            }
-                        }
-                    }
-                }
+                } => apply_authenticated_user_headers(
+                    &username,
+                    remove_authorization,
+                    header_field,
+                    &mut pangolin_ov,
+                    &parts.headers,
+                    &mut propagated_headers,
+                ),
                 crate::middleware::traefik_http::digest_auth::DigestAuthResult::Challenge {
                     www_authenticate,
                 } => {

@@ -47,7 +47,6 @@ use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::io::Read as _;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -485,36 +484,7 @@ pub(crate) fn read_bounded_regular_file(
     label: &str,
     max_bytes: u64,
 ) -> Result<Vec<u8>, String> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = opts
-        .open(path)
-        .map_err(|e| format!("failed to open {label} '{}': {e}", path.display()))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("failed to stat {label} '{}': {e}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!(
-            "{label} '{}' is not a regular file",
-            path.display()
-        ));
-    }
-    let mut buf = Vec::with_capacity((meta.len().min(max_bytes)) as usize);
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("failed to read {label} '{}': {e}", path.display()))?;
-    if buf.len() as u64 > max_bytes {
-        return Err(format!(
-            "{label} '{}' exceeds {max_bytes} bytes limit",
-            path.display()
-        ));
-    }
-    Ok(buf)
+    crate::util::read_bounded_regular_file(path, label, max_bytes, true).map_err(|e| e.to_string())
 }
 
 /// Safely read a CrowdSec API key file from disk (capped at `MAX_KEY_FILE_BYTES`).
@@ -831,38 +801,22 @@ impl StreamDecisionStore {
                 }
             }
             StreamTarget::V4Net(prefix, net) => {
-                let mut remove_bucket = false;
-                if let Some(bucket) = self.v4_ranges.get_mut(&prefix) {
-                    let mut empty = false;
-                    if let Some(list) = bucket.get_mut(&net) {
-                        remove_from(list, &mut self.total_entries);
-                        empty = list.is_empty();
-                    }
-                    if empty {
-                        bucket.remove(&net);
-                    }
-                    remove_bucket = bucket.is_empty();
-                }
-                if remove_bucket {
-                    self.v4_ranges.remove(&prefix);
-                }
+                remove_from_range_map(
+                    &mut self.v4_ranges,
+                    prefix,
+                    net,
+                    &mut self.total_entries,
+                    remove_from,
+                );
             }
             StreamTarget::V6Net(prefix, net) => {
-                let mut remove_bucket = false;
-                if let Some(bucket) = self.v6_ranges.get_mut(&prefix) {
-                    let mut empty = false;
-                    if let Some(list) = bucket.get_mut(&net) {
-                        remove_from(list, &mut self.total_entries);
-                        empty = list.is_empty();
-                    }
-                    if empty {
-                        bucket.remove(&net);
-                    }
-                    remove_bucket = bucket.is_empty();
-                }
-                if remove_bucket {
-                    self.v6_ranges.remove(&prefix);
-                }
+                remove_from_range_map(
+                    &mut self.v6_ranges,
+                    prefix,
+                    net,
+                    &mut self.total_entries,
+                    remove_from,
+                );
             }
         }
     }
@@ -2488,99 +2442,9 @@ fn parse_lapi_decisions(bytes: &[u8]) -> Result<DecisionAction, serde_json::Erro
 /// Panic-free Go `time.Duration` parser (e.g. `"3h59m59.5s"`, `"15m"`, `"-1m"`).
 /// Returns `None` for negative, empty, or invalid durations.
 fn parse_go_duration(raw: &str) -> Option<Duration> {
-    let s = raw.trim();
-    if s.is_empty() || s.starts_with('-') {
-        return None;
-    }
-    let s = s.strip_prefix('+').unwrap_or(s);
-    if s.is_empty() || s == "0" {
-        return Some(Duration::ZERO);
-    }
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    let mut total_nanos: u128 = 0;
-
-    while i < bytes.len() {
-        // Parse integer part
-        let int_start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-        let mut frac_start = i;
-        let mut frac_end = i;
-        if i < bytes.len() && bytes[i] == b'.' {
-            i += 1;
-            frac_start = i;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-            frac_end = i;
-        }
-        if int_start == frac_start && frac_start == frac_end {
-            return None;
-        }
-
-        let int_val: u128 = if int_start < frac_start.min(i) {
-            let end = if frac_start > int_start
-                && bytes.get(frac_start.saturating_sub(1)) == Some(&b'.')
-            {
-                frac_start - 1
-            } else {
-                frac_start
-            };
-            if end > int_start {
-                std::str::from_utf8(&bytes[int_start..end])
-                    .ok()?
-                    .parse::<u128>()
-                    .ok()?
-            } else {
-                0
-            }
-        } else {
-            0
-        };
-
-        // Parse unit
-        let unit_start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_digit() && bytes[i] != b'.' {
-            i += 1;
-        }
-        let unit = std::str::from_utf8(&bytes[unit_start..i]).ok()?;
-        let mult: u128 = match unit {
-            "ns" => 1,
-            "us" | "µs" | "μs" => 1_000,
-            "ms" => 1_000_000,
-            "s" => 1_000_000_000,
-            "m" => 60 * 1_000_000_000,
-            "h" => 3600 * 1_000_000_000,
-            "d" => 86_400 * 1_000_000_000,
-            _ => return None,
-        };
-
-        let int_ns = int_val.checked_mul(mult)?;
-        total_nanos = total_nanos.saturating_add(int_ns);
-
-        if frac_end > frac_start {
-            // Take up to 9 fractional digits scaled against `mult`
-            let mut frac_num: u128 = 0;
-            let mut frac_den: u128 = 1;
-            for &b in &bytes[frac_start..frac_end]
-                .iter()
-                .take(9)
-                .copied()
-                .collect::<SmallVec<[u8; 9]>>()
-            {
-                frac_num = frac_num * 10 + (b - b'0') as u128;
-                frac_den *= 10;
-            }
-            let frac_ns = frac_num.saturating_mul(mult) / frac_den;
-            total_nanos = total_nanos.saturating_add(frac_ns);
-        }
-    }
-
-    let secs = (total_nanos / 1_000_000_000).min(MAX_DECISION_SECONDS as u128) as u64;
-    let sub_nanos = (total_nanos % 1_000_000_000) as u32;
-    Some(Duration::new(secs, sub_nanos))
+    let d = crate::config::duration::parse_go_duration(raw)?;
+    let max_d = Duration::from_secs(MAX_DECISION_SECONDS);
+    Some(if d > max_d { max_d } else { d })
 }
 
 #[inline]
@@ -2592,18 +2456,7 @@ fn current_unix_secs() -> u64 {
 }
 
 fn html_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#x27;"),
-            c => out.push(c),
-        }
-    }
-    out
+    crate::util::html_escape(s)
 }
 
 fn sanitize_captcha_redirect(uri: &http::Uri) -> String {
@@ -2662,7 +2515,10 @@ fn form_urldecode(raw: &[u8]) -> String {
                 i += 1;
             }
             b'%' if i + 2 < raw.len() => {
-                if let (Some(hi), Some(lo)) = (hex_val(raw[i + 1]), hex_val(raw[i + 2])) {
+                if let (Some(hi), Some(lo)) = (
+                    crate::util::hex_nibble(raw[i + 1]),
+                    crate::util::hex_nibble(raw[i + 2]),
+                ) {
                     out.push((hi << 4) | lo);
                     i += 3;
                 } else {
@@ -2679,13 +2535,27 @@ fn form_urldecode(raw: &[u8]) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-#[inline]
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
+fn remove_from_range_map<K: Eq + std::hash::Hash, V>(
+    ranges: &mut BTreeMap<u8, HashMap<K, SmallVec<[V; 1]>>>,
+    prefix: u8,
+    net: K,
+    total_entries: &mut usize,
+    remove_from: impl FnOnce(&mut SmallVec<[V; 1]>, &mut usize),
+) {
+    let mut remove_bucket = false;
+    if let Some(bucket) = ranges.get_mut(&prefix) {
+        let mut empty = false;
+        if let Some(list) = bucket.get_mut(&net) {
+            remove_from(list, total_entries);
+            empty = list.is_empty();
+        }
+        if empty {
+            bucket.remove(&net);
+        }
+        remove_bucket = bucket.is_empty();
+    }
+    if remove_bucket {
+        ranges.remove(&prefix);
     }
 }
 

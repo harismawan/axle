@@ -4,14 +4,13 @@
 
 use super::{
     bytes_to_lower_hex, constant_time_eq, escape_quoted_header_param, md5_digest,
-    parse_safe_header_name, read_bounded_regular_file, MAX_USERS_FILE_BYTES,
+    parse_safe_header_name,
 };
 use crate::pangolin::traefik_types::TraefikDigestAuth;
 use aws_lc_rs::hmac;
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use http::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION};
 use std::collections::HashMap;
-use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const NONCE_TTL_SECS: u64 = 300;
@@ -93,44 +92,12 @@ fn unix_now_secs() -> u64 {
 
 impl CompiledDigestAuth {
     pub fn compile(cfg: &TraefikDigestAuth, allow_users_file: bool) -> Result<Self, String> {
-        let mut raw_entries: Vec<String> = Vec::new();
-        for u in &cfg.users {
-            let trimmed = u.trim();
-            if !trimmed.is_empty() {
-                raw_entries.push(trimmed.to_string());
-            }
-        }
-        if let Some(uf) = cfg
-            .users_file
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if !allow_users_file {
-                return Err(
-                    "digestAuth.usersFile is disallowed in remote @http config (only allowed in local @file)"
-                        .to_string(),
-                );
-            }
-            let bytes = read_bounded_regular_file(
-                Path::new(uf),
-                "digestAuth.usersFile",
-                MAX_USERS_FILE_BYTES,
-            )?;
-            let text = String::from_utf8(bytes)
-                .map_err(|_| format!("digestAuth.usersFile '{uf}' is not valid UTF-8"))?;
-            for line in text.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() || trimmed.starts_with('#') {
-                    continue;
-                }
-                raw_entries.push(trimmed.to_string());
-            }
-        }
-
-        if raw_entries.is_empty() {
-            return Err("digestAuth requires at least one user entry".to_string());
-        }
+        let raw_entries = crate::middleware::traefik_http::load_users_entries(
+            &cfg.users,
+            cfg.users_file.as_deref(),
+            allow_users_file,
+            "digestAuth",
+        )?;
 
         let mut users = Vec::with_capacity(raw_entries.len());
         let mut has_md5 = false;

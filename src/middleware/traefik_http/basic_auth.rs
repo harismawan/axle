@@ -2,14 +2,10 @@
 //! and OpenBSD/Apache `$2a$`/`$2b$`/`$2y$` bcrypt hashes with constant-time verification.
 
 use super::bcrypt::ParsedBcryptHash;
-use super::{
-    constant_time_eq, escape_quoted_header_param, md5_digest, parse_safe_header_name,
-    read_bounded_regular_file, MAX_USERS_FILE_BYTES,
-};
+use super::{constant_time_eq, escape_quoted_header_param, md5_digest, parse_safe_header_name};
 use crate::pangolin::traefik_types::TraefikBasicAuth;
 use base64::Engine as _;
 use http::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION};
-use std::path::Path;
 use std::sync::Arc;
 
 const APR1_ALPHABET: &[u8; 64] =
@@ -227,44 +223,12 @@ pub struct BasicAuthSuccess {
 
 impl CompiledBasicAuth {
     pub fn compile(cfg: &TraefikBasicAuth, allow_users_file: bool) -> Result<Self, String> {
-        let mut raw_entries: Vec<String> = Vec::new();
-        for u in &cfg.users {
-            let trimmed = u.trim();
-            if !trimmed.is_empty() {
-                raw_entries.push(trimmed.to_string());
-            }
-        }
-        if let Some(uf) = cfg
-            .users_file
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if !allow_users_file {
-                return Err(
-                    "basicAuth.usersFile is disallowed in remote @http config (only allowed in local @file)"
-                        .to_string(),
-                );
-            }
-            let bytes = read_bounded_regular_file(
-                Path::new(uf),
-                "basicAuth.usersFile",
-                MAX_USERS_FILE_BYTES,
-            )?;
-            let text = String::from_utf8(bytes)
-                .map_err(|_| format!("basicAuth.usersFile '{uf}' is not valid UTF-8"))?;
-            for line in text.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() || trimmed.starts_with('#') {
-                    continue;
-                }
-                raw_entries.push(trimmed.to_string());
-            }
-        }
-
-        if raw_entries.is_empty() {
-            return Err("basicAuth requires at least one user entry".to_string());
-        }
+        let raw_entries = crate::middleware::traefik_http::load_users_entries(
+            &cfg.users,
+            cfg.users_file.as_deref(),
+            allow_users_file,
+            "basicAuth",
+        )?;
 
         let mut users = Vec::with_capacity(raw_entries.len());
         for entry in raw_entries {

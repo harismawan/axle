@@ -24,7 +24,6 @@ use crate::pangolin::traefik_types::{
 };
 use http::header::{HeaderMap, HeaderName};
 use ipnet::IpNet;
-use std::io::Read as _;
 use std::net::IpAddr;
 use std::path::Path;
 use std::time::Duration;
@@ -40,36 +39,48 @@ pub(crate) fn read_bounded_regular_file(
     label: &str,
     max_bytes: u64,
 ) -> Result<Vec<u8>, String> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NONBLOCK);
+    crate::util::read_bounded_regular_file(path, label, max_bytes, true).map_err(|e| e.to_string())
+}
+
+/// Load trimmed htpasswd-style user entries from inline `users` plus an optional `@file`-only
+/// `usersFile` (rejecting remote `@http` paths, non-regular files, oversized files, and invalid UTF-8).
+pub(crate) fn load_users_entries(
+    users: &[String],
+    users_file: Option<&str>,
+    allow_users_file: bool,
+    middleware_label: &str,
+) -> Result<Vec<String>, String> {
+    let mut raw_entries: Vec<String> = Vec::new();
+    for u in users {
+        let trimmed = u.trim();
+        if !trimmed.is_empty() {
+            raw_entries.push(trimmed.to_string());
+        }
     }
-    let file = opts
-        .open(path)
-        .map_err(|e| format!("failed to open {label} '{}': {e}", path.display()))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("failed to stat {label} '{}': {e}", path.display()))?;
-    if !meta.is_file() {
+    if let Some(uf) = users_file.map(str::trim).filter(|s| !s.is_empty()) {
+        let file_label = format!("{middleware_label}.usersFile");
+        if !allow_users_file {
+            return Err(format!(
+                "{file_label} is disallowed in remote @http config (only allowed in local @file)"
+            ));
+        }
+        let bytes = read_bounded_regular_file(Path::new(uf), &file_label, MAX_USERS_FILE_BYTES)?;
+        let text = String::from_utf8(bytes)
+            .map_err(|_| format!("{file_label} '{uf}' is not valid UTF-8"))?;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            raw_entries.push(trimmed.to_string());
+        }
+    }
+    if raw_entries.is_empty() {
         return Err(format!(
-            "{label} '{}' is not a regular file",
-            path.display()
+            "{middleware_label} requires at least one user entry"
         ));
     }
-    let mut buf = Vec::with_capacity(meta.len().min(max_bytes) as usize);
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("failed to read {label} '{}': {e}", path.display()))?;
-    if buf.len() as u64 > max_bytes {
-        return Err(format!(
-            "{label} '{}' exceeds {max_bytes} bytes limit",
-            path.display()
-        ));
-    }
-    Ok(buf)
+    Ok(raw_entries)
 }
 
 /// Constant-time byte-slice equality using `aws-lc-rs`.
@@ -89,7 +100,9 @@ pub(crate) fn parse_traefik_duration(raw: &str, allow_zero: bool) -> Result<Dura
     let dur = match crate::config::duration::parse_duration(trimmed) {
         Ok(d) => d,
         Err(orig_err) => {
-            if let Ok(secs) = trimmed.parse::<u64>() {
+            if let Some(d) = crate::config::duration::parse_go_duration(trimmed) {
+                d
+            } else if let Ok(secs) = trimmed.parse::<u64>() {
                 Duration::from_secs(secs)
             } else {
                 return Err(orig_err);

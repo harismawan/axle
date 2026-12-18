@@ -989,13 +989,13 @@ fn collect_watched_local_files(
             if !cf.is_empty() {
                 set.insert(WatchedLocalFile::BoundedContent(
                     PathBuf::from(cf),
-                    crate::tls::MAX_TLS_FILE_BYTES,
+                    crate::tls::MAX_TLS_FILE_BYTES as u64,
                 ));
             }
             if !kf.is_empty() {
                 set.insert(WatchedLocalFile::BoundedContent(
                     PathBuf::from(kf),
-                    crate::tls::MAX_TLS_FILE_BYTES,
+                    crate::tls::MAX_TLS_FILE_BYTES as u64,
                 ));
             }
         };

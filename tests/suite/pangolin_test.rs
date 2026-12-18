@@ -3882,7 +3882,14 @@ async fn test_pangolin_acme_http01_served_over_https_for_cloudflare_full_and_red
                 static_cert_path: Some(cert_path),
                 static_key_path: Some(key_path),
                 import_traefik_acme: None,
+                ..Default::default()
             },
+            ping_on_web: false,
+            traefik_api: false,
+            traefik_api_listen: None,
+            traefik_metrics: false,
+            tcp_entrypoints: Default::default(),
+            udp_entrypoints: Default::default(),
         },
         ctrl_stop_rx,
     )
@@ -4103,7 +4110,14 @@ http:
             static_cert_path: None,
             static_key_path: None,
             import_traefik_acme: None,
+            ..Default::default()
         },
+        ping_on_web: false,
+        traefik_api: false,
+        traefik_api_listen: None,
+        traefik_metrics: false,
+        tcp_entrypoints: Default::default(),
+        udp_entrypoints: Default::default(),
     };
 
     let handles = spawn_pangolin_reconciler(cfg, stop_rx).unwrap();
@@ -4420,6 +4434,8 @@ http:
         trust_ips: Vec::new(),
         disable_default_cf_ips: true,
         allow_raw_resources: false,
+        tcp_entrypoints: Default::default(),
+        udp_entrypoints: Default::default(),
     };
 
     let translated = translate_pangolin_configs(&file_cfg, &http_cfg, &opts);
@@ -5122,6 +5138,8 @@ http:
         trust_ips: Vec::new(),
         disable_default_cf_ips: true,
         allow_raw_resources: false,
+        tcp_entrypoints: Default::default(),
+        udp_entrypoints: Default::default(),
     };
     let translated = translate_pangolin_configs(&file_cfg, &TraefikDynamicConfig::default(), &opts);
     let state = GatewayState::from_pangolin(
@@ -5626,7 +5644,14 @@ http:
             static_cert_path: Some(cert_path),
             static_key_path: Some(key_path),
             import_traefik_acme: None,
+            ..Default::default()
         },
+        ping_on_web: false,
+        traefik_api: false,
+        traefik_api_listen: None,
+        traefik_metrics: false,
+        tcp_entrypoints: Default::default(),
+        udp_entrypoints: Default::default(),
     };
     let handles = spawn_pangolin_reconciler(ctrl_cfg, stop_rx.clone()).unwrap();
     tokio::time::timeout(Duration::from_secs(5), handles.reconciled.notified())
@@ -5781,7 +5806,14 @@ async fn test_pangolin_inbound_proxy_protocol_v1_v2_preserves_client_ip_through_
                 static_cert_path: None,
                 static_key_path: None,
                 import_traefik_acme: None,
+                ..Default::default()
             },
+            ping_on_web: false,
+            traefik_api: false,
+            traefik_api_listen: None,
+            traefik_metrics: false,
+            tcp_entrypoints: Default::default(),
+            udp_entrypoints: Default::default(),
         };
         assert!(
             spawn_pangolin_reconciler(bad_cfg, rx).is_err(),
@@ -5863,6 +5895,8 @@ async fn test_pangolin_inbound_proxy_protocol_v1_v2_preserves_client_ip_through_
         trust_ips: vec![],
         disable_default_cf_ips: true,
         allow_raw_resources: false,
+        tcp_entrypoints: Default::default(),
+        udp_entrypoints: Default::default(),
     };
     let tr = translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &opts);
     let state = GatewayState::from_pangolin(
@@ -6057,6 +6091,8 @@ async fn test_pangolin_h2c_grpc_cleartext_http2_with_trailers() {
         trust_ips: vec![],
         disable_default_cf_ips: true,
         allow_raw_resources: false,
+        tcp_entrypoints: Default::default(),
+        udp_entrypoints: Default::default(),
     };
     let tr = translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &opts);
     let state = GatewayState::from_pangolin(
@@ -6360,6 +6396,8 @@ http:
         trust_ips: vec![],
         disable_default_cf_ips: true,
         allow_raw_resources: false,
+        tcp_entrypoints: Default::default(),
+        udp_entrypoints: Default::default(),
     };
     let tr = translate_pangolin_configs(&file_cfg, &http_cfg, &opts);
     let state = GatewayState::from_pangolin(
@@ -6605,6 +6643,8 @@ async fn test_pangolin_load_balancer_health_check_sticky_attrs_and_preserve_path
         trust_ips: vec![],
         disable_default_cf_ips: true,
         allow_raw_resources: false,
+        tcp_entrypoints: Default::default(),
+        udp_entrypoints: Default::default(),
     };
     let tr = translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &opts);
     let state = GatewayState::from_pangolin(
@@ -6911,6 +6951,8 @@ async fn test_pangolin_weighted_mirroring_and_failover_services() {
         trust_ips: vec![],
         disable_default_cf_ips: true,
         allow_raw_resources: false,
+        tcp_entrypoints: Default::default(),
+        udp_entrypoints: Default::default(),
     };
     let tr = translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &opts);
     let state = GatewayState::from_pangolin(
@@ -7078,7 +7120,6 @@ async fn test_pangolin_weighted_mirroring_and_failover_services() {
     let _ = stop_tx.send(());
     let _ = gw_srv.await;
 }
-
 
 fn generate_self_signed_pem_pair(host: &str) -> (String, String) {
     let cert = rcgen::generate_simple_self_signed(vec![host.to_string()]).unwrap();
@@ -7613,7 +7654,12 @@ async fn test_tcp_tls_termination_decrypts_to_plaintext_backend() {
             static_cert_path: Some(cert_path),
             static_key_path: Some(key_path),
             import_traefik_acme: None,
+            ..Default::default()
         },
+        ping_on_web: false,
+        traefik_api: false,
+        traefik_api_listen: None,
+        traefik_metrics: false,
     };
 
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -7956,7 +8002,12 @@ async fn test_custom_tcp_udp_entrypoints_and_l4_access_logs() {
             static_cert_path: None,
             static_key_path: None,
             import_traefik_acme: None,
+            ..Default::default()
         },
+        ping_on_web: false,
+        traefik_api: false,
+        traefik_api_listen: None,
+        traefik_metrics: false,
     };
 
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -8268,7 +8319,12 @@ async fn test_tcp_tls_termination_per_route_mtls_fail_closed_and_l7_isolation() 
             static_cert_path: Some(cert_path),
             static_key_path: Some(key_path),
             import_traefik_acme: None,
+            ..Default::default()
         },
+        ping_on_web: false,
+        traefik_api: false,
+        traefik_api_listen: None,
+        traefik_metrics: false,
     };
 
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -8651,7 +8707,6 @@ tcp:
     );
 }
 
-
 // ============================================================================
 // Phase 4: ACME v2 & TLS Advanced Parity Integration Tests
 // ============================================================================
@@ -8832,6 +8887,12 @@ async fn pangolin_tls_alpn01_live_handshake_serves_validation_cert_and_blocks_ht
             static_key_path: Some(key_path),
             ..Default::default()
         },
+        ping_on_web: false,
+        traefik_api: false,
+        traefik_api_listen: None,
+        traefik_metrics: false,
+        tcp_entrypoints: Default::default(),
+        udp_entrypoints: Default::default(),
     };
 
     let handles = spawn_pangolin_reconciler(ctrl_cfg, stop_rx.clone()).unwrap();
@@ -9589,6 +9650,8 @@ tls:
             trust_ips: vec![],
             disable_default_cf_ips: false,
             allow_raw_resources: false,
+            tcp_entrypoints: Default::default(),
+            udp_entrypoints: Default::default(),
         },
     );
     assert_eq!(translated.file_tls_certs.len(), 2);
@@ -9632,6 +9695,12 @@ tls:
             storage_dir: tmp_dir.clone(),
             ..Default::default()
         },
+        ping_on_web: false,
+        traefik_api: false,
+        traefik_api_listen: None,
+        traefik_metrics: false,
+        tcp_entrypoints: Default::default(),
+        udp_entrypoints: Default::default(),
     };
     let handles = spawn_pangolin_reconciler(ctrl_cfg, stop_rx.clone()).unwrap();
     tokio::time::timeout(Duration::from_secs(5), handles.reconciled.notified())
@@ -9815,6 +9884,12 @@ async fn pangolin_per_router_named_tls_options_versions_sni_strict_and_mtls() {
             static_key_path: Some(key_path),
             ..Default::default()
         },
+        ping_on_web: false,
+        traefik_api: false,
+        traefik_api_listen: None,
+        traefik_metrics: false,
+        tcp_entrypoints: Default::default(),
+        udp_entrypoints: Default::default(),
     };
     let handles = spawn_pangolin_reconciler(ctrl_cfg, stop_rx.clone()).unwrap();
     tokio::time::timeout(Duration::from_secs(5), handles.reconciled.notified())
@@ -10049,7 +10124,7 @@ async fn pangolin_phase4_blocker_and_polish_regressions() {
         .await
         .expect_err("explicit Http01 with http_listener_enabled=false MUST fail fast");
     assert!(
-        err.contains("--http-listen=none"),
+        err.message.contains("--http-listen=none"),
         "expected clear error mentioning --http-listen=none, got: {err}"
     );
     assert!(
@@ -10224,6 +10299,8 @@ async fn pangolin_phase4_blocker_and_polish_regressions() {
         trust_ips: vec![],
         disable_default_cf_ips: false,
         allow_raw_resources: false,
+        tcp_entrypoints: Default::default(),
+        udp_entrypoints: Default::default(),
     };
     let translated_inv = translate_pangolin_configs(&file_invalid_min, &http_override, &t_opts);
     assert!(
@@ -10292,7 +10369,6 @@ async fn pangolin_phase4_blocker_and_polish_regressions() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
-
 
 #[tokio::test]
 async fn test_pangolin_crowdsec_stream_mode_deltas_whitelist_and_fail_closed() {
@@ -10571,6 +10647,8 @@ http:
         trust_ips: vec![],
         disable_default_cf_ips: true,
         allow_raw_resources: false,
+        tcp_entrypoints: Default::default(),
+        udp_entrypoints: Default::default(),
     };
     let tr = translate_pangolin_configs(&file_cfg, &http_cfg, &opts);
     let state = axle::proxy::l7::GatewayState::from_pangolin(
@@ -10992,6 +11070,8 @@ http:
         trust_ips: vec![],
         disable_default_cf_ips: true,
         allow_raw_resources: false,
+        tcp_entrypoints: Default::default(),
+        udp_entrypoints: Default::default(),
     };
     let tr = translate_pangolin_configs(&file_cfg, &TraefikDynamicConfig::default(), &opts);
     let state = axle::proxy::l7::GatewayState::from_pangolin(
@@ -11325,6 +11405,8 @@ http:
         trust_ips: vec![],
         disable_default_cf_ips: true,
         allow_raw_resources: false,
+        tcp_entrypoints: Default::default(),
+        udp_entrypoints: Default::default(),
     };
 
     let tr = translate_pangolin_configs(&file_cfg, &http_cfg, &opts);
@@ -11463,7 +11545,6 @@ http:
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
-
 #[tokio::test]
 async fn test_pangolin_ping_endpoint_admin_api_web_opt_in_and_draining() {
     let (app_addr, _stop_app) = spawn_echo_backend("ping-upstream").await;
@@ -11541,7 +11622,10 @@ async fn test_pangolin_ping_endpoint_admin_api_web_opt_in_and_draining() {
             static_cert_path: None,
             static_key_path: None,
             import_traefik_acme: None,
+            ..Default::default()
         },
+        tcp_entrypoints: Default::default(),
+        udp_entrypoints: Default::default(),
     };
     let handles = spawn_pangolin_reconciler(ctrl_cfg, stop_rx).unwrap();
     tokio::time::timeout(Duration::from_secs(5), handles.reconciled.notified())
@@ -11684,7 +11768,10 @@ async fn test_pangolin_ping_endpoint_admin_api_web_opt_in_and_draining() {
             static_cert_path: None,
             static_key_path: None,
             import_traefik_acme: None,
+            ..Default::default()
         },
+        tcp_entrypoints: Default::default(),
+        udp_entrypoints: Default::default(),
     };
     let handles2 = spawn_pangolin_reconciler(ctrl_cfg2, stop_rx2).unwrap();
     tokio::time::timeout(Duration::from_secs(5), handles2.reconciled.notified())
@@ -11920,7 +12007,10 @@ http:
             static_cert_path: None,
             static_key_path: None,
             import_traefik_acme: None,
+            ..Default::default()
         },
+        tcp_entrypoints: Default::default(),
+        udp_entrypoints: Default::default(),
     };
 
     let handles = spawn_pangolin_reconciler(ctrl_cfg, stop_rx).unwrap();
@@ -12335,7 +12425,10 @@ async fn test_pangolin_traefik_prometheus_metrics_certs_and_reload_pruning() {
             static_cert_path: Some(cert_path),
             static_key_path: Some(key_path),
             import_traefik_acme: None,
+            ..Default::default()
         },
+        tcp_entrypoints: Default::default(),
+        udp_entrypoints: Default::default(),
     };
 
     let handles = spawn_pangolin_reconciler(ctrl_cfg, stop_rx).unwrap();

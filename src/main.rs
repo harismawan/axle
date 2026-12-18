@@ -1219,7 +1219,7 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
         }
     }
     if let (Some(ref imp), Some(ref exp)) = (&import_traefik_acme, &acme_export_traefik_json) {
-        if paths_equivalent(imp, exp) {
+        if axle::acme::manager::paths_equivalent(imp, exp) {
             eprintln!(
                 "error: --import-traefik-acme and --acme-export-traefik-json must not point to the same path"
             );
@@ -1345,41 +1345,6 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
         log_level,
         log_format,
     })
-}
-
-#[cfg(feature = "pangolin")]
-fn normalize_path_for_compare(path: &std::path::Path) -> PathBuf {
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        return canon;
-    }
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(path))
-            .unwrap_or_else(|_| path.to_path_buf())
-    };
-    if let (Some(parent), Some(fname)) = (abs.parent(), abs.file_name()) {
-        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
-            return canon_parent.join(fname);
-        }
-    }
-    let mut normalized = PathBuf::new();
-    for comp in abs.components() {
-        match comp {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                normalized.pop();
-            }
-            other => normalized.push(other.as_os_str()),
-        }
-    }
-    normalized
-}
-
-#[cfg(feature = "pangolin")]
-fn paths_equivalent(a: &std::path::Path, b: &std::path::Path) -> bool {
-    normalize_path_for_compare(a) == normalize_path_for_compare(b)
 }
 
 #[cfg(feature = "pangolin")]

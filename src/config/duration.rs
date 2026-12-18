@@ -76,6 +76,97 @@ pub fn parse_duration(input: &str) -> Result<Duration, String> {
     Ok(total)
 }
 
+/// Parse a Go `time.ParseDuration` string (including compound + fractional units such as
+/// `"3h59m59s"`, `"15m30.5s"`, `"250ms"`, `"0"`). Rejects negative or malformed inputs.
+#[cfg(feature = "pangolin")]
+pub fn parse_go_duration(raw: &str) -> Option<Duration> {
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with('-') {
+        return None;
+    }
+    let s = s.strip_prefix('+').unwrap_or(s);
+    if s.is_empty() || s == "0" {
+        return Some(Duration::ZERO);
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut total_nanos: u128 = 0;
+
+    while i < bytes.len() {
+        let int_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        let mut frac_start = i;
+        let mut frac_end = i;
+        if i < bytes.len() && bytes[i] == b'.' {
+            i += 1;
+            frac_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            frac_end = i;
+        }
+        if int_start == frac_start && frac_start == frac_end {
+            return None;
+        }
+
+        let int_val: u128 = if int_start < frac_start.min(i) {
+            let end = if frac_start > int_start
+                && bytes.get(frac_start.saturating_sub(1)) == Some(&b'.')
+            {
+                frac_start - 1
+            } else {
+                frac_start
+            };
+            if end > int_start {
+                std::str::from_utf8(&bytes[int_start..end])
+                    .ok()?
+                    .parse::<u128>()
+                    .ok()?
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+
+        let unit_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_digit() && bytes[i] != b'.' {
+            i += 1;
+        }
+        let unit = std::str::from_utf8(&bytes[unit_start..i]).ok()?;
+        let mult: u128 = match unit {
+            "ns" => 1,
+            "us" | "µs" | "μs" => 1_000,
+            "ms" => 1_000_000,
+            "s" => 1_000_000_000,
+            "m" => 60 * 1_000_000_000,
+            "h" => 3600 * 1_000_000_000,
+            "d" => 86_400 * 1_000_000_000,
+            _ => return None,
+        };
+
+        let int_ns = int_val.checked_mul(mult)?;
+        total_nanos = total_nanos.saturating_add(int_ns);
+
+        if frac_end > frac_start {
+            let mut frac_num: u128 = 0;
+            let mut frac_den: u128 = 1;
+            for &b in bytes[frac_start..frac_end].iter().take(9) {
+                frac_num = frac_num * 10 + (b - b'0') as u128;
+                frac_den *= 10;
+            }
+            let frac_ns = frac_num.saturating_mul(mult) / frac_den;
+            total_nanos = total_nanos.saturating_add(frac_ns);
+        }
+    }
+
+    let secs = (total_nanos / 1_000_000_000).min(u64::MAX as u128) as u64;
+    let sub_nanos = (total_nanos % 1_000_000_000) as u32;
+    Some(Duration::new(secs, sub_nanos))
+}
+
 fn checked_secs(value: u64, factor: u64, input: &str) -> Result<Duration, String> {
     value
         .checked_mul(factor)

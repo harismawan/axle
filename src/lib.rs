@@ -26,3 +26,5 @@ pub(crate) mod sharded_map;
 pub mod telemetry;
 #[path = "lib/tls.rs"]
 pub mod tls;
+#[path = "lib/util.rs"]
+pub(crate) mod util;

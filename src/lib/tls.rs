@@ -5,7 +5,7 @@ use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKey
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use std::collections::HashMap;
-use std::io::{self, Read as _};
+use std::io;
 use std::sync::{Arc, Once, OnceLock, Weak};
 use tokio_rustls::TlsAcceptor;
 
@@ -19,37 +19,12 @@ pub(crate) fn read_bounded_tls_file(
     label: &str,
     max_bytes: usize,
 ) -> io::Result<Vec<u8>> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = opts
-        .open(path)
-        .map_err(|e| io::Error::new(e.kind(), format!("failed to open {label} '{path}': {e}")))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| io::Error::new(e.kind(), format!("failed to stat {label} '{path}': {e}")))?;
-    if !meta.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{label} '{path}' must be a regular file"),
-        ));
-    }
-    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
-    let mut limited = file.take((max_bytes as u64).saturating_add(1));
-    limited
-        .read_to_end(&mut buf)
-        .map_err(|e| io::Error::new(e.kind(), format!("failed to read {label} '{path}': {e}")))?;
-    if buf.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{label} '{path}' exceeds maximum size ({max_bytes} bytes)"),
-        ));
-    }
-    Ok(buf)
+    crate::util::read_bounded_regular_file(
+        std::path::Path::new(path),
+        label,
+        max_bytes as u64,
+        true,
+    )
 }
 
 static INIT_TLS_CRYPTO: Once = Once::new();

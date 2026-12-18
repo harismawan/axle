@@ -4,7 +4,7 @@
 use crate::middleware::badger::BadgerConfig;
 use crate::middleware::crowdsec::CrowdSecConfig;
 use crate::middleware::geoblock::GeoBlockConfig;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -841,7 +841,7 @@ pub struct TraefikContentType {
     pub auto_detect: Option<bool>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TraefikPassTlsClientCert {
     #[serde(default)]
@@ -850,7 +850,7 @@ pub struct TraefikPassTlsClientCert {
     pub info: Option<TraefikPassTlsClientCertInfo>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TraefikPassTlsClientCertInfo {
     #[serde(default)]
@@ -867,7 +867,7 @@ pub struct TraefikPassTlsClientCertInfo {
     pub issuer: Option<TraefikDistinguishedName>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TraefikDistinguishedName {
     #[serde(default)]

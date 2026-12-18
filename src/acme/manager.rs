@@ -283,34 +283,76 @@ impl AcmeManager {
         }
     }
 
-    async fn sync_traefik_acme_json_async(&self) {
-        let Some(storage) = self.storage.clone() else {
-            return;
-        };
-        let active_acme = self.snapshot_active_acme_certs();
-        if active_acme.is_empty() {
+    async fn sync_and_export_traefik_acme_async(&self, account_kid: Option<String>) {
+        let storage = self.storage.clone();
+        let export_path = self.cfg.export_traefik_acme.clone();
+        if storage.is_none() && export_path.is_none() {
             return;
         }
-        let acme_json_path = storage.dir().join("acme.json");
+        let active_acme = self.snapshot_active_acme_certs();
+        let default_res = self.default_export_resolver_name();
+        let email = self.cfg.email.clone();
         let res = tokio::task::spawn_blocking(move || {
             let refs: Vec<&StoredCert> = active_acme.iter().collect();
-            storage.sync_traefik_acme_json(&acme_json_path, &refs)
+            let storage_acme_path = storage.as_ref().map(|st| st.dir().join("acme.json"));
+            if let (Some(st), Some(ref acme_path)) = (&storage, &storage_acme_path) {
+                if !refs.is_empty() {
+                    if let Err(e) = st.sync_traefik_acme_json(acme_path, &refs) {
+                        warn!(
+                            path = %acme_path.display(),
+                            error = %e,
+                            "failed to sync ACME certificates to Traefik acme.json"
+                        );
+                    }
+                }
+            }
+            if let Some(ref exp_path) = export_path {
+                let same_as_storage = storage_acme_path
+                    .as_ref()
+                    .is_some_and(|sp| paths_equivalent(sp, exp_path));
+                if same_as_storage && !refs.is_empty() {
+                    // Already synced above; only fill Account metadata if needed.
+                    if let Err(e) = export_traefik_acme_json(
+                        exp_path,
+                        &default_res,
+                        &email,
+                        account_kid.as_deref(),
+                        &refs,
+                    ) {
+                        warn!(
+                            path = %exp_path.display(),
+                            error = %e,
+                            "failed to export ACME certificates to Traefik acme.json"
+                        );
+                    }
+                } else if !same_as_storage {
+                    if refs.is_empty() && exp_path.exists() {
+                        debug!(
+                            path = %exp_path.display(),
+                            "skipping Traefik acme.json export with zero active ACME certs to preserve existing file"
+                        );
+                    } else if let Err(e) = export_traefik_acme_json(
+                        exp_path,
+                        &default_res,
+                        &email,
+                        account_kid.as_deref(),
+                        &refs,
+                    ) {
+                        warn!(
+                            path = %exp_path.display(),
+                            error = %e,
+                            "failed to export ACME certificates to Traefik acme.json"
+                        );
+                    }
+                }
+            }
         })
         .await;
-        match res {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => {
-                warn!(
-                    error = %e,
-                    "failed to sync ACME certificates to Traefik acme.json"
-                );
-            }
-            Err(e) => {
-                warn!(
-                    error = %e,
-                    "blocking task panicked while syncing ACME certificates to Traefik acme.json"
-                );
-            }
+        if let Err(e) = res {
+            warn!(
+                error = %e,
+                "blocking task panicked while syncing/exporting Traefik acme.json"
+            );
         }
     }
 
@@ -950,9 +992,10 @@ impl AcmeManager {
                     }
                     if issued_any {
                         self.rebuild_tls_acceptor();
-                        self.sync_traefik_acme_json_async().await;
-                        let kid = acme.account_kid().to_string();
-                        self.maybe_export_traefik_acme(Some(&kid));
+                        self.sync_and_export_traefik_acme_async(Some(
+                            acme.account_kid().to_string(),
+                        ))
+                        .await;
                     }
                 }
             }
@@ -1025,6 +1068,6 @@ fn normalize_path_for_compare(path: &std::path::Path) -> PathBuf {
     normalized
 }
 
-fn paths_equivalent(a: &std::path::Path, b: &std::path::Path) -> bool {
+pub fn paths_equivalent(a: &std::path::Path, b: &std::path::Path) -> bool {
     normalize_path_for_compare(a) == normalize_path_for_compare(b)
 }
