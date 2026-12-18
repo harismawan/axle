@@ -9,8 +9,8 @@ use crate::acme::manager::{AcmeManager, AcmeManagerConfig};
 use crate::config::ServerConfig;
 use crate::pangolin::traefik_types::TraefikDynamicConfig;
 use crate::pangolin::translator::{
-    synthesize_dashboard_config, translate_pangolin_configs, translate_pangolin_configs_with_cache,
-    TranslatorOptions,
+    synthesize_dashboard_config, translate_pangolin_configs,
+    translate_pangolin_configs_with_caches, TranslatorOptions,
 };
 use crate::proxy::l4::tcp::L4RuntimeContext;
 use crate::proxy::l4::L4Manager;
@@ -290,8 +290,8 @@ pub fn spawn_pangolin_reconciler(
     l4_manager.reconcile(&initial_translated.l4_state);
     let initial_l4_state = initial_translated.l4_state;
     let initial_crowdsecs = initial_translated.compiled_crowdsecs;
+    let initial_geoblocks = initial_translated.compiled_geoblocks;
     let initial_watched_files = collect_watched_local_files(&initial_file_cfg, &empty_http_cfg);
-    let initial_tls_cert_files = collect_watched_tls_cert_files(&initial_file_cfg);
 
     let mut initial_state = GatewayState::from_pangolin(
         &initial_translated.gateway_config,
@@ -338,8 +338,8 @@ pub fn spawn_pangolin_reconciler(
         let mut last_hash: Option<[u8; 32]> = None;
         let mut last_l4_state = initial_l4_state;
         let mut last_crowdsecs = initial_crowdsecs;
+        let mut last_geoblocks = initial_geoblocks;
         let mut last_watched_files = initial_watched_files;
-        let mut last_tls_cert_files = initial_tls_cert_files;
         let mut interval = tokio::time::interval(cfg.poll_interval.max(Duration::from_millis(200)));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -413,48 +413,29 @@ pub fn spawn_pangolin_reconciler(
                 None => None,
             };
 
-            // Hash any local `@file`-referenced key/users file contents into the config digest
-            // using bounded regular-file reads so key or htpasswd rotations trigger reconciliation
-            // without risking `/dev/zero` hangs or OOM.
+            // Hash any local `@file`-referenced files (CrowdSec API key/templates/CA, htpasswd
+            // usersFile, TLS cert/key files) via bounded regular-file reads and GeoBlock `.mmdb`
+            // file stamps into the config digest so rotations hot-reload without `/dev/zero` hangs or OOM.
             let watched_file_digests: Vec<Option<Vec<u8>>> = if last_watched_files.is_empty() {
                 Vec::new()
             } else {
-                let paths = last_watched_files.clone();
+                let entries = last_watched_files.clone();
                 tokio::task::spawn_blocking(move || {
-                    paths
+                    entries
                         .into_iter()
-                        .map(|(p, max_bytes)| {
-                            crate::middleware::traefik_http::read_bounded_regular_file(
-                                &p,
-                                "watched local file",
-                                max_bytes,
-                            )
-                            .ok()
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .await
-                .unwrap_or_default()
-            };
-
-            // Hash any local `@file`-referenced `tls.certificates` / `tls.stores` cert/key files
-            // using bounded regular-file `O_NONBLOCK` reads so cert rotations hot-reload automatically.
-            let tls_cert_file_digests: Vec<Option<Vec<u8>>> = if last_tls_cert_files.is_empty() {
-                Vec::new()
-            } else {
-                let paths = last_tls_cert_files.clone();
-                tokio::task::spawn_blocking(move || {
-                    paths
-                        .into_iter()
-                        .map(|p| {
-                            p.to_str().and_then(|s| {
-                                crate::tls::read_bounded_tls_file(
-                                    s,
-                                    "tls.certificates",
-                                    crate::tls::MAX_TLS_FILE_BYTES,
+                        .map(|entry| match entry {
+                            WatchedLocalFile::BoundedContent(p, max_bytes) => {
+                                crate::middleware::traefik_http::read_bounded_regular_file(
+                                    &p,
+                                    "watched local file",
+                                    max_bytes,
                                 )
                                 .ok()
-                            })
+                            }
+                            WatchedLocalFile::MetadataStamp(p) => {
+                                crate::middleware::geoblock::current_file_stamp(&p)
+                                    .map(|st| format!("{st:?}").into_bytes())
+                            }
                         })
                         .collect::<Vec<_>>()
                 })
@@ -476,13 +457,6 @@ pub fn spawn_pangolin_reconciler(
             for wf in &watched_file_digests {
                 hasher.update(b"\x00");
                 if let Some(bytes) = wf {
-                    hasher.update(bytes);
-                }
-            }
-            hasher.update(b"\x01");
-            for tf in &tls_cert_file_digests {
-                hasher.update(b"\x00");
-                if let Some(bytes) = tf {
                     hasher.update(bytes);
                 }
             }
@@ -519,15 +493,16 @@ pub fn spawn_pangolin_reconciler(
                 }
             };
             let next_watched_files = collect_watched_local_files(&file_cfg, &http_cfg);
-            let next_tls_cert_files = collect_watched_tls_cert_files(&file_cfg);
             let prev_cs_clone = last_crowdsecs.clone();
+            let prev_gb_clone = last_geoblocks.clone();
             let opts_clone = translator_opts.clone();
             let translated = match tokio::task::spawn_blocking(move || {
-                translate_pangolin_configs_with_cache(
+                translate_pangolin_configs_with_caches(
                     &file_cfg,
                     &http_cfg,
                     &opts_clone,
                     Some(&prev_cs_clone),
+                    Some(&prev_gb_clone),
                 )
             })
             .await
@@ -586,8 +561,8 @@ pub fn spawn_pangolin_reconciler(
                     worker_l4.reconcile(&translated.l4_state);
                     last_l4_state = translated.l4_state;
                     last_crowdsecs = translated.compiled_crowdsecs;
+                    last_geoblocks = translated.compiled_geoblocks;
                     last_watched_files = next_watched_files;
-                    last_tls_cert_files = next_tls_cert_files;
                     worker_state.store(Arc::new(next_state));
                     metrics_ref.set_ready(true);
                     last_hash = Some(digest);
@@ -818,23 +793,57 @@ async fn fetch_pangolin_config(
     Ok(body.to_vec())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum WatchedLocalFile {
+    BoundedContent(PathBuf, u64),
+    MetadataStamp(PathBuf),
+}
+
 fn collect_watched_local_files(
     file_cfg: &TraefikDynamicConfig,
     _http_cfg: &TraefikDynamicConfig,
-) -> Vec<(PathBuf, u64)> {
-    // Only watch local file paths (`crowdsecLapiKeyFile`, `basicAuth.usersFile`,
-    // `digestAuth.usersFile`) from trusted local `@file` config — never from remotely polled
+) -> Vec<WatchedLocalFile> {
+    // Only watch local file paths from trusted local `@file` config — never from remotely polled
     // `@http` config (prevents remote arbitrary local file reads).
-    let mut map = std::collections::BTreeMap::new();
+    let mut set = std::collections::BTreeSet::new();
     if let Some(http) = &file_cfg.http {
         for mw in http.middlewares.values() {
-            if let Some(cs) = mw.plugin.as_ref().and_then(|p| p.crowdsec.as_ref()) {
-                let p = cs.crowdsec_lapi_key_file.trim();
-                if !p.is_empty() {
-                    map.insert(
-                        PathBuf::from(p),
-                        crate::middleware::crowdsec::MAX_KEY_FILE_BYTES,
-                    );
+            if let Some(plugin) = mw.plugin.as_ref() {
+                if let Some(Ok(cs)) = plugin.extract_crowdsec() {
+                    let key_p = cs.crowdsec_lapi_key_file.trim();
+                    if !key_p.is_empty() {
+                        set.insert(WatchedLocalFile::BoundedContent(
+                            PathBuf::from(key_p),
+                            crate::middleware::crowdsec::MAX_KEY_FILE_BYTES,
+                        ));
+                    }
+                    let ban_p = cs.ban_html_file_path.trim();
+                    if !ban_p.is_empty() {
+                        set.insert(WatchedLocalFile::BoundedContent(
+                            PathBuf::from(ban_p),
+                            crate::middleware::crowdsec::MAX_TEMPLATE_FILE_BYTES,
+                        ));
+                    }
+                    let cap_p = cs.captcha_html_file_path.trim();
+                    if !cap_p.is_empty() {
+                        set.insert(WatchedLocalFile::BoundedContent(
+                            PathBuf::from(cap_p),
+                            crate::middleware::crowdsec::MAX_TEMPLATE_FILE_BYTES,
+                        ));
+                    }
+                    let ca_p = cs.crowdsec_lapi_tls_certificate_authority_file.trim();
+                    if !ca_p.is_empty() {
+                        set.insert(WatchedLocalFile::BoundedContent(
+                            PathBuf::from(ca_p),
+                            crate::middleware::crowdsec::MAX_CA_FILE_BYTES,
+                        ));
+                    }
+                }
+                if let Some(Ok(gb)) = plugin.extract_geoblock() {
+                    let db_p = gb.database_file_path.trim();
+                    if !db_p.is_empty() {
+                        set.insert(WatchedLocalFile::MetadataStamp(PathBuf::from(db_p)));
+                    }
                 }
             }
             if let Some(ba) = &mw.basic_auth {
@@ -844,10 +853,10 @@ fn collect_watched_local_files(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    map.insert(
+                    set.insert(WatchedLocalFile::BoundedContent(
                         PathBuf::from(p),
                         crate::middleware::traefik_http::MAX_USERS_FILE_BYTES,
-                    );
+                    ));
                 }
             }
             if let Some(da) = &mw.digest_auth {
@@ -857,15 +866,41 @@ fn collect_watched_local_files(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    map.insert(
+                    set.insert(WatchedLocalFile::BoundedContent(
                         PathBuf::from(p),
                         crate::middleware::traefik_http::MAX_USERS_FILE_BYTES,
-                    );
+                    ));
                 }
             }
         }
     }
-    map.into_iter().collect()
+    if let Some(tls) = &file_cfg.tls {
+        let mut push_tls = |cf: &str, kf: &str| {
+            let cf = cf.trim();
+            let kf = kf.trim();
+            if !cf.is_empty() {
+                set.insert(WatchedLocalFile::BoundedContent(
+                    PathBuf::from(cf),
+                    crate::tls::MAX_TLS_FILE_BYTES,
+                ));
+            }
+            if !kf.is_empty() {
+                set.insert(WatchedLocalFile::BoundedContent(
+                    PathBuf::from(kf),
+                    crate::tls::MAX_TLS_FILE_BYTES,
+                ));
+            }
+        };
+        for cert in &tls.certificates {
+            push_tls(&cert.cert_file, &cert.key_file);
+        }
+        for store in tls.stores.values() {
+            if let Some(def_cert) = &store.default_certificate {
+                push_tls(&def_cert.cert_file, &def_cert.key_file);
+            }
+        }
+    }
+    set.into_iter().collect()
 }
 
 #[cfg(test)]
@@ -899,34 +934,4 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
-}
-
-fn collect_watched_tls_cert_files(file_cfg: &TraefikDynamicConfig) -> Vec<PathBuf> {
-    // Only watch local TLS cert/key files referenced by trusted `@file` config — NEVER `@http`.
-    let mut set = std::collections::BTreeSet::new();
-    if let Some(tls) = &file_cfg.tls {
-        for cert in &tls.certificates {
-            let cf = cert.cert_file.trim();
-            let kf = cert.key_file.trim();
-            if !cf.is_empty() {
-                set.insert(PathBuf::from(cf));
-            }
-            if !kf.is_empty() {
-                set.insert(PathBuf::from(kf));
-            }
-        }
-        for store in tls.stores.values() {
-            if let Some(def_cert) = &store.default_certificate {
-                let cf = def_cert.cert_file.trim();
-                let kf = def_cert.key_file.trim();
-                if !cf.is_empty() {
-                    set.insert(PathBuf::from(cf));
-                }
-                if !kf.is_empty() {
-                    set.insert(PathBuf::from(kf));
-                }
-            }
-        }
-    }
-    set.into_iter().collect()
 }

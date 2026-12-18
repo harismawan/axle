@@ -16,6 +16,7 @@ use crate::config::{
 };
 use crate::middleware::badger::{canonicalize_ip_net, BadgerConfig, CompiledBadger};
 use crate::middleware::crowdsec::CompiledCrowdSec;
+use crate::middleware::geoblock::CompiledGeoBlock;
 use crate::middleware::traefik_http::basic_auth::CompiledBasicAuth;
 use crate::middleware::traefik_http::digest_auth::CompiledDigestAuth;
 use crate::middleware::traefik_http::errors::CompiledErrors;
@@ -84,8 +85,12 @@ pub struct TranslatorOptions {
 }
 
 /// Reusable CrowdSec instances keyed by `(provider_tag, middleware_name)` so unrelated
-/// Pangolin reloads preserve LAPI decision caches and consecutive-failure counters.
+/// Pangolin reloads preserve LAPI decision caches, stream state, and consecutive-failure counters.
 pub type CrowdSecStateCache = HashMap<(String, String), Arc<CompiledCrowdSec>>;
+
+/// Reusable GeoBlock instances keyed by `(provider_tag, middleware_name)` so unrelated
+/// Pangolin reloads avoid re-reading multi-megabyte `.mmdb` databases from disk.
+pub type GeoBlockStateCache = HashMap<(String, String), Arc<CompiledGeoBlock>>;
 
 pub struct TranslatedPangolin {
     pub gateway_config: GatewayConfig,
@@ -101,6 +106,7 @@ pub struct TranslatedPangolin {
     /// sorted by priority descending.
     pub https_tcp_passthrough: Vec<TcpRoute>,
     pub compiled_crowdsecs: CrowdSecStateCache,
+    pub compiled_geoblocks: GeoBlockStateCache,
 }
 
 /// Synthesize Pangolin's standard dashboard routes (`dynamic_config.yml` equivalent) when the
@@ -127,6 +133,7 @@ pub fn synthesize_dashboard_config(
                     ..Default::default()
                 }),
                 crowdsec: None,
+                geoblock: None,
                 extra: HashMap::new(),
             }),
             ..Default::default()
@@ -282,6 +289,13 @@ enum CrowdSecResolution {
     Failed(String),
 }
 
+enum GeoBlockResolution {
+    NotGeoBlock,
+    Disabled,
+    Compiled(Arc<CompiledGeoBlock>),
+    Failed(String),
+}
+
 struct ScopedRegistry<'a> {
     file: &'a TraefikDynamicConfig,
     http: &'a TraefikDynamicConfig,
@@ -292,6 +306,8 @@ struct ScopedRegistry<'a> {
     http_crowdsecs: HashMap<String, Result<Option<Arc<CompiledCrowdSec>>, String>>,
     file_in_flights: HashMap<String, Result<Arc<CompiledInFlightReq>, String>>,
     http_in_flights: HashMap<String, Result<Arc<CompiledInFlightReq>, String>>,
+    file_geoblocks: HashMap<String, Result<Option<Arc<CompiledGeoBlock>>, String>>,
+    http_geoblocks: HashMap<String, Result<Option<Arc<CompiledGeoBlock>>, String>>,
 }
 
 impl<'a> ScopedRegistry<'a> {
@@ -300,6 +316,7 @@ impl<'a> ScopedRegistry<'a> {
         http: &'a TraefikDynamicConfig,
         opts: &TranslatorOptions,
         prev_crowdsecs: Option<&CrowdSecStateCache>,
+        prev_geoblocks: Option<&GeoBlockStateCache>,
     ) -> Self {
         let file_badgers = file
             .http
@@ -335,6 +352,16 @@ impl<'a> ScopedRegistry<'a> {
             .as_ref()
             .map(precompile_in_flights)
             .unwrap_or_default();
+        let file_geoblocks = file
+            .http
+            .as_ref()
+            .map(|h| precompile_geoblocks(h, ProviderScope::File, prev_geoblocks))
+            .unwrap_or_default();
+        let http_geoblocks = http
+            .http
+            .as_ref()
+            .map(|h| precompile_geoblocks(h, ProviderScope::Http, prev_geoblocks))
+            .unwrap_or_default();
         Self {
             file,
             http,
@@ -345,6 +372,8 @@ impl<'a> ScopedRegistry<'a> {
             http_crowdsecs,
             file_in_flights,
             http_in_flights,
+            file_geoblocks,
+            http_geoblocks,
         }
     }
 
@@ -376,6 +405,21 @@ impl<'a> ScopedRegistry<'a> {
         for (name, res) in &self.http_crowdsecs {
             if let Ok(Some(cs)) = res {
                 out.insert(("http".to_string(), name.clone()), Arc::clone(cs));
+            }
+        }
+        out
+    }
+
+    fn export_geoblock_cache(&self) -> GeoBlockStateCache {
+        let mut out = GeoBlockStateCache::new();
+        for (name, res) in &self.file_geoblocks {
+            if let Ok(Some(gb)) = res {
+                out.insert(("file".to_string(), name.clone()), Arc::clone(gb));
+            }
+        }
+        for (name, res) in &self.http_geoblocks {
+            if let Ok(Some(gb)) = res {
+                out.insert(("http".to_string(), name.clone()), Arc::clone(gb));
             }
         }
         out
@@ -476,6 +520,52 @@ impl<'a> ScopedRegistry<'a> {
                     ))
                 } else {
                     CrowdSecResolution::NotCrowdSec
+                }
+            }
+        }
+    }
+
+    fn resolve_geoblock(&self, raw_ref: &str, owner: ProviderScope) -> GeoBlockResolution {
+        let lookup = |scope: ProviderScope, name: &str| match scope {
+            ProviderScope::File => self.file_geoblocks.get(name),
+            ProviderScope::Http => self.http_geoblocks.get(name),
+        };
+        let to_res = |entry: &Result<Option<Arc<CompiledGeoBlock>>, String>| match entry {
+            Ok(Some(gb)) => GeoBlockResolution::Compiled(Arc::clone(gb)),
+            Ok(None) => GeoBlockResolution::Disabled,
+            Err(e) => GeoBlockResolution::Failed(e.clone()),
+        };
+        match split_provider_ref(raw_ref) {
+            ProviderRef::External(n, _) => {
+                if n.eq_ignore_ascii_case("geoblock") {
+                    GeoBlockResolution::Failed(format!(
+                        "unresolved external GeoBlock middleware '{raw_ref}'"
+                    ))
+                } else {
+                    GeoBlockResolution::NotGeoBlock
+                }
+            }
+            ProviderRef::Scoped(n, target) => match lookup(target, n) {
+                Some(entry) => to_res(entry),
+                None if n.eq_ignore_ascii_case("geoblock") => GeoBlockResolution::Failed(format!(
+                    "GeoBlock middleware '{raw_ref}' not defined in @{} provider",
+                    target.tag()
+                )),
+                None => GeoBlockResolution::NotGeoBlock,
+            },
+            ProviderRef::Unqualified(n) => {
+                if let Some(entry) = lookup(owner, n) {
+                    return to_res(entry);
+                }
+                if let Some(entry) = lookup(Self::other_scope(owner), n) {
+                    return to_res(entry);
+                }
+                if n.eq_ignore_ascii_case("geoblock") {
+                    GeoBlockResolution::Failed(format!(
+                        "GeoBlock middleware '{raw_ref}' not defined in any provider"
+                    ))
+                } else {
+                    GeoBlockResolution::NotGeoBlock
                 }
             }
         }
@@ -749,18 +839,31 @@ pub fn translate_pangolin_configs(
     http_cfg: &TraefikDynamicConfig,
     opts: &TranslatorOptions,
 ) -> TranslatedPangolin {
-    translate_pangolin_configs_with_cache(file_cfg, http_cfg, opts, None)
+    translate_pangolin_configs_with_caches(file_cfg, http_cfg, opts, None, None)
 }
 
 /// Same as `translate_pangolin_configs`, carrying over unchanged `CompiledCrowdSec` instances
-/// from `prev_crowdsecs` so LAPI decision caches and failure counters survive unrelated reloads.
+/// from `prev_crowdsecs` so LAPI decision caches, stream state, and failure counters survive
+/// unrelated reloads.
 pub fn translate_pangolin_configs_with_cache(
     file_cfg: &TraefikDynamicConfig,
     http_cfg: &TraefikDynamicConfig,
     opts: &TranslatorOptions,
     prev_crowdsecs: Option<&CrowdSecStateCache>,
 ) -> TranslatedPangolin {
-    let reg = ScopedRegistry::new(file_cfg, http_cfg, opts, prev_crowdsecs);
+    translate_pangolin_configs_with_caches(file_cfg, http_cfg, opts, prev_crowdsecs, None)
+}
+
+/// Same as `translate_pangolin_configs_with_cache`, also carrying over unchanged
+/// `CompiledGeoBlock` instances so `.mmdb` databases are not re-read on unrelated reloads.
+pub fn translate_pangolin_configs_with_caches(
+    file_cfg: &TraefikDynamicConfig,
+    http_cfg: &TraefikDynamicConfig,
+    opts: &TranslatorOptions,
+    prev_crowdsecs: Option<&CrowdSecStateCache>,
+    prev_geoblocks: Option<&GeoBlockStateCache>,
+) -> TranslatedPangolin {
+    let reg = ScopedRegistry::new(file_cfg, http_cfg, opts, prev_crowdsecs, prev_geoblocks);
 
     let mut endpoints = Vec::new();
     let mut seen_synthetic_paths: std::collections::HashSet<String> =
@@ -939,6 +1042,8 @@ pub fn translate_pangolin_configs_with_cache(
 
                 let mut crowdsecs: Vec<Arc<CompiledCrowdSec>> = Vec::new();
                 let mut crowdsec_failed = false;
+                let mut geoblocks: Vec<Arc<CompiledGeoBlock>> = Vec::new();
+                let mut geoblock_failed = false;
                 let mut badgers: Vec<Arc<CompiledBadger>> = Vec::new();
                 let mut badger_failed = false;
                 let mut ip_allow_lists: Vec<Arc<CompiledIpAllowList>> = Vec::new();
@@ -985,16 +1090,14 @@ pub fn translate_pangolin_configs_with_cache(
                             continue;
                         }
                         if let Some(plugin) = &mw.plugin {
-                            if !plugin.extra.is_empty() {
-                                let mut unknown_keys: Vec<&str> =
-                                    plugin.extra.keys().map(String::as_str).collect();
-                                unknown_keys.sort_unstable();
+                            let unknown_keys = plugin.unknown_plugin_keys();
+                            if !unknown_keys.is_empty() {
                                 warn!(
                                     router = %router_name,
                                     provider = scope.tag(),
                                     middleware = %mw_ref,
                                     plugin_keys = ?unknown_keys,
-                                    "middleware uses unrecognized Traefik plugin key(s) (expected 'badger' or 'crowdsec'); failing closed with 500"
+                                    "middleware uses unrecognized Traefik plugin key(s) (expected 'badger', 'crowdsec', or 'geoblock'); failing closed with 500"
                                 );
                                 injected_mw_failed = true;
                                 continue;
@@ -1025,6 +1128,30 @@ pub fn translate_pangolin_configs_with_cache(
                             handled_plugin = true;
                         }
                         CrowdSecResolution::NotCrowdSec => {}
+                    }
+
+                    match reg.resolve_geoblock(mw_ref, *mw_owner) {
+                        GeoBlockResolution::Compiled(gb) => {
+                            if !geoblocks.iter().any(|existing| Arc::ptr_eq(existing, &gb)) {
+                                geoblocks.push(gb);
+                            }
+                            handled_plugin = true;
+                        }
+                        GeoBlockResolution::Disabled => {
+                            handled_plugin = true;
+                        }
+                        GeoBlockResolution::Failed(err) => {
+                            warn!(
+                                router = %router_name,
+                                provider = scope.tag(),
+                                middleware = %mw_ref,
+                                error = %err,
+                                "GeoBlock middleware failed to compile; failing closed with 500"
+                            );
+                            geoblock_failed = true;
+                            handled_plugin = true;
+                        }
+                        GeoBlockResolution::NotGeoBlock => {}
                     }
 
                     match reg.resolve_badger(mw_ref, *mw_owner) {
@@ -1805,33 +1932,34 @@ pub fn translate_pangolin_configs_with_cache(
                 let is_noop_service =
                     router.service.eq_ignore_ascii_case("noop@internal") || clean_service == "noop";
 
-                let service_plan = if badger_failed || crowdsec_failed || injected_mw_failed {
-                    redirect_cfg = None;
-                    cors = None;
-                    ServicePlan::status(500)
-                } else if redirect_cfg.is_some() || is_noop_service {
-                    ServicePlan::empty()
-                } else {
-                    match reg.resolve_service(&router.service, scope) {
-                        Some((svc, svc_scope)) => build_backend_for_service(
-                            svc,
-                            svc_scope,
-                            &reg,
-                            opts,
-                            host_override.as_deref(),
-                            clear_host,
-                        ),
-                        None => {
-                            warn!(
-                                router = %router_name,
-                                provider = scope.tag(),
-                                service = %router.service,
-                                "router references unknown HTTP service; returning 503"
-                            );
-                            ServicePlan::status(503)
+                let service_plan =
+                    if badger_failed || crowdsec_failed || geoblock_failed || injected_mw_failed {
+                        redirect_cfg = None;
+                        cors = None;
+                        ServicePlan::status(500)
+                    } else if redirect_cfg.is_some() || is_noop_service {
+                        ServicePlan::empty()
+                    } else {
+                        match reg.resolve_service(&router.service, scope) {
+                            Some((svc, svc_scope)) => build_backend_for_service(
+                                svc,
+                                svc_scope,
+                                &reg,
+                                opts,
+                                host_override.as_deref(),
+                                clear_host,
+                            ),
+                            None => {
+                                warn!(
+                                    router = %router_name,
+                                    provider = scope.tag(),
+                                    service = %router.service,
+                                    "router references unknown HTTP service; returning 503"
+                                );
+                                ServicePlan::status(503)
+                            }
                         }
-                    }
-                };
+                    };
                 let ServicePlan {
                     mut backends,
                     mut fallback_backends,
@@ -1920,6 +2048,7 @@ pub fn translate_pangolin_configs_with_cache(
                 let extra = CompiledPangolinEndpoint {
                     router_name: qualified_name.clone(),
                     crowdsecs,
+                    geoblocks,
                     badgers,
                     ip_allow_lists,
                     basic_auths,
@@ -1985,6 +2114,7 @@ pub fn translate_pangolin_configs_with_cache(
     };
 
     let compiled_crowdsecs = reg.export_crowdsec_cache();
+    let compiled_geoblocks = reg.export_geoblock_cache();
 
     TranslatedPangolin {
         gateway_config,
@@ -1998,6 +2128,7 @@ pub fn translate_pangolin_configs_with_cache(
         l4_state,
         https_tcp_passthrough,
         compiled_crowdsecs,
+        compiled_geoblocks,
     }
 }
 
@@ -2596,30 +2727,106 @@ fn precompile_crowdsecs(
 ) -> HashMap<String, Result<Option<Arc<CompiledCrowdSec>>, String>> {
     let mut map = HashMap::new();
     for (name, mw) in &http.middlewares {
-        if let Some(cfg) = mw.plugin.as_ref().and_then(|p| p.crowdsec.as_ref()) {
-            // Never allow remotely polled `@http` config to specify local `crowdsecLapiKeyFile`
-            // paths (prevents remote arbitrary local file reads / `/dev/zero` hangs).
-            if scope == ProviderScope::Http && !cfg.crowdsec_lapi_key_file.trim().is_empty() {
-                let err = "crowdsecLapiKeyFile is disallowed in remote @http config (configure in local @file or pass crowdsecLapiKey)".to_string();
-                warn!(middleware = %name, error = %err, "rejecting remote crowdsecLapiKeyFile; failing closed");
+        let Some(cfg_res) = mw.plugin.as_ref().and_then(|p| p.extract_crowdsec()) else {
+            continue;
+        };
+        let cfg = match cfg_res {
+            Ok(c) => c,
+            Err(e) => {
+                warn!(middleware = %name, error = %e, "failed to parse CrowdSec plugin config; referencing routes will fail closed");
+                map.insert(name.clone(), Err(e));
+                continue;
+            }
+        };
+        // Never allow remotely polled `@http` config to specify arbitrary local filesystem paths
+        // or custom `captchaVerifyUrl` endpoints (prevents remote local file reads, `/dev/zero`
+        // hangs, SSRF, or secret exfiltration).
+        if scope == ProviderScope::Http {
+            let disallowed_field = if !cfg.crowdsec_lapi_key_file.trim().is_empty() {
+                Some("crowdsecLapiKeyFile")
+            } else if !cfg.ban_html_file_path.trim().is_empty() {
+                Some("banHTMLFilePath")
+            } else if !cfg.captcha_html_file_path.trim().is_empty() {
+                Some("captchaHTMLFilePath")
+            } else if !cfg
+                .crowdsec_lapi_tls_certificate_authority_file
+                .trim()
+                .is_empty()
+            {
+                Some("crowdsecLapiTLSCertificateAuthorityFile")
+            } else if !cfg.captcha_verify_url.trim().is_empty() {
+                Some("captchaVerifyUrl")
+            } else {
+                None
+            };
+            if let Some(field) = disallowed_field {
+                let err = format!(
+                    "{field} is disallowed in remote @http config (configure in local @file only)"
+                );
+                warn!(middleware = %name, field, error = %err, "rejecting disallowed remote CrowdSec setting; failing closed");
                 map.insert(name.clone(), Err(err));
                 continue;
             }
-            if let Some(prev_cs) = prev_crowdsecs
-                .and_then(|cache| cache.get(&(scope.tag().to_string(), name.clone())))
-                .filter(|existing| existing.matches_config(cfg))
-            {
-                map.insert(name.clone(), Ok(Some(Arc::clone(prev_cs))));
+        }
+        if let Some(prev_cs) = prev_crowdsecs
+            .and_then(|cache| cache.get(&(scope.tag().to_string(), name.clone())))
+            .filter(|existing| existing.matches_config(&cfg))
+        {
+            map.insert(name.clone(), Ok(Some(Arc::clone(prev_cs))));
+            continue;
+        }
+        match CompiledCrowdSec::compile(&cfg) {
+            Ok(compiled) => {
+                map.insert(name.clone(), Ok(compiled.map(Arc::new)));
+            }
+            Err(e) => {
+                warn!(middleware = %name, error = %e, "failed to compile CrowdSec middleware; referencing routes will fail closed");
+                map.insert(name.clone(), Err(e));
+            }
+        }
+    }
+    map
+}
+
+fn precompile_geoblocks(
+    http: &TraefikHttpConfig,
+    scope: ProviderScope,
+    prev_geoblocks: Option<&GeoBlockStateCache>,
+) -> HashMap<String, Result<Option<Arc<CompiledGeoBlock>>, String>> {
+    let mut map = HashMap::new();
+    for (name, mw) in &http.middlewares {
+        let Some(cfg_res) = mw.plugin.as_ref().and_then(|p| p.extract_geoblock()) else {
+            continue;
+        };
+        let cfg = match cfg_res {
+            Ok(c) => c,
+            Err(e) => {
+                warn!(middleware = %name, error = %e, "failed to parse GeoBlock plugin config; referencing routes will fail closed");
+                map.insert(name.clone(), Err(e));
                 continue;
             }
-            match CompiledCrowdSec::compile(cfg) {
-                Ok(compiled) => {
-                    map.insert(name.clone(), Ok(compiled.map(Arc::new)));
-                }
-                Err(e) => {
-                    warn!(middleware = %name, error = %e, "failed to compile CrowdSec middleware; referencing routes will fail closed");
-                    map.insert(name.clone(), Err(e));
-                }
+        };
+        // Never allow remotely polled `@http` config to read arbitrary local filesystem paths.
+        if scope == ProviderScope::Http && !cfg.database_file_path.trim().is_empty() {
+            let err = "geoblock databaseFilePath is disallowed in remote @http config (configure in local @file only)".to_string();
+            warn!(middleware = %name, error = %err, "rejecting remote geoblock databaseFilePath; failing closed");
+            map.insert(name.clone(), Err(err));
+            continue;
+        }
+        if let Some(prev_gb) = prev_geoblocks
+            .and_then(|cache| cache.get(&(scope.tag().to_string(), name.clone())))
+            .filter(|existing| existing.matches_config(&cfg))
+        {
+            map.insert(name.clone(), Ok(Some(Arc::clone(prev_gb))));
+            continue;
+        }
+        match CompiledGeoBlock::compile(&cfg) {
+            Ok(compiled) => {
+                map.insert(name.clone(), Ok(compiled.map(Arc::new)));
+            }
+            Err(e) => {
+                warn!(middleware = %name, error = %e, "failed to compile GeoBlock middleware; referencing routes will fail closed");
+                map.insert(name.clone(), Err(e));
             }
         }
     }

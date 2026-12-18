@@ -2260,6 +2260,7 @@ impl CompiledRedirectRegex {
 pub struct CompiledPangolinEndpoint {
     pub router_name: String,
     pub crowdsecs: Vec<Arc<crate::middleware::crowdsec::CompiledCrowdSec>>,
+    pub geoblocks: Vec<Arc<crate::middleware::geoblock::CompiledGeoBlock>>,
     pub badgers: Vec<Arc<crate::middleware::badger::CompiledBadger>>,
     pub ip_allow_lists:
         Vec<Arc<crate::middleware::traefik_http::ip_allow_list::CompiledIpAllowList>>,

@@ -7,6 +7,8 @@ pub mod compression;
 pub mod cors;
 #[cfg(feature = "pangolin")]
 pub mod crowdsec;
+#[cfg(feature = "pangolin")]
+pub mod geoblock;
 pub mod health;
 pub mod rate_limit;
 #[cfg(feature = "pangolin")]
