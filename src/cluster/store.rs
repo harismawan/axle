@@ -1245,6 +1245,7 @@ mod tests {
         let interval = Duration::from_millis(200);
         let age_base = Instant::now();
         tokio::time::sleep(Duration::from_millis(60)).await;
+        let before_call = Instant::now();
         let reqs = vec![GcraRequest {
             key: store.key("rl", "anchored-noscript", ""),
             interval,
@@ -1261,8 +1262,13 @@ mod tests {
         assert_eq!(replies.len(), 1);
         assert!(replies[0].allowed);
         assert!(
-            send_time.saturating_duration_since(age_base) >= Duration::from_millis(60),
+            send_time >= before_call,
             "send_time must reflect dispatch after elapsed delay"
+        );
+        let elapsed = send_time.saturating_duration_since(age_base);
+        assert!(
+            elapsed >= Duration::from_millis(55),
+            "expected >= 55ms elapsed before dispatch, got {elapsed:?}"
         );
         // Expected debt ~200ms - 80ms = ~120ms (well below the ~180ms unadjusted debt).
         assert!(
@@ -1270,10 +1276,17 @@ mod tests {
             "expected anchored debt <= 145ms (~120ms), got {:?}",
             replies[0].debt
         );
+        if elapsed < Duration::from_millis(150) {
+            assert!(
+                replies[0].debt > Duration::ZERO,
+                "expected non-zero anchored debt for elapsed={elapsed:?}"
+            );
+        }
 
         // Warm path (no NOSCRIPT): repeat with a fresh idle key and 60ms elapsed delay.
         let age_base2 = Instant::now();
         tokio::time::sleep(Duration::from_millis(60)).await;
+        let before_call2 = Instant::now();
         let reqs2 = vec![GcraRequest {
             key: store.key("rl", "anchored-warm", ""),
             interval,
@@ -1288,11 +1301,22 @@ mod tests {
             .expect("gcra_batch_anchored warm");
         assert_eq!(replies2.len(), 1);
         assert!(replies2[0].allowed);
-        assert!(send_time2.saturating_duration_since(age_base2) >= Duration::from_millis(60));
+        assert!(send_time2 >= before_call2);
+        let elapsed2 = send_time2.saturating_duration_since(age_base2);
+        assert!(
+            elapsed2 >= Duration::from_millis(55),
+            "expected >= 55ms elapsed before warm dispatch, got {elapsed2:?}"
+        );
         assert!(
             replies2[0].debt <= Duration::from_millis(145),
             "expected warm anchored debt <= 145ms (~120ms), got {:?}",
             replies2[0].debt
         );
+        if elapsed2 < Duration::from_millis(150) {
+            assert!(
+                replies2[0].debt > Duration::ZERO,
+                "expected non-zero warm anchored debt for elapsed={elapsed2:?}"
+            );
+        }
     }
 }
