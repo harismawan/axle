@@ -1432,47 +1432,10 @@ async fn handle_request_parts(
         }
     };
 
-    // Serve active ACME HTTP-01 challenge responses on plain HTTP before HTTPS redirects or routing,
-    // bound to the validated request Host and strict RFC 8555 token syntax.
-    #[cfg(feature = "pangolin")]
-    if !is_tls && (parts.method == Method::GET || parts.method == Method::HEAD) {
-        if let Some(store) = &state.acme_challenges {
-            if let Some(token) = path.strip_prefix("/.well-known/acme-challenge/") {
-                if crate::acme::challenge::is_valid_acme_token_syntax(token) {
-                    let key_auth_opt = validated_host.and_then(|raw_host| {
-                        crate::router::with_normalized_host(raw_host, |norm| {
-                            store.get_for_domain(norm, token)
-                        })
-                    });
-                    if let Some(key_auth) = key_auth_opt {
-                        let content_len = key_auth.len();
-                        let body = if parts.method == Method::HEAD {
-                            Bytes::new()
-                        } else {
-                            Bytes::from(key_auth)
-                        };
-                        let resp = Response::builder()
-                            .status(StatusCode::OK)
-                            .header(CONTENT_TYPE, HeaderValue::from_static("text/plain"))
-                            .header(
-                                "x-content-type-options",
-                                HeaderValue::from_static("nosniff"),
-                            )
-                            .header(CONTENT_LENGTH, HeaderValue::from(content_len))
-                            .body(full_body(body))
-                            .unwrap();
-                        return Ok(finish_early(resp, None));
-                    }
-                }
-            }
-        }
-    }
-
-    let https_redirect = https_redirect_cfg.filter(|hr| hr.should_redirect(path));
-
     // Enforce standalone listener mTLS policy consistency across live SIGHUP rotations (CRL
     // revocations, CA rotations, or `optional` -> `required` upgrades): force persistent
     // HTTP/1.1, HTTP/2, and HTTP/3 sessions to re-handshake with `421 Misdirected Request`.
+    // Must execute BEFORE ACME HTTP-01 over HTTPS so stale/mismatched TLS sessions never bypass mTLS.
     if is_tls && state.config.listener_mtls_policy_hash != handshake_listener_mtls_policy {
         state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
         let mut resp = error_json(
@@ -1510,6 +1473,46 @@ async fn handle_request_parts(
             }
         }
     }
+
+    // Serve active ACME HTTP-01 challenge responses on both HTTP and HTTPS before redirects or
+    // routing, bound to the validated request Host and strict RFC 8555 token syntax. Supporting
+    // HTTPS as well handles RFC 8555 §8.3 HTTP->HTTPS redirects and CDNs (e.g. Cloudflare SSL
+    // Full) that forward `/.well-known/acme-challenge/*` to origin port 443.
+    #[cfg(feature = "pangolin")]
+    if parts.method == Method::GET || parts.method == Method::HEAD {
+        if let Some(store) = &state.acme_challenges {
+            if let Some(token) = path.strip_prefix("/.well-known/acme-challenge/") {
+                if crate::acme::challenge::is_valid_acme_token_syntax(token) {
+                    let key_auth_opt = validated_host.and_then(|raw_host| {
+                        crate::router::with_normalized_host(raw_host, |norm| {
+                            store.get_for_domain(norm, token)
+                        })
+                    });
+                    if let Some(key_auth) = key_auth_opt {
+                        let content_len = key_auth.len();
+                        let body = if parts.method == Method::HEAD {
+                            Bytes::new()
+                        } else {
+                            Bytes::from(key_auth)
+                        };
+                        let resp = Response::builder()
+                            .status(StatusCode::OK)
+                            .header(CONTENT_TYPE, HeaderValue::from_static("text/plain"))
+                            .header(
+                                "x-content-type-options",
+                                HeaderValue::from_static("nosniff"),
+                            )
+                            .header(CONTENT_LENGTH, HeaderValue::from(content_len))
+                            .body(full_body(body))
+                            .unwrap();
+                        return Ok(finish_early(resp, None));
+                    }
+                }
+            }
+        }
+    }
+
+    let https_redirect = https_redirect_cfg.filter(|hr| hr.should_redirect(path));
 
     // Validate request paths before Traefik rule matching so dot-segment traversal (`/public/../admin`),
     // repeated slashes (`//admin`), backslashes, and non-'/' paths (`OPTIONS *`) cannot bypass

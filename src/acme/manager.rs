@@ -137,8 +137,68 @@ impl AcmeManager {
         });
         if mgr.cfg.tls_enabled {
             mgr.rebuild_tls_acceptor();
+            mgr.sync_traefik_acme_json_blocking();
         }
         Ok(mgr)
+    }
+
+    fn snapshot_active_acme_certs(&self) -> Vec<StoredCert> {
+        let certs_guard = self.certs.read();
+        certs_guard
+            .iter()
+            .filter(|(k, c)| !k.starts_with("__static__:") && !c.is_expired())
+            .map(|(_, c)| c.clone())
+            .collect()
+    }
+
+    fn sync_traefik_acme_json_blocking(&self) {
+        let Some(ref storage) = self.storage else {
+            return;
+        };
+        let active_acme = self.snapshot_active_acme_certs();
+        if active_acme.is_empty() {
+            return;
+        }
+        let acme_json_path = storage.dir().join("acme.json");
+        let refs: Vec<&StoredCert> = active_acme.iter().collect();
+        if let Err(e) = storage.sync_traefik_acme_json(&acme_json_path, &refs) {
+            warn!(
+                path = %acme_json_path.display(),
+                error = %e,
+                "failed to sync ACME certificates to Traefik acme.json"
+            );
+        }
+    }
+
+    async fn sync_traefik_acme_json_async(&self) {
+        let Some(storage) = self.storage.clone() else {
+            return;
+        };
+        let active_acme = self.snapshot_active_acme_certs();
+        if active_acme.is_empty() {
+            return;
+        }
+        let acme_json_path = storage.dir().join("acme.json");
+        let res = tokio::task::spawn_blocking(move || {
+            let refs: Vec<&StoredCert> = active_acme.iter().collect();
+            storage.sync_traefik_acme_json(&acme_json_path, &refs)
+        })
+        .await;
+        match res {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                warn!(
+                    error = %e,
+                    "failed to sync ACME certificates to Traefik acme.json"
+                );
+            }
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "blocking task panicked while syncing ACME certificates to Traefik acme.json"
+                );
+            }
+        }
     }
 
     pub fn set_per_host_tls_callback<F>(&self, cb: F)
@@ -523,10 +583,20 @@ impl AcmeManager {
                                 }
                             }
                             Err(e) => {
-                                let next_delay = backoff
-                                    .get(&order.main)
-                                    .map(|(_, d)| (*d * 2).min(FAILURE_BACKOFF_MAX))
-                                    .unwrap_or(FAILURE_BACKOFF_INITIAL);
+                                let (next_delay, next_backoff_base) =
+                                    if let Some(ra) = e.retry_after {
+                                        let clamped =
+                                            ra.clamp(Duration::from_secs(5), FAILURE_BACKOFF_MAX);
+                                        // Reset exponential base so recovery right after a server
+                                        // 429 Retry-After window does not inherit inflated backoff.
+                                        (clamped, FAILURE_BACKOFF_INITIAL)
+                                    } else {
+                                        let d = backoff
+                                            .get(&order.main)
+                                            .map(|(_, d)| (*d * 2).min(FAILURE_BACKOFF_MAX))
+                                            .unwrap_or(FAILURE_BACKOFF_INITIAL);
+                                        (d, d)
+                                    };
                                 warn!(
                                     domains = ?domains,
                                     retry_in_secs = next_delay.as_secs(),
@@ -535,13 +605,14 @@ impl AcmeManager {
                                 );
                                 backoff.insert(
                                     order.main.clone(),
-                                    (Instant::now() + next_delay, next_delay),
+                                    (Instant::now() + next_delay, next_backoff_base),
                                 );
                             }
                         }
                     }
                     if issued_any {
                         self.rebuild_tls_acceptor();
+                        self.sync_traefik_acme_json_async().await;
                     }
                 }
             }
