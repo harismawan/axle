@@ -7,10 +7,8 @@ use hyper_rustls::{ConfigBuilderExt, FixedServerNameResolver, HttpsConnector};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::pem::{self, PemObject};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
-use rustls::{DigitallySignedStruct, SignatureScheme};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use smallvec::SmallVec;
 use std::fmt;
 use std::pin::Pin;
@@ -364,46 +362,6 @@ fn build_upstream_client_inner(cfg: &ServerConfig, mode: UpstreamProtocolMode) -
     builder.build(https)
 }
 
-#[derive(Debug)]
-struct NoCertificateVerification;
-
-impl ServerCertVerifier for NoCertificateVerification {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::aws_lc_rs::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
 /// Build an `UpstreamClient` with per-backend TLS options (custom CA, mTLS client cert,
 /// SNI/server_name override, and/or insecure_skip_verify). Compiled once per distinct TLS config.
 pub fn build_custom_upstream_client(
@@ -435,7 +393,7 @@ pub fn build_custom_upstream_client_with_mode(
         );
         rustls::ClientConfig::builder()
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
+            .with_custom_certificate_verifier(Arc::new(crate::tls::NoCertificateVerification))
     } else if has_custom_cas {
         let roots = crate::tls::load_root_cert_store_from_sources(
             tls.ca_file.as_deref(),
@@ -531,7 +489,7 @@ pub fn build_upstream_client_with_tls(
         warn!("middleware HTTPS client has insecure_skip_verify enabled; server certificate verification is disabled");
         rustls::ClientConfig::builder()
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
+            .with_custom_certificate_verifier(Arc::new(crate::tls::NoCertificateVerification))
     } else if let Some(pem_bytes) = ca_pem {
         let roots =
             crate::tls::load_root_cert_store_from_bytes(pem_bytes, "<inline>", "middleware TLS CA")

@@ -1,5 +1,6 @@
 //! Shared low-level utilities used across gateway, TLS, ACME, and middleware modules.
 
+use ipnet::IpNet;
 use sha2::{Digest, Sha256};
 use std::io::{self, Read as _};
 use std::path::Path;
@@ -96,4 +97,160 @@ pub(crate) fn html_escape(input: &str) -> String {
         }
     }
     out
+}
+
+/// RFC 3986 percent-encode a URL path segment or query/form component (leaving only unreserved
+/// `ALPHA / DIGIT / "-" / "." / "_" / "~"` characters unencoded).
+pub(crate) fn percent_encode_unreserved(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Canonicalize IPv4-mapped IPv6 CIDRs (`::ffff:a.b.c.d/96..=128`) into truncated native IPv4
+/// CIDRs so membership checks match canonicalized client IPs consistently.
+pub(crate) fn canonicalize_ip_net(net: IpNet) -> IpNet {
+    match net {
+        IpNet::V6(v6) => {
+            if v6.prefix_len() >= 96 {
+                if let Some(v4) = v6.network().to_ipv4_mapped() {
+                    if let Ok(v4_net) = ipnet::Ipv4Net::new(v4, v6.prefix_len() - 96) {
+                        return IpNet::V4(v4_net.trunc());
+                    }
+                }
+            }
+            IpNet::V6(v6.trunc())
+        }
+        IpNet::V4(v4) => IpNet::V4(v4.trunc()),
+    }
+}
+
+/// Howard Hinnant's civil-from-days algorithm (days since 1970-01-01 -> `(year, 1..=12, 1..=31)`).
+pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (year, m as u32, d as u32)
+}
+
+/// Convert Unix epoch seconds to UTC `(year, month, day, hour, minute, second)`.
+pub(crate) fn unix_to_utc_ymdhms(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = (secs / 86_400) as i64;
+    let rem = (secs % 86_400) as u32;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+    let (year, month, day) = civil_from_days(days);
+    (year, month, day, hour, minute, second)
+}
+
+pub(crate) fn parse_ascii_digits_u32(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u32>().ok()
+}
+
+pub(crate) fn parse_ascii_digits_i64(s: &str) -> Option<i64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<i64>().ok()
+}
+
+/// Howard Hinnant's civil-to-days algorithm (inverse of [`civil_from_days`]), validating calendar
+/// dates (including Gregorian leap years) and returning Unix seconds.
+pub(crate) fn civil_utc_to_unix(
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    min: u32,
+    sec: u32,
+) -> Option<u64> {
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if day == 0 || day > max_day || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let d = day as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    if days < 0 {
+        return None;
+    }
+    (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(u64::from(hour) * 3_600 + u64::from(min) * 60 + u64::from(sec.min(59)))
+}
+
+/// Parse RFC 7231 IMF-fixdate (e.g. `Fri, 18 Dec 2026 07:12:08 GMT`) into Unix seconds.
+pub(crate) fn parse_imf_fixdate_unix(raw: &str) -> Option<u64> {
+    let (_, rest) = raw.trim().split_once(',')?;
+    let mut parts = rest.split_whitespace();
+    let day = parse_ascii_digits_u32(parts.next()?)?;
+    let month: u32 = match parts.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year = parse_ascii_digits_i64(parts.next()?)?;
+    let time_str = parts.next()?;
+    let tz = parts.next()?;
+    if !tz.eq_ignore_ascii_case("GMT") || parts.next().is_some() {
+        return None;
+    }
+    let mut hms = time_str.split(':');
+    let hour = parse_ascii_digits_u32(hms.next()?)?;
+    let min = parse_ascii_digits_u32(hms.next()?)?;
+    let sec = parse_ascii_digits_u32(hms.next()?)?;
+    if hms.next().is_some() {
+        return None;
+    }
+    civil_utc_to_unix(year, month, day, hour, min, sec)
 }

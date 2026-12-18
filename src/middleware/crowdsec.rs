@@ -591,18 +591,7 @@ fn canonicalize_stream_target(scope: &str, value: &str) -> Option<StreamTarget> 
     }
     if v.contains('/') || scope.eq_ignore_ascii_case("range") {
         let net = v.parse::<IpNet>().ok()?;
-        let canonical_net = match net {
-            IpNet::V6(v6) if v6.prefix_len() >= 96 => {
-                if let Some(v4_addr) = v6.network().to_ipv4_mapped() {
-                    ipnet::Ipv4Net::new(v4_addr, v6.prefix_len() - 96)
-                        .map(IpNet::V4)
-                        .unwrap_or(net)
-                } else {
-                    net
-                }
-            }
-            other => other,
-        };
+        let canonical_net = crate::util::canonicalize_ip_net(net);
         match canonical_net {
             IpNet::V4(v4) => {
                 let p = v4.prefix_len();
@@ -2574,6 +2563,64 @@ fn parse_form_urlencoded(body: &[u8]) -> Vec<(String, String)> {
     out
 }
 
+fn append_bounded_frame(
+    out: &mut Vec<u8>,
+    frame: hyper::body::Frame<Bytes>,
+    max_bytes: usize,
+) -> Result<(), &'static str> {
+    if let Ok(data) = frame.into_data() {
+        if out.len().saturating_add(data.len()) > max_bytes {
+            return Err("form body too large");
+        }
+        out.extend_from_slice(&data);
+    }
+    Ok(())
+}
+
+async fn read_incoming_with_prefix(
+    prefix: &[u8],
+    mut inc: hyper::body::Incoming,
+    max_bytes: usize,
+    deadline: tokio::time::Instant,
+) -> Result<Vec<u8>, &'static str> {
+    if prefix.len() > max_bytes {
+        return Err("form body too large");
+    }
+    let mut out = prefix.to_vec();
+    let fut = async move {
+        while let Some(frame_res) = inc.frame().await {
+            let frame = frame_res.map_err(|_| "stream error")?;
+            append_bounded_frame(&mut out, frame, max_bytes)?;
+        }
+        Ok(out)
+    };
+    tokio::time::timeout_at(deadline, fut)
+        .await
+        .map_err(|_| "timeout")?
+}
+
+async fn read_channel_with_prefix(
+    prefix: &[u8],
+    mut rx: crate::proxy::l7::passthrough::BodyFrameRx,
+    max_bytes: usize,
+    deadline: tokio::time::Instant,
+) -> Result<Vec<u8>, &'static str> {
+    if prefix.len() > max_bytes {
+        return Err("form body too large");
+    }
+    let mut out = prefix.to_vec();
+    let fut = async move {
+        while let Some(frame_res) = rx.recv().await {
+            let frame = frame_res.map_err(|_| "stream error")?;
+            append_bounded_frame(&mut out, frame, max_bytes)?;
+        }
+        Ok(out)
+    };
+    tokio::time::timeout_at(deadline, fut)
+        .await
+        .map_err(|_| "timeout")?
+}
+
 async fn read_bounded_incoming_form(
     body: IncomingReqBody,
     max_bytes: usize,
@@ -2587,85 +2634,19 @@ async fn read_bounded_incoming_form(
                 Ok(b.to_vec())
             }
         }
-        IncomingReqBody::Incoming(mut inc) => {
-            let fut = async move {
-                let mut out = Vec::new();
-                while let Some(frame_res) = inc.frame().await {
-                    let frame = frame_res.map_err(|_| "stream error")?;
-                    if let Ok(data) = frame.into_data() {
-                        if out.len().saturating_add(data.len()) > max_bytes {
-                            return Err("form body too large");
-                        }
-                        out.extend_from_slice(&data);
-                    }
-                }
-                Ok(out)
-            };
-            tokio::time::timeout_at(deadline, fut)
-                .await
-                .map_err(|_| "timeout")?
+        IncomingReqBody::Incoming(inc) => {
+            read_incoming_with_prefix(&[], inc, max_bytes, deadline).await
         }
         IncomingReqBody::PrefixedStream(boxed) => {
-            let (prefix, mut inc) = *boxed;
-            if prefix.len() > max_bytes {
-                return Err("form body too large");
-            }
-            let fut = async move {
-                let mut out = prefix.to_vec();
-                while let Some(frame_res) = inc.frame().await {
-                    let frame = frame_res.map_err(|_| "stream error")?;
-                    if let Ok(data) = frame.into_data() {
-                        if out.len().saturating_add(data.len()) > max_bytes {
-                            return Err("form body too large");
-                        }
-                        out.extend_from_slice(&data);
-                    }
-                }
-                Ok(out)
-            };
-            tokio::time::timeout_at(deadline, fut)
-                .await
-                .map_err(|_| "timeout")?
+            let (prefix, inc) = *boxed;
+            read_incoming_with_prefix(&prefix, inc, max_bytes, deadline).await
         }
-        IncomingReqBody::Channel(mut rx) => {
-            let fut = async move {
-                let mut out = Vec::new();
-                while let Some(frame_res) = rx.recv().await {
-                    let frame = frame_res.map_err(|_| "stream error")?;
-                    if let Ok(data) = frame.into_data() {
-                        if out.len().saturating_add(data.len()) > max_bytes {
-                            return Err("form body too large");
-                        }
-                        out.extend_from_slice(&data);
-                    }
-                }
-                Ok(out)
-            };
-            tokio::time::timeout_at(deadline, fut)
-                .await
-                .map_err(|_| "timeout")?
+        IncomingReqBody::Channel(rx) => {
+            read_channel_with_prefix(&[], rx, max_bytes, deadline).await
         }
         IncomingReqBody::PrefixedChannel(boxed) => {
-            let (prefix, mut rx) = *boxed;
-            if prefix.len() > max_bytes {
-                return Err("form body too large");
-            }
-            let fut = async move {
-                let mut out = prefix.to_vec();
-                while let Some(frame_res) = rx.recv().await {
-                    let frame = frame_res.map_err(|_| "stream error")?;
-                    if let Ok(data) = frame.into_data() {
-                        if out.len().saturating_add(data.len()) > max_bytes {
-                            return Err("form body too large");
-                        }
-                        out.extend_from_slice(&data);
-                    }
-                }
-                Ok(out)
-            };
-            tokio::time::timeout_at(deadline, fut)
-                .await
-                .map_err(|_| "timeout")?
+            let (prefix, rx) = *boxed;
+            read_channel_with_prefix(&prefix, rx, max_bytes, deadline).await
         }
     }
 }

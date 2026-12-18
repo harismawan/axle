@@ -671,7 +671,7 @@ pub fn export_traefik_acme_json(
     Ok(())
 }
 
-fn san_list_covers_domain(cert_sans: &[String], needed: &str) -> bool {
+pub(crate) fn san_list_covers_domain(cert_sans: &[String], needed: &str) -> bool {
     let lower = needed.trim().trim_end_matches('.').to_ascii_lowercase();
     if cert_sans.iter().any(|s| s == &lower) {
         return true;

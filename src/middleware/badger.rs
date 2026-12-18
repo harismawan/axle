@@ -250,19 +250,7 @@ fn parse_opt_header_name(raw: Option<&str>) -> Result<Option<HeaderName>, String
 /// Normalize IPv4-mapped IPv6 CIDRs (`::ffff:10.0.0.0/104`) into canonical IPv4 CIDRs so
 /// `.contains(&peer_ip.to_canonical())` matches consistently across IPv4 & dual-stack IPv6 sockets.
 pub(crate) fn canonicalize_ip_net(net: IpNet) -> IpNet {
-    match net {
-        IpNet::V6(v6) => {
-            if let Some(v4_addr) = v6.addr().to_ipv4_mapped() {
-                if v6.prefix_len() >= 96 {
-                    if let Ok(v4_net) = ipnet::Ipv4Net::new(v4_addr, v6.prefix_len() - 96) {
-                        return IpNet::V4(v4_net.trunc());
-                    }
-                }
-            }
-            IpNet::V6(v6.trunc())
-        }
-        IpNet::V4(v4) => IpNet::V4(v4.trunc()),
-    }
+    crate::util::canonicalize_ip_net(net)
 }
 
 fn parse_ip_or_cidr(raw: &str) -> Result<IpNet, String> {
@@ -1126,18 +1114,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
 }
 
 pub(crate) fn percent_encode_component(input: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(input.len());
-    for &b in input.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push('%');
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
-        }
-    }
-    out
+    crate::util::percent_encode_unreserved(input)
 }
 
 fn extract_session_cookies(headers: &HeaderMap, prefix: &str) -> HashMap<String, String> {

@@ -250,12 +250,7 @@ pub(crate) fn is_valid_request_host_bytes(raw: &[u8]) -> bool {
 
 #[inline]
 fn decode_hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
+    crate::util::hex_nibble(b)
 }
 
 /// Zero-allocation comparison of a raw percent-encoded query key/value against an expected string.
