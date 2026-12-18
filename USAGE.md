@@ -112,7 +112,7 @@ All YAML files undergo environment variable interpolation before parsing so secr
 - `${VAR}` - replaced with the value of environment variable `VAR` (empty string if unset).
 - `${VAR:-default_value}` - uses `VAR`, or `default_value` if `VAR` is unset or empty.
 - `${VAR:?error_message}` - fails config loading with `error_message` if `VAR` is unset or empty.
-- `$$` - escapes a literal `$` character (comments and single-quoted YAML scalars are preserved without interpolation).
+- `$$` - escapes a literal `$` character (YAML `#` comments are skipped; single-quoted scalars still interpolate `${VAR}`/`$$` while escaping `'` as `''` and rejecting newlines/control characters).
 
 ```yaml
 auth:
@@ -141,7 +141,7 @@ All `duration` fields use human-readable `humantime` syntax (capped at `365d`):
 | `name` | `string` | No | `"axle"` | Gateway instance name (returned in `/__health` and startup logs). |
 | `server` | `ServerConfig` | No | see [Section 4](#4-server) | HTTP/HTTPS listener, timeouts, connection pool, trusted proxies, cache budgets, and compression settings. |
 | `logging` | `LoggingConfig` | No | see [Section 5](#5-logging) | Application log level and format. |
-| `metrics` | `MetricsConfig` | No | default buckets | Prometheus latency histogram bucket configuration (see [Section 11](#11-operational-endpoints-__health--__metrics)). |
+| `metrics` | `MetricsConfig` | No | default buckets | Prometheus latency histogram bucket configuration (see [Section 11](#11-built-in-operational-endpoints-__health--__metrics)). |
 | `tracing` | `TracingConfig` | No | disabled (`enabled: false`) | OpenTelemetry OTLP distributed tracing configuration (see [Section 5.1](#51-tracing-opentelemetry)). |
 | `cluster` | `ClusterConfig` | No | `null` (disabled) | Optional Redis-backed cluster mode for sharing rate limits, L2 caches, circuit breakers, and host health across replicas (see [Section 14](#14-cluster)). |
 | `cors` | `CorsConfig` | No | `null` (disabled) | Global default CORS policy (overridable or disableable per endpoint). |
@@ -272,15 +272,15 @@ server:
 | `min_bytes` | `usize` | `1024` | Minimum body size (bytes) eligible for compression. |
 | `gzip` | `bool` | `true` | Enables `gzip` encoding. |
 | `brotli` | `bool` | `true` | Enables `br` encoding (preferred over `gzip` when the client accepts both). |
-| `excluded_content_types` | `string[]` | `[]` | MIME prefixes excluded from compression (overrides default eligibility). |
-| `included_content_types` | `string[]` | `[]` | Explicit MIME allowlist; when non-empty, only matching `Content-Type` responses are compressed. |
+| `excluded_content_types` | `string[]` | `[]` | Exact media types or trailing-`*` wildcards (e.g. `text/*`, `*/*`) excluded from compression (overrides default eligibility). |
+| `included_content_types` | `string[]` | `[]` | Explicit media-type allowlist (exact or trailing-`*` wildcards); when non-empty, only matching `Content-Type` responses are compressed (`text/event-stream` and `application/grpc` remain excluded). |
 | `default_encoding` | `string` | `null` | Fallback encoding when `Accept-Encoding` is absent (`"gzip"`, `"br"`, `"brotli"`, `"identity"`, or `"none"`). |
 
 Behavior notes:
 - Applies to buffered responses (`output_encoding: json`, cached responses, and small static assets). Streaming `no-op` responses pass through untouched (except optional Pangolin compression, which spills to streaming above `max_body_bytes`).
-- Automatically skips responses that already carry `Content-Encoding` or have already-compressed/binary content types (`image/*`, `video/*`, `audio/*`, `application/zip`, `application/gzip`, `application/x-gzip`, `application/zstd`, `application/x-bzip2`, `application/x-xz`, `application/x-7z-compressed`, `application/vnd.rar`, `application/pdf`, `application/octet-stream`).
+- Automatically skips responses that already carry `Content-Encoding`, streaming protocols (`text/event-stream`, `application/grpc`), or already-compressed/binary content types (`image/*` except `image/svg+xml`, `video/*`, `audio/*`, `font/woff`, `font/woff2`, `application/zip`, `application/gzip`, `application/x-gzip`, `application/zstd`, `application/x-bzip2`, `application/x-xz`, `application/x-7z-compressed`, `application/vnd.rar`, `application/pdf`, `application/octet-stream`).
 - If compressed output is not smaller than the original body, the original uncompressed payload is sent.
-- Bodies `>= 64 KiB` are offloaded to `tokio::task::spawn_blocking` so large compression workloads do not stall async reactor worker threads.
+- Large bodies (`>= 16 KiB` for Brotli, `>= 64 KiB` for gzip) are offloaded to `tokio::task::spawn_blocking` so compression workloads do not stall async reactor worker threads.
 - Adds `Vary: Accept-Encoding` to every compression-eligible response (even if the client did not send `Accept-Encoding` or compression did not shrink the body), and sets `Content-Encoding` when compressed.
 - In `output_encoding: json` mode, client `Accept-Encoding` is never forwarded upstream so backends always return uncompressed JSON that Axle can parse and transform.
 
