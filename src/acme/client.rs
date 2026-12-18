@@ -9,12 +9,12 @@ use crate::proxy::l7::client::{UpstreamBody, UpstreamClient};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL;
 use base64::Engine as _;
 use bytes::Bytes;
-use http::header::{HeaderMap, HeaderValue, CONTENT_TYPE, LOCATION, USER_AGENT};
+use http::header::{HeaderMap, HeaderValue, CONTENT_TYPE, LOCATION, RETRY_AFTER, USER_AGENT};
 use http::{Method, Request, StatusCode};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{debug, info};
 
 pub const LETS_ENCRYPT_PRODUCTION: &str = "https://acme-v02.api.letsencrypt.org/directory";
@@ -25,6 +25,174 @@ const MAX_ACME_BODY_BYTES: usize = 2 * 1024 * 1024;
 const AUTHZ_POLL_ATTEMPTS: usize = 30;
 const AUTHZ_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const DNS_PROPAGATION_WAIT: Duration = Duration::from_secs(12);
+
+/// Error returned by `AcmeClient::issue_certificate`, preserving any server-provided
+/// `Retry-After` hint (HTTP `Retry-After` header or Let's Encrypt `429` problem detail).
+#[derive(Debug, Clone)]
+pub struct AcmeIssueError {
+    pub message: String,
+    pub retry_after: Option<Duration>,
+}
+
+impl std::fmt::Display for AcmeIssueError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<String> for AcmeIssueError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            retry_after: None,
+        }
+    }
+}
+
+fn acme_http_err(context: &str, resp: &AcmeHttpResp) -> AcmeIssueError {
+    let retry_after = if resp.status == StatusCode::TOO_MANY_REQUESTS
+        || resp.status == StatusCode::SERVICE_UNAVAILABLE
+    {
+        parse_retry_after(&resp.headers, &resp.body, SystemTime::now())
+    } else {
+        None
+    };
+    AcmeIssueError {
+        message: format!(
+            "{context} ({}): {}",
+            resp.status,
+            String::from_utf8_lossy(&resp.body)
+        ),
+        retry_after,
+    }
+}
+
+/// Extract a retry delay from an ACME 429/503 response (`Retry-After` header delta-seconds or
+/// IMF-fixdate, falling back to Let's Encrypt's `"retry after YYYY-MM-DD HH:MM:SS UTC"` detail).
+/// Adds a 2-second safety margin when derived from an absolute timestamp to account for clock skew.
+pub(crate) fn parse_retry_after(
+    headers: &HeaderMap,
+    body: &[u8],
+    now: SystemTime,
+) -> Option<Duration> {
+    let now_secs = now.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    if let Some(raw) = headers.get(RETRY_AFTER).and_then(|v| v.to_str().ok()) {
+        let trimmed = raw.trim();
+        if let Ok(secs) = trimmed.parse::<u64>() {
+            return Some(Duration::from_secs(secs));
+        }
+        if let Some(target_secs) = parse_imf_fixdate_unix(trimmed) {
+            return Some(Duration::from_secs(
+                target_secs.saturating_sub(now_secs).saturating_add(2),
+            ));
+        }
+    }
+    if let Ok(text) = std::str::from_utf8(body) {
+        if let Some(target_secs) = parse_le_retry_after_utc(text) {
+            return Some(Duration::from_secs(
+                target_secs.saturating_sub(now_secs).saturating_add(2),
+            ));
+        }
+    }
+    None
+}
+
+/// Howard Hinnant's civil-to-days algorithm (inverse of civil-from-days), returning Unix seconds.
+fn civil_utc_to_unix(
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    min: u32,
+    sec: u32,
+) -> Option<u64> {
+    if !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || min > 59
+        || sec > 60
+    {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let d = day as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    if days < 0 {
+        return None;
+    }
+    let secs = (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(u64::from(hour) * 3_600 + u64::from(min) * 60 + u64::from(sec))?;
+    Some(secs)
+}
+
+/// Parse RFC 7231 IMF-fixdate (e.g. `Fri, 18 Dec 2026 07:12:08 GMT`).
+fn parse_imf_fixdate_unix(raw: &str) -> Option<u64> {
+    let (_, rest) = raw.split_once(',')?;
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    if parts.len() != 5 || !parts[4].eq_ignore_ascii_case("GMT") {
+        return None;
+    }
+    let day: u32 = parts[0].parse().ok()?;
+    let month: u32 = match parts[1] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[2].parse().ok()?;
+    let mut hms = parts[3].split(':');
+    let hour: u32 = hms.next()?.parse().ok()?;
+    let min: u32 = hms.next()?.parse().ok()?;
+    let sec: u32 = hms.next()?.parse().ok()?;
+    if hms.next().is_some() {
+        return None;
+    }
+    civil_utc_to_unix(year, month, day, hour, min, sec)
+}
+
+/// Parse Let's Encrypt rate-limit detail snippet `retry after YYYY-MM-DD HH:MM:SS UTC`.
+fn parse_le_retry_after_utc(text: &str) -> Option<u64> {
+    let marker = "retry after ";
+    let lower = text.to_ascii_lowercase();
+    let idx = lower.find(marker)?;
+    let tail = text.get(idx + marker.len()..)?;
+    if tail.len() < 23 {
+        return None;
+    }
+    let candidate = &tail[..23];
+    if !candidate[19..23].eq_ignore_ascii_case(" UTC")
+        || candidate.as_bytes()[4] != b'-'
+        || candidate.as_bytes()[7] != b'-'
+        || candidate.as_bytes()[10] != b' '
+        || candidate.as_bytes()[13] != b':'
+        || candidate.as_bytes()[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = candidate[0..4].parse().ok()?;
+    let month: u32 = candidate[5..7].parse().ok()?;
+    let day: u32 = candidate[8..10].parse().ok()?;
+    let hour: u32 = candidate[11..13].parse().ok()?;
+    let min: u32 = candidate[14..16].parse().ok()?;
+    let sec: u32 = candidate[17..19].parse().ok()?;
+    civil_utc_to_unix(year, month, day, hour, min, sec)
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AcmeDirectory {
@@ -250,9 +418,11 @@ impl AcmeClient {
         domains: &[String],
         challenge_store: &AcmeChallengeStore,
         dns_provider: Option<&Dns01Provider>,
-    ) -> Result<(Vec<u8>, Vec<u8>), String> {
+    ) -> Result<(Vec<u8>, Vec<u8>), AcmeIssueError> {
         if domains.is_empty() {
-            return Err("cannot issue ACME certificate for empty domain list".to_string());
+            return Err("cannot issue ACME certificate for empty domain list"
+                .to_string()
+                .into());
         }
 
         let identifiers: Vec<serde_json::Value> = domains
@@ -264,11 +434,7 @@ impl AcmeClient {
             .jws_post(&self.directory.new_order, Some(&order_payload), false)
             .await?;
         if !order_resp.status.is_success() {
-            return Err(format!(
-                "ACME newOrder failed ({}): {}",
-                order_resp.status,
-                String::from_utf8_lossy(&order_resp.body)
-            ));
+            return Err(acme_http_err("ACME newOrder failed", &order_resp));
         }
         let order_url = order_resp
             .headers
@@ -285,11 +451,7 @@ impl AcmeClient {
         for authz_url in &order.authorizations {
             let authz_resp = self.jws_post(authz_url, None, false).await?;
             if !authz_resp.status.is_success() {
-                return Err(format!(
-                    "ACME authz fetch failed ({}): {}",
-                    authz_resp.status,
-                    String::from_utf8_lossy(&authz_resp.body)
-                ));
+                return Err(acme_http_err("ACME authz fetch failed", &authz_resp));
             }
             let authz: AuthzResponse = serde_json::from_slice(&authz_resp.body)
                 .map_err(|e| format!("failed to parse ACME authz JSON: {e}"))?;
@@ -313,7 +475,8 @@ impl AcmeClient {
                 return Err(format!(
                     "ACME server returned authorization identifier '{}' not in requested domains",
                     authz.identifier.value
-                ));
+                )
+                .into());
             }
 
             let is_wildcard = authz.wildcard
@@ -347,7 +510,8 @@ impl AcmeClient {
                     return Err(format!(
                         "ACME server returned invalid dns-01 challenge token for '{}'",
                         authz.identifier.value
-                    ));
+                    )
+                    .into());
                 }
                 let key_auth = format!("{}.{thumbprint}", chal.token);
                 let txt_value = BASE64_URL.encode(Sha256::digest(key_auth.as_bytes()));
@@ -374,7 +538,8 @@ impl AcmeClient {
                     return Err(format!(
                         "ACME server returned invalid http-01 challenge token for '{}'",
                         authz.identifier.value
-                    ));
+                    )
+                    .into());
                 }
                 let key_auth = format!("{}.{thumbprint}", chal.token);
                 challenge_store.insert_for_domain(
@@ -401,11 +566,7 @@ impl AcmeClient {
             .jws_post(&order.finalize, Some(&finalize_payload), false)
             .await?;
         if !fin_resp.status.is_success() {
-            return Err(format!(
-                "ACME finalize failed ({}): {}",
-                fin_resp.status,
-                String::from_utf8_lossy(&fin_resp.body)
-            ));
+            return Err(acme_http_err("ACME finalize failed", &fin_resp));
         }
 
         // Poll order until status == "valid" and certificate URL is present
@@ -422,7 +583,8 @@ impl AcmeClient {
                             "ACME order became invalid for {:?}: {}",
                             domains,
                             String::from_utf8_lossy(&poll_resp.body)
-                        ));
+                        )
+                        .into());
                     }
                 }
             }
@@ -434,10 +596,9 @@ impl AcmeClient {
             .ok_or_else(|| format!("ACME order did not yield certificate URL for {domains:?}"))?;
         let cert_resp = self.jws_post(&cert_url, None, false).await?;
         if !cert_resp.status.is_success() {
-            return Err(format!(
-                "ACME certificate download failed ({}): {}",
-                cert_resp.status,
-                String::from_utf8_lossy(&cert_resp.body)
+            return Err(acme_http_err(
+                "ACME certificate download failed",
+                &cert_resp,
             ));
         }
 
@@ -452,17 +613,13 @@ impl AcmeClient {
         &self,
         challenge_url: &str,
         authz_url: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), AcmeIssueError> {
         let empty_obj = serde_json::json!({});
         let trig = self
             .jws_post(challenge_url, Some(&empty_obj), false)
             .await?;
         if !trig.status.is_success() {
-            return Err(format!(
-                "ACME challenge trigger failed ({}): {}",
-                trig.status,
-                String::from_utf8_lossy(&trig.body)
-            ));
+            return Err(acme_http_err("ACME challenge trigger failed", &trig));
         }
 
         for _ in 0..AUTHZ_POLL_ATTEMPTS {
@@ -493,12 +650,13 @@ impl AcmeClient {
                         authz.status,
                         details,
                         String::from_utf8_lossy(&resp.body)
-                    ));
+                    )
+                    .into());
                 }
                 _ => {}
             }
         }
-        Err("ACME authorization polling timed out".to_string())
+        Err("ACME authorization polling timed out".to_string().into())
     }
 
     async fn take_or_fetch_nonce(&self) -> Result<String, String> {
@@ -647,4 +805,52 @@ async fn raw_get(http: &UpstreamClient, url: &str) -> Result<AcmeHttpResp, Strin
         headers,
         body,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_retry_after_delta_imf_fixdate_and_letsencrypt_detail() {
+        // Base timestamp: 2026-12-18 07:09:16 UTC
+        let base_secs = civil_utc_to_unix(2026, 12, 18, 7, 9, 16).unwrap();
+        let now = UNIX_EPOCH + Duration::from_secs(base_secs);
+
+        // 1. Numeric Retry-After delta seconds
+        let mut h = HeaderMap::new();
+        h.insert(RETRY_AFTER, HeaderValue::from_static("180"));
+        assert_eq!(
+            parse_retry_after(&h, b"", now),
+            Some(Duration::from_secs(180))
+        );
+
+        // 2. IMF-fixdate Retry-After (07:12:08 GMT = +172s + 2s skew margin = 174s)
+        let mut h_date = HeaderMap::new();
+        h_date.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Fri, 18 Dec 2026 07:12:08 GMT"),
+        );
+        assert_eq!(
+            parse_retry_after(&h_date, b"", now),
+            Some(Duration::from_secs(174))
+        );
+
+        // 3. Let's Encrypt 429 JSON detail without Retry-After header
+        let le_body = br#"{"type":"urn:ietf:params:acme:error:rateLimited","detail":"too many failed authorizations (5) for \"gwen-llm.harismawan.com\" in the last 1h0m0s, retry after 2026-12-18 07:12:08 UTC: see https://letsencrypt.org/docs/rate-limits/","status":429}"#;
+        assert_eq!(
+            parse_retry_after(&HeaderMap::new(), le_body, now),
+            Some(Duration::from_secs(174))
+        );
+
+        // 4. Past timestamp saturates cleanly to 2s margin (no underflow)
+        let past_body = br#"{"detail":"retry after 2026-12-18 07:00:00 UTC"}"#;
+        assert_eq!(
+            parse_retry_after(&HeaderMap::new(), past_body, now),
+            Some(Duration::from_secs(2))
+        );
+
+        // 5. Missing/unparseable returns None
+        assert_eq!(parse_retry_after(&HeaderMap::new(), b"no hint", now), None);
+    }
 }

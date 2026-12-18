@@ -294,6 +294,148 @@ impl AcmeStorage {
         }
         imported
     }
+
+    /// Merge-preserving atomic write-back of active ACME certificates into Traefik's `acme.json`
+    /// (`<storage_dir>/acme.json`) so Pangolin's built-in `acmeCertSync` (`config/letsencrypt/acme.json`)
+    /// marks newly issued/renewed certificates as `valid` in the UI and syncs them to Newt tunnels.
+    ///
+    /// Preserves existing `Account` metadata, other resolver blocks, and unrelated certificates.
+    /// Returns `Ok(true)` if the file was written/updated, or `Ok(false)` if already up to date
+    /// (or if `active_certs` is empty).
+    pub fn sync_traefik_acme_json(
+        &self,
+        path: &Path,
+        active_certs: &[&StoredCert],
+    ) -> std::io::Result<bool> {
+        let mut best_by_main: std::collections::BTreeMap<String, &StoredCert> =
+            std::collections::BTreeMap::new();
+        for cert in active_certs {
+            if cert.is_expired() {
+                continue;
+            }
+            let main = cert
+                .main_domain
+                .trim()
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            if main.is_empty() {
+                continue;
+            }
+            let replace = best_by_main
+                .get(&main)
+                .is_none_or(|cur| cert.not_after_unix > cur.not_after_unix);
+            if replace {
+                best_by_main.insert(main, cert);
+            }
+        }
+        if best_by_main.is_empty() {
+            return Ok(false);
+        }
+
+        let mut root: serde_json::Map<String, serde_json::Value> = if path.exists() {
+            let existing_bytes = fs::read(path)?;
+            if existing_bytes.trim_ascii().is_empty() {
+                serde_json::Map::new()
+            } else {
+                let parsed: serde_json::Value =
+                    serde_json::from_slice(&existing_bytes).map_err(|e| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("existing acme.json is not valid JSON: {e}"),
+                        )
+                    })?;
+                parsed.as_object().cloned().ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "existing acme.json root is not a JSON object",
+                    )
+                })?
+            }
+        } else {
+            serde_json::Map::new()
+        };
+
+        let resolver_val = root
+            .entry("letsencrypt".to_string())
+            .or_insert_with(|| serde_json::json!({ "Account": {}, "Certificates": [] }));
+        let resolver_obj = resolver_val.as_object_mut().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "acme.json 'letsencrypt' entry is not a JSON object",
+            )
+        })?;
+        let certs_val = resolver_obj
+            .entry("Certificates".to_string())
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+        if !certs_val.is_array() {
+            *certs_val = serde_json::Value::Array(Vec::new());
+        }
+        let certs_arr = certs_val.as_array_mut().unwrap();
+
+        let mut changed = !path.exists();
+        for (main_lower, cert) in &best_by_main {
+            let sans: Vec<String> = cert
+                .sans
+                .iter()
+                .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
+                .filter(|s| !s.is_empty() && s != main_lower)
+                .collect();
+            let cert_b64 = BASE64_STD.encode(&cert.cert_pem);
+            let key_b64 = BASE64_STD.encode(&cert.key_pem);
+
+            let new_entry = serde_json::json!({
+                "domain": {
+                    "main": main_lower,
+                    "sans": sans,
+                },
+                "certificate": cert_b64,
+                "key": key_b64,
+                "Store": "default",
+            });
+
+            if let Some(existing) = certs_arr.iter_mut().find(|entry| {
+                entry
+                    .get("domain")
+                    .and_then(|d| d.get("main"))
+                    .and_then(|m| m.as_str())
+                    .is_some_and(|m| {
+                        m.trim()
+                            .trim_end_matches('.')
+                            .eq_ignore_ascii_case(main_lower)
+                    })
+            }) {
+                let same_cert = existing
+                    .get("certificate")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.trim() == cert_b64);
+                let same_key = existing
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.trim() == key_b64);
+                if !(same_cert && same_key) {
+                    *existing = new_entry;
+                    changed = true;
+                }
+            } else {
+                certs_arr.push(new_entry);
+                changed = true;
+            }
+        }
+
+        if !changed {
+            return Ok(false);
+        }
+
+        let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(root))
+            .map_err(|e| std::io::Error::other(format!("failed to serialize acme.json: {e}")))?;
+        write_atomic(path, &bytes, true)?;
+        info!(
+            count = best_by_main.len(),
+            path = %path.display(),
+            "synced ACME TLS certificates to Traefik acme.json for Pangolin acmeCertSync"
+        );
+        Ok(true)
+    }
 }
 
 fn san_list_covers_domain(cert_sans: &[String], needed: &str) -> bool {
@@ -539,6 +681,104 @@ mod tests {
         assert!(loaded[0].sans.contains(&"app.example.com".to_string()));
         assert!(loaded[0].sans.contains(&"*.example.com".to_string()));
         assert!(!loaded[0].is_expired());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn syncs_issued_certs_back_to_traefik_acme_json_preserving_account_and_other_resolvers() {
+        let dir = std::env::temp_dir().join(format!(
+            "axle_acme_sync_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let storage = AcmeStorage::new(dir.clone()).unwrap();
+        let acme_path = dir.join("acme.json");
+
+        // Pre-existing Traefik acme.json with Account + another resolver + one existing cert
+        let existing_ck =
+            rcgen::generate_simple_self_signed(vec!["old.example.com".into()]).unwrap();
+        let initial_json = serde_json::json!({
+            "letsencrypt": {
+                "Account": { "Email": "ops@example.com", "PrivateKey": "KEEP_ME" },
+                "Certificates": [{
+                    "domain": { "main": "old.example.com", "sans": [] },
+                    "certificate": BASE64_STD.encode(existing_ck.cert.pem().as_bytes()),
+                    "key": BASE64_STD.encode(existing_ck.signing_key.serialize_pem().as_bytes()),
+                    "Store": "default"
+                }]
+            },
+            "other-resolver": {
+                "Account": { "Email": "other@example.com" },
+                "Certificates": []
+            }
+        });
+        fs::write(
+            &acme_path,
+            serde_json::to_vec_pretty(&initial_json).unwrap(),
+        )
+        .unwrap();
+
+        // Newly issued Axle cert for gwen-llm.example.com
+        let new_ck =
+            rcgen::generate_simple_self_signed(vec!["gwen-llm.example.com".into()]).unwrap();
+        let new_cert = parse_cert_metadata(
+            new_ck.cert.pem().as_bytes(),
+            new_ck.signing_key.serialize_pem().as_bytes(),
+        )
+        .unwrap();
+
+        // First sync appends gwen-llm.example.com without losing Account, other-resolver, or old.example.com
+        assert!(storage
+            .sync_traefik_acme_json(&acme_path, &[&new_cert])
+            .unwrap());
+        // Second sync with same cert is a no-op (returns false)
+        assert!(!storage
+            .sync_traefik_acme_json(&acme_path, &[&new_cert])
+            .unwrap());
+
+        let synced: serde_json::Value =
+            serde_json::from_slice(&fs::read(&acme_path).unwrap()).unwrap();
+        assert_eq!(synced["letsencrypt"]["Account"]["PrivateKey"], "KEEP_ME");
+        assert_eq!(
+            synced["other-resolver"]["Account"]["Email"],
+            "other@example.com"
+        );
+        let certs = synced["letsencrypt"]["Certificates"].as_array().unwrap();
+        assert_eq!(certs.len(), 2);
+        assert!(certs
+            .iter()
+            .any(|c| c["domain"]["main"] == "old.example.com"));
+        let gwen_entry = certs
+            .iter()
+            .find(|c| c["domain"]["main"] == "gwen-llm.example.com")
+            .expect("gwen-llm entry present in acme.json");
+        let decoded_cert = BASE64_STD
+            .decode(gwen_entry["certificate"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(decoded_cert, new_cert.cert_pem);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&acme_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Empty active_certs never clobbers existing file
+        assert!(!storage.sync_traefik_acme_json(&acme_path, &[]).unwrap());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&acme_path).unwrap()).unwrap()
+                ["letsencrypt"]["Certificates"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

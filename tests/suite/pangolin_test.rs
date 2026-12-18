@@ -3635,3 +3635,239 @@ http:
     let _ = gw_srv.await;
     up_srv.abort();
 }
+
+#[tokio::test]
+async fn test_pangolin_acme_http01_served_over_https_for_cloudflare_full_and_redirects() {
+    use axle::acme::manager::AcmeManagerConfig;
+    use axle::config::ServerConfig;
+    use axle::pangolin::controller::{spawn_pangolin_reconciler, PangolinControllerConfig};
+    use axle::server::run_server_thread_per_core;
+    use std::convert::Infallible;
+    use std::net::IpAddr;
+
+    // 1. Upstream returning 200 "from-backend"
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    let up_srv = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = up_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let svc = service_fn(|_req: Request<Incoming>| async {
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .body(Full::new(Bytes::from_static(b"from-backend")))
+                            .unwrap(),
+                    )
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    // 2. Mock Pangolin API serving a websecure router for cf-full.example.com
+    let cfg_json = serde_json::json!({
+        "http": {
+            "routers": {
+                "cf-router": {
+                    "rule": "Host(`cf-full.example.com`)",
+                    "service": "cf-svc",
+                    "entryPoints": ["websecure"],
+                    "tls": {}
+                }
+            },
+            "services": {
+                "cf-svc": {
+                    "loadBalancer": {
+                        "servers": [{ "url": format!("http://{up_addr}") }]
+                    }
+                }
+            }
+        }
+    });
+    let pg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pg_addr = pg_listener.local_addr().unwrap();
+    let cfg_bytes = serde_json::to_vec(&cfg_json).unwrap();
+    let pg_srv = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = pg_listener.accept().await else {
+                break;
+            };
+            let body = cfg_bytes.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |_req: Request<Incoming>| {
+                    let b = body.clone();
+                    async move {
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(b)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    // 3. Static self-signed cert for cf-full.example.com + temp storage dir
+    let dir = std::env::temp_dir().join(format!(
+        "axle-acme-https-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ck = rcgen::generate_simple_self_signed(vec!["cf-full.example.com".to_string()]).unwrap();
+    let cert_path = dir.join("cert.pem");
+    let key_path = dir.join("key.pem");
+    std::fs::write(&cert_path, ck.cert.pem()).unwrap();
+    std::fs::write(&key_path, ck.signing_key.serialize_pem()).unwrap();
+
+    let tls_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let http_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let (ctrl_stop_tx, ctrl_stop_rx) = tokio::sync::watch::channel(false);
+    let handles = spawn_pangolin_reconciler(
+        PangolinControllerConfig {
+            endpoint: format!("http://{pg_addr}/api/v1/traefik-config"),
+            poll_interval: Duration::from_millis(200),
+            config_token: None,
+            api_base_url: format!("http://{pg_addr}/api/v1"),
+            dynamic_config_path: None,
+            dashboard_domain: None,
+            dashboard_next_url: "http://127.0.0.1:1".into(),
+            dashboard_api_url: "http://127.0.0.1:1".into(),
+            http_entrypoint: "web".into(),
+            https_entrypoint: "websecure".into(),
+            web_middlewares: Vec::new(),
+            websecure_middlewares: Vec::new(),
+            allow_encoded_slash: false,
+            access_log_file: None,
+            insecure_skip_verify: true,
+            trust_ips: Vec::new(),
+            disable_default_cf_ips: false,
+            allow_raw_resources: false,
+            l4_bind_ip: "127.0.0.1".parse::<IpAddr>().unwrap(),
+            server: ServerConfig {
+                listen: format!("127.0.0.1:{tls_port}"),
+                http_listen: Some(format!("127.0.0.1:{http_port}")),
+                ..Default::default()
+            },
+            tls_enabled: true,
+            acme: AcmeManagerConfig {
+                tls_enabled: true,
+                enabled: false,
+                email: String::new(),
+                directory_url: String::new(),
+                storage_dir: dir.clone(),
+                dns_provider: None,
+                static_cert_path: Some(cert_path),
+                static_key_path: Some(key_path),
+                import_traefik_acme: None,
+            },
+        },
+        ctrl_stop_rx,
+    )
+    .unwrap();
+
+    let (srv_stop_tx, srv_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let st = Arc::clone(&handles.state_holder);
+    let tl = Arc::clone(&handles.tls_holder);
+    let gw_srv = tokio::spawn(async move {
+        let _ = run_server_thread_per_core(st, tl, async {
+            let _ = srv_stop_rx.await;
+        })
+        .await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), handles.reconciled.notified())
+        .await
+        .expect("initial Pangolin reconcile");
+    for _ in 0..40 {
+        if tokio::net::TcpStream::connect(("127.0.0.1", tls_port))
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Insert an active domain-bound HTTP-01 challenge token
+    let token = "AbCdEfGhIjKlMnOpQrStUvWxYz012345";
+    let key_auth = format!("{token}.thumbprint_https_ok");
+    handles.challenge_store.insert_for_domain(
+        "cf-full.example.com",
+        token.into(),
+        key_auth.clone(),
+    );
+
+    let https_client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .resolve(
+            "cf-full.example.com",
+            format!("127.0.0.1:{tls_port}").parse().unwrap(),
+        )
+        .resolve(
+            "other.example.com",
+            format!("127.0.0.1:{tls_port}").parse().unwrap(),
+        )
+        .build()
+        .unwrap();
+
+    // 1. Active token over HTTPS (Cloudflare SSL Full / RFC 8555 §8.3 redirect) -> 200 key_auth
+    let r_https = https_client
+        .get(format!(
+            "https://cf-full.example.com:{tls_port}/.well-known/acme-challenge/{token}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_https.status(), StatusCode::OK);
+    assert_eq!(r_https.text().await.unwrap(), key_auth);
+
+    // 2. Wrong Host over HTTPS must NOT leak the challenge token
+    let r_other_host = https_client
+        .get(format!(
+            "https://other.example.com:{tls_port}/.well-known/acme-challenge/{token}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_other_host.status(), StatusCode::NOT_FOUND);
+
+    // 3. Unknown token over HTTPS falls through to normal backend routing
+    let r_unknown = https_client
+        .get(format!(
+            "https://cf-full.example.com:{tls_port}/.well-known/acme-challenge/UnknownToken123456"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_unknown.status(), StatusCode::OK);
+    assert_eq!(r_unknown.text().await.unwrap(), "from-backend");
+
+    let _ = ctrl_stop_tx.send(true);
+    let _ = srv_stop_tx.send(());
+    let _ = gw_srv.await;
+    pg_srv.abort();
+    up_srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

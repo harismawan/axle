@@ -1432,10 +1432,12 @@ async fn handle_request_parts(
         }
     };
 
-    // Serve active ACME HTTP-01 challenge responses on plain HTTP before HTTPS redirects or routing,
-    // bound to the validated request Host and strict RFC 8555 token syntax.
+    // Serve active ACME HTTP-01 challenge responses on both HTTP and HTTPS before redirects or
+    // routing, bound to the validated request Host and strict RFC 8555 token syntax. Supporting
+    // HTTPS as well handles RFC 8555 §8.3 HTTP->HTTPS redirects and CDNs (e.g. Cloudflare SSL
+    // Full) that forward `/.well-known/acme-challenge/*` to origin port 443.
     #[cfg(feature = "pangolin")]
-    if !is_tls && (parts.method == Method::GET || parts.method == Method::HEAD) {
+    if parts.method == Method::GET || parts.method == Method::HEAD {
         if let Some(store) = &state.acme_challenges {
             if let Some(token) = path.strip_prefix("/.well-known/acme-challenge/") {
                 if crate::acme::challenge::is_valid_acme_token_syntax(token) {

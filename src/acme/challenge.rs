@@ -25,8 +25,9 @@ fn normalize_challenge_domain(domain: &str) -> String {
 
 /// Thread-safe in-memory store for active ACME HTTP-01 challenge tokens, bound to `(domain, token)`.
 ///
-/// Checked on plain-HTTP port 80 requests for `/.well-known/acme-challenge/{token}` before
-/// HTTPS redirects or route matching so Let's Encrypt validation always succeeds without
+/// Checked on both HTTP and HTTPS requests for `/.well-known/acme-challenge/{token}` before
+/// redirects or route matching so Let's Encrypt validation (including RFC 8555 §8.3 HTTP->HTTPS
+/// redirects and CDNs like Cloudflare SSL Full forwarding to origin port 443) succeeds without
 /// leaking challenges across unrelated `Host` headers.
 #[derive(Debug, Default)]
 pub struct AcmeChallengeStore {
