@@ -634,51 +634,86 @@ impl RedisStore {
         &self,
         requests: &[GcraRequest],
     ) -> Result<Vec<GcraReply>, Unavailable> {
+        self.gcra_batch_inner(requests, None)
+            .await
+            .map(|(replies, _)| replies)
+    }
+
+    /// Execute multiple Lua GCRA evaluations in a single Redis pipeline round-trip, adding
+    /// elapsed time since `age_base` right before each `EVALSHA` dispatch (after connection
+    /// establishment and after any `NOSCRIPT` reload). Returns `(replies, send_time)` so
+    /// callers can apply shared debts relative to the actual dispatch time without cold-connect
+    /// or script-load latency shifting idle Redis TATs forward.
+    pub(crate) async fn gcra_batch_anchored(
+        &self,
+        requests: &[GcraRequest],
+        age_base: Instant,
+    ) -> Result<(Vec<GcraReply>, Instant), Unavailable> {
+        self.gcra_batch_inner(requests, Some(age_base)).await
+    }
+
+    async fn gcra_batch_inner(
+        &self,
+        requests: &[GcraRequest],
+        age_base: Option<Instant>,
+    ) -> Result<(Vec<GcraReply>, Instant), Unavailable> {
         if requests.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Instant::now()));
         }
         let script = self.gcra_script.clone();
         let hash = script.get_hash().to_string();
-        let mut pipe = redis::pipe();
-        for req in requests {
-            let interval_us = u64::try_from(req.interval.as_micros()).unwrap_or(u64::MAX);
-            let tolerance_us = u64::try_from(req.tolerance.as_micros()).unwrap_or(u64::MAX);
-            let force_arg = if req.force { "1" } else { "0" };
-            let age_us = duration_to_us_ceil(req.earliest_age);
-            pipe.cmd("EVALSHA")
-                .arg(&hash)
-                .arg(1)
-                .arg(&req.key)
-                .arg(interval_us)
-                .arg(tolerance_us)
-                .arg(req.count)
-                .arg(force_arg)
-                .arg(age_us);
-        }
+        let build_pipe = |send_time: Instant| {
+            let extra_age = age_base
+                .map(|base| send_time.saturating_duration_since(base))
+                .unwrap_or(Duration::ZERO);
+            let mut pipe = redis::pipe();
+            for req in requests {
+                let interval_us = u64::try_from(req.interval.as_micros()).unwrap_or(u64::MAX);
+                let tolerance_us = u64::try_from(req.tolerance.as_micros()).unwrap_or(u64::MAX);
+                let force_arg = if req.force { "1" } else { "0" };
+                let age_us = duration_to_us_ceil(req.earliest_age.saturating_add(extra_age));
+                pipe.cmd("EVALSHA")
+                    .arg(&hash)
+                    .arg(1)
+                    .arg(&req.key)
+                    .arg(interval_us)
+                    .arg(tolerance_us)
+                    .arg(req.count)
+                    .arg(force_arg)
+                    .arg(age_us);
+            }
+            pipe
+        };
 
-        let raw: Vec<(i64, i64)> = self
+        let (raw, send_time): (Vec<(i64, i64)>, Instant) = self
             .run_op("gcra", |mut conn| async move {
+                let send_time = Instant::now();
+                let pipe = build_pipe(send_time);
                 match pipe.query_async(&mut conn).await {
-                    Ok(vals) => Ok(vals),
+                    Ok(vals) => Ok((vals, send_time)),
                     Err(err)
                         if err.kind()
                             == redis::ErrorKind::Server(redis::ServerErrorKind::NoScript) =>
                     {
                         script.load_async(&mut conn).await?;
-                        pipe.query_async(&mut conn).await
+                        let retry_send_time = Instant::now();
+                        let retry_pipe = build_pipe(retry_send_time);
+                        let vals = retry_pipe.query_async(&mut conn).await?;
+                        Ok((vals, retry_send_time))
                     }
                     Err(err) => Err(err),
                 }
             })
             .await?;
 
-        Ok(raw
+        let replies = raw
             .into_iter()
             .map(|(allowed, debt_us)| GcraReply {
                 allowed: allowed != 0,
                 debt: Duration::from_micros(debt_us.max(0) as u64),
             })
-            .collect())
+            .collect();
+        Ok((replies, send_time))
     }
 
     /// Fetch raw bytes for `key`, returning `Ok(None)` if the key does not exist.

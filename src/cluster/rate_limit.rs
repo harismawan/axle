@@ -381,11 +381,10 @@ pub(crate) fn spawn_settle_task(
     notify: Arc<Notify>,
     settle_interval: Duration,
 ) -> JoinHandle<()> {
+    let period = settle_interval.max(Duration::from_millis(1));
+    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(settle_interval.max(Duration::from_millis(1)));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // Consume the immediate first tick so settling runs on notify or after one full interval.
-        interval.tick().await;
         loop {
             tokio::select! {
                 _ = interval.tick() => {}
@@ -470,7 +469,7 @@ async fn settle_once(
             metrics.inc_cluster_fallback("rate_limit");
             return;
         }
-        let chunk_send = Instant::now();
+        let chunk_prepared = Instant::now();
         requests.clear();
         for item in chunk {
             let limiter = &live[item.limiter_idx];
@@ -481,16 +480,18 @@ async fn settle_once(
                 tolerance,
                 count: item.count,
                 force: true,
-                earliest_age: chunk_send.saturating_duration_since(item.earliest_at),
+                earliest_age: chunk_prepared.saturating_duration_since(item.earliest_at),
             });
         }
 
-        match store.gcra_batch(&requests).await {
-            Ok(replies) => {
+        match store.gcra_batch_anchored(&requests, chunk_prepared).await {
+            Ok((replies, send_time)) => {
                 for (item, reply) in chunk.iter().zip(replies) {
-                    live[item.limiter_idx]
-                        .local
-                        .apply_shared_debt_identity_at(item.key, reply.debt, chunk_send);
+                    if !reply.debt.is_zero() {
+                        live[item.limiter_idx]
+                            .local
+                            .apply_shared_debt_identity_at(item.key, reply.debt, send_time);
+                    }
                 }
             }
             Err(_) => {

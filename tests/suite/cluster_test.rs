@@ -1009,6 +1009,13 @@ fn make_batched_limiter(
     (handle, limiter)
 }
 
+async fn warm_cluster_handle(handle: &axle::cluster::ClusterHandle) {
+    // Warm both slots of the test pool (pool_size=2) so cold TCP connects do not
+    // skew tight timing assertions on loaded CI runners.
+    let _ = handle.store.get("__axle_test_warmup__").await;
+    let _ = handle.store.get("__axle_test_warmup__").await;
+}
+
 #[tokio::test]
 async fn batched_never_rejects_while_quota_remains() {
     let Some(url) = redis_url() else {
@@ -1028,45 +1035,62 @@ async fn batched_never_rejects_while_quota_remains() {
     };
     let sid = axle::cluster::rate_limit::scope_id("GET", Some("/v1/batched"), &rl_cfg);
 
-    let (_h1, l1) =
+    let (h1, l1) =
         make_batched_limiter(&url, &prefix, &sid, &rl_cfg, 16, Duration::from_millis(50));
-    let (_h2, l2) =
+    let (h2, l2) =
         make_batched_limiter(&url, &prefix, &sid, &rl_cfg, 16, Duration::from_millis(50));
-    let (_h3, l3) =
+    let (h3, l3) =
         make_batched_limiter(&url, &prefix, &sid, &rl_cfg, 16, Duration::from_millis(50));
+    warm_cluster_handle(&h1).await;
+    warm_cluster_handle(&h2).await;
+    warm_cluster_handle(&h3).await;
     let limiters = [l1, l2, l3];
     let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
 
-    // Space 10 requests (equal to burst=10) across 90ms so at least one 50ms settle
-    // lands mid-burst against the initially idle Redis key.
-    let start = tokio::time::Instant::now();
-    for i in 0..10u64 {
-        if i > 0 {
-            tokio::time::sleep_until(start + Duration::from_millis(i * 10)).await;
-        }
-        let allowed = limiters[(i as usize) % 3].check(ip).await;
-        assert!(
-            allowed,
-            "request {i} (within burst=10) must be allowed even across mid-burst settle"
-        );
-    }
-
-    // Confirm at least one settle actually landed in Redis during the burst.
     let raw_client = redis::Client::open(url.as_str()).expect("raw redis client");
     let mut conn = raw_client
         .get_multiplexed_async_connection()
         .await
         .expect("raw redis conn");
     let rl_key = format!("{prefix}rl:{{{sid}}}");
-    let settled: Option<String> = redis::cmd("GET")
-        .arg(&rl_key)
-        .query_async(&mut conn)
-        .await
-        .expect("GET");
+
+    // Admit the first half of the burst (5 of 10), then confirm a periodic 50ms settle
+    // actually lands in Redis mid-burst before sending the remaining 5 requests.
+    for i in 0..5usize {
+        let allowed = limiters[i % 3].check(ip).await;
+        assert!(
+            allowed,
+            "request {i} (within burst=10) must be allowed before mid-burst settle"
+        );
+    }
+
+    let mut settled: Option<String> = None;
+    for _ in 0..50 {
+        settled = redis::cmd("GET")
+            .arg(&rl_key)
+            .query_async(&mut conn)
+            .await
+            .expect("GET");
+        if settled.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(
         settled.is_some(),
         "expected at least one mid-burst settle to write {rl_key} to Redis"
     );
+
+    // Give the settling task a brief beat to apply the returned shared debt locally,
+    // then issue the remaining 5 requests (completing burst=10).
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    for i in 5..10usize {
+        let allowed = limiters[i % 3].check(ip).await;
+        assert!(
+            allowed,
+            "request {i} (within burst=10) must be allowed even across mid-burst settle"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1082,7 +1106,7 @@ async fn batched_idle_key_settle_does_not_reject_at_steady_state() {
         let prefix = unique_prefix();
         let rl_cfg = axle::config::RateLimitConfig {
             disabled: false,
-            per_second: 10.0, // 100ms interval
+            per_second: 5.0, // 200ms interval
             burst: Some(1),
             strategy,
             header: None,
@@ -1091,29 +1115,30 @@ async fn batched_idle_key_settle_does_not_reject_at_steady_state() {
             cluster_mode: Some(axle::config::ClusterRateLimitMode::Batched),
         };
         let sid = axle::cluster::rate_limit::scope_id("GET", Some("/v1/steady"), &rl_cfg);
-        let (_h, limiter) =
-            make_batched_limiter(&url, &prefix, &sid, &rl_cfg, 16, Duration::from_millis(50));
+        let (h, limiter) =
+            make_batched_limiter(&url, &prefix, &sid, &rl_cfg, 16, Duration::from_millis(80));
+        warm_cluster_handle(&h).await;
         let ip: std::net::IpAddr = "198.51.100.55".parse().unwrap();
 
-        // Request 1 at t=0ms admitted; settle fires around t=50ms against idle Redis key.
+        // Request 1 at t=0ms admitted; settle fires around t=80ms against idle Redis key.
         assert!(
             limiter.check(ip).await,
             "{strategy:?}: request at t=0ms must be admitted"
         );
         let after_first = tokio::time::Instant::now();
 
-        // Request 2 at t=115ms (100ms GCRA interval + 15ms slack for Redis RTT variance on loaded
-        // CI runners, still well below the 150ms TAT that an unanchored 50ms settle would produce).
-        tokio::time::sleep_until(after_first + Duration::from_millis(115)).await;
+        // Request 2 at t=225ms (200ms GCRA interval + 25ms slack for loaded CI runners,
+        // still well below the ~280ms TAT that an unanchored 80ms settle would produce).
+        tokio::time::sleep_until(after_first + Duration::from_millis(225)).await;
         assert!(
             limiter.check(ip).await,
-            "{strategy:?}: request at t=115ms must not be rejected after 50ms idle-key settle"
+            "{strategy:?}: request at t=225ms must not be rejected after 80ms idle-key settle"
         );
         let after_second = tokio::time::Instant::now();
 
-        // Request 3 after another 115ms checks steady-state after a second settle against the
-        // existing Redis key without flaking on sub-15ms RTT jitter between settles.
-        tokio::time::sleep_until(after_second + Duration::from_millis(115)).await;
+        // Request 3 after another 225ms checks steady-state after a second settle against
+        // the existing Redis key.
+        tokio::time::sleep_until(after_second + Duration::from_millis(225)).await;
         assert!(
             limiter.check(ip).await,
             "{strategy:?}: request after second idle-key settle must not be rejected"
