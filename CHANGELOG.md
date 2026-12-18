@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-18
+
 ### Added
 - **Full Pangolin / Traefik v3 parity (#42)**:
   - Native HTTP middlewares: `basicAuth`, `digestAuth`, `forwardAuth`, `ipAllowList`/`ipWhiteList`, `inFlightReq`, `buffering`, `errors`, `compress`, `circuitBreaker`, `retry`, `redirectRegex`, `stripPrefixRegex`, `replacePath`, `contentType`, plus `--web-middlewares`, `--websecure-middlewares`, and `--allow-encoded-slash`.
