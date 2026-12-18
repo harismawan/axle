@@ -409,6 +409,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -423,6 +424,19 @@ jobs:
           cd /tmp/release-assets
           sha256sum axle-*.tar.gz | sort -k2 > checksums.txt
           cat checksums.txt
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4 (cosign v3)
+      - name: Sign checksums.txt with Cosign (keyless)
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if cosign sign-blob --yes --bundle /tmp/release-assets/checksums.txt.sigstore.json /tmp/release-assets/checksums.txt; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              sleep $((attempt * 5))
+            fi
+          done
+          exit 1
       - name: Extract changelog notes
         env:
           VERSION: ${{ needs.verify-tag.outputs.version }}
@@ -455,13 +469,13 @@ jobs:
               f"```sh\n"
               f"# Full binary (default, includes Kubernetes Ingress & Gateway API controller)\n"
               f"curl -fsSL https://raw.githubusercontent.com/harismawan/axle/{tag}/install.sh | sh -s -- --version {tag}\n\n"
-              f"# Standalone binary (opt-out K8s control plane; smaller YAML-only gateway)\n"
-              f"curl -fsSL https://raw.githubusercontent.com/harismawan/axle/{tag}/install.sh | sh -s -- --version {tag} --no-k8s\n"
+              f"# Standalone binary (opt-out K8s & Pangolin control planes; smaller YAML-only gateway)\n"
+              f"curl -fsSL https://raw.githubusercontent.com/harismawan/axle/{tag}/install.sh | sh -s -- --version {tag} --standalone\n"
               f"```\n\n"
-              f"Prebuilt binaries (`linux/x86_64` static musl, `linux/arm64` static musl, `macos/arm64`, `macos/x86_64` — both full and `-standalone` flavors) and `checksums.txt` are attached below.\n\n"
+              f"Prebuilt binaries (`linux/x86_64` static musl, `linux/arm64` static musl, `macos/arm64`, `macos/x86_64` — both full and `-standalone` flavors), `checksums.txt`, and its Cosign Sigstore bundle (`checksums.txt.sigstore.json`) are attached below.\n\n"
               f"### Container Images\n\n"
-              f"- Full (with `axle kube`): `{image}:{version}` (`{image}@{digest}`)\n"
-              f"- Standalone (no-k8s): `{image}:{version}-standalone` (`{image}@{standalone_digest}`)\n"
+              f"- Full (with `axle kube` & `axle pangolin`): `{image}:{version}` (`{image}@{digest}`)\n"
+              f"- Standalone (YAML-only, no `k8s`/`pangolin`): `{image}:{version}-standalone` (`{image}@{standalone_digest}`)\n"
               f"- Multi-arch `linux/amd64`, `linux/arm64`; Cosign keyless signed, provenance & SBOM attested.\n"
           )
           with open("/tmp/release-notes.md", "w", encoding="utf-8") as f:
@@ -477,3 +491,4 @@ jobs:
           files: |
             /tmp/release-assets/axle-*.tar.gz
             /tmp/release-assets/checksums.txt
+            /tmp/release-assets/checksums.txt.sigstore.json

@@ -317,8 +317,23 @@ pub fn spawn_kube_reconciler(
                 }
             }
 
+            // Offload snapshot translation + JSON config fingerprinting to `spawn_blocking` so
+            // frequent EndpointSlice/Pod churn never stalls Tokio async HTTP worker threads.
             let snap_clone = snapshot.read().clone();
-            let translated = translate_snapshot(&snap_clone, &cfg);
+            let cfg_for_translate = cfg.clone();
+            let (translated, cfg_fp) = match tokio::task::spawn_blocking(move || {
+                let t = translate_snapshot(&snap_clone, &cfg_for_translate);
+                let fp = config_fingerprint(&t.config);
+                (t, fp)
+            })
+            .await
+            {
+                Ok(pair) => pair,
+                Err(err) => {
+                    error!(error = %err, "k8s reconciler translate task panicked");
+                    continue;
+                }
+            };
 
             // 1. Update SNI TLS acceptor atomically when certificates changed (offloaded from async worker)
             let mut tls_ok = true;
@@ -365,16 +380,20 @@ pub fn spawn_kube_reconciler(
             }
 
             // 2. Compile and atomically swap GatewayState ONLY when translated config changed
-            let cfg_fp = config_fingerprint(&translated.config);
             let mut compile_ok = true;
             let should_compile = match (&last_config_fingerprint, &cfg_fp) {
                 (Some(prev), Some(curr)) => prev != curr,
                 _ => true,
             };
             if should_compile {
-                let current = rec_state.load();
-                match GatewayState::from_config_reloading(&translated.config, &current) {
-                    Ok(new_state) => {
+                let current = rec_state.load_full();
+                let new_cfg = translated.config;
+                let compile_res = tokio::task::spawn_blocking(move || {
+                    GatewayState::from_config_reloading(&new_cfg, &current)
+                })
+                .await;
+                match compile_res {
+                    Ok(Ok(new_state)) => {
                         let ep_count = new_state.config.endpoints.len();
                         let has_default = new_state.config.default_backend.is_some();
                         rec_state.store(Arc::new(new_state));
@@ -385,11 +404,18 @@ pub fn spawn_kube_reconciler(
                             "k8s reconciler swapped live GatewayState"
                         );
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         compile_ok = false;
                         error!(
                             error = %err,
                             "k8s reconciler failed to compile GatewayState; keeping previous routing table"
+                        );
+                    }
+                    Err(err) => {
+                        compile_ok = false;
+                        error!(
+                            error = %err,
+                            "k8s reconciler GatewayState compile task panicked; keeping previous routing table"
                         );
                     }
                 }

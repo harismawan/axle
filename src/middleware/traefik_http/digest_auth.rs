@@ -10,7 +10,8 @@ use crate::pangolin::traefik_types::TraefikDigestAuth;
 use aws_lc_rs::hmac;
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use http::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION};
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const NONCE_TTL_SECS: u64 = 300;
@@ -49,12 +50,99 @@ struct DigestUser {
     alg: DigestAlg,
 }
 
+const MAX_TRACKED_NONCES: usize = 65_536;
+
+/// Bounded per-nonce RFC 7616 sliding-window `nc` replay tracker.
+///
+/// Tracks a 64-request sliding bitmap per active nonce so concurrent/multiplexed browser
+/// requests arriving out-of-order succeed while exact or aged replays are rejected. Expiry
+/// cleanup uses a min-heap ordered by `(expires_at, issued_at)` so newer nonces used out-of-order
+/// never head-of-line block expired entries, and `min_valid_issued_at` + monotonic `last_now`
+/// prevent replay across capacity eviction, TTL expiry boundaries, and backward clock steps.
+#[derive(Default)]
+struct NonceReplayState {
+    /// nonce -> (max_nc, 64-bit sliding seen bitmap where bit 0 == max_nc, issued_at, expires_at)
+    seen: HashMap<String, (u32, u64, u64, u64)>,
+    /// Min-heap ordered by `(expires_at, issued_at)` for O(log N) earliest-expiry eviction.
+    evict_heap: BinaryHeap<Reverse<(u64, u64, String)>>,
+    min_valid_issued_at: u64,
+    last_now: u64,
+}
+
+impl NonceReplayState {
+    fn check_and_record(
+        &mut self,
+        nonce: &str,
+        nc: u32,
+        now: u64,
+        issued_at: u64,
+        expires_at: u64,
+    ) -> bool {
+        // Clamp wall-clock monotonically so a backward NTP step cannot resurrect expired/evicted nonces.
+        let now = now.max(self.last_now);
+        self.last_now = now;
+        if nc == 0 || now >= expires_at || issued_at < self.min_valid_issued_at {
+            return false;
+        }
+        // Check existing nonce first so updates never trigger capacity cleanup.
+        if let Some((max_nc, mask, _, _)) = self.seen.get_mut(nonce) {
+            if nc > *max_nc {
+                let delta = nc - *max_nc;
+                *mask = if delta >= 64 {
+                    1u64
+                } else {
+                    (*mask << delta) | 1u64
+                };
+                *max_nc = nc;
+                return true;
+            }
+            let diff = *max_nc - nc;
+            if diff >= 64 || (*mask & (1u64 << diff)) != 0 {
+                return false;
+            }
+            *mask |= 1u64 << diff;
+            return true;
+        }
+        // Evict all truly expired entries from the min-heap root first.
+        while let Some(Reverse((exp, _, _))) = self.evict_heap.peek() {
+            if *exp <= now {
+                if let Some(Reverse((_, _, k))) = self.evict_heap.pop() {
+                    self.seen.remove(&k);
+                }
+            } else {
+                break;
+            }
+        }
+        // If still at capacity, evict the earliest-expiring/oldest-issued unexpired entry and
+        // advance the watermark minimally so no evicted unexpired nonce can ever be replayed.
+        while self.seen.len() >= MAX_TRACKED_NONCES {
+            let Some(Reverse((old_exp, old_issued_at, old_key))) = self.evict_heap.pop() else {
+                break;
+            };
+            if self.seen.remove(&old_key).is_some() && old_exp > now {
+                self.min_valid_issued_at = self
+                    .min_valid_issued_at
+                    .max(old_issued_at.saturating_add(1));
+            }
+        }
+        if issued_at < self.min_valid_issued_at {
+            return false;
+        }
+        let owned = nonce.to_string();
+        self.evict_heap
+            .push(Reverse((expires_at, issued_at, owned.clone())));
+        self.seen.insert(owned, (nc, 1u64, issued_at, expires_at));
+        true
+    }
+}
+
 #[derive(Clone)]
 pub struct CompiledDigestAuth {
     users: Vec<DigestUser>,
     realm: String,
     escaped_realm: String,
     nonce_key: hmac::Key,
+    nonce_replay: std::sync::Arc<parking_lot::Mutex<NonceReplayState>>,
     has_md5: bool,
     has_sha256: bool,
     remove_header: bool,
@@ -181,6 +269,7 @@ impl CompiledDigestAuth {
             realm,
             escaped_realm,
             nonce_key,
+            nonce_replay: std::sync::Arc::new(parking_lot::Mutex::new(NonceReplayState::default())),
             has_md5,
             has_sha256,
             remove_header: cfg.remove_header.unwrap_or(false),
@@ -195,23 +284,33 @@ impl CompiledDigestAuth {
 
     fn issue_nonce(&self) -> String {
         let now = unix_now_secs();
-        let ts_hex = format!("{now:016x}");
-        let tag = hmac::sign(&self.nonce_key, ts_hex.as_bytes());
+        let mut salt = [0u8; 16];
+        aws_lc_rs::rand::fill(&mut salt).expect("OS CSPRNG failure generating Digest nonce salt");
+        let payload = format!("{now:016x}.{}", bytes_to_lower_hex(&salt));
+        let tag = hmac::sign(&self.nonce_key, payload.as_bytes());
         let mac_hex = bytes_to_lower_hex(&tag.as_ref()[..16]);
-        format!("{ts_hex}.{mac_hex}")
+        format!("{payload}.{mac_hex}")
     }
 
     fn verify_nonce(&self, nonce: &str) -> NonceCheck {
-        let Some((ts_hex, mac_hex)) = nonce.split_once('.') else {
+        let mut parts = nonce.split('.');
+        let (Some(ts_hex), Some(salt_hex), Some(mac_hex), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
             return NonceCheck::Invalid;
         };
-        if ts_hex.len() != 16 || mac_hex.len() != 32 {
+        if ts_hex.len() != 16 || salt_hex.len() != 32 || mac_hex.len() != 32 {
             return NonceCheck::Invalid;
         }
         let Ok(issued_at) = u64::from_str_radix(ts_hex, 16) else {
             return NonceCheck::Invalid;
         };
-        let expected_tag = hmac::sign(&self.nonce_key, ts_hex.as_bytes());
+        if !salt_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return NonceCheck::Invalid;
+        }
+        let payload_len = ts_hex.len() + 1 + salt_hex.len();
+        let payload = &nonce[..payload_len];
+        let expected_tag = hmac::sign(&self.nonce_key, payload.as_bytes());
         let expected_mac_hex = bytes_to_lower_hex(&expected_tag.as_ref()[..16]);
         if !constant_time_eq(
             mac_hex.to_ascii_lowercase().as_bytes(),
@@ -223,10 +322,13 @@ impl CompiledDigestAuth {
         if issued_at > now.saturating_add(NONCE_FUTURE_SKEW_SECS) {
             return NonceCheck::Invalid;
         }
-        if now.saturating_sub(issued_at) > NONCE_TTL_SECS {
+        if now.saturating_sub(issued_at) >= NONCE_TTL_SECS {
             return NonceCheck::Stale;
         }
-        NonceCheck::Valid
+        NonceCheck::Valid {
+            issued_at,
+            expires_at: issued_at.saturating_add(NONCE_TTL_SECS),
+        }
     }
 
     fn build_challenges(&self, stale: bool) -> Vec<HeaderValue> {
@@ -293,8 +395,11 @@ impl CompiledDigestAuth {
             };
         };
 
-        match self.verify_nonce(nonce) {
-            NonceCheck::Valid => {}
+        let (nonce_issued_at, nonce_expires_at) = match self.verify_nonce(nonce) {
+            NonceCheck::Valid {
+                issued_at,
+                expires_at,
+            } => (issued_at, expires_at),
             NonceCheck::Stale => {
                 return DigestAuthResult::Challenge {
                     www_authenticate: self.build_challenges(true),
@@ -305,7 +410,7 @@ impl CompiledDigestAuth {
                     www_authenticate: self.build_challenges(false),
                 };
             }
-        }
+        };
 
         if realm != &self.realm {
             return DigestAuthResult::Challenge {
@@ -342,7 +447,8 @@ impl CompiledDigestAuth {
         };
 
         let ha2 = requested_alg.hash_hex(format!("{method}:{uri}").as_bytes());
-        let expected = match params.get("qop").map(String::as_str) {
+        // Require `qop="auth"` (reject RFC 2069 downgrade omitting `qop`/`nc`/`cnonce`).
+        let (expected, nc_val) = match params.get("qop").map(String::as_str) {
             Some("auth") => {
                 let (Some(nc), Some(cnonce)) = (params.get("nc"), params.get("cnonce")) else {
                     return DigestAuthResult::Challenge {
@@ -355,12 +461,24 @@ impl CompiledDigestAuth {
                         www_authenticate: self.build_challenges(false),
                     };
                 }
-                requested_alg.hash_hex(
-                    format!("{}:{nonce}:{nc}:{cnonce}:auth:{ha2}", user.ha1_lower).as_bytes(),
+                let Ok(nc_num) = u32::from_str_radix(nc, 16) else {
+                    return DigestAuthResult::Challenge {
+                        www_authenticate: self.build_challenges(false),
+                    };
+                };
+                if nc_num == 0 {
+                    return DigestAuthResult::Challenge {
+                        www_authenticate: self.build_challenges(false),
+                    };
+                }
+                (
+                    requested_alg.hash_hex(
+                        format!("{}:{nonce}:{nc}:{cnonce}:auth:{ha2}", user.ha1_lower).as_bytes(),
+                    ),
+                    nc_num,
                 )
             }
-            None => requested_alg.hash_hex(format!("{}:{nonce}:{ha2}", user.ha1_lower).as_bytes()),
-            Some(_) => {
+            _ => {
                 return DigestAuthResult::Challenge {
                     www_authenticate: self.build_challenges(false),
                 };
@@ -369,6 +487,18 @@ impl CompiledDigestAuth {
 
         let client_resp_lower = client_resp.to_ascii_lowercase();
         if constant_time_eq(expected.as_bytes(), client_resp_lower.as_bytes()) {
+            let now = unix_now_secs();
+            if !self.nonce_replay.lock().check_and_record(
+                nonce,
+                nc_val,
+                now,
+                nonce_issued_at,
+                nonce_expires_at,
+            ) {
+                return DigestAuthResult::Challenge {
+                    www_authenticate: self.build_challenges(true),
+                };
+            }
             DigestAuthResult::Authenticated {
                 username: user.username.clone(),
                 remove_authorization: self.remove_header,
@@ -383,7 +513,7 @@ impl CompiledDigestAuth {
 }
 
 enum NonceCheck {
-    Valid,
+    Valid { issued_at: u64, expires_at: u64 },
     Stale,
     Invalid,
 }
@@ -497,14 +627,32 @@ mod tests {
             _ => panic!("expected MD5 auth success"),
         }
 
-        // 3. Valid SHA-256 response succeeds
+        // 2b. Replaying the exact same nonce + nc must be rejected with a stale challenge
+        assert!(matches!(
+            mw.authenticate("GET", "/secret", &h_md5),
+            DigestAuthResult::Challenge { .. }
+        ));
+
+        // 3. Valid SHA-256 response with a fresh nonce succeeds
+        let nonce_sha = match mw.authenticate("GET", "/secret", &empty) {
+            DigestAuthResult::Challenge { www_authenticate } => {
+                let s = www_authenticate[0].to_str().unwrap();
+                let params = parse_digest_params(s.strip_prefix("Digest ").unwrap());
+                assert_ne!(
+                    params["nonce"], nonce,
+                    "each challenge must emit a distinct CSPRNG nonce"
+                );
+                params["nonce"].clone()
+            }
+            _ => panic!("expected challenge"),
+        };
         let ha2_sha = bytes_to_lower_hex(
             aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b"GET:/secret").as_ref(),
         );
         let resp_sha = bytes_to_lower_hex(
             aws_lc_rs::digest::digest(
                 &aws_lc_rs::digest::SHA256,
-                format!("{sha256_ha1}:{nonce}:00000001:cnonce2:auth:{ha2_sha}").as_bytes(),
+                format!("{sha256_ha1}:{nonce_sha}:00000001:cnonce2:auth:{ha2_sha}").as_bytes(),
             )
             .as_ref(),
         );
@@ -512,7 +660,7 @@ mod tests {
         h_sha.insert(
             AUTHORIZATION,
             HeaderValue::from_str(&format!(
-                "Digest username=\"bob\", realm=\"myrealm\", nonce=\"{nonce}\", uri=\"/secret\", qop=auth, nc=00000001, cnonce=\"cnonce2\", response=\"{resp_sha}\", algorithm=SHA-256"
+                "Digest username=\"bob\", realm=\"myrealm\", nonce=\"{nonce_sha}\", uri=\"/secret\", qop=auth, nc=00000001, cnonce=\"cnonce2\", response=\"{resp_sha}\", algorithm=SHA-256"
             ))
             .unwrap(),
         );
@@ -557,5 +705,27 @@ mod tests {
             mw.authenticate("GET", "/secret", &h_bad_nc),
             DigestAuthResult::Challenge { .. }
         ));
+    }
+
+    #[test]
+    fn replay_state_allows_out_of_order_nc_and_blocks_exact_boundary_replay() {
+        let mut st = NonceReplayState::default();
+        let issued = 1_000;
+        let exp = issued + NONCE_TTL_SECS;
+        // Out-of-order concurrent requests (nc=3 then nc=2 then nc=1) all succeed
+        assert!(st.check_and_record("n1", 3, issued + 1, issued, exp));
+        assert!(st.check_and_record("n1", 2, issued + 1, issued, exp));
+        assert!(st.check_and_record("n1", 1, issued + 1, issued, exp));
+        // Exact replay is rejected
+        assert!(!st.check_and_record("n1", 2, issued + 1, issued, exp));
+        // Advancing past window rejects aged nc outside 64-request window
+        assert!(st.check_and_record("n1", 100, issued + 2, issued, exp));
+        assert!(!st.check_and_record("n1", 36, issued + 2, issued, exp));
+        assert!(st.check_and_record("n1", 37, issued + 2, issued, exp));
+        // At exact expiry boundary (`now == exp`), both replays and fresh nc are rejected,
+        // and even after expiry eviction + backward clock step `n1` cannot be resurrected.
+        assert!(!st.check_and_record("n1", 101, exp, issued, exp));
+        assert!(st.check_and_record("n2", 1, exp, exp, exp + NONCE_TTL_SECS));
+        assert!(!st.check_and_record("n1", 1, exp - 1, issued, exp));
     }
 }

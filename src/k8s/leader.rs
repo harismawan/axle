@@ -1,5 +1,5 @@
 use crate::k8s::client::{percent_encode_component, KubeClient, KubeError};
-use crate::k8s::types::{Lease, LeaseSpec, ObjectMeta};
+use crate::k8s::types::{Lease, LeaseObjectMeta, LeaseSpec};
 use http::StatusCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -286,7 +286,7 @@ async fn try_acquire_or_renew(
             let new_lease = Lease {
                 api_version: Some("coordination.k8s.io/v1".to_string()),
                 kind: Some("Lease".to_string()),
-                metadata: ObjectMeta {
+                metadata: LeaseObjectMeta {
                     name: Some(lease_name.to_string()),
                     namespace: Some(namespace.to_string()),
                     ..Default::default()
@@ -297,6 +297,7 @@ async fn try_acquire_or_renew(
                     acquire_time: Some(now_rfc3339.clone()),
                     renew_time: Some(now_rfc3339.clone()),
                     lease_transitions: Some(0),
+                    ..Default::default()
                 }),
             };
             match client

@@ -432,6 +432,7 @@ impl RouteSlot {
 #[derive(Default)]
 struct PrefixMap {
     routes: HashMap<String, RouteSlot>,
+    max_prefix_len: usize,
 }
 
 impl PrefixMap {
@@ -441,11 +442,13 @@ impl PrefixMap {
 
     fn insert(&mut self, ep: &Arc<CompiledEndpoint>) -> Result<(), String> {
         let prefix = normalize_k8s_prefix(&ep.path);
+        let plen = prefix.len();
         match self.routes.get_mut(&prefix) {
             Some(slot) => slot
                 .insert(Arc::clone(ep))
                 .map_err(|_| format!("duplicate prefix route '{prefix}'")),
             None => {
+                self.max_prefix_len = self.max_prefix_len.max(plen);
                 self.routes.insert(prefix, RouteSlot::new(Arc::clone(ep)));
                 Ok(())
             }
@@ -453,7 +456,7 @@ impl PrefixMap {
     }
 
     /// Walk all normalized segment-boundary prefixes of `path` from longest to shortest,
-    /// pruning any prefix with `len <= min_len_exclusive`.
+    /// pruning any prefix with `len <= min_len_exclusive` or `len > max_prefix_len`.
     #[inline(always)]
     fn find_with<'a>(
         &'a self,
@@ -461,20 +464,25 @@ impl PrefixMap {
         min_len_exclusive: usize,
         mut pick: impl FnMut(&'a RouteSlot) -> Option<&'a Arc<CompiledEndpoint>>,
     ) -> Option<(usize, &'a Arc<CompiledEndpoint>)> {
-        if self.routes.is_empty() || !path.starts_with('/') || path.len() <= min_len_exclusive {
+        if self.routes.is_empty()
+            || !path.starts_with('/')
+            || path.len() <= min_len_exclusive
+            || self.max_prefix_len <= min_len_exclusive
+        {
             return None;
         }
         let bytes = path.as_bytes();
         // 1. Exact path itself if it is normalized (does not end with '/', except handled by "/" last)
-        if path.len() > 1 && bytes[path.len() - 1] != b'/' {
+        if path.len() > 1 && path.len() <= self.max_prefix_len && bytes[path.len() - 1] != b'/' {
             if let Some(slot) = self.routes.get(path) {
                 if let Some(ep) = pick(slot) {
                     return Some((path.len(), ep));
                 }
             }
         }
-        // 2. Intermediate segment boundaries from longest to shortest
-        for i in (1..path.len()).rev() {
+        // 2. Intermediate segment boundaries from longest possible (capped by `max_prefix_len`) to shortest
+        let start = path.len().min(self.max_prefix_len + 1);
+        for i in (1..start).rev() {
             if i <= min_len_exclusive {
                 return None;
             }
@@ -645,15 +653,114 @@ impl TemplateRouter {
     }
 }
 
+const STD_METHODS: [Method; 7] = [
+    Method::GET,
+    Method::POST,
+    Method::PUT,
+    Method::PATCH,
+    Method::DELETE,
+    Method::HEAD,
+    Method::OPTIONS,
+];
+
+#[inline(always)]
+fn std_method_idx(method: &Method) -> Option<usize> {
+    match *method {
+        Method::GET => Some(0),
+        Method::POST => Some(1),
+        Method::PUT => Some(2),
+        Method::PATCH => Some(3),
+        Method::DELETE => Some(4),
+        Method::HEAD => Some(5),
+        Method::OPTIONS => Some(6),
+        _ => None,
+    }
+}
+
+/// Zero-hash inline map for the 7 standard HTTP methods with a cold `HashMap` fallback for
+/// extension methods (e.g. `PROPFIND`, `MKCOL`). Eliminates SipHash per request on `MethodRouter`.
+struct MethodMap<T> {
+    std_slots: [Option<T>; 7],
+    #[allow(clippy::box_collection)]
+    other: Option<Box<HashMap<Method, T>>>,
+    len: usize,
+}
+
+impl<T> Default for MethodMap<T> {
+    fn default() -> Self {
+        Self {
+            std_slots: std::array::from_fn(|_| None),
+            other: None,
+            len: 0,
+        }
+    }
+}
+
+impl<T> MethodMap<T> {
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline(always)]
+    fn get(&self, method: &Method) -> Option<&T> {
+        if self.len == 0 {
+            return None;
+        }
+        if let Some(idx) = std_method_idx(method) {
+            return self.std_slots[idx].as_ref();
+        }
+        self.other.as_deref().and_then(|m| m.get(method))
+    }
+
+    fn get_or_insert_default(&mut self, method: Method) -> &mut T
+    where
+        T: Default,
+    {
+        if let Some(idx) = std_method_idx(&method) {
+            let slot = &mut self.std_slots[idx];
+            if slot.is_none() {
+                self.len += 1;
+                *slot = Some(T::default());
+            }
+            return slot.as_mut().unwrap();
+        }
+        let map = self.other.get_or_insert_with(|| Box::new(HashMap::new()));
+        match map.entry(method) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                self.len += 1;
+                e.insert(T::default())
+            }
+        }
+    }
+
+    fn for_each<'a>(&'a self, mut f: impl FnMut(&'a Method, &'a T)) {
+        if self.len == 0 {
+            return;
+        }
+        for (idx, slot) in self.std_slots.iter().enumerate() {
+            if let Some(v) = slot {
+                f(&STD_METHODS[idx], v);
+            }
+        }
+        if let Some(other) = self.other.as_deref() {
+            for (m, v) in other {
+                f(m, v);
+            }
+        }
+    }
+}
+
 /// Radix-tree router partitioned by HTTP method, with exact-path HashMaps, `matchit` templates,
 /// `ANY` fallback, Kubernetes segment-boundary `Prefix` routes, and Gateway API header/query predicates.
 #[derive(Default)]
 struct MethodRouter {
-    exact_by_method: HashMap<Method, HashMap<String, RouteSlot>>,
+    exact_by_method: MethodMap<HashMap<String, RouteSlot>>,
     exact_any_method: HashMap<String, RouteSlot>,
-    by_method: HashMap<Method, TemplateRouter>,
+    by_method: MethodMap<TemplateRouter>,
     any_method: Option<TemplateRouter>,
-    prefix_by_method: HashMap<Method, PrefixMap>,
+    prefix_by_method: MethodMap<PrefixMap>,
     prefix_any_method: PrefixMap,
 }
 
@@ -716,7 +823,7 @@ impl MethodRouter {
                 let method = Method::from_bytes(ep.method.as_bytes()).map_err(|e| {
                     ConfigError::Compile(format!("invalid method '{}': {e}", ep.method))
                 })?;
-                let map = self.exact_by_method.entry(method).or_default();
+                let map = self.exact_by_method.get_or_insert_default(method);
                 match map.get_mut(&ep.path) {
                     Some(slot) => {
                         slot.insert(Arc::clone(ep)).map_err(|_| {
@@ -744,7 +851,7 @@ impl MethodRouter {
                 let method = Method::from_bytes(ep.method.as_bytes()).map_err(|e| {
                     ConfigError::Compile(format!("invalid method '{}': {e}", ep.method))
                 })?;
-                let map = self.prefix_by_method.entry(method).or_default();
+                let map = self.prefix_by_method.get_or_insert_default(method);
                 map.insert(ep).map_err(|e| {
                     ConfigError::Compile(format!(
                         "route conflict on {} {}: {e}",
@@ -765,7 +872,7 @@ impl MethodRouter {
             let method = Method::from_bytes(ep.method.as_bytes()).map_err(|e| {
                 ConfigError::Compile(format!("invalid method '{}': {e}", ep.method))
             })?;
-            let router = self.by_method.entry(method).or_default();
+            let router = self.by_method.get_or_insert_default(method);
             router.insert(&ep.path, ep).map_err(|e| {
                 ConfigError::Compile(format!(
                     "route conflict on {} {}: {e}",
@@ -831,23 +938,25 @@ impl MethodRouter {
         }
 
         // 2. Template path tier (`static -> param -> catchall`: exact method -> HEAD->GET -> ANY)
-        if let Some(router) = self.by_method.get(method) {
-            if let Some((ep, params)) = router.find(path, headers, query) {
-                return Some(RouteMatch {
-                    endpoint: ep,
-                    params,
-                    head_fallback_to_get: false,
-                });
-            }
-        }
-        if *method == Method::HEAD {
-            if let Some(router) = self.by_method.get(&Method::GET) {
+        if !self.by_method.is_empty() {
+            if let Some(router) = self.by_method.get(method) {
                 if let Some((ep, params)) = router.find(path, headers, query) {
                     return Some(RouteMatch {
                         endpoint: ep,
                         params,
-                        head_fallback_to_get: true,
+                        head_fallback_to_get: false,
                     });
+                }
+            }
+            if *method == Method::HEAD {
+                if let Some(router) = self.by_method.get(&Method::GET) {
+                    if let Some((ep, params)) = router.find(path, headers, query) {
+                        return Some(RouteMatch {
+                            endpoint: ep,
+                            params,
+                            head_fallback_to_get: true,
+                        });
+                    }
                 }
             }
         }
@@ -903,7 +1012,7 @@ impl MethodRouter {
         query: Option<&str>,
         out: &mut Vec<Method>,
     ) {
-        for (m, map) in &self.exact_by_method {
+        self.exact_by_method.for_each(|m, map| {
             if map
                 .get(path)
                 .is_some_and(|s| s.select(headers, query).is_some())
@@ -911,17 +1020,17 @@ impl MethodRouter {
             {
                 out.push(m.clone());
             }
-        }
-        for (m, r) in &self.by_method {
+        });
+        self.by_method.for_each(|m, r| {
             if r.find(path, headers, query).is_some() && !out.contains(m) {
                 out.push(m.clone());
             }
-        }
-        for (m, map) in &self.prefix_by_method {
+        });
+        self.prefix_by_method.for_each(|m, map| {
             if map.find(path, headers, query, 0).is_some() && !out.contains(m) {
                 out.push(m.clone());
             }
-        }
+        });
     }
 
     /// Match the highest-precedence endpoint for `method` + `path` (used by CORS preflight).
@@ -1015,14 +1124,14 @@ impl MethodRouter {
     fn find_any_method_entry(&self, path: &str) -> Option<&Arc<CompiledEndpoint>> {
         // 1. Exact tier (specific method sorted deterministically > ANY)
         let mut best_exact: Option<(&str, &Arc<CompiledEndpoint>)> = None;
-        for (m, map) in &self.exact_by_method {
+        self.exact_by_method.for_each(|m, map| {
             if let Some(slot) = map.get(path) {
                 let m_str = m.as_str();
                 if best_exact.is_none_or(|(prev, _)| m_str < prev) {
                     best_exact = Some((m_str, slot.unscoped_or_first()));
                 }
             }
-        }
+        });
         if let Some((_, ep)) = best_exact {
             return Some(ep);
         }
@@ -1032,14 +1141,14 @@ impl MethodRouter {
 
         // 2. Template tier (specific method sorted deterministically > ANY)
         let mut best_tpl: Option<(&str, &Arc<CompiledEndpoint>)> = None;
-        for (m, router) in &self.by_method {
+        self.by_method.for_each(|m, router| {
             if let Some(ep) = router.find_any(path) {
                 let m_str = m.as_str();
                 if best_tpl.is_none_or(|(prev, _)| m_str < prev) {
                     best_tpl = Some((m_str, ep));
                 }
             }
-        }
+        });
         if let Some((_, ep)) = best_tpl {
             return Some(ep);
         }
@@ -1049,7 +1158,7 @@ impl MethodRouter {
 
         // 3. Prefix tier (longest prefix across all methods and ANY; tie-break: specific method sorted > ANY)
         let mut best_prefix: Option<(usize, Option<&str>, &Arc<CompiledEndpoint>)> = None;
-        for (m, map) in &self.prefix_by_method {
+        self.prefix_by_method.for_each(|m, map| {
             if let Some((plen, ep)) = map.find_any(path, 0) {
                 let m_str = m.as_str();
                 let replace = match best_prefix {
@@ -1062,7 +1171,7 @@ impl MethodRouter {
                     best_prefix = Some((plen, Some(m_str), ep));
                 }
             }
-        }
+        });
         let min_len = best_prefix.map_or(0, |(l, _, _)| l);
         if let Some((plen, ep)) = self.prefix_any_method.find_any(path, min_len) {
             best_prefix = Some((plen, None, ep));
@@ -1265,6 +1374,64 @@ pub struct CompiledTraefikRoute {
     pub endpoint: Arc<CompiledEndpoint>,
 }
 
+/// Fast non-cryptographic FNV-1a hasher for static config-only host lookup tables
+/// (keys come solely from trusted operator config, so HashDoS cannot inject entries).
+#[cfg(feature = "pangolin")]
+#[derive(Default)]
+struct Fnv1aHasher(u64);
+
+#[cfg(feature = "pangolin")]
+impl std::hash::Hasher for Fnv1aHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 {
+            0xcbf2_9ce4_8422_2325
+        } else {
+            self.0
+        };
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+/// Per-protocol exact-host + fallback index over priority-sorted `traefik_routes` indices.
+#[cfg(feature = "pangolin")]
+#[derive(Default)]
+struct TraefikProtocolIndex {
+    /// Lowercase exact host -> sorted indices into `Router::traefik_routes` (highest priority first).
+    by_host: HashMap<String, Vec<usize>, std::hash::BuildHasherDefault<Fnv1aHasher>>,
+    /// Routes that can match arbitrary hosts (`HostRegexp`, negated `Host`, hostless rules),
+    /// stored in priority order (ascending index into `traefik_routes`).
+    fallback: Vec<usize>,
+}
+
+#[cfg(feature = "pangolin")]
+impl TraefikProtocolIndex {
+    fn lookup_host<'a>(&'a self, clean_host: &str) -> Option<&'a [usize]> {
+        if self.by_host.is_empty() || clean_host.is_empty() || clean_host.len() > 253 {
+            return None;
+        }
+        let has_upper = clean_host.bytes().any(|b| b.is_ascii_uppercase());
+        if !has_upper {
+            return self.by_host.get(clean_host).map(Vec::as_slice);
+        }
+        let mut stack_buf = [0u8; 253];
+        for (dst, src) in stack_buf.iter_mut().zip(clean_host.bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        let lower = std::str::from_utf8(&stack_buf[..clean_host.len()]).ok()?;
+        self.by_host.get(lower).map(Vec::as_slice)
+    }
+}
+
 /// Zero-allocation radix-tree router supporting host/subdomain routing with method + path partitioning,
 /// plus optional HTTP vs HTTPS listener protocol isolation (zero extra memory when unused).
 pub struct Router {
@@ -1273,6 +1440,10 @@ pub struct Router {
     default_backend: Option<Arc<CompiledEndpoint>>,
     #[cfg(feature = "pangolin")]
     traefik_routes: Vec<CompiledTraefikRoute>,
+    #[cfg(feature = "pangolin")]
+    traefik_http_idx: TraefikProtocolIndex,
+    #[cfg(feature = "pangolin")]
+    traefik_https_idx: TraefikProtocolIndex,
 }
 
 pub struct RouteMatch<'a> {
@@ -1300,6 +1471,10 @@ impl Router {
                 default_backend,
                 #[cfg(feature = "pangolin")]
                 traefik_routes: Vec::new(),
+                #[cfg(feature = "pangolin")]
+                traefik_http_idx: TraefikProtocolIndex::default(),
+                #[cfg(feature = "pangolin")]
+                traefik_https_idx: TraefikProtocolIndex::default(),
             });
         }
 
@@ -1319,6 +1494,10 @@ impl Router {
             default_backend,
             #[cfg(feature = "pangolin")]
             traefik_routes: Vec::new(),
+            #[cfg(feature = "pangolin")]
+            traefik_http_idx: TraefikProtocolIndex::default(),
+            #[cfg(feature = "pangolin")]
+            traefik_https_idx: TraefikProtocolIndex::default(),
         })
     }
 
@@ -1330,11 +1509,35 @@ impl Router {
                 .cmp(&a.priority)
                 .then_with(|| a.name.cmp(&b.name))
         });
+        let mut traefik_http_idx = TraefikProtocolIndex::default();
+        let mut traefik_https_idx = TraefikProtocolIndex::default();
+        for (idx, r) in routes.iter().enumerate() {
+            let exact_hosts = r.rule.required_exact_hosts();
+            let add_to = |index: &mut TraefikProtocolIndex| {
+                if let Some(ref hosts) = exact_hosts {
+                    for h in hosts {
+                        index.by_host.entry(h.clone()).or_default().push(idx);
+                    }
+                } else {
+                    index.fallback.push(idx);
+                }
+            };
+            match r.listener_protocol {
+                Some(ListenerProtocol::Http) => add_to(&mut traefik_http_idx),
+                Some(ListenerProtocol::Https) => add_to(&mut traefik_https_idx),
+                None => {
+                    add_to(&mut traefik_http_idx);
+                    add_to(&mut traefik_https_idx);
+                }
+            }
+        }
         Self {
             http: RouterTable::build(std::iter::empty()).expect("empty RouterTable must build"),
             https: None,
             default_backend: None,
             traefik_routes: routes,
+            traefik_http_idx,
+            traefik_https_idx,
         }
     }
 
@@ -1347,6 +1550,9 @@ impl Router {
 
     /// Match an incoming request against Traefik v3 dynamic rules (honoring priority, listener
     /// protocol, Host/HostRegexp, Path/PathPrefix/PathRegexp, ClientIP, Headers, Method, Query).
+    ///
+    /// Uses O(1) exact-host indexing merged in priority order with fallback rules, and decodes
+    /// `%2F` / strips `:port` / canonicalizes `client_ip` once per request.
     #[cfg(feature = "pangolin")]
     #[allow(clippy::too_many_arguments)]
     pub fn find_traefik_route<'a>(
@@ -1359,14 +1565,73 @@ impl Router {
         query: Option<&str>,
         client_ip: std::net::IpAddr,
     ) -> Option<RouteMatch<'a>> {
-        for r in &self.traefik_routes {
-            match r.listener_protocol {
-                Some(ListenerProtocol::Https) if !is_tls => continue,
-                Some(ListenerProtocol::Http) if is_tls => continue,
-                _ => {}
+        let index = if is_tls {
+            &self.traefik_https_idx
+        } else {
+            &self.traefik_http_idx
+        };
+        let clean_host = host.map(crate::pangolin::rule::strip_host_port);
+        let host_bucket: &[usize] = clean_host.and_then(|h| index.lookup_host(h)).unwrap_or(&[]);
+        let fallback: &[usize] = &index.fallback;
+        if host_bucket.is_empty() && fallback.is_empty() {
+            return None;
+        }
+        let effective_path = crate::pangolin::rule::decode_encoded_slashes(path);
+        let eff_path_ref = effective_path.as_ref();
+        let canon_ip = client_ip.to_canonical();
+
+        // Fast path: when there are no hostless/HostRegexp fallback rules (common case), iterate
+        // the exact-host bucket directly without merge logic.
+        if fallback.is_empty() {
+            for &route_idx in host_bucket {
+                let r = &self.traefik_routes[route_idx];
+                if r.rule.matches_prepared(
+                    clean_host,
+                    method,
+                    eff_path_ref,
+                    headers,
+                    query,
+                    canon_ip,
+                ) {
+                    return Some(RouteMatch {
+                        endpoint: &r.endpoint,
+                        params: SmallVec::new(),
+                        head_fallback_to_get: false,
+                    });
+                }
             }
+            return None;
+        }
+
+        // Both slices hold strictly ascending indices into priority-sorted `self.traefik_routes`,
+        // so merge-iterating by smallest index visits candidates in exact priority order.
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < host_bucket.len() || j < fallback.len() {
+            let route_idx = if i < host_bucket.len() && j < fallback.len() {
+                let a = host_bucket[i];
+                let b = fallback[j];
+                if a <= b {
+                    i += 1;
+                    if a == b {
+                        j += 1;
+                    }
+                    a
+                } else {
+                    j += 1;
+                    b
+                }
+            } else if i < host_bucket.len() {
+                let a = host_bucket[i];
+                i += 1;
+                a
+            } else {
+                let b = fallback[j];
+                j += 1;
+                b
+            };
+            let r = &self.traefik_routes[route_idx];
             if r.rule
-                .matches(host, method, path, headers, query, client_ip)
+                .matches_prepared(clean_host, method, eff_path_ref, headers, query, canon_ip)
             {
                 return Some(RouteMatch {
                     endpoint: &r.endpoint,

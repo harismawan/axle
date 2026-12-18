@@ -10,6 +10,14 @@ use std::sync::Arc;
 
 const APR1_ALPHABET: &[u8; 64] =
     b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+/// Maximum password byte length accepted for Basic Auth verification (prevents CPU DoS in
+/// `$apr1$`'s 1,000 MD5 rounds over `2 * password.len()` bytes).
+const MAX_BASIC_AUTH_PASSWORD_BYTES: usize = 4096;
+/// Bounds concurrent expensive Basic Auth (`bcrypt`/`$apr1$`) verifications on Tokio's blocking
+/// pool so password-guessing floods cannot starve DNS, file I/O, or compression gateway-wide.
+const MAX_CONCURRENT_BASIC_AUTH_HASHES: usize = 64;
+static BASIC_AUTH_HASH_SEMAPHORE: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MAX_CONCURRENT_BASIC_AUTH_HASHES);
 
 #[derive(Clone)]
 enum PasswordHash {
@@ -197,9 +205,20 @@ struct UserEntry {
     hash: PasswordHash,
 }
 
+/// Result of a Basic Auth check distinguishing invalid credentials from hash-pool saturation.
+#[derive(Debug)]
+pub enum BasicAuthResult {
+    Authenticated(BasicAuthSuccess),
+    Unauthorized,
+    Overloaded,
+}
+
 #[derive(Clone)]
 pub struct CompiledBasicAuth {
     users: Arc<Vec<UserEntry>>,
+    /// Representative hash matching the heaviest hash cost configured in `users`, executed on
+    /// unknown usernames so response latency cannot be used to enumerate valid accounts.
+    dummy_hash: Option<Arc<PasswordHash>>,
     www_authenticate: HeaderValue,
     remove_header: bool,
     header_field: Option<HeaderName>,
@@ -215,6 +234,7 @@ impl std::fmt::Debug for CompiledBasicAuth {
     }
 }
 
+#[derive(Debug)]
 pub struct BasicAuthSuccess {
     pub username: String,
     pub remove_authorization: bool,
@@ -268,8 +288,20 @@ impl CompiledBasicAuth {
             None => None,
         };
 
+        let dummy_hash = users
+            .iter()
+            .max_by_key(|u| match &u.hash {
+                PasswordHash::Bcrypt(b) if b.cost >= 7 => (3u8, b.cost),
+                PasswordHash::Apr1 { .. } => (2u8, 0),
+                PasswordHash::Bcrypt(b) => (1u8, b.cost),
+                PasswordHash::Sha256(_) => (0u8, 2),
+                PasswordHash::Sha1(_) => (0u8, 1),
+            })
+            .map(|u| Arc::new(u.hash.clone()));
+
         Ok(Self {
             users: Arc::new(users),
+            dummy_hash,
             www_authenticate,
             remove_header: cfg.remove_header.unwrap_or(false),
             header_field,
@@ -286,16 +318,18 @@ impl CompiledBasicAuth {
         &self.www_authenticate
     }
 
-    /// Authenticate request headers asynchronously, offloading expensive bcrypt hashes to
+    /// Authenticate request headers asynchronously, offloading expensive bcrypt/`$apr1$` hashes to
     /// Tokio's blocking pool so reactor worker threads are never stalled.
-    pub async fn authenticate(&self, headers: &HeaderMap) -> Option<BasicAuthSuccess> {
+    pub async fn authenticate(&self, headers: &HeaderMap) -> BasicAuthResult {
         // Fail closed on duplicate Authorization headers.
         let mut auth_iter = headers.get_all(AUTHORIZATION).iter();
-        let raw_hdr = auth_iter.next()?.to_str().ok()?;
+        let Some(raw_hdr) = auth_iter.next().and_then(|v| v.to_str().ok()) else {
+            return BasicAuthResult::Unauthorized;
+        };
         if auth_iter.next().is_some() {
-            return None;
+            return BasicAuthResult::Unauthorized;
         }
-        let encoded = raw_hdr
+        let Some(encoded) = raw_hdr
             .trim()
             .strip_prefix("Basic ")
             .or_else(|| {
@@ -305,39 +339,86 @@ impl CompiledBasicAuth {
                 } else {
                     None
                 }
-            })?
-            .trim();
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(encoded)
-            .ok()?;
-        let sep = decoded.iter().position(|&b| b == b':')?;
+            })
+            .map(str::trim)
+        else {
+            return BasicAuthResult::Unauthorized;
+        };
+        let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(encoded) else {
+            return BasicAuthResult::Unauthorized;
+        };
+        let Some(sep) = decoded.iter().position(|&b| b == b':') else {
+            return BasicAuthResult::Unauthorized;
+        };
         let user_bytes = &decoded[..sep];
         let pass_bytes = &decoded[sep + 1..];
+        if pass_bytes.len() > MAX_BASIC_AUTH_PASSWORD_BYTES {
+            return BasicAuthResult::Unauthorized;
+        }
 
-        // Find matching user entry using constant-time username comparison.
-        let matched_idx = self
-            .users
-            .iter()
-            .position(|u| constant_time_eq(u.username.as_bytes(), user_bytes))?;
+        // Scan all user entries without early exit so list position never leaks via timing.
+        let mut matched_idx: Option<usize> = None;
+        for (i, u) in self.users.iter().enumerate() {
+            if constant_time_eq(u.username.as_bytes(), user_bytes) && matched_idx.is_none() {
+                matched_idx = Some(i);
+            }
+        }
 
-        let verified = if self.users[matched_idx].hash.is_expensive() {
+        let Some(idx) = matched_idx else {
+            // Run a matching-cost dummy hash on unknown usernames to prevent account enumeration.
+            // Return Overloaded on semaphore saturation (same as known usernames) so overload
+            // never leaks username existence or turns into false 401s.
+            if let Some(dummy) = &self.dummy_hash {
+                if dummy.is_expensive() {
+                    let Ok(permit) = BASIC_AUTH_HASH_SEMAPHORE.try_acquire() else {
+                        tracing::warn!(
+                            "basicAuth expensive hash concurrency cap reached; shedding load with 503"
+                        );
+                        return BasicAuthResult::Overloaded;
+                    };
+                    let d = Arc::clone(dummy);
+                    let pw = pass_bytes.to_vec();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        d.verify(&pw)
+                    })
+                    .await;
+                } else {
+                    let _ = dummy.verify(pass_bytes);
+                }
+            }
+            return BasicAuthResult::Unauthorized;
+        };
+
+        let verified = if self.users[idx].hash.is_expensive() {
+            let Ok(permit) = BASIC_AUTH_HASH_SEMAPHORE.try_acquire() else {
+                tracing::warn!(
+                    "basicAuth expensive hash concurrency cap reached; shedding load with 503"
+                );
+                return BasicAuthResult::Overloaded;
+            };
             let users = Arc::clone(&self.users);
             let pw = pass_bytes.to_vec();
-            tokio::task::spawn_blocking(move || users[matched_idx].hash.verify(&pw))
-                .await
-                .unwrap_or(false)
+            tokio::task::spawn_blocking(move || {
+                // Keep permit inside the blocking task so client disconnect / future cancellation
+                // cannot release the permit while CPU hashing is still running.
+                let _permit = permit;
+                users[idx].hash.verify(&pw)
+            })
+            .await
+            .unwrap_or(false)
         } else {
-            self.users[matched_idx].hash.verify(pass_bytes)
+            self.users[idx].hash.verify(pass_bytes)
         };
 
         if verified {
-            Some(BasicAuthSuccess {
-                username: self.users[matched_idx].username.clone(),
+            BasicAuthResult::Authenticated(BasicAuthSuccess {
+                username: self.users[idx].username.clone(),
                 remove_authorization: self.remove_header,
                 header_field: self.header_field.clone(),
             })
         } else {
-            None
+            BasicAuthResult::Unauthorized
         }
     }
 }
@@ -383,47 +464,31 @@ mod tests {
             h
         };
 
-        assert_eq!(
-            mw.authenticate(&make_hdr("alice:s3cr3t"))
-                .await
-                .unwrap()
-                .username,
-            "alice"
-        );
-        assert!(mw.authenticate(&make_hdr("alice:wrong")).await.is_none());
-        assert_eq!(
-            mw.authenticate(&make_hdr("bob:sha256pass"))
-                .await
-                .unwrap()
-                .username,
-            "bob"
-        );
-        assert_eq!(
-            mw.authenticate(&make_hdr("carol:secret123"))
-                .await
-                .unwrap()
-                .username,
-            "carol"
-        );
-        assert!(mw
-            .authenticate(&make_hdr("carol:secret124"))
-            .await
-            .is_none());
-        assert_eq!(
-            mw.authenticate(&make_hdr("dave:abc"))
-                .await
-                .unwrap()
-                .username,
-            "dave"
-        );
-        assert_eq!(
+        let expect_ok = |res: BasicAuthResult, expected: &str| match res {
+            BasicAuthResult::Authenticated(ok) => assert_eq!(ok.username, expected),
+            other => panic!("expected Authenticated({expected}), got {other:?}"),
+        };
+        expect_ok(mw.authenticate(&make_hdr("alice:s3cr3t")).await, "alice");
+        assert!(matches!(
+            mw.authenticate(&make_hdr("alice:wrong")).await,
+            BasicAuthResult::Unauthorized
+        ));
+        expect_ok(mw.authenticate(&make_hdr("bob:sha256pass")).await, "bob");
+        expect_ok(mw.authenticate(&make_hdr("carol:secret123")).await, "carol");
+        assert!(matches!(
+            mw.authenticate(&make_hdr("carol:secret124")).await,
+            BasicAuthResult::Unauthorized
+        ));
+        expect_ok(mw.authenticate(&make_hdr("dave:abc")).await, "dave");
+        expect_ok(
             mw.authenticate(&make_hdr("eve:abcdefghijklmnopqrstuvwxyz"))
-                .await
-                .unwrap()
-                .username,
-            "eve"
+                .await,
+            "eve",
         );
-        assert!(mw.authenticate(&make_hdr("dave:abcd")).await.is_none());
+        assert!(matches!(
+            mw.authenticate(&make_hdr("dave:abcd")).await,
+            BasicAuthResult::Unauthorized
+        ));
     }
 
     #[test]

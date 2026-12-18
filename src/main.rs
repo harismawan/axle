@@ -87,7 +87,8 @@ Options:
   --acme-export-traefik-json <PATH>     Atomically write active ACME certs to Traefik acme.json (mode 0600)
   --static-cert <PATH>                  Optional static/wildcard TLS certificate PEM file
   --static-key <PATH>                   Optional static/wildcard TLS private key PEM file
-  --verify-upstream-tls                 Verify upstream HTTPS certificates (default skips self-signed like Traefik)
+  --insecure-skip-verify                Skip upstream HTTPS certificate verification (NOT recommended in production)
+  --verify-upstream-tls                 Verify upstream HTTPS certificates (default)
   --trust-ips <CIDR,...>                Extra trusted proxy CIDRs for Badger real-IP extraction
   --disable-default-cf-ips              Disable Badger's built-in Cloudflare IP trust list
   --disable-raw-resources               Disable dynamic L4 raw TCP/UDP proxy listeners
@@ -832,7 +833,7 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
     let mut acme_export_traefik_json = None;
     let mut static_cert = None;
     let mut static_key = None;
-    let mut insecure_skip_verify = true;
+    let mut insecure_skip_verify = false;
     let mut trust_ips = Vec::new();
     let mut disable_default_cf_ips = false;
     let mut allow_raw_resources = true;
@@ -875,6 +876,10 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
         }
         if arg == "--verify-upstream-tls" {
             insecure_skip_verify = false;
+            continue;
+        }
+        if arg == "--insecure-skip-verify" {
+            insecure_skip_verify = true;
             continue;
         }
         if arg == "--disable-default-cf-ips" {
@@ -1733,15 +1738,9 @@ async fn main() -> ExitCode {
                     }
                 };
 
-            let state = match GatewayState::from_config(&cfg) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("ERROR: {e}");
-                    let _ = tokio::task::spawn_blocking(move || telemetry_guard.shutdown()).await;
-                    return ExitCode::FAILURE;
-                }
-            };
-
+            // Build `TlsAcceptor` BEFORE `GatewayState` so the exact mTLS CA/CRL policy hash
+            // parsed by the acceptor is passed directly into `GatewayState` (eliminates startup
+            // duplicate-read TOCTOU races that could permanently return 421 until SIGHUP).
             let tls_acceptor = match &cfg.server.tls {
                 Some(tls_cfg) => match build_tls_acceptor(tls_cfg) {
                     Ok(a) => Some(a),
@@ -1753,6 +1752,21 @@ async fn main() -> ExitCode {
                     }
                 },
                 None => None,
+            };
+            let startup_mtls_hash = tls_acceptor
+                .as_ref()
+                .map(|a| axle::tls::listener_mtls_policy_hash_for_config(a.config()));
+
+            let state = match GatewayState::from_config_with_listener_policy_hash(
+                &cfg,
+                startup_mtls_hash,
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("ERROR: {e}");
+                    let _ = tokio::task::spawn_blocking(move || telemetry_guard.shutdown()).await;
+                    return ExitCode::FAILURE;
+                }
             };
 
             let holder = Arc::new(ArcSwap::from_pointee(state));
@@ -1971,7 +1985,7 @@ async fn main() -> ExitCode {
 
             if ctrl_cfg.insecure_skip_verify {
                 tracing::warn!(
-                    "Pangolin upstream HTTPS certificate verification is DISABLED (insecure_skip_verify=true); pass --verify-upstream-tls in production"
+                    "Pangolin upstream HTTPS certificate verification is DISABLED (--insecure-skip-verify); disable this flag in production"
                 );
             }
             info!(

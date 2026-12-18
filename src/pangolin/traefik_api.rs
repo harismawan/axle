@@ -380,6 +380,30 @@ impl TraefikApiSnapshot {
         l4_state: &L4DesiredState,
         router_errors: &HashMap<String, Vec<String>>,
     ) -> Self {
+        let empty = HashMap::new();
+        Self::build_with_errors(
+            file_cfg,
+            http_cfg,
+            opts,
+            l4_state,
+            router_errors,
+            &empty,
+            &empty,
+            &empty,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_errors(
+        file_cfg: &TraefikDynamicConfig,
+        http_cfg: &TraefikDynamicConfig,
+        opts: &TranslatorOptions,
+        l4_state: &L4DesiredState,
+        router_errors: &HashMap<String, Vec<String>>,
+        middleware_errors: &HashMap<String, Vec<String>>,
+        tcp_router_errors: &HashMap<String, Vec<String>>,
+        udp_router_errors: &HashMap<String, Vec<String>>,
+    ) -> Self {
         let mut http_routers: BTreeMap<String, ApiHttpRouter> = BTreeMap::new();
         let mut http_services: BTreeMap<String, ApiHttpService> = BTreeMap::new();
         let mut http_middlewares: BTreeMap<String, ApiHttpMiddleware> = BTreeMap::new();
@@ -615,9 +639,10 @@ impl TraefikApiSnapshot {
                         .remove(&qname)
                         .map(|s| s.into_iter().collect())
                         .unwrap_or_default();
+                    let mw_errs = middleware_errors.get(&qname).cloned().unwrap_or_default();
                     http_middlewares.insert(
                         qname.clone(),
-                        build_api_http_middleware(qname, provider, mw, used_by),
+                        build_api_http_middleware(qname, provider, mw, used_by, mw_errs),
                     );
                 }
             }
@@ -677,6 +702,13 @@ impl TraefikApiSnapshot {
                         if let Some(port) = resolve_l4_ep_port(ep, "tcp-", &opts.tcp_entrypoints) {
                             if l4_state.tcp_ports.contains_key(&port) {
                                 active_tcp_ep_names.insert(ep.clone(), port);
+                            }
+                        }
+                    }
+                    if let Some(extra_errs) = tcp_router_errors.get(&qname) {
+                        for e in extra_errs {
+                            if !errs.contains(e) {
+                                errs.push(e.clone());
                             }
                         }
                     }
@@ -762,6 +794,13 @@ impl TraefikApiSnapshot {
                         if let Some(port) = resolve_l4_ep_port(ep, "udp-", &opts.udp_entrypoints) {
                             if l4_state.udp_ports.contains_key(&port) {
                                 active_udp_ep_names.insert(ep.clone(), port);
+                            }
+                        }
+                    }
+                    if let Some(extra_errs) = udp_router_errors.get(&qname) {
+                        for e in extra_errs {
+                            if !errs.contains(e) {
+                                errs.push(e.clone());
                             }
                         }
                     }
@@ -1154,7 +1193,7 @@ fn build_api_http_router(
         entry_points: router.entry_points.clone(),
         middlewares,
         service,
-        rule: router.rule.clone(),
+        rule: sanitize_router_rule(&router.rule),
         priority,
         tls,
         status,
@@ -1177,7 +1216,8 @@ fn build_api_http_service(
             .servers
             .iter()
             .map(|s| {
-                let safe_url = redact_url_userinfo(s.url.trim()).into_owned();
+                let safe_url =
+                    crate::pangolin::access_log::redact_url_secrets(s.url.trim()).into_owned();
                 if !safe_url.is_empty() {
                     server_status.insert(safe_url.clone(), "UP".to_string());
                 }
@@ -1243,6 +1283,7 @@ fn build_api_http_middleware(
     provider: &str,
     mw: &TraefikHttpMiddleware,
     used_by: Vec<String>,
+    error: Vec<String>,
 ) -> ApiHttpMiddleware {
     let mut cfg = serde_json::Map::new();
     let mut kind = String::new();
@@ -1282,8 +1323,8 @@ fn build_api_http_middleware(
         }
     }
     if let Some(rr) = &mw.redirect_regex {
-        let safe_repl = if rr.replacement.contains("://") {
-            redact_url_userinfo(&rr.replacement).into_owned()
+        let safe_repl = if rr.replacement.contains("://") || rr.replacement.contains('?') {
+            crate::pangolin::access_log::redact_url_secrets(&rr.replacement).into_owned()
         } else {
             rr.replacement.clone()
         };
@@ -1550,14 +1591,19 @@ fn build_api_http_middleware(
         kind = "unknown".to_string();
     }
 
+    let status = if error.is_empty() {
+        "enabled".to_string()
+    } else {
+        "disabled".to_string()
+    };
     ApiHttpMiddleware {
         config: cfg,
-        status: "enabled".to_string(),
+        status,
         used_by,
         name: qname,
         provider: provider.to_string(),
         kind,
-        error: Vec::new(),
+        error,
     }
 }
 
@@ -1572,7 +1618,7 @@ fn build_api_tcp_router(
     ApiTcpRouter {
         entry_points: router.entry_points.clone(),
         service,
-        rule: router.rule.clone(),
+        rule: sanitize_router_rule(&router.rule),
         status,
         using: router.entry_points.clone(),
         name: qname,
@@ -1670,7 +1716,9 @@ fn sanitize_badger(badger: &BadgerConfig) -> serde_json::Value {
     if !badger.api_base_url.is_empty() {
         map.insert(
             "apiBaseUrl".to_string(),
-            serde_json::Value::String(redact_url_userinfo(&badger.api_base_url).into_owned()),
+            serde_json::Value::String(
+                crate::pangolin::access_log::redact_url_secrets(&badger.api_base_url).into_owned(),
+            ),
         );
     }
     if !badger.user_session_cookie_name.is_empty() {
@@ -1748,7 +1796,10 @@ fn sanitize_crowdsec(cs: &CrowdSecConfig) -> serde_json::Value {
     if !cs.crowdsec_lapi_host.is_empty() {
         map.insert(
             "crowdsecLapiHost".to_string(),
-            serde_json::Value::String(redact_url_userinfo(&cs.crowdsec_lapi_host).into_owned()),
+            serde_json::Value::String(
+                crate::pangolin::access_log::redact_url_secrets(&cs.crowdsec_lapi_host)
+                    .into_owned(),
+            ),
         );
     }
     if !cs.crowdsec_lapi_key.is_empty() {
@@ -1771,7 +1822,10 @@ fn sanitize_crowdsec(cs: &CrowdSecConfig) -> serde_json::Value {
     if !cs.crowdsec_appsec_host.is_empty() {
         map.insert(
             "crowdsecAppsecHost".to_string(),
-            serde_json::Value::String(redact_url_userinfo(&cs.crowdsec_appsec_host).into_owned()),
+            serde_json::Value::String(
+                crate::pangolin::access_log::redact_url_secrets(&cs.crowdsec_appsec_host)
+                    .into_owned(),
+            ),
         );
     }
     map.insert(
@@ -1875,7 +1929,10 @@ fn sanitize_crowdsec(cs: &CrowdSecConfig) -> serde_json::Value {
     if !cs.captcha_verify_url.is_empty() {
         map.insert(
             "captchaVerifyUrl".to_string(),
-            serde_json::Value::String(redact_url_userinfo(&cs.captcha_verify_url).into_owned()),
+            serde_json::Value::String(
+                crate::pangolin::access_log::redact_url_secrets(&cs.captcha_verify_url)
+                    .into_owned(),
+            ),
         );
     }
     let mut extra_keys: Vec<&String> = cs.extra.keys().collect();
@@ -2007,10 +2064,214 @@ fn sanitize_string_value(val: &str, force_redact: bool) -> String {
     if force_redact || looks_like_secret_value(val) {
         return REDACTED.to_string();
     }
-    if val.contains("://") && val.contains('@') {
-        return redact_url_userinfo(val).into_owned();
+    if val.contains("://") && (val.contains('@') || val.contains('?')) {
+        return crate::pangolin::access_log::redact_url_secrets(val).into_owned();
     }
     val.to_string()
+}
+
+/// Find the first top-level `,` outside backtick/quoted literals.
+fn split_first_unquoted_comma(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) => {
+                if q != b'`' && b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => match b {
+                b'`' | b'"' | b'\'' => quote = Some(b),
+                b',' => return Some((&s[..i], &s[i + 1..])),
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Redact credential literals inside Traefik `Headers(...)` / `HeadersRegexp(...)` / `Query(...)` /
+/// `QueryRegexp(...)` router rules so `/api/http/routers` and `/api/rawdata` never leak static
+/// API keys, bearer tokens, or query secrets.
+///
+/// Uses a single quote-aware scanner so matcher-like substrings inside earlier literals, whitespace
+/// between the matcher name and `(`, and commas inside quoted 1-arg `Query(...)` values are all
+/// handled accurately.
+fn sanitize_router_rule(rule: &str) -> String {
+    if !rule.contains("Headers") && !rule.contains("Query") {
+        return rule.to_string();
+    }
+    let bytes = rule.as_bytes();
+    let mut out = String::with_capacity(rule.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Copy closed outer string literals verbatim without scanning their contents for matcher
+        // names; if a malformed/disabled rule leaves an outer quote unclosed, fail closed so any
+        // trailing `Headers(...)`/`Query(...)` credentials are never leaked.
+        if b == b'`' || b == b'"' || b == b'\'' {
+            let start = i;
+            let q = b;
+            let mut closed = false;
+            i += 1;
+            while i < bytes.len() {
+                if q != b'`' && bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                out.push(q as char);
+                out.push_str(REDACTED);
+                break;
+            }
+            out.push_str(&rule[start..i]);
+            continue;
+        }
+        // Scan whole-word identifiers to recognize Headers/HeadersRegexp/Query/QueryRegexp.
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let ident_start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &rule[ident_start..i];
+            let is_headers = ident == "Headers" || ident == "HeadersRegexp";
+            let is_query = ident == "Query" || ident == "QueryRegexp";
+            if is_headers || is_query {
+                let ws_start = i;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i < bytes.len() && bytes[i] == b'(' {
+                    let open_idx = i;
+                    let inner_start = open_idx + 1;
+                    let mut j = inner_start;
+                    let mut quote: Option<u8> = None;
+                    let mut close_idx: Option<usize> = None;
+                    while j < bytes.len() {
+                        let c = bytes[j];
+                        match quote {
+                            Some(q) => {
+                                if q != b'`' && c == b'\\' && j + 1 < bytes.len() {
+                                    j += 2;
+                                    continue;
+                                }
+                                if c == q {
+                                    quote = None;
+                                }
+                            }
+                            None => match c {
+                                b'`' | b'"' | b'\'' => quote = Some(c),
+                                b')' => {
+                                    close_idx = Some(j);
+                                    break;
+                                }
+                                _ => {}
+                            },
+                        }
+                        j += 1;
+                    }
+                    if let Some(c_idx) = close_idx {
+                        let args = &rule[inner_start..c_idx];
+                        out.push_str(&rule[ident_start..=open_idx]);
+                        if is_headers {
+                            if let Some((k_raw, v_raw)) = split_first_unquoted_comma(args) {
+                                let k_clean = k_raw
+                                    .trim()
+                                    .trim_matches(|c| c == '`' || c == '"' || c == '\'');
+                                let v_clean = v_raw
+                                    .trim()
+                                    .trim_matches(|c| c == '`' || c == '"' || c == '\'');
+                                if is_sensitive_header_name(k_clean)
+                                    || looks_like_secret_value(v_clean)
+                                {
+                                    out.push_str(k_raw);
+                                    out.push_str(", `");
+                                    out.push_str(REDACTED);
+                                    out.push('`');
+                                } else {
+                                    out.push_str(args);
+                                }
+                            } else {
+                                out.push_str(args);
+                            }
+                        } else if let Some((k_raw, v_raw)) = split_first_unquoted_comma(args) {
+                            let k_clean = k_raw
+                                .trim()
+                                .trim_matches(|c| c == '`' || c == '"' || c == '\'');
+                            let v_clean = v_raw
+                                .trim()
+                                .trim_matches(|c| c == '`' || c == '"' || c == '\'');
+                            if crate::pangolin::access_log::is_sensitive_query_param(k_clean)
+                                || looks_like_secret_value(v_clean)
+                            {
+                                out.push_str(k_raw);
+                                out.push_str(", `");
+                                out.push_str(REDACTED);
+                                out.push('`');
+                            } else {
+                                out.push_str(args);
+                            }
+                        } else {
+                            let trimmed = args.trim();
+                            let unquoted =
+                                trimmed.trim_matches(|c| c == '`' || c == '"' || c == '\'');
+                            if let Some((k, v)) = unquoted.split_once('=') {
+                                if crate::pangolin::access_log::is_sensitive_query_param(k.trim())
+                                    || looks_like_secret_value(v)
+                                {
+                                    out.push('`');
+                                    out.push_str(k.trim());
+                                    out.push('=');
+                                    out.push_str(REDACTED);
+                                    out.push('`');
+                                } else {
+                                    out.push_str(args);
+                                }
+                            } else {
+                                out.push_str(args);
+                            }
+                        }
+                        out.push(')');
+                        i = c_idx + 1;
+                        continue;
+                    } else {
+                        // Malformed/unclosed `Headers(...)`/`Query(...)` rule: fail closed so
+                        // unclosed quotes or typos in disabled routers never leak credentials.
+                        out.push_str(&rule[ident_start..=open_idx]);
+                        out.push_str(REDACTED);
+                        break;
+                    }
+                }
+                // Not followed by balanced `(...)`: emit identifier + skipped whitespace verbatim.
+                out.push_str(&rule[ident_start..ws_start]);
+                i = ws_start;
+                continue;
+            }
+            out.push_str(ident);
+            continue;
+        }
+        // Copy non-ASCII UTF-8 character or single ASCII punctuation byte verbatim.
+        let ch_len = rule[i..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&rule[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
 }
 
 /// Recursively redact secrets in arbitrary JSON config maps (unrecognized middlewares/plugins).
@@ -3201,5 +3462,38 @@ mod tests {
         snap.apply_runtime_meta(&opts, &l4_state, &meta);
         assert_eq!(snap.entrypoints["tcp-5432"].address, "[::]:5432/tcp");
         assert_eq!(snap.entrypoints["udp-51820"].address, "[::]:51820/udp");
+    }
+
+    #[test]
+    fn sanitize_router_rule_handles_commas_whitespace_and_outer_literals() {
+        // 1. Comma inside 1-arg Query value
+        let r1 = sanitize_router_rule("Query(`token=foo,bar`)");
+        assert!(!r1.contains("foo,bar"), "got {r1}");
+        assert!(r1.contains(REDACTED), "got {r1}");
+
+        // 2. Whitespace between matcher name and `(`
+        let r2 = sanitize_router_rule(
+            "Headers (`Authorization`, `Bearer s3cr3t`) && Query (`api_key=k123`)",
+        );
+        assert!(!r2.contains("s3cr3t"), "got {r2}");
+        assert!(!r2.contains("k123"), "got {r2}");
+
+        // 3. Matcher-like substring inside earlier literal must not break later redaction
+        let r3 = sanitize_router_rule(
+            "Path(`/docs/Headers(`) && Headers(`Authorization`, `Bearer topsecret`)",
+        );
+        assert!(r3.contains("Path(`/docs/Headers(`)"), "got {r3}");
+        assert!(!r3.contains("topsecret"), "got {r3}");
+        assert!(r3.contains(REDACTED), "got {r3}");
+
+        // 4. Secret-shaped value under custom header name & malformed unclosed rule fail closed
+        let r4 = sanitize_router_rule("Headers(`X-Custom`, `Bearer eyJhbGciOiJIUzI1NiJ9.a.b`)");
+        assert!(!r4.contains("eyJhbGci"), "got {r4}");
+        let r5 = sanitize_router_rule("Headers(`Authorization`, `Bearer leaked_unclosed");
+        assert!(!r5.contains("leaked_unclosed"), "got {r5}");
+        assert!(r5.contains(REDACTED), "got {r5}");
+        let r6 = sanitize_router_rule("Host(\"broken) && Headers(`Authorization`, `Bearer leak2`)");
+        assert!(!r6.contains("leak2"), "got {r6}");
+        assert!(r6.contains(REDACTED), "got {r6}");
     }
 }

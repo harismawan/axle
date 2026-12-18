@@ -2770,11 +2770,28 @@ where
 }
 
 impl GatewayConfig {
+    /// Maximum configuration file size read from disk (32 MiB; prevents OOM or FIFO hangs).
+    pub const MAX_CONFIG_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, ConfigError> {
-        let path_str = path.as_ref().display().to_string();
-        let raw = std::fs::read_to_string(&path).map_err(|source| ConfigError::Io {
-            path: path_str,
+        let p = path.as_ref();
+        let path_str = p.display().to_string();
+        let bytes = crate::util::read_bounded_regular_file(
+            p,
+            "config file",
+            Self::MAX_CONFIG_FILE_BYTES,
+            true,
+        )
+        .map_err(|source| ConfigError::Io {
+            path: path_str.clone(),
             source,
+        })?;
+        let raw = String::from_utf8(bytes).map_err(|e| ConfigError::Io {
+            path: path_str,
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("config file is not valid UTF-8: {e}"),
+            ),
         })?;
         Self::from_yaml_str(&raw)
     }

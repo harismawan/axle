@@ -30,16 +30,18 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Format check
         run: cargo fmt --all -- --check
-      - name: Clippy (default & standalone opt-out)
+      - name: Clippy (default, single-feature & standalone opt-out)
         run: |
-          cargo clippy --all-targets -- -D warnings
-          cargo clippy --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --no-default-features --features k8s --all-targets -- -D warnings
+          cargo clippy --locked --no-default-features --features pangolin --all-targets -- -D warnings
+          cargo clippy --locked --no-default-features --all-targets -- -D warnings
       - name: Unit and integration tests
         env:
           AXLE_TEST_REDIS_URL: redis://127.0.0.1:6379
         run: |
-          cargo test
-          cargo test --no-default-features --lib --bin axle
+          cargo test --locked
+          cargo test --locked --no-default-features --lib --bin axle
       - name: Release build (full & standalone opt-out, ci-release profile)
         run: |
           cargo build --profile ci-release --bin axle --locked

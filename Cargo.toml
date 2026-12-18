@@ -2,6 +2,7 @@
 name = "axle"
 version = "0.1.6"
 edition = "2021"
+rust-version = "1.100"
 license = "MIT"
 publish = false
 description = "High-performance stateless reverse proxy, API gateway, static/SPA & L4 TCP/UDP proxy, embedded Kubernetes Ingress & Gateway API controller, and Pangolin DMZ proxy"

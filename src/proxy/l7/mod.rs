@@ -74,14 +74,42 @@ fn poll_tracked_stream(
     }
 }
 
+/// Out-of-line boxed streaming body prepending up to two already-read prefix chunks (buffered
+/// prefix + spilling frame, avoiding a ~2x `BytesMut` reallocation on spill) before streaming the
+/// remaining hyper `Incoming`.
+pub struct PrefixedIncomingStream {
+    pub prefix: [Option<Bytes>; 2],
+    pub incoming: Incoming,
+    pub _host_in_flight: Option<HostInFlightGuard>,
+}
+
+#[cold]
+#[inline(never)]
+fn poll_prefixed_stream(
+    s: &mut PrefixedIncomingStream,
+    cx: &mut Context<'_>,
+) -> Poll<Option<Result<Frame<Bytes>, ProxyBodyError>>> {
+    if let Some(prefix) = s.prefix[0].take().or_else(|| s.prefix[1].take()) {
+        return Poll::Ready(Some(Ok(Frame::data(prefix))));
+    }
+    match Pin::new(&mut s.incoming).poll_frame(cx) {
+        Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
+        Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(ProxyBodyError::Hyper(e)))),
+        Poll::Ready(None) => Poll::Ready(None),
+        Poll::Pending => Poll::Pending,
+    }
+}
+
 /// Zero-allocation response body (avoids `BoxBody` heap allocation & vtable dispatch).
-/// `StreamTracked` and `FastStream` box their inner state so `size_of::<ProxyBody>()` remains
-/// identical to the 2-variant baseline.
+/// `StreamTracked`, `PrefixedStream`, and `FastStream` box their inner state so `size_of::<ProxyBody>()`
+/// remains identical to the 2-variant baseline.
 pub enum ProxyBody {
     Full(Full<Bytes>),
     Stream(Incoming),
     /// Streaming upstream body holding an RAII `HostInFlightGuard` for `least_connections` LB.
     StreamTracked(Box<(Incoming, HostInFlightGuard)>),
+    /// Streaming upstream body prefixed by an initial sniffed/spilled chunk.
+    PrefixedStream(Box<PrefixedIncomingStream>),
     /// Direct thread-local HTTP/1.1 streaming body (recycles socket to pool on EOF).
     FastStream(Box<FastHttp1Stream>),
     /// Chunked 64 KiB file stream for large static assets (`> 4 MiB`).
@@ -111,6 +139,7 @@ impl Body for ProxyBody {
                 Poll::Pending => Poll::Pending,
             },
             Self::StreamTracked(tracked) => poll_tracked_stream(tracked, cx),
+            Self::PrefixedStream(stream) => poll_prefixed_stream(stream, cx),
             Self::FastStream(stream) => Pin::new(&mut **stream).poll_frame(cx),
             Self::FileStream(stream) => Pin::new(&mut **stream).poll_frame(cx),
         }
@@ -122,6 +151,11 @@ impl Body for ProxyBody {
             Self::Full(full) => full.is_end_stream(),
             Self::Stream(incoming) => incoming.is_end_stream(),
             Self::StreamTracked(tracked) => tracked.0.is_end_stream(),
+            Self::PrefixedStream(stream) => {
+                stream.prefix[0].is_none()
+                    && stream.prefix[1].is_none()
+                    && stream.incoming.is_end_stream()
+            }
             Self::FastStream(stream) => stream.is_end_stream(),
             Self::FileStream(stream) => stream.is_end_stream(),
         }
@@ -133,6 +167,7 @@ impl Body for ProxyBody {
             Self::Full(full) => full.size_hint(),
             Self::Stream(incoming) => incoming.size_hint(),
             Self::StreamTracked(tracked) => tracked.0.size_hint(),
+            Self::PrefixedStream(_) => hyper::body::SizeHint::default(),
             Self::FastStream(stream) => stream.size_hint(),
             Self::FileStream(stream) => stream.size_hint(),
         }
@@ -355,6 +390,16 @@ impl GatewayState {
         Self::from_config_with_metrics(cfg, metrics)
     }
 
+    /// Build a fresh `GatewayState` using the exact standalone listener mTLS policy hash recorded
+    /// by a pre-built `TlsAcceptor` (eliminates startup CA/CRL read TOCTOU races).
+    pub fn from_config_with_listener_policy_hash(
+        cfg: &GatewayConfig,
+        listener_mtls_policy_hash: Option<u64>,
+    ) -> Result<Self, ConfigError> {
+        let metrics = Arc::new(Metrics::with_latency_buckets(&cfg.metrics.latency_buckets));
+        Self::build_state(cfg, metrics, None, true, listener_mtls_policy_hash)
+    }
+
     /// Compile and validate `GatewayState` without spawning background probe/discovery tasks
     /// (used by `axle check` dry-run validation).
     pub fn from_config_for_check(cfg: &GatewayConfig) -> Result<Self, ConfigError> {
@@ -452,6 +497,8 @@ impl GatewayState {
             }
             compiled.server.preserve_restart_required(&p.config.server);
             compiled.alt_svc_header = p.config.alt_svc_header.clone();
+        } else if let Some(hash) = reloaded_tls_mtls_hash {
+            compiled.listener_mtls_policy_hash = hash;
         }
         if cluster_reset {
             resets.push("cluster".to_string());
@@ -1636,8 +1683,7 @@ async fn handle_request_parts(
         if let Some(ph_holder) = &state.per_host_tls {
             if let Some(ph) = ph_holder.load().as_ref() {
                 if ph.has_mtls_hosts()
-                    && (!ph.configs_match(negotiated_sni, validated_host)
-                        || ph.policy_hash_for_host(validated_host) != handshake_mtls_policy)
+                    && !ph.verify_host_policy(negotiated_sni, validated_host, handshake_mtls_policy)
                 {
                     state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
                     let mut resp = error_json(
@@ -3476,23 +3522,67 @@ async fn dispatch_request<'a>(
             );
         }
 
-        // Always strip client-supplied TLS client cert forwarding headers before auth/Badger executes
-        // so clients cannot spoof X-Forwarded-Tls-Client-Cert(-Info) to auth middlewares or upstreams.
+        // Always strip client-supplied gateway identity headers before auth/Badger executes
+        // so clients cannot spoof TLS client cert or claim headers to auth middlewares or upstreams.
         const XF_TLS_CERT: HeaderName = HeaderName::from_static("x-forwarded-tls-client-cert");
         const XF_TLS_CERT_INFO: HeaderName =
             HeaderName::from_static("x-forwarded-tls-client-cert-info");
+        const X_CLIENT_CERT_SUBJECT: HeaderName = HeaderName::from_static("x-client-cert-subject");
+        const X_CLIENT_CERT_SAN: HeaderName = HeaderName::from_static("x-client-cert-san");
+        const X_AXLE_ERROR_PAGE: HeaderName = HeaderName::from_static("x-axle-error-page");
 
-        let has_client_tls_hdr = parts.headers.contains_key(&XF_TLS_CERT)
-            || parts.headers.contains_key(&XF_TLS_CERT_INFO);
+        let claim_hdrs = endpoint.claim_header_names();
+        // Fast single-pass scan over incoming header names (typically 2-6 entries) avoids 6
+        // separate HeaderMap hash lookups per Pangolin request. Every built-in gateway identity
+        // header starts with "x-" and is at least 17 bytes long, so normal headers reject in 2
+        // byte comparisons without hashing.
+        let has_spoofable_identity_hdr = if parts.headers.len() <= 32 {
+            parts.headers.keys().any(|k| {
+                let b = k.as_str().as_bytes();
+                (b.len() >= 17
+                    && b[0] == b'x'
+                    && b[1] == b'-'
+                    && (*k == XF_TLS_CERT
+                        || *k == XF_TLS_CERT_INFO
+                        || *k == X_CLIENT_CERT_SUBJECT
+                        || *k == X_CLIENT_CERT_SAN
+                        || (*k == X_AXLE_ERROR_PAGE
+                            && !crate::middleware::traefik_http::errors::CompiledErrors::has_recursion_guard(
+                                &parts.headers,
+                            ))))
+                    || (!claim_hdrs.is_empty() && claim_hdrs.iter().any(|ch| ch == k))
+            })
+        } else {
+            parts.headers.contains_key(&XF_TLS_CERT)
+                || parts.headers.contains_key(&XF_TLS_CERT_INFO)
+                || parts.headers.contains_key(&X_CLIENT_CERT_SUBJECT)
+                || parts.headers.contains_key(&X_CLIENT_CERT_SAN)
+                || (parts.headers.contains_key(&X_AXLE_ERROR_PAGE)
+                    && !crate::middleware::traefik_http::errors::CompiledErrors::has_recursion_guard(
+                        &parts.headers,
+                    ))
+                || claim_hdrs.iter().any(|h| parts.headers.contains_key(h))
+        };
         let (verified_cert_pem, verified_cert_info) = match (&pg.pass_tls_client_cert, client_cert)
         {
             (Some(ptc), Some(cert)) => cert.format_traefik_cert_headers(ptc),
             _ => (None, None),
         };
-        if has_client_tls_hdr || verified_cert_pem.is_some() || verified_cert_info.is_some() {
+        if has_spoofable_identity_hdr || verified_cert_pem.is_some() || verified_cert_info.is_some()
+        {
             let hdrs = ensure_pangolin_override_headers(&mut pangolin_ov, &parts.headers);
             hdrs.remove(&XF_TLS_CERT);
             hdrs.remove(&XF_TLS_CERT_INFO);
+            hdrs.remove(&X_CLIENT_CERT_SUBJECT);
+            hdrs.remove(&X_CLIENT_CERT_SAN);
+            if !crate::middleware::traefik_http::errors::CompiledErrors::has_recursion_guard(
+                &parts.headers,
+            ) {
+                hdrs.remove(&X_AXLE_ERROR_PAGE);
+            }
+            for ch in claim_hdrs {
+                hdrs.remove(ch);
+            }
             if let Some(pem_hv) = verified_cert_pem {
                 let _ = hdrs.try_insert(XF_TLS_CERT, pem_hv.clone());
                 propagated_headers.push((XF_TLS_CERT, pem_hv));
@@ -3513,20 +3603,33 @@ async fn dispatch_request<'a>(
             );
             let cur_hdrs = current_pangolin_headers(&pangolin_ov, &parts.headers);
             match Box::pin(ba.authenticate(cur_hdrs)).await {
-                Some(ok) => apply_authenticated_user_headers(
-                    &ok.username,
-                    ok.remove_authorization,
-                    ok.header_field,
-                    &mut pangolin_ov,
-                    &parts.headers,
-                    &mut propagated_headers,
-                ),
-                None => {
+                crate::middleware::traefik_http::basic_auth::BasicAuthResult::Authenticated(ok) => {
+                    apply_authenticated_user_headers(
+                        &ok.username,
+                        ok.remove_authorization,
+                        ok.header_field,
+                        &mut pangolin_ov,
+                        &parts.headers,
+                        &mut propagated_headers,
+                    )
+                }
+                crate::middleware::traefik_http::basic_auth::BasicAuthResult::Unauthorized => {
                     state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
                     let mut resp = error_json(StatusCode::UNAUTHORIZED, "unauthorized");
                     let _ = resp
                         .headers_mut()
                         .try_insert(WWW_AUTHENTICATE, ba.www_authenticate().clone());
+                    endpoint.apply_response_headers(resp.headers_mut());
+                    return (resp, matched_ep);
+                }
+                crate::middleware::traefik_http::basic_auth::BasicAuthResult::Overloaded => {
+                    let mut resp = error_json(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "authentication service busy; retry later",
+                    );
+                    let _ = resp
+                        .headers_mut()
+                        .try_insert(RETRY_AFTER, HeaderValue::from_static("1"));
                     endpoint.apply_response_headers(resp.headers_mut());
                     return (resp, matched_ep);
                 }
@@ -3675,6 +3778,9 @@ async fn dispatch_request<'a>(
         }
 
         for (badger_idx, badger) in pg.badgers.iter().enumerate() {
+            let badger_deadline = *endpoint_deadline.get_or_insert_with(|| {
+                upstream::deadline_after(tokio::time::Instant::now(), endpoint.timeout)
+            });
             let host_str = validated_host
                 .or_else(|| extract_request_host(parts))
                 .unwrap_or("");
@@ -3703,11 +3809,25 @@ async fn dispatch_request<'a>(
                         }
                     }
                     badger
-                        .execute(&parts_copy, peer_ip, host_str, is_tls, &state.client)
+                        .execute(
+                            &parts_copy,
+                            peer_ip,
+                            host_str,
+                            is_tls,
+                            &state.client,
+                            badger_deadline,
+                        )
                         .await
                 } else {
                     badger
-                        .execute(parts, peer_ip, host_str, is_tls, &state.client)
+                        .execute(
+                            parts,
+                            peer_ip,
+                            host_str,
+                            is_tls,
+                            &state.client,
+                            badger_deadline,
+                        )
                         .await
                 }
             })
@@ -3870,8 +3990,19 @@ async fn dispatch_request<'a>(
     let filtered_query = endpoint
         .input_query_strings
         .filter_query(raw_query_for_filter);
+    #[cfg(feature = "pangolin")]
+    let has_pangolin_auth = endpoint.pangolin.as_ref().is_some_and(|pg| {
+        !pg.basic_auths.is_empty()
+            || !pg.digest_auths.is_empty()
+            || !pg.forward_auths.is_empty()
+            || !pg.badgers.is_empty()
+            || !pg.crowdsecs.is_empty()
+    });
+    #[cfg(not(feature = "pangolin"))]
+    let has_pangolin_auth = false;
     let is_cacheable = endpoint.cache.is_some()
         && endpoint.auth.is_none()
+        && !has_pangolin_auth
         && client_cert.is_none()
         && !matches!(endpoint.input_headers, HeaderFilter::All)
         && client_upgrade.is_none()
@@ -4239,19 +4370,34 @@ async fn dispatch_request<'a>(
                             state.config.tracing_enabled,
                         )
                         .await;
+                        let effective_method = candidate
+                            .method_override
+                            .as_ref()
+                            .unwrap_or(upstream_method);
+                        let method_safe_to_failover = candidate.retry_non_idempotent
+                            || matches!(
+                                *effective_method,
+                                Method::GET
+                                    | Method::HEAD
+                                    | Method::PUT
+                                    | Method::DELETE
+                                    | Method::OPTIONS
+                            );
+                        let can_failover_replay = has_more
+                            && !is_ws_req
+                            && replay_bytes.is_some()
+                            && method_safe_to_failover;
                         match res {
                             Ok(r) => {
-                                if has_more
-                                    && !is_ws_req
-                                    && replay_bytes.is_some()
-                                    && r.status.is_server_error()
-                                {
+                                if can_failover_replay && r.status.is_server_error() {
                                     tracing::debug!(
                                         candidate_idx = idx,
                                         status = r.status.as_u16(),
                                         "failover primary returned 5xx; failing over to fallback"
                                     );
-                                    final_res = Some(Ok(r));
+                                    // Drop primary response immediately so its socket & HostInFlightGuard
+                                    // are released before attempting the fallback backend.
+                                    drop(r);
                                     continue;
                                 }
                                 final_res = Some(Ok(r));
@@ -4262,11 +4408,7 @@ async fn dispatch_request<'a>(
                                     err.status,
                                     StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE
                                 );
-                                if has_more
-                                    && !is_ws_req
-                                    && !is_client_err
-                                    && replay_bytes.is_some()
-                                {
+                                if can_failover_replay && !is_client_err {
                                     tracing::debug!(
                                         candidate_idx = idx,
                                         status = err.status.as_u16(),
@@ -5008,7 +5150,7 @@ fn json_response(status: StatusCode, body: Bytes) -> Response<ProxyBody> {
 }
 
 #[cfg(feature = "pangolin")]
-fn detect_basic_content_type(body: &[u8]) -> &'static str {
+pub(crate) fn detect_basic_content_type(body: &[u8]) -> &'static str {
     let trimmed = body.trim_ascii_start();
     if trimmed.starts_with(b"<!DOCTYPE html")
         || trimmed.starts_with(b"<!doctype html")
@@ -5179,7 +5321,7 @@ fn spawn_mirror_request(
 }
 
 #[inline]
-fn is_grpc_content_type(headers: &HeaderMap) -> bool {
+pub(crate) fn is_grpc_content_type(headers: &HeaderMap) -> bool {
     headers
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())

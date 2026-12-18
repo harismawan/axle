@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::UNIX_EPOCH;
-use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
+use tokio::io::{AsyncRead, ReadBuf};
 use tokio::sync::OnceCell;
 
 /// Files up to 4 MiB are read into `Bytes` (eligible for on-the-fly compression); larger files
@@ -1384,132 +1384,156 @@ enum BoundedRead {
 /// Open `path` with `O_NOFOLLOW | O_NONBLOCK` (on Unix) so swapped symlinks fail immediately and
 /// swapped Unix FIFOs never block a worker thread, then verify via `fstat` (regular file) and
 /// kernel-resolved FD path containment (on Linux `/proc/self/fd/<fd>`) or `(dev, ino)` match.
+fn open_verified_file_sync(
+    canonical_root: &Path,
+    allow_hidden: bool,
+    path_owned: &Path,
+) -> io::Result<(fs::File, FileFingerprint)> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path_owned).map_err(|e| {
+        // Map ELOOP (swapped symlink) to NotFound so callers treat it as missing/hidden.
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return io::Error::new(io::ErrorKind::NotFound, "symlink target rejected");
+        }
+        e
+    })?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "target is not a regular file",
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+        let fd_link = format!("/proc/self/fd/{}", file.as_raw_fd());
+        if let Ok(real_path) = fs::read_link(&fd_link) {
+            if !is_contained_and_visible(canonical_root, &real_path, allow_hidden) {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "open descriptor escaped static root",
+                ));
+            }
+        } else {
+            // Fallback when /proc is unavailable: verify canonical path + (dev, ino) match.
+            let canon = fs::canonicalize(path_owned).map_err(|_| {
+                io::Error::new(io::ErrorKind::NotFound, "target could not be canonicalized")
+            })?;
+            if !is_contained_and_visible(canonical_root, &canon, allow_hidden) {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "open descriptor escaped static root",
+                ));
+            }
+            let canon_meta = fs::metadata(&canon)?;
+            if canon_meta.dev() != meta.dev() || canon_meta.ino() != meta.ino() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "target replaced during open",
+                ));
+            }
+        }
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let canon = fs::canonicalize(path_owned).map_err(|_| {
+            io::Error::new(io::ErrorKind::NotFound, "target could not be canonicalized")
+        })?;
+        if !is_contained_and_visible(canonical_root, &canon, allow_hidden) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "open descriptor escaped static root",
+            ));
+        }
+        let canon_meta = fs::metadata(&canon)?;
+        if canon_meta.dev() != meta.dev() || canon_meta.ino() != meta.ino() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "target replaced during open",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let canon = fs::canonicalize(path_owned).map_err(|_| {
+            io::Error::new(io::ErrorKind::NotFound, "target could not be canonicalized")
+        })?;
+        if !is_contained_and_visible(canonical_root, &canon, allow_hidden) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "open target escaped static root",
+            ));
+        }
+    }
+    Ok((file, FileFingerprint::from_meta(&meta)))
+}
+
 async fn open_verified_file(
     canonical_root: Arc<PathBuf>,
     allow_hidden: bool,
     path: &Path,
 ) -> io::Result<(tokio::fs::File, FileFingerprint)> {
     let path_owned = path.to_path_buf();
-    let (std_file, fp) =
-        tokio::task::spawn_blocking(move || -> io::Result<(fs::File, FileFingerprint)> {
-            let mut opts = fs::OpenOptions::new();
-            opts.read(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-            }
-            let file = opts.open(&path_owned).map_err(|e| {
-                // Map ELOOP (swapped symlink) to NotFound so callers treat it as missing/hidden.
-                #[cfg(unix)]
-                if e.raw_os_error() == Some(libc::ELOOP) {
-                    return io::Error::new(io::ErrorKind::NotFound, "symlink target rejected");
-                }
-                e
-            })?;
-            let meta = file.metadata()?;
-            if !meta.is_file() {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "target is not a regular file",
-                ));
-            }
-            #[cfg(target_os = "linux")]
-            {
-                use std::os::fd::AsRawFd;
-                use std::os::unix::fs::MetadataExt;
-                let fd_link = format!("/proc/self/fd/{}", file.as_raw_fd());
-                if let Ok(real_path) = fs::read_link(&fd_link) {
-                    if !is_contained_and_visible(&canonical_root, &real_path, allow_hidden) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::NotFound,
-                            "open descriptor escaped static root",
-                        ));
-                    }
-                } else {
-                    // Fallback when /proc is unavailable: verify canonical path + (dev, ino) match.
-                    let canon = fs::canonicalize(&path_owned).map_err(|_| {
-                        io::Error::new(io::ErrorKind::NotFound, "target could not be canonicalized")
-                    })?;
-                    if !is_contained_and_visible(&canonical_root, &canon, allow_hidden) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::NotFound,
-                            "open descriptor escaped static root",
-                        ));
-                    }
-                    let canon_meta = fs::metadata(&canon)?;
-                    if canon_meta.dev() != meta.dev() || canon_meta.ino() != meta.ino() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::NotFound,
-                            "target replaced during open",
-                        ));
-                    }
-                }
-            }
-            #[cfg(all(unix, not(target_os = "linux")))]
-            {
-                use std::os::unix::fs::MetadataExt;
-                let canon = fs::canonicalize(&path_owned).map_err(|_| {
-                    io::Error::new(io::ErrorKind::NotFound, "target could not be canonicalized")
-                })?;
-                if !is_contained_and_visible(&canonical_root, &canon, allow_hidden) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "open descriptor escaped static root",
-                    ));
-                }
-                let canon_meta = fs::metadata(&canon)?;
-                if canon_meta.dev() != meta.dev() || canon_meta.ino() != meta.ino() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "target replaced during open",
-                    ));
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                let canon = fs::canonicalize(&path_owned).map_err(|_| {
-                    io::Error::new(io::ErrorKind::NotFound, "target could not be canonicalized")
-                })?;
-                if !is_contained_and_visible(&canonical_root, &canon, allow_hidden) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "open target escaped static root",
-                    ));
-                }
-            }
-            Ok((file, FileFingerprint::from_meta(&meta)))
-        })
-        .await
-        .map_err(|e| io::Error::other(format!("static file open task failed: {e}")))??;
+    let (std_file, fp) = tokio::task::spawn_blocking(move || {
+        open_verified_file_sync(&canonical_root, allow_hidden, &path_owned)
+    })
+    .await
+    .map_err(|e| io::Error::other(format!("static file open task failed: {e}")))??;
     Ok((tokio::fs::File::from_std(std_file), fp))
 }
 
-/// Open `path` once, `fstat` the open handle, and read up to `MAX_BUFFERED_STATIC_BYTES`. If the
-/// file grew past the buffer threshold, return the open handle for direct streaming instead.
+/// Open `path` once, `fstat` the open handle, and read up to `MAX_BUFFERED_STATIC_BYTES` in a
+/// single `spawn_blocking` call (eliminating extra Tokio blocking-pool round-trips per chunk on
+/// cold static misses). If the file exceeds or grew past the threshold, returns the open handle
+/// for direct streaming.
 async fn read_bounded_file(
     canonical_root: Arc<PathBuf>,
     allow_hidden: bool,
     path: &Path,
 ) -> io::Result<BoundedRead> {
-    let (file, fp) = open_verified_file(Arc::clone(&canonical_root), allow_hidden, path).await?;
-    if fp.len > MAX_BUFFERED_STATIC_BYTES {
-        return Ok(BoundedRead::Stream(file, fp));
+    let path_owned = path.to_path_buf();
+    enum SyncBounded {
+        Bytes(Vec<u8>, FileFingerprint),
+        Stream(fs::File, FileFingerprint),
     }
-    let mut buf = Vec::with_capacity(fp.len as usize);
-    let mut limited = file.take(MAX_BUFFERED_STATIC_BYTES + 1);
-    limited.read_to_end(&mut buf).await?;
-    if buf.len() as u64 > MAX_BUFFERED_STATIC_BYTES {
-        // File grew during read: reopen cleanly and stream from offset 0.
-        let (fresh_file, fresh_fp) = open_verified_file(canonical_root, allow_hidden, path).await?;
-        return Ok(BoundedRead::Stream(fresh_file, fresh_fp));
-    }
-    let actual_fp = FileFingerprint {
-        len: buf.len() as u64,
-        mtime_secs: fp.mtime_secs,
-        mtime_nanos: fp.mtime_nanos,
-    };
-    Ok(BoundedRead::Bytes(Bytes::from(buf), actual_fp))
+    let res = tokio::task::spawn_blocking(move || -> io::Result<SyncBounded> {
+        use std::io::Read as _;
+        let (file, fp) = open_verified_file_sync(&canonical_root, allow_hidden, &path_owned)?;
+        if fp.len > MAX_BUFFERED_STATIC_BYTES {
+            return Ok(SyncBounded::Stream(file, fp));
+        }
+        let mut buf = Vec::with_capacity(fp.len as usize);
+        let mut limited = file.take(MAX_BUFFERED_STATIC_BYTES + 1);
+        limited.read_to_end(&mut buf)?;
+        if buf.len() as u64 > MAX_BUFFERED_STATIC_BYTES {
+            let (fresh_file, fresh_fp) =
+                open_verified_file_sync(&canonical_root, allow_hidden, &path_owned)?;
+            return Ok(SyncBounded::Stream(fresh_file, fresh_fp));
+        }
+        let actual_fp = FileFingerprint {
+            len: buf.len() as u64,
+            mtime_secs: fp.mtime_secs,
+            mtime_nanos: fp.mtime_nanos,
+        };
+        Ok(SyncBounded::Bytes(buf, actual_fp))
+    })
+    .await
+    .map_err(|e| io::Error::other(format!("static file read task failed: {e}")))??;
+
+    Ok(match res {
+        SyncBounded::Bytes(buf, fp) => BoundedRead::Bytes(Bytes::from(buf), fp),
+        SyncBounded::Stream(file, fp) => BoundedRead::Stream(tokio::fs::File::from_std(file), fp),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

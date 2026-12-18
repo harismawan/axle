@@ -65,6 +65,13 @@ fn is_default_incompressible_ct(ct: &str) -> bool {
         || starts_with_ignore_ascii_case(ct, "font/woff")
         || starts_with_ignore_ascii_case(ct, "application/zip")
         || starts_with_ignore_ascii_case(ct, "application/gzip")
+        || starts_with_ignore_ascii_case(ct, "application/x-gzip")
+        || starts_with_ignore_ascii_case(ct, "application/zstd")
+        || starts_with_ignore_ascii_case(ct, "application/x-bzip2")
+        || starts_with_ignore_ascii_case(ct, "application/x-xz")
+        || starts_with_ignore_ascii_case(ct, "application/x-7z-compressed")
+        || starts_with_ignore_ascii_case(ct, "application/vnd.rar")
+        || starts_with_ignore_ascii_case(ct, "application/pdf")
         || starts_with_ignore_ascii_case(ct, "application/octet-stream")
         || starts_with_ignore_ascii_case(ct, "text/event-stream")
         || starts_with_ignore_ascii_case(ct, "application/grpc")
@@ -338,6 +345,7 @@ impl CompiledCompression {
 
     #[inline]
     fn is_content_type_eligible(&self, ct: Option<&str>) -> bool {
+        let ct = ct.map(str::trim);
         // Never buffer or compress streaming protocols (SSE / gRPC), even when `included_content_types`
         // contains broad patterns like `text/*` or `*/*`.
         if let Some(ct) = ct {

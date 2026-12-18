@@ -438,7 +438,10 @@ async fn serve_connection_bounded<I>(
     let svc_ws_tracker = ws_tracker.clone();
 
     let service = service_fn(move |req| {
-        let st = holder.load();
+        // Use `load_full()` rather than `load()` so an `arc_swap::Guard` is never held across
+        // `.await` points (avoids overflowing `arc_swap`'s 8 per-thread fast debt slots under
+        // HTTP/1.1 concurrency or HTTP/2 multiplexing).
+        let st = holder.load_full();
         let guard = svc_activity.begin_request(req.version() == http::Version::HTTP_2);
         let peer_ip_hdr = peer_ip_header.clone();
         let client_cert = client_cert.clone();
@@ -1101,7 +1104,7 @@ pub async fn run_server_with_tls_holder(
         let (stop_tx, stop_rx_pub) = watch::channel(false);
         let mut stop_rx_pub = stop_rx_pub;
 
-        let admin_task = admin_listener.map(|admin_l| {
+        let mut admin_task = admin_listener.map(|admin_l| {
             let mut stop_rx_admin = stop_tx.subscribe();
             let admin_holder = Arc::clone(&state_holder);
             tokio::spawn(async move {
@@ -1112,7 +1115,7 @@ pub async fn run_server_with_tls_holder(
             })
         });
 
-        let http3_task = http3_endpoint.map(|(h3_ep, shared_quic)| {
+        let mut http3_task = http3_endpoint.map(|(h3_ep, shared_quic)| {
             let mut stop_rx_h3 = stop_tx.subscribe();
             let h3_holder = Arc::clone(&state_holder);
             let h3_tls = Arc::clone(&tls_holder);
@@ -1170,44 +1173,72 @@ pub async fn run_server_with_tls_holder(
         tokio::pin!(pub_task);
         tokio::pin!(shutdown);
 
-        let mut http_err: Option<std::io::Error> = None;
-        let pub_res = if let Some(ref mut ht) = http_task {
-            tokio::select! {
-                res = &mut pub_task => {
-                    let _ = stop_tx.send(true);
-                    res
-                }
-                hres = ht => {
-                    let _ = stop_tx.send(true);
-                    http_task = None;
-                    match hres {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => {
-                            error!(error = %e, "plain-HTTP listener exited with error");
-                            http_err = Some(e);
-                        }
-                        Err(e) => {
-                            error!(error = %e, "plain-HTTP listener task panicked");
-                            http_err = Some(std::io::Error::other(e.to_string()));
-                        }
-                    }
-                    pub_task.await
-                }
-                _ = &mut shutdown => {
-                    let _ = stop_tx.send(true);
-                    pub_task.await
-                }
+        async fn poll_opt_task(
+            opt: &mut Option<tokio::task::JoinHandle<std::io::Result<()>>>,
+        ) -> Result<std::io::Result<()>, tokio::task::JoinError> {
+            match opt {
+                Some(handle) => handle.await,
+                None => std::future::pending().await,
             }
-        } else {
-            tokio::select! {
-                res = &mut pub_task => {
-                    let _ = stop_tx.send(true);
-                    res
+        }
+
+        let mut http_err: Option<std::io::Error> = None;
+        let pub_res = tokio::select! {
+            res = &mut pub_task => {
+                let _ = stop_tx.send(true);
+                res
+            }
+            hres = poll_opt_task(&mut http_task) => {
+                let _ = stop_tx.send(true);
+                http_task = None;
+                match hres {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        error!(error = %e, "plain-HTTP listener exited with error");
+                        http_err = Some(e);
+                    }
+                    Err(e) => {
+                        error!(error = %e, "plain-HTTP listener task panicked");
+                        http_err = Some(std::io::Error::other(e.to_string()));
+                    }
                 }
-                _ = &mut shutdown => {
-                    let _ = stop_tx.send(true);
-                    pub_task.await
+                pub_task.await
+            }
+            h3res = poll_opt_task(&mut http3_task) => {
+                let _ = stop_tx.send(true);
+                http3_task = None;
+                match h3res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        error!(error = %e, "HTTP/3 listener exited with error");
+                        http_err = Some(e);
+                    }
+                    Err(e) => {
+                        error!(error = %e, "HTTP/3 listener task panicked");
+                        http_err = Some(std::io::Error::other(e.to_string()));
+                    }
                 }
+                pub_task.await
+            }
+            ares = poll_opt_task(&mut admin_task) => {
+                let _ = stop_tx.send(true);
+                admin_task = None;
+                match ares {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        error!(error = %e, "admin listener exited with error");
+                        http_err = Some(e);
+                    }
+                    Err(e) => {
+                        error!(error = %e, "admin listener task panicked");
+                        http_err = Some(std::io::Error::other(e.to_string()));
+                    }
+                }
+                pub_task.await
+            }
+            _ = &mut shutdown => {
+                let _ = stop_tx.send(true);
+                pub_task.await
             }
         };
         if let Some(task) = http_task {

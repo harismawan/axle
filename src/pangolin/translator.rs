@@ -336,12 +336,12 @@ impl<'a> ScopedRegistry<'a> {
         let file_crowdsecs = file
             .http
             .as_ref()
-            .map(|h| precompile_crowdsecs(h, ProviderScope::File, prev_crowdsecs))
+            .map(|h| precompile_crowdsecs(h, ProviderScope::File, &opts.server, prev_crowdsecs))
             .unwrap_or_default();
         let http_crowdsecs = http
             .http
             .as_ref()
-            .map(|h| precompile_crowdsecs(h, ProviderScope::Http, prev_crowdsecs))
+            .map(|h| precompile_crowdsecs(h, ProviderScope::Http, &opts.server, prev_crowdsecs))
             .unwrap_or_default();
         let file_in_flights = file
             .http
@@ -570,6 +570,56 @@ impl<'a> ScopedRegistry<'a> {
                 }
             }
         }
+    }
+
+    fn export_middleware_errors(&self) -> HashMap<String, Vec<String>> {
+        let mut errs: HashMap<String, Vec<String>> = HashMap::new();
+        let mut push_err = |scope: &str, name: &str, msg: &str| {
+            errs.entry(format!("{name}@{scope}"))
+                .or_default()
+                .push(msg.to_string());
+        };
+        for (k, v) in &self.file_badgers {
+            if let Err(e) = v {
+                push_err("file", k, e);
+            }
+        }
+        for (k, v) in &self.http_badgers {
+            if let Err(e) = v {
+                push_err("http", k, e);
+            }
+        }
+        for (k, v) in &self.file_crowdsecs {
+            if let Err(e) = v {
+                push_err("file", k, e);
+            }
+        }
+        for (k, v) in &self.http_crowdsecs {
+            if let Err(e) = v {
+                push_err("http", k, e);
+            }
+        }
+        for (k, v) in &self.file_geoblocks {
+            if let Err(e) = v {
+                push_err("file", k, e);
+            }
+        }
+        for (k, v) in &self.http_geoblocks {
+            if let Err(e) = v {
+                push_err("http", k, e);
+            }
+        }
+        for (k, v) in &self.file_in_flights {
+            if let Err(e) = v {
+                push_err("file", k, e);
+            }
+        }
+        for (k, v) in &self.http_in_flights {
+            if let Err(e) = v {
+                push_err("http", k, e);
+            }
+        }
+        errs
     }
 
     fn resolve_middleware(
@@ -1291,11 +1341,9 @@ pub fn translate_pangolin_configs_with_caches(
                                         middleware = %mw_ref,
                                         regex = %rr.regex,
                                         error = %e,
-                                        "invalid redirectRegex middleware pattern"
+                                        "invalid redirectRegex middleware pattern; failing closed"
                                     );
-                                    if *is_injected {
-                                        injected_mw_failed = true;
-                                    }
+                                    injected_mw_failed = true;
                                 }
                             }
                         }
@@ -1537,12 +1585,15 @@ pub fn translate_pangolin_configs_with_caches(
                                 regex: re,
                                 replacement: rpr.replacement.clone(),
                             }),
-                            Err(e) => warn!(
-                                router = %router_name,
-                                regex = %rpr.regex,
-                                error = %e,
-                                "invalid replacePathRegex pattern; skipping rewrite"
-                            ),
+                            Err(e) => {
+                                warn!(
+                                    router = %router_name,
+                                    regex = %rpr.regex,
+                                    error = %e,
+                                    "invalid replacePathRegex pattern; failing closed"
+                                );
+                                injected_mw_failed = true;
+                            }
                         }
                     }
 
@@ -2111,9 +2162,40 @@ pub fn translate_pangolin_configs_with_caches(
         }
     }
 
+    let mut tcp_router_errors: HashMap<String, Vec<String>> = HashMap::new();
+    let mut udp_router_errors: HashMap<String, Vec<String>> = HashMap::new();
     let (l4_state, https_tcp_passthrough) = if opts.allow_raw_resources {
-        translate_l4_state(file_cfg, http_cfg, &reg, opts, &mut cert_orders)
+        translate_l4_state(
+            file_cfg,
+            http_cfg,
+            &reg,
+            opts,
+            &mut cert_orders,
+            &mut tcp_router_errors,
+            &mut udp_router_errors,
+        )
     } else {
+        for (scope, cfg) in [
+            (ProviderScope::File, file_cfg),
+            (ProviderScope::Http, http_cfg),
+        ] {
+            if let Some(tcp) = &cfg.tcp {
+                for router_name in tcp.routers.keys() {
+                    tcp_router_errors
+                        .entry(format!("{router_name}@{}", scope.tag()))
+                        .or_default()
+                        .push("raw TCP resources are disabled (--disable-raw-resources)".into());
+                }
+            }
+            if let Some(udp) = &cfg.udp {
+                for router_name in udp.routers.keys() {
+                    udp_router_errors
+                        .entry(format!("{router_name}@{}", scope.tag()))
+                        .or_default()
+                        .push("raw UDP resources are disabled (--disable-raw-resources)".into());
+                }
+            }
+        }
         (L4DesiredState::default(), Vec::new())
     };
 
@@ -2151,12 +2233,16 @@ pub fn translate_pangolin_configs_with_caches(
 
     let compiled_crowdsecs = reg.export_crowdsec_cache();
     let compiled_geoblocks = reg.export_geoblock_cache();
-    let api_snapshot = crate::pangolin::traefik_api::TraefikApiSnapshot::build(
+    let middleware_errors = reg.export_middleware_errors();
+    let api_snapshot = crate::pangolin::traefik_api::TraefikApiSnapshot::build_with_errors(
         file_cfg,
         http_cfg,
         opts,
         &l4_state,
         &router_errors,
+        &middleware_errors,
+        &tcp_router_errors,
+        &udp_router_errors,
     );
 
     TranslatedPangolin {
@@ -2680,7 +2766,7 @@ fn parse_circuit_breaker_config(
     };
 
     if let Some(code) = cb.response_code {
-        if !(100..=599).contains(&code) {
+        if !(200..=599).contains(&code) {
             return Err(format!("invalid circuitBreaker.responseCode '{code}'"));
         }
     }
@@ -2759,6 +2845,7 @@ fn precompile_badgers(
 fn precompile_crowdsecs(
     http: &TraefikHttpConfig,
     scope: ProviderScope,
+    server_cfg: &crate::config::ServerConfig,
     prev_crowdsecs: Option<&CrowdSecStateCache>,
 ) -> HashMap<String, Result<Option<Arc<CompiledCrowdSec>>, String>> {
     let mut map = HashMap::new();
@@ -2811,7 +2898,7 @@ fn precompile_crowdsecs(
             map.insert(name.clone(), Ok(Some(Arc::clone(prev_cs))));
             continue;
         }
-        match CompiledCrowdSec::compile(&cfg) {
+        match CompiledCrowdSec::compile_with_server_cfg(&cfg, server_cfg) {
             Ok(compiled) => {
                 map.insert(name.clone(), Ok(compiled.map(Arc::new)));
             }
@@ -4489,16 +4576,16 @@ fn compile_tcp_middlewares(
     out
 }
 
-fn resolve_tcp_route_tls_auth(
+fn resolve_tcp_route_tls(
     explicit_opt: Option<&str>,
     owner: ProviderScope,
     reg: &ScopedRegistry<'_>,
     router_name: &str,
-) -> TcpRouteTlsAuth {
+) -> (TcpRouteTlsAuth, Option<crate::tls::TlsServerOptions>) {
     let trimmed = explicit_opt.map(str::trim).filter(|s| !s.is_empty());
     match trimmed {
-        None => TcpRouteTlsAuth::InheritDefault,
-        Some(raw) if raw.eq_ignore_ascii_case("default") => TcpRouteTlsAuth::InheritDefault,
+        None => (TcpRouteTlsAuth::InheritDefault, None),
+        Some(raw) if raw.eq_ignore_ascii_case("default") => (TcpRouteTlsAuth::InheritDefault, None),
         Some(raw) => {
             let Some((opt, opt_scope)) = reg.resolve_tls_option(raw, owner) else {
                 warn!(
@@ -4507,52 +4594,20 @@ fn resolve_tcp_route_tls_auth(
                     provider = owner.tag(),
                     "TCP router references unknown tls.options; failing closed"
                 );
-                return TcpRouteTlsAuth::FailClosed;
+                return (TcpRouteTlsAuth::FailClosed, None);
             };
-            let Some(ca) = &opt.client_auth else {
-                return TcpRouteTlsAuth::NoClientAuth;
-            };
-            let auth_type = ca.client_auth_type.trim();
-            if auth_type.is_empty() || auth_type.eq_ignore_ascii_case("NoClientCert") {
-                return TcpRouteTlsAuth::NoClientAuth;
+            let (compiled_opts, _) = translate_named_tls_option(opt, opt_scope, raw);
+            if compiled_opts.fail_closed {
+                return (TcpRouteTlsAuth::FailClosed, Some(compiled_opts));
             }
-            let Some(require) = parse_client_auth_type(auth_type) else {
-                warn!(
-                    router = %router_name,
-                    option = %raw,
-                    client_auth_type = %auth_type,
-                    "unrecognized TCP mTLS clientAuthType; failing closed"
-                );
-                return TcpRouteTlsAuth::FailClosed;
+            let auth = match &compiled_opts.default_client_auth {
+                Some((cas, req)) => TcpRouteTlsAuth::ClientAuth {
+                    ca_entries: cas.clone(),
+                    require: *req,
+                },
+                None => TcpRouteTlsAuth::NoClientAuth,
             };
-            let validated_cas = match validate_ca_entries_for_scope(&ca.ca_files, opt_scope) {
-                Ok(cas) => cas,
-                Err(reason) => {
-                    warn!(
-                        router = %router_name,
-                        option = %raw,
-                        provider = opt_scope.tag(),
-                        reason,
-                        "rejecting invalid TCP mTLS caFiles; failing closed"
-                    );
-                    return TcpRouteTlsAuth::FailClosed;
-                }
-            };
-            if validated_cas.is_empty() {
-                if require {
-                    warn!(
-                        router = %router_name,
-                        option = %raw,
-                        "TCP mTLS tls.options requires client cert but caFiles is empty; failing closed"
-                    );
-                    return TcpRouteTlsAuth::FailClosed;
-                }
-                return TcpRouteTlsAuth::NoClientAuth;
-            }
-            TcpRouteTlsAuth::ClientAuth {
-                ca_entries: validated_cas,
-                require,
-            }
+            (auth, Some(compiled_opts))
         }
     }
 }
@@ -4563,6 +4618,8 @@ fn translate_l4_state(
     reg: &ScopedRegistry<'_>,
     opts: &TranslatorOptions,
     cert_orders: &mut BTreeSet<DesiredCertOrder>,
+    tcp_router_errors: &mut HashMap<String, Vec<String>>,
+    udp_router_errors: &mut HashMap<String, Vec<String>>,
 ) -> (L4DesiredState, Vec<TcpRoute>) {
     let mut state = L4DesiredState::default();
     let mut tcp_routes_by_port: BTreeMap<u16, Vec<TcpRoute>> = BTreeMap::new();
@@ -4615,12 +4672,17 @@ fn translate_l4_state(
             tcp_names.sort();
             for router_name in tcp_names {
                 let router = &tcp.routers[router_name];
+                let qualified_name = format!("{router_name}@{}", scope.tag());
                 if router.rule.trim().is_empty() {
                     warn!(
                         router = %router_name,
                         provider = scope.tag(),
                         "skipping Traefik TCP router with empty rule"
                     );
+                    tcp_router_errors
+                        .entry(qualified_name)
+                        .or_default()
+                        .push("empty TCP router rule".into());
                     continue;
                 }
                 let rule = match TraefikTcpRule::parse(&router.rule) {
@@ -4633,13 +4695,28 @@ fn translate_l4_state(
                             error = %e,
                             "skipping Traefik TCP router with unparseable rule"
                         );
+                        tcp_router_errors
+                            .entry(qualified_name)
+                            .or_default()
+                            .push(format!("invalid TCP router rule: {e}"));
                         continue;
                     }
                 };
                 let Some((svc, svc_scope)) = resolve_tcp_svc(&router.service, scope) else {
+                    tcp_router_errors
+                        .entry(qualified_name)
+                        .or_default()
+                        .push(format!("the service \"{}\" does not exist", router.service));
                     continue;
                 };
                 let Some(lb) = svc.load_balancer.as_ref() else {
+                    tcp_router_errors
+                        .entry(qualified_name)
+                        .or_default()
+                        .push(format!(
+                            "service \"{}\" has no loadBalancer",
+                            router.service
+                        ));
                     continue;
                 };
                 let servers: Vec<String> = lb
@@ -4649,6 +4726,10 @@ fn translate_l4_state(
                     .filter(|a| !a.is_empty())
                     .collect();
                 if servers.is_empty() {
+                    tcp_router_errors
+                        .entry(qualified_name)
+                        .or_default()
+                        .push(format!("service \"{}\" has no servers", router.service));
                     continue;
                 }
 
@@ -4675,18 +4756,23 @@ fn translate_l4_state(
                     Some(t) if t.passthrough => TcpTlsMode::Passthrough,
                     Some(_) => TcpTlsMode::Terminate,
                 };
-                let tls_auth = if tls_mode == TcpTlsMode::Terminate {
-                    resolve_tcp_route_tls_auth(
+                let (tls_auth, tcp_tls_opts) = if tls_mode == TcpTlsMode::Terminate {
+                    resolve_tcp_route_tls(
                         router.tls.as_ref().and_then(|t| t.options.as_deref()),
                         scope,
                         reg,
                         router_name,
                     )
                 } else {
-                    TcpRouteTlsAuth::InheritDefault
+                    (TcpRouteTlsAuth::InheritDefault, None)
                 };
+                if matches!(tls_auth, TcpRouteTlsAuth::FailClosed) {
+                    tcp_router_errors
+                        .entry(qualified_name.clone())
+                        .or_default()
+                        .push("TCP tls.options invalid or missing (router failing closed)".into());
+                }
                 let priority = router.priority.unwrap_or_else(|| rule.default_priority());
-                let qualified_name = format!("{router_name}@{}", scope.tag());
                 let compiled_mws = compile_tcp_middlewares(
                     &router.middlewares,
                     scope,
@@ -4694,7 +4780,17 @@ fn translate_l4_state(
                     router_name,
                     &mut inflight_cache,
                 );
+                if compiled_mws
+                    .iter()
+                    .any(|m| matches!(m, CompiledTcpMiddleware::RejectAll))
+                {
+                    tcp_router_errors
+                        .entry(qualified_name.clone())
+                        .or_default()
+                        .push("TCP middleware failed to compile (router failing closed)".into());
+                }
 
+                let mut bound_any_ep = false;
                 let mut bound_terminating_tcp_port = false;
                 for ep in &router.entry_points {
                     if ep == &opts.https_entrypoint {
@@ -4706,8 +4802,13 @@ fn translate_l4_state(
                                     rule = %router.rule,
                                     "rejecting wildcard/non-SNI TCP passthrough router on HTTPS entrypoint (must match concrete HostSNI/HostSNIRegexp)"
                                 );
+                                tcp_router_errors
+                                    .entry(qualified_name.clone())
+                                    .or_default()
+                                    .push("wildcard/non-SNI TCP passthrough router rejected on HTTPS entrypoint".into());
                                 continue;
                             }
+                            bound_any_ep = true;
                             https_passthrough_routes.push(TcpRoute::new(
                                 qualified_name.clone(),
                                 ep.clone(),
@@ -4726,17 +4827,22 @@ fn translate_l4_state(
                                 entrypoint = %ep,
                                 "ignoring non-passthrough TCP router on HTTPS entrypoint (set tls.passthrough: true to multiplex on HTTPS port)"
                             );
+                            tcp_router_errors
+                                .entry(qualified_name.clone())
+                                .or_default()
+                                .push(
+                                    "non-passthrough TCP router ignored on HTTPS entrypoint".into(),
+                                );
                         }
                     } else if let Some(port) =
                         resolve_l4_entrypoint_port(ep, "tcp-", &opts.tcp_entrypoints)
                     {
+                        bound_any_ep = true;
                         if tls_mode == TcpTlsMode::Terminate {
                             bound_terminating_tcp_port = true;
                         }
-                        tcp_routes_by_port
-                            .entry(port)
-                            .or_default()
-                            .push(TcpRoute::new(
+                        tcp_routes_by_port.entry(port).or_default().push(
+                            TcpRoute::new(
                                 qualified_name.clone(),
                                 ep.clone(),
                                 rule.clone(),
@@ -4747,7 +4853,9 @@ fn translate_l4_state(
                                 tls_mode,
                                 tls_auth.clone(),
                                 compiled_mws.clone(),
-                            ));
+                            )
+                            .with_tls_options(tcp_tls_opts.clone()),
+                        );
                     } else {
                         warn!(
                             router = %router_name,
@@ -4755,6 +4863,12 @@ fn translate_l4_state(
                             "ignoring TCP entrypoint without valid port number or --tcp-entrypoint mapping"
                         );
                     }
+                }
+                if !bound_any_ep && !tcp_router_errors.contains_key(&qualified_name) {
+                    tcp_router_errors
+                        .entry(qualified_name.clone())
+                        .or_default()
+                        .push("TCP router matched no valid entrypoint".into());
                 }
 
                 if bound_terminating_tcp_port {
@@ -4776,9 +4890,22 @@ fn translate_l4_state(
             udp_names.sort();
             for router_name in udp_names {
                 let router = &udp.routers[router_name];
-                let Some(lb) =
-                    resolve_udp_svc(&router.service, scope).and_then(|s| s.load_balancer.as_ref())
-                else {
+                let qualified_name = format!("{router_name}@{}", scope.tag());
+                let Some(svc) = resolve_udp_svc(&router.service, scope) else {
+                    udp_router_errors
+                        .entry(qualified_name)
+                        .or_default()
+                        .push(format!("the service \"{}\" does not exist", router.service));
+                    continue;
+                };
+                let Some(lb) = svc.load_balancer.as_ref() else {
+                    udp_router_errors
+                        .entry(qualified_name)
+                        .or_default()
+                        .push(format!(
+                            "service \"{}\" has no loadBalancer",
+                            router.service
+                        ));
                     continue;
                 };
                 let servers: Vec<String> = lb
@@ -4788,13 +4915,18 @@ fn translate_l4_state(
                     .filter(|a| !a.is_empty())
                     .collect();
                 if servers.is_empty() {
+                    udp_router_errors
+                        .entry(qualified_name)
+                        .or_default()
+                        .push(format!("service \"{}\" has no servers", router.service));
                     continue;
                 }
-                let qualified_name = format!("{router_name}@{}", scope.tag());
+                let mut bound_any_udp = false;
                 for ep in &router.entry_points {
                     if let Some(port) =
                         resolve_l4_entrypoint_port(ep, "udp-", &opts.udp_entrypoints)
                     {
+                        bound_any_udp = true;
                         let target_set = UdpTargetSet {
                             servers: servers.clone(),
                             sticky_ip: lb.sticky.is_some(),
@@ -4809,6 +4941,12 @@ fn translate_l4_state(
                             "ignoring UDP entrypoint without valid port number or --udp-entrypoint mapping"
                         );
                     }
+                }
+                if !bound_any_udp {
+                    udp_router_errors
+                        .entry(qualified_name)
+                        .or_default()
+                        .push("UDP router matched no valid entrypoint".into());
                 }
             }
         }

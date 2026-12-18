@@ -397,33 +397,36 @@ impl CompiledBadger {
         last_valid.map(|ip| ip.to_string())
     }
 
-    fn resolve_real_ip(&self, peer_ip: IpAddr, headers: &HeaderMap) -> (String, bool, bool) {
+    fn resolve_real_ip(&self, peer_ip: IpAddr, headers: &HeaderMap) -> (String, bool, bool, bool) {
         let canon_peer = peer_ip.to_canonical();
         let is_cf = self.is_cloudflare_ip(canon_peer);
-        let is_trusted = is_cf || self.trust_ips.iter().any(|net| net.contains(&canon_peer));
-        if is_trusted {
+        let is_explicit_trust = self.trust_ips.iter().any(|net| net.contains(&canon_peer));
+        let is_trusted = is_cf || is_explicit_trust;
+        if is_explicit_trust {
             if let Some(custom_hdr) = &self.custom_ip_header {
                 if let Some(val) = self.extract_real_ip_from_header(headers, custom_hdr) {
-                    return (val, true, is_cf);
-                }
-            }
-            if is_cf {
-                const CF_CONNECTING_IP: HeaderName = HeaderName::from_static("cf-connecting-ip");
-                if let Some(cf_ip) = self.extract_real_ip_from_header(headers, &CF_CONNECTING_IP) {
-                    return (cf_ip, true, true);
+                    return (val, true, is_cf, true);
                 }
             }
         }
-        (canon_peer.to_string(), is_trusted, is_cf)
+        if is_cf {
+            const CF_CONNECTING_IP: HeaderName = HeaderName::from_static("cf-connecting-ip");
+            if let Some(cf_ip) = self.extract_real_ip_from_header(headers, &CF_CONNECTING_IP) {
+                return (cf_ip, true, true, is_explicit_trust);
+            }
+        }
+        (canon_peer.to_string(), is_trusted, is_cf, is_explicit_trust)
     }
 
     /// Apply IP & scheme headers and return the effective external scheme (`"http"` or `"https"`).
+    #[allow(clippy::too_many_arguments)]
     fn apply_ip_headers(
         &self,
         headers: &HeaderMap,
         real_ip: &str,
         is_trusted: bool,
         is_cf: bool,
+        is_explicit_trust: bool,
         is_tls: bool,
         mutation: &mut BadgerMutation,
     ) -> &'static str {
@@ -486,6 +489,13 @@ impl CompiledBadger {
                 mutation
                     .set_request_headers
                     .push((HeaderName::from_static("x-real-ip"), ip_hv.clone()));
+                // Cloudflare forwards arbitrary client headers unmodified: strip spoofable
+                // `custom_ip_header` when peer matched only Cloudflare CIDRs, not `trust_ip`.
+                if !is_explicit_trust {
+                    if let Some(custom_hdr) = &self.custom_ip_header {
+                        mutation.remove_request_headers.push(custom_hdr.clone());
+                    }
+                }
             } else {
                 // Untrusted peer: overwrite XFF/XFP/X-Real-Ip and strip spoofable proxy headers.
                 mutation
@@ -525,8 +535,10 @@ impl CompiledBadger {
         host: &str,
         is_tls: bool,
         client: &UpstreamClient,
+        endpoint_deadline: tokio::time::Instant,
     ) -> BadgerOutcome {
-        let (real_ip, is_trusted, is_cf) = self.resolve_real_ip(peer_ip, &parts.headers);
+        let (real_ip, is_trusted, is_cf, is_explicit_trust) =
+            self.resolve_real_ip(peer_ip, &parts.headers);
         let mut mutation = BadgerMutation {
             real_ip: real_ip.clone(),
             ..Default::default()
@@ -536,6 +548,7 @@ impl CompiledBadger {
             &real_ip,
             is_trusted,
             is_cf,
+            is_explicit_trust,
             is_tls,
             &mut mutation,
         );
@@ -573,7 +586,15 @@ impl CompiledBadger {
                     ));
                 }
             };
-            let resp = match post_json(client, &self.exchange_url, json_bytes, self.timeout).await {
+            let resp = match post_json(
+                client,
+                &self.exchange_url,
+                json_bytes,
+                self.timeout,
+                endpoint_deadline,
+            )
+            .await
+            {
                 Ok(r) => r,
                 Err(e) => {
                     warn!(
@@ -631,6 +652,9 @@ impl CompiledBadger {
                                 HeaderName::from_bytes(k.as_bytes()),
                                 HeaderValue::from_str(&v),
                             ) {
+                                if is_unsafe_badger_resp_header(&hn) {
+                                    continue;
+                                }
                                 builder = builder.header(hn, hv);
                             }
                         }
@@ -729,7 +753,15 @@ impl CompiledBadger {
             }
         };
 
-        let resp = match post_json(client, &self.verify_url, json_bytes, self.timeout).await {
+        let resp = match post_json(
+            client,
+            &self.verify_url,
+            json_bytes,
+            self.timeout,
+            endpoint_deadline,
+        )
+        .await
+        {
             Ok(r) => r,
             Err(e) => {
                 warn!(
@@ -797,6 +829,9 @@ impl CompiledBadger {
                     HeaderName::from_bytes(k.as_bytes()),
                     HeaderValue::from_str(&v),
                 ) {
+                    if is_unsafe_badger_resp_header(&hn) {
+                        continue;
+                    }
                     extra_resp_headers.push((hn, hv));
                 }
             }
@@ -973,11 +1008,20 @@ struct SimpleHttpResp {
     body: Bytes,
 }
 
+#[inline]
+fn is_unsafe_badger_resp_header(hn: &HeaderName) -> bool {
+    let lower = hn.as_str();
+    crate::middleware::traefik_http::is_hop_by_hop_or_framing(lower)
+        || *hn == http::header::CONTENT_LENGTH
+        || *hn == http::header::CONNECTION
+}
+
 async fn post_json(
     client: &UpstreamClient,
     url: &str,
     body: Vec<u8>,
     timeout: Duration,
+    endpoint_deadline: tokio::time::Instant,
 ) -> Result<SimpleHttpResp, String> {
     let req = Request::builder()
         .method(Method::POST)
@@ -986,7 +1030,8 @@ async fn post_json(
         .body(UpstreamBody::full(Bytes::from(body)))
         .map_err(|e| format!("failed to build request: {e}"))?;
 
-    let deadline = tokio::time::Instant::now() + timeout;
+    let deadline = crate::proxy::l7::upstream::deadline_after(tokio::time::Instant::now(), timeout)
+        .min(endpoint_deadline);
     let resp = tokio::time::timeout_at(deadline, client.request(req))
         .await
         .map_err(|_| "badger API request timed out".to_string())?
@@ -1034,6 +1079,15 @@ fn attach_headers(
 }
 
 fn build_full_url(scheme: &str, host: &str, path: &str, query: Option<&str>) -> String {
+    if host.is_empty() {
+        // Avoid emitting scheme-relative/open-redirect URLs like `https:////evil.com` on
+        // hostless HTTP/1.0 requests: normalize to a single leading `/`.
+        let safe_path = path.trim_start_matches('/');
+        return match query {
+            Some(q) if !q.is_empty() => format!("/{safe_path}?{q}"),
+            _ => format!("/{safe_path}"),
+        };
+    }
     match query {
         Some(q) if !q.is_empty() => format!("{scheme}://{host}{path}?{q}"),
         _ => format!("{scheme}://{host}{path}"),
@@ -1082,35 +1136,7 @@ fn strip_raw_query_params(raw_query: Option<&str>, exclude: &[&str]) -> Option<S
 }
 
 fn decode_form_component(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < bytes.len() => {
-                if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
-                    out.push((hi << 4) | lo);
-                    i += 3;
-                    continue;
-                }
-                out.push(b'%');
-                i += 1;
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    crate::util::hex_nibble(b)
+    crate::util::form_urldecode(s.as_bytes())
 }
 
 pub(crate) fn percent_encode_component(input: &str) -> String {
@@ -1286,6 +1312,7 @@ mod tests {
                 disable_forward_auth: true,
                 custom_ip_header: Some("X-My-Proxy-Ip".into()),
                 real_ip_header: Some("X-Custom-Client-Ip".into()),
+                trust_ip: vec!["10.0.0.1".into()],
                 ..Default::default()
             },
             None,
@@ -1300,32 +1327,56 @@ mod tests {
         );
         hdrs.insert("x-my-proxy-ip", HeaderValue::from_static("198.51.100.77"));
 
-        // Trusted Cloudflare IP delivered as IPv4-mapped IPv6 (`::ffff:173.245.48.5`)
+        // 1. Trusted Cloudflare-only peer (`::ffff:173.245.48.5`) must NOT trust client-spoofable
+        // `custom_ip_header`, must resolve exclusively from `CF-Connecting-IP`, and must strip `custom_ip_header`.
         let cf_peer_v6: IpAddr = "::ffff:173.245.48.5".parse().unwrap();
-        let (ip, trusted, is_cf) = compiled.resolve_real_ip(cf_peer_v6, &hdrs);
+        let (ip, trusted, is_cf, explicit_trust) = compiled.resolve_real_ip(cf_peer_v6, &hdrs);
         assert!(trusted);
         assert!(is_cf);
-        assert_eq!(ip, "198.51.100.77");
+        assert!(!explicit_trust);
+        assert_eq!(ip, "203.0.113.42");
         let mut m = BadgerMutation::default();
-        let scheme = compiled.apply_ip_headers(&hdrs, &ip, trusted, is_cf, false, &mut m);
+        let scheme =
+            compiled.apply_ip_headers(&hdrs, &ip, trusted, is_cf, explicit_trust, false, &mut m);
         assert_eq!(scheme, "https");
         assert!(m
             .set_request_headers
             .iter()
-            .any(|(k, v)| k == "x-forwarded-for" && v == "198.51.100.77"));
+            .any(|(k, v)| k == "x-forwarded-for" && v == "203.0.113.42"));
         assert!(m
             .set_request_headers
             .iter()
             .any(|(k, v)| k == "x-forwarded-proto" && v == "https"));
+        assert!(m
+            .remove_request_headers
+            .contains(&HeaderName::from_static("x-my-proxy-ip")));
 
-        // Untrusted peer -> ignores & strips CF-* AND custom_ip_header, overwrites XFF/XFP
+        // 2. Explicit `trust_ip` peer honors `custom_ip_header` and strips CF-* headers.
+        let local_proxy: IpAddr = "10.0.0.1".parse().unwrap();
+        let (ip_t, trusted_t, is_cf_t, explicit_t) = compiled.resolve_real_ip(local_proxy, &hdrs);
+        assert!(trusted_t);
+        assert!(!is_cf_t);
+        assert!(explicit_t);
+        assert_eq!(ip_t, "198.51.100.77");
+        let mut m_t = BadgerMutation::default();
+        let _ = compiled.apply_ip_headers(
+            &hdrs, &ip_t, trusted_t, is_cf_t, explicit_t, false, &mut m_t,
+        );
+        assert!(m_t
+            .set_request_headers
+            .iter()
+            .any(|(k, v)| k == "x-forwarded-for" && v == "198.51.100.77"));
+
+        // 3. Untrusted peer -> ignores & strips CF-* AND custom_ip_header, overwrites XFF/XFP
         let untrusted_peer: IpAddr = "198.51.100.9".parse().unwrap();
-        let (ip2, trusted2, is_cf2) = compiled.resolve_real_ip(untrusted_peer, &hdrs);
+        let (ip2, trusted2, is_cf2, explicit2) = compiled.resolve_real_ip(untrusted_peer, &hdrs);
         assert!(!trusted2);
         assert!(!is_cf2);
+        assert!(!explicit2);
         assert_eq!(ip2, "198.51.100.9");
         let mut m2 = BadgerMutation::default();
-        let scheme2 = compiled.apply_ip_headers(&hdrs, &ip2, trusted2, is_cf2, false, &mut m2);
+        let scheme2 =
+            compiled.apply_ip_headers(&hdrs, &ip2, trusted2, is_cf2, explicit2, false, &mut m2);
         assert_eq!(scheme2, "http");
         assert!(m2
             .remove_request_headers

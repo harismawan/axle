@@ -36,8 +36,8 @@ Usage:
 Options:
   -v, --version <VERSION>  Version to install (default: latest; e.g. v0.1.0 or 0.1.0)
   -d, --dir <DIR>          Installation directory (default: ~/.local/bin, or /usr/local/bin as root)
-      --no-k8s             Install standalone binary compiled without Kubernetes controller (`--no-default-features`)
-      --standalone         Alias for --no-k8s
+      --standalone         Install standalone YAML-only binary (omits both K8s & Pangolin control planes; `--no-default-features`)
+      --no-k8s             Alias for --standalone (omits both K8s & Pangolin control planes)
       --flavor <FLAVOR>    Binary flavor: 'full' (default) or 'standalone'
       --repo <OWNER/REPO>  GitHub repository (default: harismawan/axle)
   -h, --help               Print this help message

@@ -498,6 +498,54 @@ pub(crate) fn read_bounded_key_file(path: &Path) -> Result<String, String> {
     })
 }
 
+const LAPI_CACHE_SHARDS: usize = 16;
+
+struct ShardedLapiCache {
+    seed: u64,
+    shards: [RwLock<LapiDecisionCache>; LAPI_CACHE_SHARDS],
+}
+
+impl ShardedLapiCache {
+    fn new() -> Self {
+        let mut seed_bytes = [0u8; 8];
+        let seed = if aws_lc_rs::rand::fill(&mut seed_bytes).is_ok() {
+            u64::from_ne_bytes(seed_bytes)
+        } else {
+            0x517c_c1b7_2722_0a95
+        };
+        Self {
+            seed,
+            shards: std::array::from_fn(|_| RwLock::new(LapiDecisionCache::new())),
+        }
+    }
+
+    #[inline]
+    fn shard_idx(&self, ip: &IpAddr) -> usize {
+        let h: u64 = match ip {
+            IpAddr::V4(v4) => u32::from(*v4) as u64,
+            IpAddr::V6(v6) => {
+                let n = u128::from(*v6);
+                (n as u64) ^ ((n >> 64) as u64)
+            }
+        };
+        // Mix per-instance random seed + splitmix64 multiplier so attackers with an IPv6 /64
+        // cannot predict or target a single shard.
+        (((h ^ self.seed).wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 60) as usize
+    }
+
+    #[inline]
+    fn get(&self, ip: &IpAddr, now: Instant) -> Option<DecisionAction> {
+        let shard = self.shards[self.shard_idx(ip)].read();
+        shard.get(ip, now)
+    }
+
+    fn insert(&self, ip: IpAddr, decision: CachedDecision, total_max_entries: usize) {
+        let per_shard = (total_max_entries / LAPI_CACHE_SHARDS).max(1);
+        let mut shard = self.shards[self.shard_idx(&ip)].write();
+        shard.insert(ip, decision, per_shard);
+    }
+}
+
 struct LapiDecisionCache {
     entries: HashMap<IpAddr, (CachedDecision, u64)>,
     evict_queue: VecDeque<(IpAddr, u64)>,
@@ -644,14 +692,65 @@ fn parse_decision_action(raw: &str) -> Option<DecisionAction> {
     }
 }
 
+struct ParsedStreamDelta {
+    deleted: Vec<(StreamTarget, i64, Option<DecisionAction>)>,
+    added: Vec<(StreamTarget, StreamEntry)>,
+}
+
+fn parse_stream_delta(
+    resp: StreamResponse,
+    now: Instant,
+    default_ttl: Duration,
+) -> ParsedStreamDelta {
+    let mut deleted = Vec::new();
+    if let Some(del) = resp.deleted {
+        deleted.reserve(del.len());
+        for d in del {
+            let Some(target) = canonicalize_stream_target(&d.scope, &d.value) else {
+                continue;
+            };
+            let action_opt = parse_decision_action(&d.decision_type);
+            deleted.push((target, d.id, action_opt));
+        }
+    }
+    let mut added = Vec::new();
+    if let Some(new_items) = resp.new {
+        added.reserve(new_items.len());
+        for d in new_items {
+            let Some(action) = parse_decision_action(&d.decision_type) else {
+                continue;
+            };
+            let Some(target) = canonicalize_stream_target(&d.scope, &d.value) else {
+                continue;
+            };
+            let dur = if d.duration.trim().is_empty() {
+                default_ttl
+            } else {
+                match parse_go_duration(&d.duration) {
+                    Some(dur) if !dur.is_zero() => {
+                        dur.min(Duration::from_secs(MAX_DECISION_SECONDS))
+                    }
+                    _ => continue,
+                }
+            };
+            let Some(expires_at) = now.checked_add(dur) else {
+                continue;
+            };
+            added.push((
+                target,
+                StreamEntry {
+                    id: d.id,
+                    action,
+                    expires_at,
+                },
+            ));
+        }
+    }
+    ParsedStreamDelta { deleted, added }
+}
+
 impl StreamDecisionStore {
-    fn apply_delta(
-        &mut self,
-        resp: StreamResponse,
-        is_startup: bool,
-        now: Instant,
-        default_ttl: Duration,
-    ) {
+    fn apply_parsed_delta(&mut self, delta: ParsedStreamDelta, is_startup: bool, now: Instant) {
         if is_startup {
             self.exact_ips.clear();
             self.v4_ranges.clear();
@@ -667,53 +766,31 @@ impl StreamDecisionStore {
             self.last_prune = Some(now);
         }
 
-        if let Some(deleted) = resp.deleted {
-            for d in deleted {
-                let Some(target) = canonicalize_stream_target(&d.scope, &d.value) else {
-                    continue;
-                };
-                let action_opt = parse_decision_action(&d.decision_type);
-                self.remove_entry(target, d.id, action_opt);
-            }
+        for (target, id, action_opt) in delta.deleted {
+            self.remove_entry(target, id, action_opt);
         }
 
-        if let Some(added) = resp.new {
-            let mut pruned_once = false;
-            for d in added {
-                let Some(action) = parse_decision_action(&d.decision_type) else {
-                    continue;
-                };
-                let Some(target) = canonicalize_stream_target(&d.scope, &d.value) else {
-                    continue;
-                };
-                let dur = if d.duration.trim().is_empty() {
-                    default_ttl
-                } else {
-                    match parse_go_duration(&d.duration) {
-                        Some(dur) if !dur.is_zero() => {
-                            dur.min(Duration::from_secs(MAX_DECISION_SECONDS))
-                        }
-                        _ => continue,
-                    }
-                };
-                let Some(expires_at) = now.checked_add(dur) else {
-                    continue;
-                };
-                if self.total_entries >= MAX_STREAM_ENTRIES && !pruned_once {
-                    self.prune_expired(now);
-                    self.last_prune = Some(now);
-                    pruned_once = true;
-                }
-                self.insert_entry(
-                    target,
-                    StreamEntry {
-                        id: d.id,
-                        action,
-                        expires_at,
-                    },
-                );
+        let mut pruned_once = false;
+        for (target, entry) in delta.added {
+            if self.total_entries >= MAX_STREAM_ENTRIES && !pruned_once {
+                self.prune_expired(now);
+                self.last_prune = Some(now);
+                pruned_once = true;
             }
+            self.insert_entry(target, entry);
         }
+    }
+
+    #[cfg(test)]
+    fn apply_delta(
+        &mut self,
+        resp: StreamResponse,
+        is_startup: bool,
+        now: Instant,
+        default_ttl: Duration,
+    ) {
+        let delta = parse_stream_delta(resp, now, default_ttl);
+        self.apply_parsed_delta(delta, is_startup, now);
     }
 
     fn insert_entry(&mut self, target: StreamTarget, entry: StreamEntry) {
@@ -1058,26 +1135,59 @@ async fn poll_stream_once(state: &StreamPollerState) {
         }
     };
 
-    let trimmed = body_bytes.trim_ascii();
-    let parsed: StreamResponse = if trimmed.is_empty() || trimmed == b"null" {
-        StreamResponse {
-            deleted: None,
-            new: None,
-        }
-    } else {
-        match serde_json::from_slice(trimmed) {
-            Ok(r) => r,
-            Err(e) => {
+    // Offload up-to-32 MiB JSON deserialization + CIDR/duration parsing (and full startup store
+    // construction) to `spawn_blocking` so Tokio async workers are never stalled.
+    enum PreparedStreamUpdate {
+        StartupStore(StreamDecisionStore),
+        Delta(ParsedStreamDelta),
+    }
+    let default_ttl = state.default_ttl;
+    let now = Instant::now();
+    let prepared =
+        match tokio::task::spawn_blocking(move || -> Result<PreparedStreamUpdate, String> {
+            let trimmed = body_bytes.trim_ascii();
+            let parsed: StreamResponse = if trimmed.is_empty() || trimmed == b"null" {
+                StreamResponse {
+                    deleted: None,
+                    new: None,
+                }
+            } else {
+                serde_json::from_slice(trimmed).map_err(|e| e.to_string())?
+            };
+            let delta = parse_stream_delta(parsed, now, default_ttl);
+            if is_startup {
+                let mut fresh = StreamDecisionStore::default();
+                fresh.apply_parsed_delta(delta, true, now);
+                Ok(PreparedStreamUpdate::StartupStore(fresh))
+            } else {
+                Ok(PreparedStreamUpdate::Delta(delta))
+            }
+        })
+        .await
+        {
+            Ok(Ok(u)) => u,
+            Ok(Err(e)) => {
                 debug!(error = %e, "failed to parse CrowdSec stream JSON");
                 record_stream_failure(state, "invalid CrowdSec stream JSON");
                 return;
             }
-        }
-    };
+            Err(e) => {
+                debug!(error = %e, "CrowdSec stream parse task failed");
+                record_stream_failure(state, "CrowdSec stream parse task failed");
+                return;
+            }
+        };
 
     {
         let mut store = state.store.write();
-        store.apply_delta(parsed, is_startup, Instant::now(), state.default_ttl);
+        match prepared {
+            PreparedStreamUpdate::StartupStore(fresh) => {
+                *store = fresh;
+            }
+            PreparedStreamUpdate::Delta(delta) => {
+                store.apply_parsed_delta(delta, false, now);
+            }
+        }
     }
     state.consecutive_failures.store(0, Ordering::Release);
     state.startup_done.store(true, Ordering::Release);
@@ -1111,7 +1221,7 @@ pub struct CompiledCrowdSec {
     consecutive_lapi_failures: AtomicU64,
     lapi_backoff_until: Mutex<Option<Instant>>,
     lapi_probe_in_flight: AtomicBool,
-    lapi_cache: Mutex<LapiDecisionCache>,
+    lapi_cache: ShardedLapiCache,
     inflight_lapi: Mutex<HashMap<IpAddr, watch::Receiver<bool>>>,
     /// Caps total concurrent outbound LAPI requests across ALL modes (including `crowdsecMode: "none"`).
     lapi_inflight_sem: tokio::sync::Semaphore,
@@ -1256,6 +1366,13 @@ impl Drop for ProbeGuard<'_> {
 impl CompiledCrowdSec {
     /// Compile a `CrowdSecConfig`. Returns `Ok(None)` when `enabled: false`.
     pub fn compile(cfg: &CrowdSecConfig) -> Result<Option<Self>, String> {
+        Self::compile_with_server_cfg(cfg, &ServerConfig::default())
+    }
+
+    pub fn compile_with_server_cfg(
+        cfg: &CrowdSecConfig,
+        server_cfg: &ServerConfig,
+    ) -> Result<Option<Self>, String> {
         if !cfg.enabled {
             return Ok(None);
         }
@@ -1488,7 +1605,7 @@ impl CompiledCrowdSec {
                 Some(pem_buf.as_slice())
             };
             let client = build_upstream_client_with_tls(
-                &ServerConfig::default(),
+                server_cfg,
                 ca_pem_opt,
                 cfg.crowdsec_lapi_tls_insecure_verify,
             )
@@ -1508,7 +1625,7 @@ impl CompiledCrowdSec {
         let (stream_state, stream_stop_tx) = if mode == CrowdSecMode::Stream {
             let stream_client = custom_client
                 .clone()
-                .unwrap_or_else(|| build_upstream_client(&ServerConfig::default()));
+                .unwrap_or_else(|| build_upstream_client(server_cfg));
             let (stop_tx, stop_rx) = watch::channel(false);
             let (first_poll_tx, first_poll_rx) = watch::channel(false);
             let st = Arc::new(StreamPollerState {
@@ -1548,7 +1665,7 @@ impl CompiledCrowdSec {
             consecutive_lapi_failures: AtomicU64::new(0),
             lapi_backoff_until: Mutex::new(None),
             lapi_probe_in_flight: AtomicBool::new(false),
-            lapi_cache: Mutex::new(LapiDecisionCache::new()),
+            lapi_cache: ShardedLapiCache::new(),
             inflight_lapi: Mutex::new(HashMap::new()),
             lapi_inflight_sem: tokio::sync::Semaphore::new(MAX_LAPI_INFLIGHT),
             stream_state,
@@ -1667,12 +1784,22 @@ impl CompiledCrowdSec {
                     return CrowdSecOutcome::Block(self.ban_response());
                 }
                 DecisionAction::Captcha => {
+                    let effective_tls = is_tls
+                        || (self.trusted_proxies.is_trusted(peer_ip.to_canonical())
+                            && parts
+                                .headers
+                                .get_all("x-forwarded-proto")
+                                .iter()
+                                .next_back()
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(|s| s.rsplit(',').next())
+                                .is_some_and(|p| p.trim().eq_ignore_ascii_case("https")));
                     match self
                         .handle_captcha(
                             parts,
                             incoming_body,
                             client_ip,
-                            is_tls,
+                            effective_tls,
                             client,
                             body_read_deadline,
                         )
@@ -1916,8 +2043,7 @@ impl CompiledCrowdSec {
 
         if use_cache {
             let now = Instant::now();
-            let cache = self.lapi_cache.lock();
-            if let Some(action) = cache.get(&client_ip, now) {
+            if let Some(action) = self.lapi_cache.get(&client_ip, now) {
                 return action;
             }
         }
@@ -1958,8 +2084,7 @@ impl CompiledCrowdSec {
                     let _ = tokio::time::timeout(wait_budget, rx.wait_for(|&done| done)).await;
                     let cached = {
                         let now = Instant::now();
-                        let cache = self.lapi_cache.lock();
-                        cache.get(&client_ip, now)
+                        self.lapi_cache.get(&client_ip, now)
                     };
                     if let Some(action) = cached {
                         return action;
@@ -2088,8 +2213,7 @@ impl CompiledCrowdSec {
 
         if use_cache {
             if let Some(expires_at) = Instant::now().checked_add(self.decision_ttl) {
-                let mut cache = self.lapi_cache.lock();
-                cache.insert(
+                self.lapi_cache.insert(
                     client_ip,
                     CachedDecision { action, expires_at },
                     MAX_LAPI_CACHE_ENTRIES,
@@ -2495,33 +2619,7 @@ fn form_urlencode(s: &str) -> String {
 }
 
 fn form_urldecode(raw: &[u8]) -> String {
-    let mut out = Vec::with_capacity(raw.len());
-    let mut i = 0;
-    while i < raw.len() {
-        match raw[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < raw.len() => {
-                if let (Some(hi), Some(lo)) = (
-                    crate::util::hex_nibble(raw[i + 1]),
-                    crate::util::hex_nibble(raw[i + 2]),
-                ) {
-                    out.push((hi << 4) | lo);
-                    i += 3;
-                } else {
-                    out.push(b'%');
-                    i += 1;
-                }
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    crate::util::form_urldecode(raw)
 }
 
 fn remove_from_range_map<K: Eq + std::hash::Hash, V>(

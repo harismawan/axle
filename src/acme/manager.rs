@@ -79,7 +79,7 @@ impl Default for AcmeManagerConfig {
 
 /// Desired TLS domain set (e.g. exact `["app.example.com"]` or wildcard `["*.example.com", "example.com"]`),
 /// optionally tagged with a Traefik `certResolver` name for multi-resolver challenge routing.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DesiredCertOrder {
     pub main: String,
     pub sans: Vec<String>,
@@ -168,7 +168,19 @@ impl AcmeManager {
         if cfg.tls_enabled {
             if let (Some(cert_path), Some(key_path)) = (&cfg.static_cert_path, &cfg.static_key_path)
             {
-                match (std::fs::read(cert_path), std::fs::read(key_path)) {
+                let cert_res = crate::util::read_bounded_regular_file(
+                    cert_path,
+                    "static_cert",
+                    MAX_TLS_FILE_BYTES as u64,
+                    true,
+                );
+                let key_res = crate::util::read_bounded_regular_file(
+                    key_path,
+                    "static_key",
+                    MAX_TLS_FILE_BYTES as u64,
+                    true,
+                );
+                match (cert_res, key_res) {
                     (Ok(cert_pem), Ok(key_pem)) => match parse_cert_metadata(&cert_pem, &key_pem) {
                         Ok(cert) => {
                             info!(
@@ -804,8 +816,10 @@ impl AcmeManager {
         };
 
         let mut client: Option<AcmeClient> = None;
+        let mut ignore_saved_kid = false;
         let mut init_backoff: Option<(Instant, Duration)> = None;
-        let mut backoff: HashMap<String, (Instant, Duration)> = HashMap::new();
+        let mut account_reset_backoff: Option<Duration> = None;
+        let mut backoff: HashMap<DesiredCertOrder, (Instant, Duration)> = HashMap::new();
         let mut renewal_tick = tokio::time::interval(RENEWAL_CHECK_INTERVAL);
         renewal_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -815,13 +829,14 @@ impl AcmeManager {
             let any_uncovered = orders.iter().any(|o| !self.is_order_covered(o));
             if !any_uncovered {
                 init_backoff = None;
+                account_reset_backoff = None;
             }
-            // Prune backoff entries for removed or already-covered domains so `next_backoff_sleep`
-            // never busy-polls every 1s after a failing domain is removed or covered by a wildcard/static cert.
-            backoff.retain(|domain, _| {
+            // Prune backoff entries for removed or already-covered orders so `next_backoff_sleep`
+            // never busy-polls every 1s after a failing order is removed or covered by a wildcard/static cert.
+            backoff.retain(|order_key, _| {
                 orders
                     .iter()
-                    .any(|o| &o.main == domain && !self.is_order_covered(o))
+                    .any(|o| o == order_key && !self.is_order_covered(o))
             });
             let pending: Vec<DesiredCertOrder> = orders
                 .into_iter()
@@ -829,7 +844,7 @@ impl AcmeManager {
                     if self.is_order_covered(o) {
                         return false;
                     }
-                    if let Some((retry_at, _)) = backoff.get(&o.main) {
+                    if let Some((retry_at, _)) = backoff.get(o) {
                         if Instant::now() < *retry_at {
                             return false;
                         }
@@ -838,21 +853,26 @@ impl AcmeManager {
                 })
                 .collect();
 
-            if !pending.is_empty() {
+            let had_pending = !pending.is_empty();
+            if had_pending {
                 if client.is_none()
                     && init_backoff.is_none_or(|(retry_at, _)| Instant::now() >= retry_at)
                 {
                     match storage.load_or_create_account_key() {
                         Ok(key) => {
                             let thumbprint = key.jwk_thumbprint();
-                            let existing_kid = storage
-                                .load_account_meta()
-                                .filter(|m| {
-                                    m.directory_url == self.cfg.directory_url
-                                        && (m.jwk_thumbprint.is_empty()
-                                            || m.jwk_thumbprint == thumbprint)
-                                })
-                                .map(|m| m.kid);
+                            let existing_kid = if ignore_saved_kid {
+                                None
+                            } else {
+                                storage
+                                    .load_account_meta()
+                                    .filter(|m| {
+                                        m.directory_url == self.cfg.directory_url
+                                            && (m.jwk_thumbprint.is_empty()
+                                                || m.jwk_thumbprint == thumbprint)
+                                    })
+                                    .map(|m| m.kid)
+                            };
                             match AcmeClient::init_with_eab(
                                 http_client.clone(),
                                 &self.cfg.directory_url,
@@ -871,6 +891,7 @@ impl AcmeManager {
                                         jwk_thumbprint: c.account_thumbprint(),
                                     });
                                     client = Some(c);
+                                    ignore_saved_kid = false;
                                     init_backoff = None;
                                 }
                                 Err(e) => {
@@ -900,6 +921,7 @@ impl AcmeManager {
                     }
                 }
 
+                let mut account_missing = false;
                 if let Some(ref acme) = client {
                     let mut issued_any = false;
                     for order in pending {
@@ -907,6 +929,7 @@ impl AcmeManager {
                             return;
                         }
                         let domains = order.all_domains();
+                        let storage_key = order_storage_key(&order);
                         let challenge_type = self.challenge_for_resolver(order.resolver.as_deref());
                         debug!(
                             domains = ?domains,
@@ -934,7 +957,7 @@ impl AcmeManager {
                                     Ok(mut meta) => {
                                         meta.resolver = order.resolver.clone();
                                         if let Err(e) =
-                                            storage.save_cert(&order.main, &cert_pem, &key_pem)
+                                            storage.save_cert(&storage_key, &cert_pem, &key_pem)
                                         {
                                             warn!(domain = %order.main, error = %e, "failed to persist issued ACME cert");
                                         }
@@ -956,12 +979,12 @@ impl AcmeManager {
                                                 && c.sans.iter().all(|s| new_sans.contains(s));
                                             !superseded
                                         });
-                                        backoff.remove(&order.main);
+                                        backoff.remove(&order);
                                         issued_any = true;
                                     }
                                     Err(e) => {
                                         let next_delay = backoff
-                                            .get(&order.main)
+                                            .get(&order)
                                             .map(|(_, d)| (*d * 2).min(FAILURE_BACKOFF_MAX))
                                             .unwrap_or(FAILURE_BACKOFF_INITIAL);
                                         warn!(
@@ -971,24 +994,37 @@ impl AcmeManager {
                                             "failed to parse newly issued ACME cert; keeping previous cert on disk and backing off"
                                         );
                                         backoff.insert(
-                                            order.main.clone(),
+                                            order,
                                             (Instant::now() + next_delay, next_delay),
                                         );
                                     }
                                 }
                             }
                             Err(e) => {
+                                if e.message.contains("accountDoesNotExist") {
+                                    warn!(
+                                        error = %e,
+                                        "ACME account kid no longer exists on server; clearing cached client to re-register"
+                                    );
+                                    account_missing = true;
+                                    break;
+                                }
+                                let prev_base = backoff.get(&order).map(|(_, d)| *d);
                                 let (next_delay, next_backoff_base) =
                                     if let Some(ra) = e.retry_after {
                                         let clamped =
                                             ra.clamp(Duration::from_secs(5), FAILURE_BACKOFF_MAX);
-                                        // Reset exponential base so recovery right after a server
-                                        // 429 Retry-After window does not inherit inflated backoff.
-                                        (clamped, FAILURE_BACKOFF_INITIAL)
+                                        // Escalate exponential floor on consecutive failures so
+                                        // repeated `Retry-After: 0` / past-date 429/503 responses
+                                        // can never trigger a 720 req/hr retry storm.
+                                        let exp_next = prev_base
+                                            .map(|d| (d * 2).min(FAILURE_BACKOFF_MAX))
+                                            .unwrap_or(Duration::from_secs(5));
+                                        let effective = clamped.max(exp_next);
+                                        (effective, effective.max(FAILURE_BACKOFF_INITIAL))
                                     } else {
-                                        let d = backoff
-                                            .get(&order.main)
-                                            .map(|(_, d)| (*d * 2).min(FAILURE_BACKOFF_MAX))
+                                        let d = prev_base
+                                            .map(|d| (d * 2).min(FAILURE_BACKOFF_MAX))
                                             .unwrap_or(FAILURE_BACKOFF_INITIAL);
                                         (d, d)
                                     };
@@ -999,26 +1035,43 @@ impl AcmeManager {
                                     "ACME certificate issuance failed; backing off"
                                 );
                                 backoff.insert(
-                                    order.main.clone(),
+                                    order,
                                     (Instant::now() + next_delay, next_backoff_base),
                                 );
                             }
                         }
                     }
                     if issued_any {
+                        account_reset_backoff = None;
                         self.rebuild_tls_acceptor();
                         self.sync_and_export_traefik_acme_async(Some(
                             acme.account_kid().to_string(),
                         ))
                         .await;
+                    } else if !account_missing {
+                        account_reset_backoff = None;
                     }
+                }
+                if account_missing {
+                    client = None;
+                    ignore_saved_kid = true;
+                    let next_delay = account_reset_backoff
+                        .map(|d| (d * 2).min(FAILURE_BACKOFF_MAX))
+                        .unwrap_or(Duration::from_secs(5));
+                    account_reset_backoff = Some(next_delay);
+                    init_backoff = Some((Instant::now() + next_delay, next_delay));
                 }
             }
 
             let next_backoff_sleep = backoff
                 .values()
                 .map(|(t, _)| t.saturating_duration_since(Instant::now()))
-                .chain(init_backoff.map(|(t, _)| t.saturating_duration_since(Instant::now())))
+                .chain(
+                    (had_pending && client.is_none())
+                        .then_some(init_backoff)
+                        .flatten()
+                        .map(|(t, _)| t.saturating_duration_since(Instant::now())),
+                )
                 .min();
 
             tokio::select! {
@@ -1034,6 +1087,35 @@ impl AcmeManager {
             }
         }
     }
+}
+
+/// Build a collision-free storage filename stem for a `DesiredCertOrder`: keeps `<main>` for
+/// single-domain orders (backwards-compatible with existing `certs/<main>.pem`) and appends a
+/// short SHA-256 suffix of sorted SANs/resolver when SANs or a resolver distinguish sibling orders.
+fn order_storage_key(order: &DesiredCertOrder) -> String {
+    if order.sans.is_empty() && order.resolver.is_none() {
+        return order.main.clone();
+    }
+    use sha2::{Digest as _, Sha256};
+    let mut h = Sha256::new();
+    h.update(order.main.as_bytes());
+    h.update([0]);
+    let mut sorted_sans = order.sans.clone();
+    sorted_sans.sort();
+    sorted_sans.dedup();
+    for s in &sorted_sans {
+        h.update(s.as_bytes());
+        h.update([0]);
+    }
+    if let Some(res) = &order.resolver {
+        h.update(b"r:");
+        h.update(res.as_bytes());
+    }
+    let digest = h.finalize();
+    format!(
+        "{}-{:02x}{:02x}{:02x}{:02x}",
+        order.main, digest[0], digest[1], digest[2], digest[3]
+    )
 }
 
 fn normalize_path_for_compare(path: &std::path::Path) -> PathBuf {

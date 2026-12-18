@@ -260,8 +260,11 @@ impl CompiledForwardAuth {
             }
             None => {
                 for (name, val) in effective_headers.iter() {
-                    if is_hop_by_hop_or_framing(name.as_str())
+                    let lower = name.as_str();
+                    if is_hop_by_hop_or_framing(lower)
                         || conn_nominated.iter().any(|c| c == name)
+                        || (!self.trust_forward_header
+                            && matches!(lower, "x-real-ip" | "forwarded"))
                     {
                         continue;
                     }
