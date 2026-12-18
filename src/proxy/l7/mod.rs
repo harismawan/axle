@@ -30,8 +30,8 @@ use crate::proxy::l7::fast_http1::{
     FastHttp1Stream, FastPoolConfig, FastPoolHandle, ProxyBodyError,
 };
 use crate::proxy::l7::passthrough::{
-    execute_passthrough, is_h2_websocket_connect, is_websocket_upgrade, PassthroughBody,
-    PassthroughReqBody, WsTunnelTracker, WsUpgradeMode,
+    execute_passthrough, execute_passthrough_backend, is_h2_websocket_connect,
+    is_websocket_upgrade, PassthroughBody, PassthroughReqBody, WsTunnelTracker, WsUpgradeMode,
 };
 use crate::proxy::l7::upstream::UpstreamHeaderCtx;
 use crate::router::{RouteMatch, Router};
@@ -336,6 +336,17 @@ pub struct GatewayState {
     pub per_host_tls: Option<Arc<arc_swap::ArcSwap<Option<Arc<crate::tls::PerHostTlsConfig>>>>>,
     #[cfg(feature = "pangolin")]
     pub pangolin_access_log: Option<Arc<crate::pangolin::access_log::PangolinAccessLog>>,
+    #[cfg(feature = "pangolin")]
+    pub https_tcp_passthrough: Arc<Vec<crate::proxy::l4::tcp::TcpRoute>>,
+    #[cfg(feature = "pangolin")]
+    pub ping_on_web: bool,
+    #[cfg(feature = "pangolin")]
+    pub traefik_api_enabled: bool,
+    #[cfg(feature = "pangolin")]
+    pub traefik_api_snapshot:
+        Option<Arc<arc_swap::ArcSwap<crate::pangolin::traefik_api::TraefikApiSnapshot>>>,
+    #[cfg(feature = "pangolin")]
+    pub acme_manager: Option<Arc<crate::acme::manager::AcmeManager>>,
 }
 
 impl GatewayState {
@@ -510,10 +521,20 @@ impl GatewayState {
                 .all_endpoints()
                 .flat_map(|ep| {
                     let key = ep.metrics_key.clone();
+                    let fb_keys = (0..ep.fallback_backends.len()).map({
+                        let key = key.clone();
+                        move |idx| (key.clone(), 1_000_000usize.saturating_add(idx))
+                    });
                     let mirror_key = ep.mirror.as_ref().map(|_| (key.clone(), usize::MAX));
+                    let extra_mirror_keys = (0..ep.extra_mirrors.len()).map({
+                        let key = key.clone();
+                        move |idx| (key.clone(), usize::MAX - 1 - idx)
+                    });
                     (0..ep.backends.len())
                         .map(move |idx| (key.clone(), idx))
+                        .chain(fb_keys)
                         .chain(mirror_key)
+                        .chain(extra_mirror_keys)
                 })
                 .collect();
             metrics.prune_unused(&active_endpoints, &active_backends);
@@ -534,7 +555,14 @@ impl GatewayState {
         if spawn_bg && tokio::runtime::Handle::try_current().is_ok() {
             for ep in compiled.all_endpoints() {
                 let mirror_backend = ep.mirror.as_ref().map(|m| m.backend.as_ref());
-                for backend in ep.backends.iter().chain(mirror_backend) {
+                let extra_mirror_backends = ep.extra_mirrors.iter().map(|m| m.backend.as_ref());
+                for backend in ep
+                    .backends
+                    .iter()
+                    .chain(ep.fallback_backends.iter())
+                    .chain(mirror_backend)
+                    .chain(extra_mirror_backends)
+                {
                     if let Some(pool) = &backend.health_pool {
                         let (host_override_bytes, preserve_host) = match &backend.host_override {
                             HostOverride::Default => (None, false),
@@ -622,6 +650,18 @@ impl GatewayState {
             per_host_tls: prev.and_then(|p| p.per_host_tls.clone()),
             #[cfg(feature = "pangolin")]
             pangolin_access_log: prev.and_then(|p| p.pangolin_access_log.clone()),
+            #[cfg(feature = "pangolin")]
+            https_tcp_passthrough: prev
+                .map(|p| Arc::clone(&p.https_tcp_passthrough))
+                .unwrap_or_else(|| Arc::new(Vec::new())),
+            #[cfg(feature = "pangolin")]
+            ping_on_web: prev.is_some_and(|p| p.ping_on_web),
+            #[cfg(feature = "pangolin")]
+            traefik_api_enabled: prev.is_some_and(|p| p.traefik_api_enabled),
+            #[cfg(feature = "pangolin")]
+            traefik_api_snapshot: prev.and_then(|p| p.traefik_api_snapshot.clone()),
+            #[cfg(feature = "pangolin")]
+            acme_manager: prev.and_then(|p| p.acme_manager.clone()),
         })
     }
 
@@ -885,22 +925,82 @@ fn try_serve_operational(
         return Some(json_or_head_response(StatusCode::OK, body, is_head));
     }
     if !is_head && state.config.server.metrics_enabled && path == "/__metrics" {
-        let mut text = state.metrics.render_prometheus();
-        append_operational_metrics(state, &mut text);
-        if state.cluster.is_some() {
-            state.metrics.append_cluster_prometheus(&mut text);
-        }
-        let resp = Response::builder()
-            .status(StatusCode::OK)
-            .header(
-                CONTENT_TYPE,
-                HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
-            )
-            .body(full_body(Bytes::from(text)))
-            .unwrap();
-        return Some(resp);
+        return Some(render_prometheus_response(state));
     }
     None
+}
+
+fn render_prometheus_response(state: &GatewayState) -> Response<ProxyBody> {
+    let mut text = state.metrics.render_prometheus();
+    append_operational_metrics(state, &mut text);
+    if state.cluster.is_some() {
+        state.metrics.append_cluster_prometheus(&mut text);
+    }
+    #[cfg(feature = "pangolin")]
+    if state.metrics.has_traefik_metrics() {
+        let certs = state
+            .acme_manager
+            .as_ref()
+            .map(|mgr| mgr.active_certs_metadata())
+            .unwrap_or_default();
+        state.metrics.append_traefik_prometheus(&mut text, &certs);
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+        )
+        .body(full_body(Bytes::from(text)))
+        .unwrap()
+}
+
+/// Traefik-compatible `/ping` response: `200 OK` ("OK") normally, `503 Service Unavailable`
+/// while draining for graceful shutdown.
+fn ping_response(state: &GatewayState, is_head: bool) -> Response<ProxyBody> {
+    let (status, text): (StatusCode, &'static [u8]) = if state.metrics.is_draining() {
+        (StatusCode::SERVICE_UNAVAILABLE, b"Service Unavailable")
+    } else {
+        (StatusCode::OK, b"OK")
+    };
+    let len = text.len();
+    let body = if is_head {
+        Bytes::new()
+    } else {
+        Bytes::from_static(text)
+    };
+    let mut builder = Response::builder().status(status).header(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    if is_head {
+        builder = builder.header(CONTENT_LENGTH, HeaderValue::from(len));
+    }
+    builder.body(full_body(body)).unwrap()
+}
+
+fn try_serve_ping(
+    state: &GatewayState,
+    method: &Method,
+    path: &str,
+) -> Option<Response<ProxyBody>> {
+    if path != "/ping" {
+        return None;
+    }
+    if *method == Method::GET || *method == Method::HEAD {
+        return Some(ping_response(state, *method == Method::HEAD));
+    }
+    Some(
+        Response::builder()
+            .status(StatusCode::METHOD_NOT_ALLOWED)
+            .header(http::header::ALLOW, HeaderValue::from_static("GET, HEAD"))
+            .header(
+                CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            )
+            .body(full_body(Bytes::from_static(b"Method Not Allowed")))
+            .unwrap(),
+    )
 }
 
 fn append_operational_metrics(state: &GatewayState, out: &mut String) {
@@ -933,9 +1033,21 @@ fn append_operational_metrics(state: &GatewayState, out: &mut String) {
             .enumerate()
             .map(|(i, b)| (i.to_string(), b))
             .chain(
+                ep.fallback_backends
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| (format!("fallback-{i}"), b)),
+            )
+            .chain(
                 ep.mirror
                     .as_ref()
                     .map(|m| ("mirror".to_string(), m.backend.as_ref())),
+            )
+            .chain(
+                ep.extra_mirrors
+                    .iter()
+                    .enumerate()
+                    .map(|(i, m)| (format!("mirror-{}", i + 1), m.backend.as_ref())),
             );
 
         for (b_label, backend) in indexed_backends {
@@ -1015,13 +1127,62 @@ fn append_operational_metrics(state: &GatewayState, out: &mut String) {
 }
 
 /// Request handler for the dedicated admin listener (`server.admin_listen`).
-/// Only serves built-in operational endpoints (`/__health`, `/__ready`, `/__metrics`).
+/// Serves built-in operational endpoints (`/__health`, `/__ready`, `/__metrics`, `/ping`),
+/// plus optional Pangolin Traefik v3 REST API (`/api/*`) and `/metrics` alias when enabled.
 pub async fn handle_admin_request(
     state: &GatewayState,
     req: Request<Incoming>,
 ) -> Result<Response<ProxyBody>, std::convert::Infallible> {
-    if let Some(resp) = try_serve_operational(state, req.method(), req.uri().path()) {
+    let path = req.uri().path();
+    if let Some(resp) = try_serve_operational(state, req.method(), path) {
         return Ok(resp);
+    }
+    if let Some(resp) = try_serve_ping(state, req.method(), path) {
+        return Ok(resp);
+    }
+    #[cfg(feature = "pangolin")]
+    {
+        if state.metrics.has_traefik_metrics() && *req.method() == Method::GET && path == "/metrics"
+        {
+            return Ok(render_prometheus_response(state));
+        }
+        if state.traefik_api_enabled && (path == "/api" || path.starts_with("/api/")) {
+            return Ok(crate::pangolin::traefik_api::handle_traefik_api(
+                state,
+                req.method(),
+                req.uri(),
+            ));
+        }
+    }
+    Ok(json_response(
+        StatusCode::NOT_FOUND,
+        Bytes::from_static(br#"{"error":"not found"}"#),
+    ))
+}
+
+/// Request handler for the dedicated Traefik v3 read-only API listener (`--traefik-api-listen`).
+/// Serves `/ping`, `/api/*`, and (when `--traefik-metrics` is enabled) `/metrics` and `/__metrics`.
+#[cfg(feature = "pangolin")]
+pub async fn handle_traefik_api_request(
+    state: &GatewayState,
+    req: Request<Incoming>,
+) -> Result<Response<ProxyBody>, std::convert::Infallible> {
+    let path = req.uri().path();
+    if let Some(resp) = try_serve_ping(state, req.method(), path) {
+        return Ok(resp);
+    }
+    if state.metrics.has_traefik_metrics()
+        && *req.method() == Method::GET
+        && (path == "/metrics" || path == "/__metrics")
+    {
+        return Ok(render_prometheus_response(state));
+    }
+    if path == "/api" || path.starts_with("/api/") {
+        return Ok(crate::pangolin::traefik_api::handle_traefik_api(
+            state,
+            req.method(),
+            req.uri(),
+        ));
     }
     Ok(json_response(
         StatusCode::NOT_FOUND,
@@ -1335,7 +1496,15 @@ async fn handle_request_parts(
     let has_pangolin_log = state.pangolin_access_log.is_some();
     #[cfg(not(feature = "pangolin"))]
     let has_pangolin_log = false;
-    let start = if metrics_enabled || state.config.any_access_log || has_pangolin_log {
+    #[cfg(feature = "pangolin")]
+    let has_traefik_metrics = state.metrics.has_traefik_metrics();
+    #[cfg(not(feature = "pangolin"))]
+    let has_traefik_metrics = false;
+    let start = if metrics_enabled
+        || has_traefik_metrics
+        || state.config.any_access_log
+        || has_pangolin_log
+    {
         Some(Instant::now())
     } else {
         None
@@ -1347,6 +1516,17 @@ async fn handle_request_parts(
         if let Some(resp) = try_serve_operational(state, &parts.method, parts.uri.path()) {
             return Ok(resp);
         }
+    }
+
+    // Opt-in Traefik-compatible `GET`/`HEAD /ping` on plain-HTTP listener (`--ping-on-web`)
+    // intercepted before route dispatch and HTTPS redirects so it never leaks to upstream.
+    #[cfg(feature = "pangolin")]
+    if !is_tls
+        && state.ping_on_web
+        && parts.uri.path() == "/ping"
+        && (parts.method == Method::GET || parts.method == Method::HEAD)
+    {
+        return Ok(ping_response(state, parts.method == Method::HEAD));
     }
 
     let _in_flight_guard = if metrics_enabled {
@@ -1432,47 +1612,10 @@ async fn handle_request_parts(
         }
     };
 
-    // Serve active ACME HTTP-01 challenge responses on plain HTTP before HTTPS redirects or routing,
-    // bound to the validated request Host and strict RFC 8555 token syntax.
-    #[cfg(feature = "pangolin")]
-    if !is_tls && (parts.method == Method::GET || parts.method == Method::HEAD) {
-        if let Some(store) = &state.acme_challenges {
-            if let Some(token) = path.strip_prefix("/.well-known/acme-challenge/") {
-                if crate::acme::challenge::is_valid_acme_token_syntax(token) {
-                    let key_auth_opt = validated_host.and_then(|raw_host| {
-                        crate::router::with_normalized_host(raw_host, |norm| {
-                            store.get_for_domain(norm, token)
-                        })
-                    });
-                    if let Some(key_auth) = key_auth_opt {
-                        let content_len = key_auth.len();
-                        let body = if parts.method == Method::HEAD {
-                            Bytes::new()
-                        } else {
-                            Bytes::from(key_auth)
-                        };
-                        let resp = Response::builder()
-                            .status(StatusCode::OK)
-                            .header(CONTENT_TYPE, HeaderValue::from_static("text/plain"))
-                            .header(
-                                "x-content-type-options",
-                                HeaderValue::from_static("nosniff"),
-                            )
-                            .header(CONTENT_LENGTH, HeaderValue::from(content_len))
-                            .body(full_body(body))
-                            .unwrap();
-                        return Ok(finish_early(resp, None));
-                    }
-                }
-            }
-        }
-    }
-
-    let https_redirect = https_redirect_cfg.filter(|hr| hr.should_redirect(path));
-
     // Enforce standalone listener mTLS policy consistency across live SIGHUP rotations (CRL
     // revocations, CA rotations, or `optional` -> `required` upgrades): force persistent
     // HTTP/1.1, HTTP/2, and HTTP/3 sessions to re-handshake with `421 Misdirected Request`.
+    // Must execute BEFORE ACME HTTP-01 over HTTPS so stale/mismatched TLS sessions never bypass mTLS.
     if is_tls && state.config.listener_mtls_policy_hash != handshake_listener_mtls_policy {
         state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
         let mut resp = error_json(
@@ -1510,6 +1653,46 @@ async fn handle_request_parts(
             }
         }
     }
+
+    // Serve active ACME HTTP-01 challenge responses on both HTTP and HTTPS before redirects or
+    // routing, bound to the validated request Host and strict RFC 8555 token syntax. Supporting
+    // HTTPS as well handles RFC 8555 §8.3 HTTP->HTTPS redirects and CDNs (e.g. Cloudflare SSL
+    // Full) that forward `/.well-known/acme-challenge/*` to origin port 443.
+    #[cfg(feature = "pangolin")]
+    if parts.method == Method::GET || parts.method == Method::HEAD {
+        if let Some(store) = &state.acme_challenges {
+            if let Some(token) = path.strip_prefix("/.well-known/acme-challenge/") {
+                if crate::acme::challenge::is_valid_acme_token_syntax(token) {
+                    let key_auth_opt = validated_host.and_then(|raw_host| {
+                        crate::router::with_normalized_host(raw_host, |norm| {
+                            store.get_for_domain(norm, token)
+                        })
+                    });
+                    if let Some(key_auth) = key_auth_opt {
+                        let content_len = key_auth.len();
+                        let body = if parts.method == Method::HEAD {
+                            Bytes::new()
+                        } else {
+                            Bytes::from(key_auth)
+                        };
+                        let resp = Response::builder()
+                            .status(StatusCode::OK)
+                            .header(CONTENT_TYPE, HeaderValue::from_static("text/plain"))
+                            .header(
+                                "x-content-type-options",
+                                HeaderValue::from_static("nosniff"),
+                            )
+                            .header(CONTENT_LENGTH, HeaderValue::from(content_len))
+                            .body(full_body(body))
+                            .unwrap();
+                        return Ok(finish_early(resp, None));
+                    }
+                }
+            }
+        }
+    }
+
+    let https_redirect = https_redirect_cfg.filter(|hr| hr.should_redirect(path));
 
     // Validate request paths before Traefik rule matching so dot-segment traversal (`/public/../admin`),
     // repeated slashes (`//admin`), backslashes, and non-'/' paths (`OPTIONS *`) cannot bypass
@@ -1585,26 +1768,58 @@ async fn handle_request_parts(
             .get(ACCESS_CONTROL_REQUEST_METHOD)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| Method::from_bytes(s.as_bytes()).ok());
+        #[cfg(feature = "pangolin")]
+        let has_traefik = state.router.has_traefik_routes();
+        #[cfg(not(feature = "pangolin"))]
+        let has_traefik = false;
+
         let is_browser_preflight = req_method.is_some()
-            || state
-                .router
-                .find_for_request(
+            || (!has_traefik
+                && state
+                    .router
+                    .find_for_request(
+                        is_tls,
+                        req_host,
+                        &Method::OPTIONS,
+                        path,
+                        &parts.headers,
+                        parts.uri.query(),
+                    )
+                    .is_none());
+        if is_browser_preflight {
+            let preflight_ep = {
+                #[cfg(feature = "pangolin")]
+                if has_traefik {
+                    state
+                        .router
+                        .find_traefik_route(
+                            is_tls,
+                            req_host,
+                            req_method.as_ref().unwrap_or(&Method::OPTIONS),
+                            path,
+                            &parts.headers,
+                            parts.uri.query(),
+                            client_ip,
+                        )
+                        .map(|m| m.endpoint)
+                } else {
+                    state.router.find_for_preflight_protocol(
+                        is_tls,
+                        req_host,
+                        path,
+                        req_method.as_ref(),
+                    )
+                }
+                #[cfg(not(feature = "pangolin"))]
+                state.router.find_for_preflight_protocol(
                     is_tls,
                     req_host,
-                    &Method::OPTIONS,
                     path,
-                    &parts.headers,
-                    parts.uri.query(),
+                    req_method.as_ref(),
                 )
-                .is_none();
-        if is_browser_preflight {
-            let preflight_ep = state.router.find_for_preflight_protocol(
-                is_tls,
-                req_host,
-                path,
-                req_method.as_ref(),
-            );
+            };
             let effective_cors = match preflight_ep {
+                Some(ep) if ep.static_status.is_some() => None,
                 Some(ep) => ep.cors.as_ref(),
                 None => state.config.cors.as_ref(),
             };
@@ -1833,10 +2048,30 @@ async fn handle_request_parts(
             } else {
                 None
             };
-            match state
+            #[cfg(feature = "pangolin")]
+            let fallback_ep = if state.router.has_traefik_routes() {
+                state
+                    .router
+                    .find_traefik_route(
+                        is_tls,
+                        req_host,
+                        &parts.method,
+                        path,
+                        &parts.headers,
+                        parts.uri.query(),
+                        client_ip,
+                    )
+                    .map(|m| m.endpoint)
+            } else {
+                state
+                    .router
+                    .find_for_preflight_protocol(is_tls, req_host, path, None)
+            };
+            #[cfg(not(feature = "pangolin"))]
+            let fallback_ep = state
                 .router
-                .find_for_preflight_protocol(is_tls, req_host, path, None)
-            {
+                .find_for_preflight_protocol(is_tls, req_host, path, None);
+            match fallback_ep {
                 Some(ep) => ep.cors.as_ref(),
                 None => state.config.cors.as_ref(),
             }
@@ -1930,7 +2165,11 @@ fn finish_request(
     let pangolin_log = state.pangolin_access_log.as_deref();
     #[cfg(not(feature = "pangolin"))]
     let pangolin_log: Option<()> = None;
-    if !metrics_enabled && !log_enabled && pangolin_log.is_none() {
+    #[cfg(feature = "pangolin")]
+    let has_traefik_metrics = state.metrics.has_traefik_metrics();
+    #[cfg(not(feature = "pangolin"))]
+    let has_traefik_metrics = false;
+    if !metrics_enabled && !has_traefik_metrics && !log_enabled && pangolin_log.is_none() {
         return;
     }
     let elapsed_ns = start.map_or(0, |s| s.elapsed().as_nanos() as u64);
@@ -1939,6 +2178,18 @@ fn finish_request(
         state
             .metrics
             .record_response(status, elapsed_us, endpoint.map(|e| e.metrics.as_ref()));
+    }
+    #[cfg(feature = "pangolin")]
+    if has_traefik_metrics {
+        let pg = endpoint.and_then(|e| e.pangolin.as_deref());
+        state.metrics.record_traefik_request(
+            is_tls,
+            status,
+            &parts.method,
+            elapsed_us,
+            pg.map(|p| &p.router_label),
+            pg.map(|p| &p.service_label),
+        );
     }
     if log_enabled {
         let rid = request_id.to_str().unwrap_or("-");
@@ -2731,15 +2982,65 @@ async fn dispatch_request<'a>(
     // 3. Pre-auth rate limit (`global`, `ip`, `header`) — rejects floods before auth crypto/IO
     if let Some(rl) = &endpoint.rate_limit {
         if !rl.local().is_post_auth() {
-            if let Some(resp) = enforce_pre_auth_rate_limit(
-                rl,
-                client_ip,
-                &parts.headers,
-                &state.metrics,
-                Some((&mut endpoint_deadline, endpoint.timeout)),
-            )
-            .await
-            {
+            #[cfg(feature = "pangolin")]
+            let rl_client_ip = endpoint
+                .pangolin
+                .as_ref()
+                .and_then(|pg| pg.rate_limit_ip_strategy.as_ref())
+                .and_then(|strat| {
+                    strat.extract_ip(peer_ip, client_ip, is_l7_trusted, &parts.headers)
+                })
+                .unwrap_or(client_ip);
+            #[cfg(not(feature = "pangolin"))]
+            let rl_client_ip = client_ip;
+
+            #[cfg(feature = "pangolin")]
+            let rl_host_override = endpoint
+                .pangolin
+                .as_ref()
+                .is_some_and(|pg| pg.rate_limit_use_host);
+            #[cfg(not(feature = "pangolin"))]
+            let rl_host_override = false;
+
+            let rl_resp = if rl_host_override {
+                let host_norm = validated_host
+                    .or_else(|| extract_request_host(parts))
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let key = IdentityBucketKey::from_identity_bytes(host_norm.as_bytes());
+                let decision = match rl {
+                    EffectiveRateLimiter::Local(l) => l.check_with_identity(key),
+                    EffectiveRateLimiter::Cluster(c) => match c.try_check_identity_sync(key) {
+                        Some(d) => d,
+                        None => {
+                            endpoint_deadline.get_or_insert_with(|| {
+                                upstream::deadline_after(
+                                    tokio::time::Instant::now(),
+                                    endpoint.timeout,
+                                )
+                            });
+                            Box::pin(c.check_exact_identity(key)).await
+                        }
+                    },
+                };
+                if !decision.allowed {
+                    state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
+                    Some(rate_limit_response(decision))
+                } else {
+                    None
+                }
+            } else {
+                enforce_pre_auth_rate_limit(
+                    rl,
+                    rl_client_ip,
+                    &parts.headers,
+                    &state.metrics,
+                    Some((&mut endpoint_deadline, endpoint.timeout)),
+                )
+                .await
+            };
+            if let Some(resp) = rl_resp {
                 return (resp, matched_ep);
             }
         }
@@ -2947,7 +3248,9 @@ async fn dispatch_request<'a>(
         }
     }
 
-    // 4e. Optional Pangolin middleware chain (mTLS guard -> passTLSClientCert -> Badger auth/IP -> noop@internal -> path ops).
+    // 4e. Optional Pangolin middleware chain:
+    //     inFlightReq -> CrowdSec -> ipAllowList -> mTLS guard + passTLSClientCert ->
+    //     basicAuth -> digestAuth -> forwardAuth -> Badger -> redirectRegex -> noop@internal -> path ops.
     //     Boxed out-of-line so non-Pangolin endpoints pay only 8 bytes in `dispatch_request`'s Future frame.
     #[cfg(feature = "pangolin")]
     struct PangolinOverrides {
@@ -2958,10 +3261,101 @@ async fn dispatch_request<'a>(
     }
 
     #[cfg(feature = "pangolin")]
+    fn current_pangolin_headers<'a>(
+        ov: &'a Option<Box<PangolinOverrides>>,
+        orig: &'a HeaderMap,
+    ) -> &'a HeaderMap {
+        ov.as_deref()
+            .and_then(|o| o.headers.as_ref())
+            .unwrap_or(orig)
+    }
+
+    #[cfg(feature = "pangolin")]
+    fn ensure_pangolin_override_headers<'a>(
+        ov: &'a mut Option<Box<PangolinOverrides>>,
+        orig: &HeaderMap,
+    ) -> &'a mut HeaderMap {
+        let b = ov.get_or_insert_with(|| {
+            Box::new(PangolinOverrides {
+                headers: None,
+                query: None,
+                path: None,
+                resp_headers: Vec::new(),
+            })
+        });
+        b.headers.get_or_insert_with(|| orig.clone())
+    }
+
+    #[cfg(feature = "pangolin")]
+    fn strip_spoofed_auth_header(
+        header_field: Option<&HeaderName>,
+        ov: &mut Option<Box<PangolinOverrides>>,
+        orig: &HeaderMap,
+        propagated_headers: &mut SmallVec<[(HeaderName, HeaderValue); 4]>,
+    ) {
+        if let Some(hf) = header_field {
+            propagated_headers.retain(|(k, _)| k != hf);
+            if current_pangolin_headers(ov, orig).contains_key(hf) {
+                ensure_pangolin_override_headers(ov, orig).remove(hf);
+            }
+        }
+    }
+
+    #[cfg(feature = "pangolin")]
+    fn apply_authenticated_user_headers(
+        username: &str,
+        remove_authorization: bool,
+        header_field: Option<HeaderName>,
+        ov: &mut Option<Box<PangolinOverrides>>,
+        orig: &HeaderMap,
+        propagated_headers: &mut SmallVec<[(HeaderName, HeaderValue); 4]>,
+    ) {
+        if remove_authorization || header_field.is_some() {
+            let hdrs = ensure_pangolin_override_headers(ov, orig);
+            if remove_authorization {
+                hdrs.remove(http::header::AUTHORIZATION);
+                propagated_headers.retain(|(k, _)| *k != http::header::AUTHORIZATION);
+            }
+            if let Some(hf) = header_field {
+                hdrs.remove(&hf);
+                propagated_headers.retain(|(k, _)| k != &hf);
+                if let Ok(hv) = HeaderValue::from_str(username) {
+                    let _ = hdrs.try_insert(hf.clone(), hv.clone());
+                    propagated_headers.push((hf, hv));
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "pangolin")]
     let mut pangolin_ov: Option<Box<PangolinOverrides>> = None;
+    #[cfg(feature = "pangolin")]
+    let mut _in_flight_guards: SmallVec<
+        [crate::middleware::traefik_http::in_flight::InFlightGuard; 2],
+    > = SmallVec::new();
 
     #[cfg(feature = "pangolin")]
     if let Some(pg) = &endpoint.pangolin {
+        // Acquire inFlightReq RAII guards first so limits cover downstream middleware & upstream I/O
+        // and release automatically on any early return, cancel, or panic.
+        if !pg.in_flight_reqs.is_empty() {
+            let host_opt = validated_host.or_else(|| extract_request_host(parts));
+            for ifr in &pg.in_flight_reqs {
+                match ifr.try_acquire(peer_ip, client_ip, is_l7_trusted, &parts.headers, host_opt) {
+                    Some(guard) => _in_flight_guards.push(guard),
+                    None => {
+                        state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
+                        let mut resp = error_json(
+                            StatusCode::TOO_MANY_REQUESTS,
+                            "too many in-flight requests",
+                        );
+                        endpoint.apply_response_headers(resp.headers_mut());
+                        return (resp, matched_ep);
+                    }
+                }
+            }
+        }
+
         // CrowdSec LAPI + AppSec WAF runs FIRST (matching Traefik entrypoint middleware order).
         // Enforce fast pre-flight Content-Length 413 BEFORE CrowdSec buffers any request body.
         if !pg.crowdsecs.is_empty() {
@@ -2993,6 +3387,7 @@ async fn dispatch_request<'a>(
                     incoming_body,
                     peer_ip,
                     host_str,
+                    is_tls,
                     &state.client,
                     endpoint.max_body_bytes,
                     cs_deadline,
@@ -3010,6 +3405,68 @@ async fn dispatch_request<'a>(
             }
         }
 
+        // Native GeoBlock middleware(s) run alongside CrowdSec, before ipAllowList/mTLS/Badger/upstream.
+        // Always strip client-supplied `X-IPCountry` and `X-Geoblock-Decision` headers to prevent spoofing.
+        if !pg.geoblocks.is_empty() {
+            use crate::middleware::geoblock::{
+                GeoBlockOutcome, HEADER_GEOBLOCK_DECISION, HEADER_IP_COUNTRY,
+            };
+            let has_spoofed_geo_hdr = parts.headers.contains_key(&HEADER_IP_COUNTRY)
+                || parts.headers.contains_key(&HEADER_GEOBLOCK_DECISION);
+            let mut geo_country_hv: Option<HeaderValue> = None;
+            let mut geo_decision_hv: Option<HeaderValue> = None;
+            for gb in &pg.geoblocks {
+                match gb.evaluate(peer_ip, &parts.headers, &state.config.trusted_proxies) {
+                    GeoBlockOutcome::Allow {
+                        country_header,
+                        decision_header,
+                    } => {
+                        if let Some(c) = country_header {
+                            geo_country_hv = Some(c);
+                        }
+                        if let Some(d) = decision_header {
+                            geo_decision_hv = Some(d);
+                        }
+                    }
+                    GeoBlockOutcome::Block(mut resp) => {
+                        endpoint.apply_response_headers(resp.headers_mut());
+                        return (resp, matched_ep);
+                    }
+                }
+            }
+            if has_spoofed_geo_hdr || geo_country_hv.is_some() || geo_decision_hv.is_some() {
+                let hdrs = ensure_pangolin_override_headers(&mut pangolin_ov, &parts.headers);
+                hdrs.remove(&HEADER_IP_COUNTRY);
+                hdrs.remove(&HEADER_GEOBLOCK_DECISION);
+                if let Some(c) = geo_country_hv {
+                    let _ = hdrs.try_insert(HEADER_IP_COUNTRY, c.clone());
+                    propagated_headers.retain(|(k, _)| k != &HEADER_IP_COUNTRY);
+                    propagated_headers.push((HEADER_IP_COUNTRY, c));
+                }
+                if let Some(d) = geo_decision_hv {
+                    let _ = hdrs.try_insert(HEADER_GEOBLOCK_DECISION, d.clone());
+                    propagated_headers.retain(|(k, _)| k != &HEADER_GEOBLOCK_DECISION);
+                    propagated_headers.push((HEADER_GEOBLOCK_DECISION, d));
+                }
+            }
+        }
+
+        // Native Traefik `ipAllowList` / `ipWhiteList` check.
+        if !pg.ip_allow_lists.is_empty() {
+            for ip_mw in &pg.ip_allow_lists {
+                if let Err(reject_status) =
+                    ip_mw.check(peer_ip, client_ip, is_l7_trusted, &parts.headers)
+                {
+                    let mut resp = error_json(
+                        reject_status,
+                        reject_status.canonical_reason().unwrap_or("forbidden"),
+                    );
+                    endpoint.apply_response_headers(resp.headers_mut());
+                    return (resp, matched_ep);
+                }
+            }
+        }
+
         // Defense-in-depth: reject requests to mTLS-required routes when no verified client cert is present.
         if pg.require_client_cert && client_cert.is_none() {
             state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
@@ -3019,39 +3476,202 @@ async fn dispatch_request<'a>(
             );
         }
 
-        // Always strip client-supplied TLS client cert forwarding headers before Badger executes
-        // so clients cannot spoof X-Forwarded-Tls-Client-Cert(-Info) to Badger or upstreams.
-        // passTLSClientCert runs before Badger in Pangolin's middleware order so Badger sees the
-        // gateway-verified X-Forwarded-Tls-Client-Cert-Info in `req.headers` during verify-session.
+        // Always strip client-supplied TLS client cert forwarding headers before auth/Badger executes
+        // so clients cannot spoof X-Forwarded-Tls-Client-Cert(-Info) to auth middlewares or upstreams.
         const XF_TLS_CERT: HeaderName = HeaderName::from_static("x-forwarded-tls-client-cert");
         const XF_TLS_CERT_INFO: HeaderName =
             HeaderName::from_static("x-forwarded-tls-client-cert-info");
 
         let has_client_tls_hdr = parts.headers.contains_key(&XF_TLS_CERT)
             || parts.headers.contains_key(&XF_TLS_CERT_INFO);
-        let verified_cert_info = if pg.pass_tls_client_cert {
-            client_cert.and_then(|c| c.traefik_cert_info.as_ref())
-        } else {
-            None
+        let (verified_cert_pem, verified_cert_info) = match (&pg.pass_tls_client_cert, client_cert)
+        {
+            (Some(ptc), Some(cert)) => cert.format_traefik_cert_headers(ptc),
+            _ => (None, None),
         };
-        if has_client_tls_hdr || verified_cert_info.is_some() {
-            let mut hdrs = parts.headers.clone();
+        if has_client_tls_hdr || verified_cert_pem.is_some() || verified_cert_info.is_some() {
+            let hdrs = ensure_pangolin_override_headers(&mut pangolin_ov, &parts.headers);
             hdrs.remove(&XF_TLS_CERT);
             hdrs.remove(&XF_TLS_CERT_INFO);
+            if let Some(pem_hv) = verified_cert_pem {
+                let _ = hdrs.try_insert(XF_TLS_CERT, pem_hv.clone());
+                propagated_headers.push((XF_TLS_CERT, pem_hv));
+            }
             if let Some(info_hv) = verified_cert_info {
                 let _ = hdrs.try_insert(XF_TLS_CERT_INFO, info_hv.clone());
-                propagated_headers.push((XF_TLS_CERT_INFO, info_hv.clone()));
+                propagated_headers.push((XF_TLS_CERT_INFO, info_hv));
             }
-            pangolin_ov
-                .get_or_insert_with(|| {
-                    Box::new(PangolinOverrides {
-                        headers: None,
-                        query: None,
-                        path: None,
-                        resp_headers: Vec::new(),
-                    })
-                })
-                .headers = Some(hdrs);
+        }
+
+        // Native Traefik `basicAuth` middleware(s).
+        for ba in &pg.basic_auths {
+            strip_spoofed_auth_header(
+                ba.header_field(),
+                &mut pangolin_ov,
+                &parts.headers,
+                &mut propagated_headers,
+            );
+            let cur_hdrs = current_pangolin_headers(&pangolin_ov, &parts.headers);
+            match Box::pin(ba.authenticate(cur_hdrs)).await {
+                Some(ok) => apply_authenticated_user_headers(
+                    &ok.username,
+                    ok.remove_authorization,
+                    ok.header_field,
+                    &mut pangolin_ov,
+                    &parts.headers,
+                    &mut propagated_headers,
+                ),
+                None => {
+                    state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+                    let mut resp = error_json(StatusCode::UNAUTHORIZED, "unauthorized");
+                    let _ = resp
+                        .headers_mut()
+                        .try_insert(WWW_AUTHENTICATE, ba.www_authenticate().clone());
+                    endpoint.apply_response_headers(resp.headers_mut());
+                    return (resp, matched_ep);
+                }
+            }
+        }
+
+        // Native Traefik `digestAuth` middleware(s).
+        for da in &pg.digest_auths {
+            strip_spoofed_auth_header(
+                da.header_field(),
+                &mut pangolin_ov,
+                &parts.headers,
+                &mut propagated_headers,
+            );
+            let cur_hdrs = current_pangolin_headers(&pangolin_ov, &parts.headers);
+            let req_pq = parts
+                .uri
+                .path_and_query()
+                .map(|pq| pq.as_str())
+                .unwrap_or(path);
+            match da.authenticate(parts.method.as_str(), req_pq, cur_hdrs) {
+                crate::middleware::traefik_http::digest_auth::DigestAuthResult::Authenticated {
+                    username,
+                    remove_authorization,
+                    header_field,
+                } => apply_authenticated_user_headers(
+                    &username,
+                    remove_authorization,
+                    header_field,
+                    &mut pangolin_ov,
+                    &parts.headers,
+                    &mut propagated_headers,
+                ),
+                crate::middleware::traefik_http::digest_auth::DigestAuthResult::Challenge {
+                    www_authenticate,
+                } => {
+                    state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+                    let mut resp = error_json(StatusCode::UNAUTHORIZED, "unauthorized");
+                    for ch in www_authenticate {
+                        let _ = resp.headers_mut().try_append(WWW_AUTHENTICATE, ch);
+                    }
+                    endpoint.apply_response_headers(resp.headers_mut());
+                    return (resp, matched_ep);
+                }
+            }
+        }
+
+        // Native Traefik `forwardAuth` middleware(s).
+        if !pg.forward_auths.is_empty() {
+            let host_str = validated_host
+                .or_else(|| extract_request_host(parts))
+                .unwrap_or("");
+            let effective_scheme = resolve_effective_scheme(parts, is_tls, is_l7_trusted);
+            let fa_deadline = *endpoint_deadline.get_or_insert_with(|| {
+                upstream::deadline_after(tokio::time::Instant::now(), endpoint.timeout)
+            });
+
+            for fa in &pg.forward_auths {
+                let forwarded_body = if fa.forward_body() {
+                    let fa_max = fa
+                        .max_body_size()
+                        .map_or(endpoint.max_body_bytes, |m| m.min(endpoint.max_body_bytes));
+                    if let Some(cl) = parts
+                        .headers
+                        .get(CONTENT_LENGTH)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                    {
+                        if cl > fa_max as u64 {
+                            return (
+                                error_json(
+                                    StatusCode::PAYLOAD_TOO_LARGE,
+                                    "request body too large for forwardAuth",
+                                ),
+                                matched_ep,
+                            );
+                        }
+                    }
+                    let body_bytes = if incoming_body.is_end_stream() {
+                        Bytes::new()
+                    } else {
+                        match read_incoming_body_bounded(incoming_body, fa_max, fa_deadline).await {
+                            Ok(b) => b,
+                            Err(resp) => return (resp, matched_ep),
+                        }
+                    };
+                    incoming_body = IncomingReqBody::Buffered(body_bytes.clone());
+                    Some(body_bytes)
+                } else {
+                    None
+                };
+
+                let cur_hdrs = pangolin_ov
+                    .as_deref()
+                    .and_then(|o| o.headers.as_ref())
+                    .unwrap_or(&parts.headers);
+                match Box::pin(fa.execute(
+                    parts,
+                    cur_hdrs,
+                    forwarded_body,
+                    client_ip,
+                    host_str,
+                    effective_scheme,
+                    &state.client,
+                    fa_deadline,
+                ))
+                .await
+                {
+                    crate::middleware::traefik_http::forward_auth::ForwardAuthOutcome::Allow(
+                        mut mut_data,
+                    ) => {
+                        let ov = pangolin_ov.get_or_insert_with(|| {
+                            Box::new(PangolinOverrides {
+                                headers: None,
+                                query: None,
+                                path: None,
+                                resp_headers: Vec::new(),
+                            })
+                        });
+                        let hdrs = ov.headers.get_or_insert_with(|| parts.headers.clone());
+                        for rm in &mut_data.remove_request_headers {
+                            hdrs.remove(rm);
+                            propagated_headers.retain(|(k, _)| k != rm);
+                        }
+                        // Remove each distinct auth response header name once before appending
+                        // all values so multi-value headers from the auth server are preserved.
+                        for (k, _) in &mut_data.set_request_headers {
+                            hdrs.remove(k);
+                            propagated_headers.retain(|(existing, _)| existing != k);
+                        }
+                        for (k, v) in mut_data.set_request_headers {
+                            let _ = hdrs.try_append(k.clone(), v.clone());
+                            propagated_headers.push((k, v));
+                        }
+                        ov.resp_headers
+                            .append(&mut mut_data.append_response_headers);
+                    }
+                    crate::middleware::traefik_http::forward_auth::ForwardAuthOutcome::Respond(
+                        mut resp,
+                    ) => {
+                        endpoint.apply_response_headers(resp.headers_mut());
+                        return (resp, matched_ep);
+                    }
+                }
+            }
         }
 
         for (badger_idx, badger) in pg.badgers.iter().enumerate() {
@@ -3357,25 +3977,35 @@ async fn dispatch_request<'a>(
     // Never pre-buffer streaming gRPC requests without Content-Length (prevents bidi stream deadlock)
     // or request bodies larger than MAX_MIRROR_BODY_BYTES (prevents mirror RAM amplification).
     // Only inspect Content-Type and mirror permits when the endpoint actually configures a mirror.
-    let mirror_target = if let Some(mirror) = &endpoint.mirror {
-        let is_unbounded_grpc_stream = has_incoming_body
-            && parsed_content_length.is_none()
-            && is_grpc_content_type(&parts.headers);
-        let mirror_body_too_large =
-            parsed_content_length.is_some_and(|cl| cl > MAX_MIRROR_BODY_BYTES as u64);
-        if client_upgrade.is_none()
-            && !is_unbounded_grpc_stream
-            && !mirror_body_too_large
-            && state.mirror_semaphore.available_permits() > 0
-            && mirror.should_mirror()
-        {
-            Some(Arc::clone(mirror))
-        } else {
-            None
+    let mut mirror_targets: SmallVec<[(Arc<crate::config::compiled::CompiledMirror>, usize); 2]> =
+        SmallVec::new();
+    let is_unbounded_grpc_stream = (endpoint.mirror.is_some()
+        || !endpoint.extra_mirrors.is_empty()
+        || !endpoint.fallback_backends.is_empty())
+        && has_incoming_body
+        && parsed_content_length.is_none()
+        && is_grpc_content_type(&parts.headers);
+    if (endpoint.mirror.is_some() || !endpoint.extra_mirrors.is_empty())
+        && client_upgrade.is_none()
+        && !is_unbounded_grpc_stream
+        && state.mirror_semaphore.available_permits() > 0
+    {
+        for mirror in endpoint.mirror.iter().chain(endpoint.extra_mirrors.iter()) {
+            let cap = mirror
+                .max_body_size
+                .map_or(MAX_MIRROR_BODY_BYTES, |s| s.min(MAX_MIRROR_BODY_BYTES));
+            let too_large = parsed_content_length.is_some_and(|cl| cl > cap as u64);
+            if !too_large && mirror.should_mirror() {
+                mirror_targets.push((Arc::clone(mirror), cap));
+            }
         }
-    } else {
-        None
-    };
+    }
+    let max_selected_mirror_cap = mirror_targets.iter().map(|(_, c)| *c).max().unwrap_or(0);
+    let can_buffer_for_failover = !endpoint.fallback_backends.is_empty()
+        && client_upgrade.is_none()
+        && !is_unbounded_grpc_stream
+        && parsed_content_length.is_none_or(|cl| cl <= MAX_MIRROR_BODY_BYTES as u64)
+        && (max_body <= MAX_MIRROR_BODY_BYTES || parsed_content_length.is_some());
 
     enum PreparedReqBody {
         Buffered(Bytes),
@@ -3386,12 +4016,13 @@ async fn dispatch_request<'a>(
     let prepared_body = match endpoint.output_encoding {
         OutputEncoding::NoOp => {
             if client_upgrade.is_some() || incoming_body.is_end_stream() {
-                if mirror_target.is_some() {
+                if !mirror_targets.is_empty() {
                     mirror_body = Some(Bytes::new());
                 }
                 PreparedReqBody::Passthrough(PassthroughReqBody::Empty)
-            } else if mirror_target.is_some()
-                && (max_body <= MAX_MIRROR_BODY_BYTES || parsed_content_length.is_some())
+            } else if (!mirror_targets.is_empty()
+                && (max_body <= max_selected_mirror_cap || parsed_content_length.is_some()))
+                || can_buffer_for_failover
             {
                 let req_body =
                     match read_incoming_body_bounded(incoming_body, max_body, endpoint_deadline)
@@ -3400,7 +4031,7 @@ async fn dispatch_request<'a>(
                         Ok(b) => b,
                         Err(resp) => return (resp, matched_ep),
                     };
-                if req_body.len() <= MAX_MIRROR_BODY_BYTES {
+                if !mirror_targets.is_empty() && req_body.len() <= max_selected_mirror_cap {
                     mirror_body = Some(req_body.clone());
                 }
                 PreparedReqBody::Passthrough(PassthroughReqBody::Buffered(req_body))
@@ -3417,7 +4048,7 @@ async fn dispatch_request<'a>(
                     Err(resp) => return (resp, matched_ep),
                 }
             };
-            if mirror_target.is_some() && req_body.len() <= MAX_MIRROR_BODY_BYTES {
+            if !mirror_targets.is_empty() && req_body.len() <= max_selected_mirror_cap {
                 mirror_body = Some(req_body.clone());
             }
             PreparedReqBody::Buffered(req_body)
@@ -3436,24 +4067,29 @@ async fn dispatch_request<'a>(
         normalize_xf_host,
     );
 
-    // 8b. Acquire bounded permit AFTER body readiness (prevents slow-loris permit starvation) and spawn mirror
-    if let (Some(mirror), Some(m_body)) = (mirror_target, mirror_body) {
-        if let Ok(permit) = state.mirror_semaphore.clone().try_acquire_owned() {
-            spawn_mirror_request(
-                state,
-                endpoint,
-                mirror,
-                permit,
-                upstream_method,
-                path,
-                &parts.headers,
-                parts.uri.authority(),
-                &forwarding_headers,
-                &propagated_headers,
-                &matched.params,
-                filtered_query.as_deref(),
-                m_body,
-            );
+    // 8b. Acquire bounded permit AFTER body readiness (prevents slow-loris permit starvation) and spawn mirror(s)
+    if let Some(m_body) = mirror_body {
+        for (mirror, cap) in mirror_targets {
+            if m_body.len() > cap {
+                continue;
+            }
+            if let Ok(permit) = state.mirror_semaphore.clone().try_acquire_owned() {
+                spawn_mirror_request(
+                    state,
+                    endpoint,
+                    mirror,
+                    permit,
+                    upstream_method,
+                    effective_path,
+                    effective_req_headers,
+                    parts.uri.authority(),
+                    &forwarding_headers,
+                    &propagated_headers,
+                    &matched.params,
+                    filtered_query.as_deref(),
+                    m_body.clone(),
+                );
+            }
         }
     }
 
@@ -3480,47 +4116,179 @@ async fn dispatch_request<'a>(
     let exec_result = tokio::time::timeout_at(outer_safety_deadline, async {
         match prepared_body {
             PreparedReqBody::Passthrough(req_body) => {
-                let Some(first_backend) = endpoint.backends.first() else {
-                    return Err(aggregate::BackendCallError {
-                        status: StatusCode::SERVICE_UNAVAILABLE,
-                        message: "no upstream backends configured".into(),
-                    });
-                };
-                let is_h1_ws_upstream = client_upgrade.is_some()
-                    && !first_backend.http2_only
-                    && (ws_mode == WsUpgradeMode::Http2Connect
-                        || (ws_mode == WsUpgradeMode::Http1
-                            && is_websocket_upgrade(effective_req_headers)));
-                let upstream_client = if is_h1_ws_upstream {
-                    first_backend.select_ws_client(&state.h1_client)
+                let res = if endpoint.fallback_backends.is_empty() {
+                    let Some(first_backend) = endpoint.backends.first() else {
+                        return Err(aggregate::BackendCallError {
+                            status: StatusCode::SERVICE_UNAVAILABLE,
+                            message: "no upstream backends configured".into(),
+                        });
+                    };
+                    let is_h1_ws_upstream = client_upgrade.is_some()
+                        && !first_backend.http2_only
+                        && (ws_mode == WsUpgradeMode::Http2Connect
+                            || (ws_mode == WsUpgradeMode::Http1
+                                && is_websocket_upgrade(effective_req_headers)));
+                    let upstream_client = if is_h1_ws_upstream {
+                        first_backend.select_ws_client(&state.h1_client)
+                    } else {
+                        first_backend.select_client(&state.client, &state.h2_client)
+                    };
+                    execute_passthrough(
+                        upstream_client,
+                        Some(&state.fast_pool),
+                        &state.metrics,
+                        state.config.server.metrics_enabled,
+                        endpoint,
+                        upstream_method,
+                        effective_path,
+                        effective_req_headers,
+                        parts.uri.authority(),
+                        &forwarding_headers,
+                        &propagated_headers,
+                        &matched.params,
+                        filtered_query.as_deref(),
+                        req_body,
+                        client_upgrade,
+                        ws_mode,
+                        ws_tracker,
+                        is_cacheable,
+                        is_head && !(is_cacheable && matched.head_fallback_to_get),
+                        max_body,
+                        endpoint_deadline,
+                        state.config.tracing_enabled,
+                    )
+                    .await?
                 } else {
-                    first_backend.select_client(&state.client, &state.h2_client)
+                    let Some(first_backend) = endpoint.backends.first() else {
+                        return Err(aggregate::BackendCallError {
+                            status: StatusCode::SERVICE_UNAVAILABLE,
+                            message: "no upstream backends configured".into(),
+                        });
+                    };
+                    let total_candidates = 1 + endpoint.fallback_backends.len();
+                    let replay_bytes = match &req_body {
+                        PassthroughReqBody::Empty => Some(Bytes::new()),
+                        PassthroughReqBody::Buffered(b) => Some(b.clone()),
+                        _ => None,
+                    };
+                    let mut initial_body = Some(req_body);
+                    let mut pending_upgrade = client_upgrade;
+                    let mut final_res: Option<
+                        Result<passthrough::PassthroughResponse, aggregate::BackendCallError>,
+                    > = None;
+
+                    for (idx, candidate) in std::iter::once(first_backend)
+                        .chain(endpoint.fallback_backends.iter())
+                        .enumerate()
+                    {
+                        let has_more = idx + 1 < total_candidates;
+                        if has_more && !candidate.has_available_host() {
+                            tracing::debug!(
+                                candidate_idx = idx,
+                                "failover backend has no available hosts; failing over to fallback"
+                            );
+                            continue;
+                        }
+                        let attempt_body = if let Some(b) = initial_body.take() {
+                            b
+                        } else if let Some(ref rb) = replay_bytes {
+                            if rb.is_empty() {
+                                PassthroughReqBody::Empty
+                            } else {
+                                PassthroughReqBody::Buffered(rb.clone())
+                            }
+                        } else {
+                            break;
+                        };
+                        let is_ws_req = pending_upgrade.is_some();
+                        let is_h1_ws_upstream = is_ws_req
+                            && !candidate.http2_only
+                            && (ws_mode == WsUpgradeMode::Http2Connect
+                                || (ws_mode == WsUpgradeMode::Http1
+                                    && is_websocket_upgrade(effective_req_headers)));
+                        let upstream_client = if is_h1_ws_upstream {
+                            candidate.select_ws_client(&state.h1_client)
+                        } else {
+                            candidate.select_client(&state.client, &state.h2_client)
+                        };
+                        let attempt_upgrade = pending_upgrade.take();
+                        let res = execute_passthrough_backend(
+                            upstream_client,
+                            Some(&state.fast_pool),
+                            &state.metrics,
+                            state.config.server.metrics_enabled,
+                            endpoint,
+                            candidate,
+                            idx == 0,
+                            upstream_method,
+                            effective_path,
+                            effective_req_headers,
+                            parts.uri.authority(),
+                            &forwarding_headers,
+                            &propagated_headers,
+                            &matched.params,
+                            filtered_query.as_deref(),
+                            attempt_body,
+                            attempt_upgrade,
+                            ws_mode,
+                            ws_tracker,
+                            is_cacheable,
+                            is_head && !(is_cacheable && matched.head_fallback_to_get),
+                            max_body,
+                            endpoint_deadline,
+                            state.config.tracing_enabled,
+                        )
+                        .await;
+                        match res {
+                            Ok(r) => {
+                                if has_more
+                                    && !is_ws_req
+                                    && replay_bytes.is_some()
+                                    && r.status.is_server_error()
+                                {
+                                    tracing::debug!(
+                                        candidate_idx = idx,
+                                        status = r.status.as_u16(),
+                                        "failover primary returned 5xx; failing over to fallback"
+                                    );
+                                    final_res = Some(Ok(r));
+                                    continue;
+                                }
+                                final_res = Some(Ok(r));
+                                break;
+                            }
+                            Err(err) => {
+                                let is_client_err = matches!(
+                                    err.status,
+                                    StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE
+                                );
+                                if has_more
+                                    && !is_ws_req
+                                    && !is_client_err
+                                    && replay_bytes.is_some()
+                                {
+                                    tracing::debug!(
+                                        candidate_idx = idx,
+                                        status = err.status.as_u16(),
+                                        error = %err.message,
+                                        "failover primary failed; failing over to fallback"
+                                    );
+                                    final_res = Some(Err(err));
+                                    continue;
+                                }
+                                final_res = Some(Err(err));
+                                break;
+                            }
+                        }
+                    }
+
+                    final_res.unwrap_or_else(|| {
+                        Err(aggregate::BackendCallError {
+                            status: StatusCode::SERVICE_UNAVAILABLE,
+                            message: "all failover backends unavailable".into(),
+                        })
+                    })?
                 };
-                let res = execute_passthrough(
-                    upstream_client,
-                    Some(&state.fast_pool),
-                    &state.metrics,
-                    state.config.server.metrics_enabled,
-                    endpoint,
-                    upstream_method,
-                    effective_path,
-                    effective_req_headers,
-                    parts.uri.authority(),
-                    &forwarding_headers,
-                    &propagated_headers,
-                    &matched.params,
-                    filtered_query.as_deref(),
-                    req_body,
-                    client_upgrade,
-                    ws_mode,
-                    ws_tracker,
-                    is_cacheable,
-                    is_head && !(is_cacheable && matched.head_fallback_to_get),
-                    max_body,
-                    endpoint_deadline,
-                    state.config.tracing_enabled,
-                )
-                .await?;
                 match res.body {
                     PassthroughBody::Buffered(body) => {
                         let upstream_cacheable = is_response_cacheable_for_endpoint(
@@ -3584,6 +4352,60 @@ async fn dispatch_request<'a>(
         }
     })
     .await;
+
+    // 9b. Traefik `errors` middleware: intercept matching error status codes (from upstream
+    //     responses or backend errors) and serve custom error page from the configured service.
+    #[cfg(feature = "pangolin")]
+    if let Some(pg) = &endpoint.pangolin {
+        if !pg.errors.is_empty()
+            && !crate::middleware::traefik_http::errors::CompiledErrors::has_recursion_guard(
+                &parts.headers,
+            )
+        {
+            let maybe_status = match &exec_result {
+                Ok(Ok(ExecOutput::Buffered { status, .. })) => Some(*status),
+                Ok(Ok(ExecOutput::Stream { status, .. })) => Some(*status),
+                Ok(Err(err)) => Some(err.status),
+                Err(_) => Some(StatusCode::GATEWAY_TIMEOUT),
+            };
+            if let Some(orig_status) = maybe_status {
+                if let Some(err_mw) = pg.errors.iter().find(|e| e.matches_status(orig_status)) {
+                    let err_deadline = upstream::deadline_after(
+                        tokio::time::Instant::now(),
+                        Duration::from_secs(5),
+                    );
+                    if let Some(mut custom_resp) = Box::pin(err_mw.fetch_error_page(
+                        orig_status,
+                        validated_host.or_else(|| extract_request_host(parts)),
+                        &forwarding_headers,
+                        &state.client,
+                        err_deadline,
+                    ))
+                    .await
+                    {
+                        if let Some(leader) = coalesce_leader.take() {
+                            leader.complete_uncacheable();
+                        }
+                        if let Some(ov) = &pangolin_ov {
+                            for (k, v) in &ov.resp_headers {
+                                let _ = custom_resp.headers_mut().try_append(k.clone(), v.clone());
+                            }
+                        }
+                        endpoint.apply_response_headers(custom_resp.headers_mut());
+                        if is_head {
+                            let len = custom_resp.body().size_hint().exact().unwrap_or(0);
+                            custom_resp.headers_mut().remove(CONTENT_LENGTH);
+                            let _ = custom_resp
+                                .headers_mut()
+                                .try_insert(CONTENT_LENGTH, HeaderValue::from(len));
+                            *custom_resp.body_mut() = full_body(Bytes::new());
+                        }
+                        return (custom_resp, matched_ep);
+                    }
+                }
+            }
+        }
+    }
 
     let output = match exec_result {
         Ok(Ok(out)) => out,
@@ -3675,6 +4497,18 @@ async fn dispatch_request<'a>(
                     HeaderName::from_static("x-axle-cache"),
                     HeaderValue::from_static("MISS"),
                 );
+            }
+
+            #[cfg(feature = "pangolin")]
+            if endpoint
+                .pangolin
+                .as_ref()
+                .is_some_and(|p| p.content_type_auto_detect == Some(true))
+                && !headers.contains_key(CONTENT_TYPE)
+                && !body.is_empty()
+            {
+                let detected = detect_basic_content_type(&body);
+                let _ = headers.try_insert(CONTENT_TYPE, HeaderValue::from_static(detected));
             }
 
             let out_bytes = maybe_compress_async(
@@ -4173,8 +5007,26 @@ fn json_response(status: StatusCode, body: Bytes) -> Response<ProxyBody> {
         .unwrap()
 }
 
+#[cfg(feature = "pangolin")]
+fn detect_basic_content_type(body: &[u8]) -> &'static str {
+    let trimmed = body.trim_ascii_start();
+    if trimmed.starts_with(b"<!DOCTYPE html")
+        || trimmed.starts_with(b"<!doctype html")
+        || trimmed.starts_with(b"<html")
+        || trimmed.starts_with(b"<HTML")
+    {
+        "text/html; charset=utf-8"
+    } else if trimmed.starts_with(b"{") || trimmed.starts_with(b"[") {
+        "application/json"
+    } else if std::str::from_utf8(body).is_ok() {
+        "text/plain; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    }
+}
+
 #[inline]
-fn error_json(status: StatusCode, msg: &str) -> Response<ProxyBody> {
+pub(crate) fn error_json(status: StatusCode, msg: &str) -> Response<ProxyBody> {
     let payload = serde_json::json!({
         "error": msg,
         "status": status.as_u16()

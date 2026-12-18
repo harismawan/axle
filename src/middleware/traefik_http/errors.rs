@@ -1,0 +1,250 @@
+//! Native Traefik `errors` HTTP middleware (custom error pages fetched from a Traefik service).
+
+use super::is_hop_by_hop_or_framing;
+use crate::config::{BackendConfig, ServerConfig};
+use crate::pangolin::traefik_types::TraefikErrors;
+use crate::proxy::l7::aggregate::read_limited_body;
+use crate::proxy::l7::client::{
+    build_custom_upstream_client_with_mode, parse_connection_headers, UpstreamBody, UpstreamClient,
+    UpstreamProtocolMode,
+};
+use crate::proxy::l7::{full_body, ProxyBody};
+use http::header::{HeaderMap, HeaderName, HeaderValue, CONNECTION, CONTENT_LENGTH, HOST};
+use http::{Method, Request, Response, StatusCode, Uri};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tracing::warn;
+
+const MAX_ERROR_PAGE_BYTES: usize = 1024 * 1024; // 1 MiB
+const ERROR_PAGE_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone)]
+pub struct CompiledErrors {
+    ranges: Vec<(u16, u16)>,
+    query_template: String,
+    hosts: Vec<String>,
+    preserve_host: bool,
+    host_header: Option<HeaderValue>,
+    rr_counter: Arc<AtomicUsize>,
+    custom_client: Option<UpstreamClient>,
+}
+
+impl std::fmt::Debug for CompiledErrors {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompiledErrors")
+            .field("ranges", &self.ranges)
+            .field("query_template", &self.query_template)
+            .field("host_count", &self.hosts.len())
+            .finish()
+    }
+}
+
+fn parse_status_range(raw: &str) -> Result<(u16, u16), String> {
+    let trimmed = raw.trim();
+    if let Some((lo_s, hi_s)) = trimmed.split_once('-') {
+        let lo: u16 = lo_s
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid errors status range start '{trimmed}'"))?;
+        let hi: u16 = hi_s
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid errors status range end '{trimmed}'"))?;
+        if !(100..=599).contains(&lo) || !(100..=599).contains(&hi) || lo > hi {
+            return Err(format!("invalid errors status range '{trimmed}'"));
+        }
+        Ok((lo, hi))
+    } else {
+        let code: u16 = trimmed
+            .parse()
+            .map_err(|_| format!("invalid errors status code '{trimmed}'"))?;
+        if !(100..=599).contains(&code) {
+            return Err(format!("invalid errors status code '{trimmed}'"));
+        }
+        Ok((code, code))
+    }
+}
+
+impl CompiledErrors {
+    pub fn compile(
+        cfg: &TraefikErrors,
+        backend: &BackendConfig,
+        server_cfg: &ServerConfig,
+    ) -> Result<Self, String> {
+        if cfg.status.is_empty() {
+            return Err("errors.status must not be empty".to_string());
+        }
+        let mut ranges = Vec::with_capacity(cfg.status.len());
+        for s in &cfg.status {
+            ranges.push(parse_status_range(s)?);
+        }
+
+        let hosts: Vec<String> = backend
+            .hosts
+            .iter()
+            .map(|h| h.url().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty())
+            .collect();
+        if hosts.is_empty() {
+            return Err("errors.service has no valid server URLs".to_string());
+        }
+
+        let query_raw = cfg.query.trim();
+        let query_template = if query_raw.is_empty() {
+            "/".to_string()
+        } else if query_raw.starts_with('/') {
+            query_raw.to_string()
+        } else {
+            format!("/{query_raw}")
+        };
+        if query_template
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
+        {
+            return Err("errors.query contains invalid whitespace or control bytes".to_string());
+        }
+
+        let host_header = backend
+            .host_header
+            .as_deref()
+            .and_then(|h| HeaderValue::from_str(h).ok());
+
+        let custom_client = if let Some(tls_cfg) = &backend.tls {
+            Some(
+                build_custom_upstream_client_with_mode(
+                    server_cfg,
+                    tls_cfg,
+                    UpstreamProtocolMode::Auto,
+                )
+                .map_err(|e| format!("failed to build errors service TLS client: {e}"))?,
+            )
+        } else {
+            None
+        };
+
+        Ok(Self {
+            ranges,
+            query_template,
+            hosts,
+            preserve_host: backend.preserve_host,
+            host_header,
+            rr_counter: Arc::new(AtomicUsize::new(0)),
+            custom_client,
+        })
+    }
+
+    #[inline]
+    pub fn matches_status(&self, status: StatusCode) -> bool {
+        let code = status.as_u16();
+        self.ranges.iter().any(|&(lo, hi)| code >= lo && code <= hi)
+    }
+
+    /// Fetch the custom error page for `original_status`, returning a complete `Response` with
+    /// `original_status`, safe headers from the error service, and its body. Returns `None` if
+    /// the error service fails (caller falls back to original error response).
+    pub async fn fetch_error_page(
+        &self,
+        original_status: StatusCode,
+        incoming_host: Option<&str>,
+        forwarding_headers: &[(HeaderName, HeaderValue)],
+        default_client: &UpstreamClient,
+        endpoint_deadline: tokio::time::Instant,
+    ) -> Option<Response<ProxyBody>> {
+        let idx = self.rr_counter.fetch_add(1, Ordering::Relaxed) % self.hosts.len();
+        let base = &self.hosts[idx];
+        let rendered_path = self
+            .query_template
+            .replace("{status}", &original_status.as_u16().to_string());
+        let full_url = format!("{base}{rendered_path}");
+        let uri: Uri = full_url.parse().ok()?;
+
+        let mut req = Request::new(UpstreamBody::empty());
+        *req.method_mut() = Method::GET;
+        *req.uri_mut() = uri;
+
+        let hdrs = req.headers_mut();
+        if let Some(hh) = &self.host_header {
+            let _ = hdrs.try_insert(HOST, hh.clone());
+        } else if self.preserve_host {
+            if let Some(h) = incoming_host.and_then(|s| HeaderValue::from_str(s).ok()) {
+                let _ = hdrs.try_insert(HOST, h);
+            }
+        }
+        for (k, v) in forwarding_headers {
+            let _ = hdrs.try_insert(k.clone(), v.clone());
+        }
+        // Internal recursion-guard header so an error service routed back through Axle cannot loop.
+        let _ = hdrs.try_insert(
+            HeaderName::from_static("x-axle-error-page"),
+            HeaderValue::from_static("1"),
+        );
+
+        let client = self.custom_client.as_ref().unwrap_or(default_client);
+        let dl = crate::proxy::l7::upstream::deadline_after(
+            tokio::time::Instant::now(),
+            ERROR_PAGE_TIMEOUT,
+        )
+        .min(endpoint_deadline);
+
+        let resp = match tokio::time::timeout_at(dl, client.request(req)).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                warn!(status = original_status.as_u16(), error = %e, "errors middleware failed to fetch custom error page");
+                return None;
+            }
+            Err(_) => {
+                warn!(
+                    status = original_status.as_u16(),
+                    "errors middleware timed out fetching custom error page"
+                );
+                return None;
+            }
+        };
+
+        let (resp_parts, resp_body) = resp.into_parts();
+        let body_bytes =
+            match tokio::time::timeout_at(dl, read_limited_body(resp_body, MAX_ERROR_PAGE_BYTES))
+                .await
+            {
+                Ok(Ok(b)) => b,
+                _ => return None,
+            };
+
+        let resp_conn_nominated = parse_connection_headers(&resp_parts.headers);
+        let mut out_resp = Response::new(full_body(body_bytes));
+        // Always preserve the ORIGINAL error status code from upstream!
+        *out_resp.status_mut() = original_status;
+        let out_hdrs = out_resp.headers_mut();
+        for (name, val) in resp_parts.headers.iter() {
+            if is_hop_by_hop_or_framing(name.as_str())
+                || *name == CONNECTION
+                || *name == CONTENT_LENGTH
+                || resp_conn_nominated.iter().any(|c| c == name)
+            {
+                continue;
+            }
+            let _ = out_hdrs.try_append(name.clone(), val.clone());
+        }
+        Some(out_resp)
+    }
+
+    pub fn has_recursion_guard(headers: &HeaderMap) -> bool {
+        headers.contains_key("x-axle-error-page")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_single_and_range_status_codes() {
+        assert_eq!(parse_status_range("404").unwrap(), (404, 404));
+        assert_eq!(parse_status_range("500-503").unwrap(), (500, 503));
+        assert!(parse_status_range("503-500").is_err());
+        assert!(parse_status_range("99").is_err());
+        assert!(parse_status_range("600").is_err());
+        assert!(parse_status_range("abc").is_err());
+    }
+}

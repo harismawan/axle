@@ -835,6 +835,17 @@ impl HostHealthPool {
         }
     }
 
+    /// Returns `true` if at least one host slot is currently available (actively healthy
+    /// and neither locally nor remotely ejected).
+    pub fn has_available_host(&self) -> bool {
+        let list = self.hosts.load();
+        if list.is_empty() {
+            return false;
+        }
+        let now_ms = self.now_ms();
+        list.iter().any(|s| s.is_available(now_ms))
+    }
+
     /// Snapshot `(host, is_healthy)` pairs for `/__metrics`.
     pub fn metrics_snapshot(&self) -> Vec<(String, bool)> {
         let list = self.hosts.load();
@@ -867,8 +878,12 @@ pub fn spawn_health_check_task(
                     let hc = hc.clone();
                     let host_override = host_override.clone();
                     async move {
-                        let probe_url = format!("{}{}", slot.host.trim_end_matches('/'), hc.path);
-                        let ok = probe_single_host(&client, &probe_url, &hc, &host_override).await;
+                        let ok = match build_probe_url(&slot.host, &hc) {
+                            Some(probe_url) => {
+                                probe_single_host(&client, &probe_url, &hc, &host_override).await
+                            }
+                            None => false,
+                        };
                         match slot.record_active_result(ok, &hc) {
                             ActiveTransition::BecameUnhealthy
                             | ActiveTransition::StillUnhealthy => {
@@ -892,6 +907,63 @@ pub fn spawn_health_check_task(
 /// Maximum response bytes drained from an active health probe so HTTP/1.1 keep-alive
 /// connections can be returned to the upstream pool without unbounded memory reads.
 const MAX_HEALTH_PROBE_DRAIN_BYTES: usize = 64 * 1024;
+/// Maximum same-origin HTTP redirects followed during a single active health check probe.
+const MAX_HEALTH_PROBE_REDIRECTS: usize = 5;
+
+/// Construct the active health-check probe URL for `slot_host`, honoring optional `hc.scheme`
+/// and `hc.port` overrides and stripping any server base path (`preservePath`).
+fn build_probe_url(slot_host: &str, hc: &HealthCheckConfig) -> Option<String> {
+    let uri: Uri = slot_host.parse().ok()?;
+    let orig_scheme = uri.scheme_str()?;
+    let scheme = match hc
+        .scheme
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(s) if s.eq_ignore_ascii_case("https") => "https",
+        Some(s) if s.eq_ignore_ascii_case("http") => "http",
+        Some(_) => return None,
+        None => orig_scheme,
+    };
+    let auth = uri.authority()?;
+    let host_part = auth.host();
+    let effective_port = hc.port.or_else(|| auth.port_u16());
+    let path = if hc.path.starts_with('/') {
+        hc.path.as_str()
+    } else {
+        return None;
+    };
+    let authority = match effective_port {
+        Some(p) => format!("{host_part}:{p}"),
+        None => host_part.to_string(),
+    };
+    Some(format!("{scheme}://{authority}{path}"))
+}
+
+/// Resolve a `Location` header for `follow_redirects` strictly within the same scheme + authority
+/// (origin) as `current_uri` to prevent cross-host SSRF during health probes.
+fn resolve_same_origin_redirect(current_uri: &Uri, location: &str) -> Option<String> {
+    let loc = location.trim();
+    if loc.is_empty() || loc.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    let cur_scheme = current_uri.scheme_str()?;
+    let cur_auth = current_uri.authority()?;
+    if loc.starts_with('/') && !loc.starts_with("//") && !loc.starts_with("/\\") {
+        return Some(format!("{cur_scheme}://{cur_auth}{loc}"));
+    }
+    let target: Uri = loc.parse().ok()?;
+    let t_scheme = target.scheme_str()?;
+    let t_auth = target.authority()?;
+    if !t_scheme.eq_ignore_ascii_case(cur_scheme)
+        || !t_auth.as_str().eq_ignore_ascii_case(cur_auth.as_str())
+    {
+        return None;
+    }
+    let pq = target.path_and_query().map(|p| p.as_str()).unwrap_or("/");
+    Some(format!("{cur_scheme}://{cur_auth}{pq}"))
+}
 
 async fn probe_single_host(
     client: &UpstreamClient,
@@ -899,53 +971,160 @@ async fn probe_single_host(
     hc: &HealthCheckConfig,
     host_override: &HostOverride,
 ) -> bool {
-    let mut builder = Request::builder().method(Method::GET).uri(probe_url);
-    if let HostOverride::Fixed(hv) = host_override {
-        builder = builder.header(HOST, hv.clone());
-    }
-    let Ok(req) = builder.body(UpstreamBody::empty()) else {
-        return false;
-    };
-
     let deadline = tokio::time::Instant::now()
         .checked_add(hc.timeout)
         .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(60));
-    match tokio::time::timeout_at(deadline, client.request(req)).await {
-        Ok(Ok(resp)) => {
-            let status = resp.status().as_u16();
-            let ok = status == hc.expected_status;
-            if !ok {
-                debug!(
-                    url = probe_url,
-                    status,
-                    expected = hc.expected_status,
-                    "active health probe returned unexpected status"
-                );
+    let max_hops = if hc.follow_redirects {
+        MAX_HEALTH_PROBE_REDIRECTS
+    } else {
+        0
+    };
+    let mut current_url = probe_url.to_string();
+
+    for hop in 0..=max_hops {
+        let Ok(parsed_uri) = current_url.parse::<Uri>() else {
+            return false;
+        };
+        let mut builder = Request::builder().method(Method::GET).uri(&parsed_uri);
+        let mut custom_host_set = false;
+        if let Some(ref hn) = hc.hostname {
+            if let Ok(hv) = http::header::HeaderValue::from_str(hn.trim()) {
+                builder = builder.header(HOST, hv);
+                custom_host_set = true;
             }
-            // Drain small probe bodies to EOF so hyper returns the HTTP/1.1 connection to the pool.
-            let mut body = resp.into_body();
-            let mut drained = 0usize;
-            while drained < MAX_HEALTH_PROBE_DRAIN_BYTES {
-                match tokio::time::timeout_at(deadline, body.frame()).await {
-                    Ok(Some(Ok(frame))) => {
-                        if let Some(data) = frame.data_ref() {
-                            drained = drained.saturating_add(data.len());
-                        }
-                    }
-                    _ => break,
+        } else if let HostOverride::Fixed(hv) = host_override {
+            builder = builder.header(HOST, hv.clone());
+            custom_host_set = true;
+        }
+        for (k, v) in &hc.headers {
+            let Ok(hn) = http::header::HeaderName::from_bytes(k.as_bytes()) else {
+                continue;
+            };
+            if hn == HOST {
+                if custom_host_set {
+                    continue;
                 }
+                let trimmed = v.trim();
+                if trimmed.is_empty() || trimmed.parse::<http::uri::Authority>().is_err() {
+                    continue;
+                }
+                if let Ok(hv) = http::header::HeaderValue::from_str(trimmed) {
+                    builder = builder.header(HOST, hv);
+                    custom_host_set = true;
+                }
+                continue;
             }
-            ok
+            if matches!(
+                hn.as_str(),
+                "content-length"
+                    | "transfer-encoding"
+                    | "connection"
+                    | "keep-alive"
+                    | "upgrade"
+                    | "te"
+                    | "proxy-connection"
+                    | "proxy-authenticate"
+                    | "proxy-authorization"
+            ) {
+                continue;
+            }
+            if let Ok(hv) = http::header::HeaderValue::from_str(v) {
+                builder = builder.header(hn, hv);
+            }
         }
-        Ok(Err(err)) => {
-            debug!(url = probe_url, error = %err, "active health probe request failed");
-            false
-        }
-        Err(_) => {
-            debug!(url = probe_url, "active health probe timed out");
-            false
+        let Ok(req) = builder.body(UpstreamBody::empty()) else {
+            return false;
+        };
+
+        match tokio::time::timeout_at(deadline, client.request(req)).await {
+            Ok(Ok(resp)) => {
+                enum RedirectAction {
+                    None,
+                    Follow(String),
+                    Reject,
+                }
+
+                let status = resp.status().as_u16();
+                let redirect_action =
+                    if hc.follow_redirects && matches!(status, 301 | 302 | 303 | 307 | 308) {
+                        if let Some(loc_hv) = resp.headers().get(http::header::LOCATION) {
+                            if hop >= max_hops {
+                                RedirectAction::Reject
+                            } else {
+                                match loc_hv
+                                    .to_str()
+                                    .ok()
+                                    .and_then(|loc| resolve_same_origin_redirect(&parsed_uri, loc))
+                                {
+                                    Some(next_url) => RedirectAction::Follow(next_url),
+                                    None => RedirectAction::Reject,
+                                }
+                            }
+                        } else {
+                            RedirectAction::None
+                        }
+                    } else {
+                        RedirectAction::None
+                    };
+
+                // Drain small probe bodies to EOF so hyper returns the HTTP/1.1 connection to the pool.
+                let mut body = resp.into_body();
+                let mut drained = 0usize;
+                while drained < MAX_HEALTH_PROBE_DRAIN_BYTES {
+                    match tokio::time::timeout_at(deadline, body.frame()).await {
+                        Ok(Some(Ok(frame))) => {
+                            if let Some(data) = frame.data_ref() {
+                                drained = drained.saturating_add(data.len());
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+
+                match redirect_action {
+                    RedirectAction::Follow(next_url) => {
+                        current_url = next_url;
+                        continue;
+                    }
+                    RedirectAction::Reject => {
+                        debug!(
+                            url = %current_url,
+                            status,
+                            hop,
+                            "active health probe rejected cross-origin redirect or exceeded max redirect hops"
+                        );
+                        return false;
+                    }
+                    RedirectAction::None => {}
+                }
+
+                let ok = if hc.accept_2xx_3xx {
+                    (200..400).contains(&status)
+                } else {
+                    status == hc.expected_status
+                };
+                if !ok {
+                    debug!(
+                        url = %current_url,
+                        status,
+                        expected = hc.expected_status,
+                        accept_2xx_3xx = hc.accept_2xx_3xx,
+                        "active health probe returned unexpected status"
+                    );
+                }
+                return ok;
+            }
+            Ok(Err(err)) => {
+                debug!(url = %current_url, error = %err, "active health probe request failed");
+                return false;
+            }
+            Err(_) => {
+                debug!(url = %current_url, "active health probe timed out");
+                return false;
+            }
         }
     }
+    false
 }
 
 /// Format a resolved IP address into a canonical `scheme://host:port` base URL (bracketing IPv6).
@@ -1128,6 +1307,7 @@ mod tests {
             healthy_threshold: 1,
             unhealthy_threshold: 1,
             expected_status: 200,
+            ..Default::default()
         };
         let s1 = Arc::new(HostSlot::new("http://h1".into(), None));
         let s2 = Arc::new(HostSlot::new("http://h2".into(), None));
@@ -1150,6 +1330,7 @@ mod tests {
             healthy_threshold: 1,
             unhealthy_threshold: 1,
             expected_status: 200,
+            ..Default::default()
         };
         let pool = Arc::new(HostHealthPool::new(Vec::new(), Some(hc.clone()), None));
         let disc = DiscoveryConfig {
@@ -1322,6 +1503,7 @@ mod tests {
             healthy_threshold: 2,
             unhealthy_threshold: 3,
             expected_status: 200,
+            ..Default::default()
         };
         let slot = HostSlot::new("http://h1".into(), None);
 
@@ -1634,6 +1816,7 @@ mod tests {
             healthy_threshold: 1,
             unhealthy_threshold: 1,
             expected_status: 200,
+            ..Default::default()
         };
         let s0 = Arc::new(HostSlot::with_weight("http://h0".into(), None, 80));
         let s1 = Arc::new(HostSlot::with_weight("http://h1".into(), None, 15));
@@ -1683,6 +1866,7 @@ mod tests {
             healthy_threshold: 1,
             unhealthy_threshold: 1,
             expected_status: 200,
+            ..Default::default()
         };
         // 1. [4, 1, 1] with host 0 down must split exact 50/50 between equal-weight h1 and h2
         let f0 = Arc::new(HostSlot::with_weight("http://h0".into(), None, 4));
@@ -1726,5 +1910,142 @@ mod tests {
             .select_host_avoiding(0, 1, Some(w0.as_ref()))
             .unwrap();
         assert_eq!(retried.host, "http://canary");
+    }
+
+    #[tokio::test]
+    async fn probe_follow_redirects_allows_same_origin_and_rejects_cross_origin_and_loops() {
+        use bytes::Bytes;
+        use http::{Response, StatusCode};
+        use http_body_util::Full;
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let _ = http1::Builder::new()
+                        .serve_connection(
+                            io,
+                            service_fn(|req: Request<hyper::body::Incoming>| async move {
+                                let host_count = req.headers().get_all(HOST).iter().count();
+                                let resp = match req.uri().path() {
+                                    "/ok-redir" => Response::builder()
+                                        .status(StatusCode::FOUND)
+                                        .header(http::header::LOCATION, "/ok")
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                    "/ok" => Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body(Full::new(Bytes::from_static(b"ok")))
+                                        .unwrap(),
+                                    "/evil-redir" => Response::builder()
+                                        .status(StatusCode::FOUND)
+                                        .header(http::header::LOCATION, "http://evil.example/")
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                    "/loop" => Response::builder()
+                                        .status(StatusCode::FOUND)
+                                        .header(http::header::LOCATION, "/loop")
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                    "/check-host" => {
+                                        let st = if host_count == 1 {
+                                            StatusCode::OK
+                                        } else {
+                                            StatusCode::BAD_REQUEST
+                                        };
+                                        Response::builder()
+                                            .status(st)
+                                            .body(Full::new(Bytes::new()))
+                                            .unwrap()
+                                    }
+                                    _ => Response::builder()
+                                        .status(StatusCode::NOT_FOUND)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                };
+                                Ok::<_, std::convert::Infallible>(resp)
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let client = crate::proxy::l7::client::build_upstream_client(
+            &crate::config::ServerConfig::default(),
+        );
+        let base_hc = |path: &str| HealthCheckConfig {
+            path: path.into(),
+            interval: Duration::from_secs(1),
+            timeout: Duration::from_secs(2),
+            healthy_threshold: 1,
+            unhealthy_threshold: 1,
+            expected_status: 200,
+            accept_2xx_3xx: true,
+            follow_redirects: true,
+            ..Default::default()
+        };
+
+        // (a) Same-origin 302 -> /ok (200) is healthy
+        assert!(
+            probe_single_host(
+                &client,
+                &format!("http://{addr}/ok-redir"),
+                &base_hc("/ok-redir"),
+                &HostOverride::Default,
+            )
+            .await,
+            "same-origin 302 -> 200 must be healthy"
+        );
+
+        // (b) Cross-origin 302 -> http://evil.example/ is UNHEALTHY even when accept_2xx_3xx=true
+        assert!(
+            !probe_single_host(
+                &client,
+                &format!("http://{addr}/evil-redir"),
+                &base_hc("/evil-redir"),
+                &HostOverride::Default,
+            )
+            .await,
+            "cross-origin redirect must be marked unhealthy"
+        );
+
+        // (c) Redirect loop (>5 hops) is UNHEALTHY even when accept_2xx_3xx=true
+        assert!(
+            !probe_single_host(
+                &client,
+                &format!("http://{addr}/loop"),
+                &base_hc("/loop"),
+                &HostOverride::Default,
+            )
+            .await,
+            "redirect loop exceeding max hops must be marked unhealthy"
+        );
+
+        // (d) Duplicate/invalid Host entries in hc.headers must never emit duplicate Host headers
+        let mut hdrs = HashMap::new();
+        hdrs.insert("Host".to_string(), "valid.example.com".to_string());
+        hdrs.insert("host".to_string(), "second.example.com".to_string());
+        hdrs.insert("HOST".to_string(), "invalid host/path".to_string());
+        let mut hc_host = base_hc("/check-host");
+        hc_host.headers = hdrs;
+        assert!(
+            probe_single_host(
+                &client,
+                &format!("http://{addr}/check-host"),
+                &hc_host,
+                &HostOverride::Default,
+            )
+            .await,
+            "probe must emit at most one validated Host header"
+        );
+
+        srv.abort();
     }
 }

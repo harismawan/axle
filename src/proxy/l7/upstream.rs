@@ -135,16 +135,22 @@ pub(crate) fn populate_upstream_headers<
         let _ = out_hdrs.try_insert(name.clone(), value.clone());
     }
 
-    // Gateway-controlled propagated JWT claims, mTLS identity, and correlation ID.
+    // Gateway-controlled propagated JWT claims, mTLS identity, auth headers, and correlation ID.
     // Never allow propagated/extra/add headers to inject hop-by-hop or framing headers.
-    // Remove any client-supplied value first so `try_insert` capacity failures fail closed
-    // instead of leaving an untrusted value intact.
-    for (name, value) in ctx.propagated_headers {
+    // Remove every distinct propagated header name first so `try_append` capacity failures fail
+    // closed without leaving untrusted client copies intact AND multi-value propagated headers
+    // (e.g. forwardAuth authResponseHeaders) are all preserved.
+    for (name, _) in ctx.propagated_headers {
         if is_hop_by_hop_header(name.as_str()) || name == http::header::CONTENT_LENGTH {
             continue;
         }
         out_hdrs.remove(name);
-        let _ = out_hdrs.try_insert(name.clone(), value.clone());
+    }
+    for (name, value) in ctx.propagated_headers {
+        if is_hop_by_hop_header(name.as_str()) || name == http::header::CONTENT_LENGTH {
+            continue;
+        }
+        let _ = out_hdrs.try_append(name.clone(), value.clone());
     }
 
     // Gateway-controlled backend static extra headers override any client values.
@@ -208,7 +214,7 @@ pub(crate) fn acquire_backend_permit<'a>(
                     .circuit_open_rejections
                     .fetch_add(1, Ordering::Relaxed);
                 Err(BackendCallError {
-                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    status: cb.response_code(),
                     message: "upstream circuit breaker is open".into(),
                 })
             }

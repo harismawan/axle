@@ -1,4 +1,4 @@
-use crate::config::compiled::CompiledEndpoint;
+use crate::config::compiled::{CompiledBackend, CompiledEndpoint};
 use crate::metrics::Metrics;
 use crate::middleware::circuit_breaker::CircuitPermit;
 use crate::proxy::l7::aggregate::{read_limited_body, BackendCallError};
@@ -416,6 +416,66 @@ pub async fn execute_passthrough(
             message: "no upstream backends configured".into(),
         });
     };
+    execute_passthrough_backend(
+        client,
+        fast_pool,
+        metrics,
+        metrics_enabled,
+        endpoint,
+        backend,
+        true,
+        req_method,
+        req_path,
+        req_headers,
+        req_authority,
+        forwarding_headers,
+        propagated_headers,
+        params,
+        filtered_query,
+        req_body,
+        client_upgrade,
+        ws_mode,
+        ws_tracker,
+        buffer_for_cache,
+        preserve_content_length,
+        max_body_bytes,
+        endpoint_deadline,
+        tracing_enabled,
+    )
+    .await
+}
+
+/// Same as `execute_passthrough`, targeting a specific `CompiledBackend` (used by both primary
+/// passthrough and Traefik `failover` fallback execution).
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_passthrough_backend(
+    client: &UpstreamClient,
+    fast_pool: Option<&FastPoolHandle>,
+    metrics: &Metrics,
+    metrics_enabled: bool,
+    endpoint: &CompiledEndpoint,
+    backend: &CompiledBackend,
+    apply_sticky: bool,
+    req_method: &Method,
+    req_path: &str,
+    req_headers: &HeaderMap,
+    req_authority: Option<&http::uri::Authority>,
+    forwarding_headers: &[(HeaderName, HeaderValue)],
+    propagated_headers: &[(HeaderName, HeaderValue)],
+    params: &[(&str, &str)],
+    filtered_query: Option<&str>,
+    req_body: PassthroughReqBody,
+    client_upgrade: Option<OnUpgrade>,
+    ws_mode: WsUpgradeMode,
+    ws_tracker: Option<&WsTunnelTracker>,
+    buffer_for_cache: bool,
+    preserve_content_length: bool,
+    max_body_bytes: usize,
+    endpoint_deadline: tokio::time::Instant,
+    tracing_enabled: bool,
+) -> Result<PassthroughResponse, BackendCallError> {
+    #[cfg(not(feature = "pangolin"))]
+    let _ = apply_sticky;
     let mut cb_permit = upstream::acquire_backend_permit(backend, metrics, endpoint_deadline)?;
 
     let is_ws = client_upgrade.is_some()
@@ -466,17 +526,43 @@ pub async fn execute_passthrough(
     };
 
     #[cfg(feature = "pangolin")]
-    let sticky_cookie = endpoint
-        .pangolin
-        .as_ref()
-        .and_then(|p| p.sticky_cookie.as_ref())
-        .filter(|_| backend.hosts.len() > 1);
+    let sticky_cookie = if apply_sticky {
+        endpoint
+            .pangolin
+            .as_ref()
+            .and_then(|p| p.sticky_cookie.as_ref())
+            .filter(|_| backend.hosts.len() > 1)
+    } else {
+        None
+    };
 
     #[cfg(feature = "pangolin")]
     let sticky_matched_idx: Option<usize> = sticky_cookie.and_then(|sc| {
         extract_cookie_value(req_headers, &sc.name)
             .and_then(|val| sc.find_host_index_by_cookie(val))
     });
+
+    #[cfg(feature = "pangolin")]
+    let max_resp_body_bytes: Option<usize> = endpoint
+        .pangolin
+        .as_ref()
+        .and_then(|p| p.max_response_body_bytes);
+    #[cfg(not(feature = "pangolin"))]
+    let max_resp_body_bytes: Option<usize> = None;
+
+    #[cfg(feature = "pangolin")]
+    let effective_resp_max_bytes = max_resp_body_bytes.unwrap_or(max_body_bytes);
+    #[cfg(not(feature = "pangolin"))]
+    let effective_resp_max_bytes = max_body_bytes;
+    let must_buffer_resp = buffer_for_cache || max_resp_body_bytes.is_some();
+
+    #[cfg(feature = "pangolin")]
+    let content_type_auto_detect = endpoint
+        .pangolin
+        .as_ref()
+        .is_some_and(|p| p.content_type_auto_detect == Some(true));
+    #[cfg(not(feature = "pangolin"))]
+    let content_type_auto_detect = false;
 
     let start_host_idx = backend.next_host_index();
     // Retries are only possible when the request body is not streamed (e.g., empty body or GET/HEAD)
@@ -617,10 +703,10 @@ pub async fn execute_passthrough(
                     &header_ctx,
                     buffered_body.as_ref(),
                     pool,
-                    buffer_for_cache,
+                    must_buffer_resp,
                     preserve_content_length,
                     false,
-                    max_body_bytes,
+                    effective_resp_max_bytes,
                     host_in_flight,
                     need_inner_timeout,
                     attempt_deadline,
@@ -671,9 +757,31 @@ pub async fn execute_passthrough(
                             status.is_server_error(),
                         );
 
+                        #[cfg(feature = "pangolin")]
+                        let pangolin_compress = !is_ws
+                            && endpoint.pangolin.is_some()
+                            && endpoint.compression.as_ref().is_some_and(|c| {
+                                c.enabled && c.could_compress_headers(&fresp.headers)
+                            });
+                        #[cfg(not(feature = "pangolin"))]
+                        let pangolin_compress = false;
+                        let want_buffered = must_buffer_resp
+                            || pangolin_compress
+                            || (content_type_auto_detect
+                                && !fresp.headers.contains_key(http::header::CONTENT_TYPE));
                         let body = match fresp.body {
                             FastH1Body::Buffered(b) => {
-                                if buffer_for_cache {
+                                if let Some(lim) = max_resp_body_bytes {
+                                    if b.len() > lim {
+                                        return Err(BackendCallError {
+                                            status: StatusCode::BAD_GATEWAY,
+                                            message:
+                                                "upstream response exceeded max_response_body_bytes"
+                                                    .into(),
+                                        });
+                                    }
+                                }
+                                if want_buffered {
                                     PassthroughBody::Buffered(b)
                                 } else {
                                     PassthroughBody::Stream(full_body(b))
@@ -1157,11 +1265,29 @@ pub async fn execute_passthrough(
         let (mut resp_parts, resp_body) = resp.into_parts();
         strip_hop_by_hop_in_place(&mut resp_parts.headers, false, preserve_content_length);
 
-        if buffer_for_cache {
+        #[cfg(feature = "pangolin")]
+        let compress_buffer = !is_ws
+            && endpoint.pangolin.is_some()
+            && endpoint.compression.as_ref().is_some_and(|c| {
+                c.enabled
+                    && c.could_compress_headers(&resp_parts.headers)
+                    && resp_parts
+                        .headers
+                        .get(http::header::CONTENT_LENGTH)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<usize>().ok())
+                        .is_none_or(|cl| cl <= effective_resp_max_bytes)
+            });
+        #[cfg(not(feature = "pangolin"))]
+        let compress_buffer = false;
+        let auto_detect_buffer = content_type_auto_detect
+            && !resp_parts.headers.contains_key(http::header::CONTENT_TYPE);
+
+        if must_buffer_resp || compress_buffer || auto_detect_buffer {
             let body_res = if need_inner_timeout {
                 match tokio::time::timeout_at(
                     attempt_deadline,
-                    read_limited_body(resp_body, max_body_bytes),
+                    read_limited_body(resp_body, effective_resp_max_bytes),
                 )
                 .await
                 {
@@ -1179,7 +1305,7 @@ pub async fn execute_passthrough(
                     )),
                 }
             } else {
-                read_limited_body(resp_body, max_body_bytes)
+                read_limited_body(resp_body, effective_resp_max_bytes)
                     .await
                     .map_err(|e| {
                         let is_io = matches!(e, crate::proxy::l7::aggregate::BodyReadError::Io(_));

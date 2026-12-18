@@ -1122,12 +1122,7 @@ fn decode_form_component(s: &str) -> String {
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
+    crate::util::hex_nibble(b)
 }
 
 pub(crate) fn percent_encode_component(input: &str) -> String {
@@ -1223,18 +1218,7 @@ fn canonical_http_header_name(lower: &str) -> String {
 }
 
 fn html_escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#x27;"),
-            _ => out.push(ch),
-        }
-    }
-    out
+    crate::util::html_escape(input)
 }
 
 /// Sanitize redirect URLs embedded into HTML/JS: allow only `https://`, `http://`, or

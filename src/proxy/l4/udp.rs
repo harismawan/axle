@@ -19,10 +19,12 @@ const UDP_DNS_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 /// Maximum number of UDP datagrams drained per readiness wakeup / `recvmmsg` syscall.
 const UDP_RECV_BATCH: usize = 16;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UdpTargetSet {
     pub servers: Vec<String>,
     pub sticky_ip: bool,
+    pub router_name: Option<String>,
+    pub entrypoint: Option<String>,
 }
 
 impl UdpTargetSet {
@@ -326,6 +328,7 @@ pub async fn run_udp_proxy_listener(
     target_gen: Arc<AtomicU64>,
     global_session_sem: Arc<Semaphore>,
     unverified_session_sem: Arc<Semaphore>,
+    runtime: crate::proxy::l4::tcp::L4RuntimeContext,
     mut shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     let front_sock = {
@@ -361,6 +364,7 @@ pub async fn run_udp_proxy_listener(
         global_session_sem,
         unverified_session_sem,
         UDP_PER_PORT_MAX_SESSIONS,
+        runtime,
         shutdown,
     )
     .await;
@@ -384,6 +388,7 @@ async fn forward_udp_packet(
     per_worker_port_cap: usize,
     sessions: &Arc<Mutex<HashMap<SocketAddr, Arc<UdpSession>>>>,
     rr: &AtomicUsize,
+    runtime: &crate::proxy::l4::tcp::L4RuntimeContext,
     shutdown: &watch::Receiver<bool>,
 ) {
     let existing = {
@@ -440,6 +445,12 @@ async fn forward_udp_packet(
             return;
         };
         let target_addr_owned = target_addr.to_string();
+        #[cfg(feature = "pangolin")]
+        let log_meta = if runtime.access_log.is_some() {
+            Some((snap.router_name.clone(), snap.entrypoint.clone()))
+        } else {
+            None
+        };
         drop(snap);
 
         // Non-blocking target lookup: literal SocketAddr parses inline; hostnames read cached DNS.
@@ -530,6 +541,13 @@ async fn forward_udp_packet(
             debug!(target = %target_addr_owned, "L4 UDP failed to bind/connect to any resolved address");
             return;
         };
+        #[cfg(feature = "pangolin")]
+        if let (Some(ref log), Some((ref rname, ref ep))) = (&runtime.access_log, &log_meta) {
+            let dst = upstream_sock.peer_addr().unwrap_or(local_addr);
+            log.record_l4("udp", peer_addr, dst, rname.as_deref(), ep.as_deref(), None);
+        }
+        #[cfg(not(feature = "pangolin"))]
+        let _ = runtime;
         let upstream = Arc::new(upstream_sock);
         let last_activity_ms = Arc::new(AtomicU64::new(now_ms));
         let reply_seen = Arc::new(AtomicBool::new(false));
@@ -646,6 +664,7 @@ pub async fn serve_udp_proxy_listener(
     global_session_sem: Arc<Semaphore>,
     unverified_session_sem: Arc<Semaphore>,
     per_worker_port_cap: usize,
+    runtime: crate::proxy::l4::tcp::L4RuntimeContext,
     mut shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     let front = Arc::new(front_sock);
@@ -753,6 +772,7 @@ pub async fn serve_udp_proxy_listener(
                                 per_worker_port_cap,
                                 &sessions,
                                 &rr,
+                                &runtime,
                                 &shutdown,
                             )
                             .await;
@@ -787,6 +807,7 @@ pub async fn serve_udp_proxy_listener(
                             per_worker_port_cap,
                             &sessions,
                             &rr,
+                            &runtime,
                             &shutdown,
                         )
                         .await;

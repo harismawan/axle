@@ -398,6 +398,8 @@ pub struct Metrics {
     cluster_fallbacks: ShardedMap<&'static str, AtomicU64>,
     cache_hits_l2: CachePadded<AtomicU64>,
     cluster_events_dropped: CachePadded<AtomicU64>,
+    #[cfg(feature = "pangolin")]
+    traefik: std::sync::OnceLock<Arc<TraefikMetrics>>,
 }
 
 impl Metrics {
@@ -434,6 +436,8 @@ impl Metrics {
             cluster_fallbacks: ShardedMap::new(),
             cache_hits_l2: CachePadded(AtomicU64::new(0)),
             cluster_events_dropped: CachePadded(AtomicU64::new(0)),
+            #[cfg(feature = "pangolin")]
+            traefik: std::sync::OnceLock::new(),
         }
     }
 
@@ -698,6 +702,86 @@ impl Metrics {
         let _ = writeln!(out, "axle_cluster_events_dropped_total {dropped}");
     }
 
+    /// Enable Traefik v3 compatible Prometheus metrics (called once at Pangolin startup when
+    /// `--traefik-metrics` is active; zero hot-path overhead when not enabled).
+    #[cfg(feature = "pangolin")]
+    pub fn enable_traefik_metrics(&self, http_entrypoint: String, https_entrypoint: String) {
+        let tm = Arc::new(TraefikMetrics::new(
+            http_entrypoint,
+            https_entrypoint,
+            Arc::clone(&self.bounds_secs),
+            Arc::clone(&self.bounds_us),
+        ));
+        let _ = self.traefik.set(tm);
+    }
+
+    #[cfg(feature = "pangolin")]
+    #[inline]
+    pub fn has_traefik_metrics(&self) -> bool {
+        self.traefik.get().is_some()
+    }
+
+    #[cfg(feature = "pangolin")]
+    #[inline]
+    pub fn record_traefik_request(
+        &self,
+        is_tls: bool,
+        status: u16,
+        method: &http::Method,
+        elapsed_us: u64,
+        router: Option<&Arc<str>>,
+        service: Option<&Arc<str>>,
+    ) {
+        if let Some(tm) = self.traefik.get() {
+            tm.record_request(is_tls, status, method, elapsed_us, router, service);
+        }
+    }
+
+    #[cfg(feature = "pangolin")]
+    #[inline]
+    pub fn inc_traefik_open_connection(&self, is_tls: bool, protocol: &'static str) {
+        if let Some(tm) = self.traefik.get() {
+            tm.inc_open_connection(is_tls, protocol);
+        }
+    }
+
+    #[cfg(feature = "pangolin")]
+    #[inline]
+    pub fn dec_traefik_open_connection(&self, is_tls: bool, protocol: &'static str) {
+        if let Some(tm) = self.traefik.get() {
+            tm.dec_open_connection(is_tls, protocol);
+        }
+    }
+
+    #[cfg(feature = "pangolin")]
+    pub fn record_traefik_config_reload(&self) {
+        if let Some(tm) = self.traefik.get() {
+            tm.record_config_reload();
+        }
+    }
+
+    #[cfg(feature = "pangolin")]
+    pub fn prune_traefik_unused(
+        &self,
+        active_routers: &HashSet<String>,
+        active_services: &HashSet<String>,
+    ) {
+        if let Some(tm) = self.traefik.get() {
+            tm.prune_unused(active_routers, active_services);
+        }
+    }
+
+    #[cfg(feature = "pangolin")]
+    pub fn append_traefik_prometheus(
+        &self,
+        out: &mut String,
+        certs: &[(String, Vec<String>, u64)],
+    ) {
+        if let Some(tm) = self.traefik.get() {
+            tm.append_prometheus(out, certs);
+        }
+    }
+
     /// Render metrics in Prometheus text exposition format (0.0.4).
     pub fn render_prometheus(&self) -> String {
         let mut out = String::with_capacity(8192);
@@ -938,6 +1022,418 @@ impl Default for Metrics {
     }
 }
 
+#[cfg(feature = "pangolin")]
+const MAX_TRAEFIK_ENTRYPOINT_SERIES: usize = 512;
+#[cfg(feature = "pangolin")]
+const MAX_TRAEFIK_ROUTER_SERIES: usize = 4_096;
+#[cfg(feature = "pangolin")]
+const MAX_TRAEFIK_SERVICE_SERIES: usize = 2_048;
+#[cfg(feature = "pangolin")]
+const MAX_TRAEFIK_OPEN_CONN_SERIES: usize = 64;
+
+#[cfg(feature = "pangolin")]
+#[inline]
+fn normalize_traefik_method(method: &http::Method) -> &'static str {
+    match *method {
+        http::Method::GET => "GET",
+        http::Method::HEAD => "HEAD",
+        http::Method::POST => "POST",
+        http::Method::PUT => "PUT",
+        http::Method::DELETE => "DELETE",
+        http::Method::PATCH => "PATCH",
+        http::Method::OPTIONS => "OPTIONS",
+        http::Method::CONNECT => "CONNECT",
+        http::Method::TRACE => "TRACE",
+        _ => "OTHER",
+    }
+}
+
+#[cfg(feature = "pangolin")]
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct TraefikEntrypointKey {
+    code: u16,
+    is_tls: bool,
+    method: &'static str,
+    protocol: &'static str,
+}
+
+#[cfg(feature = "pangolin")]
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct TraefikRouterKey {
+    code: u16,
+    method: &'static str,
+    protocol: &'static str,
+    router: Arc<str>,
+    service: Arc<str>,
+}
+
+#[cfg(feature = "pangolin")]
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct TraefikServiceKey {
+    code: u16,
+    method: &'static str,
+    protocol: &'static str,
+    service: Arc<str>,
+}
+
+/// Cardinality-bounded, lock-free Traefik v3 compatible Prometheus metrics collector.
+#[cfg(feature = "pangolin")]
+pub struct TraefikMetrics {
+    http_entrypoint: String,
+    https_entrypoint: String,
+    bounds_secs: Arc<[f64]>,
+    bounds_us: Arc<[u64]>,
+    entrypoint_requests: ShardedMap<TraefikEntrypointKey, AtomicU64>,
+    router_requests: ShardedMap<TraefikRouterKey, AtomicU64>,
+    router_durations: ShardedMap<TraefikRouterKey, Arc<BackendMetrics>>,
+    service_requests: ShardedMap<TraefikServiceKey, AtomicU64>,
+    open_connections: ShardedMap<(bool, &'static str), AtomicI64>,
+    config_reloads_total: AtomicU64,
+    config_last_reload_success: AtomicU64,
+}
+
+#[cfg(feature = "pangolin")]
+impl TraefikMetrics {
+    pub fn new(
+        http_entrypoint: String,
+        https_entrypoint: String,
+        bounds_secs: Arc<[f64]>,
+        bounds_us: Arc<[u64]>,
+    ) -> Self {
+        let open_connections = ShardedMap::with_capacity(8);
+        open_connections.insert((false, "tcp"), AtomicI64::new(0));
+        open_connections.insert((true, "tcp"), AtomicI64::new(0));
+        Self {
+            http_entrypoint,
+            https_entrypoint,
+            bounds_secs,
+            bounds_us,
+            entrypoint_requests: ShardedMap::with_capacity(64),
+            router_requests: ShardedMap::with_capacity(128),
+            router_durations: ShardedMap::with_capacity(128),
+            service_requests: ShardedMap::with_capacity(64),
+            open_connections,
+            config_reloads_total: AtomicU64::new(0),
+            config_last_reload_success: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn entrypoint_name(&self, is_tls: bool) -> &str {
+        if is_tls {
+            &self.https_entrypoint
+        } else {
+            &self.http_entrypoint
+        }
+    }
+
+    #[inline]
+    pub fn record_request(
+        &self,
+        is_tls: bool,
+        status: u16,
+        method: &http::Method,
+        elapsed_us: u64,
+        router: Option<&Arc<str>>,
+        service: Option<&Arc<str>>,
+    ) {
+        let norm_method = normalize_traefik_method(method);
+        let protocol = "http";
+
+        let ep_key = TraefikEntrypointKey {
+            code: status,
+            is_tls,
+            method: norm_method,
+            protocol,
+        };
+        if let Some(c) = self.entrypoint_requests.get(&ep_key) {
+            c.fetch_add(1, Ordering::Relaxed);
+        } else if self.entrypoint_requests.len() < MAX_TRAEFIK_ENTRYPOINT_SERIES {
+            self.entrypoint_requests.or_insert_with_and(
+                ep_key,
+                || AtomicU64::new(0),
+                |c| {
+                    c.fetch_add(1, Ordering::Relaxed);
+                },
+            );
+        }
+
+        if let Some(r_lbl) = router.filter(|r| !r.is_empty()) {
+            let s_lbl = service.cloned().unwrap_or_else(|| Arc::from(""));
+            let r_key = TraefikRouterKey {
+                code: status,
+                method: norm_method,
+                protocol,
+                router: Arc::clone(r_lbl),
+                service: Arc::clone(&s_lbl),
+            };
+            if let Some(c) = self.router_requests.get(&r_key) {
+                c.fetch_add(1, Ordering::Relaxed);
+            } else if self.router_requests.len() < MAX_TRAEFIK_ROUTER_SERIES {
+                self.router_requests.or_insert_with_and(
+                    r_key.clone(),
+                    || AtomicU64::new(0),
+                    |c| {
+                        c.fetch_add(1, Ordering::Relaxed);
+                    },
+                );
+            }
+
+            if let Some(hist) = self.router_durations.get(&r_key) {
+                hist.record(elapsed_us);
+            } else if self.router_durations.len() < MAX_TRAEFIK_ROUTER_SERIES {
+                let bounds_us = Arc::clone(&self.bounds_us);
+                self.router_durations.or_insert_with_and(
+                    r_key,
+                    || Arc::new(BackendMetrics::new(bounds_us)),
+                    |hist| hist.record(elapsed_us),
+                );
+            }
+
+            if !s_lbl.is_empty() {
+                let s_key = TraefikServiceKey {
+                    code: status,
+                    method: norm_method,
+                    protocol,
+                    service: s_lbl,
+                };
+                if let Some(c) = self.service_requests.get(&s_key) {
+                    c.fetch_add(1, Ordering::Relaxed);
+                } else if self.service_requests.len() < MAX_TRAEFIK_SERVICE_SERIES {
+                    self.service_requests.or_insert_with_and(
+                        s_key,
+                        || AtomicU64::new(0),
+                        |c| {
+                            c.fetch_add(1, Ordering::Relaxed);
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn inc_open_connection(&self, is_tls: bool, protocol: &'static str) {
+        let key = (is_tls, protocol);
+        if let Some(g) = self.open_connections.get(&key) {
+            g.fetch_add(1, Ordering::Relaxed);
+        } else if self.open_connections.len() < MAX_TRAEFIK_OPEN_CONN_SERIES {
+            self.open_connections.or_insert_with_and(
+                key,
+                || AtomicI64::new(0),
+                |g| {
+                    g.fetch_add(1, Ordering::Relaxed);
+                },
+            );
+        }
+    }
+
+    #[inline]
+    pub fn dec_open_connection(&self, is_tls: bool, protocol: &'static str) {
+        let key = (is_tls, protocol);
+        if let Some(g) = self.open_connections.get(&key) {
+            g.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_config_reload(&self) {
+        self.config_reloads_total.fetch_add(1, Ordering::Relaxed);
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.config_last_reload_success
+            .store(now_secs, Ordering::Relaxed);
+    }
+
+    /// Prune router and service series removed (or re-pointed to a different service) during a
+    /// live Pangolin config reload.
+    pub fn prune_unused(
+        &self,
+        active_routers: &HashSet<String>,
+        active_services: &HashSet<String>,
+    ) {
+        let keep_router = |k: &TraefikRouterKey| {
+            active_routers.contains(k.router.as_ref())
+                && (k.service.is_empty() || active_services.contains(k.service.as_ref()))
+        };
+        self.router_requests.retain(|k, _| keep_router(k));
+        self.router_durations.retain(|k, _| keep_router(k));
+        self.service_requests
+            .retain(|k, _| active_services.contains(k.service.as_ref()));
+    }
+
+    pub fn append_prometheus(&self, out: &mut String, certs: &[(String, Vec<String>, u64)]) {
+        use std::collections::BTreeMap;
+
+        // 1. traefik_entrypoint_requests_total
+        let mut ep_agg: BTreeMap<(u16, String, &'static str, &'static str), u64> = BTreeMap::new();
+        self.entrypoint_requests.for_each(|k, v| {
+            let count = v.load(Ordering::Relaxed);
+            if count > 0 {
+                let ep_name = self.entrypoint_name(k.is_tls).to_string();
+                *ep_agg
+                    .entry((k.code, ep_name, k.method, k.protocol))
+                    .or_insert(0) += count;
+            }
+        });
+        if !ep_agg.is_empty() {
+            out.push_str("# HELP traefik_entrypoint_requests_total How many HTTP requests processed on an entrypoint, partitioned by status code, protocol, and method.\n");
+            out.push_str("# TYPE traefik_entrypoint_requests_total counter\n");
+            for ((code, ep, method, proto), count) in ep_agg {
+                let ep_esc = escape_prom_label(&ep);
+                let _ = writeln!(
+                    out,
+                    "traefik_entrypoint_requests_total{{code=\"{code}\",entrypoint=\"{ep_esc}\",method=\"{method}\",protocol=\"{proto}\"}} {count}"
+                );
+            }
+        }
+
+        // 2. traefik_router_requests_total
+        let mut router_entries: Vec<(u16, &'static str, &'static str, String, String, u64)> =
+            Vec::new();
+        self.router_requests.for_each(|k, v| {
+            let count = v.load(Ordering::Relaxed);
+            if count > 0 {
+                router_entries.push((
+                    k.code,
+                    k.method,
+                    k.protocol,
+                    k.router.to_string(),
+                    k.service.to_string(),
+                    count,
+                ));
+            }
+        });
+        if !router_entries.is_empty() {
+            router_entries.sort();
+            out.push_str("# HELP traefik_router_requests_total How many HTTP requests are processed on a router, partitioned by service, status code, protocol, and method.\n");
+            out.push_str("# TYPE traefik_router_requests_total counter\n");
+            for (code, method, proto, router, service, count) in router_entries {
+                let r_esc = escape_prom_label(&router);
+                let s_esc = escape_prom_label(&service);
+                let _ = writeln!(
+                    out,
+                    "traefik_router_requests_total{{code=\"{code}\",method=\"{method}\",protocol=\"{proto}\",router=\"{r_esc}\",service=\"{s_esc}\"}} {count}"
+                );
+            }
+        }
+
+        // 3. traefik_service_requests_total
+        let mut svc_entries: Vec<(u16, &'static str, &'static str, String, u64)> = Vec::new();
+        self.service_requests.for_each(|k, v| {
+            let count = v.load(Ordering::Relaxed);
+            if count > 0 {
+                svc_entries.push((k.code, k.method, k.protocol, k.service.to_string(), count));
+            }
+        });
+        if !svc_entries.is_empty() {
+            svc_entries.sort();
+            out.push_str("# HELP traefik_service_requests_total How many HTTP requests processed on a service, partitioned by status code, protocol, and method.\n");
+            out.push_str("# TYPE traefik_service_requests_total counter\n");
+            for (code, method, proto, service, count) in svc_entries {
+                let s_esc = escape_prom_label(&service);
+                let _ = writeln!(
+                    out,
+                    "traefik_service_requests_total{{code=\"{code}\",method=\"{method}\",protocol=\"{proto}\",service=\"{s_esc}\"}} {count}"
+                );
+            }
+        }
+
+        // 4. traefik_router_request_duration_seconds
+        struct RouterDurEntry {
+            code: u16,
+            method: &'static str,
+            proto: &'static str,
+            router: String,
+            service: String,
+            hist: Arc<BackendMetrics>,
+        }
+        let mut dur_entries: Vec<RouterDurEntry> = Vec::new();
+        self.router_durations.for_each(|k, v| {
+            dur_entries.push(RouterDurEntry {
+                code: k.code,
+                method: k.method,
+                proto: k.protocol,
+                router: k.router.to_string(),
+                service: k.service.to_string(),
+                hist: Arc::clone(v),
+            });
+        });
+        if !dur_entries.is_empty() {
+            dur_entries.sort_by(|a, b| {
+                (&a.code, &a.method, &a.proto, &a.router, &a.service)
+                    .cmp(&(&b.code, &b.method, &b.proto, &b.router, &b.service))
+            });
+            out.push_str("# HELP traefik_router_request_duration_seconds How long it took to process the request on a router, partitioned by service, status code, protocol, and method.\n");
+            out.push_str("# TYPE traefik_router_request_duration_seconds histogram\n");
+            for entry in dur_entries {
+                let (sum_us, buckets) = entry.hist.snapshot();
+                let sum_sec = sum_us as f64 / 1_000_000.0;
+                let r_esc = escape_prom_label(&entry.router);
+                let s_esc = escape_prom_label(&entry.service);
+                let lbl = format!(
+                    "code=\"{}\",method=\"{}\",protocol=\"{}\",router=\"{r_esc}\",service=\"{s_esc}\"",
+                    entry.code, entry.method, entry.proto
+                );
+                write_prometheus_histogram(
+                    out,
+                    "traefik_router_request_duration_seconds",
+                    Some(&lbl),
+                    &self.bounds_secs,
+                    &buckets,
+                    sum_sec,
+                );
+            }
+        }
+
+        // 5. traefik_open_connections
+        let mut conn_agg: BTreeMap<(String, &'static str), i64> = BTreeMap::new();
+        self.open_connections.for_each(|(is_tls, proto), v| {
+            let ep_name = self.entrypoint_name(*is_tls).to_string();
+            *conn_agg.entry((ep_name, *proto)).or_insert(0) += v.load(Ordering::Relaxed);
+        });
+        out.push_str("# HELP traefik_open_connections How many open connections exist, by entryPoint and protocol.\n");
+        out.push_str("# TYPE traefik_open_connections gauge\n");
+        for ((ep, proto), count) in conn_agg {
+            let ep_esc = escape_prom_label(&ep);
+            let clamped = count.max(0);
+            let _ = writeln!(
+                out,
+                "traefik_open_connections{{entrypoint=\"{ep_esc}\",protocol=\"{proto}\"}} {clamped}"
+            );
+        }
+
+        // 6. traefik_config_reloads_total
+        let reloads = self.config_reloads_total.load(Ordering::Relaxed);
+        out.push_str("# HELP traefik_config_reloads_total Config reloads.\n");
+        out.push_str("# TYPE traefik_config_reloads_total counter\n");
+        let _ = writeln!(out, "traefik_config_reloads_total {reloads}");
+
+        // 7. traefik_config_last_reload_success
+        let last_reload = self.config_last_reload_success.load(Ordering::Relaxed);
+        out.push_str("# HELP traefik_config_last_reload_success Last config reload success.\n");
+        out.push_str("# TYPE traefik_config_last_reload_success gauge\n");
+        let _ = writeln!(out, "traefik_config_last_reload_success {last_reload}");
+
+        // 8. traefik_tls_certs_not_after
+        if !certs.is_empty() {
+            out.push_str(
+                "# HELP traefik_tls_certs_not_after Timestamp of expiration of a certificate.\n",
+            );
+            out.push_str("# TYPE traefik_tls_certs_not_after gauge\n");
+            for (cn, sans, not_after) in certs {
+                let cn_esc = escape_prom_label(cn);
+                let sans_esc = escape_prom_label(&sans.join(","));
+                let _ = writeln!(
+                    out,
+                    "traefik_tls_certs_not_after{{cn=\"{cn_esc}\",sans=\"{sans_esc}\"}} {not_after}"
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1003,5 +1499,75 @@ mod tests {
         assert!(with_cluster.contains("axle_cluster_fallback_total{component=\"rate_limit\"} 1\n"));
         assert!(with_cluster.contains("axle_cache_l2_hits_total 1\n"));
         assert!(with_cluster.contains("axle_cluster_events_dropped_total 1\n"));
+    }
+
+    #[cfg(feature = "pangolin")]
+    #[test]
+    fn renders_and_prunes_traefik_prometheus_metrics() {
+        let m = Metrics::with_latency_buckets(&[0.01, 0.1]);
+        assert!(!m.has_traefik_metrics());
+        m.enable_traefik_metrics("web".to_string(), "websecure".to_string());
+        assert!(m.has_traefik_metrics());
+
+        let r1: Arc<str> = Arc::from("r1@http");
+        let s1: Arc<str> = Arc::from("s1@http");
+        let r2: Arc<str> = Arc::from("r2@http");
+        let s2: Arc<str> = Arc::from("s2@http");
+
+        m.inc_traefik_open_connection(false, "tcp");
+        m.inc_traefik_open_connection(true, "tcp");
+        m.record_traefik_request(false, 200, &http::Method::GET, 5_000, Some(&r1), Some(&s1));
+        m.record_traefik_request(true, 404, &http::Method::POST, 50_000, Some(&r2), Some(&s2));
+        m.record_traefik_config_reload();
+
+        let certs = vec![(
+            "app.example.com".to_string(),
+            vec!["app.example.com".to_string(), "www.example.com".to_string()],
+            1_900_000_000u64,
+        )];
+        let mut out = String::new();
+        m.append_traefik_prometheus(&mut out, &certs);
+
+        assert!(out.contains(
+            "traefik_entrypoint_requests_total{code=\"200\",entrypoint=\"web\",method=\"GET\",protocol=\"http\"} 1\n"
+        ));
+        assert!(out.contains(
+            "traefik_router_requests_total{code=\"200\",method=\"GET\",protocol=\"http\",router=\"r1@http\",service=\"s1@http\"} 1\n"
+        ));
+        assert!(out.contains(
+            "traefik_service_requests_total{code=\"200\",method=\"GET\",protocol=\"http\",service=\"s1@http\"} 1\n"
+        ));
+        assert!(out.contains(
+            "traefik_router_request_duration_seconds_bucket{code=\"200\",method=\"GET\",protocol=\"http\",router=\"r1@http\",service=\"s1@http\",le=\"0.01\"} 1\n"
+        ));
+        assert!(out.contains("traefik_open_connections{entrypoint=\"web\",protocol=\"tcp\"} 1\n"));
+        assert!(out.contains("traefik_config_reloads_total 1\n"));
+        assert!(out.contains("traefik_config_last_reload_success "));
+        assert!(out.contains(
+            "traefik_tls_certs_not_after{cn=\"app.example.com\",sans=\"app.example.com,www.example.com\"} 1900000000\n"
+        ));
+
+        // Prune removed router r2 / service s2
+        let active_r: HashSet<String> = ["r1@http".to_string()].into_iter().collect();
+        let active_s: HashSet<String> = ["s1@http".to_string()].into_iter().collect();
+        m.prune_traefik_unused(&active_r, &active_s);
+        m.dec_traefik_open_connection(false, "tcp");
+
+        let mut after = String::new();
+        m.append_traefik_prometheus(&mut after, &[]);
+        assert!(after.contains("router=\"r1@http\""));
+        assert!(!after.contains("router=\"r2@http\""));
+        assert!(!after.contains("service=\"s2@http\""));
+        assert!(after.contains("traefik_open_connections{entrypoint=\"web\",protocol=\"tcp\"} 0\n"));
+
+        // Re-pointing r1@http from s1@http to s3@http must prune stale (r1@http, s1@http) series
+        let active_s_repointed: HashSet<String> = ["s3@http".to_string()].into_iter().collect();
+        m.prune_traefik_unused(&active_r, &active_s_repointed);
+        let mut after_repoint = String::new();
+        m.append_traefik_prometheus(&mut after_repoint, &[]);
+        assert!(
+            !after_repoint.contains("router=\"r1@http\",service=\"s1@http\""),
+            "stale (router, old_service) series must be pruned: {after_repoint}"
+        );
     }
 }

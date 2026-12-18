@@ -305,6 +305,17 @@ fn single_auth_header<'a>(
         .map_err(|_| AuthError::Unauthorized(missing_msg))
 }
 
+/// Pre-parsed X.509 certificate details for filtered Traefik `passTLSClientCert.info` formatting.
+#[cfg(feature = "pangolin")]
+#[derive(Debug, Clone)]
+pub struct TraefikCertDetails {
+    pub subject_attrs: Vec<(String, String)>,
+    pub issuer_attrs: Vec<(String, String)>,
+    pub not_before: u64,
+    pub not_after: u64,
+    pub serial_number: String,
+}
+
 /// Verified client certificate identity extracted once per TLS connection.
 #[derive(Debug, Clone)]
 pub struct ClientCertIdentity {
@@ -314,9 +325,15 @@ pub struct ClientCertIdentity {
     pub subject_header: HeaderValue,
     pub san_header: Option<HeaderValue>,
     /// Pre-formatted Traefik `X-Forwarded-Tls-Client-Cert-Info` header value
-    /// (`passTLSClientCert` middleware format used by Pangolin mTLS).
+    /// (`passTLSClientCert` middleware default full format used by Pangolin mTLS).
     #[cfg(feature = "pangolin")]
     pub traefik_cert_info: Option<HeaderValue>,
+    /// Pre-formatted Traefik `X-Forwarded-Tls-Client-Cert` header value (URL-encoded stripped PEM).
+    #[cfg(feature = "pangolin")]
+    pub traefik_cert_pem: Option<HeaderValue>,
+    /// Pre-parsed X.509 fields for selective `passTLSClientCert.info` filtering.
+    #[cfg(feature = "pangolin")]
+    pub traefik_cert_details: Option<Arc<TraefikCertDetails>>,
 }
 
 impl ClientCertIdentity {
@@ -395,7 +412,14 @@ impl ClientCertIdentity {
                 .ok()
         };
         #[cfg(feature = "pangolin")]
-        let traefik_cert_info = Self::format_traefik_cert_info(&cert, &sans);
+        let (traefik_cert_info, traefik_cert_pem, traefik_cert_details) = {
+            let details = Self::extract_traefik_cert_details(&cert);
+            let info = Self::format_traefik_cert_info_from_details(&details, &sans, None);
+            let pem_b64 = base64::engine::general_purpose::STANDARD.encode(der);
+            let pem_enc = crate::middleware::badger::percent_encode_component(&pem_b64);
+            let pem = HeaderValue::from_str(&pem_enc).ok();
+            (info, pem, Some(Arc::new(details)))
+        };
         Some(Self {
             subject,
             sans,
@@ -404,13 +428,48 @@ impl ClientCertIdentity {
             san_header,
             #[cfg(feature = "pangolin")]
             traefik_cert_info,
+            #[cfg(feature = "pangolin")]
+            traefik_cert_pem,
+            #[cfg(feature = "pangolin")]
+            traefik_cert_details,
         })
     }
 
     #[cfg(feature = "pangolin")]
-    fn format_traefik_cert_info(
-        cert: &x509_cert::Certificate,
+    fn extract_traefik_cert_details(cert: &x509_cert::Certificate) -> TraefikCertDetails {
+        let tbs = cert.tbs_certificate();
+        let extract_dn = |name: &x509_cert::name::Name| -> Vec<(String, String)> {
+            const ALLOWED_PREFIXES: &[&str] =
+                &["CN", "O", "OU", "C", "L", "ST", "SERIALNUMBER", "DC"];
+            let mut attrs = Vec::new();
+            for rdn in name.as_ref().iter() {
+                for atv in rdn.as_ref().iter() {
+                    let s = format!("{atv}");
+                    if let Some((k, _)) = s.split_once('=') {
+                        let key_upper = k.trim().to_ascii_uppercase();
+                        if ALLOWED_PREFIXES.contains(&key_upper.as_str()) {
+                            attrs.push((key_upper, s));
+                        }
+                    }
+                }
+            }
+            attrs
+        };
+        TraefikCertDetails {
+            subject_attrs: extract_dn(tbs.subject()),
+            issuer_attrs: extract_dn(tbs.issuer()),
+            not_before: tbs.validity().not_before.to_unix_duration().as_secs(),
+            not_after: tbs.validity().not_after.to_unix_duration().as_secs(),
+            // Traefik uses Go's `big.Int.String()` (unsigned base-10 decimal) for SN.
+            serial_number: be_bytes_to_decimal(tbs.serial_number().as_bytes()),
+        }
+    }
+
+    #[cfg(feature = "pangolin")]
+    fn format_traefik_cert_info_from_details(
+        details: &TraefikCertDetails,
         sans: &[String],
+        filter: Option<&crate::middleware::traefik_http::CompiledPassTlsClientCertInfo>,
     ) -> Option<HeaderValue> {
         let escape_quoted = |s: &str| -> String {
             let mut out = String::with_capacity(s.len());
@@ -423,60 +482,101 @@ impl ClientCertIdentity {
             out
         };
 
-        // Traefik `passTLSClientCert` encodes each cert entry as URL-escaped string:
-        // `Subject="CN=...,O=...",NB="...",NA="...",SN="<decimal>",Issuer="...",SAN="..."`
-        let tbs = cert.tbs_certificate();
-        let format_dn = |name: &x509_cert::name::Name| -> String {
-            const ALLOWED_PREFIXES: &[&str] = &[
-                "CN=",
-                "O=",
-                "OU=",
-                "C=",
-                "L=",
-                "ST=",
-                "SERIALNUMBER=",
-                "DC=",
-            ];
-            let mut parts = Vec::new();
-            for rdn in name.as_ref().iter() {
-                for atv in rdn.as_ref().iter() {
-                    let s = format!("{atv}");
-                    if ALLOWED_PREFIXES.iter().any(|p| {
-                        s.as_bytes()
-                            .get(..p.len())
-                            .is_some_and(|pre| pre.eq_ignore_ascii_case(p.as_bytes()))
-                    }) {
-                        parts.push(s);
-                    }
+        let format_attrs =
+            |attrs: &[(String, String)],
+             dn_filter: Option<&crate::middleware::traefik_http::CompiledDistinguishedName>|
+             -> String {
+                let parts: Vec<&str> = attrs
+                    .iter()
+                    .filter(|(k, _)| dn_filter.is_none_or(|f| f.allows_attr(k)))
+                    .map(|(_, full)| full.as_str())
+                    .collect();
+                escape_quoted(&parts.join(","))
+            };
+
+        let mut fields = Vec::with_capacity(6);
+        match filter {
+            None => {
+                // Full Pangolin default (`passTLSClientCert: {}`)
+                let subj = format_attrs(&details.subject_attrs, None);
+                if !subj.is_empty() {
+                    fields.push(format!("Subject=\"{subj}\""));
+                }
+                fields.push(format!("NB=\"{}\"", details.not_before));
+                fields.push(format!("NA=\"{}\"", details.not_after));
+                if !details.serial_number.is_empty() {
+                    fields.push(format!("SN=\"{}\"", details.serial_number));
+                }
+                let iss = format_attrs(&details.issuer_attrs, None);
+                if !iss.is_empty() {
+                    fields.push(format!("Issuer=\"{iss}\""));
+                }
+                if !sans.is_empty() {
+                    let escaped_sans = escape_quoted(&sans.join(","));
+                    fields.push(format!("SAN=\"{escaped_sans}\""));
                 }
             }
-            escape_quoted(&parts.join(","))
-        };
-        let subj = format_dn(tbs.subject());
-        let iss = format_dn(tbs.issuer());
-        let nb = tbs.validity().not_before.to_unix_duration().as_secs();
-        let na = tbs.validity().not_after.to_unix_duration().as_secs();
-        // Traefik uses Go's `big.Int.String()` (unsigned base-10 decimal) for SN.
-        let sn = be_bytes_to_decimal(tbs.serial_number().as_bytes());
-        let mut fields = Vec::with_capacity(6);
-        if !subj.is_empty() {
-            fields.push(format!("Subject=\"{subj}\""));
+            Some(info) => {
+                if let Some(ref subj_filter) = info.subject {
+                    let subj = format_attrs(&details.subject_attrs, Some(subj_filter));
+                    if !subj.is_empty() {
+                        fields.push(format!("Subject=\"{subj}\""));
+                    }
+                }
+                if info.not_before {
+                    fields.push(format!("NB=\"{}\"", details.not_before));
+                }
+                if info.not_after {
+                    fields.push(format!("NA=\"{}\"", details.not_after));
+                }
+                if info.serial_number && !details.serial_number.is_empty() {
+                    fields.push(format!("SN=\"{}\"", details.serial_number));
+                }
+                if let Some(ref iss_filter) = info.issuer {
+                    let iss = format_attrs(&details.issuer_attrs, Some(iss_filter));
+                    if !iss.is_empty() {
+                        fields.push(format!("Issuer=\"{iss}\""));
+                    }
+                }
+                if info.sans && !sans.is_empty() {
+                    let escaped_sans = escape_quoted(&sans.join(","));
+                    fields.push(format!("SAN=\"{escaped_sans}\""));
+                }
+            }
         }
-        fields.push(format!("NB=\"{nb}\""));
-        fields.push(format!("NA=\"{na}\""));
-        if !sn.is_empty() {
-            fields.push(format!("SN=\"{sn}\""));
-        }
-        if !iss.is_empty() {
-            fields.push(format!("Issuer=\"{iss}\""));
-        }
-        if !sans.is_empty() {
-            let escaped_sans = escape_quoted(&sans.join(","));
-            fields.push(format!("SAN=\"{escaped_sans}\""));
+        if fields.is_empty() {
+            return None;
         }
         let raw = fields.join(",");
         let encoded = crate::middleware::badger::percent_encode_component(&raw);
         HeaderValue::from_str(&encoded).ok()
+    }
+
+    /// Format `(X-Forwarded-Tls-Client-Cert, X-Forwarded-Tls-Client-Cert-Info)` according to
+    /// `passTLSClientCert` (`pem` and `info` options).
+    #[cfg(feature = "pangolin")]
+    pub fn format_traefik_cert_headers(
+        &self,
+        cfg: &crate::middleware::traefik_http::CompiledPassTlsClientCert,
+    ) -> (Option<HeaderValue>, Option<HeaderValue>) {
+        let pem = if cfg.pem {
+            self.traefik_cert_pem.clone()
+        } else {
+            None
+        };
+        let info = match &cfg.info {
+            None => {
+                if cfg.pem {
+                    None
+                } else {
+                    self.traefik_cert_info.clone()
+                }
+            }
+            Some(info_cfg) => self.traefik_cert_details.as_deref().and_then(|d| {
+                Self::format_traefik_cert_info_from_details(d, &self.sans, Some(info_cfg))
+            }),
+        };
+        (pem, info)
     }
 }
 
@@ -648,6 +748,7 @@ impl IntrospectionCache {
             None => CircuitBreaker::from_config(&CircuitBreakerConfig {
                 max_errors: DEFAULT_INTROSPECTION_CB_MAX_ERRORS,
                 timeout: DEFAULT_INTROSPECTION_CB_TIMEOUT,
+                ..Default::default()
             }),
         };
         Self {

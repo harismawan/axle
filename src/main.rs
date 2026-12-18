@@ -54,7 +54,14 @@ Options:
   --no-tls                              Run HTTP-only on --listen (disables TLS & ACME)
   --http3                               Enable HTTP/3 (QUIC) on --listen UDP port and advertise Alt-Svc
   --http3-advertised-port <PORT>        Override UDP port advertised in Alt-Svc header
-  --admin-listen <IP:PORT>              Optional dedicated listener for /__health, /__ready, /__metrics
+  --admin-listen <IP:PORT>              Optional dedicated listener for /__health, /__ready, /__metrics, /ping
+  --proxy-protocol                      Enable HAProxy PROXY protocol v1/v2 on public listeners
+  --trusted-proxies <CIDR,...>          Comma-separated trusted proxy IPs/CIDRs
+  --proxy-protocol-trusted-proxies <..> Separate L4 PROXY protocol trusted IPs/CIDRs
+  --ping-on-web                         Serve GET/HEAD /ping on plain-HTTP listener (matches Traefik ping.entryPoint=web)
+  --traefik-api                         Serve Traefik v3 read-only REST API (/api/*) on --admin-listen
+  --traefik-api-listen <IP:PORT>        Optional dedicated listener for Traefik v3 read-only API (/api/*, /ping)
+  --traefik-metrics                     Expose Traefik v3 Prometheus metrics on /__metrics (and /metrics on admin/API listeners)
   --http-entrypoint <NAME>              Traefik HTTP entryPoint name [default: web]
   --https-entrypoint <NAME>             Traefik HTTPS entryPoint name [default: websecure]
   --web-middlewares <NAME,...>          Middlewares prepended to every HTTP entryPoint router
@@ -66,9 +73,18 @@ Options:
   --acme-directory <URL>                ACME v2 directory URL [default: Let's Encrypt production]
   --acme-staging                        Use Let's Encrypt staging directory URL
   --acme-disable                        Disable built-in ACME client (use --static-cert/--static-key)
+  --acme-challenge <MODE>               Default ACME challenge (auto|http01|tlsalpn01|dns01) [default: auto]
+  --acme-resolver <NAME=CHALLENGE>      Per-certResolver challenge mapping (repeatable, e.g. letsencrypt-dns=dns01)
+  --acme-eab-kid <KID>                  ACME External Account Binding (EAB) key ID [default: $ACME_EAB_KID]
+  --acme-eab-hmac <BASE64URL_KEY>       ACME EAB base64url HMAC key [default: $ACME_EAB_HMAC]
+  --acme-dns-provider <PROVIDER>        DNS-01 provider (cloudflare|digitalocean|porkbun|hetzner|duckdns|desec|route53|webhook|hook)
   --acme-cf-api-token <TOKEN>           Cloudflare API token for DNS-01 wildcard certs [default: $CF_DNS_API_TOKEN]
+  --acme-dns-webhook-url <URL>          HTTP webhook URL for DNS-01 present/cleanup JSON requests
+  --acme-dns-webhook-token <TOKEN>      Optional Bearer token for --acme-dns-webhook-url [default: $ACME_DNS_WEBHOOK_TOKEN]
   --acme-dns-hook <PATH>                External DNS-01 hook executable (present/cleanup <fqdn> <value>)
+  --acme-dns-propagation-delay <DUR>    DNS-01 propagation wait before ACME trigger (1s..300s) [default: 10s]
   --import-traefik-acme <PATH>          Import existing certs from Traefik acme.json [default: <acme-storage>/acme.json]
+  --acme-export-traefik-json <PATH>     Atomically write active ACME certs to Traefik acme.json (mode 0600)
   --static-cert <PATH>                  Optional static/wildcard TLS certificate PEM file
   --static-key <PATH>                   Optional static/wildcard TLS private key PEM file
   --verify-upstream-tls                 Verify upstream HTTPS certificates (default skips self-signed like Traefik)
@@ -76,6 +92,8 @@ Options:
   --disable-default-cf-ips              Disable Badger's built-in Cloudflare IP trust list
   --disable-raw-resources               Disable dynamic L4 raw TCP/UDP proxy listeners
   --l4-bind-ip <IP>                     Bind IP for dynamic L4 TCP/UDP listeners [default: 0.0.0.0]
+  --tcp-entrypoint <NAME=PORT>          Map custom TCP entryPoint name to port (repeatable, e.g. ssh=2222)
+  --udp-entrypoint <NAME=PORT>          Map custom UDP entryPoint name to port (repeatable, e.g. wg=51820)
   --default-timeout <DURATION>          Default upstream timeout [default: 30m]
   --connect-timeout <DURATION>          Upstream TCP connect timeout [default: 10s]
   --max-body-bytes <SIZE>               Max request body size [default: 10g]
@@ -98,7 +116,7 @@ Options:
   --http3                               Enable HTTP/3 (QUIC) on --listen UDP port (implies --tls)
   --http3-advertised-port <PORT>        Override UDP port advertised in Alt-Svc header
   --http-listen <IP:PORT>               Optional plain-HTTP listener alongside TLS --listen
-  --admin-listen <IP:PORT>              Optional dedicated listener for /__health, /__ready, /__metrics
+  --admin-listen <IP:PORT>              Optional dedicated listener for /__health, /__ready, /__metrics, /ping
   --https-redirect                      Redirect plain-HTTP requests to HTTPS (308, ACME excluded)
   --https-redirect-port <PORT>          Optional explicit HTTPS port in redirect Location header
   --proxy-protocol                      Enable HAProxy PROXY protocol v1/v2 on public listeners
@@ -153,6 +171,13 @@ struct PangolinCliArgs {
     http3: bool,
     http3_advertised_port: Option<u16>,
     admin_listen: Option<String>,
+    proxy_protocol: bool,
+    trusted_proxies: Vec<String>,
+    proxy_protocol_trusted_proxies: Vec<String>,
+    ping_on_web: bool,
+    traefik_api: bool,
+    traefik_api_listen: Option<String>,
+    traefik_metrics: bool,
     http_entrypoint: String,
     https_entrypoint: String,
     web_middlewares: Vec<String>,
@@ -163,9 +188,13 @@ struct PangolinCliArgs {
     acme_storage: PathBuf,
     acme_directory: String,
     acme_disable: bool,
-    acme_cf_api_token: Option<String>,
-    acme_dns_hook: Option<PathBuf>,
+    acme_challenge: axle::acme::client::AcmeChallengeType,
+    acme_resolvers: std::collections::HashMap<String, axle::acme::client::AcmeChallengeType>,
+    acme_eab: Option<axle::acme::crypto::AcmeEabConfig>,
+    acme_dns_provider: Option<axle::acme::dns::Dns01Provider>,
+    acme_dns_propagation_delay: std::time::Duration,
     import_traefik_acme: Option<PathBuf>,
+    acme_export_traefik_json: Option<PathBuf>,
     static_cert: Option<PathBuf>,
     static_key: Option<PathBuf>,
     insecure_skip_verify: bool,
@@ -173,6 +202,8 @@ struct PangolinCliArgs {
     disable_default_cf_ips: bool,
     allow_raw_resources: bool,
     l4_bind_ip: std::net::IpAddr,
+    tcp_entrypoints: std::collections::BTreeMap<String, u16>,
+    udp_entrypoints: std::collections::BTreeMap<String, u16>,
     default_timeout: std::time::Duration,
     connect_timeout: std::time::Duration,
     max_body_bytes: usize,
@@ -208,10 +239,25 @@ impl std::fmt::Debug for PangolinCliArgs {
             .field("no_tls", &self.no_tls)
             .field("http3", &self.http3)
             .field("admin_listen", &self.admin_listen)
+            .field("proxy_protocol", &self.proxy_protocol)
+            .field("trusted_proxies", &self.trusted_proxies)
             .field(
-                "acme_cf_api_token",
-                &self.acme_cf_api_token.as_ref().map(|_| "[REDACTED]"),
+                "proxy_protocol_trusted_proxies",
+                &self.proxy_protocol_trusted_proxies,
             )
+            .field("ping_on_web", &self.ping_on_web)
+            .field("traefik_api", &self.traefik_api)
+            .field("traefik_api_listen", &self.traefik_api_listen)
+            .field("traefik_metrics", &self.traefik_metrics)
+            .field("acme_challenge", &self.acme_challenge)
+            .field("acme_resolvers", &self.acme_resolvers)
+            .field("acme_eab", &self.acme_eab)
+            .field("acme_dns_provider", &self.acme_dns_provider)
+            .field(
+                "acme_dns_propagation_delay",
+                &self.acme_dns_propagation_delay,
+            )
+            .field("acme_export_traefik_json", &self.acme_export_traefik_json)
             .field("insecure_skip_verify", &self.insecure_skip_verify)
             .field("allow_raw_resources", &self.allow_raw_resources)
             .finish()
@@ -676,6 +722,45 @@ fn parse_kube_flags(mut args: impl Iterator<Item = OsString>) -> Result<KubeCliA
 }
 
 #[cfg(feature = "pangolin")]
+fn parse_l4_entrypoint_mapping(
+    flag: &str,
+    raw: &str,
+    out: &mut std::collections::BTreeMap<String, u16>,
+) -> Result<(), i32> {
+    let mut added = false;
+    for part in raw.split(',') {
+        let entry = part.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((name_raw, port_raw)) = entry.split_once('=') else {
+            eprintln!("error: invalid {flag} '{entry}' (expected NAME=PORT)");
+            return Err(2);
+        };
+        let name = name_raw.trim();
+        if name.is_empty() {
+            eprintln!("error: empty entrypoint name in {flag} '{entry}'");
+            return Err(2);
+        }
+        let port: u16 = port_raw.trim().parse().map_err(|_| {
+            eprintln!("error: invalid port in {flag} '{entry}' (expected 1..=65535)");
+            2
+        })?;
+        if port == 0 {
+            eprintln!("error: port must be 1..=65535 in {flag} '{entry}'");
+            return Err(2);
+        }
+        out.insert(name.to_string(), port);
+        added = true;
+    }
+    if !added {
+        eprintln!("error: empty value for {flag} (expected NAME=PORT)");
+        return Err(2);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "pangolin")]
 fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<PangolinCliArgs, i32> {
     let mut endpoint = std::env::var("PANGOLIN_ENDPOINT")
         .ok()
@@ -699,6 +784,13 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
     let mut http3 = false;
     let mut http3_advertised_port = None;
     let mut admin_listen = None;
+    let mut proxy_protocol = false;
+    let mut trusted_proxies = Vec::new();
+    let mut proxy_protocol_trusted_proxies = Vec::new();
+    let mut ping_on_web = false;
+    let mut traefik_api = false;
+    let mut traefik_api_listen = None;
+    let mut traefik_metrics = false;
     let mut http_entrypoint = "web".to_string();
     let mut https_entrypoint = "websecure".to_string();
     let mut web_middlewares = Vec::new();
@@ -714,11 +806,30 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
     );
     let mut acme_directory = axle::acme::client::LETS_ENCRYPT_PRODUCTION.to_string();
     let mut acme_disable = false;
+    let mut acme_challenge = axle::acme::client::AcmeChallengeType::Auto;
+    let mut acme_resolvers: std::collections::HashMap<
+        String,
+        axle::acme::client::AcmeChallengeType,
+    > = std::collections::HashMap::new();
+    let mut acme_eab_kid = std::env::var("ACME_EAB_KID")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let mut acme_eab_hmac = std::env::var("ACME_EAB_HMAC")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let mut acme_dns_provider_name: Option<String> = None;
     let mut acme_cf_api_token = std::env::var("CF_DNS_API_TOKEN")
         .ok()
         .filter(|s| !s.trim().is_empty());
-    let mut acme_dns_hook = None;
+    let mut acme_cf_cli_explicit = false;
+    let mut acme_dns_webhook_url: Option<String> = None;
+    let mut acme_dns_webhook_token = std::env::var("ACME_DNS_WEBHOOK_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let mut acme_dns_hook: Option<PathBuf> = None;
+    let mut acme_dns_propagation_delay = axle::acme::dns::DEFAULT_DNS_PROPAGATION_DELAY;
     let mut import_traefik_acme = None;
+    let mut acme_export_traefik_json = None;
     let mut static_cert = None;
     let mut static_key = None;
     let mut insecure_skip_verify = true;
@@ -726,6 +837,8 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
     let mut disable_default_cf_ips = false;
     let mut allow_raw_resources = true;
     let mut l4_bind_ip: std::net::IpAddr = "0.0.0.0".parse().unwrap();
+    let mut tcp_entrypoints = std::collections::BTreeMap::new();
+    let mut udp_entrypoints = std::collections::BTreeMap::new();
     let mut default_timeout = std::time::Duration::from_secs(30 * 60);
     let mut connect_timeout = std::time::Duration::from_secs(10);
     #[cfg(target_pointer_width = "64")]
@@ -774,6 +887,22 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
         }
         if arg == "--allow-encoded-slash" {
             allow_encoded_slash = true;
+            continue;
+        }
+        if arg == "--proxy-protocol" {
+            proxy_protocol = true;
+            continue;
+        }
+        if arg == "--ping-on-web" {
+            ping_on_web = true;
+            continue;
+        }
+        if arg == "--traefik-api" {
+            traefik_api = true;
+            continue;
+        }
+        if arg == "--traefik-metrics" {
+            traefik_metrics = true;
             continue;
         }
 
@@ -831,6 +960,25 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
                 };
             }
             "--admin-listen" => admin_listen = Some(next_val("--admin-listen")?),
+            "--trusted-proxies" => {
+                let v = next_val("--trusted-proxies")?;
+                trusted_proxies.extend(
+                    v.split(',')
+                        .map(|x| x.trim().to_string())
+                        .filter(|x| !x.is_empty()),
+                );
+            }
+            "--proxy-protocol-trusted-proxies" => {
+                let v = next_val("--proxy-protocol-trusted-proxies")?;
+                proxy_protocol_trusted_proxies.extend(
+                    v.split(',')
+                        .map(|x| x.trim().to_string())
+                        .filter(|x| !x.is_empty()),
+                );
+            }
+            "--traefik-api-listen" => {
+                traefik_api_listen = Some(next_val("--traefik-api-listen")?);
+            }
             "--http-entrypoint" => http_entrypoint = next_val("--http-entrypoint")?,
             "--https-entrypoint" => https_entrypoint = next_val("--https-entrypoint")?,
             "--web-middlewares" => {
@@ -855,10 +1003,71 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
             "--acme-email" => acme_email = next_val("--acme-email")?,
             "--acme-storage" => acme_storage = PathBuf::from(next_val("--acme-storage")?),
             "--acme-directory" => acme_directory = next_val("--acme-directory")?,
-            "--acme-cf-api-token" => acme_cf_api_token = Some(next_val("--acme-cf-api-token")?),
+            "--acme-challenge" => {
+                let v = next_val("--acme-challenge")?;
+                acme_challenge = axle::acme::client::AcmeChallengeType::parse(&v).map_err(|e| {
+                    eprintln!("error: {e}");
+                    2
+                })?;
+            }
+            "--acme-resolver" => {
+                let v = next_val("--acme-resolver")?;
+                for item in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    let Some((name, chal)) = item.split_once('=') else {
+                        eprintln!(
+                            "error: invalid --acme-resolver '{item}' (expected NAME=CHALLENGE)"
+                        );
+                        return Err(2);
+                    };
+                    let name = name.trim();
+                    if name.is_empty() {
+                        eprintln!("error: --acme-resolver name must not be empty");
+                        return Err(2);
+                    }
+                    let parsed =
+                        axle::acme::client::AcmeChallengeType::parse(chal).map_err(|e| {
+                            eprintln!("error: invalid --acme-resolver '{item}': {e}");
+                            2
+                        })?;
+                    acme_resolvers.insert(name.to_string(), parsed);
+                }
+            }
+            "--acme-eab-kid" => acme_eab_kid = Some(next_val("--acme-eab-kid")?),
+            "--acme-eab-hmac" => acme_eab_hmac = Some(next_val("--acme-eab-hmac")?),
+            "--acme-dns-provider" => {
+                acme_dns_provider_name = Some(next_val("--acme-dns-provider")?)
+            }
+            "--acme-cf-api-token" => {
+                acme_cf_api_token = Some(next_val("--acme-cf-api-token")?);
+                acme_cf_cli_explicit = true;
+            }
+            "--acme-dns-webhook-url" => {
+                acme_dns_webhook_url = Some(next_val("--acme-dns-webhook-url")?)
+            }
+            "--acme-dns-webhook-token" => {
+                acme_dns_webhook_token = Some(next_val("--acme-dns-webhook-token")?)
+            }
             "--acme-dns-hook" => acme_dns_hook = Some(PathBuf::from(next_val("--acme-dns-hook")?)),
+            "--acme-dns-propagation-delay" => {
+                let v = next_val("--acme-dns-propagation-delay")?;
+                let dur = parse_positive_kube_duration("--acme-dns-propagation-delay", &v)?;
+                if dur < std::time::Duration::from_secs(1)
+                    || dur > axle::acme::dns::MAX_DNS_PROPAGATION_DELAY
+                {
+                    eprintln!(
+                        "error: --acme-dns-propagation-delay must be between 1s and {}s",
+                        axle::acme::dns::MAX_DNS_PROPAGATION_DELAY.as_secs()
+                    );
+                    return Err(2);
+                }
+                acme_dns_propagation_delay = dur;
+            }
             "--import-traefik-acme" => {
                 import_traefik_acme = Some(PathBuf::from(next_val("--import-traefik-acme")?))
+            }
+            "--acme-export-traefik-json" => {
+                acme_export_traefik_json =
+                    Some(PathBuf::from(next_val("--acme-export-traefik-json")?))
             }
             "--static-cert" => static_cert = Some(PathBuf::from(next_val("--static-cert")?)),
             "--static-key" => static_key = Some(PathBuf::from(next_val("--static-key")?)),
@@ -876,6 +1085,14 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
                     eprintln!("error: invalid --l4-bind-ip '{v}'");
                     2
                 })?;
+            }
+            "--tcp-entrypoint" => {
+                let v = next_val("--tcp-entrypoint")?;
+                parse_l4_entrypoint_mapping("--tcp-entrypoint", &v, &mut tcp_entrypoints)?;
+            }
+            "--udp-entrypoint" => {
+                let v = next_val("--udp-entrypoint")?;
+                parse_l4_entrypoint_mapping("--udp-entrypoint", &v, &mut udp_entrypoints)?;
             }
             "--default-timeout" => {
                 let v = next_val("--default-timeout")?;
@@ -933,14 +1150,34 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
         }
         None => None,
     };
-    if let Some(addr) = &admin_listen {
+    let parsed_admin_listen: Option<std::net::SocketAddr> = match &admin_listen {
+        Some(addr) => {
+            let sa: std::net::SocketAddr = addr.parse().map_err(|_| {
+                eprintln!("error: invalid --admin-listen address '{addr}'");
+                2
+            })?;
+            if sa.port() != 0 && (sa == parsed_listen || parsed_http_listen == Some(sa)) {
+                eprintln!(
+                    "error: --admin-listen '{addr}' must not collide with --listen/--http-listen"
+                );
+                return Err(2);
+            }
+            Some(sa)
+        }
+        None => None,
+    };
+    if let Some(addr) = &traefik_api_listen {
         let sa: std::net::SocketAddr = addr.parse().map_err(|_| {
-            eprintln!("error: invalid --admin-listen address '{addr}'");
+            eprintln!("error: invalid --traefik-api-listen address '{addr}'");
             2
         })?;
-        if sa.port() != 0 && (sa == parsed_listen || parsed_http_listen == Some(sa)) {
+        if sa.port() != 0
+            && (sa == parsed_listen
+                || parsed_http_listen == Some(sa)
+                || parsed_admin_listen == Some(sa))
+        {
             eprintln!(
-                "error: --admin-listen '{addr}' must not collide with --listen/--http-listen"
+                "error: --traefik-api-listen '{addr}' must not collide with --listen/--http-listen/--admin-listen"
             );
             return Err(2);
         }
@@ -949,6 +1186,87 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
         eprintln!("error: --static-cert and --static-key must be provided together");
         return Err(2);
     }
+    if proxy_protocol && trusted_proxies.is_empty() && proxy_protocol_trusted_proxies.is_empty() {
+        eprintln!(
+            "error: --proxy-protocol requires --trusted-proxies or --proxy-protocol-trusted-proxies"
+        );
+        return Err(2);
+    }
+    for cidr in trusted_proxies
+        .iter()
+        .chain(proxy_protocol_trusted_proxies.iter())
+    {
+        if cidr.parse::<ipnet::IpNet>().is_err() && cidr.parse::<std::net::IpAddr>().is_err() {
+            eprintln!("error: invalid proxy CIDR/IP '{cidr}'");
+            return Err(2);
+        }
+    }
+    if !no_tls && !acme_disable && http_listen.is_none() {
+        if acme_challenge == axle::acme::client::AcmeChallengeType::Http01 {
+            eprintln!(
+                "error: --acme-challenge=http01 cannot be used with --http-listen=none (use tlsalpn01, dns01, or auto)"
+            );
+            return Err(2);
+        }
+        if let Some((res_name, _)) = acme_resolvers
+            .iter()
+            .find(|(_, &ch)| ch == axle::acme::client::AcmeChallengeType::Http01)
+        {
+            eprintln!(
+                "error: --acme-resolver={res_name}=http01 cannot be used with --http-listen=none (use tlsalpn01 or dns01)"
+            );
+            return Err(2);
+        }
+    }
+    if let (Some(ref imp), Some(ref exp)) = (&import_traefik_acme, &acme_export_traefik_json) {
+        if axle::acme::manager::paths_equivalent(imp, exp) {
+            eprintln!(
+                "error: --import-traefik-acme and --acme-export-traefik-json must not point to the same path"
+            );
+            return Err(2);
+        }
+    }
+    let acme_eab = match (acme_eab_kid, acme_eab_hmac) {
+        (None, None) => None,
+        (Some(kid), Some(hmac)) => {
+            match axle::acme::crypto::AcmeEabConfig::from_base64url(kid, &hmac) {
+                Ok(cfg) => Some(cfg),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return Err(2);
+                }
+            }
+        }
+        _ => {
+            eprintln!(
+                "error: --acme-eab-kid (ACME_EAB_KID) and --acme-eab-hmac (ACME_EAB_HMAC) must both be provided together"
+            );
+            return Err(2);
+        }
+    };
+    if let Some(ref wh_url) = acme_dns_webhook_url {
+        let valid_uri = wh_url.parse::<http::Uri>().ok().is_some_and(|u| {
+            matches!(u.scheme_str(), Some("http") | Some("https")) && u.authority().is_some()
+        });
+        if !valid_uri {
+            eprintln!(
+                "error: invalid --acme-dns-webhook-url (expected http:// or https:// URL with host)"
+            );
+            return Err(2);
+        }
+    }
+    let acme_dns_provider = resolve_dns_provider(
+        acme_dns_provider_name.as_deref(),
+        acme_cf_api_token,
+        acme_cf_cli_explicit,
+        acme_dns_webhook_url,
+        acme_dns_webhook_token,
+        acme_dns_hook,
+    )
+    .map_err(|e| {
+        eprintln!("error: {e}");
+        2
+    })?;
     for cidr in &trust_ips {
         let valid =
             cidr.parse::<ipnet::IpNet>().is_ok() || cidr.parse::<std::net::IpAddr>().is_ok();
@@ -986,6 +1304,13 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
         http3,
         http3_advertised_port,
         admin_listen,
+        proxy_protocol,
+        trusted_proxies,
+        proxy_protocol_trusted_proxies,
+        ping_on_web,
+        traefik_api,
+        traefik_api_listen,
+        traefik_metrics,
         http_entrypoint,
         https_entrypoint,
         web_middlewares,
@@ -996,9 +1321,13 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
         acme_storage,
         acme_directory,
         acme_disable,
-        acme_cf_api_token,
-        acme_dns_hook,
+        acme_challenge,
+        acme_resolvers,
+        acme_eab,
+        acme_dns_provider,
+        acme_dns_propagation_delay,
         import_traefik_acme,
+        acme_export_traefik_json,
         static_cert,
         static_key,
         insecure_skip_verify,
@@ -1006,6 +1335,8 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
         disable_default_cf_ips,
         allow_raw_resources,
         l4_bind_ip,
+        tcp_entrypoints,
+        udp_entrypoints,
         default_timeout,
         connect_timeout,
         max_body_bytes,
@@ -1014,6 +1345,193 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
         log_level,
         log_format,
     })
+}
+
+#[cfg(feature = "pangolin")]
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+#[cfg(feature = "pangolin")]
+fn resolve_dns_provider(
+    explicit_provider: Option<&str>,
+    cf_token: Option<String>,
+    cf_cli_explicit: bool,
+    webhook_url: Option<String>,
+    webhook_token: Option<String>,
+    hook_cmd: Option<PathBuf>,
+) -> Result<Option<axle::acme::dns::Dns01Provider>, String> {
+    use axle::acme::dns::Dns01Provider;
+
+    let do_token = non_empty_env("DO_AUTH_TOKEN");
+    let pb_key = non_empty_env("PORKBUN_API_KEY");
+    let pb_secret = non_empty_env("PORKBUN_SECRET_API_KEY");
+    let hetzner_key = non_empty_env("HETZNER_API_KEY");
+    let duckdns_token = non_empty_env("DUCKDNS_TOKEN");
+    let desec_token = non_empty_env("DESEC_TOKEN");
+    let aws_key = non_empty_env("AWS_ACCESS_KEY_ID");
+    let aws_secret = non_empty_env("AWS_SECRET_ACCESS_KEY");
+    let aws_session = non_empty_env("AWS_SESSION_TOKEN");
+
+    if let Some(raw_name) = explicit_provider {
+        let name = raw_name.trim().to_ascii_lowercase();
+        return match name.as_str() {
+            "cloudflare" | "cf" => {
+                let api_token = cf_token.ok_or_else(|| {
+                    "--acme-dns-provider=cloudflare requires --acme-cf-api-token or CF_DNS_API_TOKEN"
+                        .to_string()
+                })?;
+                Ok(Some(Dns01Provider::Cloudflare {
+                    api_token,
+                    api_base: None,
+                }))
+            }
+            "digitalocean" | "do" => {
+                let api_token = do_token.ok_or_else(|| {
+                    "--acme-dns-provider=digitalocean requires DO_AUTH_TOKEN".to_string()
+                })?;
+                Ok(Some(Dns01Provider::DigitalOcean {
+                    api_token,
+                    api_base: None,
+                }))
+            }
+            "porkbun" => match (pb_key, pb_secret) {
+                (Some(api_key), Some(secret_api_key)) => Ok(Some(Dns01Provider::Porkbun {
+                    api_key,
+                    secret_api_key,
+                    api_base: None,
+                })),
+                _ => Err(
+                    "--acme-dns-provider=porkbun requires PORKBUN_API_KEY and PORKBUN_SECRET_API_KEY"
+                        .to_string(),
+                ),
+            },
+            "hetzner" => {
+                let api_key = hetzner_key.ok_or_else(|| {
+                    "--acme-dns-provider=hetzner requires HETZNER_API_KEY".to_string()
+                })?;
+                Ok(Some(Dns01Provider::Hetzner {
+                    api_key,
+                    api_base: None,
+                }))
+            }
+            "duckdns" => {
+                let token = duckdns_token.ok_or_else(|| {
+                    "--acme-dns-provider=duckdns requires DUCKDNS_TOKEN".to_string()
+                })?;
+                Ok(Some(Dns01Provider::DuckDns {
+                    token,
+                    api_base: None,
+                }))
+            }
+            "desec" => {
+                let token = desec_token
+                    .ok_or_else(|| "--acme-dns-provider=desec requires DESEC_TOKEN".to_string())?;
+                Ok(Some(Dns01Provider::DeSec {
+                    token,
+                    api_base: None,
+                }))
+            }
+            "route53" => match (aws_key, aws_secret) {
+                (Some(access_key_id), Some(secret_access_key)) => Ok(Some(Dns01Provider::Route53 {
+                    access_key_id,
+                    secret_access_key,
+                    session_token: aws_session,
+                    api_base: None,
+                })),
+                _ => Err(
+                    "--acme-dns-provider=route53 requires AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY"
+                        .to_string(),
+                ),
+            },
+            "webhook" => {
+                let url = webhook_url.ok_or_else(|| {
+                    "--acme-dns-provider=webhook requires --acme-dns-webhook-url".to_string()
+                })?;
+                Ok(Some(Dns01Provider::Webhook {
+                    url,
+                    token: webhook_token,
+                }))
+            }
+            "hook" => {
+                let command = hook_cmd.ok_or_else(|| {
+                    "--acme-dns-provider=hook requires --acme-dns-hook <PATH>".to_string()
+                })?;
+                Ok(Some(Dns01Provider::Hook { command }))
+            }
+            other => Err(format!(
+                "unrecognized --acme-dns-provider '{other}' (expected cloudflare, digitalocean, porkbun, hetzner, duckdns, desec, route53, webhook, or hook)"
+            )),
+        };
+    }
+
+    // Auto-detect: explicit CLI flags first, then provider env vars
+    if cf_cli_explicit {
+        if let Some(api_token) = cf_token {
+            return Ok(Some(Dns01Provider::Cloudflare {
+                api_token,
+                api_base: None,
+            }));
+        }
+    }
+    if let Some(url) = webhook_url {
+        return Ok(Some(Dns01Provider::Webhook {
+            url,
+            token: webhook_token,
+        }));
+    }
+    if let Some(command) = hook_cmd {
+        return Ok(Some(Dns01Provider::Hook { command }));
+    }
+    if let Some(api_token) = cf_token {
+        return Ok(Some(Dns01Provider::Cloudflare {
+            api_token,
+            api_base: None,
+        }));
+    }
+    if let Some(api_token) = do_token {
+        return Ok(Some(Dns01Provider::DigitalOcean {
+            api_token,
+            api_base: None,
+        }));
+    }
+    if let (Some(api_key), Some(secret_api_key)) = (pb_key, pb_secret) {
+        return Ok(Some(Dns01Provider::Porkbun {
+            api_key,
+            secret_api_key,
+            api_base: None,
+        }));
+    }
+    if let Some(api_key) = hetzner_key {
+        return Ok(Some(Dns01Provider::Hetzner {
+            api_key,
+            api_base: None,
+        }));
+    }
+    if let Some(token) = duckdns_token {
+        return Ok(Some(Dns01Provider::DuckDns {
+            token,
+            api_base: None,
+        }));
+    }
+    if let Some(token) = desec_token {
+        return Ok(Some(Dns01Provider::DeSec {
+            token,
+            api_base: None,
+        }));
+    }
+    if let (Some(access_key_id), Some(secret_access_key)) = (aws_key, aws_secret) {
+        return Ok(Some(Dns01Provider::Route53 {
+            access_key_id,
+            secret_access_key,
+            session_token: aws_session,
+            api_base: None,
+        }));
+    }
+    Ok(None)
 }
 
 fn parse_cli_from(mut args: impl Iterator<Item = OsString>) -> Result<Commands, i32> {
@@ -1379,20 +1897,17 @@ async fn main() -> ExitCode {
                     }
                 };
 
-            let dns_provider = if let Some(tok) = cli.acme_cf_api_token {
-                Some(axle::acme::dns::Dns01Provider::Cloudflare { api_token: tok })
-            } else {
-                cli.acme_dns_hook
-                    .map(|cmd| axle::acme::dns::Dns01Provider::Hook { command: cmd })
-            };
+            let dns_provider = cli.acme_dns_provider;
 
             let api_base_url = cli
                 .api_base_url
                 .unwrap_or_else(|| axle::pangolin::controller::derive_api_base_url(&cli.endpoint));
 
+            let http_listen = if cli.no_tls { None } else { cli.http_listen };
+            let http_listener_enabled = http_listen.is_some();
             let server = axle::config::ServerConfig {
                 listen: cli.listen,
-                http_listen: if cli.no_tls { None } else { cli.http_listen },
+                http_listen,
                 admin_listen: cli.admin_listen,
                 timeout: cli.default_timeout,
                 connect_timeout: Some(cli.connect_timeout),
@@ -1401,6 +1916,9 @@ async fn main() -> ExitCode {
                 write_timeout: cli.write_timeout,
                 http3: cli.http3 && !cli.no_tls,
                 http3_advertised_port: cli.http3_advertised_port,
+                proxy_protocol: cli.proxy_protocol,
+                trusted_proxies: cli.trusted_proxies,
+                proxy_protocol_trusted_proxies: cli.proxy_protocol_trusted_proxies,
                 ..Default::default()
             };
 
@@ -1419,11 +1937,17 @@ async fn main() -> ExitCode {
                 websecure_middlewares: cli.websecure_middlewares,
                 allow_encoded_slash: cli.allow_encoded_slash,
                 access_log_file: cli.access_log_file,
+                ping_on_web: cli.ping_on_web,
+                traefik_api: cli.traefik_api,
+                traefik_api_listen: cli.traefik_api_listen,
+                traefik_metrics: cli.traefik_metrics,
                 insecure_skip_verify: cli.insecure_skip_verify,
                 trust_ips: cli.trust_ips,
                 disable_default_cf_ips: cli.disable_default_cf_ips,
                 allow_raw_resources: cli.allow_raw_resources,
                 l4_bind_ip: cli.l4_bind_ip,
+                tcp_entrypoints: cli.tcp_entrypoints,
+                udp_entrypoints: cli.udp_entrypoints,
                 server,
                 tls_enabled: !cli.no_tls,
                 acme: axle::acme::manager::AcmeManagerConfig {
@@ -1436,6 +1960,12 @@ async fn main() -> ExitCode {
                     static_cert_path: cli.static_cert,
                     static_key_path: cli.static_key,
                     import_traefik_acme: cli.import_traefik_acme,
+                    export_traefik_acme: cli.acme_export_traefik_json,
+                    default_challenge: cli.acme_challenge,
+                    resolver_challenges: cli.acme_resolvers,
+                    http_listener_enabled,
+                    dns_propagation_delay: cli.acme_dns_propagation_delay,
+                    eab: cli.acme_eab,
                 },
             };
 
@@ -1450,6 +1980,7 @@ async fn main() -> ExitCode {
                 http_listen = ?ctrl_cfg.server.http_listen,
                 tls = ctrl_cfg.tls_enabled,
                 acme = ctrl_cfg.acme.enabled,
+                proxy_protocol = ctrl_cfg.server.proxy_protocol,
                 raw_resources = ctrl_cfg.allow_raw_resources,
                 "starting Axle Pangolin DMZ edge proxy"
             );
@@ -1661,7 +2192,14 @@ mod tests {
             "--listen=127.0.0.1:8443",
             "--http-listen=127.0.0.1:8080",
             "--admin-listen=127.0.0.1:9090",
+            "--ping-on-web",
+            "--traefik-api",
+            "--traefik-api-listen=127.0.0.1:8081",
+            "--traefik-metrics",
             "--trust-ips=10.0.0.0/8,192.168.1.1",
+            "--proxy-protocol",
+            "--trusted-proxies=10.10.0.0/16",
+            "--proxy-protocol-trusted-proxies=127.0.0.1,172.16.0.0/12",
             "--log-format=pretty",
         ]))
         .expect("valid pangolin CLI flags");
@@ -1670,14 +2208,50 @@ mod tests {
                 assert_eq!(p.listen, "127.0.0.1:8443");
                 assert_eq!(p.http_listen.as_deref(), Some("127.0.0.1:8080"));
                 assert_eq!(p.admin_listen.as_deref(), Some("127.0.0.1:9090"));
+                assert!(p.ping_on_web);
+                assert!(p.traefik_api);
+                assert_eq!(p.traefik_api_listen.as_deref(), Some("127.0.0.1:8081"));
+                assert!(p.traefik_metrics);
                 assert_eq!(p.trust_ips, vec!["10.0.0.0/8", "192.168.1.1"]);
+                assert!(p.proxy_protocol);
+                assert_eq!(p.trusted_proxies, vec!["10.10.0.0/16"]);
+                assert_eq!(
+                    p.proxy_protocol_trusted_proxies,
+                    vec!["127.0.0.1", "172.16.0.0/12"]
+                );
                 assert_eq!(p.log_format, "pretty");
+            }
+            other => panic!("expected Pangolin, got {other:?}"),
+        }
+
+        // --proxy-protocol works with only --trusted-proxies OR only --proxy-protocol-trusted-proxies
+        assert!(parse_cli_from(os(&[
+            "pangolin",
+            "--proxy-protocol",
+            "--trusted-proxies=10.0.0.0/8",
+        ]))
+        .is_ok());
+        assert!(parse_cli_from(os(&[
+            "pangolin",
+            "--proxy-protocol",
+            "--proxy-protocol-trusted-proxies=10.0.0.1",
+        ]))
+        .is_ok());
+
+        // Defaults must keep opt-in Traefik ecosystem flags disabled
+        match parse_cli_from(os(&["pangolin"])).expect("default pangolin flags") {
+            Commands::Pangolin(p) => {
+                assert!(!p.ping_on_web);
+                assert!(!p.traefik_api);
+                assert!(p.traefik_api_listen.is_none());
+                assert!(!p.traefik_metrics);
             }
             other => panic!("expected Pangolin, got {other:?}"),
         }
 
         for bad in [
             &["pangolin", "--listen=not-an-addr"][..],
+            &["pangolin", "--traefik-api-listen=not-an-addr"][..],
             &[
                 "pangolin",
                 "--listen=127.0.0.1:8080",
@@ -1688,13 +2262,39 @@ mod tests {
                 "--listen=127.0.0.1:8080",
                 "--admin-listen=127.0.0.1:8080",
             ][..],
+            &[
+                "pangolin",
+                "--listen=127.0.0.1:8080",
+                "--traefik-api-listen=127.0.0.1:8080",
+            ][..],
+            &[
+                "pangolin",
+                "--http-listen=127.0.0.1:8080",
+                "--traefik-api-listen=127.0.0.1:8080",
+            ][..],
+            &[
+                "pangolin",
+                "--admin-listen=127.0.0.1:9090",
+                "--traefik-api-listen=127.0.0.1:9090",
+            ][..],
             &["pangolin", "--static-cert=/tmp/a.crt"][..],
             &["pangolin", "--static-key=/tmp/a.key"][..],
             &["pangolin", "--trust-ips=bad-cidr"][..],
+            &["pangolin", "--proxy-protocol"][..],
+            &["pangolin", "--trusted-proxies=not-a-cidr"][..],
+            &[
+                "pangolin",
+                "--proxy-protocol",
+                "--proxy-protocol-trusted-proxies=999.999.999.999",
+            ][..],
             &["pangolin", "--max-body-bytes=0"][..],
             &["pangolin", "--log-level=verbose"][..],
             &["pangolin", "--log-format=text"][..],
             &["pangolin", "--log-format=xml"][..],
+            &["pangolin", "--tcp-entrypoint=badformat"][..],
+            &["pangolin", "--tcp-entrypoint==2222"][..],
+            &["pangolin", "--tcp-entrypoint=ssh=0"][..],
+            &["pangolin", "--udp-entrypoint=wg=99999"][..],
         ] {
             assert_eq!(
                 parse_cli_from(os(bad)),
@@ -1702,14 +2302,125 @@ mod tests {
                 "expected failure for {bad:?}"
             );
         }
+        // Repeatable --tcp-entrypoint and --udp-entrypoint mappings
+        match parse_cli_from(os(&[
+            "pangolin",
+            "--tcp-entrypoint",
+            "ssh=2222",
+            "--tcp-entrypoint=postgres=5432",
+            "--udp-entrypoint",
+            "wg=51820",
+            "--udp-entrypoint=dns=5353",
+        ]))
+        .expect("valid custom L4 entrypoints")
+        {
+            Commands::Pangolin(p) => {
+                assert_eq!(p.tcp_entrypoints.get("ssh"), Some(&2222));
+                assert_eq!(p.tcp_entrypoints.get("postgres"), Some(&5432));
+                assert_eq!(p.udp_entrypoints.get("wg"), Some(&51820));
+                assert_eq!(p.udp_entrypoints.get("dns"), Some(&5353));
+            }
+            other => panic!("expected Pangolin, got {other:?}"),
+        }
         // Ephemeral port 0 listeners must not falsely collide
         assert!(parse_cli_from(os(&[
             "pangolin",
             "--listen=127.0.0.1:0",
             "--http-listen=127.0.0.1:0",
             "--admin-listen=127.0.0.1:0",
+            "--traefik-api-listen=127.0.0.1:0",
         ]))
         .is_ok());
+
+        // Phase 4 ACME flags: challenge, multi-resolver, EAB, DNS webhook, propagation delay, export
+        let phase4 = parse_cli_from(os(&[
+            "pangolin",
+            "--acme-challenge=tlsalpn01",
+            "--acme-resolver=letsencrypt=http01",
+            "--acme-resolver=letsencrypt-dns=dns01,letsencrypt-alpn=tlsalpn01",
+            "--acme-eab-kid=my-eab-kid",
+            "--acme-eab-hmac=c3VwZXItc2VjcmV0LWtleQ",
+            "--acme-dns-webhook-url=https://dns.internal/hook",
+            "--acme-dns-webhook-token=wh-tok-secret",
+            "--acme-dns-propagation-delay=15s",
+            "--acme-export-traefik-json=/tmp/acme.json",
+        ]))
+        .expect("valid Phase 4 pangolin flags");
+        match phase4 {
+            Commands::Pangolin(p) => {
+                assert_eq!(
+                    p.acme_challenge,
+                    axle::acme::client::AcmeChallengeType::TlsAlpn01
+                );
+                assert_eq!(
+                    p.acme_resolvers.get("letsencrypt"),
+                    Some(&axle::acme::client::AcmeChallengeType::Http01)
+                );
+                assert_eq!(
+                    p.acme_resolvers.get("letsencrypt-dns"),
+                    Some(&axle::acme::client::AcmeChallengeType::Dns01)
+                );
+                assert_eq!(
+                    p.acme_resolvers.get("letsencrypt-alpn"),
+                    Some(&axle::acme::client::AcmeChallengeType::TlsAlpn01)
+                );
+                assert_eq!(
+                    p.acme_eab.as_ref().map(|e| e.kid.as_str()),
+                    Some("my-eab-kid")
+                );
+                assert_eq!(
+                    p.acme_dns_propagation_delay,
+                    std::time::Duration::from_secs(15)
+                );
+                assert_eq!(
+                    p.acme_export_traefik_json.as_deref(),
+                    Some(std::path::Path::new("/tmp/acme.json"))
+                );
+                let dbg = format!("{p:?}");
+                assert!(!dbg.contains("c3VwZXItc2VjcmV0LWtleQ"));
+                assert!(!dbg.contains("wh-tok-secret"));
+            }
+            other => panic!("expected Pangolin, got {other:?}"),
+        }
+
+        // Invalid Phase 4 ACME flags must fail cleanly with exit code 2
+        for bad_acme in [
+            &["pangolin", "--acme-challenge=bogus"][..],
+            &["pangolin", "--acme-resolver=missing-equals"][..],
+            &["pangolin", "--acme-resolver==http01"][..],
+            &["pangolin", "--acme-resolver=le=bogus"][..],
+            &["pangolin", "--acme-eab-kid=only-kid"][..],
+            &["pangolin", "--acme-eab-hmac=c3VwZXI"][..],
+            &[
+                "pangolin",
+                "--acme-eab-kid=k",
+                "--acme-eab-hmac=not+valid/b64url",
+            ][..],
+            &["pangolin", "--acme-dns-provider=unknown"][..],
+            &["pangolin", "--acme-dns-provider=webhook"][..],
+            &["pangolin", "--acme-dns-webhook-url=ftp://bad/url"][..],
+            &["pangolin", "--acme-dns-propagation-delay=500ms"][..],
+            &["pangolin", "--acme-dns-propagation-delay=10m"][..],
+            // Explicit http01 with --http-listen=none must fail fast
+            &["pangolin", "--http-listen=none", "--acme-challenge=http01"][..],
+            &[
+                "pangolin",
+                "--http-listen=none",
+                "--acme-resolver=le=http01",
+            ][..],
+            // Colliding --import-traefik-acme and --acme-export-traefik-json must be rejected
+            &[
+                "pangolin",
+                "--import-traefik-acme=/tmp/acme.json",
+                "--acme-export-traefik-json=/tmp/./acme.json",
+            ][..],
+        ] {
+            assert_eq!(
+                parse_cli_from(os(bad_acme)),
+                Err(2),
+                "expected failure for {bad_acme:?}"
+            );
+        }
     }
 
     #[cfg(unix)]

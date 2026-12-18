@@ -488,13 +488,32 @@ async fn serve_h3_connection(
 
     let metrics = Arc::clone(&ctx.state_holder.load().metrics);
     metrics.inc_active_connection();
-    struct H3ConnGuard(Arc<crate::metrics::Metrics>);
+    #[cfg(feature = "pangolin")]
+    let traefik_udp_tracked = if metrics.has_traefik_metrics() {
+        metrics.inc_traefik_open_connection(true, "udp");
+        true
+    } else {
+        false
+    };
+    struct H3ConnGuard {
+        metrics: Arc<crate::metrics::Metrics>,
+        #[cfg(feature = "pangolin")]
+        traefik_udp_tracked: bool,
+    }
     impl Drop for H3ConnGuard {
         fn drop(&mut self) {
-            self.0.dec_active_connection();
+            self.metrics.dec_active_connection();
+            #[cfg(feature = "pangolin")]
+            if self.traefik_udp_tracked {
+                self.metrics.dec_traefik_open_connection(true, "udp");
+            }
         }
     }
-    let _conn_guard = H3ConnGuard(metrics);
+    let _conn_guard = H3ConnGuard {
+        metrics,
+        #[cfg(feature = "pangolin")]
+        traefik_udp_tracked,
+    };
 
     let mut stream_tasks: JoinSet<()> = JoinSet::new();
     let mut shutting_down = *conn_stop_rx.borrow();

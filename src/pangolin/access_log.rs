@@ -88,6 +88,32 @@ struct TraefikAccessLogEntry<'a> {
     time: &'a str,
 }
 
+#[derive(Serialize)]
+struct TraefikL4AccessLogEntry<'a> {
+    level: &'static str,
+    msg: String,
+    time: &'a str,
+    protocol: &'static str,
+    source_ip: String,
+    source_port: u16,
+    destination_ip: String,
+    destination_port: u16,
+    router_name: &'a str,
+    entrypoint: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sni: Option<&'a str>,
+    #[serde(rename = "ClientAddr")]
+    client_addr: String,
+    #[serde(rename = "ClientHost")]
+    client_host: String,
+    #[serde(rename = "ClientPort")]
+    client_port: String,
+    #[serde(rename = "RouterName")]
+    traefik_router_name: &'a str,
+    #[serde(rename = "entryPointName")]
+    entry_point_name: &'a str,
+}
+
 /// Handle to the Traefik-format JSON access log writer backed by a dedicated OS thread.
 pub struct PangolinAccessLog {
     tx: ArcSwapOption<mpsc::Sender<String>>,
@@ -293,6 +319,69 @@ impl PangolinAccessLog {
                 .and_then(|v| v.to_str().ok())
                 .map(|s| truncate_log_field(s, 512)),
             time: &end_ts,
+        };
+
+        if let Ok(mut line) = serde_json::to_string(&entry) {
+            line.push('\n');
+            let sent = self
+                .tx
+                .load()
+                .as_deref()
+                .is_some_and(|tx| tx.try_send(line).is_ok());
+            if !sent {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Format and enqueue a non-blocking structured L4 TCP/UDP access log line without blocking
+    /// L4 hot paths. Emits standard CrowdSec-parseable `msg` alongside structured fields.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_l4(
+        &self,
+        protocol: &'static str,
+        src_addr: SocketAddr,
+        dst_addr: SocketAddr,
+        router_name: Option<&str>,
+        entrypoint: Option<&str>,
+        sni: Option<&str>,
+    ) {
+        let canonical_src_ip = src_addr.ip().to_canonical();
+        let canonical_src = SocketAddr::new(canonical_src_ip, src_addr.port());
+        let canonical_dst_ip = dst_addr.ip().to_canonical();
+        let canonical_dst = SocketAddr::new(canonical_dst_ip, dst_addr.port());
+
+        let msg = if protocol == "udp" {
+            format!("Handling UDP session from {canonical_src} to {canonical_dst}")
+        } else {
+            format!("Handling TCP connection from {canonical_src} to {canonical_dst}")
+        };
+        let ts = format_rfc3339_utc_nanos(SystemTime::now());
+        let router_str = router_name
+            .map(|s| truncate_log_field(s, 256))
+            .unwrap_or("");
+        let ep_str = entrypoint.map(|s| truncate_log_field(s, 128)).unwrap_or("");
+        let sni_str = sni
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_log_field(s, 256));
+
+        let entry = TraefikL4AccessLogEntry {
+            level: "info",
+            msg,
+            time: &ts,
+            protocol,
+            source_ip: canonical_src_ip.to_string(),
+            source_port: src_addr.port(),
+            destination_ip: canonical_dst_ip.to_string(),
+            destination_port: dst_addr.port(),
+            router_name: router_str,
+            entrypoint: ep_str,
+            sni: sni_str,
+            client_addr: canonical_src.to_string(),
+            client_host: canonical_src_ip.to_string(),
+            client_port: src_addr.port().to_string(),
+            traefik_router_name: router_str,
+            entry_point_name: ep_str,
         };
 
         if let Ok(mut line) = serde_json::to_string(&entry) {
@@ -617,7 +706,7 @@ fn rotate_log_file(path: &Path, max_backups: usize) -> io::Result<()> {
 
 /// Zero-dependency RFC 3339 UTC timestamp with nanosecond precision
 /// (`YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ`) using Howard Hinnant's civil-from-days algorithm.
-fn format_rfc3339_utc_nanos(ts: SystemTime) -> String {
+pub(crate) fn format_rfc3339_utc_nanos(ts: SystemTime) -> String {
     let dur = ts.duration_since(UNIX_EPOCH).unwrap_or_default();
     let secs = dur.as_secs();
     let nanos = dur.subsec_nanos();

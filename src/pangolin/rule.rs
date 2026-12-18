@@ -31,8 +31,8 @@ enum RuleExpr {
     QueryRegexp { key: String, pattern: SimpleRegex },
 }
 
-const MAX_RULE_DEPTH: usize = 64;
-const MAX_RULE_NODES: usize = 1024;
+pub(crate) const MAX_RULE_DEPTH: usize = 64;
+pub(crate) const MAX_RULE_NODES: usize = 1024;
 
 impl TraefikRule {
     /// Parse and compile a Traefik v3 router rule string.
@@ -136,6 +136,61 @@ fn is_valid_dns_suffix(s: &str) -> bool {
         })
 }
 
+pub(crate) fn extract_domains_from_host_regex(re: &SimpleRegex, out: &mut Vec<String>) {
+    let mut pat = re.as_str().strip_prefix("(?i)").unwrap_or(re.as_str());
+    pat = pat.strip_prefix('^').unwrap_or(pat);
+    pat = pat.strip_suffix('$').unwrap_or(pat);
+
+    // Match required single-label wildcard prefixes:
+    // `[^.]+\.`, `([^.]+)\.`, `(?:[^.]+)\.`, `(?P<name>[^.]+)\.`
+    let mut required_parent = pat
+        .strip_prefix(r"[^.]+\.")
+        .or_else(|| pat.strip_prefix(r"([^.]+)\."))
+        .or_else(|| pat.strip_prefix(r"(?:[^.]+)\."));
+    if required_parent.is_none() {
+        if let Some(after_p) = pat.strip_prefix("(?P<") {
+            if let Some((_, after_gt)) = after_p.split_once('>') {
+                required_parent = after_gt.strip_prefix(r"[^.]+)\.");
+            }
+        }
+    }
+    if let Some(rest) = required_parent {
+        let parent = rest.replace(r"\.", ".").to_ascii_lowercase();
+        if is_valid_dns_suffix(&parent) {
+            let wild = format!("*.{parent}");
+            if !out.contains(&wild) {
+                out.push(wild);
+            }
+        }
+        return;
+    }
+
+    // Match optional single-label wildcard prefixes:
+    // `([^.]+\.)?`, `(?:[^.]+\.)?`, `(?P<name>[^.]+\.)?`
+    let mut opt_parent = pat
+        .strip_prefix(r"([^.]+\.)?")
+        .or_else(|| pat.strip_prefix(r"(?:[^.]+\.)?"));
+    if opt_parent.is_none() {
+        if let Some(after_p) = pat.strip_prefix("(?P<") {
+            if let Some((_, after_gt)) = after_p.split_once('>') {
+                opt_parent = after_gt.strip_prefix(r"[^.]+\.)?");
+            }
+        }
+    }
+    if let Some(rest) = opt_parent {
+        let parent = rest.replace(r"\.", ".").to_ascii_lowercase();
+        if is_valid_dns_suffix(&parent) {
+            let wild = format!("*.{parent}");
+            if !out.contains(&wild) {
+                out.push(wild);
+            }
+            if !out.contains(&parent) {
+                out.push(parent);
+            }
+        }
+    }
+}
+
 fn collect_domains(expr: &RuleExpr, out: &mut Vec<String>) {
     match expr {
         RuleExpr::And(items) | RuleExpr::Or(items) => {
@@ -154,58 +209,7 @@ fn collect_domains(expr: &RuleExpr, out: &mut Vec<String>) {
         }
         RuleExpr::HostRegexp(res) => {
             for re in res {
-                let mut pat = re.as_str().strip_prefix("(?i)").unwrap_or(re.as_str());
-                pat = pat.strip_prefix('^').unwrap_or(pat);
-                pat = pat.strip_suffix('$').unwrap_or(pat);
-
-                // Match required single-label wildcard prefixes:
-                // `[^.]+\.`, `([^.]+)\.`, `(?:[^.]+)\.`, `(?P<name>[^.]+)\.`
-                let mut required_parent = pat
-                    .strip_prefix(r"[^.]+\.")
-                    .or_else(|| pat.strip_prefix(r"([^.]+)\."))
-                    .or_else(|| pat.strip_prefix(r"(?:[^.]+)\."));
-                if required_parent.is_none() {
-                    if let Some(after_p) = pat.strip_prefix("(?P<") {
-                        if let Some((_, after_gt)) = after_p.split_once('>') {
-                            required_parent = after_gt.strip_prefix(r"[^.]+)\.");
-                        }
-                    }
-                }
-                if let Some(rest) = required_parent {
-                    let parent = rest.replace(r"\.", ".").to_ascii_lowercase();
-                    if is_valid_dns_suffix(&parent) {
-                        let wild = format!("*.{parent}");
-                        if !out.contains(&wild) {
-                            out.push(wild);
-                        }
-                    }
-                    continue;
-                }
-
-                // Match optional single-label wildcard prefixes:
-                // `([^.]+\.)?`, `(?:[^.]+\.)?`, `(?P<name>[^.]+\.)?`
-                let mut opt_parent = pat
-                    .strip_prefix(r"([^.]+\.)?")
-                    .or_else(|| pat.strip_prefix(r"(?:[^.]+\.)?"));
-                if opt_parent.is_none() {
-                    if let Some(after_p) = pat.strip_prefix("(?P<") {
-                        if let Some((_, after_gt)) = after_p.split_once('>') {
-                            opt_parent = after_gt.strip_prefix(r"[^.]+\.)?");
-                        }
-                    }
-                }
-                if let Some(rest) = opt_parent {
-                    let parent = rest.replace(r"\.", ".").to_ascii_lowercase();
-                    if is_valid_dns_suffix(&parent) {
-                        let wild = format!("*.{parent}");
-                        if !out.contains(&wild) {
-                            out.push(wild);
-                        }
-                        if !out.contains(&parent) {
-                            out.push(parent);
-                        }
-                    }
-                }
+                extract_domains_from_host_regex(re, out);
             }
         }
         _ => {}
@@ -393,7 +397,7 @@ fn decode_query_component(s: &str) -> std::borrow::Cow<'_, str> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Token {
+pub(crate) enum Token {
     Ident(String),
     Str(String),
     LParen,
@@ -404,7 +408,7 @@ enum Token {
     Not,
 }
 
-fn tokenize(input: &str) -> Result<Vec<Token>, String> {
+pub(crate) fn tokenize(input: &str) -> Result<Vec<Token>, String> {
     let bytes = input.as_bytes();
     let mut i = 0usize;
     let mut tokens = Vec::new();

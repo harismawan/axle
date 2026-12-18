@@ -1,14 +1,18 @@
 //! Constant-time ECDSA P-256 (NIST secp256r1) key generation and ES256 JWS signing backed by
-//! `aws-lc-rs`, RFC 7638 JWK thumbprints, and RFC 2986 PKCS#10 CSR DER generation for ACME v2
-//! (RFC 8555).
+//! `aws-lc-rs`, RFC 7638 JWK thumbprints, RFC 2986 PKCS#10 CSR DER generation, RFC 8737
+//! TLS-ALPN-01 validation certificates, and RFC 8555 §7.3.4 EAB HS256 JWS signing.
 
-use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::hmac;
+use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
 use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair as _, ECDSA_P256_SHA256_ASN1_SIGNING};
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD as BASE64_URL};
 use base64::Engine as _;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::PrivateKeyDer;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::sign::CertifiedKey;
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 fn zeroize_bytes(buf: &mut [u8]) {
     for b in buf.iter_mut() {
@@ -118,8 +122,46 @@ const OID_ECDSA_WITH_SHA256: &[u8] = &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D,
 const OID_EXTENSION_REQUEST: &[u8] = &[
     0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x0E,
 ];
+// 2.5.4.3 (id-at-commonName)
+const OID_COMMON_NAME: &[u8] = &[0x06, 0x03, 0x55, 0x04, 0x03];
 // 2.5.29.17 (subjectAltName)
 const OID_SUBJECT_ALT_NAME: &[u8] = &[0x06, 0x03, 0x55, 0x1D, 0x11];
+// 1.3.6.1.5.5.7.1.31 (id-pe-acmeIdentifier, RFC 8737 §3)
+const OID_ACME_IDENTIFIER: &[u8] = &[0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x1F];
+
+/// Convert Unix epoch seconds to UTC `(year, month, day, hour, minute, second)` using Howard
+/// Hinnant's civil-from-days algorithm (zero external date/time dependencies).
+pub(crate) fn unix_to_utc_ymdhms(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = (secs / 86_400) as i64;
+    let rem = (secs % 86_400) as u32;
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = if month <= 2 { y + 1 } else { y };
+    (year, month, day, hour, minute, second)
+}
+
+fn der_asn1_time(unix_secs: u64) -> Vec<u8> {
+    let (year, month, day, hour, minute, second) = unix_to_utc_ymdhms(unix_secs);
+    if (1950..=2049).contains(&year) {
+        let yy = (year % 100) as u32;
+        let s = format!("{yy:02}{month:02}{day:02}{hour:02}{minute:02}{second:02}Z");
+        der_tlv(0x17, s.as_bytes()) // UTCTime
+    } else {
+        let s = format!("{year:04}{month:02}{day:02}{hour:02}{minute:02}{second:02}Z");
+        der_tlv(0x18, s.as_bytes()) // GeneralizedTime
+    }
+}
 
 fn encode_pem(label: &str, der: &[u8]) -> String {
     let b64 = BASE64_STD.encode(der);
@@ -317,6 +359,199 @@ impl P256Key {
         let sig_alg = der_sequence(&[OID_ECDSA_WITH_SHA256.to_vec()]);
         Ok(der_sequence(&[cri, sig_alg, der_bit_string(&sig_der)]))
     }
+
+    pub(crate) fn pkcs8_der(&self) -> &[u8] {
+        &self.pkcs8_der.0
+    }
+}
+
+/// Generate a pure-Rust RFC 8737 self-signed X.509v3 TLS-ALPN-01 validation certificate DER
+/// and matching `CertifiedKey` for `domain` and ACME `key_authorization`.
+///
+/// The certificate contains:
+/// - SubjectAltName (`dNSName`) set to `domain` (wildcards are rejected per RFC 8737 §3)
+/// - Critical `id-pe-acmeIdentifier` (`OID 1.3.6.1.5.5.7.1.31`) extension containing an ASN.1
+///   OCTET STRING of the 32-byte SHA-256 digest of `key_authorization`
+/// - Fresh ECDSA P-256 keypair signed with `ecdsa-with-SHA256` via `aws-lc-rs`.
+pub fn generate_tls_alpn01_cert_der(
+    domain: &str,
+    key_authorization: &str,
+) -> Result<(Vec<u8>, Arc<CertifiedKey>), String> {
+    let norm_domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    if norm_domain.starts_with("*.") {
+        return Err(format!(
+            "TLS-ALPN-01 does not support wildcard domain '{domain}' (RFC 8737 §3)"
+        ));
+    }
+    validate_csr_dns_name(&norm_domain)?;
+
+    let key = P256Key::generate()?;
+    let rng = SystemRandom::new();
+    let mut serial = [0u8; 16];
+    rng.fill(&mut serial)
+        .map_err(|_| "OS CSPRNG failed generating TLS-ALPN-01 serial number".to_string())?;
+    // Ensure positive minimal DER INTEGER (MSB clear, non-zero leading byte).
+    serial[0] &= 0x7F;
+    if serial[0] == 0 {
+        serial[0] = 0x01;
+    }
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let not_before = now.saturating_sub(3600);
+    let not_after = now.saturating_add(86_400);
+
+    let version = der_tlv(0xA0, &[0x02, 0x01, 0x02]); // v3 (INTEGER 2)
+    let serial_der = der_tlv(0x02, &serial);
+    let sig_alg = der_sequence(&[OID_ECDSA_WITH_SHA256.to_vec()]);
+    let cn_rdn = der_set(&[der_sequence(&[
+        OID_COMMON_NAME.to_vec(),
+        der_tlv(0x0C, b"axle-acme-tls-alpn-01"),
+    ])]);
+    let dn = der_sequence(&[cn_rdn]);
+    let validity = der_sequence(&[der_asn1_time(not_before), der_asn1_time(not_after)]);
+
+    let mut pub_uncompressed = [0u8; 65];
+    pub_uncompressed[0] = 0x04;
+    pub_uncompressed[1..33].copy_from_slice(&key.pub_x);
+    pub_uncompressed[33..65].copy_from_slice(&key.pub_y);
+    let spki = der_sequence(&[
+        der_sequence(&[OID_EC_PUBLIC_KEY.to_vec(), OID_PRIME256V1.to_vec()]),
+        der_bit_string(&pub_uncompressed),
+    ]);
+
+    // Extension 1: SubjectAltName (non-critical) with single dNSName
+    let san_value = der_sequence(&[der_tlv(0x82, norm_domain.as_bytes())]);
+    let san_ext = der_sequence(&[OID_SUBJECT_ALT_NAME.to_vec(), der_octet_string(&san_value)]);
+
+    // Extension 2: id-pe-acmeIdentifier (CRITICAL) containing OCTET STRING(SHA-256(key_auth))
+    let key_auth_digest = Sha256::digest(key_authorization.as_bytes());
+    let acme_id_inner = der_octet_string(&key_auth_digest);
+    let acme_ext = der_sequence(&[
+        OID_ACME_IDENTIFIER.to_vec(),
+        vec![0x01, 0x01, 0xFF], // BOOLEAN TRUE (critical)
+        der_octet_string(&acme_id_inner),
+    ]);
+
+    let extensions = der_tlv(0xA3, &der_sequence(&[san_ext, acme_ext]));
+    let tbs = der_sequence(&[
+        version,
+        serial_der,
+        sig_alg.clone(),
+        dn.clone(),
+        validity,
+        dn,
+        spki,
+        extensions,
+    ]);
+
+    let sig_der = key.sign_der(&tbs)?;
+    let cert_der = der_sequence(&[tbs, sig_alg, der_bit_string(&sig_der)]);
+
+    let priv_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.pkcs8_der().to_vec()));
+    let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&priv_key)
+        .map_err(|e| format!("failed to load TLS-ALPN-01 P-256 signing key: {e}"))?;
+    // Note: Do NOT call `CertifiedKey::keys_match()` here — `rustls` validates keys via
+    // `webpki::EndEntityCert::try_from`, which intentionally rejects the critical RFC 8737
+    // `id-pe-acmeIdentifier` extension (so normal TLS clients never trust a challenge cert).
+    let ck = CertifiedKey::new(vec![CertificateDer::from(cert_der.clone())], signing_key);
+    Ok((cert_der, Arc::new(ck)))
+}
+
+/// Generate a pure-Rust RFC 8737 TLS-ALPN-01 validation [`CertifiedKey`].
+pub fn generate_tls_alpn01_cert(
+    domain: &str,
+    key_authorization: &str,
+) -> Result<Arc<CertifiedKey>, String> {
+    generate_tls_alpn01_cert_der(domain, key_authorization).map(|(_, ck)| ck)
+}
+
+/// ACME External Account Binding (EAB — RFC 8555 §7.3.4) credentials.
+///
+/// The HMAC key is redacted in `Debug` output and zeroized on drop.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AcmeEabConfig {
+    pub kid: String,
+    hmac_key: Vec<u8>,
+}
+
+impl AcmeEabConfig {
+    /// Parse an EAB key identifier (`kid`) and base64url-encoded HMAC key (with or without `=` padding).
+    pub fn from_base64url(kid: String, hmac_b64url: &str) -> Result<Self, String> {
+        let kid = kid.trim().to_string();
+        if kid.is_empty() {
+            return Err("ACME EAB kid must not be empty".to_string());
+        }
+        let raw = hmac_b64url.trim();
+        if raw.is_empty() {
+            return Err("ACME EAB HMAC key must not be empty".to_string());
+        }
+        if raw.contains('+') || raw.contains('/') {
+            return Err(
+                "ACME EAB HMAC key must be base64url encoded (found '+' or '/')".to_string(),
+            );
+        }
+        let unpadded = raw.trim_end_matches('=');
+        let hmac_key = BASE64_URL
+            .decode(unpadded)
+            .map_err(|e| format!("invalid base64url ACME EAB HMAC key: {e}"))?;
+        if hmac_key.is_empty() {
+            return Err("ACME EAB HMAC key decoded to empty bytes".to_string());
+        }
+        Ok(Self { kid, hmac_key })
+    }
+
+    pub fn hmac_key_bytes(&self) -> &[u8] {
+        &self.hmac_key
+    }
+}
+
+impl std::fmt::Debug for AcmeEabConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AcmeEabConfig")
+            .field("kid", &self.kid)
+            .field("hmac_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for AcmeEabConfig {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.hmac_key);
+    }
+}
+
+/// Build an RFC 8555 §7.3.4 `externalAccountBinding` JWS (HS256) binding `account_jwk` to `eab`.
+pub fn build_eab_jws(
+    eab: &AcmeEabConfig,
+    new_account_url: &str,
+    account_jwk: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let protected_json = serde_json::json!({
+        "alg": "HS256",
+        "kid": eab.kid,
+        "url": new_account_url,
+    });
+    let protected_b64 = BASE64_URL.encode(
+        serde_json::to_vec(&protected_json)
+            .map_err(|e| format!("failed to serialize EAB protected header: {e}"))?,
+    );
+    let payload_b64 = BASE64_URL.encode(
+        serde_json::to_vec(account_jwk)
+            .map_err(|e| format!("failed to serialize EAB account JWK: {e}"))?,
+    );
+    let signing_input = format!("{protected_b64}.{payload_b64}");
+    let key = hmac::Key::new(hmac::HMAC_SHA256, &eab.hmac_key);
+    let tag = hmac::sign(&key, signing_input.as_bytes());
+    let sig_b64 = BASE64_URL.encode(tag.as_ref());
+
+    Ok(serde_json::json!({
+        "protected": protected_b64,
+        "payload": payload_b64,
+        "signature": sig_b64,
+    }))
 }
 
 #[cfg(test)]
@@ -363,5 +598,108 @@ mod tests {
 
         // Invalid CSR DNS name rejected
         assert!(reloaded.build_csr_der(&["bad domain\n".into()]).is_err());
+    }
+
+    #[test]
+    fn generates_valid_rfc8737_tls_alpn01_cert_with_critical_acme_identifier() {
+        use x509_cert::der::oid::ObjectIdentifier;
+        use x509_cert::der::Decode;
+        use x509_cert::ext::pkix::name::GeneralName;
+        use x509_cert::ext::pkix::SubjectAltName;
+
+        let key_auth = "token1234567890abcdef.thumbprintXYZ";
+        let (cert_der, ck) =
+            generate_tls_alpn01_cert_der("APP.Example.COM.", key_auth).expect("alpn cert");
+        assert_eq!(ck.cert.len(), 1);
+        assert_eq!(ck.cert[0].as_ref(), cert_der.as_slice());
+        // RFC 8737: webpki/normal TLS verifiers MUST reject the critical id-pe-acmeIdentifier extension
+        assert!(ck.keys_match().is_err());
+
+        let parsed = x509_cert::Certificate::from_der(&cert_der).expect("valid x509 DER");
+        // Verify SAN contains lowercase dNSName without trailing dot
+        let (_, san) = parsed
+            .tbs_certificate()
+            .get_extension::<SubjectAltName>()
+            .expect("san ext")
+            .expect("san present");
+        let dns_names: Vec<String> = san
+            .0
+            .iter()
+            .filter_map(|gn| match gn {
+                GeneralName::DnsName(d) => Some(d.as_str().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dns_names, vec!["app.example.com".to_string()]);
+
+        // Verify id-pe-acmeIdentifier (1.3.6.1.5.5.7.1.31) is present, critical, and matches SHA-256
+        let acme_oid = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.1.31");
+        let exts = parsed
+            .tbs_certificate()
+            .extensions()
+            .expect("extensions present");
+        let acme_ext = exts
+            .iter()
+            .find(|e| e.extn_id == acme_oid)
+            .expect("id-pe-acmeIdentifier extension present");
+        assert!(
+            acme_ext.critical,
+            "id-pe-acmeIdentifier extension MUST be critical per RFC 8737"
+        );
+        let expected_digest = Sha256::digest(key_auth.as_bytes());
+        let expected_inner = der_octet_string(&expected_digest);
+        assert_eq!(acme_ext.extn_value.as_bytes(), expected_inner.as_slice());
+
+        // Wildcard rejected for TLS-ALPN-01
+        assert!(generate_tls_alpn01_cert_der("*.example.com", key_auth).is_err());
+    }
+
+    #[test]
+    fn builds_and_verifies_rfc8555_eab_hs256_jws() {
+        let raw_hmac = b"super-secret-eab-hmac-key-32byte";
+        let hmac_b64 = BASE64_URL.encode(raw_hmac);
+        let eab =
+            AcmeEabConfig::from_base64url("eab-kid-123".to_string(), &hmac_b64).expect("valid eab");
+        assert!(!format!("{eab:?}").contains("super-secret"));
+        assert!(format!("{eab:?}").contains("[REDACTED]"));
+
+        // Invalid base64url rejected
+        assert!(AcmeEabConfig::from_base64url("k".into(), "bad+slash/").is_err());
+        assert!(AcmeEabConfig::from_base64url("".into(), &hmac_b64).is_err());
+
+        let acct_key = P256Key::generate().unwrap();
+        let jwk = acct_key.jwk_json();
+        let url = "https://acme.example.com/new-account";
+        let jws = build_eab_jws(&eab, url, &jwk).expect("eab jws");
+
+        let protected_b64 = jws["protected"].as_str().unwrap();
+        let payload_b64 = jws["payload"].as_str().unwrap();
+        let sig_b64 = jws["signature"].as_str().unwrap();
+
+        let protected: serde_json::Value =
+            serde_json::from_slice(&BASE64_URL.decode(protected_b64).unwrap()).unwrap();
+        assert_eq!(protected["alg"], "HS256");
+        assert_eq!(protected["kid"], "eab-kid-123");
+        assert_eq!(protected["url"], url);
+        assert!(protected.get("nonce").is_none());
+
+        let payload: serde_json::Value =
+            serde_json::from_slice(&BASE64_URL.decode(payload_b64).unwrap()).unwrap();
+        assert_eq!(payload, jwk);
+
+        let verify_key = hmac::Key::new(hmac::HMAC_SHA256, raw_hmac);
+        let signing_input = format!("{protected_b64}.{payload_b64}");
+        let sig_bytes = BASE64_URL.decode(sig_b64).unwrap();
+        hmac::verify(&verify_key, signing_input.as_bytes(), &sig_bytes)
+            .expect("HMAC-SHA256 signature must verify");
+    }
+
+    #[test]
+    fn utc_ymdhms_matches_known_dates() {
+        assert_eq!(unix_to_utc_ymdhms(0), (1970, 1, 1, 0, 0, 0));
+        // 2024-02-29T23:59:59Z (leap day)
+        assert_eq!(unix_to_utc_ymdhms(1_709_251_199), (2024, 2, 29, 23, 59, 59));
+        // 2015-08-30T12:36:00Z (AWS SigV4 test vector timestamp)
+        assert_eq!(unix_to_utc_ymdhms(1_440_938_160), (2015, 8, 30, 12, 36, 0));
     }
 }

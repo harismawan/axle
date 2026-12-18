@@ -2200,6 +2200,7 @@ endpoints:
         &axle::config::CircuitBreakerConfig {
             max_errors: 1,
             timeout: std::time::Duration::from_millis(80),
+            ..Default::default()
         },
     );
     // Dropping a CLOSED permit without outcome (e.g. client disconnect) must NOT trip breaker

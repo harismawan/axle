@@ -2624,6 +2624,7 @@ fn resolve_mirror_filter(
             ..Default::default()
         },
         percentage,
+        max_body_size: None,
     })
 }
 

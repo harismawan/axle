@@ -1576,6 +1576,9 @@ fn negotiate_default_precompressed_ordered(req_headers: &HeaderMap) -> SmallVec<
         min_bytes: 0,
         gzip: true,
         brotli: true,
+        excluded_content_types: Vec::new(),
+        included_content_types: Vec::new(),
+        default_encoding: None,
     };
     default_comp.negotiate_ordered(req_headers)
 }
@@ -1633,12 +1636,7 @@ enum SubpathReject {
 }
 
 fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
+    crate::util::hex_nibble(b)
 }
 
 /// Zero-allocation check for clean ASCII subpaths (no `%`, `//`, `\`, `:`, control bytes, `.`,

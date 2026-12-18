@@ -40,6 +40,11 @@ impl TrustedProxies {
     }
 
     #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.nets.is_empty()
+    }
+
+    #[inline]
     pub fn is_trusted(&self, ip: IpAddr) -> bool {
         let canonical = ip.to_canonical();
         self.nets.iter().any(|net| net.contains(&canonical))

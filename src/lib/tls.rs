@@ -5,12 +5,12 @@ use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKey
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use std::collections::HashMap;
-use std::io::{self, Read as _};
+use std::io;
 use std::sync::{Arc, Once, OnceLock, Weak};
 use tokio_rustls::TlsAcceptor;
 
 /// Maximum bytes read from a single TLS certificate, key, CA bundle, or CRL file (4 MiB).
-const MAX_TLS_FILE_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_TLS_FILE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Open and read a regular TLS PEM file with `O_NONBLOCK` on Unix (preventing hangs on FIFOs or
 /// device nodes like `/dev/zero`) and an explicit upper byte cap.
@@ -19,37 +19,12 @@ pub(crate) fn read_bounded_tls_file(
     label: &str,
     max_bytes: usize,
 ) -> io::Result<Vec<u8>> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = opts
-        .open(path)
-        .map_err(|e| io::Error::new(e.kind(), format!("failed to open {label} '{path}': {e}")))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| io::Error::new(e.kind(), format!("failed to stat {label} '{path}': {e}")))?;
-    if !meta.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{label} '{path}' must be a regular file"),
-        ));
-    }
-    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
-    let mut limited = file.take((max_bytes as u64).saturating_add(1));
-    limited
-        .read_to_end(&mut buf)
-        .map_err(|e| io::Error::new(e.kind(), format!("failed to read {label} '{path}': {e}")))?;
-    if buf.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{label} '{path}' exceeds maximum size ({max_bytes} bytes)"),
-        ));
-    }
-    Ok(buf)
+    crate::util::read_bounded_regular_file(
+        std::path::Path::new(path),
+        label,
+        max_bytes as u64,
+        true,
+    )
 }
 
 static INIT_TLS_CRYPTO: Once = Once::new();
@@ -62,21 +37,36 @@ pub(crate) fn ensure_crypto_provider() {
     });
 }
 
-/// Optional server TLS protocol version and key-exchange curve policy (from `server.tls` or
-/// Traefik `tls.options.default`).
+/// Optional server TLS protocol version, cipher suite, curve, SNI, ALPN, and client-auth policy
+/// (from `server.tls` or Traefik `tls.options`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TlsServerOptions {
     /// When `true`, enforce TLS 1.3 only (`minVersion: VersionTLS13` / `"1.3"`).
     /// When `false`, allow TLS 1.3 and TLS 1.2 (`rustls::ALL_VERSIONS`).
     pub min_tls13: bool,
+    /// When `true`, cap protocol version at TLS 1.2 (`maxVersion: VersionTLS12` / `"1.2"`).
+    /// Combining `min_tls13: true` with `max_tls12: true` is invalid and fails closed.
+    pub max_tls12: bool,
+    /// Optional ordered cipher suite names (Traefik / IANA names). When empty, uses the
+    /// `aws-lc-rs` default cipher suites.
+    pub cipher_suites: Vec<String>,
     /// Optional ordered key-exchange group preferences (e.g. `X25519MLKEM768`,
     /// `SecP256r1MLKEM768`, `X25519`, `CurveP256`, `CurveP384`). When empty, uses the
     /// `aws-lc-rs` default (`X25519MLKEM768` first, followed by X25519/P-256/P-384).
     pub curve_preferences: Vec<String>,
-    /// Optional default client-certificate policy (`(ca_entries, require_cert)`) applied when
-    /// `tls.options.default.clientAuth` is configured (e.g. Pangolin dynamic/file TLS options).
+    /// When `true`, reject TLS handshakes when SNI does not match an explicit certificate SAN
+    /// instead of falling back to the default certificate (Traefik `sniStrict: true`).
+    pub sni_strict: bool,
+    /// Optional ALPN protocol list (e.g. `["h2", "http/1.1"]` or `["http/1.1"]`).
+    /// When empty, defaults to `["h2", "http/1.1"]`. `acme-tls/1` is always stripped here.
+    pub alpn_protocols: Vec<String>,
+    /// Optional client-certificate policy (`(ca_entries, require_cert)`) applied when
+    /// `tls.options.*.clientAuth` is configured (e.g. Pangolin dynamic/file TLS options).
     /// Each entry is either inline PEM (`-----BEGIN ...`) or a local regular file path.
     pub default_client_auth: Option<(Vec<String>, bool)>,
+    /// When `true`, fail closed by rejecting all TLS handshakes governed by this option
+    /// (e.g. invalid version range, unknown `tls.options`, or conflicting router policies).
+    pub fail_closed: bool,
 }
 
 /// Parse a Traefik or YAML TLS minimum version string (`"VersionTLS13"`, `"1.3"`,
@@ -89,6 +79,73 @@ pub fn parse_tls_min_version_is_13(raw: &str) -> Result<bool, String> {
         other => Err(format!(
             "unsupported TLS min_version '{other}' (expected VersionTLS12/1.2 or VersionTLS13/1.3)"
         )),
+    }
+}
+
+/// Parse a Traefik or YAML TLS maximum version string (`"VersionTLS13"`, `"1.3"`,
+/// `"VersionTLS12"`, `"1.2"`). Returns `Ok(true)` for TLS 1.2 max, `Ok(false)` for TLS 1.3 max.
+pub fn parse_tls_max_version_is_12(raw: &str) -> Result<bool, String> {
+    let norm = raw.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "versiontls12" | "tls12" | "tls1.2" | "1.2" => Ok(true),
+        "versiontls13" | "tls13" | "tls1.3" | "1.3" | "" => Ok(false),
+        other => Err(format!(
+            "unsupported TLS max_version '{other}' (expected VersionTLS12/1.2 or VersionTLS13/1.3)"
+        )),
+    }
+}
+
+/// Resolve a Traefik / IANA cipher suite name to an `aws-lc-rs` `SupportedCipherSuite`.
+pub fn resolve_cipher_suite(name: &str) -> Option<rustls::SupportedCipherSuite> {
+    use rustls::crypto::aws_lc_rs::cipher_suite;
+    match name.trim().to_ascii_uppercase().as_str() {
+        "TLS_AES_256_GCM_SHA384" | "TLS13_AES_256_GCM_SHA384" => {
+            Some(cipher_suite::TLS13_AES_256_GCM_SHA384)
+        }
+        "TLS_AES_128_GCM_SHA256" | "TLS13_AES_128_GCM_SHA256" => {
+            Some(cipher_suite::TLS13_AES_128_GCM_SHA256)
+        }
+        "TLS_CHACHA20_POLY1305_SHA256" | "TLS13_CHACHA20_POLY1305_SHA256" => {
+            Some(cipher_suite::TLS13_CHACHA20_POLY1305_SHA256)
+        }
+        "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384" => {
+            Some(cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384)
+        }
+        "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256" => {
+            Some(cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256)
+        }
+        "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256"
+        | "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305" => {
+            Some(cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256)
+        }
+        "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384" => {
+            Some(cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384)
+        }
+        "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256" => {
+            Some(cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256)
+        }
+        "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256" | "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305" => {
+            Some(cipher_suite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256)
+        }
+        _ => None,
+    }
+}
+
+fn effective_alpn_protocols(opts: &TlsServerOptions) -> Vec<Vec<u8>> {
+    if opts.alpn_protocols.is_empty() {
+        return vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    }
+    let filtered: Vec<Vec<u8>> = opts
+        .alpn_protocols
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("acme-tls/1"))
+        .map(|s| s.as_bytes().to_vec())
+        .collect();
+    if filtered.is_empty() {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    } else {
+        filtered
     }
 }
 
@@ -116,7 +173,54 @@ fn build_server_config_builder(
     opts: &TlsServerOptions,
 ) -> io::Result<rustls::ConfigBuilder<rustls::ServerConfig, rustls::WantsVerifier>> {
     ensure_crypto_provider();
+    if opts.min_tls13 && opts.max_tls12 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid TLS version range: minVersion (1.3) exceeds maxVersion (1.2)",
+        ));
+    }
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    if !opts.cipher_suites.is_empty() {
+        let mut suites = Vec::with_capacity(opts.cipher_suites.len() + 3);
+        let mut has_tls13_suite = false;
+        for raw in &opts.cipher_suites {
+            if let Some(cs) = resolve_cipher_suite(raw) {
+                if matches!(cs, rustls::SupportedCipherSuite::Tls13(_)) {
+                    has_tls13_suite = true;
+                }
+                if !suites.contains(&cs) {
+                    suites.push(cs);
+                }
+            } else {
+                tracing::debug!(
+                    cipher_suite = %raw,
+                    "skipping unsupported TLS cipherSuite not provided by rustls/aws-lc-rs"
+                );
+            }
+        }
+        if suites.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "none of the configured TLS cipherSuites are supported by rustls/aws-lc-rs",
+            ));
+        }
+        // Match Go/Traefik semantics: `cipherSuites` typically constrains TLS 1.2 suites while
+        // keeping standard TLS 1.3 suites enabled unless `maxVersion: VersionTLS12` is set or
+        // TLS 1.3 suites were explicitly restricted.
+        if !opts.max_tls12 && !has_tls13_suite {
+            use rustls::crypto::aws_lc_rs::cipher_suite;
+            for cs in [
+                cipher_suite::TLS13_AES_256_GCM_SHA384,
+                cipher_suite::TLS13_AES_128_GCM_SHA256,
+                cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+            ] {
+                if !suites.contains(&cs) {
+                    suites.push(cs);
+                }
+            }
+        }
+        provider.cipher_suites = suites;
+    }
     if !opts.curve_preferences.is_empty() {
         let mut kx_groups = Vec::with_capacity(opts.curve_preferences.len());
         for raw in &opts.curve_preferences {
@@ -145,6 +249,8 @@ fn build_server_config_builder(
     }
     let versions: &[&'static rustls::SupportedProtocolVersion] = if opts.min_tls13 {
         &[&rustls::version::TLS13]
+    } else if opts.max_tls12 {
+        &[&rustls::version::TLS12]
     } else {
         rustls::ALL_VERSIONS
     };
@@ -158,26 +264,26 @@ fn build_server_config_builder(
         })
 }
 
-/// Parse one or more PEM-encoded CA certificates from raw bytes into a `RootCertStore`.
-fn load_root_cert_store_from_bytes(
+/// Append one or more PEM-encoded CA certificates from raw bytes into `root_store`.
+fn append_root_certs_from_bytes(
+    root_store: &mut rustls::RootCertStore,
     pem_bytes: &[u8],
-    path: &str,
+    source: &str,
     label: &str,
-) -> io::Result<rustls::RootCertStore> {
-    let mut root_store = rustls::RootCertStore::empty();
+) -> io::Result<usize> {
     let mut added = 0usize;
     for cert_res in CertificateDer::pem_slice_iter(pem_bytes) {
         let cert = cert_res.map_err(|e| {
             let io_err = pem_to_io(e);
             io::Error::new(
                 io_err.kind(),
-                format!("failed to parse PEM certs in {label} '{path}': {io_err}"),
+                format!("failed to parse PEM certs in {label} '{source}': {io_err}"),
             )
         })?;
         root_store.add(cert).map_err(|e| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("invalid CA cert in {label} '{path}': {e}"),
+                format!("invalid CA cert in {label} '{source}': {e}"),
             )
         })?;
         added += 1;
@@ -185,16 +291,59 @@ fn load_root_cert_store_from_bytes(
     if added == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("no CA certificates found in {label} '{path}'"),
+            format!("no CA certificates found in {label} '{source}'"),
         ));
     }
+    Ok(added)
+}
+
+/// Parse one or more PEM-encoded CA certificates from raw bytes into a `RootCertStore`.
+pub(crate) fn load_root_cert_store_from_bytes(
+    pem_bytes: &[u8],
+    path: &str,
+    label: &str,
+) -> io::Result<rustls::RootCertStore> {
+    let mut root_store = rustls::RootCertStore::empty();
+    append_root_certs_from_bytes(&mut root_store, pem_bytes, path, label)?;
     Ok(root_store)
 }
 
 /// Load one or more PEM-encoded CA certificates from `path` into a `RootCertStore`.
+#[cfg(feature = "pangolin")]
 pub(crate) fn load_root_cert_store(path: &str, label: &str) -> io::Result<rustls::RootCertStore> {
     let bytes = read_bounded_tls_file(path, label, MAX_TLS_FILE_BYTES)?;
     load_root_cert_store_from_bytes(&bytes, path, label)
+}
+
+/// Load PEM-encoded CA certificates from any combination of `ca_file`, `ca_files`, and inline
+/// `ca_pems` into a single `RootCertStore`.
+pub(crate) fn load_root_cert_store_from_sources(
+    ca_file: Option<&str>,
+    ca_files: &[String],
+    ca_pems: &[String],
+    label: &str,
+) -> io::Result<rustls::RootCertStore> {
+    let mut root_store = rustls::RootCertStore::empty();
+    let mut total = 0usize;
+    if let Some(path) = ca_file {
+        let bytes = read_bounded_tls_file(path, label, MAX_TLS_FILE_BYTES)?;
+        total += append_root_certs_from_bytes(&mut root_store, &bytes, path, label)?;
+    }
+    for path in ca_files {
+        let bytes = read_bounded_tls_file(path, label, MAX_TLS_FILE_BYTES)?;
+        total += append_root_certs_from_bytes(&mut root_store, &bytes, path, label)?;
+    }
+    for (idx, pem) in ca_pems.iter().enumerate() {
+        let source = format!("inline[{idx}]");
+        total += append_root_certs_from_bytes(&mut root_store, pem.as_bytes(), &source, label)?;
+    }
+    if total == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("no CA certificates found in {label}"),
+        ));
+    }
+    Ok(root_store)
 }
 
 fn pem_to_io(e: pem::Error) -> io::Error {
@@ -342,15 +491,41 @@ impl SniCertResolver {
         self.default_cert.as_ref().map(Arc::clone)
     }
 
+    /// Resolve the best matching certificate for an incoming SNI server name,
+    /// returning `None` (no fallback to `default_cert`) for `sniStrict: true`.
+    pub fn resolve_name_strict(&self, server_name: Option<&str>) -> Option<Arc<CertifiedKey>> {
+        let raw = server_name?;
+        let trimmed = raw.strip_suffix('.').unwrap_or(raw);
+        if trimmed.is_empty() || trimmed.len() > 253 {
+            return None;
+        }
+        let mut has_upper = false;
+        for b in trimmed.bytes() {
+            if b == b'*' || b <= 0x20 || b == 0x7f {
+                return None;
+            }
+            if b.is_ascii_uppercase() {
+                has_upper = true;
+            }
+        }
+        if has_upper {
+            let mut stack_buf = [0u8; 253];
+            for (dst, src) in stack_buf.iter_mut().zip(trimmed.bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            let lower = std::str::from_utf8(&stack_buf[..trimmed.len()]).unwrap_or(trimmed);
+            self.lookup_lower_strict(lower)
+        } else {
+            self.lookup_lower_strict(trimmed)
+        }
+    }
+
     #[inline]
-    fn lookup_lower(&self, lower: &str) -> Option<Arc<CertifiedKey>> {
+    fn lookup_lower_strict(&self, lower: &str) -> Option<Arc<CertifiedKey>> {
         if let Some(ck) = self.exact.get(lower) {
             return Some(Arc::clone(ck));
         }
         if !self.wildcards.is_empty() {
-            // RFC 6125 §6.4.3 / Kubernetes TLS single-label wildcard matching:
-            // `*.example.com` matches `a.example.com`, NOT `a.b.example.com`
-            // (which requires `*.b.example.com` or falls back to default).
             if let Some(dot) = lower.find('.') {
                 if dot > 0 {
                     let suffix = &lower[dot + 1..];
@@ -360,7 +535,13 @@ impl SniCertResolver {
                 }
             }
         }
-        self.default_cert.as_ref().map(Arc::clone)
+        None
+    }
+
+    #[inline]
+    fn lookup_lower(&self, lower: &str) -> Option<Arc<CertifiedKey>> {
+        self.lookup_lower_strict(lower)
+            .or_else(|| self.default_cert.as_ref().map(Arc::clone))
     }
 
     #[cold]
@@ -380,6 +561,56 @@ impl ResolvesServerCert for SniCertResolver {
     fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         self.resolve_name(client_hello.server_name())
     }
+}
+
+/// Wrapper enforcing Traefik `sniStrict: true` (rejects unknown/missing SNI instead of serving
+/// the default certificate).
+#[derive(Debug)]
+struct StrictSniCertResolver(Arc<SniCertResolver>);
+
+impl ResolvesServerCert for StrictSniCertResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        self.0.resolve_name_strict(client_hello.server_name())
+    }
+}
+
+/// Fail-closed certificate resolver that rejects every TLS handshake.
+#[derive(Debug)]
+struct RejectAllCertResolver;
+
+impl ResolvesServerCert for RejectAllCertResolver {
+    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        None
+    }
+}
+
+#[cfg(feature = "pangolin")]
+#[derive(Debug)]
+struct SingleCertResolver(Arc<CertifiedKey>);
+
+#[cfg(feature = "pangolin")]
+impl ResolvesServerCert for SingleCertResolver {
+    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(Arc::clone(&self.0))
+    }
+}
+
+/// ALPN protocol identifier for ACME TLS-ALPN-01 (RFC 8737).
+#[cfg(feature = "pangolin")]
+pub const ACME_TLS_ALPN: &[u8] = b"acme-tls/1";
+
+/// Build a dedicated `rustls::ServerConfig` that advertises ONLY `acme-tls/1` and serves the
+/// single RFC 8737 validation certificate (never routes HTTP traffic).
+#[cfg(feature = "pangolin")]
+pub fn build_acme_tls_alpn_server_config(
+    cert: Arc<CertifiedKey>,
+) -> io::Result<Arc<rustls::ServerConfig>> {
+    ensure_crypto_provider();
+    let mut cfg = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(SingleCertResolver(cert)));
+    cfg.alpn_protocols = vec![ACME_TLS_ALPN.to_vec()];
+    Ok(Arc::new(cfg))
 }
 
 fn parse_certified_key_from_pem(
@@ -469,7 +700,7 @@ pub fn build_tls_acceptor(tls: &TlsConfig) -> io::Result<TlsAcceptor> {
     let tls_opts = TlsServerOptions {
         min_tls13,
         curve_preferences: tls.curve_preferences.clone(),
-        default_client_auth: None,
+        ..Default::default()
     };
     build_tls_acceptor_with_resolver_and_options(resolver, tls.client_auth.as_ref(), &tls_opts)
 }
@@ -486,13 +717,28 @@ pub fn build_tls_acceptor_with_resolver(
     )
 }
 
-/// Build a `TlsAcceptor` with explicit `TlsServerOptions` (`minVersion` / `curvePreferences`).
+/// Build a `TlsAcceptor` with explicit `TlsServerOptions` (`minVersion`, `maxVersion`,
+/// `cipherSuites`, `curvePreferences`, `sniStrict`, `alpnProtocols`).
 pub fn build_tls_acceptor_with_resolver_and_options(
     resolver: Arc<SniCertResolver>,
     client_auth: Option<&crate::config::ClientAuthConfig>,
     opts: &TlsServerOptions,
 ) -> io::Result<TlsAcceptor> {
-    let builder = build_server_config_builder(opts)?;
+    let effective_resolver: Arc<dyn ResolvesServerCert> = if opts.fail_closed {
+        Arc::new(RejectAllCertResolver)
+    } else if opts.sni_strict {
+        Arc::new(StrictSniCertResolver(resolver))
+    } else {
+        resolver
+    };
+    let builder = match build_server_config_builder(opts) {
+        Ok(b) => b,
+        Err(e) if opts.fail_closed => {
+            tracing::warn!(error = %e, "TLS options fail-closed; rejecting handshakes");
+            rustls::ServerConfig::builder()
+        }
+        Err(e) => return Err(e),
+    };
 
     let mut policy_hash: u64 = 0;
     #[allow(unused_mut)]
@@ -546,7 +792,7 @@ pub fn build_tls_acceptor_with_resolver_and_options(
 
             builder
                 .with_client_cert_verifier(verifier)
-                .with_cert_resolver(resolver)
+                .with_cert_resolver(effective_resolver)
         }
         _ => {
             #[cfg(feature = "pangolin")]
@@ -557,24 +803,30 @@ pub fn build_tls_acceptor_with_resolver_and_options(
                 let (verifier, ph) =
                     build_ca_entries_verifier(ca_entries, *require_cert, "default");
                 if !*require_cert && ph == REJECT_ALL_MTLS_POLICY_HASH {
-                    builder.with_no_client_auth().with_cert_resolver(resolver)
+                    builder
+                        .with_no_client_auth()
+                        .with_cert_resolver(effective_resolver)
                 } else {
                     default_mtls_policy_hash = ph;
                     builder
                         .with_client_cert_verifier(verifier)
-                        .with_cert_resolver(resolver)
+                        .with_cert_resolver(effective_resolver)
                 }
             } else {
-                builder.with_no_client_auth().with_cert_resolver(resolver)
+                builder
+                    .with_no_client_auth()
+                    .with_cert_resolver(effective_resolver)
             }
             #[cfg(not(feature = "pangolin"))]
             {
-                builder.with_no_client_auth().with_cert_resolver(resolver)
+                builder
+                    .with_no_client_auth()
+                    .with_cert_resolver(effective_resolver)
             }
         }
     };
 
-    server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    server_cfg.alpn_protocols = effective_alpn_protocols(opts);
     let arc_cfg = Arc::new(server_cfg);
     register_tls_policy_hash(&arc_cfg, policy_hash, default_mtls_policy_hash);
     Ok(TlsAcceptor::from(arc_cfg))
@@ -942,13 +1194,58 @@ fn build_ca_entries_verifier(
     }
 }
 
-/// Per-SNI TLS configuration table supporting Pangolin per-resource mTLS (`tls.options`).
+/// Per-SNI host entry for named Traefik `tls.options` (covering mTLS `clientAuth`, `minVersion`,
+/// `maxVersion`, `cipherSuites`, `curvePreferences`, `sniStrict`, `alpnProtocols`, and fail-closed).
+#[cfg(feature = "pangolin")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PerHostTlsEntry {
+    pub host: String,
+    pub options: TlsServerOptions,
+}
+
+#[cfg(feature = "pangolin")]
+fn compute_per_host_options_policy_hash(opts: &TlsServerOptions, mtls_hash: Option<u64>) -> u64 {
+    use sha2::{Digest, Sha256};
+
+    let mut h = Sha256::new();
+    h.update([
+        u8::from(opts.min_tls13),
+        u8::from(opts.max_tls12),
+        u8::from(opts.sni_strict),
+        u8::from(opts.fail_closed),
+    ]);
+    for cs in &opts.cipher_suites {
+        h.update(cs.to_ascii_uppercase().as_bytes());
+        h.update([0]);
+    }
+    h.update([1]);
+    for cp in &opts.curve_preferences {
+        h.update(cp.to_ascii_lowercase().as_bytes());
+        h.update([0]);
+    }
+    h.update([2]);
+    for alpn in &opts.alpn_protocols {
+        h.update(alpn.as_bytes());
+        h.update([0]);
+    }
+    h.update([3]);
+    h.update(mtls_hash.unwrap_or(0).to_be_bytes());
+    let digest = h.finalize();
+    let val = u64::from_be_bytes(digest[..8].try_into().unwrap());
+    if val <= 1 {
+        val + 2
+    } else {
+        val
+    }
+}
+
+/// Per-SNI TLS configuration table supporting Pangolin per-resource mTLS and named `tls.options`.
 ///
-/// Hosts listed in `exact_mtls` / `wildcard_mtls` negotiate client certificates against their
-/// resource-specific CA bundle; all other hosts fall back to `default_config` (no client auth,
-/// or `tls.options.default.clientAuth` when configured).
+/// Hosts listed in `exact_mtls` / `wildcard_mtls` negotiate TLS using their resource-specific
+/// `TlsServerOptions` (`clientAuth`, `minVersion`, `maxVersion`, `cipherSuites`, `curvePreferences`,
+/// `sniStrict`, `alpnProtocols`); all other hosts fall back to `default_config`.
 /// Each entry also stores a deterministic `u64` policy fingerprint so persistent keep-alive / H2
-/// connections are forced to re-handshake (`421`) if a host's mTLS CA or policy changes live,
+/// connections are forced to re-handshake (`421`) if a host's TLS policy changes live,
 /// while surviving unrelated ACME server-certificate renewals.
 #[cfg(feature = "pangolin")]
 pub struct PerHostTlsConfig {
@@ -975,27 +1272,78 @@ impl PerHostTlsConfig {
         host_mtls: &[(String, Vec<String>, bool)],
         tls_opts: &TlsServerOptions,
     ) -> Self {
+        let entries: Vec<PerHostTlsEntry> = host_mtls
+            .iter()
+            .map(|(host, cas, req)| {
+                let mut opts = tls_opts.clone();
+                opts.default_client_auth = Some((cas.clone(), *req));
+                PerHostTlsEntry {
+                    host: host.clone(),
+                    options: opts,
+                }
+            })
+            .collect();
+        Self::build_with_per_host_options(resolver, &entries, tls_opts)
+    }
+
+    /// Build a per-SNI TLS configuration map applying full named `tls.options` per host
+    /// (`clientAuth`, `minVersion`, `maxVersion`, `cipherSuites`, `curvePreferences`,
+    /// `sniStrict`, `alpnProtocols`) with fail-closed error isolation per host.
+    pub fn build_with_per_host_options(
+        resolver: Arc<SniCertResolver>,
+        host_entries: &[PerHostTlsEntry],
+        default_opts: &TlsServerOptions,
+    ) -> Self {
         ensure_crypto_provider();
 
-        let resolver_dyn: Arc<dyn ResolvesServerCert> = resolver;
-        let default_builder = build_server_config_builder(tls_opts)
-            .unwrap_or_else(|_| rustls::ServerConfig::builder());
-        let (mut default_cfg, default_policy_hash) = if let Some((ca_entries, require_cert)) =
-            &tls_opts.default_client_auth
-        {
+        let make_resolver = |opts: &TlsServerOptions| -> Arc<dyn ResolvesServerCert> {
+            if opts.fail_closed {
+                Arc::new(RejectAllCertResolver)
+            } else if opts.sni_strict {
+                Arc::new(StrictSniCertResolver(Arc::clone(&resolver)))
+            } else {
+                Arc::clone(&resolver) as Arc<dyn ResolvesServerCert>
+            }
+        };
+
+        let (default_builder, default_builder_failed) = if default_opts.fail_closed {
+            (rustls::ServerConfig::builder(), true)
+        } else {
+            match build_server_config_builder(default_opts) {
+                Ok(b) => (b, false),
+                Err(e) => {
+                    tracing::warn!(error = %e, "invalid default TLS options; failing closed");
+                    (rustls::ServerConfig::builder(), true)
+                }
+            }
+        };
+        let default_res: Arc<dyn ResolvesServerCert> = if default_builder_failed {
+            Arc::new(RejectAllCertResolver)
+        } else {
+            make_resolver(default_opts)
+        };
+
+        let (mut default_cfg, default_policy_hash) = if default_builder_failed {
+            (
+                default_builder
+                    .with_client_cert_verifier(Arc::new(RejectAllClientCertVerifier))
+                    .with_cert_resolver(default_res),
+                REJECT_ALL_MTLS_POLICY_HASH,
+            )
+        } else if let Some((ca_entries, require_cert)) = &default_opts.default_client_auth {
             let (verifier, ph) = build_ca_entries_verifier(ca_entries, *require_cert, "default");
             if !*require_cert && ph == REJECT_ALL_MTLS_POLICY_HASH {
                 (
                     default_builder
                         .with_no_client_auth()
-                        .with_cert_resolver(Arc::clone(&resolver_dyn)),
+                        .with_cert_resolver(default_res),
                     DEFAULT_MTLS_POLICY_HASH,
                 )
             } else {
                 (
                     default_builder
                         .with_client_cert_verifier(verifier)
-                        .with_cert_resolver(Arc::clone(&resolver_dyn)),
+                        .with_cert_resolver(default_res),
                     ph,
                 )
             }
@@ -1003,35 +1351,93 @@ impl PerHostTlsConfig {
             (
                 default_builder
                     .with_no_client_auth()
-                    .with_cert_resolver(Arc::clone(&resolver_dyn)),
+                    .with_cert_resolver(default_res),
                 DEFAULT_MTLS_POLICY_HASH,
             )
         };
-        default_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        default_cfg.alpn_protocols = effective_alpn_protocols(default_opts);
         let default_config = Arc::new(default_cfg);
 
         let mut exact_mtls = HashMap::new();
         let mut wildcard_mtls = HashMap::new();
 
-        for (host_pat, ca_entries, require_cert) in host_mtls {
-            let norm = host_pat.trim().trim_end_matches('.').to_ascii_lowercase();
+        for entry in host_entries {
+            let norm = entry.host.trim().trim_end_matches('.').to_ascii_lowercase();
             if norm.is_empty() {
                 continue;
             }
+            let opts = &entry.options;
 
-            let (verifier, policy_hash) =
-                build_ca_entries_verifier(ca_entries, *require_cert, host_pat);
-            if !*require_cert && policy_hash == REJECT_ALL_MTLS_POLICY_HASH {
-                continue;
-            }
+            let (arc_cfg, policy_hash) = if opts.fail_closed {
+                let mut fail_cfg = rustls::ServerConfig::builder()
+                    .with_client_cert_verifier(Arc::new(RejectAllClientCertVerifier))
+                    .with_cert_resolver(Arc::new(RejectAllCertResolver));
+                fail_cfg.alpn_protocols = effective_alpn_protocols(opts);
+                (Arc::new(fail_cfg), REJECT_ALL_MTLS_POLICY_HASH)
+            } else {
+                match build_server_config_builder(opts) {
+                    Err(e) => {
+                        tracing::warn!(
+                            host = %entry.host,
+                            error = %e,
+                            "per-host tls.options invalid; installing fail-closed TLS config"
+                        );
+                        let mut fail_cfg = rustls::ServerConfig::builder()
+                            .with_client_cert_verifier(Arc::new(RejectAllClientCertVerifier))
+                            .with_cert_resolver(Arc::new(RejectAllCertResolver));
+                        fail_cfg.alpn_protocols = effective_alpn_protocols(opts);
+                        (Arc::new(fail_cfg), REJECT_ALL_MTLS_POLICY_HASH)
+                    }
+                    Ok(host_builder) => {
+                        let host_res = make_resolver(opts);
+                        let has_non_ca_override = opts.min_tls13 != default_opts.min_tls13
+                            || opts.max_tls12 != default_opts.max_tls12
+                            || opts.cipher_suites != default_opts.cipher_suites
+                            || opts.curve_preferences != default_opts.curve_preferences
+                            || opts.sni_strict != default_opts.sni_strict
+                            || opts.alpn_protocols != default_opts.alpn_protocols;
 
-            let host_builder = build_server_config_builder(tls_opts)
-                .unwrap_or_else(|_| rustls::ServerConfig::builder());
-            let mut host_cfg = host_builder
-                .with_client_cert_verifier(verifier)
-                .with_cert_resolver(Arc::clone(&resolver_dyn));
-            host_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-            let arc_cfg = Arc::new(host_cfg);
+                        let (mut host_cfg, ph) = if let Some((ca_entries, require_cert)) =
+                            &opts.default_client_auth
+                        {
+                            let (verifier, mtls_ph) =
+                                build_ca_entries_verifier(ca_entries, *require_cert, &entry.host);
+                            if !*require_cert && mtls_ph == REJECT_ALL_MTLS_POLICY_HASH {
+                                if !has_non_ca_override {
+                                    continue;
+                                }
+                                (
+                                    host_builder
+                                        .with_no_client_auth()
+                                        .with_cert_resolver(host_res),
+                                    compute_per_host_options_policy_hash(opts, None),
+                                )
+                            } else {
+                                let final_ph = if has_non_ca_override {
+                                    compute_per_host_options_policy_hash(opts, Some(mtls_ph))
+                                } else {
+                                    mtls_ph
+                                };
+                                (
+                                    host_builder
+                                        .with_client_cert_verifier(verifier)
+                                        .with_cert_resolver(host_res),
+                                    final_ph,
+                                )
+                            }
+                        } else {
+                            (
+                                host_builder
+                                    .with_no_client_auth()
+                                    .with_cert_resolver(host_res),
+                                compute_per_host_options_policy_hash(opts, None),
+                            )
+                        };
+                        host_cfg.alpn_protocols = effective_alpn_protocols(opts);
+                        (Arc::new(host_cfg), ph)
+                    }
+                }
+            };
 
             if let Some(suffix) = norm.strip_prefix("*.") {
                 wildcard_mtls.insert(suffix.to_string(), (arc_cfg, policy_hash));
@@ -1102,6 +1508,88 @@ impl PerHostTlsConfig {
             || !self.wildcard_mtls.is_empty()
             || self.default_policy_hash != DEFAULT_MTLS_POLICY_HASH
     }
+}
+
+/// Live-swappable SNI certificate resolver for per-route raw TCP TLS termination so ACME cert
+/// renewals and static cert reloads propagate immediately without rebuilding per-route acceptors.
+#[cfg(feature = "pangolin")]
+#[derive(Debug)]
+pub struct DynamicSniCertResolver(pub Arc<arc_swap::ArcSwap<SniCertResolver>>);
+
+#[cfg(feature = "pangolin")]
+impl ResolvesServerCert for DynamicSniCertResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        self.0.load().resolve_name(client_hello.server_name())
+    }
+}
+
+/// Per-route client certificate authentication policy for L4 TCP TLS termination (`passthrough: false`).
+/// Bound directly to the matched `TcpRoute` so `HostSNI(*)` and `ClientIP`-matched routes enforce
+/// mTLS cleanly without polluting L7 `:443` `PerHostTlsConfig`.
+#[cfg(feature = "pangolin")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum TcpRouteTlsAuth {
+    /// Inherit `tls.options.default.clientAuth` (if configured) or no client auth.
+    #[default]
+    InheritDefault,
+    /// Explicitly disable client certificate verification (`NoClientCert` or non-mTLS `tls.options`).
+    NoClientAuth,
+    /// Enforce route-specific client certificate verification against `ca_entries`.
+    ClientAuth {
+        ca_entries: Vec<String>,
+        require: bool,
+    },
+    /// Fail-closed sentinel (unknown `tls.options`, invalid `clientAuthType`, empty required `caFiles`,
+    /// or remote `@http` local filesystem path in `caFiles`).
+    FailClosed,
+}
+
+/// Build a raw-TCP `TlsAcceptor` honoring `auth` and `default_opts` with empty `alpn_protocols`
+/// so non-HTTP TLS protocols (Postgres, MQTT, Redis, DoT, custom TCP TLS) negotiate without HTTP ALPN.
+#[cfg(feature = "pangolin")]
+pub fn build_raw_tcp_tls_acceptor(
+    resolver: Arc<dyn ResolvesServerCert>,
+    auth: &TcpRouteTlsAuth,
+    default_opts: &TlsServerOptions,
+) -> TlsAcceptor {
+    ensure_crypto_provider();
+    let builder = build_server_config_builder(default_opts)
+        .unwrap_or_else(|_| rustls::ServerConfig::builder());
+    let mut cfg = match auth {
+        TcpRouteTlsAuth::NoClientAuth => builder.with_no_client_auth().with_cert_resolver(resolver),
+        TcpRouteTlsAuth::FailClosed => builder
+            .with_client_cert_verifier(Arc::new(RejectAllClientCertVerifier))
+            .with_cert_resolver(resolver),
+        TcpRouteTlsAuth::ClientAuth {
+            ca_entries,
+            require,
+        } => {
+            let (verifier, ph) = build_ca_entries_verifier(ca_entries, *require, "tcp-route");
+            if !*require && ph == REJECT_ALL_MTLS_POLICY_HASH {
+                builder.with_no_client_auth().with_cert_resolver(resolver)
+            } else {
+                builder
+                    .with_client_cert_verifier(verifier)
+                    .with_cert_resolver(resolver)
+            }
+        }
+        TcpRouteTlsAuth::InheritDefault => {
+            if let Some((ca_entries, require)) = &default_opts.default_client_auth {
+                let (verifier, ph) = build_ca_entries_verifier(ca_entries, *require, "tcp-default");
+                if !*require && ph == REJECT_ALL_MTLS_POLICY_HASH {
+                    builder.with_no_client_auth().with_cert_resolver(resolver)
+                } else {
+                    builder
+                        .with_client_cert_verifier(verifier)
+                        .with_cert_resolver(resolver)
+                }
+            } else {
+                builder.with_no_client_auth().with_cert_resolver(resolver)
+            }
+        }
+    };
+    cfg.alpn_protocols = Vec::new();
+    TlsAcceptor::from(Arc::new(cfg))
 }
 
 #[cfg(test)]

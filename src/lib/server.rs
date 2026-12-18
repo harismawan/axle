@@ -395,8 +395,12 @@ struct ConnTimeouts {
 
 #[derive(Clone, Copy)]
 enum ListenerMode {
-    Public { serve_ops: bool },
+    Public {
+        serve_ops: bool,
+    },
     Admin,
+    #[cfg(feature = "pangolin")]
+    TraefikApi,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -497,6 +501,13 @@ async fn serve_connection_bounded<I>(
                     Ok(r) => r,
                     Err(never) => match never {},
                 },
+                #[cfg(feature = "pangolin")]
+                ListenerMode::TraefikApi => {
+                    match crate::proxy::l7::handle_traefik_api_request(&st, req).await {
+                        Ok(r) => r,
+                        Err(never) => match never {},
+                    }
+                }
             };
             let (parts, body) = resp.into_parts();
             let body_guard = if body.is_end_stream() {
@@ -1824,7 +1835,8 @@ pub async fn serve_with_listener_and_tls_holder(
     .await
 }
 
-/// Serve only operational endpoints (`/__health`, `/__metrics`) on a dedicated admin listener.
+/// Serve only operational endpoints (`/__health`, `/__metrics`, `/ping`, plus optional `/api/*`)
+/// on a dedicated admin listener.
 pub async fn serve_admin_with_listener(
     listener: TcpListener,
     state_holder: Arc<ArcSwap<GatewayState>>,
@@ -1850,18 +1862,161 @@ pub async fn serve_admin_with_listener(
     .await
 }
 
-/// RAII guard decrementing `axle_active_connections` when a public TCP connection closes.
-struct ActiveConnMetricGuard(Arc<crate::metrics::Metrics>);
+/// Serve the dedicated Traefik v3 read-only REST API (`/api/*`, `/ping`, and `/metrics` when
+/// `--traefik-metrics` is enabled) on a dedicated listener (`--traefik-api-listen`).
+#[cfg(feature = "pangolin")]
+pub async fn serve_traefik_api_with_listener(
+    listener: TcpListener,
+    state_holder: Arc<ArcSwap<GatewayState>>,
+    shutdown: impl Future<Output = ()>,
+) -> std::io::Result<()> {
+    let no_tls = Arc::new(ArcSwap::from_pointee(None));
+    let sem = Arc::new(Semaphore::new(
+        state_holder
+            .load()
+            .config
+            .server
+            .max_connections
+            .min(Semaphore::MAX_PERMITS),
+    ));
+    serve_listener_inner(
+        listener,
+        state_holder,
+        no_tls,
+        ListenerMode::TraefikApi,
+        sem,
+        shutdown,
+    )
+    .await
+}
+
+/// RAII guard decrementing `axle_active_connections` (and optional `traefik_open_connections`)
+/// when a public TCP connection closes.
+struct ActiveConnMetricGuard {
+    metrics: Arc<crate::metrics::Metrics>,
+    #[cfg(feature = "pangolin")]
+    traefik_is_tls: Option<bool>,
+}
 
 impl Drop for ActiveConnMetricGuard {
     #[inline]
     fn drop(&mut self) {
-        self.0.dec_active_connection();
+        self.metrics.dec_active_connection();
+        #[cfg(feature = "pangolin")]
+        if let Some(is_tls) = self.traefik_is_tls {
+            self.metrics.dec_traefik_open_connection(is_tls, "tcp");
+        }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn serve_stream_with_optional_tls<S>(
+    stream: S,
+    holder: Arc<ArcSwap<GatewayState>>,
+    peer_addr: SocketAddr,
+    local_addr: SocketAddr,
+    acceptor: Arc<Option<TlsAcceptor>>,
+    tls_handshake_timeout: Duration,
+    allow_l7_proxy_trust: bool,
+    mode: ListenerMode,
+    conn_timeouts: ConnTimeouts,
+    #[cfg_attr(not(feature = "pangolin"), allow(unused_mut))] mut conn_shutdown: watch::Receiver<
+        bool,
+    >,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    #[cfg(not(feature = "pangolin"))]
+    let _ = local_addr;
+
+    #[cfg(feature = "pangolin")]
+    if acceptor.is_some() && matches!(mode, ListenerMode::Public { .. }) {
+        let passthrough_routes = {
+            let st = holder.load();
+            if st.https_tcp_passthrough.is_empty() {
+                None
+            } else {
+                Some(Arc::clone(&st.https_tcp_passthrough))
+            }
+        };
+        if let Some(routes) = passthrough_routes {
+            let mut stream = stream;
+            let peek_timeout =
+                tls_handshake_timeout.min(crate::proxy::l4::sni::DEFAULT_SNI_PEEK_TIMEOUT);
+            let peek_started = Instant::now();
+            let peek_res = tokio::select! {
+                _ = conn_shutdown.changed() => return,
+                res = crate::proxy::l4::sni::peek_client_hello_sni(&mut stream, peek_timeout) => res,
+            };
+            let (sni, peeked) = match peek_res {
+                Ok(pair) => pair,
+                Err(err) => {
+                    debug!(peer = %peer_addr, error = %err, "HTTPS listener SNI peek failed");
+                    return;
+                }
+            };
+            // Gate HTTPS (`websecure`) TLS passthrough strictly on a valid extracted TLS ClientHello
+            // SNI so non-TLS plaintext, 0-byte EOF, malformed records, and timed-out connections
+            // never match passthrough rules (including `!HostSNI(...)`) and fall through to TLS termination.
+            if let Some(sni_host) = sni.as_deref() {
+                if let Some(route) = routes
+                    .iter()
+                    .find(|r| r.rule.matches(Some(sni_host), peer_addr.ip()))
+                {
+                    let access_log = holder.load().pangolin_access_log.clone();
+                    crate::proxy::l4::tcp::serve_matched_passthrough_stream(
+                        stream,
+                        peeked,
+                        peer_addr,
+                        local_addr,
+                        route,
+                        Some(sni_host),
+                        access_log.as_deref(),
+                        conn_shutdown,
+                    )
+                    .await;
+                    return;
+                }
+            }
+            let remaining_tls_timeout = tls_handshake_timeout
+                .saturating_sub(peek_started.elapsed())
+                .max(Duration::from_millis(100));
+            let prefixed = crate::proxy_protocol::PrefixedStream::new(
+                bytes::BytesMut::from(peeked.as_slice()),
+                stream,
+            );
+            serve_stream_with_tls_inner(
+                prefixed,
+                holder,
+                peer_addr,
+                acceptor,
+                remaining_tls_timeout,
+                allow_l7_proxy_trust,
+                mode,
+                conn_timeouts,
+                conn_shutdown,
+            )
+            .await;
+            return;
+        }
+    }
+
+    serve_stream_with_tls_inner(
+        stream,
+        holder,
+        peer_addr,
+        acceptor,
+        tls_handshake_timeout,
+        allow_l7_proxy_trust,
+        mode,
+        conn_timeouts,
+        conn_shutdown,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_stream_with_tls_inner<S>(
     stream: S,
     holder: Arc<ArcSwap<GatewayState>>,
     peer_addr: SocketAddr,
@@ -1876,13 +2031,22 @@ async fn serve_stream_with_optional_tls<S>(
 {
     if let Some(tls) = acceptor.as_ref() {
         #[cfg(feature = "pangolin")]
-        let per_host_tls = holder.load().per_host_tls.as_ref().and_then(|sw| {
-            sw.load()
+        let (per_host_tls, acme_challenges) = {
+            let st = holder.load();
+            let ph = st.per_host_tls.as_ref().and_then(|sw| {
+                sw.load()
+                    .as_ref()
+                    .as_ref()
+                    .filter(|ph| ph.has_mtls_hosts())
+                    .cloned()
+            });
+            let acme = st
+                .acme_challenges
                 .as_ref()
-                .as_ref()
-                .filter(|ph| ph.has_mtls_hosts())
-                .cloned()
-        });
+                .filter(|s| s.has_tls_alpn_challenges())
+                .cloned();
+            (ph, acme)
+        };
 
         #[cfg(feature = "pangolin")]
         let mut handshake_mtls_policy: u64 = crate::tls::DEFAULT_MTLS_POLICY_HASH;
@@ -1891,31 +2055,62 @@ async fn serve_stream_with_optional_tls<S>(
 
         let tls_stream = {
             #[cfg(feature = "pangolin")]
-            if let Some(ph) = per_host_tls {
+            if per_host_tls.is_some() || acme_challenges.is_some() {
+                let fallback_cfg = Arc::clone(tls.config());
                 let accept_fut = async move {
                     let start = tokio_rustls::LazyConfigAcceptor::new(
                         rustls::server::Acceptor::default(),
                         stream,
                     )
                     .await?;
-                    let (cfg, policy_hash) =
-                        ph.resolve_server_config_with_policy(start.client_hello().server_name());
-                    let tls_s = start.into_stream(cfg).await?;
-                    Ok::<_, std::io::Error>((tls_s, policy_hash))
+                    let (offers_acme_alpn, sni_owned) = {
+                        let ch = start.client_hello();
+                        let offers = ch.alpn().is_some_and(|mut it| {
+                            it.any(|proto| proto == crate::tls::ACME_TLS_ALPN)
+                        });
+                        (offers, ch.server_name().map(str::to_string))
+                    };
+
+                    if offers_acme_alpn {
+                        if let (Some(store), Some(sni)) = (&acme_challenges, sni_owned.as_deref()) {
+                            if let Some(alpn_cert) = store.get_tls_alpn(sni) {
+                                let acme_cfg =
+                                    crate::tls::build_acme_tls_alpn_server_config(alpn_cert)?;
+                                let mut acme_stream = start.into_stream(acme_cfg).await?;
+                                let _ = tokio::io::AsyncWriteExt::shutdown(&mut acme_stream).await;
+                                // RFC 8737: close cleanly after TLS-ALPN-01 handshake; never serve HTTP.
+                                return Ok::<_, std::io::Error>(None);
+                            }
+                        }
+                    }
+
+                    let (cfg, policy_hash) = if let Some(ph) = per_host_tls {
+                        ph.resolve_server_config_with_policy(sni_owned.as_deref())
+                    } else {
+                        (fallback_cfg, crate::tls::DEFAULT_MTLS_POLICY_HASH)
+                    };
+                    let mut tls_s = start.into_stream(cfg).await?;
+                    // Defense in depth: never route HTTP traffic if acme-tls/1 was ever negotiated.
+                    if tls_s.get_ref().1.alpn_protocol() == Some(crate::tls::ACME_TLS_ALPN) {
+                        let _ = tokio::io::AsyncWriteExt::shutdown(&mut tls_s).await;
+                        return Ok(None);
+                    }
+                    Ok(Some((tls_s, policy_hash)))
                 };
                 tokio::select! {
                     _ = conn_shutdown.changed() => return,
                     res = tokio::time::timeout(tls_handshake_timeout, accept_fut) => match res {
-                        Ok(Ok((s, policy_hash))) => {
+                        Ok(Ok(Some((s, policy_hash)))) => {
                             handshake_mtls_policy = policy_hash;
                             s
                         }
+                        Ok(Ok(None)) => return,
                         Ok(Err(err)) => {
-                            debug!(peer = %peer_addr, error = %err, "per-host TLS handshake failed");
+                            debug!(peer = %peer_addr, error = %err, "per-host/ACME TLS handshake failed");
                             return;
                         }
                         Err(_) => {
-                            debug!(peer = %peer_addr, "per-host TLS handshake timed out");
+                            debug!(peer = %peer_addr, "per-host/ACME TLS handshake timed out");
                             return;
                         }
                     }
@@ -2017,6 +2212,9 @@ async fn serve_listener_inner(
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let listener_local_addr = listener
+        .local_addr()
+        .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
     let initial = state_holder.load();
     let tcp_nodelay = initial.config.server.tcp_nodelay;
     let shutdown_timeout = initial.config.server.shutdown_timeout;
@@ -2097,6 +2295,7 @@ async fn serve_listener_inner(
                 if tcp_nodelay {
                     let _ = stream.set_nodelay(true);
                 }
+                let conn_local_addr = stream.local_addr().unwrap_or(listener_local_addr);
 
                 let holder = Arc::clone(&state_holder);
                 let conn_shutdown = shutdown_rx.clone();
@@ -2104,7 +2303,19 @@ async fn serve_listener_inner(
                 let conn_metric_guard = if matches!(mode, ListenerMode::Public { .. }) {
                     let m = Arc::clone(&holder.load().metrics);
                     m.inc_active_connection();
-                    Some(ActiveConnMetricGuard(m))
+                    #[cfg(feature = "pangolin")]
+                    let traefik_is_tls = if m.has_traefik_metrics() {
+                        let is_tls = acceptor.is_some();
+                        m.inc_traefik_open_connection(is_tls, "tcp");
+                        Some(is_tls)
+                    } else {
+                        None
+                    };
+                    Some(ActiveConnMetricGuard {
+                        metrics: m,
+                        #[cfg(feature = "pangolin")]
+                        traefik_is_tls,
+                    })
                 } else {
                     None
                 };
@@ -2155,6 +2366,7 @@ async fn serve_listener_inner(
                             prefixed,
                             holder,
                             effective_peer,
+                            conn_local_addr,
                             acceptor,
                             tls_handshake_timeout,
                             allow_l7_proxy_trust,
@@ -2168,6 +2380,7 @@ async fn serve_listener_inner(
                             stream,
                             holder,
                             peer_addr,
+                            conn_local_addr,
                             acceptor,
                             tls_handshake_timeout,
                             true,

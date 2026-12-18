@@ -14,6 +14,8 @@ pub mod pangolin;
 pub mod proxy;
 #[path = "lib/proxy_protocol.rs"]
 pub mod proxy_protocol;
+#[path = "pangolin/regex.rs"]
+pub mod regex_engine;
 #[path = "lib/router.rs"]
 pub mod router;
 #[path = "lib/server.rs"]
@@ -24,3 +26,5 @@ pub(crate) mod sharded_map;
 pub mod telemetry;
 #[path = "lib/tls.rs"]
 pub mod tls;
+#[path = "lib/util.rs"]
+pub(crate) mod util;

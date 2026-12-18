@@ -1,0 +1,444 @@
+//! Native Traefik `forwardAuth` HTTP middleware.
+
+use super::{is_hop_by_hop_or_framing, parse_safe_header_name};
+use crate::config::{BackendTlsConfig, ServerConfig};
+use crate::pangolin::traefik_types::TraefikForwardAuth;
+use crate::proxy::l7::aggregate::read_limited_body;
+use crate::proxy::l7::client::{
+    build_custom_upstream_client_with_mode, parse_connection_headers, UpstreamBody, UpstreamClient,
+    UpstreamProtocolMode,
+};
+use crate::proxy::l7::{full_body, ProxyBody};
+use crate::regex_engine::SimpleRegex;
+use bytes::Bytes;
+use http::header::{HeaderMap, HeaderName, HeaderValue, CONNECTION, CONTENT_LENGTH, SET_COOKIE};
+use http::{Method, Request, Response, StatusCode, Uri};
+use std::net::IpAddr;
+use std::time::Duration;
+use tracing::warn;
+
+const MAX_FORWARD_AUTH_RESPONSE_BYTES: usize = 1024 * 1024; // 1 MiB
+const DEFAULT_FORWARD_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone)]
+pub struct CompiledForwardAuth {
+    address: Uri,
+    trust_forward_header: bool,
+    auth_response_headers: Vec<HeaderName>,
+    auth_response_headers_regex: Option<SimpleRegex>,
+    auth_request_headers: Option<Vec<HeaderName>>,
+    add_auth_cookies_to_response: Vec<String>,
+    forward_body: bool,
+    max_body_size: Option<usize>,
+    custom_client: Option<UpstreamClient>,
+    timeout: Duration,
+}
+
+impl std::fmt::Debug for CompiledForwardAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompiledForwardAuth")
+            .field(
+                "address",
+                &crate::config::redact_url_userinfo(&self.address.to_string()),
+            )
+            .field("trust_forward_header", &self.trust_forward_header)
+            .field("forward_body", &self.forward_body)
+            .field("max_body_size", &self.max_body_size)
+            .finish()
+    }
+}
+
+#[derive(Default)]
+pub struct ForwardAuthMutation {
+    pub remove_request_headers: Vec<HeaderName>,
+    pub set_request_headers: Vec<(HeaderName, HeaderValue)>,
+    pub append_response_headers: Vec<(HeaderName, HeaderValue)>,
+}
+
+pub enum ForwardAuthOutcome {
+    Allow(ForwardAuthMutation),
+    Respond(Response<ProxyBody>),
+}
+
+impl CompiledForwardAuth {
+    pub fn compile(cfg: &TraefikForwardAuth, server_cfg: &ServerConfig) -> Result<Self, String> {
+        let addr_raw = cfg.address.trim();
+        if addr_raw.is_empty() {
+            return Err("forwardAuth.address must not be empty".to_string());
+        }
+        let uri: Uri = addr_raw
+            .parse()
+            .map_err(|e| format!("invalid forwardAuth.address '{addr_raw}': {e}"))?;
+        let is_https = match uri.scheme_str() {
+            Some(s) if s.eq_ignore_ascii_case("http") => false,
+            Some(s) if s.eq_ignore_ascii_case("https") => true,
+            _ => {
+                return Err(format!(
+                    "forwardAuth.address must use http:// or https:// scheme: '{addr_raw}'"
+                ));
+            }
+        };
+        if uri.authority().is_none() {
+            return Err(format!("forwardAuth.address missing host: '{addr_raw}'"));
+        }
+
+        let mut auth_response_headers = Vec::new();
+        for raw in &cfg.auth_response_headers {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            auth_response_headers.push(parse_safe_header_name(
+                trimmed,
+                "forwardAuth.authResponseHeaders",
+            )?);
+        }
+        if let Some(hf) = cfg
+            .header_field
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let hn = parse_safe_header_name(hf, "forwardAuth.headerField")?;
+            if !auth_response_headers.contains(&hn) {
+                auth_response_headers.push(hn);
+            }
+        }
+
+        let auth_response_headers_regex = match cfg
+            .auth_response_headers_regex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(pat) => {
+                // Validate raw pattern first so syntax errors report cleanly and unbalanced
+                // parentheses cannot escape the `(?i:...)` wrapper, then compile case-insensitively
+                // because `http::HeaderName` stores canonical lowercase ASCII names.
+                SimpleRegex::new(pat)
+                    .map_err(|e| format!("invalid forwardAuth.authResponseHeadersRegex: {e}"))?;
+                let ci_pat = format!("(?i:{pat})");
+                Some(
+                    SimpleRegex::new(&ci_pat).map_err(|e| {
+                        format!("invalid forwardAuth.authResponseHeadersRegex: {e}")
+                    })?,
+                )
+            }
+            None => None,
+        };
+
+        let auth_request_headers = if cfg.auth_request_headers.is_empty() {
+            None
+        } else {
+            let mut list = Vec::with_capacity(cfg.auth_request_headers.len());
+            for raw in &cfg.auth_request_headers {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let hn = HeaderName::from_bytes(trimmed.as_bytes()).map_err(|e| {
+                    format!("invalid forwardAuth.authRequestHeaders '{trimmed}': {e}")
+                })?;
+                if !is_hop_by_hop_or_framing(hn.as_str()) {
+                    list.push(hn);
+                }
+            }
+            Some(list)
+        };
+
+        let add_auth_cookies_to_response: Vec<String> = cfg
+            .add_auth_cookies_to_response
+            .iter()
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty())
+            .collect();
+
+        let max_body_size = match cfg.max_body_size {
+            Some(n) if n >= 0 => Some(n as usize),
+            _ => None,
+        };
+
+        let custom_client = if is_https
+            && cfg
+                .tls
+                .as_ref()
+                .and_then(|t| t.insecure_skip_verify)
+                .unwrap_or(false)
+        {
+            let tls_cfg = BackendTlsConfig {
+                insecure_skip_verify: true,
+                ..Default::default()
+            };
+            let c = build_custom_upstream_client_with_mode(
+                server_cfg,
+                &tls_cfg,
+                UpstreamProtocolMode::Auto,
+            )
+            .map_err(|e| format!("failed to build forwardAuth TLS client: {e}"))?;
+            Some(c)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            address: uri,
+            trust_forward_header: cfg.trust_forward_header.unwrap_or(false),
+            auth_response_headers,
+            auth_response_headers_regex,
+            auth_request_headers,
+            add_auth_cookies_to_response,
+            forward_body: cfg.forward_body.unwrap_or(false),
+            max_body_size,
+            custom_client,
+            timeout: DEFAULT_FORWARD_AUTH_TIMEOUT,
+        })
+    }
+
+    #[inline]
+    pub fn forward_body(&self) -> bool {
+        self.forward_body
+    }
+
+    #[inline]
+    pub fn max_body_size(&self) -> Option<usize> {
+        self.max_body_size
+    }
+
+    /// Collect all incoming headers that must be stripped before forwarding upstream
+    /// (anti-spoofing for `authResponseHeaders` and `authResponseHeadersRegex`).
+    fn collect_spoofable_headers(&self, incoming: &HeaderMap) -> Vec<HeaderName> {
+        let mut out = self.auth_response_headers.clone();
+        if let Some(re) = &self.auth_response_headers_regex {
+            for name in incoming.keys() {
+                if !is_hop_by_hop_or_framing(name.as_str())
+                    && re.is_match(name.as_str())
+                    && !out.contains(name)
+                {
+                    out.push(name.clone());
+                }
+            }
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute(
+        &self,
+        parts: &http::request::Parts,
+        effective_headers: &HeaderMap,
+        forwarded_body: Option<Bytes>,
+        client_ip: IpAddr,
+        host_str: &str,
+        effective_scheme: &str,
+        default_client: &UpstreamClient,
+        endpoint_deadline: tokio::time::Instant,
+    ) -> ForwardAuthOutcome {
+        let method = if self.forward_body {
+            parts.method.clone()
+        } else {
+            Method::GET
+        };
+        let req_body = match forwarded_body {
+            Some(b) if self.forward_body && !b.is_empty() => UpstreamBody::full(b),
+            _ => UpstreamBody::empty(),
+        };
+
+        let mut auth_req = Request::new(req_body);
+        *auth_req.method_mut() = method;
+        *auth_req.uri_mut() = self.address.clone();
+
+        let conn_nominated = parse_connection_headers(effective_headers);
+        let dst = auth_req.headers_mut();
+
+        match &self.auth_request_headers {
+            Some(allowed) => {
+                for hn in allowed {
+                    for val in effective_headers.get_all(hn) {
+                        let _ = dst.try_append(hn.clone(), val.clone());
+                    }
+                }
+            }
+            None => {
+                for (name, val) in effective_headers.iter() {
+                    if is_hop_by_hop_or_framing(name.as_str())
+                        || conn_nominated.iter().any(|c| c == name)
+                    {
+                        continue;
+                    }
+                    let _ = dst.try_append(name.clone(), val.clone());
+                }
+            }
+        }
+
+        // X-Forwarded-* headers with anti-spoofing unless trustForwardHeader=true
+        const XF_METHOD: HeaderName = HeaderName::from_static("x-forwarded-method");
+        const XF_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
+        const XF_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
+        const XF_URI: HeaderName = HeaderName::from_static("x-forwarded-uri");
+        const XF_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
+
+        let set_xf = |dst: &mut HeaderMap, hn: HeaderName, val: &str, trust: bool| {
+            if trust && effective_headers.contains_key(&hn) {
+                if !dst.contains_key(&hn) {
+                    for v in effective_headers.get_all(&hn) {
+                        let _ = dst.try_append(hn.clone(), v.clone());
+                    }
+                }
+                return;
+            }
+            dst.remove(&hn);
+            if let Ok(hv) = HeaderValue::from_str(val) {
+                let _ = dst.try_insert(hn, hv);
+            }
+        };
+
+        set_xf(
+            dst,
+            XF_METHOD,
+            parts.method.as_str(),
+            self.trust_forward_header,
+        );
+        set_xf(dst, XF_PROTO, effective_scheme, self.trust_forward_header);
+        if !host_str.is_empty() {
+            set_xf(dst, XF_HOST, host_str, self.trust_forward_header);
+        } else if !self.trust_forward_header {
+            dst.remove(&XF_HOST);
+        }
+        let pq = parts
+            .uri
+            .path_and_query()
+            .map(|pq| pq.as_str())
+            .unwrap_or(parts.uri.path());
+        set_xf(dst, XF_URI, pq, self.trust_forward_header);
+
+        let ip_str = client_ip.to_canonical().to_string();
+        if self.trust_forward_header && effective_headers.contains_key(&XF_FOR) {
+            // Preserve incoming X-Forwarded-For and ensure it's present on auth request
+            if !dst.contains_key(&XF_FOR) {
+                for v in effective_headers.get_all(&XF_FOR) {
+                    let _ = dst.try_append(XF_FOR, v.clone());
+                }
+            }
+        } else {
+            dst.remove(&XF_FOR);
+            if let Ok(hv) = HeaderValue::from_str(&ip_str) {
+                let _ = dst.try_insert(XF_FOR, hv);
+            }
+        }
+
+        let client = self.custom_client.as_ref().unwrap_or(default_client);
+        let auth_deadline =
+            crate::proxy::l7::upstream::deadline_after(tokio::time::Instant::now(), self.timeout)
+                .min(endpoint_deadline);
+
+        let resp = match tokio::time::timeout_at(auth_deadline, client.request(auth_req)).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                warn!(error = %e, "forwardAuth subrequest failed; failing closed");
+                return ForwardAuthOutcome::Respond(crate::proxy::l7::error_json(
+                    StatusCode::BAD_GATEWAY,
+                    "forwardAuth upstream error",
+                ));
+            }
+            Err(_) => {
+                warn!("forwardAuth subrequest timed out; failing closed");
+                return ForwardAuthOutcome::Respond(crate::proxy::l7::error_json(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "forwardAuth timeout exceeded",
+                ));
+            }
+        };
+
+        let status = resp.status();
+        let (resp_parts, resp_body) = resp.into_parts();
+
+        if status.is_success() {
+            // Drain/drop auth response body safely (bounded) or just drop.
+            drop(resp_body);
+
+            let mut mutation = ForwardAuthMutation {
+                remove_request_headers: self.collect_spoofable_headers(effective_headers),
+                set_request_headers: Vec::new(),
+                append_response_headers: Vec::new(),
+            };
+
+            let resp_conn_nominated = parse_connection_headers(&resp_parts.headers);
+            for (name, val) in resp_parts.headers.iter() {
+                if is_hop_by_hop_or_framing(name.as_str())
+                    || resp_conn_nominated.iter().any(|c| c == name)
+                {
+                    continue;
+                }
+                let allowed_exact = self.auth_response_headers.contains(name);
+                let allowed_regex = self
+                    .auth_response_headers_regex
+                    .as_ref()
+                    .is_some_and(|re| re.is_match(name.as_str()));
+                if allowed_exact || allowed_regex {
+                    mutation
+                        .set_request_headers
+                        .push((name.clone(), val.clone()));
+                }
+            }
+
+            if !self.add_auth_cookies_to_response.is_empty() {
+                for sc in resp_parts.headers.get_all(SET_COOKIE) {
+                    if let Ok(raw) = sc.to_str() {
+                        if let Some((cookie_name, _)) = raw.split_once('=') {
+                            let cname = cookie_name.trim();
+                            if self
+                                .add_auth_cookies_to_response
+                                .iter()
+                                .any(|want| want == cname)
+                            {
+                                mutation
+                                    .append_response_headers
+                                    .push((SET_COOKIE, sc.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+
+            return ForwardAuthOutcome::Allow(mutation);
+        }
+
+        // Non-2xx: return auth server's status, safe headers, and body directly to client.
+        let body_bytes = match tokio::time::timeout_at(
+            auth_deadline,
+            read_limited_body(resp_body, MAX_FORWARD_AUTH_RESPONSE_BYTES),
+        )
+        .await
+        {
+            Ok(Ok(b)) => b,
+            Ok(Err(_)) => {
+                return ForwardAuthOutcome::Respond(crate::proxy::l7::error_json(
+                    StatusCode::BAD_GATEWAY,
+                    "forwardAuth response body too large or unreadable",
+                ));
+            }
+            Err(_) => {
+                return ForwardAuthOutcome::Respond(crate::proxy::l7::error_json(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "forwardAuth response body timed out",
+                ));
+            }
+        };
+
+        let resp_conn_nominated = parse_connection_headers(&resp_parts.headers);
+        let mut out_resp = Response::new(full_body(body_bytes));
+        *out_resp.status_mut() = status;
+        let out_hdrs = out_resp.headers_mut();
+        for (name, val) in resp_parts.headers.iter() {
+            if is_hop_by_hop_or_framing(name.as_str())
+                || *name == CONNECTION
+                || *name == CONTENT_LENGTH
+                || resp_conn_nominated.iter().any(|c| c == name)
+            {
+                continue;
+            }
+            let _ = out_hdrs.try_append(name.clone(), val.clone());
+        }
+        ForwardAuthOutcome::Respond(out_resp)
+    }
+}
