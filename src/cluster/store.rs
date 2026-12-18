@@ -634,51 +634,86 @@ impl RedisStore {
         &self,
         requests: &[GcraRequest],
     ) -> Result<Vec<GcraReply>, Unavailable> {
+        self.gcra_batch_inner(requests, None)
+            .await
+            .map(|(replies, _)| replies)
+    }
+
+    /// Execute multiple Lua GCRA evaluations in a single Redis pipeline round-trip, adding
+    /// elapsed time since `age_base` right before each `EVALSHA` dispatch (after connection
+    /// establishment and after any `NOSCRIPT` reload). Returns `(replies, send_time)` so
+    /// callers can apply shared debts relative to the actual dispatch time without cold-connect
+    /// or script-load latency shifting idle Redis TATs forward.
+    pub(crate) async fn gcra_batch_anchored(
+        &self,
+        requests: &[GcraRequest],
+        age_base: Instant,
+    ) -> Result<(Vec<GcraReply>, Instant), Unavailable> {
+        self.gcra_batch_inner(requests, Some(age_base)).await
+    }
+
+    async fn gcra_batch_inner(
+        &self,
+        requests: &[GcraRequest],
+        age_base: Option<Instant>,
+    ) -> Result<(Vec<GcraReply>, Instant), Unavailable> {
         if requests.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Instant::now()));
         }
         let script = self.gcra_script.clone();
         let hash = script.get_hash().to_string();
-        let mut pipe = redis::pipe();
-        for req in requests {
-            let interval_us = u64::try_from(req.interval.as_micros()).unwrap_or(u64::MAX);
-            let tolerance_us = u64::try_from(req.tolerance.as_micros()).unwrap_or(u64::MAX);
-            let force_arg = if req.force { "1" } else { "0" };
-            let age_us = duration_to_us_ceil(req.earliest_age);
-            pipe.cmd("EVALSHA")
-                .arg(&hash)
-                .arg(1)
-                .arg(&req.key)
-                .arg(interval_us)
-                .arg(tolerance_us)
-                .arg(req.count)
-                .arg(force_arg)
-                .arg(age_us);
-        }
+        let build_pipe = |send_time: Instant| {
+            let extra_age = age_base
+                .map(|base| send_time.saturating_duration_since(base))
+                .unwrap_or(Duration::ZERO);
+            let mut pipe = redis::pipe();
+            for req in requests {
+                let interval_us = u64::try_from(req.interval.as_micros()).unwrap_or(u64::MAX);
+                let tolerance_us = u64::try_from(req.tolerance.as_micros()).unwrap_or(u64::MAX);
+                let force_arg = if req.force { "1" } else { "0" };
+                let age_us = duration_to_us_ceil(req.earliest_age.saturating_add(extra_age));
+                pipe.cmd("EVALSHA")
+                    .arg(&hash)
+                    .arg(1)
+                    .arg(&req.key)
+                    .arg(interval_us)
+                    .arg(tolerance_us)
+                    .arg(req.count)
+                    .arg(force_arg)
+                    .arg(age_us);
+            }
+            pipe
+        };
 
-        let raw: Vec<(i64, i64)> = self
+        let (raw, send_time): (Vec<(i64, i64)>, Instant) = self
             .run_op("gcra", |mut conn| async move {
+                let send_time = Instant::now();
+                let pipe = build_pipe(send_time);
                 match pipe.query_async(&mut conn).await {
-                    Ok(vals) => Ok(vals),
+                    Ok(vals) => Ok((vals, send_time)),
                     Err(err)
                         if err.kind()
                             == redis::ErrorKind::Server(redis::ServerErrorKind::NoScript) =>
                     {
                         script.load_async(&mut conn).await?;
-                        pipe.query_async(&mut conn).await
+                        let retry_send_time = Instant::now();
+                        let retry_pipe = build_pipe(retry_send_time);
+                        let vals = retry_pipe.query_async(&mut conn).await?;
+                        Ok((vals, retry_send_time))
                     }
                     Err(err) => Err(err),
                 }
             })
             .await?;
 
-        Ok(raw
+        let replies = raw
             .into_iter()
             .map(|(allowed, debt_us)| GcraReply {
                 allowed: allowed != 0,
                 debt: Duration::from_micros(debt_us.max(0) as u64),
             })
-            .collect())
+            .collect();
+        Ok((replies, send_time))
     }
 
     /// Fetch raw bytes for `key`, returning `Ok(None)` if the key does not exist.
@@ -1171,5 +1206,117 @@ mod tests {
         drop(reused);
         drop(guards);
         assert_eq!(store.in_flight_writes.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn gcra_batch_anchored_adds_elapsed_time_since_age_base_and_across_noscript() {
+        let Ok(url) = std::env::var("AXLE_TEST_REDIS_URL") else {
+            return;
+        };
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let store = RedisStore::new(
+            &ClusterRedisConfig {
+                url: url.clone(),
+                key_prefix: format!("axleunit:{unique}:"),
+                timeout: Duration::from_secs(1),
+                pool_size: 2,
+                ..Default::default()
+            },
+            Arc::new(Metrics::new()),
+        )
+        .expect("redis store");
+
+        // Flush Redis script cache to exercise the NOSCRIPT reload + refreshed send_time path.
+        let raw_client = redis::Client::open(url.as_str()).expect("raw redis client");
+        let mut conn = raw_client
+            .get_multiplexed_async_connection()
+            .await
+            .expect("raw redis conn");
+        let _: () = redis::cmd("SCRIPT")
+            .arg("FLUSH")
+            .query_async(&mut conn)
+            .await
+            .expect("SCRIPT FLUSH");
+
+        // Prepare age_base 60ms before dispatch with earliest_age = 20ms (~80ms total age).
+        let interval = Duration::from_millis(200);
+        let age_base = Instant::now();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let before_call = Instant::now();
+        let reqs = vec![GcraRequest {
+            key: store.key("rl", "anchored-noscript", ""),
+            interval,
+            tolerance: interval,
+            count: 1,
+            force: true,
+            earliest_age: Duration::from_millis(20),
+        }];
+
+        let (replies, send_time) = store
+            .gcra_batch_anchored(&reqs, age_base)
+            .await
+            .expect("gcra_batch_anchored across NOSCRIPT");
+        assert_eq!(replies.len(), 1);
+        assert!(replies[0].allowed);
+        assert!(
+            send_time >= before_call,
+            "send_time must reflect dispatch after elapsed delay"
+        );
+        let elapsed = send_time.saturating_duration_since(age_base);
+        assert!(
+            elapsed >= Duration::from_millis(55),
+            "expected >= 55ms elapsed before dispatch, got {elapsed:?}"
+        );
+        // Expected debt ~200ms - 80ms = ~120ms (well below the ~180ms unadjusted debt).
+        assert!(
+            replies[0].debt <= Duration::from_millis(145),
+            "expected anchored debt <= 145ms (~120ms), got {:?}",
+            replies[0].debt
+        );
+        if elapsed < Duration::from_millis(150) {
+            assert!(
+                replies[0].debt > Duration::ZERO,
+                "expected non-zero anchored debt for elapsed={elapsed:?}"
+            );
+        }
+
+        // Warm path (no NOSCRIPT): repeat with a fresh idle key and 60ms elapsed delay.
+        let age_base2 = Instant::now();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let before_call2 = Instant::now();
+        let reqs2 = vec![GcraRequest {
+            key: store.key("rl", "anchored-warm", ""),
+            interval,
+            tolerance: interval,
+            count: 1,
+            force: true,
+            earliest_age: Duration::from_millis(20),
+        }];
+        let (replies2, send_time2) = store
+            .gcra_batch_anchored(&reqs2, age_base2)
+            .await
+            .expect("gcra_batch_anchored warm");
+        assert_eq!(replies2.len(), 1);
+        assert!(replies2[0].allowed);
+        assert!(send_time2 >= before_call2);
+        let elapsed2 = send_time2.saturating_duration_since(age_base2);
+        assert!(
+            elapsed2 >= Duration::from_millis(55),
+            "expected >= 55ms elapsed before warm dispatch, got {elapsed2:?}"
+        );
+        assert!(
+            replies2[0].debt <= Duration::from_millis(145),
+            "expected warm anchored debt <= 145ms (~120ms), got {:?}",
+            replies2[0].debt
+        );
+        if elapsed2 < Duration::from_millis(150) {
+            assert!(
+                replies2[0].debt > Duration::ZERO,
+                "expected non-zero warm anchored debt for elapsed={elapsed2:?}"
+            );
+        }
     }
 }
