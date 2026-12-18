@@ -706,7 +706,7 @@ fn rotate_log_file(path: &Path, max_backups: usize) -> io::Result<()> {
 
 /// Zero-dependency RFC 3339 UTC timestamp with nanosecond precision
 /// (`YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ`) using Howard Hinnant's civil-from-days algorithm.
-fn format_rfc3339_utc_nanos(ts: SystemTime) -> String {
+pub(crate) fn format_rfc3339_utc_nanos(ts: SystemTime) -> String {
     let dur = ts.duration_since(UNIX_EPOCH).unwrap_or_default();
     let secs = dur.as_secs();
     let nanos = dur.subsec_nanos();

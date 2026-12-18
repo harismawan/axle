@@ -107,6 +107,7 @@ pub struct TranslatedPangolin {
     pub https_tcp_passthrough: Vec<TcpRoute>,
     pub compiled_crowdsecs: CrowdSecStateCache,
     pub compiled_geoblocks: GeoBlockStateCache,
+    pub api_snapshot: crate::pangolin::traefik_api::TraefikApiSnapshot,
 }
 
 /// Synthesize Pangolin's standard dashboard routes (`dynamic_config.yml` equivalent) when the
@@ -876,6 +877,7 @@ pub fn translate_pangolin_configs_with_caches(
     let default_tls_options = extract_default_tls_options(file_cfg, http_cfg);
     let file_tls_certs =
         extract_file_tls_certs_and_store_orders(file_cfg, http_cfg, &mut cert_orders);
+    let mut router_errors: HashMap<String, Vec<String>> = HashMap::new();
 
     for (scope, cfg) in [
         (ProviderScope::File, file_cfg),
@@ -890,7 +892,12 @@ pub fn translate_pangolin_configs_with_caches(
 
         for router_name in router_names {
             let router = &http.routers[router_name];
+            let api_router_key = format!("{}@{}", router_name, scope.tag());
             if router.rule.trim().is_empty() {
+                router_errors
+                    .entry(api_router_key)
+                    .or_default()
+                    .push("empty router rule".to_string());
                 continue;
             }
             let rule = match TraefikRule::parse(&router.rule) {
@@ -903,6 +910,10 @@ pub fn translate_pangolin_configs_with_caches(
                         error = %e,
                         "skipping Traefik router with unparseable rule"
                     );
+                    router_errors
+                        .entry(api_router_key)
+                        .or_default()
+                        .push(format!("invalid rule: {e}"));
                     continue;
                 }
             };
@@ -1931,9 +1942,25 @@ pub fn translate_pangolin_configs_with_caches(
                 let clean_service = strip_provider_suffix(&router.service);
                 let is_noop_service =
                     router.service.eq_ignore_ascii_case("noop@internal") || clean_service == "noop";
+                let qualified_service = if is_noop_service {
+                    "noop@internal".to_string()
+                } else if let Some((_, svc_scope)) = reg.resolve_service(&router.service, scope) {
+                    format!("{}@{}", clean_service, svc_scope.tag())
+                } else if router.service.contains('@') {
+                    router.service.clone()
+                } else if router.service.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}@{}", router.service, scope.tag())
+                };
 
                 let service_plan =
                     if badger_failed || crowdsec_failed || geoblock_failed || injected_mw_failed {
+                        let errs = router_errors.entry(api_router_key.clone()).or_default();
+                        let msg = "middleware configuration error (fail-closed)".to_string();
+                        if !errs.contains(&msg) {
+                            errs.push(msg);
+                        }
                         redirect_cfg = None;
                         cors = None;
                         ServicePlan::status(500)
@@ -1956,6 +1983,12 @@ pub fn translate_pangolin_configs_with_caches(
                                     service = %router.service,
                                     "router references unknown HTTP service; returning 503"
                                 );
+                                let errs = router_errors.entry(api_router_key.clone()).or_default();
+                                let msg =
+                                    format!("the service \"{}\" does not exist", router.service);
+                                if !errs.contains(&msg) {
+                                    errs.push(msg);
+                                }
                                 ServicePlan::status(503)
                             }
                         }
@@ -2047,6 +2080,9 @@ pub fn translate_pangolin_configs_with_caches(
 
                 let extra = CompiledPangolinEndpoint {
                     router_name: qualified_name.clone(),
+                    service_name: qualified_service.clone(),
+                    router_label: Arc::from(api_router_key.as_str()),
+                    service_label: Arc::from(qualified_service.as_str()),
                     crowdsecs,
                     geoblocks,
                     badgers,
@@ -2115,6 +2151,13 @@ pub fn translate_pangolin_configs_with_caches(
 
     let compiled_crowdsecs = reg.export_crowdsec_cache();
     let compiled_geoblocks = reg.export_geoblock_cache();
+    let api_snapshot = crate::pangolin::traefik_api::TraefikApiSnapshot::build(
+        file_cfg,
+        http_cfg,
+        opts,
+        &l4_state,
+        &router_errors,
+    );
 
     TranslatedPangolin {
         gateway_config,
@@ -2129,6 +2172,7 @@ pub fn translate_pangolin_configs_with_caches(
         https_tcp_passthrough,
         compiled_crowdsecs,
         compiled_geoblocks,
+        api_snapshot,
     }
 }
 

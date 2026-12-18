@@ -293,6 +293,10 @@ async fn test_pangolin_badger_sso_acme_http01_and_dynamic_hot_reload() {
         websecure_middlewares: Vec::new(),
         allow_encoded_slash: false,
         access_log_file: None,
+        ping_on_web: false,
+        traefik_api: false,
+        traefik_api_listen: None,
+        traefik_metrics: false,
         insecure_skip_verify: true,
         trust_ips: vec![],
         disable_default_cf_ips: false,
@@ -604,6 +608,10 @@ async fn test_pangolin_raw_tcp_with_proxy_protocol_v2_and_udp_proxy() {
         websecure_middlewares: Vec::new(),
         allow_encoded_slash: false,
         access_log_file: None,
+        ping_on_web: false,
+        traefik_api: false,
+        traefik_api_listen: None,
+        traefik_metrics: false,
         insecure_skip_verify: true,
         trust_ips: vec![],
         disable_default_cf_ips: false,
@@ -765,6 +773,10 @@ async fn test_pangolin_per_host_mtls_and_pass_tls_client_cert() {
         websecure_middlewares: Vec::new(),
         allow_encoded_slash: false,
         access_log_file: None,
+        ping_on_web: false,
+        traefik_api: false,
+        traefik_api_listen: None,
+        traefik_metrics: false,
         insecure_skip_verify: true,
         trust_ips: vec![],
         disable_default_cf_ips: false,
@@ -942,6 +954,10 @@ async fn test_pangolin_sticky_cookie_and_dashboard_routing() {
         websecure_middlewares: Vec::new(),
         allow_encoded_slash: false,
         access_log_file: None,
+        ping_on_web: false,
+        traefik_api: false,
+        traefik_api_listen: None,
+        traefik_metrics: false,
         insecure_skip_verify: true,
         trust_ips: vec![],
         disable_default_cf_ips: false,
@@ -1156,6 +1172,10 @@ http:
         websecure_middlewares: Vec::new(),
         allow_encoded_slash: false,
         access_log_file: None,
+        ping_on_web: false,
+        traefik_api: false,
+        traefik_api_listen: None,
+        traefik_metrics: false,
         insecure_skip_verify: true,
         trust_ips: vec![],
         disable_default_cf_ips: false,
@@ -1362,6 +1382,10 @@ async fn test_pangolin_mtls_sni_fronting_421_spoof_strip_and_fail_closed_isolati
         websecure_middlewares: Vec::new(),
         allow_encoded_slash: false,
         access_log_file: None,
+        ping_on_web: false,
+        traefik_api: false,
+        traefik_api_listen: None,
+        traefik_metrics: false,
         insecure_skip_verify: true,
         trust_ips: vec![],
         disable_default_cf_ips: false,
@@ -1592,6 +1616,10 @@ async fn test_pangolin_weighted_sticky_cookie_and_ordered_path_ops() {
         websecure_middlewares: Vec::new(),
         allow_encoded_slash: false,
         access_log_file: None,
+        ping_on_web: false,
+        traefik_api: false,
+        traefik_api_listen: None,
+        traefik_metrics: false,
         insecure_skip_verify: true,
         trust_ips: vec![],
         disable_default_cf_ips: false,
@@ -1812,6 +1840,10 @@ async fn test_pangolin_security_regressions_utf8_cert_traversal_fail_closed_and_
         websecure_middlewares: Vec::new(),
         allow_encoded_slash: false,
         access_log_file: None,
+        ping_on_web: false,
+        traefik_api: false,
+        traefik_api_listen: None,
+        traefik_metrics: false,
         insecure_skip_verify: true,
         trust_ips: vec![],
         disable_default_cf_ips: false,
@@ -1968,6 +2000,10 @@ async fn test_pangolin_security_regressions_utf8_cert_traversal_fail_closed_and_
         websecure_middlewares: Vec::new(),
         allow_encoded_slash: false,
         access_log_file: None,
+        ping_on_web: false,
+        traefik_api: false,
+        traefik_api_listen: None,
+        traefik_metrics: false,
         insecure_skip_verify: true,
         trust_ips: vec![],
         disable_default_cf_ips: false,
@@ -2299,6 +2335,10 @@ http:
         websecure_middlewares: vec!["crowdsec@file".into()],
         allow_encoded_slash: true,
         access_log_file: Some(access_log_path.clone()),
+        ping_on_web: false,
+        traefik_api: false,
+        traefik_api_listen: None,
+        traefik_metrics: false,
         insecure_skip_verify: true,
         trust_ips: vec![],
         disable_default_cf_ips: false,
@@ -11420,5 +11460,1048 @@ http:
     let _ = stop_tx.send(());
     let _ = gw_srv.await;
     up_srv.abort();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+
+#[tokio::test]
+async fn test_pangolin_ping_endpoint_admin_api_web_opt_in_and_draining() {
+    let (app_addr, _stop_app) = spawn_echo_backend("ping-upstream").await;
+
+    let cfg_json = serde_json::json!({
+        "http": {
+            "routers": {
+                "app-router": {
+                    "entryPoints": ["web"],
+                    "service": "app-svc",
+                    "rule": "Host(`ping.example.com`)"
+                }
+            },
+            "services": {
+                "app-svc": {
+                    "loadBalancer": {
+                        "servers": [{ "url": format!("http://{app_addr}") }]
+                    }
+                }
+            }
+        }
+    });
+    let (pangolin_addr, _stop_pangolin) = spawn_http_mock(move |_req| {
+        let body = serde_json::to_vec(&cfg_json).unwrap();
+        async move {
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(body)))
+                .unwrap()
+        }
+    })
+    .await;
+
+    // 1. Default (`ping_on_web: false`): /ping is served on admin + traefik-api listeners,
+    //    NOT intercepted on the public plain-HTTP web listener (passes through to upstream).
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let ctrl_cfg = PangolinControllerConfig {
+        endpoint: format!("http://{pangolin_addr}/api/v1/traefik-config"),
+        poll_interval: Duration::from_millis(50),
+        config_token: None,
+        api_base_url: format!("http://{pangolin_addr}/api/v1"),
+        dynamic_config_path: None,
+        dashboard_domain: None,
+        dashboard_next_url: "http://127.0.0.1:3002".into(),
+        dashboard_api_url: "http://127.0.0.1:3000".into(),
+        http_entrypoint: "web".into(),
+        https_entrypoint: "websecure".into(),
+        web_middlewares: Vec::new(),
+        websecure_middlewares: Vec::new(),
+        allow_encoded_slash: false,
+        access_log_file: None,
+        ping_on_web: false,
+        traefik_api: true,
+        traefik_api_listen: None,
+        traefik_metrics: false,
+        insecure_skip_verify: true,
+        trust_ips: vec![],
+        disable_default_cf_ips: false,
+        allow_raw_resources: false,
+        l4_bind_ip: "127.0.0.1".parse().unwrap(),
+        server: ServerConfig {
+            admin_listen: Some("127.0.0.1:0".into()),
+            ..Default::default()
+        },
+        tls_enabled: false,
+        acme: AcmeManagerConfig {
+            enabled: false,
+            tls_enabled: false,
+            email: String::new(),
+            directory_url: String::new(),
+            storage_dir: std::env::temp_dir()
+                .join(format!("axle-ping-test-{}", std::process::id())),
+            dns_provider: None,
+            static_cert_path: None,
+            static_key_path: None,
+            import_traefik_acme: None,
+        },
+    };
+    let handles = spawn_pangolin_reconciler(ctrl_cfg, stop_rx).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), handles.reconciled.notified())
+        .await
+        .expect("initial reconciliation");
+
+    let web_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let web_addr = web_listener.local_addr().unwrap();
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+    let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = api_listener.local_addr().unwrap();
+
+    let (srv_stop_tx, srv_stop_rx) = watch::channel(false);
+    let mut r1 = srv_stop_rx.clone();
+    let h1 = Arc::clone(&handles.state_holder);
+    let web_task = tokio::spawn(async move {
+        let _ = serve_with_listener(web_listener, h1, None, async move {
+            let _ = r1.changed().await;
+        })
+        .await;
+    });
+    let mut r2 = srv_stop_rx.clone();
+    let h2 = Arc::clone(&handles.state_holder);
+    let admin_task = tokio::spawn(async move {
+        let _ = axle::server::serve_admin_with_listener(admin_listener, h2, async move {
+            let _ = r2.changed().await;
+        })
+        .await;
+    });
+    let mut r3 = srv_stop_rx;
+    let h3 = Arc::clone(&handles.state_holder);
+    let api_task = tokio::spawn(async move {
+        let _ = axle::server::serve_traefik_api_with_listener(api_listener, h3, async move {
+            let _ = r3.changed().await;
+        })
+        .await;
+    });
+
+    let client = reqwest::Client::new();
+
+    // Admin GET & HEAD /ping -> 200 OK "OK"
+    let adm_get = client
+        .get(format!("http://{admin_addr}/ping"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(adm_get.status(), 200);
+    assert_eq!(
+        adm_get.headers().get("content-type").unwrap(),
+        "text/plain; charset=utf-8"
+    );
+    assert_eq!(adm_get.text().await.unwrap(), "OK");
+
+    let adm_head = client
+        .head(format!("http://{admin_addr}/ping"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(adm_head.status(), 200);
+    assert_eq!(adm_head.headers().get("content-length").unwrap(), "2");
+    assert!(adm_head.bytes().await.unwrap().is_empty());
+
+    // Dedicated Traefik API listener GET & HEAD /ping -> 200 OK "OK"
+    let api_get = client
+        .get(format!("http://{api_addr}/ping"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(api_get.status(), 200);
+    assert_eq!(api_get.text().await.unwrap(), "OK");
+
+    // Public web listener with `ping_on_web: false` MUST NOT intercept /ping; forwards to upstream!
+    let web_pass = client
+        .get(format!("http://{web_addr}/ping"))
+        .header("Host", "ping.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(web_pass.status(), 200);
+    let pass_json: serde_json::Value = web_pass.json().await.unwrap();
+    assert_eq!(pass_json["tag"], "ping-upstream");
+    assert_eq!(pass_json["path"], "/ping");
+
+    // 2. Flip draining -> admin and Traefik API `/ping` MUST return 503 Service Unavailable
+    handles.state_holder.load().metrics.set_draining();
+    let adm_drain = client
+        .get(format!("http://{admin_addr}/ping"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(adm_drain.status(), 503);
+    let api_drain = client
+        .get(format!("http://{api_addr}/ping"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(api_drain.status(), 503);
+
+    let _ = srv_stop_tx.send(true);
+    let _ = stop_tx.send(true);
+    let _ = tokio::join!(web_task, admin_task, api_task);
+
+    // 3. Opt-in `ping_on_web: true`: plain-HTTP web listener intercepts GET/HEAD /ping BEFORE routing!
+    let (stop_tx2, stop_rx2) = watch::channel(false);
+    let ctrl_cfg2 = PangolinControllerConfig {
+        endpoint: format!("http://{pangolin_addr}/api/v1/traefik-config"),
+        poll_interval: Duration::from_millis(50),
+        config_token: None,
+        api_base_url: format!("http://{pangolin_addr}/api/v1"),
+        dynamic_config_path: None,
+        dashboard_domain: None,
+        dashboard_next_url: "http://127.0.0.1:3002".into(),
+        dashboard_api_url: "http://127.0.0.1:3000".into(),
+        http_entrypoint: "web".into(),
+        https_entrypoint: "websecure".into(),
+        web_middlewares: Vec::new(),
+        websecure_middlewares: Vec::new(),
+        allow_encoded_slash: false,
+        access_log_file: None,
+        ping_on_web: true,
+        traefik_api: false,
+        traefik_api_listen: None,
+        traefik_metrics: false,
+        insecure_skip_verify: true,
+        trust_ips: vec![],
+        disable_default_cf_ips: false,
+        allow_raw_resources: false,
+        l4_bind_ip: "127.0.0.1".parse().unwrap(),
+        server: ServerConfig::default(),
+        tls_enabled: false,
+        acme: AcmeManagerConfig {
+            enabled: false,
+            tls_enabled: false,
+            email: String::new(),
+            directory_url: String::new(),
+            storage_dir: std::env::temp_dir()
+                .join(format!("axle-ping-web-test-{}", std::process::id())),
+            dns_provider: None,
+            static_cert_path: None,
+            static_key_path: None,
+            import_traefik_acme: None,
+        },
+    };
+    let handles2 = spawn_pangolin_reconciler(ctrl_cfg2, stop_rx2).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), handles2.reconciled.notified())
+        .await
+        .expect("reconciliation 2");
+
+    let web_l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let web_addr2 = web_l2.local_addr().unwrap();
+    let (srv_stop2_tx, mut srv_stop2_rx) = watch::channel(false);
+    let h_web2 = Arc::clone(&handles2.state_holder);
+    let web_task2 = tokio::spawn(async move {
+        let _ = serve_with_listener(web_l2, h_web2, None, async move {
+            let _ = srv_stop2_rx.changed().await;
+        })
+        .await;
+    });
+
+    // Even with Host matching `app-router`, `/ping` is intercepted locally and returns "OK"
+    let web_ping = client
+        .get(format!("http://{web_addr2}/ping"))
+        .header("Host", "ping.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(web_ping.status(), 200);
+    assert_eq!(
+        web_ping.headers().get("content-type").unwrap(),
+        "text/plain; charset=utf-8"
+    );
+    assert_eq!(web_ping.text().await.unwrap(), "OK");
+
+    let web_ping_head = client
+        .head(format!("http://{web_addr2}/ping"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(web_ping_head.status(), 200);
+    assert_eq!(web_ping_head.headers().get("content-length").unwrap(), "2");
+
+    // Draining flips `--ping-on-web` to 503 too
+    handles2.state_holder.load().metrics.set_draining();
+    let web_ping_drain = client
+        .get(format!("http://{web_addr2}/ping"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(web_ping_drain.status(), 503);
+
+    let _ = srv_stop2_tx.send(true);
+    let _ = stop_tx2.send(true);
+    let _ = web_task2.await;
+}
+
+#[tokio::test]
+async fn test_pangolin_traefik_v3_rest_api_endpoints_filtering_pagination_and_secret_redaction() {
+    let (app_addr, _stop_app) = spawn_echo_backend("api-app").await;
+    let tcp_port = find_free_tcp_port();
+    let udp_port = find_free_udp_port();
+
+    // Static @file config with CrowdSec LAPI key + secret headers
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "axle-traefik-api-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let key_file = tmp_dir.join("lapi.key");
+    std::fs::write(&key_file, "file-secret-key-contents").unwrap();
+    let dyn_cfg_path = tmp_dir.join("dynamic_config.yml");
+    std::fs::write(
+        &dyn_cfg_path,
+        format!(
+            r#"
+http:
+  middlewares:
+    crowdsec:
+      plugin:
+        crowdsec:
+          enabled: false
+          crowdsecMode: live
+          crowdsecLapiHost: "http://lapiuser:lapipass@127.0.0.1:8080"
+          crowdsecLapiKey: "super-secret-crowdsec-lapi-key"
+          crowdsecLapiKeyFile: "{}"
+    secret-hdrs:
+      headers:
+        customRequestHeaders:
+          Authorization: "Bearer super-secret-bearer-token"
+          X-Api-Key: "secret-api-key-value"
+          X-Safe: "visible-header"
+  routers:
+    dash-router:
+      rule: "Host(`dash.example.com`)"
+      service: "dash-service"
+      entryPoints:
+        - web
+      middlewares:
+        - crowdsec
+        - secret-hdrs
+  services:
+    dash-service:
+      loadBalancer:
+        servers:
+          - url: "http://admin:dashpass@{app_addr}"
+"#,
+            key_file.display()
+        ),
+    )
+    .unwrap();
+
+    // Polled @http config with HTTP, TCP, and UDP routers/services
+    let polled_cfg = serde_json::json!({
+        "http": {
+            "middlewares": {
+                "add-v1": {
+                    "addPrefix": { "prefix": "/v1" }
+                }
+            },
+            "routers": {
+                "alpha-router": {
+                    "entryPoints": ["web"],
+                    "middlewares": ["add-v1"],
+                    "service": "alpha-svc",
+                    "rule": "Host(`alpha.example.com`)",
+                    "priority": 150
+                },
+                "beta-router": {
+                    "entryPoints": ["web"],
+                    "middlewares": ["add-v1"],
+                    "service": "beta-svc",
+                    "rule": "Host(`beta.example.com`) && PathPrefix(`/api`)",
+                    "priority": 120
+                }
+            },
+            "services": {
+                "alpha-svc": {
+                    "loadBalancer": {
+                        "servers": [{ "url": format!("http://{app_addr}") }]
+                    }
+                },
+                "beta-svc": {
+                    "loadBalancer": {
+                        "servers": [{ "url": format!("http://{app_addr}") }]
+                    }
+                }
+            }
+        },
+        "tcp": {
+            "routers": {
+                "pg-tcp": {
+                    "rule": "HostSNI(`*`)",
+                    "entryPoints": [format!("tcp-{tcp_port}")],
+                    "service": "pg-tcp-svc"
+                }
+            },
+            "services": {
+                "pg-tcp-svc": {
+                    "loadBalancer": {
+                        "servers": [{ "address": app_addr.to_string() }]
+                    }
+                }
+            }
+        },
+        "udp": {
+            "routers": {
+                "wg-udp": {
+                    "entryPoints": [format!("udp-{udp_port}")],
+                    "service": "wg-udp-svc"
+                }
+            },
+            "services": {
+                "wg-udp-svc": {
+                    "loadBalancer": {
+                        "servers": [{ "address": app_addr.to_string() }]
+                    }
+                }
+            }
+        }
+    });
+
+    let (pangolin_addr, _stop_pangolin) = spawn_http_mock(move |_req| {
+        let body = serde_json::to_vec(&polled_cfg).unwrap();
+        async move {
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(body)))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let ctrl_cfg = PangolinControllerConfig {
+        endpoint: format!("http://{pangolin_addr}/api/v1/traefik-config"),
+        poll_interval: Duration::from_millis(50),
+        config_token: None,
+        api_base_url: format!("http://{pangolin_addr}/api/v1"),
+        dynamic_config_path: Some(dyn_cfg_path),
+        dashboard_domain: None,
+        dashboard_next_url: "http://127.0.0.1:3002".into(),
+        dashboard_api_url: "http://127.0.0.1:3000".into(),
+        http_entrypoint: "web".into(),
+        https_entrypoint: "websecure".into(),
+        web_middlewares: Vec::new(),
+        websecure_middlewares: Vec::new(),
+        allow_encoded_slash: false,
+        access_log_file: None,
+        ping_on_web: false,
+        traefik_api: true,
+        traefik_api_listen: None,
+        traefik_metrics: false,
+        insecure_skip_verify: true,
+        trust_ips: vec![],
+        disable_default_cf_ips: false,
+        allow_raw_resources: true,
+        l4_bind_ip: "127.0.0.1".parse().unwrap(),
+        server: ServerConfig {
+            listen: "127.0.0.1:8080".into(),
+            admin_listen: Some("127.0.0.1:0".into()),
+            ..Default::default()
+        },
+        tls_enabled: false,
+        acme: AcmeManagerConfig {
+            enabled: false,
+            tls_enabled: false,
+            email: String::new(),
+            directory_url: String::new(),
+            storage_dir: tmp_dir.join("acme"),
+            dns_provider: None,
+            static_cert_path: None,
+            static_key_path: None,
+            import_traefik_acme: None,
+        },
+    };
+
+    let handles = spawn_pangolin_reconciler(ctrl_cfg, stop_rx).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), handles.reconciled.notified())
+        .await
+        .expect("reconciliation");
+
+    let admin_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_l.local_addr().unwrap();
+    let api_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = api_l.local_addr().unwrap();
+
+    let (srv_stop_tx, srv_stop_rx) = watch::channel(false);
+    let mut r1 = srv_stop_rx.clone();
+    let h1 = Arc::clone(&handles.state_holder);
+    let admin_task = tokio::spawn(async move {
+        let _ = axle::server::serve_admin_with_listener(admin_l, h1, async move {
+            let _ = r1.changed().await;
+        })
+        .await;
+    });
+    let mut r2 = srv_stop_rx;
+    let h2 = Arc::clone(&handles.state_holder);
+    let api_task = tokio::spawn(async move {
+        let _ = axle::server::serve_traefik_api_with_listener(api_l, h2, async move {
+            let _ = r2.changed().await;
+        })
+        .await;
+    });
+
+    let client = reqwest::Client::new();
+
+    // 1. /api/version on BOTH --admin-listen (with --traefik-api) and dedicated --traefik-api-listen
+    for base in [format!("http://{admin_addr}"), format!("http://{api_addr}")] {
+        let resp = client
+            .get(format!("{base}/api/version"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(
+            resp.headers().get("content-type").unwrap(),
+            "application/json"
+        );
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(v["Version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(v["Codename"], "axle");
+        assert!(v["startDate"].as_str().is_some_and(|s| s.ends_with('Z')));
+    }
+
+    // 2. HEAD /api/version -> 200 empty body with Content-Length
+    let head_v = client
+        .head(format!("http://{api_addr}/api/version"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head_v.status(), 200);
+    assert!(head_v.headers().get("content-length").is_some());
+    assert!(head_v.bytes().await.unwrap().is_empty());
+
+    // 3. POST -> 405 Method Not Allowed with Allow: GET, HEAD; unknown item -> 404
+    let post_resp = client
+        .post(format!("http://{api_addr}/api/version"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_resp.status(), 405);
+    assert_eq!(post_resp.headers().get("allow").unwrap(), "GET, HEAD");
+
+    let missing_resp = client
+        .get(format!("http://{api_addr}/api/http/routers/nope%40http"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_resp.status(), 404);
+
+    // 4. /api/overview
+    let ov: serde_json::Value = client
+        .get(format!("http://{api_addr}/api/overview"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ov["http"]["routers"]["total"], 3);
+    assert_eq!(ov["http"]["services"]["total"], 3);
+    assert_eq!(ov["http"]["middlewares"]["total"], 3);
+    assert_eq!(ov["tcp"]["routers"]["total"], 1);
+    assert_eq!(ov["tcp"]["services"]["total"], 1);
+    assert_eq!(ov["udp"]["routers"]["total"], 1);
+    assert_eq!(ov["udp"]["services"]["total"], 1);
+    assert_eq!(ov["features"]["metrics"], "Prometheus");
+    assert_eq!(ov["providers"], serde_json::json!(["File", "HTTP"]));
+
+    // 5. /api/entrypoints & /api/entrypoints/{name}
+    let eps: Vec<serde_json::Value> = client
+        .get(format!("http://{api_addr}/api/entrypoints"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ep_names: Vec<&str> = eps.iter().filter_map(|e| e["name"].as_str()).collect();
+    assert!(ep_names.contains(&"web"), "got {ep_names:?}");
+    assert!(ep_names.contains(&format!("tcp-{tcp_port}").as_str()));
+    assert!(ep_names.contains(&format!("udp-{udp_port}").as_str()));
+
+    let web_ep: serde_json::Value = client
+        .get(format!("http://{api_addr}/api/entrypoints/web"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(web_ep["name"], "web");
+
+    // 6. /api/http/routers filtering + pagination + URL-decoded {name}
+    let http_only: Vec<serde_json::Value> = client
+        .get(format!("http://{api_addr}/api/http/routers?provider=http"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(http_only.len(), 2);
+
+    let search_beta: Vec<serde_json::Value> = client
+        .get(format!("http://{api_addr}/api/http/routers?search=beta"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(search_beta.len(), 1);
+    assert_eq!(search_beta[0]["name"], "beta-router@http");
+
+    let by_mw: Vec<serde_json::Value> = client
+        .get(format!(
+            "http://{api_addr}/api/http/routers?middlewareName=add-v1%40http"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(by_mw.len(), 2);
+
+    let page1_resp = client
+        .get(format!(
+            "http://{api_addr}/api/http/routers?page=1&per_page=2"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page1_resp.headers().get("x-next-page").unwrap(), "2");
+    let page1: Vec<serde_json::Value> = page1_resp.json().await.unwrap();
+    assert_eq!(page1.len(), 2);
+
+    let page2_resp = client
+        .get(format!(
+            "http://{api_addr}/api/http/routers?page=2&per_page=2"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert!(page2_resp.headers().get("x-next-page").is_none());
+    let page2: Vec<serde_json::Value> = page2_resp.json().await.unwrap();
+    assert_eq!(page2.len(), 1);
+
+    let single_router: serde_json::Value = client
+        .get(format!(
+            "http://{api_addr}/api/http/routers/alpha-router%40http"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(single_router["name"], "alpha-router@http");
+    assert_eq!(single_router["service"], "alpha-svc@http");
+    assert_eq!(single_router["priority"], 150);
+
+    // 7. /api/http/services & {name} including `serverStatus`
+    let svc_item: serde_json::Value = client
+        .get(format!(
+            "http://{api_addr}/api/http/services/alpha-svc%40http"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(svc_item["name"], "alpha-svc@http");
+    assert_eq!(svc_item["serverStatus"][format!("http://{app_addr}")], "UP");
+    assert_eq!(svc_item["usedBy"], serde_json::json!(["alpha-router@http"]));
+
+    // 8. /api/http/middlewares & {name} including `usedBy`
+    let add_v1: serde_json::Value = client
+        .get(format!(
+            "http://{api_addr}/api/http/middlewares/add-v1%40http"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        add_v1["usedBy"],
+        serde_json::json!(["alpha-router@http", "beta-router@http"])
+    );
+
+    // 9. TCP & UDP routers/services endpoints
+    let tcp_r: serde_json::Value = client
+        .get(format!("http://{api_addr}/api/tcp/routers/pg-tcp%40http"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tcp_r["service"], "pg-tcp-svc@http");
+    let tcp_s: serde_json::Value = client
+        .get(format!(
+            "http://{api_addr}/api/tcp/services/pg-tcp-svc%40http"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tcp_s["usedBy"], serde_json::json!(["pg-tcp@http"]));
+
+    let udp_r: serde_json::Value = client
+        .get(format!("http://{api_addr}/api/udp/routers/wg-udp%40http"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(udp_r["service"], "wg-udp-svc@http");
+    let udp_s: serde_json::Value = client
+        .get(format!(
+            "http://{api_addr}/api/udp/services/wg-udp-svc%40http"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(udp_s["usedBy"], serde_json::json!(["wg-udp@http"]));
+
+    // 10. SECURITY CRITICAL: Verify ALL secrets are redacted in `/api/rawdata` AND `/api/http/middlewares`
+    let rawdata_text = client
+        .get(format!("http://{api_addr}/api/rawdata"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let mws_text = client
+        .get(format!("http://{api_addr}/api/http/middlewares"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    for secret in [
+        "super-secret-crowdsec-lapi-key",
+        "file-secret-key-contents",
+        "lapipass",
+        "super-secret-bearer-token",
+        "secret-api-key-value",
+        "dashpass",
+    ] {
+        assert!(
+            !rawdata_text.contains(secret),
+            "secret '{secret}' leaked into /api/rawdata!"
+        );
+        assert!(
+            !mws_text.contains(secret),
+            "secret '{secret}' leaked into /api/http/middlewares!"
+        );
+    }
+    assert!(rawdata_text.contains("[REDACTED]"));
+    assert!(mws_text.contains("[REDACTED]"));
+    assert!(mws_text.contains("visible-header"));
+
+    let _ = srv_stop_tx.send(true);
+    let _ = stop_tx.send(true);
+    let _ = tokio::join!(admin_task, api_task);
+    handles.l4_manager.shutdown_all();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn test_pangolin_traefik_prometheus_metrics_certs_and_reload_pruning() {
+    let (app_addr, _stop_app) = spawn_echo_backend("metrics-backend").await;
+
+    // Generate a static self-signed cert via rcgen so AcmeManager has an active cert for
+    // `traefik_tls_certs_not_after{cn, sans}`!
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "axle-traefik-metrics-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let mut cert_params =
+        rcgen::CertificateParams::new(vec!["m1.example.com".into(), "m2.example.com".into()])
+            .unwrap();
+    cert_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "m1.example.com");
+    let key_pair = rcgen::KeyPair::generate().unwrap();
+    let cert = cert_params.self_signed(&key_pair).unwrap();
+    let cert_path = tmp_dir.join("static.crt");
+    let key_path = tmp_dir.join("static.key");
+    std::fs::write(&cert_path, cert.pem()).unwrap();
+    std::fs::write(&key_path, key_pair.serialize_pem()).unwrap();
+
+    let cfg_v1 = serde_json::json!({
+        "http": {
+            "routers": {
+                "r1": {
+                    "entryPoints": ["web"],
+                    "service": "s1",
+                    "rule": "Host(`m1.example.com`)"
+                },
+                "r2": {
+                    "entryPoints": ["web"],
+                    "service": "s2",
+                    "rule": "Host(`m2.example.com`)"
+                }
+            },
+            "services": {
+                "s1": {
+                    "loadBalancer": { "servers": [{ "url": format!("http://{app_addr}") }] }
+                },
+                "s2": {
+                    "loadBalancer": { "servers": [{ "url": format!("http://{app_addr}") }] }
+                }
+            }
+        }
+    });
+    let shared_cfg = Arc::new(RwLock::new(cfg_v1));
+    let mock_cfg = Arc::clone(&shared_cfg);
+    let (pangolin_addr, _stop_pangolin) = spawn_http_mock(move |_req| {
+        let body = serde_json::to_vec(&*mock_cfg.read()).unwrap();
+        async move {
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(body)))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let ctrl_cfg = PangolinControllerConfig {
+        endpoint: format!("http://{pangolin_addr}/api/v1/traefik-config"),
+        poll_interval: Duration::from_millis(50),
+        config_token: None,
+        api_base_url: format!("http://{pangolin_addr}/api/v1"),
+        dynamic_config_path: None,
+        dashboard_domain: None,
+        dashboard_next_url: "http://127.0.0.1:3002".into(),
+        dashboard_api_url: "http://127.0.0.1:3000".into(),
+        http_entrypoint: "web".into(),
+        https_entrypoint: "websecure".into(),
+        web_middlewares: Vec::new(),
+        websecure_middlewares: Vec::new(),
+        allow_encoded_slash: false,
+        access_log_file: None,
+        ping_on_web: false,
+        traefik_api: true,
+        traefik_api_listen: None,
+        traefik_metrics: true,
+        insecure_skip_verify: true,
+        trust_ips: vec![],
+        disable_default_cf_ips: false,
+        allow_raw_resources: false,
+        l4_bind_ip: "127.0.0.1".parse().unwrap(),
+        server: ServerConfig {
+            admin_listen: Some("127.0.0.1:0".into()),
+            ..Default::default()
+        },
+        tls_enabled: true,
+        acme: AcmeManagerConfig {
+            enabled: false,
+            tls_enabled: true,
+            email: String::new(),
+            directory_url: String::new(),
+            storage_dir: tmp_dir.join("acme"),
+            dns_provider: None,
+            static_cert_path: Some(cert_path),
+            static_key_path: Some(key_path),
+            import_traefik_acme: None,
+        },
+    };
+
+    let handles = spawn_pangolin_reconciler(ctrl_cfg, stop_rx).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), handles.reconciled.notified())
+        .await
+        .expect("reconciliation v1");
+
+    let web_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let web_addr = web_l.local_addr().unwrap();
+    let admin_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_l.local_addr().unwrap();
+    let api_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = api_l.local_addr().unwrap();
+
+    let (srv_stop_tx, srv_stop_rx) = watch::channel(false);
+    let mut r1 = srv_stop_rx.clone();
+    let h1 = Arc::clone(&handles.state_holder);
+    let web_task = tokio::spawn(async move {
+        let _ = serve_with_listener(web_l, h1, None, async move {
+            let _ = r1.changed().await;
+        })
+        .await;
+    });
+    let mut r2 = srv_stop_rx.clone();
+    let h2 = Arc::clone(&handles.state_holder);
+    let admin_task = tokio::spawn(async move {
+        let _ = axle::server::serve_admin_with_listener(admin_l, h2, async move {
+            let _ = r2.changed().await;
+        })
+        .await;
+    });
+    let mut r3 = srv_stop_rx;
+    let h3 = Arc::clone(&handles.state_holder);
+    let api_task = tokio::spawn(async move {
+        let _ = axle::server::serve_traefik_api_with_listener(api_l, h3, async move {
+            let _ = r3.changed().await;
+        })
+        .await;
+    });
+
+    let client = reqwest::Client::new();
+
+    // Send traffic through r1@http and r2@http
+    let resp1 = client
+        .get(format!("http://{web_addr}/hello"))
+        .header("Host", "m1.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), 200);
+    let resp2 = client
+        .get(format!("http://{web_addr}/world"))
+        .header("Host", "m2.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), 200);
+
+    // Scrape `/__metrics` on admin, `/metrics` on admin, and `/metrics` on `--traefik-api-listen`
+    for url in [
+        format!("http://{admin_addr}/__metrics"),
+        format!("http://{admin_addr}/metrics"),
+        format!("http://{api_addr}/metrics"),
+    ] {
+        let resp = client.get(&url).send().await.unwrap();
+        assert_eq!(resp.status(), 200, "url={url}");
+        let body = resp.text().await.unwrap();
+        assert!(
+            body.contains("axle_http_requests_total "),
+            "missing axle_* on {url}"
+        );
+        assert!(
+            body.contains(
+                "traefik_entrypoint_requests_total{code=\"200\",entrypoint=\"web\",method=\"GET\",protocol=\"http\"} 2\n"
+            ),
+            "missing entrypoint counter on {url}:\n{body}"
+        );
+        assert!(
+            body.contains(
+                "traefik_router_requests_total{code=\"200\",method=\"GET\",protocol=\"http\",router=\"r1@http\",service=\"s1@http\"} 1\n"
+            ),
+            "missing r1 router counter on {url}:\n{body}"
+        );
+        assert!(
+            body.contains(
+                "traefik_router_requests_total{code=\"200\",method=\"GET\",protocol=\"http\",router=\"r2@http\",service=\"s2@http\"} 1\n"
+            ),
+            "missing r2 router counter on {url}:\n{body}"
+        );
+        assert!(
+            body.contains(
+                "traefik_service_requests_total{code=\"200\",method=\"GET\",protocol=\"http\",service=\"s1@http\"} 1\n"
+            ),
+            "missing s1 service counter on {url}:\n{body}"
+        );
+        assert!(
+            body.contains(
+                "traefik_router_request_duration_seconds_bucket{code=\"200\",method=\"GET\",protocol=\"http\",router=\"r1@http\",service=\"s1@http\",le=\"+Inf\"} 1\n"
+            ),
+            "missing duration bucket on {url}:\n{body}"
+        );
+        assert!(
+            body.contains("traefik_open_connections{entrypoint=\"web\",protocol=\"tcp\"} "),
+            "missing open connections gauge on {url}:\n{body}"
+        );
+        assert!(
+            body.contains("traefik_config_reloads_total 1\n"),
+            "missing config reloads total on {url}:\n{body}"
+        );
+        assert!(
+            body.contains("traefik_config_last_reload_success "),
+            "missing last reload success on {url}:\n{body}"
+        );
+        assert!(
+            body.contains(
+                "traefik_tls_certs_not_after{cn=\"m1.example.com\",sans=\"m1.example.com,m2.example.com\"} "
+            ),
+            "missing TLS cert expiry gauge on {url}:\n{body}"
+        );
+    }
+
+    // Hot-reload removing r2/s2 -> reload counter increments to 2 AND r2/s2 metrics are pruned!
+    *shared_cfg.write() = serde_json::json!({
+        "http": {
+            "routers": {
+                "r1": {
+                    "entryPoints": ["web"],
+                    "service": "s1",
+                    "rule": "Host(`m1.example.com`)"
+                }
+            },
+            "services": {
+                "s1": {
+                    "loadBalancer": { "servers": [{ "url": format!("http://{app_addr}") }] }
+                }
+            }
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), handles.reconciled.notified())
+        .await
+        .expect("reconciliation v2");
+
+    let after_metrics = client
+        .get(format!("http://{admin_addr}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        after_metrics.contains("traefik_config_reloads_total 2\n"),
+        "expected reload count 2, got:\n{after_metrics}"
+    );
+    assert!(after_metrics.contains("router=\"r1@http\""));
+    assert!(
+        !after_metrics.contains("router=\"r2@http\""),
+        "removed router r2@http must be pruned on reload:\n{after_metrics}"
+    );
+    assert!(
+        !after_metrics.contains("service=\"s2@http\""),
+        "removed service s2@http must be pruned on reload:\n{after_metrics}"
+    );
+
+    let _ = srv_stop_tx.send(true);
+    let _ = stop_tx.send(true);
+    let _ = tokio::join!(web_task, admin_task, api_task);
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
