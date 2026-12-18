@@ -148,7 +148,7 @@ The comparison is `main` vs the cluster mode branch with cluster off, over 5 rou
 
 ## Reproducing
 
-Requirements: `oha`, `python3`, and `taskset` (for the pinned harness). For cluster modes you also need a reachable Redis, for example:
+`scripts/perf_test.sh` runs a pure-Rust harness (`examples/perf_test.rs`) with no external tool dependencies. `scripts/cpu_per_request.sh` and `scripts/bench_compare.sh` require `oha`, `python3`, and `taskset` (plus `docker` and `openssl` for `bench_compare.sh`). For cluster modes you also need a reachable Redis, for example:
 
 ```bash
 podman run -d --rm --name axle-redis -p 6379:6379 docker.io/library/redis:7-alpine

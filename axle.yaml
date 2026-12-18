@@ -3,15 +3,15 @@ name: axle-gateway
 
 server:
   listen: "0.0.0.0:8080"
-  # Optional dedicated listener for /__health and /__metrics (recommended in production):
+  # Optional dedicated listener for /__health, /__ready, and /__metrics (recommended in production):
   # admin_listen: "127.0.0.1:9090"
   timeout: "3s"
   max_body_bytes: 4194304 # 4 MiB
   pool_max_idle_per_host: 128
   pool_idle_timeout: "90s"
   tcp_nodelay: true
-  metrics_enabled: true # GET /__metrics (Prometheus format, global + per-endpoint)
-  health_enabled: true  # GET /__health
+  metrics_enabled: true # GET /__metrics (Prometheus format, global + per-endpoint + per-backend)
+  health_enabled: true  # GET /__health & GET /__ready
   shutdown_timeout: "10s"
   access_log: false
   request_id_header: "X-Request-Id"
@@ -25,10 +25,12 @@ server:
     min_bytes: 1024
     gzip: true
     brotli: true
-  # Optional TLS termination (HTTPS + HTTP/2 ALPN)
+  # Optional TLS termination (HTTPS + HTTP/2 ALPN + optional HTTP/3 QUIC)
   # tls:
   #   cert_path: "/etc/axle/tls.crt"
   #   key_path: "/etc/axle/tls.key"
+  #   http3: true
+  #   min_version: "VersionTLS13"
 
 logging:
   level: "info"
@@ -68,11 +70,11 @@ cors:
   expose_headers: ["X-Axle-Cache", "X-Request-Id"]
   max_age: "12h"
 
-# Global stateless token-bucket rate limiter
+# Global lock-free GCRA rate limiter
 rate_limit:
   per_second: 5000
   burst: 10000
-  strategy: "ip" # "global" | "ip"
+  strategy: "ip" # "global" | "ip" | "header" | "api_key" | "jwt_claim"
 
 endpoints:
   # 1. BFF fan-out & response aggregation (parallel backend calls + nested mapping + fallback + retries)
@@ -160,3 +162,19 @@ endpoints:
       - hosts:
           - "${UPSTREAM_HOST:-https://jsonplaceholder.typicode.com}"
         url_pattern: "/{rest}"
+
+  # 5. Optional built-in static / SPA file server (uncomment to serve a frontend bundle)
+  # - path: "/"
+  #   path_type: "prefix"
+  #   method: "GET"
+  #   static_files:
+  #     root: "/var/www/dist"
+  #     spa_fallback: "index.html"
+  #     precompressed: true
+
+# Optional standalone Layer 4 TCP/UDP proxy listeners:
+# l4:
+#   tcp:
+#     - listen: "0.0.0.0:5432"
+#       backends: ["127.0.0.1:15432"]
+#       sticky_ip: true

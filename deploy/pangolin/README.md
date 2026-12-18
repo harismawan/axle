@@ -2,19 +2,30 @@
 
 `axle pangolin` is a zero-dependency, pure-Rust drop-in replacement for Traefik in [Pangolin](https://github.com/fosrl/pangolin) DMZ deployments.
 
-## What It Replaces (100% Parity)
+## What It Replaces
 
 | Traefik Component in Pangolin | Axle Native Equivalent |
 | --- | --- |
 | `providers.http` (`/api/v1/traefik-config` + Bearer token) | Built-in poller with SHA-256 diff & atomic `ArcSwap` hot-swap |
-| `providers.file` (`dynamic_config.yml`) | `--dynamic-config=/etc/traefik/dynamic_config.yml` (or `--dashboard-domain=...` auto-synthesis) |
-| `fosrl/badger` plugin (`v1.8.0`) | Native Rust Badger middleware (`exchange-session`, `verify-session`, `Set-Cookie` forwarding, `302`/`307`/`308` redirects, `401` Basic + HTML challenge, `Remote-*` identity headers, session cookie/query stripping, Cloudflare real-IP + anti-spoofing) |
-| Traefik v3 Rules (`Host`, `HostRegexp`, `Path`, `PathPrefix`, `PathRegexp`, `ClientIP`, `!`, `&&`, `||`, `priority`) | Zero-dependency Traefik v3 rule parser + ReDoS-bounded regex engine |
-| Middlewares (`redirectScheme`, `headers`, `stripPrefix`, `addPrefix`, `replacePathRegex`, `passTLSClientCert`, `rateLimit`, `chain`) | Native middleware pipeline + `noop@internal` support |
-| `certificatesResolvers` (Let's Encrypt HTTP-01 & DNS-01) | Pure-Rust RFC 8555 ACME v2 client (HTTP-01 on port 80, built-in Cloudflare DNS-01 + `--acme-dns-hook` for wildcards, automatic renewal, **automatic migration import from existing Traefik `acme.json`**) |
-| Per-resource mTLS (`tls.options` inline CA PEMs + `passTLSClientCert`) | Per-SNI `LazyConfigAcceptor` client cert verification + `X-Forwarded-Tls-Client-Cert-Info` |
-| Sticky session cookies (`p_sticky`) & upstream TLS SNI (`serversTransport`) | Native sticky cookie LB + per-service `serverName` / `insecureSkipVerify` |
-| Raw TCP & UDP resources (`tcp.routers`, `udp.routers`, `pp-transport-v1/v2`) | Dynamic L4 TCP/UDP listener manager (auto-binds/unbinds ports without restart!) with outbound HAProxy PROXY protocol v1/v2 |
+| `providers.file` (`dynamic_config.yml`) | `--dynamic-config=/etc/traefik/dynamic_config.yml` (or `--dashboard-domain=...` auto-synthesis) with live file watching (including `@file` CA/cert paths) |
+| `fosrl/badger` plugin (`v1.8.0`) | Native Rust Badger middleware (`exchange-session`, `verify-session`, `Set-Cookie` forwarding, `302`/`307`/`308` redirects, `401` Basic + HTML challenge, `Remote-*` identity headers, session cookie/query stripping, Cloudflare vs explicit `trust_ip` real-IP anti-spoofing) |
+| CrowdSec bouncer (`crowdsec-bouncer-traefik-plugin`) | Native CrowdSec middleware (`live` & `stream` LAPI modes, 16-shard cache, Turnstile/hCaptcha/reCAPTCHA challenges, AppSec WAF inspection, custom LAPI/AppSec TLS) + Traefik-compatible JSON Lines `--access-log-file` |
+| GeoBlock plugin | Native zero-copy MaxMind DB v2 (`.mmdb`) GeoBlock middleware |
+| Traefik v3 Rules | Zero-dependency parser & ReDoS-bounded regex engine: `Host`, `HostRegexp`, `Path`, `PathPrefix`, `PathRegexp`, `Headers`, `HeadersRegexp`, `Method`, `Query`, `QueryRegexp`, `ClientIP`, `!`, `&&`, `||`, `priority`, `--allow-encoded-slash` |
+| Traefik v3 HTTP Middlewares | `redirectScheme`, `redirectRegex`, `headers`, `stripPrefix`, `stripPrefixRegex`, `addPrefix`, `replacePath`, `replacePathRegex`, `compress`, `circuitBreaker`, `retry`, `rateLimit`, `ipAllowList`/`ipWhiteList`, `basicAuth` (constant-time + bounded blocking pool), `digestAuth` (RFC 7616 `qop="auth"` + sliding-window replay guard), `forwardAuth`, `buffering`, `inFlightReq`, `errors`, `contentType`, `passTLSClientCert`, `chain`, `noop@internal`, `--web-middlewares`, `--websecure-middlewares` |
+| HTTP Services & Transports | `loadBalancer`, `weighted`, `mirroring`, `failover`, active `healthCheck`, sticky session cookies (`p_sticky`), `h2c`/gRPC, `serversTransport` (`serverName`, `rootCAs`, mTLS `certificates`, `insecureSkipVerify`, `disableHTTP2`, `forwardingTimeouts`), inbound `--proxy-protocol` |
+| HTTP/3 (QUIC) | Native `quinn` + `h3` HTTP/3 listener (`--http3`, `--http3-advertised-port`) with automatic `Alt-Svc` advertisement |
+| `certificatesResolvers` (ACME v2) | Pure-Rust RFC 8555 ACME v2 client: HTTP-01, TLS-ALPN-01 (`--acme-challenge`), per-resolver challenges (`--acme-resolver`), EAB (`--acme-eab-kid`/`--acme-eab-hmac`), 7 native DNS-01 providers (`cloudflare`, `digitalocean`, `porkbun`, `hetzner`, `duckdns`, `desec`, `route53`) + `webhook` + `--acme-dns-hook`, `tls.certificates`/`tls.stores`, automatic migration import from & optional export (`--acme-export-traefik-json`) to Traefik `acme.json` |
+| Per-resource mTLS & TLS Options | Per-SNI `LazyConfigAcceptor` client cert verification (`tls.options` inline/file CAs, min version, curves) + `X-Forwarded-Tls-Client-Cert(-Info)` |
+| Raw TCP & UDP Resources | Dynamic L4 TCP/UDP listener manager (hot-binds/unbinds ports without restart): `HostSNI`/`HostSNIRegexp`/`ClientIP`, TLS passthrough & termination (with per-route `tls.options`), TCP `ipAllowList`/`inFlightConn`, outbound HAProxy PROXY protocol v1/v2 (`pp-transport-v1`/`v2`), `--l4-bind-ip`, custom `--tcp-entrypoint`/`--udp-entrypoint` |
+| Traefik API, Health & Metrics | Read-only Traefik v3 REST API (`--traefik-api`, `--traefik-api-listen`, secret-redacted), `--ping-on-web` (`/ping`), and Traefik-compatible Prometheus metrics (`--traefik-metrics`) |
+
+## Upstream TLS Verification (Secure by Default)
+
+`axle pangolin` verifies upstream HTTPS certificates by default. If your Pangolin stack proxies to internal HTTPS backends using self-signed certificates:
+
+- **Recommended (scoped):** Configure per-service `serversTransport` (`rootCAs` or `insecureSkipVerify: true`) in your Traefik dynamic config.
+- **Global opt-in:** Pass `--insecure-skip-verify` to `axle pangolin` (the legacy `--verify-upstream-tls` flag remains accepted as a no-op for backward compatibility).
 
 ## Quick Migration From Traefik
 
