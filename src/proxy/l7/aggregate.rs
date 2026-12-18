@@ -735,10 +735,12 @@ async fn call_backend_raw(
             },
         );
 
-        metrics.inc_backend_request();
+        if metrics_enabled {
+            metrics.inc_backend_request();
+        }
         let attempt_span =
             upstream::start_upstream_span(tracing_enabled, method, &mut upstream_req, attempt);
-        let call_start = std::time::Instant::now();
+        let call_start = metrics_enabled.then(std::time::Instant::now);
 
         let resp_res = upstream::send_upstream_request(
             client,
@@ -761,9 +763,9 @@ async fn call_backend_raw(
                         },
                     );
                 }
-                backend
-                    .metrics
-                    .record(call_start.elapsed().as_micros() as u64);
+                if let Some(cs) = call_start {
+                    backend.metrics.record(cs.elapsed().as_micros() as u64);
+                }
                 metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
                 backend.record_passive_outcome(host_slot.as_deref(), true);
                 last_err = Some(BackendCallError { status, message });
@@ -801,9 +803,9 @@ async fn call_backend_raw(
                     },
                 );
             }
-            backend
-                .metrics
-                .record(call_start.elapsed().as_micros() as u64);
+            if let Some(cs) = call_start {
+                backend.metrics.record(cs.elapsed().as_micros() as u64);
+            }
             if status.is_server_error() {
                 metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
                 backend.record_passive_outcome(host_slot.as_deref(), true);
@@ -850,9 +852,9 @@ async fn call_backend_raw(
             if let Some(span) = &attempt_span {
                 span.record("outcome", "server_error");
             }
-            backend
-                .metrics
-                .record(call_start.elapsed().as_micros() as u64);
+            if let Some(cs) = call_start {
+                backend.metrics.record(cs.elapsed().as_micros() as u64);
+            }
             upstream::record_backend_status_outcome(
                 backend,
                 metrics,
@@ -870,9 +872,9 @@ async fn call_backend_raw(
             if let Some(span) = &attempt_span {
                 span.record("outcome", "client_error");
             }
-            backend
-                .metrics
-                .record(call_start.elapsed().as_micros() as u64);
+            if let Some(cs) = call_start {
+                backend.metrics.record(cs.elapsed().as_micros() as u64);
+            }
             upstream::record_backend_status_outcome(
                 backend,
                 metrics,
@@ -922,9 +924,9 @@ async fn call_backend_raw(
                 if let Some(span) = &attempt_span {
                     span.record("outcome", "ok");
                 }
-                backend
-                    .metrics
-                    .record(call_start.elapsed().as_micros() as u64);
+                if let Some(cs) = call_start {
+                    backend.metrics.record(cs.elapsed().as_micros() as u64);
+                }
                 b
             }
             Err(err) => {
@@ -938,9 +940,9 @@ async fn call_backend_raw(
                         },
                     );
                 }
-                backend
-                    .metrics
-                    .record(call_start.elapsed().as_micros() as u64);
+                if let Some(cs) = call_start {
+                    backend.metrics.record(cs.elapsed().as_micros() as u64);
+                }
                 metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
                 backend.record_passive_outcome(host_slot.as_deref(), true);
                 last_err = Some(err);

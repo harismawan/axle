@@ -301,8 +301,12 @@ pub fn init_logging_and_tracing(
     tracing_cfg: &TracingConfig,
     default_service_name: &str,
 ) -> Result<TelemetryGuard, ConfigError> {
-    let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&logging.level));
+    let filter = match EnvFilter::try_from_default_env() {
+        Ok(f) => f,
+        Err(_) => EnvFilter::try_new(&logging.level).map_err(|e| {
+            ConfigError::Compile(format!("invalid logging.level '{}': {e}", logging.level))
+        })?,
+    };
 
     if !tracing_cfg.enabled {
         match logging.format {
@@ -330,6 +334,9 @@ pub fn init_logging_and_tracing(
 
     let provider = build_tracer_provider(tracing_cfg, default_service_name)?;
     let tracer = provider.tracer("axle");
+    // Construct guard BEFORE `try_init()` so its `Drop` shuts down the batch exporter thread
+    // cleanly if installing the global subscriber fails.
+    let guard = TelemetryGuard::enabled(provider);
     // Apply per-layer filtering: `EnvFilter` controls log output only, while OpenTelemetry
     // always receives Axle `INFO` spans (even when `logging.level: warn`/`error`) and never
     // exports noisy internal hyper/h2/tonic debug spans when `logging.level: debug`.
@@ -368,7 +375,7 @@ pub fn init_logging_and_tracing(
         }
     }
 
-    Ok(TelemetryGuard::enabled(provider))
+    Ok(guard)
 }
 
 /// Extract W3C `traceparent`/`tracestate` from incoming request headers when `trust_incoming`

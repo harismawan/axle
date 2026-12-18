@@ -562,7 +562,13 @@ async fn forward_udp_packet(
         let pump_sessions = Arc::clone(sessions);
         let mut pump_shutdown = shutdown.clone();
         let task = tokio::spawn(async move {
-            let mut rbuf = vec![0u8; UDP_MAX_PACKET_SIZE];
+            // Borrow a worker thread-local 64 KiB scratch buffer during synchronous
+            // `try_recv` + `try_send_to` so idle/flood UDP sessions hold 0 bytes of packet buffer
+            // instead of 64 KiB each; copy only on the rare `WouldBlock` `.await` path.
+            thread_local! {
+                static UDP_RETURN_SCRATCH: std::cell::RefCell<Box<[u8]>> =
+                    std::cell::RefCell::new(vec![0u8; UDP_MAX_PACKET_SIZE].into_boxed_slice());
+            }
             loop {
                 let ready_res = tokio::select! {
                     biased;
@@ -573,33 +579,54 @@ async fn forward_udp_packet(
                     debug!(peer = %peer_addr, error = %e, "L4 UDP upstream readable failed");
                     break;
                 }
+                enum RecvStep {
+                    Sent,
+                    PendingSend(Vec<u8>),
+                    WouldBlockRecv,
+                    Continue,
+                    Fatal,
+                }
                 let mut drained_any = false;
                 let mut fatal = false;
                 for _ in 0..UDP_RECV_BATCH {
-                    match pump_upstream.try_recv(&mut rbuf) {
-                        Ok(rn) => {
-                            drained_any = true;
-                            match pump_front.try_send_to(&rbuf[..rn], peer_addr) {
-                                Ok(_) => {}
-                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                    if let Err(se) =
-                                        pump_front.send_to(&rbuf[..rn], peer_addr).await
-                                    {
-                                        debug!(peer = %peer_addr, error = %se, "L4 UDP send_to client failed");
+                    let step = UDP_RETURN_SCRATCH.with(|cell| {
+                        let mut rbuf = cell.borrow_mut();
+                        match pump_upstream.try_recv(&mut rbuf) {
+                            Ok(rn) => {
+                                drained_any = true;
+                                match pump_front.try_send_to(&rbuf[..rn], peer_addr) {
+                                    Ok(_) => RecvStep::Sent,
+                                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                        RecvStep::PendingSend(rbuf[..rn].to_vec())
+                                    }
+                                    Err(e) => {
+                                        debug!(peer = %peer_addr, error = %e, "L4 UDP send_to client failed");
+                                        RecvStep::Sent
                                     }
                                 }
-                                Err(e) => {
-                                    debug!(peer = %peer_addr, error = %e, "L4 UDP send_to client failed");
-                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                RecvStep::WouldBlockRecv
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                                debug!(peer = %peer_addr, error = %e, "L4 UDP transient upstream ICMP error");
+                                RecvStep::Continue
+                            }
+                            Err(e) => {
+                                debug!(peer = %peer_addr, error = %e, "L4 UDP upstream recv failed");
+                                RecvStep::Fatal
                             }
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
-                            debug!(peer = %peer_addr, error = %e, "L4 UDP transient upstream ICMP error");
-                            continue;
+                    });
+                    match step {
+                        RecvStep::Sent | RecvStep::Continue => {}
+                        RecvStep::PendingSend(pkt) => {
+                            if let Err(se) = pump_front.send_to(&pkt, peer_addr).await {
+                                debug!(peer = %peer_addr, error = %se, "L4 UDP send_to client failed");
+                            }
                         }
-                        Err(e) => {
-                            debug!(peer = %peer_addr, error = %e, "L4 UDP upstream recv failed");
+                        RecvStep::WouldBlockRecv => break,
+                        RecvStep::Fatal => {
                             fatal = true;
                             break;
                         }

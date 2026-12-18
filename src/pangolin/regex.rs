@@ -329,6 +329,9 @@ impl Parser {
                 ch: '\t',
                 ci: self.ci,
             }),
+            other if other.is_ascii_alphanumeric() => {
+                Err(format!("unsupported regex escape '\\{other}'"))
+            }
             other => Ok(Ast::Char {
                 ch: other,
                 ci: self.ci,
@@ -350,6 +353,11 @@ impl Parser {
             'n' => ClassItem::Single('\n'),
             'r' => ClassItem::Single('\r'),
             't' => ClassItem::Single('\t'),
+            other if other.is_ascii_alphanumeric() => {
+                return Err(format!(
+                    "unsupported regex character class escape '\\{other}'"
+                ));
+            }
             lit => ClassItem::Single(lit),
         })
     }
@@ -609,9 +617,35 @@ fn compile_ast(ast: &Ast, prog: &mut Vec<Inst>, steps: &mut usize) -> Result<(),
     Ok(())
 }
 
+const UNSET_SLOT: u32 = u32::MAX;
+type CompactSlots = [u32; MAX_CAPTURES * 2];
+
 struct PikeThread {
     pc: usize,
-    slots: [Option<usize>; MAX_CAPTURES * 2],
+    slots: CompactSlots,
+}
+
+#[derive(Default)]
+struct IsMatchScratch {
+    curr: Vec<usize>,
+    next: Vec<usize>,
+    seen: Vec<u32>,
+    eps_stack: Vec<usize>,
+    gen: u32,
+}
+
+#[derive(Default)]
+struct PikeScratch {
+    curr: Vec<PikeThread>,
+    next: Vec<PikeThread>,
+    seen: Vec<u32>,
+    eps_stack: Vec<(usize, CompactSlots)>,
+    gen: u32,
+}
+
+thread_local! {
+    static IS_MATCH_SCRATCH: std::cell::RefCell<IsMatchScratch> =
+        std::cell::RefCell::new(IsMatchScratch::default());
 }
 
 impl SimpleRegex {
@@ -641,227 +675,255 @@ impl SimpleRegex {
         &self.raw
     }
 
-    /// Linear-space `O(P)` Thompson NFA match check (no capture slot cloning, no `O(P * N)`
-    /// visited bitset, no `MAX_STEPS` false negatives that could bypass negated rules).
+    /// Linear-space `O(P)` Thompson NFA match check (zero per-call heap allocations via
+    /// streaming `haystack.chars()` and thread-local scratch reuse).
     pub fn is_match(&self, haystack: &str) -> bool {
-        let chars: Vec<(usize, char)> = haystack.char_indices().collect();
         let anchored_start = matches!(self.prog.get(1), Some(Inst::StartAnchor));
         let prog_len = self.prog.len();
-        let mut curr: Vec<usize> = Vec::with_capacity(prog_len.min(64));
-        let mut next: Vec<usize> = Vec::with_capacity(prog_len.min(64));
-        let mut seen: Vec<u32> = vec![0; prog_len];
-        let mut eps_stack: Vec<usize> = Vec::with_capacity(32);
-        let mut gen = 0u32;
+        IS_MATCH_SCRATCH.with(|cell| {
+            let mut sc = cell.borrow_mut();
+            sc.curr.clear();
+            sc.next.clear();
+            sc.eps_stack.clear();
+            if sc.seen.len() < prog_len {
+                sc.seen.resize(prog_len, 0);
+            }
+            let IsMatchScratch {
+                curr,
+                next,
+                seen,
+                eps_stack,
+                gen,
+            } = &mut *sc;
 
-        let add_pc = |prog: &[Inst],
-                      start_pc: usize,
-                      ci: usize,
-                      gen: u32,
-                      list: &mut Vec<usize>,
-                      seen: &mut [u32],
-                      eps_stack: &mut Vec<usize>|
-         -> bool {
-            eps_stack.clear();
-            eps_stack.push(start_pc);
-            while let Some(pc) = eps_stack.pop() {
-                if seen[pc] == gen {
-                    continue;
+            let next_gen = |gen: &mut u32, seen: &mut [u32]| {
+                *gen = gen.wrapping_add(1);
+                if *gen == 0 {
+                    seen.fill(0);
+                    *gen = 1;
                 }
-                seen[pc] = gen;
-                match &prog[pc] {
-                    Inst::Match => return true,
-                    Inst::Jump(target) => eps_stack.push(*target),
-                    Inst::Split(a, b) => {
-                        eps_stack.push(*b);
-                        eps_stack.push(*a);
+                *gen
+            };
+
+            let add_pc = |prog: &[Inst],
+                          start_pc: usize,
+                          at_start: bool,
+                          at_end: bool,
+                          g: u32,
+                          list: &mut Vec<usize>,
+                          seen: &mut [u32],
+                          eps_stack: &mut Vec<usize>|
+             -> bool {
+                eps_stack.clear();
+                eps_stack.push(start_pc);
+                while let Some(pc) = eps_stack.pop() {
+                    if seen[pc] == g {
+                        continue;
                     }
-                    Inst::Save(_) => eps_stack.push(pc + 1),
-                    Inst::StartAnchor => {
-                        if ci == 0 {
-                            eps_stack.push(pc + 1);
+                    seen[pc] = g;
+                    match &prog[pc] {
+                        Inst::Match => return true,
+                        Inst::Jump(target) => eps_stack.push(*target),
+                        Inst::Split(a, b) => {
+                            eps_stack.push(*b);
+                            eps_stack.push(*a);
+                        }
+                        Inst::Save(_) => eps_stack.push(pc + 1),
+                        Inst::StartAnchor => {
+                            if at_start {
+                                eps_stack.push(pc + 1);
+                            }
+                        }
+                        Inst::EndAnchor => {
+                            if at_end {
+                                eps_stack.push(pc + 1);
+                            }
+                        }
+                        Inst::Char { .. } | Inst::Any | Inst::Class { .. } => {
+                            list.push(pc);
                         }
                     }
-                    Inst::EndAnchor => {
-                        if ci == chars.len() {
-                            eps_stack.push(pc + 1);
-                        }
-                    }
-                    Inst::Char { .. } | Inst::Any | Inst::Class { .. } => {
-                        list.push(pc);
-                    }
                 }
-            }
-            false
-        };
+                false
+            };
 
-        gen = gen.wrapping_add(1);
-        if add_pc(&self.prog, 0, 0, gen, &mut curr, &mut seen, &mut eps_stack) {
-            return true;
-        }
-
-        for ci in 0..=chars.len() {
-            let cur_ch = chars.get(ci).map(|&(_, ch)| ch);
-            gen = gen.wrapping_add(1);
-            if gen == 0 {
-                seen.fill(0);
-                gen = 1;
-            }
-            next.clear();
-
-            for &pc in &curr {
-                let Some(ch) = cur_ch else {
-                    break;
-                };
-                let matched = match &self.prog[pc] {
-                    Inst::Char {
-                        ch: expected,
-                        ci: is_ci,
-                    } => {
-                        if *is_ci {
-                            ch.eq_ignore_ascii_case(expected)
-                        } else {
-                            ch == *expected
-                        }
-                    }
-                    Inst::Any => ch != '\n',
-                    Inst::Class {
-                        negated,
-                        ci: is_ci,
-                        items,
-                    } => items.iter().any(|it| it.matches(ch, *is_ci)) != *negated,
-                    _ => false,
-                };
-                if matched
-                    && add_pc(
-                        &self.prog,
-                        pc + 1,
-                        ci + 1,
-                        gen,
-                        &mut next,
-                        &mut seen,
-                        &mut eps_stack,
-                    )
-                {
-                    return true;
-                }
-            }
-
-            if !anchored_start
-                && ci < chars.len()
-                && add_pc(
-                    &self.prog,
-                    0,
-                    ci + 1,
-                    gen,
-                    &mut next,
-                    &mut seen,
-                    &mut eps_stack,
-                )
-            {
+            let mut chars = haystack.chars().peekable();
+            let g = next_gen(gen, seen);
+            if add_pc(
+                &self.prog,
+                0,
+                true,
+                chars.peek().is_none(),
+                g,
+                curr,
+                seen,
+                eps_stack,
+            ) {
                 return true;
             }
 
-            std::mem::swap(&mut curr, &mut next);
-            if curr.is_empty() && anchored_start {
-                break;
+            while let Some(ch) = chars.next() {
+                let at_end_after = chars.peek().is_none();
+                let g = next_gen(gen, seen);
+                next.clear();
+
+                for &pc in curr.iter() {
+                    let matched = match &self.prog[pc] {
+                        Inst::Char {
+                            ch: expected,
+                            ci: is_ci,
+                        } => {
+                            if *is_ci {
+                                ch.eq_ignore_ascii_case(expected)
+                            } else {
+                                ch == *expected
+                            }
+                        }
+                        Inst::Any => ch != '\n',
+                        Inst::Class {
+                            negated,
+                            ci: is_ci,
+                            items,
+                        } => items.iter().any(|it| it.matches(ch, *is_ci)) != *negated,
+                        _ => false,
+                    };
+                    if matched
+                        && add_pc(
+                            &self.prog,
+                            pc + 1,
+                            false,
+                            at_end_after,
+                            g,
+                            next,
+                            seen,
+                            eps_stack,
+                        )
+                    {
+                        return true;
+                    }
+                }
+
+                if !anchored_start
+                    && add_pc(&self.prog, 0, false, at_end_after, g, next, seen, eps_stack)
+                {
+                    return true;
+                }
+
+                std::mem::swap(curr, next);
+                if curr.is_empty() && anchored_start {
+                    break;
+                }
             }
-        }
-        false
+            false
+        })
     }
 
     pub fn captures(&self, haystack: &str) -> Option<Vec<Option<(usize, usize)>>> {
         let chars: Vec<(usize, char)> = haystack.char_indices().collect();
-        self.pike_captures_from(&chars, haystack.len(), 0)
+        let mut scratch = PikeScratch::default();
+        self.pike_captures_from(&chars, haystack.len(), 0, &mut scratch)
     }
 
     /// Linear-space `O(P)` PikeVM simulation with exact Go RE2 / Perl leftmost-first capture
-    /// semantics. Uses at most `O(P)` memory regardless of input length and never drops matches
-    /// due to artificial step caps.
+    /// semantics. Uses compact 128-byte `u32` capture slots and reuses `PikeScratch` across
+    /// repeated matches in `replace_all`.
     fn pike_captures_from(
         &self,
         chars: &[(usize, char)],
         byte_len: usize,
         start_char_offset: usize,
+        sc: &mut PikeScratch,
     ) -> Option<Vec<Option<(usize, usize)>>> {
         let anchored_start = matches!(self.prog.get(1), Some(Inst::StartAnchor));
         if anchored_start && start_char_offset > 0 {
             return None;
         }
-        if start_char_offset > chars.len() {
+        if start_char_offset > chars.len() || byte_len >= UNSET_SLOT as usize {
             return None;
         }
 
         let prog_len = self.prog.len();
-        let mut curr: Vec<PikeThread> = Vec::with_capacity(prog_len.min(32));
-        let mut next: Vec<PikeThread> = Vec::with_capacity(prog_len.min(32));
-        let mut seen: Vec<u32> = vec![0; prog_len];
-        let mut gen = 0u32;
-        let mut best_match: Option<[Option<usize>; MAX_CAPTURES * 2]> = None;
+        sc.curr.clear();
+        sc.next.clear();
+        sc.eps_stack.clear();
+        if sc.seen.len() < prog_len {
+            sc.seen.resize(prog_len, 0);
+        }
+        let PikeScratch {
+            curr,
+            next,
+            seen,
+            eps_stack,
+            gen,
+        } = sc;
+        let mut best_match: Option<CompactSlots> = None;
 
-        let mut eps_stack: Vec<(usize, [Option<usize>; MAX_CAPTURES * 2])> = Vec::with_capacity(32);
-        let add_thread =
-            |prog: &[Inst],
-             start_pc: usize,
-             start_slots: [Option<usize>; MAX_CAPTURES * 2],
-             ci: usize,
-             gen: u32,
-             list: &mut Vec<PikeThread>,
-             seen: &mut [u32],
-             eps_stack: &mut Vec<(usize, [Option<usize>; MAX_CAPTURES * 2])>| {
-                let byte_pos = chars.get(ci).map(|&(b, _)| b).unwrap_or(byte_len);
-                eps_stack.clear();
-                eps_stack.push((start_pc, start_slots));
-                while let Some((pc, mut slots)) = eps_stack.pop() {
-                    if seen[pc] == gen {
-                        continue;
+        let add_thread = |prog: &[Inst],
+                          start_pc: usize,
+                          start_slots: CompactSlots,
+                          ci: usize,
+                          g: u32,
+                          list: &mut Vec<PikeThread>,
+                          seen: &mut [u32],
+                          eps_stack: &mut Vec<(usize, CompactSlots)>| {
+            let byte_pos = chars.get(ci).map(|&(b, _)| b).unwrap_or(byte_len) as u32;
+            eps_stack.clear();
+            eps_stack.push((start_pc, start_slots));
+            while let Some((pc, mut slots)) = eps_stack.pop() {
+                if seen[pc] == g {
+                    continue;
+                }
+                seen[pc] = g;
+                match &prog[pc] {
+                    Inst::Jump(target) => eps_stack.push((*target, slots)),
+                    Inst::Split(a, b) => {
+                        // Push `b` first so `a` (higher priority) is popped and processed first.
+                        eps_stack.push((*b, slots));
+                        eps_stack.push((*a, slots));
                     }
-                    seen[pc] = gen;
-                    match &prog[pc] {
-                        Inst::Jump(target) => eps_stack.push((*target, slots)),
-                        Inst::Split(a, b) => {
-                            // Push `b` first so `a` (higher priority) is popped and processed first.
-                            eps_stack.push((*b, slots));
-                            eps_stack.push((*a, slots));
-                        }
-                        Inst::Save(slot) => {
-                            slots[*slot] = Some(byte_pos);
+                    Inst::Save(slot) => {
+                        slots[*slot] = byte_pos;
+                        eps_stack.push((pc + 1, slots));
+                    }
+                    Inst::StartAnchor => {
+                        if ci == 0 {
                             eps_stack.push((pc + 1, slots));
                         }
-                        Inst::StartAnchor => {
-                            if ci == 0 {
-                                eps_stack.push((pc + 1, slots));
-                            }
-                        }
-                        Inst::EndAnchor => {
-                            if ci == chars.len() {
-                                eps_stack.push((pc + 1, slots));
-                            }
-                        }
-                        Inst::Match | Inst::Char { .. } | Inst::Any | Inst::Class { .. } => {
-                            list.push(PikeThread { pc, slots });
+                    }
+                    Inst::EndAnchor => {
+                        if ci == chars.len() {
+                            eps_stack.push((pc + 1, slots));
                         }
                     }
+                    Inst::Match | Inst::Char { .. } | Inst::Any | Inst::Class { .. } => {
+                        list.push(PikeThread { pc, slots });
+                    }
                 }
-            };
+            }
+        };
 
-        gen = gen.wrapping_add(1);
+        *gen = gen.wrapping_add(1);
+        if *gen == 0 {
+            seen.fill(0);
+            *gen = 1;
+        }
         add_thread(
             &self.prog,
             0,
-            [None; MAX_CAPTURES * 2],
+            [UNSET_SLOT; MAX_CAPTURES * 2],
             start_char_offset,
-            gen,
-            &mut curr,
-            &mut seen,
-            &mut eps_stack,
+            *gen,
+            curr,
+            seen,
+            eps_stack,
         );
 
         for ci in start_char_offset..=chars.len() {
             let cur_ch = chars.get(ci).map(|&(_, ch)| ch);
-            gen = gen.wrapping_add(1);
-            if gen == 0 {
+            *gen = gen.wrapping_add(1);
+            if *gen == 0 {
                 seen.fill(0);
-                gen = 1;
+                *gen = 1;
             }
             next.clear();
 
@@ -889,10 +951,10 @@ impl SimpleRegex {
                                 th.pc + 1,
                                 th.slots,
                                 ci + 1,
-                                gen,
-                                &mut next,
-                                &mut seen,
-                                &mut eps_stack,
+                                *gen,
+                                next,
+                                seen,
+                                eps_stack,
                             );
                         }
                     }
@@ -906,10 +968,10 @@ impl SimpleRegex {
                                 th.pc + 1,
                                 th.slots,
                                 ci + 1,
-                                gen,
-                                &mut next,
-                                &mut seen,
-                                &mut eps_stack,
+                                *gen,
+                                next,
+                                seen,
+                                eps_stack,
                             );
                         }
                     }
@@ -927,10 +989,10 @@ impl SimpleRegex {
                                 th.pc + 1,
                                 th.slots,
                                 ci + 1,
-                                gen,
-                                &mut next,
-                                &mut seen,
-                                &mut eps_stack,
+                                *gen,
+                                next,
+                                seen,
+                                eps_stack,
                             );
                         }
                     }
@@ -942,16 +1004,16 @@ impl SimpleRegex {
                 add_thread(
                     &self.prog,
                     0,
-                    [None; MAX_CAPTURES * 2],
+                    [UNSET_SLOT; MAX_CAPTURES * 2],
                     ci + 1,
-                    gen,
-                    &mut next,
-                    &mut seen,
-                    &mut eps_stack,
+                    *gen,
+                    next,
+                    seen,
+                    eps_stack,
                 );
             }
 
-            std::mem::swap(&mut curr, &mut next);
+            std::mem::swap(curr, next);
             if curr.is_empty() && (best_match.is_some() || anchored_start) {
                 break;
             }
@@ -960,7 +1022,13 @@ impl SimpleRegex {
         best_match.map(|slots| {
             let mut groups = Vec::with_capacity(self.num_groups);
             for g in 0..self.num_groups {
-                groups.push(slots[g * 2].zip(slots[g * 2 + 1]));
+                let s = slots[g * 2];
+                let e = slots[g * 2 + 1];
+                if s != UNSET_SLOT && e != UNSET_SLOT {
+                    groups.push(Some((s as usize, e as usize)));
+                } else {
+                    groups.push(None);
+                }
             }
             groups
         })
@@ -1003,8 +1071,11 @@ impl SimpleRegex {
         let mut last_match_nonempty = false;
         let map_off = |off: usize| byte_map.map_or(off, |m| m[off]);
 
+        let mut scratch = PikeScratch::default();
         while search_ci <= chars.len() {
-            let Some(caps) = self.pike_captures_from(&chars, haystack.len(), search_ci) else {
+            let Some(caps) =
+                self.pike_captures_from(&chars, haystack.len(), search_ci, &mut scratch)
+            else {
                 break;
             };
             let Some((m_start, m_end)) = caps.first().copied().flatten() else {
@@ -1207,5 +1278,41 @@ mod tests {
         // Exponential backtracking pattern resolves fast via memoization
         let evil = SimpleRegex::new(r"^(a+)+$").unwrap();
         assert!(!evil.is_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaaab"));
+    }
+
+    #[test]
+    fn rejects_unsupported_alphanumeric_escapes_instead_of_literal_miscompile() {
+        for bad in [
+            r"\A/admin",
+            r"/admin\z",
+            r"\bword\b",
+            r"\x2fadmin",
+            r"[\x41-\x5a]",
+        ] {
+            assert!(
+                SimpleRegex::new(bad).is_err(),
+                "unsupported escape pattern '{bad}' must fail closed at compile time"
+            );
+        }
+        // Supported escapes and escaped punctuation remain valid
+        let ok = SimpleRegex::new(r"^\d+\.example\.com\/[\w\-\.]+$").unwrap();
+        assert!(ok.is_match("42.example.com/a-b_1.txt"));
+    }
+
+    #[test]
+    fn thread_local_seen_resize_never_corrupts_generations() {
+        // Run on a fresh thread so IS_MATCH_SCRATCH starts empty and grows across calls.
+        std::thread::spawn(|| {
+            let short = SimpleRegex::new("a").unwrap();
+            assert!(!short.is_match(""));
+            let longer = SimpleRegex::new("^ab$").unwrap();
+            assert!(longer.is_match("ab"));
+            let even_longer = SimpleRegex::new(r"^api\.[a-z0-9-]+\.example\.com$").unwrap();
+            assert!(even_longer.is_match("api.prod-1.example.com"));
+            assert!(short.is_match("a"));
+            assert!(longer.is_match("ab"));
+        })
+        .join()
+        .unwrap();
     }
 }

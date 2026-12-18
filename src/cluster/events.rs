@@ -342,11 +342,16 @@ pub(crate) fn spawn_subscriber_task(
         let mut last_decode_log: Option<Instant> = None;
         let mut suppressed_decode_errors: u64 = 0;
 
+        const SUBSCRIBER_MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+        const HEALTHY_STREAM_THRESHOLD: Duration = Duration::from_secs(5);
+        let mut local_backoff = SUBSCRIBER_INITIAL_RETRY_DELAY;
         loop {
             if events.strong_count() == 0 {
                 break;
             }
+            let mut stream_healthy = false;
             if let Ok((mut sink, mut stream)) = store.subscribe_with_sink().await {
+                let connected_at = Instant::now();
                 // Re-sync circuit breaker open markers on every successful (re)subscribe.
                 if let Some(bus) = events.upgrade() {
                     bus.resync_breakers().await;
@@ -365,6 +370,7 @@ pub(crate) fn spawn_subscriber_task(
                             let Some(payload) = next_item else {
                                 break;
                             };
+                            stream_healthy = true;
                             let Some(bus) = events.upgrade() else {
                                 return;
                             };
@@ -403,14 +409,25 @@ pub(crate) fn spawn_subscriber_task(
                                 debug!("cluster Pub/Sub heartbeat PING failed; reconnecting");
                                 break;
                             }
+                            stream_healthy = true;
                         }
                     }
                 }
+                if connected_at.elapsed() >= HEALTHY_STREAM_THRESHOLD {
+                    stream_healthy = true;
+                }
+            }
+            if stream_healthy {
+                local_backoff = SUBSCRIBER_INITIAL_RETRY_DELAY;
             }
             let delay = store
                 .next_probe_delay()
-                .unwrap_or(SUBSCRIBER_INITIAL_RETRY_DELAY)
+                .unwrap_or(local_backoff)
+                .max(local_backoff)
                 .max(MIN_BACKOFF_SLEEP);
+            if !stream_healthy {
+                local_backoff = (local_backoff * 2).min(SUBSCRIBER_MAX_RETRY_DELAY);
+            }
             tokio::time::sleep(delay).await;
         }
     })

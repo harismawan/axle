@@ -67,6 +67,40 @@ pub struct ObjectMeta {
     pub annotations: BTreeMap<String, String>,
 }
 
+/// Metadata struct exclusively for `Lease` objects that round-trip via `GET -> PUT`,
+/// preserving unknown server/controller fields (`ownerReferences`, `finalizers`, `managedFields`)
+/// without bloating or deep-cloning `managedFields` on read-only watched K8s resources.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeaseObjectMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation_timestamp: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub labels: BTreeMap<String, String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub annotations: BTreeMap<String, String>,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListMeta {
@@ -160,6 +194,20 @@ pub struct Secret {
     /// Base64-encoded secret payloads (`tls.crt`, `tls.key`, etc.)
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub data: BTreeMap<String, String>,
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        for v in self.data.values_mut() {
+            // SAFETY: Zeroizing the UTF-8 byte buffer with ASCII NULs preserves valid UTF-8.
+            let bytes = unsafe { v.as_bytes_mut() };
+            for b in bytes.iter_mut() {
+                // SAFETY: `b` is a valid mutable reference to an initialized `u8`.
+                unsafe { std::ptr::write_volatile(b, 0) };
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl std::fmt::Debug for Secret {
@@ -771,7 +819,7 @@ pub struct Lease {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub metadata: ObjectMeta,
+    pub metadata: LeaseObjectMeta,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec: Option<LeaseSpec>,
 }
@@ -789,6 +837,9 @@ pub struct LeaseSpec {
     pub renew_time: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_transitions: Option<i32>,
+    /// Preserves K8s 1.31+ LeaseSpec fields (`strategy`, `preferredHolder`, etc.) on `PUT`.
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 /// Trait implemented by watched K8s objects to extract `ObjectMeta`.
@@ -820,7 +871,6 @@ impl_kube_object!(
     HttpRoute,
     GrpcRoute,
     ReferenceGrant,
-    Lease,
 );
 
 #[cfg(test)]

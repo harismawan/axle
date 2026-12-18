@@ -103,51 +103,56 @@ impl AlignedBuckets {
 }
 
 #[repr(align(64))]
-struct HistogramShard {
-    sum_us: AtomicU64,
-    buckets: AlignedBuckets,
-}
-
-impl HistogramShard {
-    fn new(num_buckets: usize) -> Self {
-        Self {
-            sum_us: AtomicU64::new(0),
-            buckets: AlignedBuckets::new(num_buckets),
-        }
-    }
-}
+struct ShardedSum(AtomicU64);
 
 /// Lock-free, cache-line sharded latency histogram for upstream backend calls.
+/// Uses a single contiguous cache-line-aligned `Box<[BucketLine]>` across all `NUM_SHARDS`
+/// (1 heap allocation instead of `NUM_SHARDS` separate allocations) while preserving full
+/// 64-byte false-sharing isolation between shards.
 pub struct BackendMetrics {
     bounds_us: Arc<[u64]>,
-    shards: [HistogramShard; NUM_SHARDS],
+    lines_per_shard: usize,
+    sums_us: [ShardedSum; NUM_SHARDS],
+    bucket_lines: Box<[BucketLine]>,
 }
 
 impl BackendMetrics {
     fn new(bounds_us: Arc<[u64]>) -> Self {
         let num_buckets = bounds_us.len() + 1;
+        let lines_per_shard = num_buckets.div_ceil(8).max(1);
+        let total_lines = lines_per_shard * NUM_SHARDS;
+        let mut v = Vec::with_capacity(total_lines);
+        for _ in 0..total_lines {
+            v.push(BucketLine::zeroed());
+        }
         Self {
             bounds_us,
-            shards: std::array::from_fn(|_| HistogramShard::new(num_buckets)),
+            lines_per_shard,
+            sums_us: std::array::from_fn(|_| ShardedSum(AtomicU64::new(0))),
+            bucket_lines: v.into_boxed_slice(),
         }
     }
 
     #[inline]
     pub fn record(&self, elapsed_us: u64) {
-        let s = &self.shards[current_shard()];
-        s.sum_us.fetch_add(elapsed_us, Ordering::Relaxed);
+        let shard = current_shard();
+        self.sums_us[shard]
+            .0
+            .fetch_add(elapsed_us, Ordering::Relaxed);
         let idx = bucket_index_us(&self.bounds_us, elapsed_us);
-        s.buckets.inc(idx);
+        let line_idx = shard * self.lines_per_shard + (idx >> 3);
+        self.bucket_lines[line_idx].0[idx & 7].fetch_add(1, Ordering::Relaxed);
     }
 
     fn snapshot(&self) -> (u64, Vec<u64>) {
         let num_buckets = self.bounds_us.len() + 1;
         let mut sum_us = 0u64;
         let mut counts = vec![0u64; num_buckets];
-        for s in &self.shards {
-            sum_us += s.sum_us.load(Ordering::Relaxed);
+        for shard in 0..NUM_SHARDS {
+            sum_us += self.sums_us[shard].0.load(Ordering::Relaxed);
+            let base = shard * self.lines_per_shard;
             for (i, c) in counts.iter_mut().enumerate() {
-                *c += s.buckets.load(i);
+                *c += self.bucket_lines[base + (i >> 3)].0[i & 7].load(Ordering::Relaxed);
             }
         }
         (sum_us, counts)
@@ -275,30 +280,38 @@ fn write_prometheus_histogram(
 struct EndpointShard {
     statuses: StatusClassCounters,
     latency_sum_us: AtomicU64,
-    latency_buckets: AlignedBuckets,
 }
 
 impl EndpointShard {
-    fn new(num_buckets: usize) -> Self {
+    fn new() -> Self {
         Self {
             statuses: StatusClassCounters::new(),
             latency_sum_us: AtomicU64::new(0),
-            latency_buckets: AlignedBuckets::new(num_buckets),
         }
     }
 }
 
 pub struct EndpointMetrics {
     num_buckets: usize,
+    lines_per_shard: usize,
     shards: [EndpointShard; NUM_SHARDS],
+    bucket_lines: Box<[BucketLine]>,
 }
 
 impl EndpointMetrics {
     pub fn new_with_buckets(num_bounds: usize) -> Self {
         let num_buckets = num_bounds + 1;
+        let lines_per_shard = num_buckets.div_ceil(8).max(1);
+        let total_lines = lines_per_shard * NUM_SHARDS;
+        let mut v = Vec::with_capacity(total_lines);
+        for _ in 0..total_lines {
+            v.push(BucketLine::zeroed());
+        }
         Self {
             num_buckets,
-            shards: std::array::from_fn(|_| EndpointShard::new(num_buckets)),
+            lines_per_shard,
+            shards: std::array::from_fn(|_| EndpointShard::new()),
+            bucket_lines: v.into_boxed_slice(),
         }
     }
 
@@ -317,18 +330,20 @@ impl EndpointMetrics {
         let s = &self.shards[shard_idx];
         s.statuses.record(status);
         s.latency_sum_us.fetch_add(elapsed_us, Ordering::Relaxed);
-        s.latency_buckets.inc(bucket);
+        let line_idx = shard_idx * self.lines_per_shard + (bucket >> 3);
+        self.bucket_lines[line_idx].0[bucket & 7].fetch_add(1, Ordering::Relaxed);
     }
 
     fn totals(&self) -> ([u64; 5], u64, Vec<u64>) {
         let mut status_totals = [0u64; 5];
         let mut lat = 0u64;
         let mut buckets = vec![0u64; self.num_buckets];
-        for s in &self.shards {
+        for (shard_idx, s) in self.shards.iter().enumerate() {
             s.statuses.add_into(&mut status_totals);
             lat += s.latency_sum_us.load(Ordering::Relaxed);
+            let base = shard_idx * self.lines_per_shard;
             for (i, b) in buckets.iter_mut().enumerate() {
-                *b += s.latency_buckets.load(i);
+                *b += self.bucket_lines[base + (i >> 3)].0[i & 7].load(Ordering::Relaxed);
             }
         }
         (status_totals, lat, buckets)
@@ -995,6 +1010,10 @@ impl Metrics {
                 let escaped = escape_prom_label(ep_key);
                 let b_label = if *b_idx == usize::MAX {
                     std::borrow::Cow::Borrowed("mirror")
+                } else if *b_idx >= usize::MAX - 1024 {
+                    std::borrow::Cow::Owned(format!("mirror-{}", usize::MAX - 1 - *b_idx))
+                } else if (1_000_000..1_001_024).contains(b_idx) {
+                    std::borrow::Cow::Owned(format!("fallback-{}", *b_idx - 1_000_000))
                 } else {
                     std::borrow::Cow::Owned(b_idx.to_string())
                 };
@@ -1076,6 +1095,28 @@ struct TraefikServiceKey {
     service: Arc<str>,
 }
 
+/// Combined per-router request counter + latency histogram stored under a single `ShardedMap`
+/// entry so each Pangolin request performs 1 shard lookup instead of 2 and keeps all updates
+/// strictly cache-line-sharded (zero cross-core atomic contention).
+#[cfg(feature = "pangolin")]
+struct TraefikRouterStats {
+    duration: BackendMetrics,
+}
+
+#[cfg(feature = "pangolin")]
+impl TraefikRouterStats {
+    fn new(bounds_us: Arc<[u64]>) -> Self {
+        Self {
+            duration: BackendMetrics::new(bounds_us),
+        }
+    }
+
+    #[inline]
+    fn record(&self, elapsed_us: u64) {
+        self.duration.record(elapsed_us);
+    }
+}
+
 /// Cardinality-bounded, lock-free Traefik v3 compatible Prometheus metrics collector.
 #[cfg(feature = "pangolin")]
 pub struct TraefikMetrics {
@@ -1084,8 +1125,7 @@ pub struct TraefikMetrics {
     bounds_secs: Arc<[f64]>,
     bounds_us: Arc<[u64]>,
     entrypoint_requests: ShardedMap<TraefikEntrypointKey, AtomicU64>,
-    router_requests: ShardedMap<TraefikRouterKey, AtomicU64>,
-    router_durations: ShardedMap<TraefikRouterKey, Arc<BackendMetrics>>,
+    router_stats: ShardedMap<TraefikRouterKey, Arc<TraefikRouterStats>>,
     service_requests: ShardedMap<TraefikServiceKey, AtomicU64>,
     open_connections: ShardedMap<(bool, &'static str), AtomicI64>,
     config_reloads_total: AtomicU64,
@@ -1109,8 +1149,7 @@ impl TraefikMetrics {
             bounds_secs,
             bounds_us,
             entrypoint_requests: ShardedMap::with_capacity(64),
-            router_requests: ShardedMap::with_capacity(128),
-            router_durations: ShardedMap::with_capacity(128),
+            router_stats: ShardedMap::with_capacity(128),
             service_requests: ShardedMap::with_capacity(64),
             open_connections,
             config_reloads_total: AtomicU64::new(0),
@@ -1167,26 +1206,14 @@ impl TraefikMetrics {
                 router: Arc::clone(r_lbl),
                 service: Arc::clone(&s_lbl),
             };
-            if let Some(c) = self.router_requests.get(&r_key) {
-                c.fetch_add(1, Ordering::Relaxed);
-            } else if self.router_requests.len() < MAX_TRAEFIK_ROUTER_SERIES {
-                self.router_requests.or_insert_with_and(
-                    r_key.clone(),
-                    || AtomicU64::new(0),
-                    |c| {
-                        c.fetch_add(1, Ordering::Relaxed);
-                    },
-                );
-            }
-
-            if let Some(hist) = self.router_durations.get(&r_key) {
-                hist.record(elapsed_us);
-            } else if self.router_durations.len() < MAX_TRAEFIK_ROUTER_SERIES {
+            if let Some(stats) = self.router_stats.get(&r_key) {
+                stats.record(elapsed_us);
+            } else if self.router_stats.len() < MAX_TRAEFIK_ROUTER_SERIES {
                 let bounds_us = Arc::clone(&self.bounds_us);
-                self.router_durations.or_insert_with_and(
+                self.router_stats.or_insert_with_and(
                     r_key,
-                    || Arc::new(BackendMetrics::new(bounds_us)),
-                    |hist| hist.record(elapsed_us),
+                    || Arc::new(TraefikRouterStats::new(bounds_us)),
+                    |stats| stats.record(elapsed_us),
                 );
             }
 
@@ -1257,8 +1284,7 @@ impl TraefikMetrics {
             active_routers.contains(k.router.as_ref())
                 && (k.service.is_empty() || active_services.contains(k.service.as_ref()))
         };
-        self.router_requests.retain(|k, _| keep_router(k));
-        self.router_durations.retain(|k, _| keep_router(k));
+        self.router_stats.retain(|k, _| keep_router(k));
         self.service_requests
             .retain(|k, _| active_services.contains(k.service.as_ref()));
     }
@@ -1289,32 +1315,49 @@ impl TraefikMetrics {
             }
         }
 
-        // 2. traefik_router_requests_total
-        let mut router_entries: Vec<(u16, &'static str, &'static str, String, String, u64)> =
-            Vec::new();
-        self.router_requests.for_each(|k, v| {
-            let count = v.load(Ordering::Relaxed);
-            if count > 0 {
-                router_entries.push((
-                    k.code,
-                    k.method,
-                    k.protocol,
-                    k.router.to_string(),
-                    k.service.to_string(),
-                    count,
-                ));
-            }
+        // 2. traefik_router_requests_total & single consistent snapshot for duration histogram
+        struct RouterStatEntry {
+            code: u16,
+            method: &'static str,
+            proto: &'static str,
+            router: String,
+            service: String,
+            count: u64,
+            sum_us: u64,
+            buckets: Vec<u64>,
+        }
+        let mut router_entries: Vec<RouterStatEntry> = Vec::new();
+        self.router_stats.for_each(|k, v| {
+            let (sum_us, buckets) = v.duration.snapshot();
+            let count: u64 = buckets.iter().sum();
+            router_entries.push(RouterStatEntry {
+                code: k.code,
+                method: k.method,
+                proto: k.protocol,
+                router: k.router.to_string(),
+                service: k.service.to_string(),
+                count,
+                sum_us,
+                buckets,
+            });
         });
-        if !router_entries.is_empty() {
-            router_entries.sort();
+        router_entries.sort_by(|a, b| {
+            (&a.code, &a.method, &a.proto, &a.router, &a.service)
+                .cmp(&(&b.code, &b.method, &b.proto, &b.router, &b.service))
+        });
+        if router_entries.iter().any(|e| e.count > 0) {
             out.push_str("# HELP traefik_router_requests_total How many HTTP requests are processed on a router, partitioned by service, status code, protocol, and method.\n");
             out.push_str("# TYPE traefik_router_requests_total counter\n");
-            for (code, method, proto, router, service, count) in router_entries {
-                let r_esc = escape_prom_label(&router);
-                let s_esc = escape_prom_label(&service);
+            for entry in &router_entries {
+                if entry.count == 0 {
+                    continue;
+                }
+                let r_esc = escape_prom_label(&entry.router);
+                let s_esc = escape_prom_label(&entry.service);
                 let _ = writeln!(
                     out,
-                    "traefik_router_requests_total{{code=\"{code}\",method=\"{method}\",protocol=\"{proto}\",router=\"{r_esc}\",service=\"{s_esc}\"}} {count}"
+                    "traefik_router_requests_total{{code=\"{}\",method=\"{}\",protocol=\"{}\",router=\"{r_esc}\",service=\"{s_esc}\"}} {}",
+                    entry.code, entry.method, entry.proto, entry.count
                 );
             }
         }
@@ -1341,35 +1384,11 @@ impl TraefikMetrics {
         }
 
         // 4. traefik_router_request_duration_seconds
-        struct RouterDurEntry {
-            code: u16,
-            method: &'static str,
-            proto: &'static str,
-            router: String,
-            service: String,
-            hist: Arc<BackendMetrics>,
-        }
-        let mut dur_entries: Vec<RouterDurEntry> = Vec::new();
-        self.router_durations.for_each(|k, v| {
-            dur_entries.push(RouterDurEntry {
-                code: k.code,
-                method: k.method,
-                proto: k.protocol,
-                router: k.router.to_string(),
-                service: k.service.to_string(),
-                hist: Arc::clone(v),
-            });
-        });
-        if !dur_entries.is_empty() {
-            dur_entries.sort_by(|a, b| {
-                (&a.code, &a.method, &a.proto, &a.router, &a.service)
-                    .cmp(&(&b.code, &b.method, &b.proto, &b.router, &b.service))
-            });
+        if !router_entries.is_empty() {
             out.push_str("# HELP traefik_router_request_duration_seconds How long it took to process the request on a router, partitioned by service, status code, protocol, and method.\n");
             out.push_str("# TYPE traefik_router_request_duration_seconds histogram\n");
-            for entry in dur_entries {
-                let (sum_us, buckets) = entry.hist.snapshot();
-                let sum_sec = sum_us as f64 / 1_000_000.0;
+            for entry in router_entries {
+                let sum_sec = entry.sum_us as f64 / 1_000_000.0;
                 let r_esc = escape_prom_label(&entry.router);
                 let s_esc = escape_prom_label(&entry.service);
                 let lbl = format!(
@@ -1381,7 +1400,7 @@ impl TraefikMetrics {
                     "traefik_router_request_duration_seconds",
                     Some(&lbl),
                     &self.bounds_secs,
-                    &buckets,
+                    &entry.buckets,
                     sum_sec,
                 );
             }

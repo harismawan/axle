@@ -714,6 +714,22 @@ struct CfRecord {
     id: String,
 }
 
+fn dns_zone_lookup_hard_error(provider: &str, status: StatusCode, body: &[u8]) -> Option<String> {
+    if status == StatusCode::UNAUTHORIZED
+        || status == StatusCode::FORBIDDEN
+        || status == StatusCode::TOO_MANY_REQUESTS
+        || status.is_server_error()
+    {
+        let snippet = String::from_utf8_lossy(&body[..body.len().min(256)]);
+        return Some(format!(
+            "{provider} DNS zone lookup failed with HTTP {}: {}",
+            status.as_u16(),
+            snippet.trim()
+        ));
+    }
+    None
+}
+
 async fn cf_find_zone_id(
     client: &UpstreamClient,
     base: &str,
@@ -728,11 +744,16 @@ async fn cf_find_zone_id(
             .header(AUTHORIZATION, format!("Bearer {api_token}"))
             .body(UpstreamBody::empty())
             .map_err(|e| format!("failed to build Cloudflare zones request: {e}"))?;
-        let (_, body) = send_dns_request(client, req, "Cloudflare zones API").await?;
-        if let Ok(parsed) = serde_json::from_slice::<CfZonesResponse>(&body) {
-            if parsed.success {
-                if let Some(zone) = parsed.result.into_iter().next() {
-                    return Ok(zone.id);
+        let (status, body) = send_dns_request(client, req, "Cloudflare zones API").await?;
+        if let Some(err) = dns_zone_lookup_hard_error("Cloudflare", status, &body) {
+            return Err(err);
+        }
+        if status.is_success() {
+            if let Ok(parsed) = serde_json::from_slice::<CfZonesResponse>(&body) {
+                if parsed.success {
+                    if let Some(zone) = parsed.result.into_iter().next() {
+                        return Ok(zone.id);
+                    }
                 }
             }
         }
@@ -799,7 +820,10 @@ async fn do_find_zone(
             .header(AUTHORIZATION, format!("Bearer {api_token}"))
             .body(UpstreamBody::empty())
             .map_err(|e| format!("failed to build DigitalOcean domain request: {e}"))?;
-        let (status, _) = send_dns_request(client, req, "DigitalOcean domains API").await?;
+        let (status, body) = send_dns_request(client, req, "DigitalOcean domains API").await?;
+        if let Some(err) = dns_zone_lookup_hard_error("DigitalOcean", status, &body) {
+            return Err(err);
+        }
         if status.is_success() {
             return Ok(candidate);
         }
@@ -875,6 +899,9 @@ async fn porkbun_find_zone(
             .body(UpstreamBody::full(Bytes::from(auth_payload.clone())))
             .map_err(|e| format!("failed to build Porkbun retrieve request: {e}"))?;
         let (status, body) = send_dns_request(client, req, "Porkbun DNS retrieve API").await?;
+        if let Some(err) = dns_zone_lookup_hard_error("Porkbun", status, &body) {
+            return Err(err);
+        }
         if status.is_success() {
             if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) {
                 if v.get("status").and_then(|s| s.as_str()) == Some("SUCCESS") {
@@ -971,6 +998,9 @@ async fn hetzner_find_zone(
             .body(UpstreamBody::empty())
             .map_err(|e| format!("failed to build Hetzner zones request: {e}"))?;
         let (status, body) = send_dns_request(client, req, "Hetzner zones API").await?;
+        if let Some(err) = dns_zone_lookup_hard_error("Hetzner", status, &body) {
+            return Err(err);
+        }
         if status.is_success() {
             if let Ok(parsed) = serde_json::from_slice::<HetznerZonesResponse>(&body) {
                 if let Some(zone) = parsed
@@ -1096,7 +1126,10 @@ async fn desec_find_zone(
             .header(AUTHORIZATION, format!("Token {token}"))
             .body(UpstreamBody::empty())
             .map_err(|e| format!("failed to build deSEC domain request: {e}"))?;
-        let (status, _) = send_dns_request(client, req, "deSEC domains API").await?;
+        let (status, body) = send_dns_request(client, req, "deSEC domains API").await?;
+        if let Some(err) = dns_zone_lookup_hard_error("deSEC", status, &body) {
+            return Err(err);
+        }
         if status.is_success() {
             return Ok(candidate);
         }
@@ -1306,7 +1339,8 @@ fn extract_xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
     Some(&xml[start..end])
 }
 
-/// Parse the hosted zone ID matching `candidate_zone` from a Route53 `ListHostedZonesByName` XML response.
+/// Parse the public hosted zone ID matching `candidate_zone` from a Route53
+/// `ListHostedZonesByName` XML response, skipping Private VPC hosted zones (`<PrivateZone>true`).
 pub fn parse_route53_hosted_zone_id(xml: &str, candidate_zone: &str) -> Option<String> {
     let expected = format!("{}.", candidate_zone.trim_end_matches('.')).to_ascii_lowercase();
     let mut rest = xml;
@@ -1316,17 +1350,21 @@ pub fn parse_route53_hosted_zone_id(xml: &str, candidate_zone: &str) -> Option<S
             break;
         };
         let block = &after_start[..hz_end];
-        if let (Some(id), Some(name)) =
-            (extract_xml_tag(block, "Id"), extract_xml_tag(block, "Name"))
-        {
-            if name.trim().to_ascii_lowercase() == expected {
-                let clean_id = id
-                    .trim()
-                    .strip_prefix("/hostedzone/")
-                    .unwrap_or(id.trim())
-                    .to_string();
-                if !clean_id.is_empty() {
-                    return Some(clean_id);
+        let is_private = extract_xml_tag(block, "PrivateZone")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+        if !is_private {
+            if let (Some(id), Some(name)) =
+                (extract_xml_tag(block, "Id"), extract_xml_tag(block, "Name"))
+            {
+                if name.trim().to_ascii_lowercase() == expected {
+                    let clean_id = id
+                        .trim()
+                        .strip_prefix("/hostedzone/")
+                        .unwrap_or(id.trim())
+                        .to_string();
+                    if !clean_id.is_empty() {
+                        return Some(clean_id);
+                    }
                 }
             }
         }
@@ -1344,7 +1382,7 @@ async fn route53_find_hosted_zone(
     domain: &str,
 ) -> Result<String, String> {
     for candidate in candidate_zones(domain) {
-        let url = format!("{base}/2013-04-01/hostedzonesbyname?dnsname={candidate}&maxitems=1");
+        let url = format!("{base}/2013-04-01/hostedzonesbyname?dnsname={candidate}&maxitems=100");
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -1372,6 +1410,9 @@ async fn route53_find_hosted_zone(
             .body(UpstreamBody::empty())
             .map_err(|e| format!("failed to build Route53 ListHostedZonesByName request: {e}"))?;
         let (status, body) = send_dns_request(client, req, "Route53 ListHostedZonesByName").await?;
+        if let Some(err) = dns_zone_lookup_hard_error("AWS Route53", status, &body) {
+            return Err(err);
+        }
         if status.is_success() {
             let xml = String::from_utf8_lossy(&body);
             if let Some(zone_id) = parse_route53_hosted_zone_id(&xml, &candidate) {
@@ -1380,7 +1421,7 @@ async fn route53_find_hosted_zone(
         }
     }
     Err(format!(
-        "no AWS Route53 hosted zone found for domain '{domain}'"
+        "no public AWS Route53 hosted zone found for domain '{domain}'"
     ))
 }
 
@@ -1609,5 +1650,29 @@ mod tests {
             assert!(!dbg.contains("-xyz"), "secret leaked in Debug: {dbg}");
             assert!(dbg.contains("[REDACTED]"));
         }
+    }
+
+    #[test]
+    fn route53_parser_skips_private_vpc_hosted_zones_for_split_horizon_dns() {
+        let xml = r#"
+<ListHostedZonesByNameResponse>
+  <HostedZones>
+    <HostedZone>
+      <Id>/hostedzone/ZPRIVATE123</Id>
+      <Name>example.com.</Name>
+      <Config><PrivateZone>true</PrivateZone></Config>
+    </HostedZone>
+    <HostedZone>
+      <Id>/hostedzone/ZPUBLIC456</Id>
+      <Name>example.com.</Name>
+      <Config><PrivateZone>false</PrivateZone></Config>
+    </HostedZone>
+  </HostedZones>
+</ListHostedZonesByNameResponse>
+"#;
+        assert_eq!(
+            parse_route53_hosted_zone_id(xml, "example.com").as_deref(),
+            Some("ZPUBLIC456")
+        );
     }
 }

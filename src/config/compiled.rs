@@ -541,7 +541,8 @@ fn append_encoded_query_param<S: StrSink>(out: &mut S, val: &str) {
             | b'^'
             | b'`'
             | 0x00..=0x1f
-            | 0x7f => push_percent_encoded(out, b),
+            | 0x7f
+            | 0x80..=0xff => push_percent_encoded(out, b),
             _ => out.push_char(b as char),
         }
     }
@@ -563,7 +564,8 @@ fn append_encoded_path_param<S: StrSink>(out: &mut S, val: &str) {
             | b'^'
             | b'`'
             | 0x00..=0x1f
-            | 0x7f => push_percent_encoded(out, b),
+            | 0x7f
+            | 0x80..=0xff => push_percent_encoded(out, b),
             _ => out.push_char(b as char),
         }
     }
@@ -2588,15 +2590,24 @@ fn extract_catch_all_params(route_path: &str) -> HashSet<String> {
     let bytes = route_path.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'{' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            if let Some(end_rel) = route_path[i + 2..].find('}') {
-                let name = route_path[i + 2..i + 2 + end_rel].trim();
-                if !name.is_empty() {
-                    set.insert(name.to_string());
-                }
-                i = i + 2 + end_rel + 1;
+        if bytes[i] == b'{' {
+            if bytes.get(i + 1) == Some(&b'{') {
+                i += 2;
                 continue;
             }
+            if bytes.get(i + 1) == Some(&b'*') {
+                if let Some(end_rel) = route_path[i + 2..].find('}') {
+                    let name = route_path[i + 2..i + 2 + end_rel].trim();
+                    if !name.is_empty() {
+                        set.insert(name.to_string());
+                    }
+                    i = i + 2 + end_rel + 1;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'}' && bytes.get(i + 1) == Some(&b'}') {
+            i += 2;
+            continue;
         }
         i += 1;
     }
@@ -4929,5 +4940,16 @@ endpoints:
         let cfg_ep: GatewayConfig = serde_saphyr::from_str(yaml_ep).unwrap();
         let compiled_ep = CompiledGateway::compile(&cfg_ep, &metrics).unwrap();
         assert!(compiled_ep.any_access_log);
+    }
+
+    #[test]
+    fn url_template_percent_encodes_non_ascii_utf8_params() {
+        let mut p = String::new();
+        append_encoded_path_param(&mut p, "café");
+        assert_eq!(p, "caf%C3%A9");
+
+        let mut q = String::new();
+        append_encoded_query_param(&mut q, "café&x=1");
+        assert_eq!(q, "caf%C3%A9%26x%3D1");
     }
 }

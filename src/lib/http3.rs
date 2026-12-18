@@ -658,6 +658,7 @@ async fn handle_h3_stream(
     let body_idle_timeout = ctx
         .header_read_timeout
         .min(crate::config::duration::MAX_SAFE_DURATION);
+    const MAX_CONSECUTIVE_EMPTY_DATA_FRAMES: u8 = 4;
     let spawn_body_pump = |mut recv_stream: h3::server::RequestStream<
         <h3_quinn::BidiStream<Bytes> as h3::quic::BidiStream<Bytes>>::RecvStream,
         Bytes,
@@ -666,6 +667,7 @@ async fn handle_h3_stream(
         let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, String>>(16);
         tokio::spawn(async move {
             let mut received_bytes: u64 = initial_received;
+            let mut empty_frames: u8 = 0;
             loop {
                 tokio::select! {
                     biased;
@@ -678,6 +680,7 @@ async fn handle_h3_stream(
                             Ok(Ok(Some(mut chunk))) => {
                                 let bytes = chunk.copy_to_bytes(chunk.remaining());
                                 if !bytes.is_empty() {
+                                    empty_frames = 0;
                                     received_bytes = received_bytes.saturating_add(bytes.len() as u64);
                                     if let Some(expected) = declared_cl {
                                         if received_bytes > expected {
@@ -688,6 +691,13 @@ async fn handle_h3_stream(
                                     }
                                     if tx.send(Ok(Frame::data(bytes))).await.is_err() {
                                         recv_stream.stop_sending(h3::error::Code::H3_NO_ERROR);
+                                        return;
+                                    }
+                                } else {
+                                    empty_frames = empty_frames.saturating_add(1);
+                                    if empty_frames > MAX_CONSECUTIVE_EMPTY_DATA_FRAMES {
+                                        recv_stream.stop_sending(h3::error::Code::H3_REQUEST_INCOMPLETE);
+                                        let _ = tx.send(Err("HTTP/3 too many consecutive empty DATA frames".into())).await;
                                         return;
                                     }
                                 }
@@ -749,13 +759,40 @@ async fn handle_h3_stream(
         // `IncomingReqBody::Buffered(Bytes::new())` (preserving `fast_http1`, retries, and clean
         // HTTP/1.1 framing), while still rejecting RFC 9114 §4.1.2 `Content-Length: 0` + DATA
         // violations and malformed trailers.
+        let mut empty_frames: u8 = 0;
+        let mut probe_deadline: Option<tokio::time::Instant> = None;
         let first_non_empty: Option<Bytes> = loop {
-            match timeout_fast(body_idle_timeout, recv_stream.recv_data()).await {
+            let step_timeout = match probe_deadline {
+                Some(dl) => match dl.checked_duration_since(tokio::time::Instant::now()) {
+                    Some(rem) if !rem.is_zero() => rem,
+                    _ => {
+                        debug!(peer = %peer_addr, "HTTP/3 request body probe exceeded total deadline");
+                        recv_stream.stop_sending(h3::error::Code::H3_REQUEST_INCOMPLETE);
+                        send_stream.stop_stream(h3::error::Code::H3_REQUEST_INCOMPLETE);
+                        return;
+                    }
+                },
+                None => body_idle_timeout,
+            };
+            match timeout_fast(step_timeout, recv_stream.recv_data()).await {
                 Ok(Ok(Some(mut chunk))) => {
                     let bytes = chunk.copy_to_bytes(chunk.remaining());
                     if !bytes.is_empty() {
                         break Some(bytes);
                     }
+                    empty_frames = empty_frames.saturating_add(1);
+                    if empty_frames > MAX_CONSECUTIVE_EMPTY_DATA_FRAMES {
+                        debug!(peer = %peer_addr, "rejecting HTTP/3 stream with excessive empty DATA frames");
+                        recv_stream.stop_sending(h3::error::Code::H3_REQUEST_INCOMPLETE);
+                        send_stream.stop_stream(h3::error::Code::H3_REQUEST_INCOMPLETE);
+                        return;
+                    }
+                    probe_deadline.get_or_insert_with(|| {
+                        crate::proxy::l7::upstream::deadline_after(
+                            tokio::time::Instant::now(),
+                            body_idle_timeout,
+                        )
+                    });
                 }
                 Ok(Ok(None)) => break None,
                 Ok(Err(e)) => {
@@ -816,6 +853,7 @@ async fn handle_h3_stream(
     // HTTP/3 streams never exhaust `arc_swap`'s 8 per-thread fast debt slots.
     let state = ctx.state_holder.load_full();
     let write_timeout = state.config.server.write_timeout;
+    let idle_timeout = state.config.server.idle_timeout;
     let is_head = parts.method == http::Method::HEAD;
 
     let Ok(resp) = handle_h3_request(
@@ -881,6 +919,25 @@ async fn handle_h3_stream(
         return;
     }
 
+    let is_long_lived_stream = crate::proxy::l7::is_grpc_content_type(head.headers())
+        || head
+            .headers()
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| {
+                let t = ct.trim();
+                t.len() >= 17 && t[..17].eq_ignore_ascii_case("text/event-stream")
+            });
+    let upstream_stream_idle = if is_long_lived_stream {
+        None
+    } else {
+        Some(
+            idle_timeout
+                .max(write_timeout)
+                .min(crate::config::duration::MAX_SAFE_DURATION),
+        )
+    };
+
     match timeout_fast(write_timeout, send_stream.send_response(head)).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
@@ -894,7 +951,22 @@ async fn handle_h3_stream(
         }
     }
 
-    while let Some(frame_res) = resp_body.frame().await {
+    loop {
+        let next_frame = if let Some(idle_dur) = upstream_stream_idle {
+            match timeout_fast(idle_dur, resp_body.frame()).await {
+                Ok(opt) => opt,
+                Err(()) => {
+                    debug!(peer = %peer_addr, "HTTP/3 upstream response body read idle timeout");
+                    send_stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
+                    return;
+                }
+            }
+        } else {
+            resp_body.frame().await
+        };
+        let Some(frame_res) = next_frame else {
+            break;
+        };
         match frame_res {
             Ok(frame) => match frame.into_data() {
                 Ok(data) => {

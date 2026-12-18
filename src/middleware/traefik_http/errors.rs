@@ -174,10 +174,11 @@ impl CompiledErrors {
         for (k, v) in forwarding_headers {
             let _ = hdrs.try_insert(k.clone(), v.clone());
         }
-        // Internal recursion-guard header so an error service routed back through Axle cannot loop.
+        // Internal per-process secret recursion-guard header so an error service routed back
+        // through Axle cannot loop, while external clients cannot spoof `X-Axle-Error-Page: 1`.
         let _ = hdrs.try_insert(
             HeaderName::from_static("x-axle-error-page"),
-            HeaderValue::from_static("1"),
+            recursion_guard_token().clone(),
         );
 
         let client = self.custom_client.as_ref().unwrap_or(default_client);
@@ -230,8 +231,22 @@ impl CompiledErrors {
     }
 
     pub fn has_recursion_guard(headers: &HeaderMap) -> bool {
-        headers.contains_key("x-axle-error-page")
+        let expected = recursion_guard_token().as_bytes();
+        headers
+            .get_all("x-axle-error-page")
+            .iter()
+            .any(|hv| crate::middleware::traefik_http::constant_time_eq(hv.as_bytes(), expected))
     }
+}
+
+fn recursion_guard_token() -> &'static HeaderValue {
+    static TOKEN: std::sync::OnceLock<HeaderValue> = std::sync::OnceLock::new();
+    TOKEN.get_or_init(|| {
+        let mut raw = [0u8; 16];
+        aws_lc_rs::rand::fill(&mut raw).expect("OS CSPRNG failure generating recursion guard");
+        let hex = crate::middleware::traefik_http::bytes_to_lower_hex(&raw);
+        HeaderValue::from_str(&hex).expect("hex recursion guard token is valid ASCII")
+    })
 }
 
 #[cfg(test)]
@@ -246,5 +261,16 @@ mod tests {
         assert!(parse_status_range("99").is_err());
         assert!(parse_status_range("600").is_err());
         assert!(parse_status_range("abc").is_err());
+    }
+
+    #[test]
+    fn recursion_guard_rejects_spoofed_static_header_value() {
+        let mut spoofed = HeaderMap::new();
+        spoofed.insert("x-axle-error-page", HeaderValue::from_static("1"));
+        assert!(!CompiledErrors::has_recursion_guard(&spoofed));
+
+        let mut legit = HeaderMap::new();
+        legit.insert("x-axle-error-page", recursion_guard_token().clone());
+        assert!(CompiledErrors::has_recursion_guard(&legit));
     }
 }

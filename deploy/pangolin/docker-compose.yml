@@ -20,6 +20,8 @@ services:
     # `chown -R 65532:65532 ./config/letsencrypt`.
     user: "0:0"
     read_only: true
+    mem_limit: 512m
+    pids_limit: 256
     cap_drop:
       - ALL
     cap_add:
@@ -46,6 +48,15 @@ services:
       - --http-listen=0.0.0.0:80
       - --admin-listen=127.0.0.1:9090
       - --acme-storage=/letsencrypt
+      # Optional features:
+      # - --http3
+      # - --access-log-file=/var/log/axle/access.log
+      # - --traefik-api
+      # - --traefik-metrics
+      # - --ping-on-web
+      # Upstream HTTPS certificates are verified by default; uncomment only if proxying to
+      # self-signed HTTPS backends without per-service serversTransport rootCAs/insecureSkipVerify:
+      # - --insecure-skip-verify
     volumes:
       - ./config/traefik:/etc/traefik:ro
       # Reuses existing Traefik acme.json automatically on first boot (zero LE rate-limit hits)

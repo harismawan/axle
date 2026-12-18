@@ -212,8 +212,24 @@ impl AcmeStorage {
     /// so one malformed entry never aborts migration of valid certificates. When multiple entries
     /// share the same main domain across resolvers, selects the certificate with the latest `notAfter`.
     pub fn import_traefik_acme_json(&self, path: &Path) -> usize {
-        let Ok(bytes) = fs::read(path) else {
-            return 0;
+        // Read-only migration import follows symlinks (e.g. Kubernetes Secret volume mounts)
+        // while still bounding size and rejecting FIFOs/device nodes.
+        let bytes = match crate::util::read_bounded_regular_file(
+            path,
+            "acme.json",
+            MAX_ACME_JSON_BYTES,
+            true,
+        ) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return 0,
+            Err(e) => {
+                warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "failed to read Traefik acme.json for migration import"
+                );
+                return 0;
+            }
         };
         let Ok(root) = serde_json::from_slice::<HashMap<String, serde_json::Value>>(&bytes) else {
             warn!(path = %path.display(), "failed to parse Traefik acme.json for migration import");

@@ -149,6 +149,11 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
                         errors.push(
                             "server.admin_listen must not be identical to server.listen".into(),
                         );
+                    } else if admin_addr.port() != 0
+                        && socket_addrs_overlap(admin_addr, listen_addr)
+                    {
+                        errors
+                            .push("server.admin_listen must not overlap with server.listen".into());
                     }
                 }
             }
@@ -176,6 +181,10 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
                         errors.push(
                             "server.http_listen must not be identical to server.listen".into(),
                         );
+                    } else if http_addr.port() != 0 && socket_addrs_overlap(http_addr, listen_addr)
+                    {
+                        errors
+                            .push("server.http_listen must not overlap with server.listen".into());
                     }
                 }
                 if let Some(Ok(admin_addr)) = parsed_admin_listen {
@@ -183,6 +192,10 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
                         errors.push(
                             "server.http_listen must not be identical to server.admin_listen"
                                 .into(),
+                        );
+                    } else if http_addr.port() != 0 && socket_addrs_overlap(http_addr, admin_addr) {
+                        errors.push(
+                            "server.http_listen must not overlap with server.admin_listen".into(),
                         );
                     }
                 }
@@ -330,6 +343,18 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         ));
     }
 
+    if cfg.server.http3_advertised_port == Some(0) {
+        errors.push("server.http3_advertised_port must be between 1 and 65535".into());
+    }
+    if cfg
+        .server
+        .tls
+        .as_ref()
+        .is_some_and(|t| t.http3_advertised_port == Some(0))
+    {
+        errors.push("server.tls.http3_advertised_port must be between 1 and 65535".into());
+    }
+
     if !(1024..=196_608).contains(&cfg.server.http3_max_field_section_size) {
         errors.push(
             "server.http3_max_field_section_size must be between 1024 and 196608 (192 KiB)".into(),
@@ -349,6 +374,30 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
             "server.cache_max_bytes ({}) must not exceed server.cache_total_max_bytes ({})",
             cfg.server.cache_max_bytes, cfg.server.cache_total_max_bytes
         ));
+    }
+
+    fn validate_compression_default_encoding(
+        prefix: &str,
+        comp: &super::CompressionConfig,
+        errors: &mut Vec<String>,
+    ) {
+        if let Some(def) = comp.default_encoding.as_deref() {
+            let norm = def.trim();
+            if !norm.is_empty()
+                && !norm.eq_ignore_ascii_case("gzip")
+                && !norm.eq_ignore_ascii_case("br")
+                && !norm.eq_ignore_ascii_case("brotli")
+                && !norm.eq_ignore_ascii_case("identity")
+                && !norm.eq_ignore_ascii_case("none")
+            {
+                errors.push(format!(
+                    "{prefix}.compression.default_encoding '{def}' must be 'gzip', 'br', 'brotli', 'identity', or 'none'"
+                ));
+            }
+        }
+    }
+    if let Some(comp) = &cfg.server.compression {
+        validate_compression_default_encoding("server", comp, &mut errors);
     }
 
     check_duration_bounds(
@@ -609,12 +658,18 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         if a.port() != b.port() {
             return false;
         }
-        if a.ip() == b.ip() {
+        let (ai, bi) = (a.ip().to_canonical(), b.ip().to_canonical());
+        if ai == bi {
             return true;
         }
-        // Unspecified bind (0.0.0.0 or ::) overlaps any specific address on the same port
-        // (and dual-stack [::] can overlap IPv4 on Linux with IPV6_V6ONLY=0).
-        a.ip().is_unspecified() || b.ip().is_unspecified()
+        // IPv6 unspecified `[::]` can overlap IPv4 on dual-stack (IPV6_V6ONLY=0) systems;
+        // IPv4 unspecified `0.0.0.0` (including canonicalized `[::ffff:0.0.0.0]`) only overlaps
+        // IPv4 addresses (not specific IPv6).
+        let is_v6_unspec = |ip: IpAddr| matches!(ip, IpAddr::V6(v6) if v6.is_unspecified());
+        if is_v6_unspec(ai) || is_v6_unspec(bi) {
+            return true;
+        }
+        matches!((ai, bi), (IpAddr::V4(x), IpAddr::V4(y)) if x.is_unspecified() || y.is_unspecified())
     }
 
     fn is_valid_l4_backend(raw: &str) -> bool {
@@ -941,7 +996,15 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         if let Some(cm) = ep.cache_max_bytes {
             if cm == 0 {
                 errors.push(format!("{prefix}: cache_max_bytes must be greater than 0"));
+            } else if cm > cfg.server.cache_total_max_bytes {
+                errors.push(format!(
+                    "{prefix}: cache_max_bytes ({cm}) must not exceed server.cache_total_max_bytes ({})",
+                    cfg.server.cache_total_max_bytes
+                ));
             }
+        }
+        if let Some(comp) = &ep.compression {
+            validate_compression_default_encoding(&prefix, comp, &mut errors);
         }
 
         if let Some(swr) = ep.cache_stale_while_revalidate {
@@ -1417,9 +1480,9 @@ fn validate_backend(
             errors,
         );
         if let Some(code) = cb.response_code {
-            if !(100..=599).contains(&code) {
+            if !(200..=599).contains(&code) {
                 errors.push(format!(
-                    "{b_prefix}.circuit_breaker.response_code ({code}) must be between 100 and 599"
+                    "{b_prefix}.circuit_breaker.response_code ({code}) must be between 200 and 599"
                 ));
             }
         }
@@ -2205,6 +2268,13 @@ fn validate_auth(
                 false,
                 errors,
             );
+            if let Some(code) = cb.response_code {
+                if !(200..=599).contains(&code) {
+                    errors.push(format!(
+                        "{prefix}.introspection.circuit_breaker.response_code ({code}) must be between 200 and 599"
+                    ));
+                }
+            }
         }
     }
 }

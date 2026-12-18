@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Full Pangolin / Traefik v3 parity (#42)**:
+  - Native HTTP middlewares: `basicAuth`, `digestAuth`, `forwardAuth`, `ipAllowList`/`ipWhiteList`, `inFlightReq`, `buffering`, `errors`, `compress`, `circuitBreaker`, `retry`, `redirectRegex`, `stripPrefixRegex`, `replacePath`, `contentType`, plus `--web-middlewares`, `--websecure-middlewares`, and `--allow-encoded-slash`.
+  - Services & transports: `weighted`, `mirroring`, and `failover` services, active `healthCheck`, `serversTransport` (`rootCAs`, mTLS `certificates`, `disableHTTP2`, `forwardingTimeouts`), and inbound `--proxy-protocol`.
+  - L4 TCP/UDP parity: `HostSNI`/`HostSNIRegexp`/`ClientIP` routing, TLS passthrough & termination with per-route `tls.options`, TCP `ipAllowList`/`inFlightConn`, L4 access logs, `--l4-bind-ip`, and custom `--tcp-entrypoint`/`--udp-entrypoint`.
+  - ACME v2 & security integrations: TLS-ALPN-01 (`--acme-challenge`), per-resolver challenges (`--acme-resolver`), EAB, 7 native DNS-01 providers (`cloudflare`, `digitalocean`, `porkbun`, `hetzner`, `duckdns`, `desec`, `route53`) + `webhook`, `--acme-export-traefik-json`, `tls.certificates`/`tls.stores`, CrowdSec `stream` mode + Turnstile/hCaptcha/reCAPTCHA challenges, native GeoBlock MaxMind DB v2 (`.mmdb`) middleware, read-only Traefik v3 REST API (`--traefik-api`), `--ping-on-web`, and `--traefik-metrics`.
+
+### Security & Fixed
+- **Breaking default change (`axle pangolin`)**: Upstream HTTPS certificate verification is now enabled by default (`insecure_skip_verify = false`). Pass `--insecure-skip-verify` to opt out globally or configure per-service `serversTransport` (`rootCAs` / `insecureSkipVerify`).
+- **Hardened middleware, proxy, and control-plane security (#46)**:
+  - Stripped spoofable gateway identity and claim headers before auth/Badger via a zero-hash single-pass scan; separated Cloudflare-only vs explicit `trust_ip` in Badger; hardened `basicAuth` (constant-time full scan, matching-cost dummy hash, 4 KiB password cap, blocking semaphore returning `503` + `Retry-After`), `digestAuth` (enforced `qop="auth"`, 128-bit CSPRNG salt, RFC 7616 sliding-window min-heap replay protection), `errors` (per-process CSPRNG recursion guard), and JWT (`propagate_claims` header blocklist, bounded stale JWKS age).
+  - Private-key zeroization (`ZeroizingBytes`) + Unix `0o077` warnings; fail-closed TCP TLS acceptor, invalid `redirectRegex`/`replacePathRegex`, `circuitBreaker` `1xx`, and unsupported regex alphanumeric escapes; 4-valued Kleene `matches_host_only`; quote-aware `sanitize_router_rule` and two-pass `redact_url_secrets`.
+  - Graceful spill to `ProxyBody::PrefixedStream`/`FastHttp1Stream` on oversized optional compression/autoDetect responses (reading `Content-Length` before stripping); HTTP/3 empty `DATA` frame cap & upstream idle timeout; H1 `1xx` cap & typed deterministic framing errors; supervised `http3`/`admin` tasks; stricter config validation (`socket_addrs_overlap`, `compression.default_encoding`, `http3_advertised_port`, `cache_max_bytes`, 32 MiB config file cap).
+  - K8s: `LeaseObjectMeta` (avoiding `managedFields` retention/cloning on watched resources), `Secret` zeroization on `Drop`, deferred hostnameless SAN SNI extraction, H2 keepalive PINGs + `410` exponential backoff, and `spawn_blocking` reconcile/reload.
+  - ACME & Redis: Route53 public-zone filtering (`maxitems=100`, skip private VPC zones), REST DNS fast-fail on 401/403/429/5xx, 3-attempt `badNonce` retry, per-order backoff + `accountDoesNotExist` recovery, symlink-safe `import_traefik_acme_json`, anchored batched GCRA age (#44), per-slot `consecutive_timeouts` Redis eviction, and subscriber backoff.
+  - CI/packaging: `rust-version = "1.100"`, `--locked` + single-feature `k8s`/`pangolin` clippy checks, keyless Cosign signing for `checksums.txt` (`checksums.txt.sigstore.json`), PSA `restricted` K8s controller namespace, and Compose resource limits.
+
+### Performance
+- **Lock-free hot-path & memory optimizations (#43, #46)**: Replaced global TLS policy `Mutex` with lock-free `ArcSwap`, switched `holder.load()` to `load_full()` across `.await`, added `MethodMap<T>`, `PrefixMap::max_prefix_len` pruning, FNV-1a Traefik exact-host index, O(1) `VecDeque` `FastH1Pool` expiry reusing `conn.idle_since`, contiguous sharded metric buckets, 16-shard seeded CrowdSec LAPI cache, zero-alloc streaming `SimpleRegex::is_match`, zero-copy MMDB lookups, thread-local UDP scratch buffer, single-blocking small static reads, and shared utility deduplication.
+
 ## [0.1.6] - 2026-12-17
 
 ### Security & Fixed

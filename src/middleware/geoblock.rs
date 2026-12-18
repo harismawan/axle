@@ -417,7 +417,7 @@ fn extract_ip_from_header(
         for part in s.rsplit(',') {
             let trimmed = part.trim();
             if trimmed.is_empty() {
-                continue;
+                return last_valid;
             }
             let Ok(ip) = trimmed.parse::<IpAddr>() else {
                 return last_valid;
@@ -823,17 +823,13 @@ fn read_control_header(section: &[u8], pos: usize) -> Result<(u8, usize, usize),
     Ok((type_id, size, p))
 }
 
-fn read_utf8_string(
-    section: &[u8],
-    pos: usize,
-    depth: u8,
-) -> Result<(String, usize), &'static str> {
+fn read_utf8_str(section: &[u8], pos: usize, depth: u8) -> Result<(&str, usize), &'static str> {
     if depth > MAX_MMDB_DEPTH {
         return Err("MMDB recursion depth exceeded");
     }
     let (type_id, size_or_ptr, next_pos) = read_control_header(section, pos)?;
     if type_id == 1 {
-        let (s, _) = read_utf8_string(section, size_or_ptr, depth + 1)?;
+        let (s, _) = read_utf8_str(section, size_or_ptr, depth + 1)?;
         return Ok((s, next_pos));
     }
     if type_id != 2 {
@@ -846,10 +842,17 @@ fn read_utf8_string(
         .checked_add(size_or_ptr)
         .ok_or("string length overflow")?;
     let bytes = section.get(next_pos..end).ok_or("truncated UTF-8 string")?;
-    let s = std::str::from_utf8(bytes)
-        .map_err(|_| "invalid UTF-8 string")?
-        .to_string();
+    let s = std::str::from_utf8(bytes).map_err(|_| "invalid UTF-8 string")?;
     Ok((s, end))
+}
+
+fn read_utf8_string(
+    section: &[u8],
+    pos: usize,
+    depth: u8,
+) -> Result<(String, usize), &'static str> {
+    let (s, end) = read_utf8_str(section, pos, depth)?;
+    Ok((s.to_string(), end))
 }
 
 fn read_uint(section: &[u8], pos: usize, depth: u8) -> Result<(u64, usize), &'static str> {
@@ -946,7 +949,7 @@ fn extract_country_from_record(
 
     let mut registered_fallback: Option<String> = None;
     for _ in 0..size_or_ptr {
-        let (key, after_key) = read_utf8_string(section, p, depth + 1)?;
+        let (key, after_key) = read_utf8_str(section, p, depth + 1)?;
         p = after_key;
         if key == "country" {
             let (cc, after_val) = extract_iso_code_map(section, p, depth + 1)?;
@@ -991,10 +994,10 @@ fn extract_iso_code_map(
 
     let mut found: Option<String> = None;
     for _ in 0..size_or_ptr {
-        let (key, after_key) = read_utf8_string(section, p, depth + 1)?;
+        let (key, after_key) = read_utf8_str(section, p, depth + 1)?;
         p = after_key;
         if key == "iso_code" {
-            let (val, after_val) = read_utf8_string(section, p, depth + 1)?;
+            let (val, after_val) = read_utf8_str(section, p, depth + 1)?;
             p = after_val;
             let trimmed = val.trim();
             if !trimmed.is_empty() {

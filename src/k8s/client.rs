@@ -9,7 +9,7 @@ use hyper::body::Incoming;
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
-use hyper_util::rt::TokioExecutor;
+use hyper_util::rt::{TokioExecutor, TokioTimer};
 use parking_lot::RwLock;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -403,7 +403,11 @@ impl KubeClient {
             .wrap_connector(http_conn);
 
         let client = Client::builder(TokioExecutor::new())
+            .timer(TokioTimer::new())
             .pool_idle_timeout(Duration::from_secs(90))
+            .http2_keep_alive_interval(Duration::from_secs(30))
+            .http2_keep_alive_timeout(Duration::from_secs(10))
+            .http2_keep_alive_while_idle(true)
             .build(https);
 
         Ok(Self {
@@ -856,6 +860,14 @@ impl KubeClient {
                         resource = resource_label,
                         "k8s WATCH returned 410 Gone; relisting"
                     );
+                    if watch_started.elapsed() < FAST_WATCH_CLOSE_THRESHOLD {
+                        tokio::select! {
+                            _ = shutdown.changed() => return,
+                            _ = tokio::time::sleep(backoff) => {}
+                        }
+                        backoff = (backoff * 2).min(max_backoff);
+                        error_relist = true;
+                    }
                     break;
                 }
                 if !status.is_success() {
@@ -1055,20 +1067,24 @@ impl KubeClient {
                     }
                 }
 
+                let mut backed_off = false;
                 if !stream_err
                     && (saw_event || watch_started.elapsed() >= FAST_WATCH_CLOSE_THRESHOLD)
                 {
                     backoff = Duration::from_millis(250);
-                } else if !need_relist || stream_err {
+                } else {
+                    // Also back off on fast in-stream `410 Gone` / `Expired` loops so a stale
+                    // LIST resourceVersion can never spin tight LIST -> WATCH(410) storms.
                     tokio::select! {
                         _ = shutdown.changed() => return,
                         _ = tokio::time::sleep(backoff) => {}
                     }
                     backoff = (backoff * 2).min(max_backoff);
+                    backed_off = true;
                 }
 
                 if need_relist {
-                    error_relist = stream_err;
+                    error_relist = stream_err || backed_off;
                     break;
                 }
             }

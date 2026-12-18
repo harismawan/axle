@@ -409,15 +409,114 @@ fn truncate_log_field(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-fn is_sensitive_query_param(key: &str) -> bool {
-    key.eq_ignore_ascii_case("p_session_request")
+#[inline]
+pub(crate) fn is_sensitive_query_param(key: &str) -> bool {
+    if key.eq_ignore_ascii_case("p_session_request")
         || key.eq_ignore_ascii_case("p_token")
         || key.eq_ignore_ascii_case("access_token")
+        || key.eq_ignore_ascii_case("refresh_token")
+        || key.eq_ignore_ascii_case("id_token")
+        || key.eq_ignore_ascii_case("client_secret")
+        || key.eq_ignore_ascii_case("code")
+        || key.eq_ignore_ascii_case("jwt")
+        || key.eq_ignore_ascii_case("session_id")
+        || key.eq_ignore_ascii_case("auth")
         || key.eq_ignore_ascii_case("token")
         || key.eq_ignore_ascii_case("api_key")
         || key.eq_ignore_ascii_case("apikey")
         || key.eq_ignore_ascii_case("secret")
         || key.eq_ignore_ascii_case("password")
+        || key.eq_ignore_ascii_case("passwd")
+        || key.eq_ignore_ascii_case("x-amz-security-token")
+        || key.eq_ignore_ascii_case("x-amz-credential")
+        || key.eq_ignore_ascii_case("x-amz-signature")
+        || key.eq_ignore_ascii_case("sig")
+        || key.eq_ignore_ascii_case("signature")
+    {
+        return true;
+    }
+    let bytes = key.as_bytes();
+    let ends_with_ci = |suffix: &[u8]| {
+        bytes.len() > suffix.len()
+            && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+    };
+    ends_with_ci(b"_token")
+        || ends_with_ci(b"-token")
+        || ends_with_ci(b"_secret")
+        || ends_with_ci(b"-secret")
+        || ends_with_ci(b"_key")
+        || ends_with_ci(b"-key")
+        || ends_with_ci(b"_password")
+        || ends_with_ci(b"-password")
+}
+
+/// Redact sensitive query parameters (`?api_key=...`) in an arbitrary URL/path string.
+fn redact_query_params(raw: &str) -> std::borrow::Cow<'_, str> {
+    let Some((before_q, rest)) = raw.split_once('?') else {
+        return std::borrow::Cow::Borrowed(raw);
+    };
+    let (query, frag) = match rest.split_once('#') {
+        Some((q, f)) => (q, Some(f)),
+        None => (rest, None),
+    };
+    let mut changed = false;
+    let mut rebuilt = String::new();
+    for (idx, part) in query.split('&').enumerate() {
+        let (k, has_val) = match part.split_once('=') {
+            Some((k, _)) => (k, true),
+            None => (part, false),
+        };
+        let decoded_k = decode_query_key_for_redaction(k);
+        if has_val && is_sensitive_query_param(decoded_k.as_ref()) {
+            if !changed {
+                rebuilt.reserve(raw.len() + 16);
+                rebuilt.push_str(before_q);
+                rebuilt.push('?');
+                for (prev_idx, prev_part) in query.split('&').take(idx).enumerate() {
+                    if prev_idx > 0 {
+                        rebuilt.push('&');
+                    }
+                    rebuilt.push_str(prev_part);
+                }
+                changed = true;
+            }
+            if idx > 0 {
+                rebuilt.push('&');
+            }
+            rebuilt.push_str(k);
+            rebuilt.push_str("=[REDACTED]");
+        } else if changed {
+            if idx > 0 {
+                rebuilt.push('&');
+            }
+            rebuilt.push_str(part);
+        }
+    }
+    if !changed {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    if let Some(f) = frag {
+        rebuilt.push('#');
+        rebuilt.push_str(f);
+    }
+    std::borrow::Cow::Owned(rebuilt)
+}
+
+/// Redact both URL userinfo (`user:pass@`) and sensitive query parameters (`?api_key=...`) in
+/// arbitrary URL strings (shared by `access_log` and `traefik_api`).
+///
+/// Redacts query parameters BEFORE `redact_url_userinfo` so an `@` inside an earlier query value
+/// (e.g. `?email=alice@example.com&api_key=s3cr3t`) cannot strip `?` and leak trailing secrets;
+/// if `redact_url_userinfo` modifies the URL (e.g. `?` inside userinfo `user:p?ss@host/p?token=x`),
+/// runs query redaction once more on the redacted URL.
+pub(crate) fn redact_url_secrets(raw: &str) -> std::borrow::Cow<'_, str> {
+    let q_first = redact_query_params(raw);
+    match crate::config::redact_url_userinfo(q_first.as_ref()) {
+        std::borrow::Cow::Borrowed(_) => q_first,
+        std::borrow::Cow::Owned(userinfo_redacted) => {
+            std::borrow::Cow::Owned(redact_query_params(&userinfo_redacted).into_owned())
+        }
+    }
 }
 
 fn decode_query_key_for_redaction(raw: &str) -> std::borrow::Cow<'_, str> {
@@ -770,5 +869,21 @@ mod tests {
         assert_eq!(v["ClientHost"], "2001:db8::1");
         assert_eq!(v["ClientPort"], "54321");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redact_url_secrets_handles_at_in_query_and_question_in_userinfo() {
+        let u1 =
+            redact_url_secrets("https://example.com/hook?email=alice@example.com&api_key=s3cr3t");
+        assert!(!u1.contains("s3cr3t"), "got {u1}");
+        assert!(u1.contains("api_key=[REDACTED]"), "got {u1}");
+
+        let u2 = redact_url_secrets("/login?email=a@b.com&token=t0k3n");
+        assert!(!u2.contains("t0k3n"), "got {u2}");
+
+        let u3 = redact_url_secrets("https://user:p?ss@example.com/hook?token=xyz999");
+        assert!(!u3.contains("p?ss"), "got {u3}");
+        assert!(!u3.contains("xyz999"), "got {u3}");
+        assert!(u3.contains("token=[REDACTED]"), "got {u3}");
     }
 }

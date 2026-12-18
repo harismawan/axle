@@ -1263,27 +1263,163 @@ pub async fn execute_passthrough_backend(
         }
 
         let (mut resp_parts, resp_body) = resp.into_parts();
+        // Read Content-Length BEFORE `strip_hop_by_hop_in_place` removes it on non-HEAD requests
+        // so large known-size downloads bypass optional compression/autoDetect inspection buffering
+        // and stream directly with preserved downstream framing.
+        let known_cl = resp_parts
+            .headers
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .or_else(|| {
+                use hyper::body::Body as _;
+                resp_body
+                    .size_hint()
+                    .exact()
+                    .and_then(|n| usize::try_from(n).ok())
+            });
         strip_hop_by_hop_in_place(&mut resp_parts.headers, false, preserve_content_length);
-
         #[cfg(feature = "pangolin")]
         let compress_buffer = !is_ws
             && endpoint.pangolin.is_some()
             && endpoint.compression.as_ref().is_some_and(|c| {
                 c.enabled
                     && c.could_compress_headers(&resp_parts.headers)
-                    && resp_parts
-                        .headers
-                        .get(http::header::CONTENT_LENGTH)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.trim().parse::<usize>().ok())
-                        .is_none_or(|cl| cl <= effective_resp_max_bytes)
+                    && known_cl.is_none_or(|cl| cl <= effective_resp_max_bytes)
             });
         #[cfg(not(feature = "pangolin"))]
         let compress_buffer = false;
         let auto_detect_buffer = content_type_auto_detect
-            && !resp_parts.headers.contains_key(http::header::CONTENT_TYPE);
+            && !resp_parts.headers.contains_key(http::header::CONTENT_TYPE)
+            && known_cl.is_none_or(|cl| cl <= effective_resp_max_bytes);
 
-        if must_buffer_resp || compress_buffer || auto_detect_buffer {
+        // Optional inspection path (compression or contentType.autoDetect without cache/max_response_body):
+        // buffer up to `effective_resp_max_bytes`, and if a chunked/H2 response exceeds the cap,
+        // spill gracefully to `ProxyBody::PrefixedStream` instead of breaking large downloads with 502.
+        if !must_buffer_resp && (compress_buffer || auto_detect_buffer) {
+            use http_body_util::BodyExt as _;
+            let mut body_in = resp_body;
+            let mut buf = bytes::BytesMut::new();
+            let mut spilled_tail: Option<Bytes> = None;
+            let mut read_err: Option<(BackendCallError, bool)> = None;
+            loop {
+                let frame_res = if need_inner_timeout {
+                    match tokio::time::timeout_at(attempt_deadline, body_in.frame()).await {
+                        Ok(f) => f,
+                        Err(_) => {
+                            read_err = Some((
+                                BackendCallError {
+                                    status: StatusCode::GATEWAY_TIMEOUT,
+                                    message: "upstream body read timed out".into(),
+                                },
+                                true,
+                            ));
+                            break;
+                        }
+                    }
+                } else {
+                    body_in.frame().await
+                };
+                match frame_res {
+                    Some(Ok(frame)) => {
+                        if let Ok(data) = frame.into_data() {
+                            if buf.len().saturating_add(data.len()) > effective_resp_max_bytes {
+                                // Keep the spilling frame separate instead of extending the full
+                                // `BytesMut`, avoiding a ~2x peak reallocation on spill.
+                                spilled_tail = Some(data);
+                                break;
+                            }
+                            buf.extend_from_slice(&data);
+                        }
+                    }
+                    Some(Err(e)) => {
+                        read_err = Some((
+                            BackendCallError {
+                                status: StatusCode::BAD_GATEWAY,
+                                message: format!("upstream body read failed: {e}"),
+                            },
+                            true,
+                        ));
+                        break;
+                    }
+                    None => break,
+                }
+            }
+            if let Some((err, is_backend_fault)) = read_err {
+                if is_backend_fault {
+                    metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+                    backend.record_passive_outcome(host_slot.as_deref(), true);
+                    if let Some(delay) = upstream::try_acquire_retry_delay(
+                        backend,
+                        metrics,
+                        attempt,
+                        max_attempts,
+                        endpoint_deadline,
+                    ) {
+                        prev_host_slot = host_slot;
+                        last_err = Some(err);
+                        drop(body_in);
+                        drop(host_in_flight);
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        continue;
+                    }
+                }
+                last_err = Some(err);
+                break;
+            }
+            upstream::record_backend_status_outcome(
+                backend,
+                metrics,
+                host_slot.as_deref(),
+                &mut cb_permit,
+                status.is_server_error(),
+            );
+            #[cfg(feature = "pangolin")]
+            if let Some(sc_hv) = sticky_set_cookie {
+                let _ = resp_parts
+                    .headers
+                    .try_append(http::header::SET_COOKIE, sc_hv);
+            }
+            if let Some(tail) = spilled_tail {
+                let prefix0 = buf.freeze();
+                #[cfg(feature = "pangolin")]
+                if auto_detect_buffer {
+                    let sample = if !prefix0.is_empty() {
+                        &prefix0[..]
+                    } else {
+                        &tail[..]
+                    };
+                    let sniffed = crate::proxy::l7::detect_basic_content_type(sample);
+                    resp_parts.headers.insert(
+                        http::header::CONTENT_TYPE,
+                        HeaderValue::from_static(sniffed),
+                    );
+                }
+                return Ok(PassthroughResponse {
+                    status,
+                    headers: resp_parts.headers,
+                    body: PassthroughBody::Stream(ProxyBody::PrefixedStream(Box::new(
+                        crate::proxy::l7::PrefixedIncomingStream {
+                            prefix: [
+                                (!prefix0.is_empty()).then_some(prefix0),
+                                (!tail.is_empty()).then_some(tail),
+                            ],
+                            incoming: body_in,
+                            _host_in_flight: host_in_flight,
+                        },
+                    ))),
+                });
+            }
+            return Ok(PassthroughResponse {
+                status,
+                headers: resp_parts.headers,
+                body: PassthroughBody::Buffered(buf.freeze()),
+            });
+        }
+
+        if must_buffer_resp {
             let body_res = if need_inner_timeout {
                 match tokio::time::timeout_at(
                     attempt_deadline,

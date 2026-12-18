@@ -158,6 +158,25 @@ fn compile_propagate_claims(
         let hn = HeaderName::from_bytes(hdr.as_bytes()).map_err(|e| {
             ConfigError::Compile(format!("invalid propagate_claims header '{hdr}': {e}"))
         })?;
+        let lower = hn.as_str();
+        if matches!(
+            lower,
+            "host"
+                | "content-length"
+                | "transfer-encoding"
+                | "connection"
+                | "keep-alive"
+                | "proxy-connection"
+                | "te"
+                | "trailer"
+                | "upgrade"
+                | "proxy-authenticate"
+                | "proxy-authorization"
+        ) {
+            return Err(ConfigError::Compile(format!(
+                "propagate_claims header '{hdr}' is a forbidden hop-by-hop or framing header"
+            )));
+        }
         out.push((claim.clone(), hn));
     }
     Ok(out)
@@ -1368,6 +1387,21 @@ impl JwksCache {
         }
     }
 
+    /// Maximum stale age for cached JWKS keys during prolonged JWKS endpoint outages (fails closed
+    /// once exceeded so revoked keys cannot remain trusted indefinitely).
+    #[inline]
+    fn max_stale_age(&self) -> Duration {
+        self.refresh_interval
+            .saturating_mul(10)
+            .max(Duration::from_secs(3600))
+    }
+
+    #[inline]
+    fn is_within_stale_cap(&self, snap: &JwksSnapshot) -> bool {
+        snap.fetched_at
+            .is_some_and(|t| t.elapsed() < self.max_stale_age())
+    }
+
     async fn resolve_key(
         &self,
         kid: Option<&str>,
@@ -1384,8 +1418,10 @@ impl JwksCache {
             .is_some_and(|t| t.elapsed() < self.failure_cooldown);
 
         if is_fresh || in_failure_cooldown {
-            if let Some(key) = Self::lookup(&snap, kid, expected_alg) {
-                return Some(key);
+            if is_fresh || self.is_within_stale_cap(&snap) {
+                if let Some(key) = Self::lookup(&snap, kid, expected_alg) {
+                    return Some(key);
+                }
             }
             // During failure cooldown, do not retry even for unknown kids
             if in_failure_cooldown {
@@ -1402,7 +1438,11 @@ impl JwksCache {
             .last_failure_at
             .is_some_and(|t| t.elapsed() < self.failure_cooldown)
         {
-            return Self::lookup(&snap2, kid, expected_alg);
+            return if self.is_within_stale_cap(&snap2) {
+                Self::lookup(&snap2, kid, expected_alg)
+            } else {
+                None
+            };
         }
         let is_fresh2 = snap2
             .fetched_at
@@ -1421,18 +1461,32 @@ impl JwksCache {
         }
 
         if let Err(err) = self.fetch_and_store(client).await {
-            warn!(jwks_url = %crate::config::redact_url_userinfo(&self.url), error = %err, "failed to refresh JWKS; serving stale keys during cooldown");
-            // Preserve stale keys while recording failure timestamp to rate-limit retries
-            self.snapshot.store(Arc::new(JwksSnapshot {
-                keys_by_kid: snap2.keys_by_kid.clone(),
-                fallback_key: snap2.fallback_key.clone(),
-                fetched_at: snap2.fetched_at,
-                last_failure_at: Some(Instant::now()),
-            }));
+            let keep_stale = self.is_within_stale_cap(&snap2);
+            if keep_stale {
+                warn!(jwks_url = %crate::config::redact_url_userinfo(&self.url), error = %err, "failed to refresh JWKS; serving stale keys during cooldown");
+                self.snapshot.store(Arc::new(JwksSnapshot {
+                    keys_by_kid: snap2.keys_by_kid.clone(),
+                    fallback_key: snap2.fallback_key.clone(),
+                    fetched_at: snap2.fetched_at,
+                    last_failure_at: Some(Instant::now()),
+                }));
+            } else {
+                warn!(jwks_url = %crate::config::redact_url_userinfo(&self.url), error = %err, "failed to refresh JWKS and stale key cap exceeded; failing closed");
+                self.snapshot.store(Arc::new(JwksSnapshot {
+                    keys_by_kid: HashMap::new(),
+                    fallback_key: None,
+                    fetched_at: None,
+                    last_failure_at: Some(Instant::now()),
+                }));
+            }
         }
 
         let updated = self.snapshot.load();
-        Self::lookup(&updated, kid, expected_alg)
+        if self.is_within_stale_cap(&updated) {
+            Self::lookup(&updated, kid, expected_alg)
+        } else {
+            None
+        }
     }
 
     fn lookup(

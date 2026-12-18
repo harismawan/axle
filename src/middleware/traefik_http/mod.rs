@@ -212,7 +212,7 @@ impl CompiledIpStrategy {
                     for part in raw.rsplit(',') {
                         let trimmed = part.trim();
                         if trimmed.is_empty() {
-                            continue;
+                            return None;
                         }
                         let ip = trimmed.parse::<IpAddr>().ok()?.to_canonical();
                         if !excluded.iter().any(|net| net.contains(&ip)) {

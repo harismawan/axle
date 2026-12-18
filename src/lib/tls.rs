@@ -12,6 +12,50 @@ use tokio_rustls::TlsAcceptor;
 /// Maximum bytes read from a single TLS certificate, key, CA bundle, or CRL file (4 MiB).
 pub(crate) const MAX_TLS_FILE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Drop guard that scrubs private key PEM bytes in memory using volatile writes.
+struct ZeroizingBytes(Vec<u8>);
+
+impl std::ops::Deref for ZeroizingBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for ZeroizingBytes {
+    fn drop(&mut self) {
+        for b in self.0.iter_mut() {
+            // SAFETY: `b` is a valid mutable reference to an initialized `u8`.
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Read a private key PEM file with bounded size, warning on overly permissive Unix file modes
+/// (`0o077`), and zeroize the PEM buffer on drop.
+fn read_bounded_private_key_file(
+    path: &str,
+    label: &str,
+    max_bytes: usize,
+) -> io::Result<ZeroizingBytes> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Ok(meta) = std::fs::metadata(path) {
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                tracing::warn!(
+                    path,
+                    mode = format_args!("{mode:04o}"),
+                    "{label} has overly permissive Unix permissions (recommended 0600)"
+                );
+            }
+        }
+    }
+    read_bounded_tls_file(path, label, max_bytes).map(ZeroizingBytes)
+}
+
 /// Open and read a regular TLS PEM file with `O_NONBLOCK` on Unix (preventing hangs on FIFOs or
 /// device nodes like `/dev/zero`) and an explicit upper byte cap.
 pub(crate) fn read_bounded_tls_file(
@@ -705,7 +749,8 @@ pub fn build_tls_acceptor(tls: &TlsConfig) -> io::Result<TlsAcceptor> {
 
     if has_legacy {
         let cert_pem = read_bounded_tls_file(&tls.cert_path, "tls.cert_path", MAX_TLS_FILE_BYTES)?;
-        let key_pem = read_bounded_tls_file(&tls.key_path, "tls.key_path", MAX_TLS_FILE_BYTES)?;
+        let key_pem =
+            read_bounded_private_key_file(&tls.key_path, "tls.key_path", MAX_TLS_FILE_BYTES)?;
         let ck = Arc::new(parse_certified_key_from_pem(
             &cert_pem,
             &key_pem,
@@ -720,7 +765,7 @@ pub fn build_tls_acceptor(tls: &TlsConfig) -> io::Result<TlsAcceptor> {
             "tls.certificates.cert_path",
             MAX_TLS_FILE_BYTES,
         )?;
-        let key_pem = read_bounded_tls_file(
+        let key_pem = read_bounded_private_key_file(
             &cert.key_path,
             "tls.certificates.key_path",
             MAX_TLS_FILE_BYTES,
@@ -901,41 +946,50 @@ impl QuicTransportSettings {
     }
 }
 
-/// Weak-referenced table mapping live `Arc<rustls::ServerConfig>` instances to their exact
-/// listener mTLS policy hash computed from the exact CA/CRL bytes parsed when building the
-/// acceptor. Because lookups upgrade the `Weak` and check `Arc::ptr_eq`, freed address reuse
-/// cannot collide, and TCP/H3 connections record the exact policy hash of the acceptor that
-/// performed their handshake without TOCTOU races against `state_holder` swaps.
+/// Lock-free weak-referenced table mapping live `Arc<rustls::ServerConfig>` instances to their
+/// exact listener & default mTLS policy hashes computed when building the acceptor.
+///
+/// Readers (`listener_mtls_policy_hash_for_config`, `default_mtls_policy_hash_for_config`) use
+/// `ArcSwap::load()` (wait-free on the hot accept path, zero mutex contention across `SO_REUSEPORT`
+/// workers) and compare `Weak::as_ptr` directly against `Arc::as_ptr` (safe against ABA because
+/// holding a `Weak` keeps `ArcInner`'s heap address reserved until `weak_count == 0`, and avoids
+/// atomic refcount RMWs on the shared `ServerConfig`).
 type TlsPolicyEntry = (Weak<rustls::ServerConfig>, u64, u64);
-static TLS_POLICY_HASHES: OnceLock<parking_lot::Mutex<Vec<TlsPolicyEntry>>> = OnceLock::new();
+static TLS_POLICY_HASHES: OnceLock<arc_swap::ArcSwap<Vec<TlsPolicyEntry>>> = OnceLock::new();
+static TLS_POLICY_WRITE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 fn register_tls_policy_hash(
     cfg: &Arc<rustls::ServerConfig>,
     listener_policy_hash: u64,
     default_mtls_policy_hash: u64,
 ) {
-    let map = TLS_POLICY_HASHES.get_or_init(|| parking_lot::Mutex::new(Vec::new()));
-    let mut guard = map.lock();
-    guard.retain(|(w, _, _)| w.strong_count() > 0);
-    guard.push((
+    let table = TLS_POLICY_HASHES.get_or_init(|| arc_swap::ArcSwap::from_pointee(Vec::new()));
+    let _write_guard = TLS_POLICY_WRITE_LOCK.lock();
+    let cur = table.load();
+    let mut next: Vec<TlsPolicyEntry> = cur
+        .iter()
+        .filter(|(w, _, _)| w.strong_count() > 0)
+        .cloned()
+        .collect();
+    next.push((
         Arc::downgrade(cfg),
         listener_policy_hash,
         default_mtls_policy_hash,
     ));
+    table.store(Arc::new(next));
 }
 
 /// Look up the exact standalone listener mTLS policy hash recorded for `cfg` when it was built.
 /// Returns `0` when no standalone `server.tls.client_auth` is active on `cfg`.
 pub fn listener_mtls_policy_hash_for_config(cfg: &Arc<rustls::ServerConfig>) -> u64 {
-    let Some(map) = TLS_POLICY_HASHES.get() else {
+    let Some(table) = TLS_POLICY_HASHES.get() else {
         return 0;
     };
-    let guard = map.lock();
-    for (w, h, _) in guard.iter().rev() {
-        if let Some(strong) = w.upgrade() {
-            if Arc::ptr_eq(&strong, cfg) {
-                return *h;
-            }
+    let target = Arc::as_ptr(cfg);
+    let entries = table.load();
+    for (w, h, _) in entries.iter().rev() {
+        if std::ptr::eq(Weak::as_ptr(w), target) {
+            return *h;
         }
     }
     0
@@ -946,15 +1000,14 @@ pub fn listener_mtls_policy_hash_for_config(cfg: &Arc<rustls::ServerConfig>) -> 
 /// trigger `421 Misdirected Request` across live default-CA rotations).
 #[cfg(feature = "pangolin")]
 pub fn default_mtls_policy_hash_for_config(cfg: &Arc<rustls::ServerConfig>) -> u64 {
-    let Some(map) = TLS_POLICY_HASHES.get() else {
+    let Some(table) = TLS_POLICY_HASHES.get() else {
         return DEFAULT_MTLS_POLICY_HASH;
     };
-    let guard = map.lock();
-    for (w, _, def_h) in guard.iter().rev() {
-        if let Some(strong) = w.upgrade() {
-            if Arc::ptr_eq(&strong, cfg) {
-                return *def_h;
-            }
+    let target = Arc::as_ptr(cfg);
+    let entries = table.load();
+    for (w, _, def_h) in entries.iter().rev() {
+        if std::ptr::eq(Weak::as_ptr(w), target) {
+            return *def_h;
         }
     }
     DEFAULT_MTLS_POLICY_HASH
@@ -1496,10 +1549,26 @@ impl PerHostTlsConfig {
         }
     }
 
-    pub fn resolve_server_config_with_policy(
-        &self,
-        sni_or_host: Option<&str>,
-    ) -> (Arc<rustls::ServerConfig>, u64) {
+    #[inline]
+    fn lookup_lower_ref(&self, lower: &str) -> (&Arc<rustls::ServerConfig>, u64) {
+        if let Some((cfg, policy)) = self.exact_mtls.get(lower) {
+            return (cfg, *policy);
+        }
+        if !self.wildcard_mtls.is_empty() {
+            if let Some(dot) = lower.find('.') {
+                if dot > 0 {
+                    let suffix = &lower[dot + 1..];
+                    if let Some((cfg, policy)) = self.wildcard_mtls.get(suffix) {
+                        return (cfg, *policy);
+                    }
+                }
+            }
+        }
+        (&self.default_config, self.default_policy_hash)
+    }
+
+    #[inline]
+    fn lookup_ref(&self, sni_or_host: Option<&str>) -> (&Arc<rustls::ServerConfig>, u64) {
         if let Some(raw) = sni_or_host {
             // Strip optional `:port` (when called with HTTP Host header) before trailing FQDN dot.
             let stripped = if raw.starts_with('[') {
@@ -1507,42 +1576,79 @@ impl PerHostTlsConfig {
             } else {
                 raw.rsplit_once(':').map(|(h, _)| h).unwrap_or(raw)
             };
-            let lower = stripped.trim().trim_end_matches('.').to_ascii_lowercase();
-            if let Some((cfg, policy)) = self.exact_mtls.get(&lower) {
-                return (Arc::clone(cfg), *policy);
-            }
-            if !self.wildcard_mtls.is_empty() {
-                if let Some(dot) = lower.find('.') {
-                    if dot > 0 {
-                        let suffix = &lower[dot + 1..];
-                        if let Some((cfg, policy)) = self.wildcard_mtls.get(suffix) {
-                            return (Arc::clone(cfg), *policy);
-                        }
+            let trimmed = stripped.trim().trim_end_matches('.');
+            if !trimmed.is_empty() && trimmed.len() <= 253 {
+                let mut has_upper = false;
+                let mut reject = false;
+                for b in trimmed.bytes() {
+                    if b == b'*' || b <= 0x20 || b == 0x7f {
+                        reject = true;
+                        break;
+                    }
+                    if b.is_ascii_uppercase() {
+                        has_upper = true;
+                    }
+                }
+                if !reject {
+                    if !has_upper {
+                        return self.lookup_lower_ref(trimmed);
+                    }
+                    let mut stack_buf = [0u8; 253];
+                    for (dst, src) in stack_buf.iter_mut().zip(trimmed.bytes()) {
+                        *dst = src.to_ascii_lowercase();
+                    }
+                    if let Ok(lower) = std::str::from_utf8(&stack_buf[..trimmed.len()]) {
+                        return self.lookup_lower_ref(lower);
                     }
                 }
             }
         }
-        (Arc::clone(&self.default_config), self.default_policy_hash)
+        (&self.default_config, self.default_policy_hash)
+    }
+
+    pub fn resolve_server_config_with_policy(
+        &self,
+        sni_or_host: Option<&str>,
+    ) -> (Arc<rustls::ServerConfig>, u64) {
+        let (cfg, policy) = self.lookup_ref(sni_or_host);
+        (Arc::clone(cfg), policy)
     }
 
     pub fn resolve_server_config(&self, sni_or_host: Option<&str>) -> Arc<rustls::ServerConfig> {
-        self.resolve_server_config_with_policy(sni_or_host).0
+        Arc::clone(self.lookup_ref(sni_or_host).0)
     }
 
+    #[inline]
     pub fn policy_hash_for_host(&self, sni_or_host: Option<&str>) -> u64 {
-        self.resolve_server_config_with_policy(sni_or_host).1
+        self.lookup_ref(sni_or_host).1
     }
 
+    #[inline]
     pub fn default_policy_hash(&self) -> u64 {
         self.default_policy_hash
     }
 
     /// Returns `true` if `negotiated_sni` and HTTP `req_host` resolve to the exact same TLS
     /// `ServerConfig` (prevents SNI/Host domain-fronting and cross-tenant mTLS CA bypasses).
+    #[inline]
     pub fn configs_match(&self, negotiated_sni: Option<&str>, req_host: Option<&str>) -> bool {
-        let a = self.resolve_server_config(negotiated_sni);
-        let b = self.resolve_server_config(req_host);
-        Arc::ptr_eq(&a, &b)
+        let (a, _) = self.lookup_ref(negotiated_sni);
+        let (b, _) = self.lookup_ref(req_host);
+        Arc::ptr_eq(a, b)
+    }
+
+    /// Zero-allocation combined check verifying both SNI/Host config identity and handshake mTLS
+    /// policy match on the HTTPS request hot path.
+    #[inline]
+    pub fn verify_host_policy(
+        &self,
+        negotiated_sni: Option<&str>,
+        req_host: Option<&str>,
+        handshake_policy: u64,
+    ) -> bool {
+        let (sni_cfg, _) = self.lookup_ref(negotiated_sni);
+        let (host_cfg, host_policy) = self.lookup_ref(req_host);
+        Arc::ptr_eq(sni_cfg, host_cfg) && host_policy == handshake_policy
     }
 
     pub fn has_mtls_hosts(&self) -> bool {
@@ -1588,6 +1694,23 @@ pub enum TcpRouteTlsAuth {
 
 /// Build a raw-TCP `TlsAcceptor` honoring `auth` and `default_opts` with empty `alpn_protocols`
 /// so non-HTTP TLS protocols (Postgres, MQTT, Redis, DoT, custom TCP TLS) negotiate without HTTP ALPN.
+/// Wrapper applying `sniStrict: true` to any `DynamicSniCertResolver` for L4 raw TCP TLS.
+#[cfg(feature = "pangolin")]
+#[derive(Debug)]
+pub struct StrictDynamicSniCertResolver(pub Arc<arc_swap::ArcSwap<SniCertResolver>>);
+
+#[cfg(feature = "pangolin")]
+impl ResolvesServerCert for StrictDynamicSniCertResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        self.0
+            .load()
+            .resolve_name_strict(client_hello.server_name())
+    }
+}
+
+/// Build a `TlsAcceptor` for L4 raw TCP TLS termination (`passthrough: false`).
+/// Uses `default_opts` (versions, cipher suites, curves, `sniStrict`, `fail_closed`) and fails
+/// closed if `default_opts.fail_closed` is set or building the TLS provider fails.
 #[cfg(feature = "pangolin")]
 pub fn build_raw_tcp_tls_acceptor(
     resolver: Arc<dyn ResolvesServerCert>,
@@ -1595,13 +1718,36 @@ pub fn build_raw_tcp_tls_acceptor(
     default_opts: &TlsServerOptions,
 ) -> TlsAcceptor {
     ensure_crypto_provider();
-    let builder = build_server_config_builder(default_opts)
-        .unwrap_or_else(|_| rustls::ServerConfig::builder());
+    let builder = if default_opts.fail_closed {
+        tracing::warn!(
+            "raw TCP TLS default options are marked fail_closed; rejecting TLS handshakes"
+        );
+        let mut cfg = rustls::ServerConfig::builder()
+            .with_client_cert_verifier(Arc::new(RejectAllClientCertVerifier))
+            .with_cert_resolver(Arc::new(RejectAllCertResolver));
+        cfg.alpn_protocols = Vec::new();
+        return TlsAcceptor::from(Arc::new(cfg));
+    } else {
+        match build_server_config_builder(default_opts) {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "invalid raw TCP TLS options; failing closed and rejecting TLS handshakes"
+                );
+                let mut cfg = rustls::ServerConfig::builder()
+                    .with_client_cert_verifier(Arc::new(RejectAllClientCertVerifier))
+                    .with_cert_resolver(Arc::new(RejectAllCertResolver));
+                cfg.alpn_protocols = Vec::new();
+                return TlsAcceptor::from(Arc::new(cfg));
+            }
+        }
+    };
     let mut cfg = match auth {
         TcpRouteTlsAuth::NoClientAuth => builder.with_no_client_auth().with_cert_resolver(resolver),
         TcpRouteTlsAuth::FailClosed => builder
             .with_client_cert_verifier(Arc::new(RejectAllClientCertVerifier))
-            .with_cert_resolver(resolver),
+            .with_cert_resolver(Arc::new(RejectAllCertResolver)),
         TcpRouteTlsAuth::ClientAuth {
             ca_entries,
             require,
@@ -1630,7 +1776,11 @@ pub fn build_raw_tcp_tls_acceptor(
             }
         }
     };
-    cfg.alpn_protocols = Vec::new();
+    cfg.alpn_protocols = default_opts
+        .alpn_protocols
+        .iter()
+        .map(|s| s.as_bytes().to_vec())
+        .collect();
     TlsAcceptor::from(Arc::new(cfg))
 }
 

@@ -254,3 +254,32 @@ pub(crate) fn parse_imf_fixdate_unix(raw: &str) -> Option<u64> {
     }
     civil_utc_to_unix(year, month, day, hour, min, sec)
 }
+
+/// Decode `application/x-www-form-urlencoded` bytes (`+` -> space, `%HH` -> byte).
+#[cfg(feature = "pangolin")]
+pub(crate) fn form_urldecode(raw: &[u8]) -> String {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        match raw[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < raw.len() => {
+                if let (Some(hi), Some(lo)) = (hex_nibble(raw[i + 1]), hex_nibble(raw[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                    continue;
+                }
+                out.push(b'%');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}

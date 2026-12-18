@@ -221,6 +221,7 @@ pub struct TcpRoute {
     pub sticky_ip: bool,
     pub tls_mode: TcpTlsMode,
     pub tls_auth: crate::tls::TcpRouteTlsAuth,
+    pub tls_options: Option<crate::tls::TlsServerOptions>,
     pub middlewares: Vec<CompiledTcpMiddleware>,
     rr: Arc<AtomicUsize>,
     tls_acceptor_cache: Arc<Mutex<Option<(u64, tokio_rustls::TlsAcceptor)>>>,
@@ -269,10 +270,16 @@ impl TcpRoute {
             sticky_ip,
             tls_mode,
             tls_auth,
+            tls_options: None,
             middlewares,
             rr: Arc::new(AtomicUsize::new(0)),
             tls_acceptor_cache: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn with_tls_options(mut self, opts: Option<crate::tls::TlsServerOptions>) -> Self {
+        self.tls_options = opts;
+        self
     }
 
     pub fn select_server(&self, peer: SocketAddr) -> Option<&str> {
@@ -292,6 +299,7 @@ impl PartialEq for TcpRoute {
             && self.sticky_ip == other.sticky_ip
             && self.tls_mode == other.tls_mode
             && self.tls_auth == other.tls_auth
+            && self.tls_options == other.tls_options
             && self.middlewares == other.middlewares
     }
 }
@@ -545,17 +553,24 @@ where
         None => {
             let resolver_clone = Arc::clone(resolver_swap);
             let auth_clone = route.tls_auth.clone();
-            let default_opts = runtime
-                .tls_options
-                .as_ref()
-                .map(|o| o.load().as_ref().clone())
-                .unwrap_or_default();
+            let effective_opts = match &route.tls_options {
+                Some(route_opts) => route_opts.clone(),
+                None => runtime
+                    .tls_options
+                    .as_ref()
+                    .map(|o| o.load().as_ref().clone())
+                    .unwrap_or_default(),
+            };
             let built = tokio::select! {
                 _ = conn_shutdown.changed() => return None,
                 res = tokio::task::spawn_blocking(move || {
                     let dyn_resolver: Arc<dyn rustls::server::ResolvesServerCert> =
-                        Arc::new(crate::tls::DynamicSniCertResolver(resolver_clone));
-                    crate::tls::build_raw_tcp_tls_acceptor(dyn_resolver, &auth_clone, &default_opts)
+                        if effective_opts.sni_strict {
+                            Arc::new(crate::tls::StrictDynamicSniCertResolver(resolver_clone))
+                        } else {
+                            Arc::new(crate::tls::DynamicSniCertResolver(resolver_clone))
+                        };
+                    crate::tls::build_raw_tcp_tls_acceptor(dyn_resolver, &auth_clone, &effective_opts)
                 }) => match res {
                     Ok(acc) => acc,
                     Err(e) => {
@@ -569,7 +584,10 @@ where
                     }
                 }
             };
-            *route.tls_acceptor_cache.lock() = Some((cur_gen, built.clone()));
+            let mut guard = route.tls_acceptor_cache.lock();
+            if guard.as_ref().is_none_or(|(g, _)| *g < cur_gen) {
+                *guard = Some((cur_gen, built.clone()));
+            }
             built
         }
     };

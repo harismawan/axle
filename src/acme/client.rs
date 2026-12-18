@@ -480,6 +480,21 @@ impl AcmeClient {
                 .to_string()
                 .into());
         }
+        // Normalize domains upfront (strip whitespace/trailing FQDN dot, lowercase) so CSR
+        // generation matches normalized authorization identifiers.
+        let mut norm_domains: Vec<String> = Vec::with_capacity(domains.len());
+        for d in domains {
+            let norm = d.trim().trim_end_matches('.').to_ascii_lowercase();
+            if !norm.is_empty() && !norm_domains.contains(&norm) {
+                norm_domains.push(norm);
+            }
+        }
+        if norm_domains.is_empty() {
+            return Err("cannot issue ACME certificate for empty domain list"
+                .to_string()
+                .into());
+        }
+        let domains = &norm_domains;
 
         let identifiers: Vec<serde_json::Value> = domains
             .iter()
@@ -685,31 +700,41 @@ impl AcmeClient {
             return Err(acme_http_err("ACME finalize failed", &fin_resp));
         }
 
+        // RFC 8555 §7.4: finalize response often returns the already-valid Order with `certificate`.
+        if let Ok(fin_order) = serde_json::from_slice::<OrderResponse>(&fin_resp.body) {
+            order = fin_order;
+        }
+
         // Poll order until status == "valid" and certificate URL is present
-        for _ in 0..AUTHZ_POLL_ATTEMPTS {
-            let poll_resp = self.jws_post(&order_url, None, false).await?;
-            if poll_resp.status == StatusCode::TOO_MANY_REQUESTS
-                || poll_resp.status == StatusCode::SERVICE_UNAVAILABLE
-            {
-                return Err(acme_http_err("ACME order poll rate-limited", &poll_resp));
-            }
-            if poll_resp.status.is_success() {
-                if let Ok(o) = serde_json::from_slice::<OrderResponse>(&poll_resp.body) {
-                    order = o;
-                    if order.status == "valid" && order.certificate.is_some() {
-                        break;
-                    }
-                    if order.status == "invalid" {
-                        return Err(format!(
-                            "ACME order became invalid for {:?}: {}",
-                            domains,
-                            String::from_utf8_lossy(&poll_resp.body)
-                        )
-                        .into());
+        if !(order.status == "valid" && order.certificate.is_some()) {
+            for _ in 0..AUTHZ_POLL_ATTEMPTS {
+                let poll_resp = self.jws_post(&order_url, None, false).await?;
+                if poll_resp.status == StatusCode::TOO_MANY_REQUESTS
+                    || poll_resp.status == StatusCode::SERVICE_UNAVAILABLE
+                {
+                    return Err(acme_http_err("ACME order poll rate-limited", &poll_resp));
+                }
+                if poll_resp.status.is_client_error() {
+                    return Err(acme_http_err("ACME order poll failed", &poll_resp));
+                }
+                if poll_resp.status.is_success() {
+                    if let Ok(o) = serde_json::from_slice::<OrderResponse>(&poll_resp.body) {
+                        order = o;
+                        if order.status == "valid" && order.certificate.is_some() {
+                            break;
+                        }
+                        if order.status == "invalid" {
+                            return Err(format!(
+                                "ACME order became invalid for {:?}: {}",
+                                domains,
+                                String::from_utf8_lossy(&poll_resp.body)
+                            )
+                            .into());
+                        }
                     }
                 }
+                tokio::time::sleep(AUTHZ_POLL_INTERVAL).await;
             }
-            tokio::time::sleep(AUTHZ_POLL_INTERVAL).await;
         }
 
         let cert_url = order
@@ -750,6 +775,9 @@ impl AcmeClient {
                 || resp.status == StatusCode::SERVICE_UNAVAILABLE
             {
                 return Err(acme_http_err("ACME authorization poll rate-limited", &resp));
+            }
+            if resp.status.is_client_error() {
+                return Err(acme_http_err("ACME authorization poll failed", &resp));
             }
             if !resp.status.is_success() {
                 continue;
@@ -799,6 +827,12 @@ impl AcmeClient {
             .await
             .map_err(|_| "ACME newNonce timed out".to_string())?
             .map_err(|e| format!("ACME newNonce transport error: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "ACME newNonce failed with HTTP {}",
+                resp.status().as_u16()
+            ));
+        }
         resp.headers()
             .get("replay-nonce")
             .and_then(|v| v.to_str().ok())
@@ -821,7 +855,7 @@ impl AcmeClient {
         let (expected_scheme, expected_authority) =
             validate_acme_directory_url(&self.directory_url)?;
         validate_acme_endpoint_url(url, &expected_scheme, &expected_authority)?;
-        for attempt in 0..2 {
+        for attempt in 0..3 {
             let nonce = self.take_or_fetch_nonce().await?;
             let protected_json = if use_jwk {
                 serde_json::json!({
@@ -887,8 +921,9 @@ impl AcmeClient {
             .map_err(|_| format!("ACME POST '{url}' body read timed out"))?
             .map_err(|e| format!("ACME response body error: {e:?}"))?;
 
-            // RFC 8555 §6.5: retry once on badNonce using the fresh Replay-Nonce header.
-            if attempt == 0
+            // RFC 8555 §6.5: retry up to twice (3 attempts total) on badNonce using the fresh
+            // Replay-Nonce header returned in the error response.
+            if attempt < 2
                 && status == StatusCode::BAD_REQUEST
                 && String::from_utf8_lossy(&body).contains("badNonce")
             {

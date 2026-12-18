@@ -82,15 +82,49 @@ impl TraefikRule {
         // into `/` before evaluating Path / PathPrefix / PathRegexp rules so `/app%2Fprivate/x`
         // routes to a protected `PathPrefix(/app/private)` router rather than bypassing into `/app`.
         let effective_path = decode_encoded_slashes(path);
+        let clean_host = host.map(strip_host_port);
         eval_expr(
             &self.expr,
-            host,
+            clean_host,
             method,
             effective_path.as_ref(),
             headers,
             query,
             client_ip.to_canonical(),
         )
+    }
+
+    /// Evaluate against pre-normalized request inputs (used by `Router::find_traefik_route` so
+    /// `%2F` decoding, host-port stripping, and IP canonicalization happen once per request).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn matches_prepared(
+        &self,
+        clean_host: Option<&str>,
+        method: &Method,
+        effective_path: &str,
+        headers: &HeaderMap,
+        query: Option<&str>,
+        canonical_client_ip: IpAddr,
+    ) -> bool {
+        eval_expr(
+            &self.expr,
+            clean_host,
+            method,
+            effective_path,
+            headers,
+            query,
+            canonical_client_ip,
+        )
+    }
+
+    /// If this rule can ONLY match a finite set of exact lowercase hostnames (e.g.,
+    /// `Host("a.example.com") && PathPrefix("/api")`), return those normalized hostnames so
+    /// `Router::build_traefik` can index the route in an O(1) exact-host HashMap.
+    /// Returns `None` if the rule may match arbitrary hosts (`HostRegexp`, negated `Host`,
+    /// hostless `PathPrefix`, or an `Or` branch without exact host scoping).
+    pub(crate) fn required_exact_hosts(&self) -> Option<Vec<String>> {
+        collect_required_exact_hosts(&self.expr)
     }
 
     /// Extract valid exact or wildcard DNS domains referenced by `Host(...)` and Pangolin-style
@@ -102,22 +136,158 @@ impl TraefikRule {
     }
 
     pub fn matches_host_only(&self, host: &str) -> bool {
-        eval_host_only(&self.expr, host)
+        let h = strip_host_port(host);
+        let ev = eval_host_only(&self.expr, h);
+        ev.possible && ev.pos_true
     }
 }
 
-fn eval_host_only(expr: &RuleExpr, host: &str) -> bool {
-    let h = strip_host_port(host);
+#[derive(Debug, Clone, Copy)]
+struct HostOnlyEval {
+    /// Can this subexpression evaluate to `true` for `clean_host` under some non-host attributes?
+    possible: bool,
+    /// Is this subexpression guaranteed to evaluate to `true` for `clean_host` for all non-host attributes?
+    certain: bool,
+    /// Does a satisfiable branch positively allowlist `clean_host` when this subexpression is `true`?
+    pos_true: bool,
+    /// Does a falsifiable branch positively allowlist `clean_host` when this subexpression is `false`
+    /// (preserves `!!Host(x)` and De Morgan equivalents like `!(!Host(x) || PathPrefix(...))`)?
+    pos_false: bool,
+}
+
+fn eval_host_only(expr: &RuleExpr, clean_host: &str) -> HostOnlyEval {
     match expr {
-        RuleExpr::And(items) => items.iter().all(|e| eval_host_only(e, host)),
-        RuleExpr::Or(items) => items.iter().any(|e| eval_host_only(e, host)),
-        RuleExpr::Not(_) => true,
-        RuleExpr::Host(hosts) => hosts.iter().any(|cand| cand.eq_ignore_ascii_case(h)),
-        RuleExpr::HostRegexp(res) => {
-            let lower = h.to_ascii_lowercase();
-            res.iter().any(|re| re.is_match(&lower))
+        RuleExpr::And(items) => {
+            let mut possible = true;
+            let mut certain = true;
+            let mut any_pos_true = false;
+            let mut any_falsifying_pos_false = false;
+            for e in items {
+                let v = eval_host_only(e, clean_host);
+                possible &= v.possible;
+                certain &= v.certain;
+                any_pos_true |= v.pos_true;
+                if !v.certain && v.pos_false {
+                    any_falsifying_pos_false = true;
+                }
+            }
+            HostOnlyEval {
+                possible,
+                certain,
+                pos_true: possible && any_pos_true,
+                pos_false: !certain && any_falsifying_pos_false,
+            }
         }
-        _ => true,
+        RuleExpr::Or(items) => {
+            let mut possible = false;
+            let mut certain = false;
+            let mut any_pos_true = false;
+            let mut any_pos_false = false;
+            for e in items {
+                let v = eval_host_only(e, clean_host);
+                possible |= v.possible;
+                certain |= v.certain;
+                if v.possible && v.pos_true {
+                    any_pos_true = true;
+                }
+                if !v.certain && v.pos_false {
+                    any_pos_false = true;
+                }
+            }
+            HostOnlyEval {
+                possible,
+                certain,
+                pos_true: any_pos_true,
+                pos_false: !certain && any_pos_false,
+            }
+        }
+        RuleExpr::Not(inner) => {
+            let v = eval_host_only(inner, clean_host);
+            HostOnlyEval {
+                possible: !v.certain,
+                certain: !v.possible,
+                pos_true: !v.certain && v.pos_false,
+                pos_false: v.possible && v.pos_true,
+            }
+        }
+        RuleExpr::Host(hosts) => {
+            let m = hosts
+                .iter()
+                .any(|cand| cand.eq_ignore_ascii_case(clean_host));
+            HostOnlyEval {
+                possible: m,
+                certain: m,
+                pos_true: m,
+                pos_false: false,
+            }
+        }
+        RuleExpr::HostRegexp(res) => {
+            // HostRegexp patterns are always compiled with leading `(?i)`.
+            let m = res.iter().any(|re| re.is_match(clean_host));
+            HostOnlyEval {
+                possible: m,
+                certain: m,
+                pos_true: m,
+                pos_false: false,
+            }
+        }
+        _ => HostOnlyEval {
+            possible: true,
+            certain: false,
+            pos_true: false,
+            pos_false: false,
+        },
+    }
+}
+
+fn collect_required_exact_hosts(expr: &RuleExpr) -> Option<Vec<String>> {
+    match expr {
+        RuleExpr::Host(hosts) => {
+            let mut out = Vec::with_capacity(hosts.len());
+            for h in hosts {
+                let norm = h.trim().trim_end_matches('.').to_ascii_lowercase();
+                if !norm.is_empty() && !out.contains(&norm) {
+                    out.push(norm);
+                }
+            }
+            if out.is_empty() {
+                None
+            } else {
+                Some(out)
+            }
+        }
+        RuleExpr::And(items) => {
+            let mut narrowed: Option<Vec<String>> = None;
+            for item in items {
+                if let Some(sub) = collect_required_exact_hosts(item) {
+                    narrowed = match narrowed {
+                        None => Some(sub),
+                        Some(prev) => {
+                            let inter: Vec<String> =
+                                prev.into_iter().filter(|h| sub.contains(h)).collect();
+                            Some(inter)
+                        }
+                    };
+                }
+            }
+            narrowed
+        }
+        RuleExpr::Or(items) => {
+            if items.is_empty() {
+                return None;
+            }
+            let mut union: Vec<String> = Vec::new();
+            for item in items {
+                let sub = collect_required_exact_hosts(item)?;
+                for h in sub {
+                    if !union.contains(&h) {
+                        union.push(h);
+                    }
+                }
+            }
+            Some(union)
+        }
+        _ => None,
     }
 }
 
@@ -217,7 +387,7 @@ fn collect_domains(expr: &RuleExpr, out: &mut Vec<String>) {
 }
 
 /// Strip optional `:port` FIRST, then trailing FQDN dot (`app.example.com.:443` -> `app.example.com`).
-fn strip_host_port(host: &str) -> &str {
+pub(crate) fn strip_host_port(host: &str) -> &str {
     let trimmed = host.trim();
     if trimmed.starts_with('[') {
         if let Some(end) = trimmed.find(']') {
@@ -233,7 +403,7 @@ fn strip_host_port(host: &str) -> &str {
 }
 
 /// Decode `%2F` / `%2f` sequences to `/` with zero allocation when no encoded slash is present.
-fn decode_encoded_slashes(path: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn decode_encoded_slashes(path: &str) -> std::borrow::Cow<'_, str> {
     let bytes = path.as_bytes();
     if !bytes.contains(&b'%') {
         return std::borrow::Cow::Borrowed(path);
@@ -306,17 +476,13 @@ fn eval_expr(
             .any(|e| eval_expr(e, host, method, path, headers, query, client_ip)),
         RuleExpr::Not(inner) => !eval_expr(inner, host, method, path, headers, query, client_ip),
         RuleExpr::Host(hosts) => match host {
-            Some(h) => {
-                let clean = strip_host_port(h);
-                hosts.iter().any(|cand| cand.eq_ignore_ascii_case(clean))
-            }
+            Some(clean) => hosts.iter().any(|cand| cand.eq_ignore_ascii_case(clean)),
             None => false,
         },
         RuleExpr::HostRegexp(res) => match host {
-            Some(h) => {
-                let clean = strip_host_port(h).to_ascii_lowercase();
-                res.iter().any(|re| re.is_match(&clean))
-            }
+            // `host` is already port/trailing-dot stripped by `matches`/`matches_prepared`,
+            // and `HostRegexp` patterns are compiled with leading `(?i)` (no allocation needed).
+            Some(clean) => res.iter().any(|re| re.is_match(clean)),
             None => false,
         },
         RuleExpr::Path(paths) => paths.iter().any(|p| p == path),
@@ -837,5 +1003,42 @@ mod tests {
             None,
             ip
         ));
+    }
+
+    #[test]
+    fn matches_host_only_rejects_negated_and_unscoped_clauses() {
+        let neg = TraefikRule::parse("!(Host(`blocked.example.com`))").unwrap();
+        assert!(!neg.matches_host_only("evil.com"));
+        assert!(!neg.matches_host_only("blocked.example.com"));
+
+        let path_only = TraefikRule::parse("PathPrefix(`/health`)").unwrap();
+        assert!(!path_only.matches_host_only("evil.com"));
+
+        let mixed_or =
+            TraefikRule::parse("Host(`a.example.com`) || PathPrefix(`/health`)").unwrap();
+        assert!(mixed_or.matches_host_only("a.example.com"));
+        assert!(!mixed_or.matches_host_only("evil.com"));
+
+        let scoped_neg = TraefikRule::parse(
+            r"!Host(`blocked.example.com`) && HostRegexp(`^[^.]+\.example\.com$`)",
+        )
+        .unwrap();
+        assert!(scoped_neg.matches_host_only("app.example.com"));
+        assert!(!scoped_neg.matches_host_only("blocked.example.com"));
+        assert!(!scoped_neg.matches_host_only("evil.com"));
+
+        // Negated conjunction with non-host predicate still matches on non-/admin paths
+        let conditional_neg = TraefikRule::parse(
+            r"HostRegexp(`^[^.]+\.example\.com$`) && !(Host(`a.example.com`) && PathPrefix(`/admin`))",
+        )
+        .unwrap();
+        assert!(conditional_neg.matches_host_only("a.example.com"));
+        assert!(conditional_neg.matches_host_only("b.example.com"));
+        assert!(!conditional_neg.matches_host_only("evil.com"));
+
+        // Double negation preserves positive host matching
+        let double_neg = TraefikRule::parse("!!Host(`a.example.com`)").unwrap();
+        assert!(double_neg.matches_host_only("a.example.com"));
+        assert!(!double_neg.matches_host_only("evil.com"));
     }
 }

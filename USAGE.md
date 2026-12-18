@@ -46,6 +46,7 @@ Complete guide for running **Axle API Gateway**, covering every YAML configurati
     - [Security](#145-security)
     - [Pros / Cons](#146-pros--cons)
     - [When to Use / When Not to Use](#147-when-to-use--when-not-to-use)
+15. [`l4` (Standalone TCP/UDP Proxy)](#15-l4-standalone-tcpudp-proxy)
 
 ---
 
@@ -88,7 +89,7 @@ kill -HUP $(pidof axle)
 - When `server.tls` is enabled, Axle reloads the server TLS certificate, private key, and any configured `server.tls.client_auth` CA/CRL files from disk and swaps the `TlsAcceptor` atomically for new connections (zero-downtime certificate and client-CA rotation).
 - If valid, the active state is swapped atomically via `ArcSwap` **without dropping in-flight connections**, preserving metric counters (`axle_config_reloads_total` increments).
 - If the new YAML or TLS certificate files are invalid, Axle logs the error and **keeps the previous active configuration and certificates**.
-- Changes to listener/socket `server.*` fields captured at startup (`listen`, `admin_listen`, `max_connections`, `header_read_timeout`, `tls_handshake_timeout`, `http2_keep_alive_interval`, `http2_keep_alive_timeout`, `idle_timeout`, `write_timeout`, `tcp_nodelay`, `shutdown_timeout`, enabling/disabling `tls`, `metrics.latency_buckets`, or `tracing` exporter/sampler settings) require a full process restart. Axle logs a `WARN` listing the changed fields; in particular, adding or removing `server.admin_listen` keeps the startup listener behavior until restart so `/__health` is never orphaned. (`tracing.trust_incoming_trace` takes effect immediately on reload.)
+- Changes to listener/socket `server.*` fields captured at startup (`listen`, `http_listen`, `admin_listen`, `proxy_protocol`, `http3` / `http3_*` / `tls.http3*`, `max_connections`, `header_read_timeout`, `tls_handshake_timeout`, `http2_keep_alive_interval`, `http2_keep_alive_timeout`, `idle_timeout`, `write_timeout`, `tcp_nodelay`, `shutdown_timeout`, enabling/disabling `tls`, `logging`, `metrics.latency_buckets`, or `tracing` exporter/sampler settings) require a full process restart. Axle logs a `WARN` listing the changed fields; in particular, adding or removing `server.admin_listen` keeps the startup listener behavior until restart so `/__health` is never orphaned. (`tracing.trust_incoming_trace` takes effect immediately on reload.)
 - **Selective state preservation**: Unchanged runtime state is carried over across reload by fingerprinting each owning component's effective config, and only changed components are reset (logged at `INFO`):
   - **Global & per-endpoint rate limiters**: reused when `(per_second, burst, strategy, overflow_multiplier)` is unchanged (for per-endpoint limiters, also keyed by `(method, path)`). Endpoints inheriting the global rate limiter continue sharing the reused global `Arc<RateLimiter>`.
   - **Circuit breakers**: reused per `(method, path, backend_index)` when `(hosts, discovery, url_pattern, max_errors, timeout)` is unchanged.
@@ -110,6 +111,8 @@ All YAML files undergo environment variable interpolation before parsing so secr
 
 - `${VAR}` - replaced with the value of environment variable `VAR` (empty string if unset).
 - `${VAR:-default_value}` - uses `VAR`, or `default_value` if `VAR` is unset or empty.
+- `${VAR:?error_message}` - fails config loading with `error_message` if `VAR` is unset or empty.
+- `$$` - escapes a literal `$` character (YAML `#` comments are skipped; single-quoted scalars still interpolate `${VAR}`/`$$` while escaping `'` as `''` and rejecting newlines/control characters).
 
 ```yaml
 auth:
@@ -125,7 +128,7 @@ endpoints:
 
 ### Duration Format
 
-All `duration` fields use human-readable `humantime` syntax:
+All `duration` fields use human-readable `humantime` syntax (capped at `365d`):
 - Valid examples: `"50ms"`, `"500ms"`, `"2s"`, `"5m"`, `"12h"`, `"1h30m"`.
 
 ---
@@ -138,7 +141,7 @@ All `duration` fields use human-readable `humantime` syntax:
 | `name` | `string` | No | `"axle"` | Gateway instance name (returned in `/__health` and startup logs). |
 | `server` | `ServerConfig` | No | see [Section 4](#4-server) | HTTP/HTTPS listener, timeouts, connection pool, trusted proxies, cache budgets, and compression settings. |
 | `logging` | `LoggingConfig` | No | see [Section 5](#5-logging) | Application log level and format. |
-| `metrics` | `MetricsConfig` | No | default buckets | Prometheus latency histogram bucket configuration (see [Section 11](#11-operational-endpoints-__health--__metrics)). |
+| `metrics` | `MetricsConfig` | No | default buckets | Prometheus latency histogram bucket configuration (see [Section 11](#11-built-in-operational-endpoints-__health--__metrics)). |
 | `tracing` | `TracingConfig` | No | disabled (`enabled: false`) | OpenTelemetry OTLP distributed tracing configuration (see [Section 5.1](#51-tracing-opentelemetry)). |
 | `cluster` | `ClusterConfig` | No | `null` (disabled) | Optional Redis-backed cluster mode for sharing rate limits, L2 caches, circuit breakers, and host health across replicas (see [Section 14](#14-cluster)). |
 | `cors` | `CorsConfig` | No | `null` (disabled) | Global default CORS policy (overridable or disableable per endpoint). |
@@ -151,8 +154,9 @@ All `duration` fields use human-readable `humantime` syntax:
 | `response_headers` | `map<string, string>` | No | `{}` | Static headers appended to every endpoint response (merged with `endpoints[].response_headers`). |
 | `set_response_headers` | `map<string, string>` | No | `{}` | Static headers set/overwritten on every endpoint response (replaces existing upstream values; merged with `endpoints[].set_response_headers`). |
 | `remove_response_headers` | `string[]` | No | `[]` | Upstream response headers stripped before returning to clients (merged with `endpoints[].remove_response_headers`). |
-| `endpoints` | `EndpointConfig[]` | Yes, unless `default_backend` is set | `[]` | List of endpoint definitions. |
+| `endpoints` | `EndpointConfig[]` | Yes, unless `default_backend` or `l4` is set | `[]` | List of endpoint definitions. |
 | `default_backend` | `BackendConfig` | No | `null` | Optional catch-all fallback backend (Kubernetes Ingress `defaultBackend` semantics) matched only when no configured endpoint matches `(host, method, path)`. Uses `output_encoding: no-op` and is recorded under the `"DEFAULT"` endpoint metric label. |
+| `l4` | `L4Config` | No | empty (`tcp: [], udp: []`) | Optional standalone Layer 4 TCP/UDP proxy listeners (see [Section 15](#15-l4-standalone-tcpudp-proxy)). |
 
 ---
 
@@ -161,11 +165,11 @@ All `duration` fields use human-readable `humantime` syntax:
 | Field | Type | Default | Per-Endpoint Override? | Description |
 | --- | --- | --- | --- | --- |
 | `listen` | `string` (`ip:port`) | `"0.0.0.0:8080"` | No | Public TCP listener address (must be a valid `SocketAddr`). |
-| `http_listen` | `string` (`ip:port`) | `null` | No | Optional plain-HTTP listener address bound alongside a TLS `server.listen` (e.g. `":80"` + `":443"`). Requires `server.tls` to be configured and must not collide with `listen` or `admin_listen`. |
+| `http_listen` | `string` (`ip:port`) | `null` | No | Optional plain-HTTP listener address bound alongside a TLS `server.listen` (e.g. `"0.0.0.0:80"` + `"0.0.0.0:443"`). Requires `server.tls` to be configured and must not overlap `listen` or `admin_listen`. When `server.tls.client_auth.mode: "required"`, requires `https_redirect.enabled: true` with `exclude_paths` limited to `["/.well-known/acme-challenge/"]`. |
 | `https_redirect` | `HttpsRedirectConfig` | `null` | No | Optional automatic HTTP -> HTTPS redirect on plain-HTTP requests (`enabled`, `status_code`: `301\|302\|307\|308` default `308`, optional `port`, `exclude_paths` default `["/.well-known/acme-challenge/"]`). Requires `server.http_listen` and `server.tls`. Strictly validates incoming `Host` (`400` on missing/malformed). |
 | `proxy_protocol` | `bool` | `false` | No | Enables HAProxy PROXY protocol v1 & v2 parsing on public listeners (before TLS handshake / HTTP parsing) to preserve real client IPs behind L4 TCP load balancers (NLB/MetalLB/HAProxy). **Fail-closed**: requires non-empty `server.proxy_protocol_trusted_proxies` or `server.trusted_proxies` and immediately drops connections from untrusted peers. |
 | `proxy_protocol_trusted_proxies` | `string[]` | `[]` | No | Optional separate IP/CIDR allowlist for L4 PROXY protocol peers (falls back to `server.trusted_proxies` when empty). Setting this separately prevents L4 PROXY clients inside the LB subnet from being trusted for L7 `X-Forwarded-*` headers. |
-| `admin_listen` | `string` (`ip:port`) | `null` | No | Optional dedicated TCP listener exclusively for `/__health`, `/__ready`, and `/__metrics` (must be a valid `SocketAddr` and not identical to `listen` unless port is `0`). When set, operational endpoints are not served on `server.listen`. When unset and `metrics_enabled: true` on a non-loopback `listen`, Axle logs a startup warning. |
+| `admin_listen` | `string` (`ip:port`) | `null` | No | Optional dedicated TCP listener exclusively for `/__health`, `/__ready`, and `/__metrics` (must be a valid `SocketAddr` and not overlap `listen` or `http_listen` unless port is `0`). When set, operational endpoints are not served on `server.listen`. When unset and `metrics_enabled: true` on a non-loopback `listen`, Axle logs a startup warning. |
 | `timeout` | `duration` | `"3s"` | **Yes** (`endpoints[].timeout` & `backends[].timeout`) | Default request and backend timeout (and fallback for `connect_timeout` when unset). Must be `> 0`. |
 | `connect_timeout` | `duration` | `null` (`server.timeout`) | No (shared pool) | Optional separate TCP connect timeout for upstream connections so dead hosts fail fast without lowering slow endpoint timeouts. Must be `> 0` if set. |
 | `upstream_tcp_keepalive` | `duration` | `"60s"` | No (shared pool) | Optional TCP keepalive probe interval on upstream sockets to prevent silent L4/NAT idle drops. Set `"0s"` to disable. |
@@ -189,10 +193,19 @@ All `duration` fields use human-readable `humantime` syntax:
 | `http2_keep_alive_timeout` | `duration` | `"10s"` | No | Timeout waiting for an HTTP/2 PING acknowledgement before closing the connection. Must be `> 0`. |
 | `idle_timeout` | `duration` | `"60s"` | No | Idle timeout for keep-alive HTTP/1.1 and HTTP/2 connections with no active streams before graceful close/GOAWAY. Must be `> 0`. |
 | `write_timeout` | `duration` | `"60s"` | No | Maximum time a yielded response frame may wait for the client to drain before Axle acts on the stall. On HTTP/1.1 (one active response per connection), Axle hard-closes the connection and releases its `max_connections` slot. On HTTP/2, stalls are tracked per stream and Axle resets only the stalled stream (`RST_STREAM(CANCEL)`) by aborting that stream's `hyper` task via a custom `Executor`, leaving the HTTP/2 connection and healthy sibling streams alive. Quiet streams where the upstream has no data to send (`Poll::Pending`, e.g. idle SSE) are never affected. Must be `> 0`. |
-| `max_connections` | `usize` | `10000` | No | Maximum concurrent client TCP connections (enforced via semaphore; `accept()` errors use exponential backoff from 50ms to 1s). Must be `>= 1`. |
-| `cache_max_bytes` | `usize` | `67108864` (64 MiB) | **Yes** (`endpoints[].cache_max_bytes`) | Maximum memory budget (bytes) per endpoint response cache (including memoized gzip/brotli variants). Single bodies larger than `min(2 MiB, effective_cap / 4)` are skipped; O(1) amortized FIFO eviction when full. Must be `> 0`. |
+| `max_connections` | `usize` | `10000` | No | Maximum concurrent client TCP connections (enforced via semaphore; `accept()` errors use exponential backoff from 50ms to 1s). Must be between `1` and `tokio::sync::Semaphore::MAX_PERMITS`. |
+| `cache_max_bytes` | `usize` | `67108864` (64 MiB) | **Yes** (`endpoints[].cache_max_bytes`) | Maximum memory budget (bytes) per endpoint response cache (including memoized gzip/brotli variants). Single bodies larger than `min(2 MiB, effective_cap / 4)` are skipped; O(1) amortized FIFO eviction when full. Must be `> 0` and `<= server.cache_total_max_bytes`. |
 | `cache_total_max_bytes` | `usize` | `268435456` (256 MiB) | No (shared global) | Gateway-wide total response cache memory budget shared across all cached endpoints. Evicts round-robin across peer caches when full. Must be `> 0`. |
 | `cache_stale_while_revalidate` | `duration` | `null` (disabled) | **Yes** (`endpoints[].cache_stale_while_revalidate`) | Default stale-while-revalidate window inherited by cached endpoints (`cache_ttl` set). Within this window after TTL expiry, Axle serves the stale entry immediately (`X-Axle-Cache: STALE`) and triggers at most one background refresh. |
+| `http3` | `bool` | `false` | No | Enables HTTP/3 (QUIC) UDP listener on `server.listen` alongside TCP TLS (also configurable via `server.tls.http3`). |
+| `http3_advertised_port` | `u16` | `null` (listener port) | No | Optional port (`1..=65535`) advertised in `Alt-Svc: h3=":PORT"` headers when behind a port-mapping load balancer. |
+| `http3_alt_svc_max_age` | `u64` | `86400` | No | `ma=` lifetime (seconds) for the `Alt-Svc` header. |
+| `http3_max_concurrent_bidi_streams` | `u32` | `100` | No | Maximum concurrent bidirectional QUIC streams per HTTP/3 connection. |
+| `http3_max_concurrent_uni_streams` | `u32` | `16` | No | Maximum concurrent unidirectional QUIC streams per HTTP/3 connection. |
+| `http3_max_field_section_size` | `usize` | `65536` (64 KiB) | No | Maximum decoded HTTP/3 QPACK header section size in bytes (`1024..=196608`). |
+| `http3_receive_window` | `u32` | `8388608` (8 MiB) | No | Connection-level QUIC receive flow-control window in bytes. |
+| `http3_stream_receive_window` | `u32` | `1048576` (1 MiB) | No | Per-stream QUIC receive flow-control window in bytes. |
+| `http3_keep_alive_interval` | `duration` | `null` (disabled) | No | Optional QUIC keep-alive PING interval (`> 0` if set). |
 
 ### 4.1 `server.tls`
 
@@ -227,6 +240,10 @@ server:
 | `key_path` | `string` | Yes, unless `certificates` is non-empty | `""` | Path to default PEM private key file (PKCS#8 / PKCS#1 / SEC1). Must be paired with `cert_path`. |
 | `certificates` | `TlsCertConfig[]` | No | `[]` | Multi-certificate SNI entries (`hosts`: exact DNS names or `*.domain` wildcards, `cert_path`, `key_path`, optional `default: true`). At most one default certificate across `cert_path`/`key_path` and `certificates[]`. |
 | `client_auth` | `ClientAuthConfig` | No | `null` (`mode: none`) | Optional listener-side client certificate verification (mTLS). |
+| `http3` | `bool` | No | `false` | Alias for `server.http3` enabling HTTP/3 (QUIC) on the TLS listener. |
+| `http3_advertised_port` | `u16` | No | `null` | Alias for `server.http3_advertised_port` (`1..=65535`). |
+| `min_version` | `string` | No | `"VersionTLS12"` | Minimum TLS protocol version (`"VersionTLS12"` / `"tls1.2"` or `"VersionTLS13"` / `"tls1.3"`). |
+| `curve_preferences` | `string[]` | No | `aws-lc-rs` defaults | Ordered key-exchange group preferences supporting post-quantum hybrid ML-KEM (`X25519MLKEM768`, `SecP256r1MLKEM768`/`P256MLKEM768`, `MLKEM768`, `MLKEM1024`, `X25519`, `CurveP256`/`P256`, `CurveP384`/`P384`). |
 
 #### `server.tls.client_auth`
 
@@ -255,12 +272,15 @@ server:
 | `min_bytes` | `usize` | `1024` | Minimum body size (bytes) eligible for compression. |
 | `gzip` | `bool` | `true` | Enables `gzip` encoding. |
 | `brotli` | `bool` | `true` | Enables `br` encoding (preferred over `gzip` when the client accepts both). |
+| `excluded_content_types` | `string[]` | `[]` | Exact media types or trailing-`*` wildcards (e.g. `text/*`, `*/*`) excluded from compression (overrides default eligibility). |
+| `included_content_types` | `string[]` | `[]` | Explicit media-type allowlist (exact or trailing-`*` wildcards); when non-empty, only matching `Content-Type` responses are compressed (`text/event-stream` and `application/grpc` remain excluded). |
+| `default_encoding` | `string` | `null` | Fallback encoding when `Accept-Encoding` is absent (`"gzip"`, `"br"`, `"brotli"`, `"identity"`, or `"none"`). |
 
 Behavior notes:
-- Applies to buffered responses (`output_encoding: json`, cached responses). Streaming `no-op` responses pass through untouched.
-- Automatically skips responses that already carry `Content-Encoding` or have binary content types (`image/*`, `video/*`, `audio/*`, `application/zip`, `application/gzip`, `application/octet-stream`).
+- Applies to buffered responses (`output_encoding: json`, cached responses, and small static assets). Streaming `no-op` responses pass through untouched (except optional Pangolin compression, which spills to streaming above `max_body_bytes`).
+- Automatically skips responses that already carry `Content-Encoding`, streaming protocols (`text/event-stream`, `application/grpc`), or already-compressed/binary content types (`image/*` except `image/svg+xml`, `video/*`, `audio/*`, `font/woff`, `font/woff2`, `application/zip`, `application/gzip`, `application/x-gzip`, `application/zstd`, `application/x-bzip2`, `application/x-xz`, `application/x-7z-compressed`, `application/vnd.rar`, `application/pdf`, `application/octet-stream`).
 - If compressed output is not smaller than the original body, the original uncompressed payload is sent.
-- Bodies `>= 64 KiB` are offloaded to `tokio::task::spawn_blocking` so large compression workloads do not stall async reactor worker threads.
+- Large bodies (`>= 16 KiB` for Brotli, `>= 64 KiB` for gzip) are offloaded to `tokio::task::spawn_blocking` so compression workloads do not stall async reactor worker threads.
 - Adds `Vary: Accept-Encoding` to every compression-eligible response (even if the client did not send `Accept-Encoding` or compression did not shrink the body), and sets `Content-Encoding` when compressed.
 - In `output_encoding: json` mode, client `Accept-Encoding` is never forwarded upstream so backends always return uncompressed JSON that Axle can parse and transform.
 
@@ -299,7 +319,7 @@ tracing:
 | --- | --- | --- | --- | --- |
 | `enabled` | `bool` | No | `false` | Enables OpenTelemetry span creation, W3C TraceContext propagation, and OTLP batch export. When `false`, no exporter or tracing layer is installed and the request hot path skips span creation completely. |
 | `otlp_endpoint` | `string` | No | SDK / env default | OTLP collector URL (`http://` or `https://`). When omitted, falls back to `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT` (or `http://localhost:4317` for gRPC, `http://localhost:4318/v1/traces` for HTTP). |
-| `protocol` | `"grpc" \| "http"` | No | env or `"grpc"` | OTLP transport protocol: `grpc` (Tonic with pure-Rust `ring` TLS) or `http` (`http/protobuf` over `hyper-rustls`). Falls back to `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` / `OTEL_EXPORTER_OTLP_PROTOCOL`, then `"grpc"`. |
+| `protocol` | `"grpc" \| "http"` | No | env or `"grpc"` | OTLP transport protocol: `grpc` (Tonic with `aws-lc-rs` TLS) or `http` (`http/protobuf` over `hyper-rustls`). Falls back to `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` / `OTEL_EXPORTER_OTLP_PROTOCOL`, then `"grpc"`. |
 | `service_name` | `string` | No | env or top-level `name` | Value of the OpenTelemetry `service.name` resource attribute. Falls back to `OTEL_SERVICE_NAME`, then the gateway `name` (`"axle"`). |
 | `sample_ratio` | `f64` | No | `1.0` | Head-based trace sampling ratio in `[0.0, 1.0]` used inside `ParentBased(TraceIdRatioBased(sample_ratio))`. |
 | `headers` | `map<string, string>` | No | `{}` | Extra HTTP headers (or gRPC metadata) sent with OTLP export batches. Supports `${ENV}` interpolation. |
@@ -331,17 +351,19 @@ cors:
 | --- | --- | --- | --- |
 | `disabled` | `bool` | `false` | Set `true` at the endpoint level to disable global CORS for that endpoint (including `OPTIONS` preflight). |
 | `allow_origins` | `string[]` | `["*"]` | Allowed origins (`["*"]` allows any origin; cannot be combined with `allow_credentials: true`). |
+| `allow_origin_regexes` | `string[]` | `[]` | Regex patterns matched against `Origin` (cannot be combined with `allow_origins: ["*"]` when `allow_credentials: true`). |
 | `allow_methods` | `string[]` | `["GET","POST","PUT","PATCH","DELETE","OPTIONS"]` | `Access-Control-Allow-Methods` returned on `OPTIONS` preflight responses. |
 | `allow_headers` | `string[]` | `["Authorization","Content-Type","X-API-Key"]` | `Access-Control-Allow-Headers` returned on preflight responses. |
 | `expose_headers` | `string[]` | `[]` | `Access-Control-Expose-Headers` returned on normal responses. |
 | `allow_credentials` | `bool` | `false` | Adds `Access-Control-Allow-Credentials: true`. Validation rejects combining `allow_origins` containing `"*"` with `allow_credentials: true`. |
+| `add_vary_header` | `bool` | `false` | Always appends `Vary: Origin` on CORS responses even when wildcard origins are used. |
 | `max_age` | `duration` | `"12h"` | Preflight cache duration (`Access-Control-Max-Age` in seconds). |
 
 ---
 
 ## 7. `rate_limit`
 
-Stateless in-memory lock-free GCRA (Generic Cell Rate Algorithm) rate limiter with the same sustained `per_second` and `burst` semantics as a token bucket. For partitioned strategies (`ip`, `header`, `api_key`, `jwt_claim`), buckets are stored in a sharded `DashMap` with shared read-lock lookups (`AtomicIpBucket`), a hard cap of `100,000` buckets, background `spawn_blocking` stale sweeps (>60s idle, at most once per second), and a lock-free shared overflow bucket scaled by `overflow_multiplier` (tracked via `axle_rate_limit_overflow_total`). For `api_key` and `jwt_claim`, identity values are hashed to a 128-bit SHA-256 key (raw secrets/claims are never stored in memory) and evaluated **post-auth** so unauthenticated bogus keys/tokens never enter the bucket table; if an optional header or claim is absent, requests safely fall back to client IP.
+Stateless in-memory lock-free GCRA (Generic Cell Rate Algorithm) rate limiter with the same sustained `per_second` and `burst` semantics as a token bucket. For partitioned strategies (`ip`, `header`, `api_key`, `jwt_claim`), buckets are stored in an internal lock-free `ShardedMap` with shared read-lock lookups (`AtomicIpBucket`), a hard cap of `100,000` buckets, background `spawn_blocking` stale sweeps (>60s idle, at most once per second), and a lock-free shared overflow bucket scaled by `overflow_multiplier` (tracked via `axle_rate_limit_overflow_total`). For `api_key` and `jwt_claim`, identity values are hashed to a 128-bit SHA-256 key (raw secrets/claims are never stored in memory) and evaluated **post-auth** so unauthenticated bogus keys/tokens never enter the bucket table; if an optional header or claim is absent, requests safely fall back to client IP.
 
 ```yaml
 rate_limit:
@@ -461,13 +483,13 @@ auth:
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `secret` | `string` | `null` | HMAC secret (must be at least 32 bytes for `HS256`/`HS384`/`HS512`) or PEM public key (for `RS*`/`ES*`). Mutually exclusive with `jwks_url`. JWT validation enforces both `exp` and `nbf` (not-before) claims. |
-| `jwks_url` | `string` | `null` | JWKS endpoint URL (`http://` or `https://`). Supports RSA (`kty: RSA`) and EC (`kty: EC`) keys, lookup by `kid` (unknown `kid` triggers a cooldown-bounded refresh for seamless key rotation; fallback key is only used when `kid` is absent), lock-free `ArcSwap` cache, 1 MiB body limit, and 5-second failure/anti-storm cooldown (stale keys continue serving during outages). Mutually exclusive with `secret`. |
+| `jwks_url` | `string` | `null` | JWKS endpoint URL (`http://` or `https://`). Supports RSA (`kty: RSA`) and EC (`kty: EC`) keys (rejects `HS256`/`HS384`/`HS512`), lookup by `kid` (unknown `kid` triggers a cooldown-bounded refresh for seamless key rotation; fallback key is only used when `kid` is absent), lock-free `ArcSwap` cache, 1 MiB body limit, 5-second anti-storm cooldown, and a hard stale-key cap of `max(10 * jwks_refresh_interval, 1h)` (after which cached keys are cleared and validation fails closed during prolonged outages). Mutually exclusive with `secret`. |
 | `jwks_refresh_interval` | `duration` | `"5m"` | JWKS cache refresh interval. Must be `> 0`. |
 | `algorithm` | `string` | `"HS256"` | Allowed JWT algorithm: `HS256`, `HS384`, `HS512`, `RS256`, `RS384`, `RS512`, `ES256`, or `ES384`. |
 | `header` | `string` | `"Authorization"` | Header carrying the token (automatically strips a `Bearer ` or `bearer ` prefix if present). |
 | `issuer` | `string` | `null` | When set, validates that the `iss` claim matches. |
 | `audience` | `string[]` | `null` | When set, validates that the `aud` claim matches one of the listed values. |
-| `propagate_claims` | `map<string, string>` | `{}` | Map of `jwt_claim: Upstream-Header-Name` forwarding verified claim values to backends (e.g. `sub: X-User-Id`). |
+| `propagate_claims` | `map<string, string>` | `{}` | Map of `jwt_claim: Upstream-Header-Name` forwarding verified claim values to backends (e.g. `sub: X-User-Id`). Rejects hop-by-hop/framing headers (`Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, etc.); client-supplied copies are always stripped. |
 
 ### 8.4 `auth.introspection` (OAuth2 RFC 7662)
 
@@ -523,7 +545,10 @@ Security & resilience notes:
 | `hosts` | `string[]` | No | `[]` (matches any host) | Optional host / subdomain matchers for virtual-host routing (e.g. `["api.example.com", "*.tenant.example.com"]`). Supports exact DNS hostnames, wildcard subdomains (`*.domain`), IPv4, and bracketed IPv6 (`[::1]`, canonicalized per RFC 5952). Configured values must not include URL schemes, ports, paths, or leading/trailing dots; incoming `Host` / `:authority` headers are strictly validated (`400 Bad Request` on malformed, duplicate, or mismatched `Host`/`:authority`) and normalized (case-insensitive, port and trailing `.` stripped). Built-in `/__health`, `/__ready`, and `/__metrics` endpoints are not host-scoped. Precedence: exact host > longest-suffix wildcard > default unscoped route (see [Section 9.3](#93-route-path--hostsubdomain-syntax)). |
 | `path` | `string` | **Yes** | — | Route URL pattern (must start with `'/'`). |
 | `path_type` | `"template" \| "exact" \| "prefix"` | No | `"template"` | Matching mode: `"template"` uses `matchit` named/catch-all params (`{id}`, `{*rest}`); `"exact"` matches the exact path only; `"prefix"` uses Kubernetes Ingress / Gateway API segment-boundary longest-prefix matching (`/api` matches `/api`, `/api/`, `/api/v1`, never `/apiv2`). Within the same host tier, `Exact`/`Template` always take precedence over `Prefix`. |
-| `method` | `string` | No | `"GET"` | HTTP method: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`, or `ANY`. Each `(host, method, path)` combination must be unique (same `(method, path)` is allowed across distinct `hosts`, and an `exact`/`template` route may coexist with a `prefix` route on the same path). `HEAD` requests automatically fall back to a matching `GET` route within the same host tier (preserving headers and suppressing body bytes), and `405 Method Not Allowed` responses include a host-scoped `Allow` header. |
+| `method` | `string` | No | `"GET"` | HTTP method: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`, or `ANY`. Route uniqueness is keyed by `(host, listener_protocol, method, path, is_prefix, match_headers, match_query_params)`. `HEAD` requests automatically fall back to a matching `GET` route within the same host tier (preserving headers and suppressing body bytes), and `405 Method Not Allowed` responses include a host-scoped `Allow` header. |
+| `listener_protocol` | `"http" \| "https"` | No | `null` (both) | Optional listener protocol isolation restricting this route to plain-HTTP (`http_listen`) or TLS (`listen`). |
+| `match_headers` | `{ name, value }[]` | No | `[]` | Exact HTTP request header matchers (Gateway API `HTTPRoute` precedence). |
+| `match_query_params` | `{ name, value }[]` | No | `[]` | Exact query-parameter matchers (Gateway API `HTTPRoute` precedence). |
 | `timeout` | `duration` | No | Inherits `server.timeout` | End-to-end execution timeout for this endpoint (covering all fan-out backends). Must be `> 0` if set. |
 | `max_body_bytes` | `usize` | No | Inherits `server.max_body_bytes` | Maximum request body size and buffered upstream response size for this endpoint. Must be `> 0` if set. |
 | `access_log` | `bool` | No | Inherits `server.access_log` | Enables or disables structured access logging for this endpoint. |
@@ -533,18 +558,22 @@ Security & resilience notes:
 | `input_headers` | `string[]` | No | Inherits global `input_headers` | Incoming request header allowlist forwarded to backends (`["*"]` = all non-hop-by-hop headers, `[]` = none). |
 | `input_query_strings` | `string[]` | No | Inherits global `input_query_strings` | Incoming query parameter allowlist forwarded to backends (`["*"]` = all, `[]` = none). |
 | `request_headers` | `map<string, string>` | No | Merged with global `request_headers` | Static headers set on outbound upstream requests for this endpoint (endpoint wins over global; backend `extra_headers` wins over endpoint). |
+| `add_request_headers` | `map<string, string>` | No | `{}` | Static headers appended (without replacing existing values) on outbound upstream requests. |
 | `remove_request_headers` | `string[]` | No | Merged with global `remove_request_headers` | Incoming client headers stripped before forwarding upstream (unioned with global and backend `remove_request_headers`). |
 | `response_headers` | `map<string, string>` | No | Merged with global `response_headers` | Static headers appended to responses. On case-insensitive key conflict, the endpoint value wins. |
 | `set_response_headers` | `map<string, string>` | No | Merged with global `set_response_headers` | Static headers set/overwritten on responses (replaces upstream values instead of appending). Applied after `remove_response_headers`. |
 | `remove_response_headers` | `string[]` | No | Merged with global `remove_response_headers` | Upstream response headers stripped before applying `set_response_headers` / `response_headers` and before caching (e.g. `Server`, `X-Powered-By`). |
 | `cache_ttl` | `duration` | No | `null` (disabled) | Stateless in-memory TTL response cache (`GET`/`HEAD` only, bypassed when `auth` or a client cert is active or `input_headers` is `["*"]`, `2xx` responses without `Set-Cookie`/`no-store`/`private`, up to 10,000 entries and `cache_max_bytes` / `cache_total_max_bytes`). Concurrent misses per key are coalesced via per-cache singleflight (bounded to 10,000 distinct in-flight keys; non-cacheable leader responses fall back uncoalesced). Sets `X-Axle-Cache: HIT \| MISS \| COALESCED \| STALE`. Must be `> 0` if set. |
-| `cache_max_bytes` | `usize` | No | Inherits `server.cache_max_bytes` | Per-endpoint response cache byte budget override. Must be `> 0` if set. |
+| `cache_max_bytes` | `usize` | No | Inherits `server.cache_max_bytes` | Per-endpoint response cache byte budget override. Must be `> 0` and `<= server.cache_total_max_bytes` if set. |
 | `cache_stale_while_revalidate` | `duration` | No | Inherits `server.cache_stale_while_revalidate` (`null` / disabled) | Window after `cache_ttl` expiry during which Axle serves the expired entry immediately (`X-Axle-Cache: STALE`) while running at most one background refresh bounded by `endpoint.timeout` (cancelled if `GatewayState` drops on reload). Set `"0s"` to disable a server-level default on an endpoint. Requires `cache_ttl` to be set when `> 0`. |
 | `rate_limit` | `RateLimitConfig` | No | Inherits global `rate_limit` | Per-endpoint rate limit override (`disabled: true` disables global rate limiting). |
 | `auth` | `AuthConfig` | No | Inherits global `auth` | Per-endpoint auth override (`disabled: true` disables global auth). |
 | `authorization` | `AuthorizationConfig` | No | `null` | Per-endpoint scope/role claim checks applied on top of effective `jwt` (or `introspection`) auth, even when inheriting global `auth` (see [Section 9.1](#91-endpointsauthorization)). |
-| `redirect` | `RedirectConfig` | No | `null` | Built-in HTTP redirect response (Gateway API `RequestRedirect` compatible): `status_code` (`301\|302\|307\|308`, default `302`), optional `scheme` (`"http"\|"https"`), `hostname`, `port`, `path` (full path replacement), or `replace_prefix` (requires `path_type: "prefix"`, mutually exclusive with `path`). Mutually exclusive with `backends`. |
-| `backends` | `BackendConfig[]` | Yes, unless `redirect` is set | `[]` | Upstream backend definitions (`output_encoding: no-op` requires exactly 1 backend). Mutually exclusive with `redirect`. |
+| `redirect` | `RedirectConfig` | No | `null` | Built-in HTTP redirect response (Gateway API `RequestRedirect` compatible): `status_code` (`301\|302\|307\|308`, default `301`), optional `scheme` (`"http"\|"https"`), `hostname`, `port`, `path` (full path replacement), or `replace_prefix` (requires `path_type: "prefix"`, mutually exclusive with `path`). Mutually exclusive with `backends`, `static_files`, `static_status`, `cache_*`, and `mirror`. |
+| `static_status` | `u16` | No | `null` | Returns a fixed HTTP error status (`400..=599`) directly without contacting upstreams. Mutually exclusive with `backends`, `redirect`, `static_files`, `cache_*`, and `mirror`. |
+| `static_files` | `StaticFilesConfig` | No | `null` | Built-in zero-copy static file & SPA server (`root`, `index` default `"index.html"`, `spa_fallback`, `cache_control`, `immutable_cache_control`, `immutable_prefixes`, `immutable_extensions`, `precompressed` default `false`, `allow_hidden` default `false`, `max_memory_cache_bytes` default `16 MiB`). Only allows `GET`/`HEAD`/`ANY` without template params; mutually exclusive with `backends`, `redirect`, `static_status`, `cache_*`, and `mirror`. |
+| `mirror` | `MirrorConfig` | No | `null` | Fire-and-forget traffic shadowing (`backend: BackendConfig`, `percentage`: `0.0..=100.0` default `100.0`, optional `max_body_size`). Disallowed on `redirect`, `static_status`, and `static_files`. |
+| `backends` | `BackendConfig[]` | Yes, unless `redirect`, `static_files`, or `static_status` is set | `[]` | Upstream backend definitions (`output_encoding: no-op` requires exactly 1 backend). Mutually exclusive with `redirect`, `static_files`, and `static_status`. |
 
 ### 9.1 `endpoints[].authorization`
 
@@ -580,7 +609,7 @@ Behavior notes:
 
 - **Omitted on endpoint** -> inherits the global configuration (sharing `Arc` instances for `auth`, `rate_limit`, and `cors`).
 - **Set on endpoint** -> replaces the global configuration for that block.
-  - Exception: `response_headers` **merges** global and endpoint headers, with endpoint values overriding matching keys (case-insensitive).
+  - Exception: header manipulation lists/maps (`request_headers`, `remove_request_headers`, `response_headers`, `set_response_headers`, `remove_response_headers`) **merge** global and endpoint values, with endpoint values overriding matching keys (case-insensitive).
 - **Explicitly disabled on endpoint**:
   - `auth: { disabled: true }`
   - `rate_limit: { disabled: true }`
@@ -682,7 +711,13 @@ endpoints:
 | `retry_on_status` | `u16[]` | No | `[]` (`5xx` except `501`/`505`) | Optional explicit list of HTTP status codes (`100..=599`) eligible for retry (e.g. `[429, 502, 503, 504]`). When empty, retries all `5xx` except non-transient `501` and `505`. |
 | `retry_budget` | `RetryBudgetConfig` | No | `null` | Optional lock-free retry budget (`ratio` in `(0.0, 1.0]`, default `0.2`; `min_retries_per_sec`, default `10`) capping retry amplification during partial outages. Skipped retries increment `axle_retry_budget_exhausted_total`. |
 | `circuit_breaker` | `CircuitBreakerConfig` | No | `null` | Per-backend lock-free circuit breaker. See [Section 10.5](#105-backendscircuit_breaker). |
-| `http2_only` | `bool` | No | `false` | Uses a prior-knowledge HTTP/2 client (supports h2c to `http://` upstreams and HTTP/2-only to `https://`; suited for gRPC). Automatically forwards `TE: trailers` while stripping other `TE` values. |
+| `http2_only` | `bool` | No | `false` | Uses a prior-knowledge HTTP/2 client (supports h2c to `http://` upstreams and HTTP/2-only to `https://`; suited for gRPC). Automatically forwards `TE: trailers` while stripping other `TE` values. Mutually exclusive with `http1_only`. |
+| `http1_only` | `bool` | No | `false` | Forces HTTP/1.1 to this backend (disables HTTP/2 ALPN). Mutually exclusive with `http2_only`. |
+| `connect_timeout` | `duration` | No | Inherits `server.connect_timeout` | Optional per-backend TCP connect timeout override (`> 0` if set). |
+| `pool_max_idle_per_host` | `usize` | No | Inherits `server.pool_max_idle_per_host` | Optional per-backend idle connection pool cap per host. |
+| `pool_idle_timeout` | `duration` | No | Inherits `server.pool_idle_timeout` | Optional per-backend idle pool timeout override. |
+| `http2_keep_alive_interval` | `duration` | No | Inherits `server.upstream_http2_keep_alive_interval` | Optional per-backend HTTP/2 PING keep-alive interval override (`"0s"` disables). |
+| `http2_keep_alive_timeout` | `duration` | No | Inherits `server.upstream_http2_keep_alive_timeout` | Optional per-backend HTTP/2 PING acknowledgement timeout override (`> 0` if set). |
 | `tls` | `BackendTlsConfig` | No | `null` | Per-backend upstream TLS/mTLS configuration (compiled once per unique TLS config). See [Section 10.1](#101-backendstls). |
 | `host_header` | `string` | No | `null` | Fixed `Host` header value sent to upstream (must be a valid authority; mutually exclusive with `preserve_host: true`). Default derives `Host` from the upstream URL. |
 | `preserve_host` | `bool` | No | `false` | Forwards the incoming client `Host` / `:authority` to upstream (mutually exclusive with `host_header`). |
@@ -696,6 +731,8 @@ Per-backend upstream TLS and mTLS settings (`BackendTlsConfig`). Axle compiles a
 | Field | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `ca_file` | `string` | No | `null` | Path to a PEM CA certificate bundle trusted when verifying upstream TLS certificates. Must be non-empty and contain at least one valid PEM cert if set; uses built-in WebPKI roots when omitted. |
+| `ca_files` | `string[]` | No | `[]` | Additional PEM CA certificate bundle file paths trusted for upstream TLS verification. |
+| `ca_pems` | `string[]` | No | `[]` | Inline PEM CA certificate strings (must contain `"-----BEGIN "`). |
 | `client_cert_file` | `string` | No (required with `client_key_file`) | `null` | Path to a PEM client certificate chain for upstream mTLS. Must be non-empty and paired with `client_key_file`. |
 | `client_key_file` | `string` | No (required with `client_cert_file`) | `null` | Path to a PEM client private key for upstream mTLS. Must be non-empty and paired with `client_cert_file`. |
 | `server_name` | `string` | No | `null` (or `discovery.dns` when `discovery.scheme: "https"`) | Overrides TLS SNI and server certificate verification hostname. Must be a valid non-empty DNS name or IP if set. |
@@ -723,7 +760,13 @@ Active background HTTP health probing (`HealthCheckConfig`). Each tick probes al
 | `timeout` | `duration` | No | `"2s"` | Timeout for each individual probe request. Must be `> 0`. |
 | `healthy_threshold` | `u32` | No | `2` | Consecutive successful probes required to transition an unhealthy host back to healthy. Must be `>= 1`. |
 | `unhealthy_threshold` | `u32` | No | `3` | Consecutive failed probes required to mark a healthy host unhealthy. Must be `>= 1`. |
-| `expected_status` | `u16` | No | `200` | Exact HTTP status code required for a probe to count as healthy. Must be between `100` and `599`. |
+| `expected_status` | `u16` | No | `200` | Exact HTTP status code required for a probe to count as healthy (ignored when `accept_2xx_3xx: true`). Must be between `100` and `599`. |
+| `accept_2xx_3xx` | `bool` | No | `false` | When `true`, any `2xx` or `3xx` probe status counts as healthy. |
+| `follow_redirects` | `bool` | No | `false` | When `true`, follows up to 5 HTTP redirects during health probes. |
+| `scheme` | `"http" \| "https"` | No | Backend host scheme | Optional scheme override for health probe requests. |
+| `port` | `u16` | No | Backend host port | Optional port override (`>= 1`) for health probe requests. |
+| `hostname` | `string` | No | Backend host | Optional `Host` header override sent on health probe requests. |
+| `headers` | `map<string, string>` | No | `{}` | Extra HTTP headers sent on health probe requests. |
 
 ### 10.4 `backends[].outlier_detection`
 
@@ -750,6 +793,7 @@ circuit_breaker:
 | --- | --- | --- | --- | --- |
 | `max_errors` | `u32` | No | `5` | Consecutive backend failures before transitioning `Closed` -> `Open`. Must be `>= 1`. |
 | `timeout` | `duration` | No | `"30s"` | Duration the circuit stays `Open` before allowing a single `HalfOpen` probe. A succeeding probe closes the circuit; a failing probe reopens it; a dropped/cancelled probe reopens without incrementing `consecutive_errors`. Must be `> 0`. |
+| `response_code` | `u16` | No | `503` | HTTP status code returned when the circuit breaker is `Open` (`200..=599`). |
 
 ### 10.6 JSON Transformation Pipeline Order
 
@@ -828,12 +872,13 @@ Enabled when `server.metrics_enabled: true`, returning **Prometheus 0.0.4** text
 | `axle_http_in_flight_requests` | gauge | Current in-flight HTTP requests. |
 | `axle_active_connections` | gauge | Current active public client TCP connections. |
 | `axle_max_connections` | gauge | Configured `server.max_connections` limit. |
-| `axle_http_responses_total{class="2xx\|3xx\|4xx\|5xx"}` | counter | Total responses grouped by HTTP status class. |
+| `axle_http_responses_total{class="1xx\|2xx\|3xx\|4xx\|5xx"}` | counter | Total responses grouped by HTTP status class. |
+| `axle_access_log_dropped_total` | counter | Access log entries dropped due to bounded writer channel saturation (emitted when Pangolin `--access-log-file` is active). |
 | `axle_rate_limited_total` | counter | Total requests rejected by rate limiting (`429`, returned with `Retry-After` and `RateLimit-*` headers). |
 | `axle_rate_limit_overflow_total` | counter | Partitioned rate-limit requests routed to the shared overflow bucket due to table saturation. |
 | `axle_auth_rejected_total` | counter | Total requests rejected by authentication/authorization (`401`/`403`/`503`). |
-| `axle_circuit_open_total` | counter | Total backend calls short-circuited by an open circuit breaker (`503`). |
-| `axle_circuit_breaker_state{endpoint="...",backend="..."}` | gauge | Current circuit breaker state (`0` = closed, `1` = open, `2` = half-open). |
+| `axle_circuit_open_total` | counter | Total backend calls short-circuited by an open circuit breaker (default `503`, or custom `circuit_breaker.response_code`). |
+| `axle_circuit_breaker_state{endpoint="...",backend="..."}` | gauge | Current circuit breaker state (`0` = closed, `1` = open, `2` = half-open). `backend` is the backend index, `"mirror"`, `"mirror-N"`, or `"fallback-N"`. |
 | `axle_cache_requests_total{result="hit\|miss\|stale"}` | counter | In-memory response cache fresh hit, miss, and stale-while-revalidate serve counts. |
 | `axle_cache_coalesced_total` | counter | Cache miss requests coalesced via singleflight and served from an in-flight leader (`X-Axle-Cache: COALESCED`). |
 | `axle_cache_bytes{endpoint="..."}` | gauge | Current in-memory response cache bytes per cached endpoint. |
@@ -848,10 +893,10 @@ Enabled when `server.metrics_enabled: true`, returning **Prometheus 0.0.4** text
 | `axle_endpoint_requests_total{endpoint="...",class="..."}` | counter | Per-endpoint request breakdown by status class. |
 | `axle_endpoint_duration_seconds_sum{endpoint="..."}` | counter | Per-endpoint cumulative latency in seconds (kept for dashboard compatibility). |
 | `axle_endpoint_request_duration_seconds{endpoint="..."}` | histogram | Per-endpoint gateway request latency histogram (`_bucket` with `le`, `_sum`, `_count`) using `metrics.latency_buckets`. |
-| `axle_backend_request_duration_seconds{endpoint="...",backend="..."}` | histogram | Per-endpoint and per-backend index upstream call latency histogram (`_bucket` with `le`, `_sum`, `_count`) using `metrics.latency_buckets`. |
+| `axle_backend_request_duration_seconds{endpoint="...",backend="..."}` | histogram | Per-endpoint and per-backend upstream call latency histogram (`backend` = index, `"mirror"`, `"mirror-N"`, or `"fallback-N"`; `_bucket` with `le`, `_sum`, `_count`). |
 | `axle_backend_host_healthy{endpoint="...",backend="...",host="..."}` | gauge | Per-host upstream health (`1` = healthy and active, `0` = unhealthy or ejected). |
 
-When `cluster.enabled: true`, `/__metrics` also emits cluster-specific Prometheus series (`axle_cluster_redis_up`, `axle_cluster_redis_errors_total`, `axle_cluster_redis_latency_seconds`, `axle_cluster_fallback_total`, `axle_cache_l2_hits_total`, and `axle_cluster_events_dropped_total`). See [Section 14.4](#144-metrics) for details and cache hit-ratio notes.
+When `cluster.enabled: true`, `/__metrics` also emits cluster-specific Prometheus series (`axle_cluster_redis_up`, `axle_cluster_redis_errors_total`, `axle_cluster_redis_latency_seconds`, `axle_cluster_fallback_total`, `axle_cache_l2_hits_total`, and `axle_cluster_events_dropped_total`). See [Section 14.4](#144-metrics) for details and cache hit-ratio notes. When running `axle pangolin --traefik-metrics`, `/__metrics` additionally exports Traefik v3 compatible series (`traefik_entrypoint_requests_total`, `traefik_router_requests_total`, `traefik_service_requests_total`, `traefik_router_request_duration_seconds`, `traefik_open_connections`, `traefik_config_reloads_total`, `traefik_config_last_reload_success`, `traefik_tls_certs_not_after`).
 
 #### `metrics` Configuration
 
@@ -862,7 +907,7 @@ metrics:
 
 | Field | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
-| `latency_buckets` | `f64[]` | No | `[0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0]` | Custom upper bounds (in seconds) applied to global, per-endpoint, and per-backend latency histograms. Values must be finite, `> 0`, strictly increasing, and at most 64 entries. Changing this field requires a restart (warned on `SIGHUP`). |
+| `latency_buckets` | `f64[]` | No | `[0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0]` | Custom upper bounds (in seconds) applied to global, per-endpoint, and per-backend latency histograms. Values must be finite, `>= 1e-6`, strictly increasing, and at most 64 entries. Changing this field requires a restart (warned on `SIGHUP`). |
 
 ---
 
@@ -1146,7 +1191,7 @@ Updating a Kubernetes `ConfigMap` does **not** automatically reload Axle (no `SI
 
 ### 13.1 Embedded Kubernetes Ingress & Gateway API Controller (`axle kube`)
 
-Axle includes a zero-dependency pure-Rust Kubernetes control plane (enabled by default via the `k8s` Cargo feature; disable with `--no-default-features` for minimal YAML-only builds) that watches Kubernetes resources directly over `hyper-rustls` + `ring` and hot-swaps Axle's `ArcSwap<GatewayState>` and SNI `TlsAcceptorHolder` with zero downtime:
+Axle includes a zero-dependency pure-Rust Kubernetes control plane (enabled by default via the `k8s` Cargo feature; disable both `k8s` and `pangolin` with `--no-default-features` for minimal standalone YAML/static/L4 builds) that watches Kubernetes resources directly over `hyper-rustls` + `aws-lc-rs` and hot-swaps Axle's `ArcSwap<GatewayState>` and SNI `TlsAcceptorHolder` with zero downtime:
 
 ```bash
 axle kube \
@@ -1166,9 +1211,9 @@ Supported Kubernetes resources:
 - **Gateway API (`gateway.networking.k8s.io/v1` + `v1beta1`)**: `GatewayClass`, `Gateway` (HTTP/HTTPS listener isolation, `allowedRoutes.namespaces`, TLS `certificateRefs`), `HTTPRoute` (hostname intersection, `PathPrefix`/`Exact`, `method`, exact `headers` and `queryParams` matching with Gateway API precedence, weighted `backendRefs` scaled across Pod counts via SWRR, `RequestHeaderModifier`, `ResponseHeaderModifier`, `RequestRedirect`, `URLRewrite`, `RequestMirror` fractional traffic shadowing, `timeouts`), `GRPCRoute` (exact `service`/`method` and service-prefix routing over HTTP/2 `h2c`/`https`, exact `headers` matching, header modifiers, `RequestMirror`, and `GRPCRoute.status`), and fail-closed cross-namespace `ReferenceGrant`.
 - **High Availability**: `coordination.k8s.io/v1` `Lease` leader election ensures active-active traffic serving across replicas while only the leader patches `.status` (`Ingress`, `GatewayClass`, `Gateway`, `HTTPRoute`, `GRPCRoute`).
 
-Ready-to-apply controller manifests live in [`deploy/k8s/controller/`](deploy/k8s/controller/) (`rbac.yaml`, `classes.yaml`, `deployment.yaml`, `pdb.yaml`, `kustomization.yaml`) — deploy with `kubectl apply -k deploy/k8s/controller`.
+Ready-to-apply controller manifests live in [`deploy/k8s/controller/`](deploy/k8s/controller/) (`namespace.yaml`, `rbac.yaml`, `classes.yaml`, `deployment.yaml`, `pdb.yaml`, `networkpolicy.yaml`, `kustomization.yaml`) — see [deploy/k8s/README.md](./deploy/k8s/README.md) for all `axle kube` flags and deployment details.
 
-> **Standalone Opt-Out:** If you only deploy Axle as a standalone YAML gateway without Kubernetes, install the opt-out flavor via `install.sh --no-k8s` (or `AXLE_NO_K8S=1`), pull `ghcr.io/harismawan/axle:<version>-standalone`, or compile with `cargo build --release --no-default-features`.
+> **Standalone Opt-Out:** If you only deploy Axle as a standalone YAML/static/L4 gateway without Kubernetes or Pangolin, install the opt-out flavor via `install.sh --standalone` (alias `--no-k8s` or `AXLE_NO_K8S=1`), pull `ghcr.io/harismawan/axle:<version>-standalone`, or compile with `cargo build --release --no-default-features`.
 
 ---
 
@@ -1176,7 +1221,7 @@ Ready-to-apply controller manifests live in [`deploy/k8s/controller/`](deploy/k8
 
 Opt-in Redis/Valkey-backed cluster mode for sharing runtime state across multiple Axle replicas:
 
-- Distributed **rate limiting** (`global` and `ip` strategies, in `exact` or `batched` mode).
+- Distributed **rate limiting** (`global`, `ip`, `header`, `api_key`, and `jwt_claim` strategies, in `exact` or `batched` mode).
 - Shared L2 **response cache** behind each pod's in-memory L1 cache.
 - Shared L2 **OAuth2 token introspection cache** behind each pod's in-memory L1 cache.
 - Cross-pod **circuit breaker** `OPEN`/`CLOSE` propagation.
@@ -1284,7 +1329,7 @@ Every rate-limit rule (`global` or per-endpoint) derives a stable scope hash fro
   - Adds one Redis round-trip per rate-limited request.
   - Enforces the exact configured `per_second` and `burst` cluster-wide while Redis is reachable.
 - **`batched` (opt-in globally via `cluster.rate_limit.mode: "batched"` or via `rate_limit.cluster_mode: "batched"` on global `rate_limit` or `endpoints[].rate_limit`)**:
-  - Decides synchronously against the pod's local GCRA bucket without awaiting Redis on the request path (for both `global` and `ip` strategies).
+  - Decides synchronously against the pod's local GCRA bucket without awaiting Redis on the request path (across `global`, `ip`, `header`, `api_key`, and `jwt_claim` strategies).
   - Counts admitted-but-unreported requests per key along with the relative age since the earliest unreported admission; rejections (`429`) are never counted or sent to Redis.
   - A background settle task wakes every `settle_interval` (default `50ms`) or immediately when a key reaches `max_batch` (default `16`), drains unreported counts, and pipelines Lua GCRA updates to Redis in bounded chunks (up to 256 keys per pipeline). For idle Redis keys, Lua anchors TAT at `now - earliest_age` (never earlier than an existing TAT), and each local bucket advances monotonically relative to the settle send time (`tat = max(local_tat, send_time + shared_debt)`) so consumption by sibling pods is reflected locally without RTT or idle-settle push-forward.
   - **Error direction**: over-admission only — anchoring idle keys to `now - earliest_age` and applying debt relative to settle send time ensures a pod never wrongly rejects while quota remains (when multiple pods concurrently start from an idle key and a later-admitting pod settles before an earlier-admitting pod, Redis preserves the existing TAT rather than rewinding it, which can shift refill by at most the gap between those pods' first admissions within one `settle_interval`).
@@ -1396,3 +1441,32 @@ The following Prometheus metrics are appended to `GET /__metrics` only when `clu
 - Avoiding any external runtime dependency ("stateless, zero-dependency gateway") is a hard operational requirement.
 - Compliance or threat-model constraints prohibit storing cached response bodies or OAuth2 introspection claims in an external in-memory store (or disable `cluster.cache` / `cluster.introspection` while keeping other toggles enabled).
 - Your rate-limited traffic exceeds what a single Redis/Valkey endpoint can handle and `batched` over-admission bounds are not acceptable.
+
+---
+
+## 15. `l4` (Standalone TCP/UDP Proxy)
+
+Standalone Layer 4 TCP and UDP proxying is available in both full and `-standalone` builds and reconciles live on `SIGHUP`:
+
+```yaml
+l4:
+  tcp:
+    - listen: "0.0.0.0:5432"
+      backends: ["10.0.0.10:5432", "10.0.0.11:5432"]
+      proxy_protocol: "v2" # optional: "v1" | "v2" (outbound PROXY protocol)
+      sticky_ip: true
+  udp:
+    - listen: "0.0.0.0:51820"
+      backends: ["10.0.0.20:51820"]
+      sticky_ip: true
+```
+
+| Field | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `l4.tcp[].listen` | `string` (`ip:port`) | **Yes** | — | TCP listen address (`port > 0`, must not overlap `server.listen`, `server.http_listen`, `server.admin_listen`, or another `l4.tcp` entry). |
+| `l4.tcp[].backends` | `string[]` (`host:port`) | **Yes** | — | Non-empty list of upstream `host:port` targets. |
+| `l4.tcp[].proxy_protocol` | `"v1" \| "v2"` | No | `null` | Optional outbound HAProxy PROXY protocol header prepended to upstream TCP connections. |
+| `l4.tcp[].sticky_ip` | `bool` | No | `false` | Pins client IPs consistently to the same backend target. |
+| `l4.udp[].listen` | `string` (`ip:port`) | **Yes** | — | UDP listen address (`port > 0`, must not overlap another `l4.udp` entry or `server.listen` when HTTP/3 is enabled). |
+| `l4.udp[].backends` | `string[]` (`host:port`) | **Yes** | — | Non-empty list of upstream `host:port` targets. |
+| `l4.udp[].sticky_ip` | `bool` | No | `false` | Pins client IPs consistently to the same backend target. |

@@ -1007,6 +1007,48 @@ fn collect_watched_local_files(
                 push_tls(&def_cert.cert_file, &def_cert.key_file);
             }
         }
+        for opt in tls.options.values() {
+            if let Some(ca) = &opt.client_auth {
+                for entry in &ca.ca_files {
+                    let trimmed = entry.trim();
+                    if !trimmed.is_empty() && !trimmed.contains("-----BEGIN ") {
+                        set.insert(WatchedLocalFile::BoundedContent(
+                            PathBuf::from(trimmed),
+                            crate::tls::MAX_TLS_FILE_BYTES as u64,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(http) = &file_cfg.http {
+        for transport in http.servers_transports.values() {
+            for ca in &transport.root_cas {
+                let trimmed = ca.trim();
+                if !trimmed.is_empty() && !trimmed.contains("-----BEGIN ") {
+                    set.insert(WatchedLocalFile::BoundedContent(
+                        PathBuf::from(trimmed),
+                        crate::tls::MAX_TLS_FILE_BYTES as u64,
+                    ));
+                }
+            }
+            for cert in &transport.certificates {
+                let cf = cert.cert_file.trim();
+                let kf = cert.key_file.trim();
+                if !cf.is_empty() && !cf.contains("-----BEGIN ") {
+                    set.insert(WatchedLocalFile::BoundedContent(
+                        PathBuf::from(cf),
+                        crate::tls::MAX_TLS_FILE_BYTES as u64,
+                    ));
+                }
+                if !kf.is_empty() && !kf.contains("-----BEGIN ") {
+                    set.insert(WatchedLocalFile::BoundedContent(
+                        PathBuf::from(kf),
+                        crate::tls::MAX_TLS_FILE_BYTES as u64,
+                    ));
+                }
+            }
+        }
     }
     set.into_iter().collect()
 }

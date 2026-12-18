@@ -9,7 +9,7 @@ use redis::{AsyncConnectionConfig, ConnectionAddr, IntoConnectionInfo};
 use std::fmt;
 use std::future::Future;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
@@ -263,8 +263,14 @@ pub(crate) fn is_loopback_host(host: &str) -> bool {
     stripped.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
+/// Consecutive command timeouts on a single pooled slot before evicting it (detects half-open
+/// blackholed TCP sockets in multi-slot pools without tearing down healthy sockets on a single
+/// transient spike).
+const SLOT_CONSECUTIVE_TIMEOUT_EVICT_THRESHOLD: u32 = 3;
+
 struct SlotConn {
     conn: MultiplexedConnection,
+    consecutive_timeouts: AtomicU32,
 }
 
 struct PoolSlot {
@@ -313,6 +319,8 @@ pub struct RedisStore {
     tracker: AvailabilityTracker,
     metrics: Arc<Metrics>,
     startup_warning: Option<StartupWarning>,
+    started_at: Instant,
+    last_err_log_ms: AtomicU64,
 }
 
 impl RedisStore {
@@ -365,11 +373,11 @@ impl RedisStore {
             .collect::<Vec<_>>()
             .into_boxed_slice();
 
-        // Give cold TLS handshakes enough budget even when per-command timeout is tight (50ms).
+        // Give cold TCP/TLS handshakes enough budget even when per-command timeout is tight (50ms).
         let connect_timeout = if is_tls {
             cfg.timeout.max(Duration::from_secs(2))
         } else {
-            cfg.timeout
+            cfg.timeout.max(Duration::from_millis(500))
         };
         let conn_config = AsyncConnectionConfig::new()
             .set_connection_timeout(Some(connect_timeout))
@@ -393,6 +401,8 @@ impl RedisStore {
             tracker,
             metrics,
             startup_warning,
+            started_at: Instant::now(),
+            last_err_log_ms: AtomicU64::new(0),
         }))
     }
 
@@ -489,7 +499,10 @@ impl RedisStore {
             .client
             .get_multiplexed_async_connection_with_config(&self.conn_config)
             .await?;
-        let entry = Arc::new(SlotConn { conn });
+        let entry = Arc::new(SlotConn {
+            conn,
+            consecutive_timeouts: AtomicU32::new(0),
+        });
         if self.pool_epoch.load(Ordering::Acquire) == epoch {
             slot.conn.store(Some(Arc::clone(&entry)));
         }
@@ -518,6 +531,21 @@ impl RedisStore {
         }
     }
 
+    #[inline]
+    fn log_redis_error_rate_limited(&self, op: &'static str, detail: &str) {
+        const LOG_INTERVAL_MS: u64 = 10_000;
+        let now_ms = self.started_at.elapsed().as_millis() as u64;
+        let prev = self.last_err_log_ms.load(Ordering::Relaxed);
+        if (prev == 0 || now_ms.saturating_sub(prev) >= LOG_INTERVAL_MS)
+            && self
+                .last_err_log_ms
+                .compare_exchange(prev, now_ms.max(1), Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            tracing::warn!(op, error = %detail, "cluster Redis operation failed");
+        }
+    }
+
     async fn run_op<T, F, Fut>(&self, op: &'static str, f: F) -> Result<T, Unavailable>
     where
         F: FnOnce(MultiplexedConnection) -> Fut,
@@ -530,24 +558,33 @@ impl RedisStore {
         let idx = self.next_conn.fetch_add(1, Ordering::Relaxed) % self.pool.len();
         let start = Instant::now();
         let mut used_entry: Option<Arc<SlotConn>> = None;
+        enum OpErr {
+            ConnectTimeout,
+            ConnectErr(redis::RedisError),
+            CmdTimeout,
+            CmdErr(redis::RedisError),
+        }
         let res = async {
             let entry =
                 tokio::time::timeout(self.connect_timeout, self.get_or_connect(idx, is_probe))
                     .await
-                    .map_err(|_| ())?
-                    .map_err(|_| ())?;
+                    .map_err(|_| OpErr::ConnectTimeout)?
+                    .map_err(OpErr::ConnectErr)?;
             let conn = entry.conn.clone();
             used_entry = Some(entry);
             tokio::time::timeout(self.timeout, f(conn))
                 .await
-                .map_err(|_| ())?
-                .map_err(|_| ())
+                .map_err(|_| OpErr::CmdTimeout)?
+                .map_err(OpErr::CmdErr)
         }
         .await;
         self.metrics.observe_cluster_redis_latency(start.elapsed());
 
         match res {
             Ok(val) => {
+                if let Some(ref entry) = used_entry {
+                    entry.consecutive_timeouts.store(0, Ordering::Relaxed);
+                }
                 if guard.record_success() {
                     if let Some(entry) = used_entry {
                         self.clear_pool_except(idx, &entry);
@@ -557,9 +594,64 @@ impl RedisStore {
                 }
                 Ok(val)
             }
-            Err(()) => {
-                if let Some(entry) = used_entry {
-                    self.evict_slot(idx, &entry);
+            Err(err) => {
+                // Evict immediately on broken transport or failover/role-change errors (`LOADING`,
+                // `READONLY`, `MASTERDOWN`, `CLUSTERDOWN`, etc.). For timeouts (both our outer
+                // `tokio::time::timeout` and `redis`'s internal response timeout), tolerate
+                // isolated spikes on multiplexed sockets but evict once a slot hits consecutive
+                // timeouts so half-open/blackholed TCP sockets never stay pinned in multi-slot pools.
+                let is_cmd_timeout = matches!(&err, OpErr::CmdTimeout)
+                    || matches!(&err, OpErr::CmdErr(re) if re.is_timeout());
+                let should_evict = if is_cmd_timeout {
+                    used_entry.as_ref().is_some_and(|e| {
+                        e.consecutive_timeouts.fetch_add(1, Ordering::Relaxed) + 1
+                            >= SLOT_CONSECUTIVE_TIMEOUT_EVICT_THRESHOLD
+                    })
+                } else {
+                    match &err {
+                        OpErr::ConnectTimeout | OpErr::ConnectErr(_) => true,
+                        OpErr::CmdTimeout => false,
+                        OpErr::CmdErr(re) => {
+                            re.is_io_error()
+                                || re.is_connection_dropped()
+                                || re.is_connection_refusal()
+                                || re.is_unrecoverable_error()
+                                || re.is_cluster_error()
+                                || matches!(
+                                    re.code(),
+                                    Some(
+                                        "LOADING"
+                                            | "READONLY"
+                                            | "MASTERDOWN"
+                                            | "TRYAGAIN"
+                                            | "CLUSTERDOWN"
+                                            | "MOVED"
+                                            | "ASK"
+                                            | "NOAUTH"
+                                            | "WRONGPASS"
+                                    )
+                                )
+                        }
+                    }
+                };
+                match &err {
+                    OpErr::ConnectTimeout => {
+                        self.log_redis_error_rate_limited(op, "connect timed out")
+                    }
+                    OpErr::ConnectErr(re) => self.log_redis_error_rate_limited(
+                        op,
+                        &format!("connect error: {:?}", re.kind()),
+                    ),
+                    OpErr::CmdTimeout => self.log_redis_error_rate_limited(op, "command timed out"),
+                    OpErr::CmdErr(re) => self.log_redis_error_rate_limited(
+                        op,
+                        &format!("command error: {:?}", re.kind()),
+                    ),
+                }
+                if should_evict {
+                    if let Some(entry) = used_entry {
+                        self.evict_slot(idx, &entry);
+                    }
                 }
                 self.metrics.inc_cluster_redis_error(op);
                 if guard.record_failure() {
@@ -894,7 +986,19 @@ impl RedisStore {
                     .boxed();
                 Ok((sink, mapped))
             }
-            Ok(Err(_)) | Err(_) => {
+            Ok(Err(re)) => {
+                self.log_redis_error_rate_limited(
+                    "subscribe",
+                    &format!("pubsub error: {:?}", re.kind()),
+                );
+                self.metrics.inc_cluster_redis_error("subscribe");
+                if guard.record_failure() {
+                    self.clear_pool();
+                }
+                Err(Unavailable)
+            }
+            Err(_) => {
+                self.log_redis_error_rate_limited("subscribe", "pubsub connect timed out");
                 self.metrics.inc_cluster_redis_error("subscribe");
                 if guard.record_failure() {
                     self.clear_pool();

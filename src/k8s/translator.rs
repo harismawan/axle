@@ -99,6 +99,7 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
     let mut default_backend: Option<BackendConfig> = None;
     let mut seen_routes: HashSet<RouteConflictKey> = HashSet::new();
     let mut pem_certs: Vec<PemCertEntry> = Vec::new();
+    let mut deferred_hostless_certs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut seen_tls_hosts: HashSet<String> = HashSet::new();
     let mut has_default_cert = false;
     let mut status_patches: Vec<StatusPatch> = Vec::new();
@@ -284,14 +285,11 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                                                 default: false,
                                             });
                                         }
-                                    } else if !has_default_cert {
-                                        has_default_cert = true;
-                                        pem_certs.push(PemCertEntry {
-                                            hosts: Vec::new(),
-                                            cert_pem,
-                                            key_pem,
-                                            default: true,
-                                        });
+                                    } else {
+                                        // Defer hostnameless HTTPS listener certs to a second pass
+                                        // after all explicit-hostname certs are registered so SAN
+                                        // extraction never shadows an explicit listener/Ingress cert.
+                                        deferred_hostless_certs.push((cert_pem, key_pem));
                                     }
                                 }
                             }
@@ -1003,14 +1001,8 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                             key_pem,
                             default: false,
                         });
-                    } else if tls.hosts.is_empty() && !has_default_cert {
-                        has_default_cert = true;
-                        pem_certs.push(PemCertEntry {
-                            hosts: Vec::new(),
-                            cert_pem,
-                            key_pem,
-                            default: true,
-                        });
+                    } else if tls.hosts.is_empty() {
+                        deferred_hostless_certs.push((cert_pem, key_pem));
                     }
                 } else {
                     warn!(
@@ -1179,6 +1171,30 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                     });
                 }
             }
+        }
+    }
+
+    // Second pass for hostnameless Gateway listeners / empty-`hosts` Ingress TLS entries:
+    // extract DNS SANs from each leaf X.509 cert only for hostnames not already claimed by
+    // an explicit-hostname cert, and elect the first as the fallback default certificate.
+    for (cert_pem, key_pem) in deferred_hostless_certs {
+        let mut san_hosts = Vec::new();
+        for san in extract_dns_sans_from_cert_pem(&cert_pem) {
+            if seen_tls_hosts.insert(san.clone()) {
+                san_hosts.push(san);
+            }
+        }
+        let is_def = !has_default_cert;
+        if is_def || !san_hosts.is_empty() {
+            if is_def {
+                has_default_cert = true;
+            }
+            pem_certs.push(PemCertEntry {
+                hosts: san_hosts,
+                cert_pem,
+                key_pem,
+                default: is_def,
+            });
         }
     }
 
@@ -1981,6 +1997,45 @@ fn intersect_single_host(a: &str, b: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Extract normalized DNS SAN hostnames from the leaf X.509 certificate in `cert_pem` so
+/// hostnameless Gateway HTTPS listeners and Ingress TLS blocks with empty `hosts` support
+/// multi-certificate SNI termination instead of dropping certificates after the first.
+fn extract_dns_sans_from_cert_pem(cert_pem: &[u8]) -> Vec<String> {
+    use rustls::pki_types::pem::PemObject as _;
+    use rustls::pki_types::CertificateDer;
+    use x509_cert::der::Decode as _;
+    use x509_cert::ext::pkix::name::GeneralName;
+    use x509_cert::ext::pkix::SubjectAltName;
+
+    let mut out = Vec::new();
+    let Ok(leaf_der) = CertificateDer::pem_slice_iter(cert_pem)
+        .next()
+        .transpose()
+        .map_err(|_| ())
+        .and_then(|opt| opt.ok_or(()))
+    else {
+        return out;
+    };
+    let Ok(cert) = x509_cert::Certificate::from_der(leaf_der.as_ref()) else {
+        return out;
+    };
+    if let Ok(Some((_, san_ext))) = cert.tbs_certificate().get_extension::<SubjectAltName>() {
+        for gn in &san_ext.0 {
+            if let GeneralName::DnsName(d) = gn {
+                if let Ok(norm) = normalize_route_host(d.as_str()) {
+                    if !norm.starts_with('[')
+                        && norm.parse::<IpAddr>().is_err()
+                        && !out.contains(&norm)
+                    {
+                        out.push(norm);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 fn extract_tls_secret(snapshot: &KubeSnapshot, ns: &str, name: &str) -> Option<(Vec<u8>, Vec<u8>)> {

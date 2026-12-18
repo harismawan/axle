@@ -154,12 +154,20 @@ impl FastPoolHandle {
                     pool.hosts.clear();
                     pool.generation = self.id;
                 }
-                pool.push(authority, conn, self.cfg.max_idle_per_host);
+                pool.push(
+                    authority,
+                    conn,
+                    self.cfg.max_idle_per_host,
+                    self.cfg.idle_timeout,
+                );
             });
         } else {
-            self.shared
-                .lock()
-                .push(authority, conn, self.cfg.max_idle_per_host);
+            self.shared.lock().push(
+                authority,
+                conn,
+                self.cfg.max_idle_per_host,
+                self.cfg.idle_timeout,
+            );
         }
     }
 }
@@ -197,7 +205,7 @@ impl PooledH1Conn {
 
 struct FastH1Pool {
     generation: u64,
-    hosts: HashMap<Box<str>, Vec<PooledH1Conn>>,
+    hosts: HashMap<Box<str>, std::collections::VecDeque<PooledH1Conn>>,
 }
 
 impl FastH1Pool {
@@ -211,7 +219,8 @@ impl FastH1Pool {
     #[inline]
     fn pop(&mut self, authority: &str, idle_timeout: Duration) -> Option<(PooledH1Conn, Duration)> {
         let bucket = self.hosts.get_mut(authority)?;
-        while let Some(conn) = bucket.pop() {
+        // LIFO pop keeps the warmest socket in CPU/kernel cache.
+        while let Some(conn) = bucket.pop_back() {
             let idle = conn.idle_since.elapsed();
             if idle <= idle_timeout {
                 return Some((conn, idle));
@@ -222,14 +231,31 @@ impl FastH1Pool {
     }
 
     #[inline]
-    fn push(&mut self, authority: &str, mut conn: PooledH1Conn, max_idle_per_host: usize) {
+    fn push(
+        &mut self,
+        authority: &str,
+        mut conn: PooledH1Conn,
+        max_idle_per_host: usize,
+        idle_timeout: Duration,
+    ) {
         if max_idle_per_host == 0 {
             return;
         }
         conn.reset_for_pool();
+        let now = conn.idle_since;
         if let Some(bucket) = self.hosts.get_mut(authority) {
+            // Because we push/pop at the back, the front is always the oldest idle socket:
+            // evict expired front entries in O(1) amortized reusing `conn.idle_since` (avoids a
+            // second `Instant::now()` per keep-alive return).
+            while let Some(front) = bucket.front() {
+                if now.saturating_duration_since(front.idle_since) > idle_timeout {
+                    bucket.pop_front();
+                } else {
+                    break;
+                }
+            }
             if bucket.len() < max_idle_per_host {
-                bucket.push(conn);
+                bucket.push_back(conn);
             }
             return;
         }
@@ -240,8 +266,8 @@ impl FastH1Pool {
                 return;
             }
         }
-        let mut v = Vec::with_capacity(max_idle_per_host.min(16));
-        v.push(conn);
+        let mut v = std::collections::VecDeque::with_capacity(max_idle_per_host.min(16));
+        v.push_back(conn);
         self.hosts.insert(authority.into(), v);
     }
 }
@@ -660,17 +686,21 @@ fn parse_response_head(
     })
 }
 
+/// Returns `Err((status, msg, is_deterministic_framing))` where `is_deterministic_framing` is
+/// `true` for RFC 9112 semantic/validation rejections from `parse_response_head` (must NOT be
+/// stale-socket retried) and `false` for raw `httparse` syntax errors on a reused socket.
 fn try_parse_head(
     buf: &[u8],
     preserve_content_length: bool,
-) -> Result<Option<(usize, ParsedRespHead)>, (StatusCode, String)> {
+) -> Result<Option<(usize, ParsedRespHead)>, (StatusCode, String, bool)> {
     let mut stack_hdrs = [httparse::EMPTY_HEADER; 64];
     let mut resp = httparse::Response::new(&mut stack_hdrs);
     match resp.parse(buf) {
         Ok(httparse::Status::Complete(n)) => {
             let code = resp.code.unwrap_or(502);
             let ver = resp.version.unwrap_or(1);
-            let parsed = parse_response_head(resp.headers, code, ver, preserve_content_length)?;
+            let parsed = parse_response_head(resp.headers, code, ver, preserve_content_length)
+                .map_err(|(s, m)| (s, m, true))?;
             Ok(Some((n, parsed)))
         }
         Ok(httparse::Status::Partial) => Ok(None),
@@ -682,19 +712,22 @@ fn try_parse_head(
                     let code = resp2.code.unwrap_or(502);
                     let ver = resp2.version.unwrap_or(1);
                     let parsed =
-                        parse_response_head(resp2.headers, code, ver, preserve_content_length)?;
+                        parse_response_head(resp2.headers, code, ver, preserve_content_length)
+                            .map_err(|(s, m)| (s, m, true))?;
                     Ok(Some((n, parsed)))
                 }
                 Ok(httparse::Status::Partial) => Ok(None),
                 Err(e) => Err((
                     StatusCode::BAD_GATEWAY,
                     format!("malformed upstream HTTP response: {e}"),
+                    false,
                 )),
             }
         }
         Err(e) => Err((
             StatusCode::BAD_GATEWAY,
             format!("malformed upstream HTTP response: {e}"),
+            false,
         )),
     }
 }
@@ -858,9 +891,11 @@ async fn execute_fast_http1_inner(
             ));
         }
 
-        // Read response headers (skipping any 1xx interim responses)
+        // Read response headers (skipping up to 8 1xx interim responses)
+        const MAX_INTERIM_1XX_RESPONSES: u8 = 8;
         conn.read_buf.clear();
         let mut stale_eof = false;
+        let mut interim_1xx_count: u8 = 0;
         let head = loop {
             if !conn.read_buf.is_empty() {
                 match try_parse_head(&conn.read_buf, preserve_content_length) {
@@ -869,6 +904,16 @@ async fn execute_fast_http1_inner(
                         if parsed.status.is_informational()
                             && parsed.status != StatusCode::SWITCHING_PROTOCOLS
                         {
+                            // Upstream already acknowledged this request: never stale-retry after 1xx.
+                            allow_stale_retry = false;
+                            interim_1xx_count = interim_1xx_count.saturating_add(1);
+                            if interim_1xx_count > MAX_INTERIM_1XX_RESPONSES {
+                                return Err((
+                                    StatusCode::BAD_GATEWAY,
+                                    "upstream sent too many 1xx interim responses".into(),
+                                    true,
+                                ));
+                            }
                             // Skip 100 Continue / 103 Early Hints and parse next response head
                             continue;
                         }
@@ -883,8 +928,9 @@ async fn execute_fast_http1_inner(
                             ));
                         }
                     }
-                    Err((s, m)) => {
-                        if reused && allow_stale_retry {
+                    Err((s, m, is_deterministic_framing)) => {
+                        // Do not stale-retry deterministic RFC 9112 smuggling/framing/validation errors.
+                        if reused && allow_stale_retry && !is_deterministic_framing {
                             stale_eof = true;
                             break ParsedRespHead {
                                 status: StatusCode::BAD_GATEWAY,
@@ -987,6 +1033,21 @@ async fn execute_fast_http1_inner(
     let auto_detect_eligible = false;
     let inspect_buffer_eligible = compress_eligible || auto_detect_eligible;
 
+    let is_long_lived_stream = crate::proxy::l7::is_grpc_content_type(&head.headers)
+        || head
+            .headers
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| {
+                let t = ct.trim();
+                t.len() >= 17 && t[..17].eq_ignore_ascii_case("text/event-stream")
+            });
+    let stream_idle_timeout = if is_long_lived_stream {
+        None
+    } else {
+        Some(pool.cfg.idle_timeout.max(Duration::from_secs(60)))
+    };
+
     // Case 2: Known Content-Length fitting inline fast path (<= 256 KiB) or buffering for cache/compression/autoDetect
     if let Some(cl) = head.content_length {
         if buffer_for_cache && cl > max_body_bytes {
@@ -1051,6 +1112,9 @@ async fn execute_fast_http1_inner(
                 pool: pool.clone(),
                 conn_close: head.conn_close,
                 mode: StreamMode::Fixed { remaining: cl },
+                prefix: [None, None],
+                idle_timeout: stream_idle_timeout,
+                idle_sleep: None,
                 _host_in_flight: host_in_flight,
             })),
         });
@@ -1058,7 +1122,7 @@ async fn execute_fast_http1_inner(
 
     // Case 3: Chunked response
     if head.is_chunked {
-        if buffer_for_cache || inspect_buffer_eligible {
+        if buffer_for_cache {
             let body = read_chunked_buffered(&mut conn, max_body_bytes).await?;
             if !head.conn_close && conn.read_buf.is_empty() {
                 pool.push(authority, conn);
@@ -1070,6 +1134,58 @@ async fn execute_fast_http1_inner(
                 body: FastH1Body::Buffered(body),
             });
         }
+        if inspect_buffer_eligible {
+            match read_chunked_buffered_or_spill(&mut conn, max_body_bytes).await? {
+                ChunkedBufferOutcome::Buffered(body) => {
+                    if !head.conn_close && conn.read_buf.is_empty() {
+                        pool.push(authority, conn);
+                    }
+                    drop(host_in_flight);
+                    return Ok(FastH1Response {
+                        status: head.status,
+                        headers: head.headers,
+                        body: FastH1Body::Buffered(body),
+                    });
+                }
+                ChunkedBufferOutcome::Spilled {
+                    prefix,
+                    tail,
+                    state,
+                } => {
+                    #[cfg(feature = "pangolin")]
+                    if auto_detect_eligible {
+                        let sample = if !prefix.is_empty() {
+                            &prefix[..]
+                        } else {
+                            &tail[..]
+                        };
+                        let sniffed = crate::proxy::l7::detect_basic_content_type(sample);
+                        head.headers.insert(
+                            http::header::CONTENT_TYPE,
+                            HeaderValue::from_static(sniffed),
+                        );
+                    }
+                    return Ok(FastH1Response {
+                        status: head.status,
+                        headers: head.headers,
+                        body: FastH1Body::Stream(Box::new(FastHttp1Stream {
+                            conn: Some(conn),
+                            authority: authority.into(),
+                            pool: pool.clone(),
+                            conn_close: head.conn_close,
+                            mode: StreamMode::Chunked(state),
+                            prefix: [
+                                (!prefix.is_empty()).then_some(prefix),
+                                (!tail.is_empty()).then_some(tail),
+                            ],
+                            idle_timeout: stream_idle_timeout,
+                            idle_sleep: None,
+                            _host_in_flight: host_in_flight,
+                        })),
+                    });
+                }
+            }
+        }
 
         return Ok(FastH1Response {
             status: head.status,
@@ -1080,6 +1196,9 @@ async fn execute_fast_http1_inner(
                 pool: pool.clone(),
                 conn_close: head.conn_close,
                 mode: StreamMode::Chunked(ChunkState::SizeLine),
+                prefix: [None, None],
+                idle_timeout: stream_idle_timeout,
+                idle_sleep: None,
                 _host_in_flight: host_in_flight,
             })),
         });
@@ -1142,6 +1261,9 @@ async fn execute_fast_http1_inner(
             pool: pool.clone(),
             conn_close: true,
             mode: StreamMode::UntilEof,
+            prefix: [None, None],
+            idle_timeout: stream_idle_timeout,
+            idle_sleep: None,
             _host_in_flight: host_in_flight,
         })),
     })
@@ -1392,6 +1514,67 @@ enum StreamMode {
     Done,
 }
 
+enum ChunkedBufferOutcome {
+    Buffered(Bytes),
+    Spilled {
+        prefix: Bytes,
+        tail: Bytes,
+        state: ChunkState,
+    },
+}
+
+/// Like `read_chunked_buffered`, but when the chunked body exceeds `max_bytes` (for optional
+/// inspection like compression / `contentType.autoDetect` when caching is off), gracefully
+/// spills to streaming with the already-decoded prefix and spilling chunk kept separate
+/// (avoiding a ~2x `BytesMut` reallocation on spill).
+async fn read_chunked_buffered_or_spill(
+    conn: &mut PooledH1Conn,
+    max_bytes: usize,
+) -> Result<ChunkedBufferOutcome, (StatusCode, String, bool)> {
+    let mut out = BytesMut::new();
+    let mut state = ChunkState::SizeLine;
+    loop {
+        match step_chunked(&mut conn.read_buf, &mut state) {
+            ChunkStep::Data(chunk) => {
+                if out.len().saturating_add(chunk.len()) > max_bytes {
+                    return Ok(ChunkedBufferOutcome::Spilled {
+                        prefix: out.freeze(),
+                        tail: chunk,
+                        state,
+                    });
+                }
+                out.extend_from_slice(&chunk);
+            }
+            ChunkStep::Eof(_) => return Ok(ChunkedBufferOutcome::Buffered(out.freeze())),
+            ChunkStep::NeedMore => {
+                if conn.read_buf.capacity() - conn.read_buf.len() < 4096 {
+                    conn.read_buf.reserve(8192);
+                }
+                match conn.stream.read_buf(&mut conn.read_buf).await {
+                    Ok(0) => {
+                        return Err((
+                            StatusCode::BAD_GATEWAY,
+                            "upstream closed connection mid-chunk".into(),
+                            true,
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        return Err((
+                            StatusCode::BAD_GATEWAY,
+                            format!("upstream chunked read failed: {e}"),
+                            true,
+                        ));
+                    }
+                }
+            }
+            ChunkStep::Err(msg) => {
+                return Err((StatusCode::BAD_GATEWAY, msg.into(), true));
+            }
+        }
+    }
+}
+
 /// Zero-spawn streaming response body backed directly by a `PooledH1Conn`.
 /// Returns the socket to the thread-local pool cleanly upon reaching EOF.
 pub struct FastHttp1Stream {
@@ -1400,12 +1583,16 @@ pub struct FastHttp1Stream {
     pool: FastPoolHandle,
     conn_close: bool,
     mode: StreamMode,
+    prefix: [Option<Bytes>; 2],
+    idle_timeout: Option<Duration>,
+    idle_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     _host_in_flight: Option<HostInFlightGuard>,
 }
 
 impl FastHttp1Stream {
     fn finish_and_recycle(&mut self) {
         self.mode = StreamMode::Done;
+        self.idle_sleep = None;
         if let Some(conn) = self.conn.take() {
             if !self.conn_close && conn.read_buf.is_empty() {
                 self.pool.push(&self.authority, conn);
@@ -1425,8 +1612,30 @@ impl FastHttp1Stream {
         let max_len = spare.len().min(16384);
         let mut rbuf = ReadBuf::uninit(&mut spare[..max_len]);
         match Pin::new(&mut conn.stream).poll_read(cx, &mut rbuf) {
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => {
+                // Lazily arm the upstream idle timer ONLY when the socket actually returns Pending
+                // (zero timer-wheel / `clock_gettime` cost on ready/buffered responses).
+                if let Some(dur) = self.idle_timeout {
+                    let sleep = self.idle_sleep.get_or_insert_with(|| {
+                        Box::pin(tokio::time::sleep_until(
+                            crate::proxy::l7::upstream::deadline_after(
+                                tokio::time::Instant::now(),
+                                dur,
+                            ),
+                        ))
+                    });
+                    if std::future::Future::poll(sleep.as_mut(), cx).is_ready() {
+                        self.idle_sleep = None;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "upstream response body read idle timeout",
+                        )));
+                    }
+                }
+                Poll::Pending
+            }
             Poll::Ready(Ok(())) => {
+                self.idle_sleep = None;
                 let n = rbuf.filled().len();
                 // SAFETY: `poll_read` initialized `n` bytes of `spare`.
                 unsafe {
@@ -1435,7 +1644,10 @@ impl FastHttp1Stream {
                 }
                 Poll::Ready(Ok(n))
             }
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Ready(Err(e)) => {
+                self.idle_sleep = None;
+                Poll::Ready(Err(e))
+            }
         }
     }
 }
@@ -1449,6 +1661,9 @@ impl Body for FastHttp1Stream {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
+        if let Some(prefix) = this.prefix[0].take().or_else(|| this.prefix[1].take()) {
+            return Poll::Ready(Some(Ok(Frame::data(prefix))));
+        }
         loop {
             match &mut this.mode {
                 StreamMode::Done => return Poll::Ready(None),
@@ -1555,13 +1770,18 @@ impl Body for FastHttp1Stream {
     }
 
     fn is_end_stream(&self) -> bool {
-        matches!(self.mode, StreamMode::Done)
+        self.prefix[0].is_none()
+            && self.prefix[1].is_none()
+            && matches!(self.mode, StreamMode::Done)
     }
 
     fn size_hint(&self) -> SizeHint {
+        let prefix_len: u64 = self.prefix.iter().flatten().map(|b| b.len() as u64).sum();
         match self.mode {
-            StreamMode::Done => SizeHint::with_exact(0),
-            StreamMode::Fixed { remaining } => SizeHint::with_exact(remaining as u64),
+            StreamMode::Done => SizeHint::with_exact(prefix_len),
+            StreamMode::Fixed { remaining } => {
+                SizeHint::with_exact(prefix_len.saturating_add(remaining as u64))
+            }
             StreamMode::Chunked(_) | StreamMode::UntilEof => SizeHint::default(),
         }
     }
