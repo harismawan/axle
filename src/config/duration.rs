@@ -85,7 +85,10 @@ pub fn parse_go_duration(raw: &str) -> Option<Duration> {
         return None;
     }
     let s = s.strip_prefix('+').unwrap_or(s);
-    if s.is_empty() || s == "0" {
+    if s.is_empty() {
+        return None;
+    }
+    if s == "0" {
         return Some(Duration::ZERO);
     }
     let bytes = s.as_bytes();
@@ -97,6 +100,7 @@ pub fn parse_go_duration(raw: &str) -> Option<Duration> {
         while i < bytes.len() && bytes[i].is_ascii_digit() {
             i += 1;
         }
+        let int_end = i;
         let mut frac_start = i;
         let mut frac_end = i;
         if i < bytes.len() && bytes[i] == b'.' {
@@ -107,26 +111,15 @@ pub fn parse_go_duration(raw: &str) -> Option<Duration> {
             }
             frac_end = i;
         }
-        if int_start == frac_start && frac_start == frac_end {
+        if int_end == int_start && frac_end == frac_start {
             return None;
         }
 
-        let int_val: u128 = if int_start < frac_start.min(i) {
-            let end = if frac_start > int_start
-                && bytes.get(frac_start.saturating_sub(1)) == Some(&b'.')
-            {
-                frac_start - 1
-            } else {
-                frac_start
-            };
-            if end > int_start {
-                std::str::from_utf8(&bytes[int_start..end])
-                    .ok()?
-                    .parse::<u128>()
-                    .ok()?
-            } else {
-                0
-            }
+        let int_val: u128 = if int_end > int_start {
+            std::str::from_utf8(&bytes[int_start..int_end])
+                .ok()?
+                .parse::<u128>()
+                .ok()?
         } else {
             0
         };
@@ -356,5 +349,21 @@ mod tests {
                 "formatted={formatted}"
             );
         }
+    }
+
+    #[cfg(feature = "pangolin")]
+    #[test]
+    fn parse_go_duration_rejects_malformed_sign_and_bare_dot() {
+        assert_eq!(parse_go_duration("+"), None);
+        assert_eq!(parse_go_duration("-"), None);
+        assert_eq!(parse_go_duration("."), None);
+        assert_eq!(parse_go_duration(".s"), None);
+        assert_eq!(parse_go_duration("+.s"), None);
+        assert_eq!(parse_go_duration("+0"), Some(Duration::ZERO));
+        assert_eq!(parse_go_duration(".5s"), Some(Duration::from_millis(500)));
+        assert_eq!(
+            parse_go_duration("15m30.5s"),
+            Some(Duration::new(930, 500_000_000))
+        );
     }
 }

@@ -447,7 +447,7 @@ pub fn sync_traefik_acme_json_with_options(
                 format!("acme.json '{resolver_key}' entry is not a JSON object"),
             )
         })?;
-        if account_meta.is_some() {
+        if let Some((_, kid)) = account_meta {
             let needs_account = match resolver_obj.get("Account") {
                 None => true,
                 Some(serde_json::Value::Null) => true,
@@ -457,6 +457,31 @@ pub fn sync_traefik_acme_json_with_options(
             if needs_account {
                 resolver_obj.insert("Account".to_string(), build_default_account());
                 changed = true;
+            } else if let Some(uri) = kid.filter(|s| !s.is_empty()) {
+                // If an Axle-exported Account has no Traefik PrivateKey and null/missing Registration,
+                // backfill Registration once the ACME account KID is known.
+                if let Some(acct_obj) = resolver_obj
+                    .get_mut("Account")
+                    .and_then(|v| v.as_object_mut())
+                {
+                    let has_privkey = acct_obj
+                        .get("PrivateKey")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.is_empty());
+                    let reg_empty = acct_obj
+                        .get("Registration")
+                        .is_none_or(serde_json::Value::is_null);
+                    if !has_privkey && reg_empty {
+                        acct_obj.insert(
+                            "Registration".to_string(),
+                            serde_json::json!({
+                                "body": { "status": "valid" },
+                                "uri": uri,
+                            }),
+                        );
+                        changed = true;
+                    }
+                }
             }
         }
         let certs_val = resolver_obj

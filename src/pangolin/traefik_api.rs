@@ -196,6 +196,12 @@ pub struct ApiTlsDomain {
 pub struct ApiHttpService {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub load_balancer: Option<ApiHttpLoadBalancer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weighted: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mirroring: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failover: Option<serde_json::Value>,
     pub status: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub used_by: Vec<String>,
@@ -668,7 +674,7 @@ impl TraefikApiSnapshot {
                         errs.push(format!("the service \"{}\" does not exist", router.service));
                     }
                     for ep in &router.entry_points {
-                        if let Some(port) = parse_l4_ep_port(ep, "tcp-") {
+                        if let Some(port) = resolve_l4_ep_port(ep, "tcp-", &opts.tcp_entrypoints) {
                             if l4_state.tcp_ports.contains_key(&port) {
                                 active_tcp_ep_names.insert(ep.clone(), port);
                             }
@@ -753,7 +759,7 @@ impl TraefikApiSnapshot {
                         errs.push(format!("the service \"{}\" does not exist", router.service));
                     }
                     for ep in &router.entry_points {
-                        if let Some(port) = parse_l4_ep_port(ep, "udp-") {
+                        if let Some(port) = resolve_l4_ep_port(ep, "udp-", &opts.udp_entrypoints) {
                             if l4_state.udp_ports.contains_key(&port) {
                                 active_udp_ep_names.insert(ep.clone(), port);
                             }
@@ -804,12 +810,19 @@ impl TraefikApiSnapshot {
             &default_meta,
         );
 
+        let tcp_middleware_count: usize = [("file", file_cfg), ("http", http_cfg)]
+            .into_iter()
+            .filter_map(|(_, cfg)| cfg.tcp.as_ref())
+            .map(|tcp| tcp.middlewares.len())
+            .sum();
+
         let overview = build_overview(
             &http_routers,
             &http_services,
             &http_middlewares,
             &tcp_routers,
             &tcp_services,
+            tcp_middleware_count,
             &udp_routers,
             &udp_services,
             &default_meta,
@@ -852,7 +865,7 @@ impl TraefikApiSnapshot {
         let mut active_tcp_eps = BTreeMap::new();
         for r in self.tcp_routers.values() {
             for ep in &r.entry_points {
-                if let Some(port) = parse_l4_ep_port(ep, "tcp-") {
+                if let Some(port) = resolve_l4_ep_port(ep, "tcp-", &opts.tcp_entrypoints) {
                     if l4_state.tcp_ports.contains_key(&port) {
                         active_tcp_eps.insert(ep.clone(), port);
                     }
@@ -862,7 +875,7 @@ impl TraefikApiSnapshot {
         let mut active_udp_eps = BTreeMap::new();
         for r in self.udp_routers.values() {
             for ep in &r.entry_points {
-                if let Some(port) = parse_l4_ep_port(ep, "udp-") {
+                if let Some(port) = resolve_l4_ep_port(ep, "udp-", &opts.udp_entrypoints) {
                     if l4_state.udp_ports.contains_key(&port) {
                         active_udp_eps.insert(ep.clone(), port);
                     }
@@ -991,7 +1004,12 @@ fn populate_entrypoints(
     }
     for &port in l4_state.tcp_ports.keys() {
         if !covered_tcp_ports.contains(&port) {
-            let name = format!("tcp-{port}");
+            let name = opts
+                .tcp_entrypoints
+                .iter()
+                .find(|(_, &p)| p == port)
+                .map(|(n, _)| n.clone())
+                .unwrap_or_else(|| format!("tcp-{port}"));
             let bind_sa = std::net::SocketAddr::new(meta.l4_bind_ip, port);
             entrypoints.insert(
                 name.clone(),
@@ -1023,7 +1041,12 @@ fn populate_entrypoints(
     }
     for &port in l4_state.udp_ports.keys() {
         if !covered_udp_ports.contains(&port) {
-            let name = format!("udp-{port}");
+            let name = opts
+                .udp_entrypoints
+                .iter()
+                .find(|(_, &p)| p == port)
+                .map(|(n, _)| n.clone())
+                .unwrap_or_else(|| format!("udp-{port}"));
             let bind_sa = std::net::SocketAddr::new(meta.l4_bind_ip, port);
             entrypoints.insert(
                 name.clone(),
@@ -1037,6 +1060,13 @@ fn populate_entrypoints(
             );
         }
     }
+}
+
+fn resolve_l4_ep_port(ep: &str, prefix: &str, custom: &BTreeMap<String, u16>) -> Option<u16> {
+    custom
+        .get(ep)
+        .copied()
+        .or_else(|| parse_l4_ep_port(ep, prefix))
 }
 
 fn count_statuses<'a>(statuses: impl Iterator<Item = &'a str>) -> ApiOverviewCounts {
@@ -1059,6 +1089,7 @@ fn build_overview(
     http_middlewares: &BTreeMap<String, ApiHttpMiddleware>,
     tcp_routers: &BTreeMap<String, ApiTcpRouter>,
     tcp_services: &BTreeMap<String, ApiTcpService>,
+    tcp_middleware_count: usize,
     udp_routers: &BTreeMap<String, ApiUdpRouter>,
     udp_services: &BTreeMap<String, ApiUdpService>,
     meta: &TraefikApiRuntimeMeta,
@@ -1072,7 +1103,11 @@ fn build_overview(
         tcp: ApiOverviewSection {
             routers: count_statuses(tcp_routers.values().map(|r| r.status.as_str())),
             services: count_statuses(tcp_services.values().map(|s| s.status.as_str())),
-            middlewares: ApiOverviewCounts::default(),
+            middlewares: ApiOverviewCounts {
+                total: tcp_middleware_count,
+                warnings: 0,
+                errors: 0,
+            },
         },
         udp: ApiOverviewUdpSection {
             routers: count_statuses(udp_routers.values().map(|r| r.status.as_str())),
@@ -1167,14 +1202,38 @@ fn build_api_http_service(
             sticky,
         }
     });
+    let weighted = svc.weighted.as_ref().map(|w| {
+        let val = serde_json::to_value(w).unwrap_or(serde_json::Value::Null);
+        sanitize_json_value(Some("weighted"), &val)
+    });
+    let mirroring = svc.mirroring.as_ref().map(|m| {
+        let val = serde_json::to_value(m).unwrap_or(serde_json::Value::Null);
+        sanitize_json_value(Some("mirroring"), &val)
+    });
+    let failover = svc.failover.as_ref().map(|f| {
+        let val = serde_json::to_value(f).unwrap_or(serde_json::Value::Null);
+        sanitize_json_value(Some("failover"), &val)
+    });
+    let kind = if weighted.is_some() {
+        "weighted"
+    } else if mirroring.is_some() {
+        "mirroring"
+    } else if failover.is_some() {
+        "failover"
+    } else {
+        "loadbalancer"
+    };
     ApiHttpService {
         load_balancer,
+        weighted,
+        mirroring,
+        failover,
         status: "enabled".to_string(),
         used_by,
         server_status,
         name: qname,
         provider: provider.to_string(),
-        kind: "loadbalancer".to_string(),
+        kind: kind.to_string(),
         error: Vec::new(),
     }
 }
@@ -1195,6 +1254,13 @@ fn build_api_http_middleware(
         }
         if let Some(cs) = &plugin.crowdsec {
             pmap.insert("crowdsec".to_string(), sanitize_crowdsec(cs));
+        }
+        if let Some(gb) = &plugin.geoblock {
+            let gb_val = serde_json::to_value(gb).unwrap_or(serde_json::Value::Null);
+            pmap.insert(
+                "geoblock".to_string(),
+                sanitize_json_value(Some("geoblock"), &gb_val),
+            );
         }
         for (k, v) in &plugin.extra {
             pmap.insert(k.clone(), sanitize_json_value(Some(k), v));
@@ -1298,65 +1364,178 @@ fn build_api_http_middleware(
                 serde_json::Value::String(v.clone()),
             );
         }
+        if !hdrs.access_control_allow_origin_list.is_empty() {
+            hmap.insert(
+                "accessControlAllowOriginList".to_string(),
+                serde_json::json!(hdrs.access_control_allow_origin_list),
+            );
+        }
+        if !hdrs.access_control_allow_origin_list_regex.is_empty() {
+            hmap.insert(
+                "accessControlAllowOriginListRegex".to_string(),
+                serde_json::json!(hdrs.access_control_allow_origin_list_regex),
+            );
+        }
+        if !hdrs.access_control_allow_methods.is_empty() {
+            hmap.insert(
+                "accessControlAllowMethods".to_string(),
+                serde_json::json!(hdrs.access_control_allow_methods),
+            );
+        }
+        if !hdrs.access_control_allow_headers.is_empty() {
+            hmap.insert(
+                "accessControlAllowHeaders".to_string(),
+                serde_json::json!(hdrs.access_control_allow_headers),
+            );
+        }
+        if let Some(v) = hdrs.access_control_allow_credentials {
+            hmap.insert(
+                "accessControlAllowCredentials".to_string(),
+                serde_json::Value::Bool(v),
+            );
+        }
+        if !hdrs.access_control_expose_headers.is_empty() {
+            hmap.insert(
+                "accessControlExposeHeaders".to_string(),
+                serde_json::json!(hdrs.access_control_expose_headers),
+            );
+        }
+        if let Some(v) = hdrs.access_control_max_age {
+            hmap.insert(
+                "accessControlMaxAge".to_string(),
+                serde_json::Value::Number(v.into()),
+            );
+        }
+        if let Some(v) = hdrs.add_vary_header {
+            hmap.insert("addVaryHeader".to_string(), serde_json::Value::Bool(v));
+        }
         cfg.insert("headers".to_string(), serde_json::Value::Object(hmap));
         if kind.is_empty() {
             kind = "headers".to_string();
         }
     }
+    let mut insert_typed = |key: &str, val: serde_json::Value| {
+        cfg.insert(key.to_string(), sanitize_json_value(Some(key), &val));
+        if kind.is_empty() {
+            kind = key.to_string();
+        }
+    };
     if let Some(sp) = &mw.strip_prefix {
-        cfg.insert(
-            "stripPrefix".to_string(),
+        insert_typed(
+            "stripPrefix",
             serde_json::json!({ "prefixes": sp.prefixes }),
         );
-        if kind.is_empty() {
-            kind = "stripPrefix".to_string();
-        }
+    }
+    if let Some(spr) = &mw.strip_prefix_regex {
+        insert_typed(
+            "stripPrefixRegex",
+            serde_json::to_value(spr).unwrap_or(serde_json::Value::Null),
+        );
     }
     if let Some(ap) = &mw.add_prefix {
-        cfg.insert(
-            "addPrefix".to_string(),
-            serde_json::json!({ "prefix": ap.prefix }),
+        insert_typed("addPrefix", serde_json::json!({ "prefix": ap.prefix }));
+    }
+    if let Some(rp) = &mw.replace_path {
+        insert_typed(
+            "replacePath",
+            serde_json::to_value(rp).unwrap_or(serde_json::Value::Null),
         );
-        if kind.is_empty() {
-            kind = "addPrefix".to_string();
-        }
     }
     if let Some(rpr) = &mw.replace_path_regex {
-        cfg.insert(
-            "replacePathRegex".to_string(),
+        insert_typed(
+            "replacePathRegex",
             serde_json::json!({ "regex": rpr.regex, "replacement": rpr.replacement }),
         );
-        if kind.is_empty() {
-            kind = "replacePathRegex".to_string();
-        }
     }
     if let Some(ptcc) = &mw.pass_tls_client_cert {
-        let ptcc_val = serde_json::to_value(ptcc).unwrap_or(serde_json::Value::Null);
-        cfg.insert(
-            "passTLSClientCert".to_string(),
-            sanitize_json_value(Some("passTLSClientCert"), &ptcc_val),
+        insert_typed(
+            "passTLSClientCert",
+            serde_json::to_value(ptcc).unwrap_or(serde_json::Value::Null),
         );
-        if kind.is_empty() {
-            kind = "passTLSClientCert".to_string();
-        }
     }
     if let Some(rl) = &mw.rate_limit {
-        cfg.insert(
-            "rateLimit".to_string(),
-            serde_json::json!({ "average": rl.average, "burst": rl.burst }),
+        insert_typed(
+            "rateLimit",
+            serde_json::to_value(rl).unwrap_or(serde_json::Value::Null),
         );
-        if kind.is_empty() {
-            kind = "rateLimit".to_string();
-        }
+    }
+    if let Some(comp) = &mw.compress {
+        insert_typed(
+            "compress",
+            serde_json::to_value(comp).unwrap_or(serde_json::Value::Null),
+        );
+    }
+    if let Some(cb) = &mw.circuit_breaker {
+        insert_typed(
+            "circuitBreaker",
+            serde_json::to_value(cb).unwrap_or(serde_json::Value::Null),
+        );
+    }
+    if let Some(retry) = &mw.retry {
+        insert_typed(
+            "retry",
+            serde_json::to_value(retry).unwrap_or(serde_json::Value::Null),
+        );
+    }
+    if let Some(ip_al) = &mw.ip_allow_list {
+        insert_typed(
+            "ipAllowList",
+            serde_json::to_value(ip_al).unwrap_or(serde_json::Value::Null),
+        );
+    }
+    if let Some(ip_wl) = &mw.ip_white_list {
+        insert_typed(
+            "ipWhiteList",
+            serde_json::to_value(ip_wl).unwrap_or(serde_json::Value::Null),
+        );
+    }
+    if let Some(ba) = &mw.basic_auth {
+        insert_typed(
+            "basicAuth",
+            serde_json::to_value(ba).unwrap_or(serde_json::Value::Null),
+        );
+    }
+    if let Some(da) = &mw.digest_auth {
+        insert_typed(
+            "digestAuth",
+            serde_json::to_value(da).unwrap_or(serde_json::Value::Null),
+        );
+    }
+    if let Some(fa) = &mw.forward_auth {
+        insert_typed(
+            "forwardAuth",
+            serde_json::to_value(fa).unwrap_or(serde_json::Value::Null),
+        );
+    }
+    if let Some(buf) = &mw.buffering {
+        insert_typed(
+            "buffering",
+            serde_json::to_value(buf).unwrap_or(serde_json::Value::Null),
+        );
+    }
+    if let Some(ifr) = &mw.in_flight_req {
+        insert_typed(
+            "inFlightReq",
+            serde_json::to_value(ifr).unwrap_or(serde_json::Value::Null),
+        );
+    }
+    if let Some(errs) = &mw.errors {
+        insert_typed(
+            "errors",
+            serde_json::to_value(errs).unwrap_or(serde_json::Value::Null),
+        );
+    }
+    if let Some(ct) = &mw.content_type {
+        insert_typed(
+            "contentType",
+            serde_json::to_value(ct).unwrap_or(serde_json::Value::Null),
+        );
     }
     if let Some(ch) = &mw.chain {
-        cfg.insert(
-            "chain".to_string(),
+        insert_typed(
+            "chain",
             serde_json::json!({ "middlewares": ch.middlewares }),
         );
-        if kind.is_empty() {
-            kind = "chain".to_string();
-        }
     }
     let mut extra_keys: Vec<&String> = mw.extra.keys().collect();
     extra_keys.sort();
@@ -1622,6 +1801,83 @@ fn sanitize_crowdsec(cs: &CrowdSecConfig) -> serde_json::Value {
             ),
         );
     }
+    if !cs.client_trusted_ips.is_empty() {
+        map.insert(
+            "clientTrustedIPs".to_string(),
+            serde_json::Value::Array(
+                cs.client_trusted_ips
+                    .iter()
+                    .map(|s| serde_json::Value::String(s.clone()))
+                    .collect(),
+            ),
+        );
+    }
+    if cs.crowdsec_lapi_tls_insecure_verify {
+        map.insert(
+            "crowdsecLapiTlsInsecureVerify".to_string(),
+            serde_json::Value::Bool(true),
+        );
+    }
+    if !cs.crowdsec_lapi_tls_certificate_authority.is_empty() {
+        map.insert(
+            "crowdsecLapiTlsCertificateAuthority".to_string(),
+            serde_json::Value::String(REDACTED.to_string()),
+        );
+    }
+    if !cs.crowdsec_lapi_tls_certificate_authority_file.is_empty() {
+        map.insert(
+            "crowdsecLapiTlsCertificateAuthorityFile".to_string(),
+            serde_json::Value::String(REDACTED.to_string()),
+        );
+    }
+    if !cs.ban_html_file_path.is_empty() {
+        map.insert(
+            "banHtmlFilePath".to_string(),
+            serde_json::Value::String(REDACTED.to_string()),
+        );
+    }
+    if let Some(code) = cs.ban_status_code {
+        map.insert(
+            "banStatusCode".to_string(),
+            serde_json::Value::Number(code.into()),
+        );
+    }
+    if let Some(code) = cs.http_code {
+        map.insert(
+            "httpCode".to_string(),
+            serde_json::Value::Number(code.into()),
+        );
+    }
+    if !cs.captcha_provider.is_empty() {
+        map.insert(
+            "captchaProvider".to_string(),
+            serde_json::Value::String(cs.captcha_provider.clone()),
+        );
+    }
+    if !cs.captcha_site_key.is_empty() {
+        map.insert(
+            "captchaSiteKey".to_string(),
+            serde_json::Value::String(cs.captcha_site_key.clone()),
+        );
+    }
+    if !cs.captcha_secret_key.is_empty() {
+        map.insert(
+            "captchaSecretKey".to_string(),
+            serde_json::Value::String(REDACTED.to_string()),
+        );
+    }
+    if !cs.captcha_html_file_path.is_empty() {
+        map.insert(
+            "captchaHtmlFilePath".to_string(),
+            serde_json::Value::String(REDACTED.to_string()),
+        );
+    }
+    if !cs.captcha_verify_url.is_empty() {
+        map.insert(
+            "captchaVerifyUrl".to_string(),
+            serde_json::Value::String(redact_url_userinfo(&cs.captcha_verify_url).into_owned()),
+        );
+    }
     let mut extra_keys: Vec<&String> = cs.extra.keys().collect();
     extra_keys.sort();
     for k in extra_keys {
@@ -1676,6 +1932,10 @@ fn is_sensitive_json_key(key: &str) -> bool {
             | "usersfile"
             | "key"
             | "keyfile"
+            | "cert"
+            | "certfile"
+            | "ca"
+            | "cafile"
             | "privatekey"
             | "private_key"
             | "secret"
@@ -1705,6 +1965,10 @@ fn is_sensitive_json_key(key: &str) -> bool {
         || lower.contains("key-file")
         || lower.contains("users_file")
         || lower.contains("users-file")
+        || lower.contains("certificateauthority")
+        || lower.contains("filepath")
+        || lower.contains("file_path")
+        || lower.contains("file-path")
         || lower.contains("set-cookie")
         || lower.contains("set_cookie")
         || lower.contains("credential")
@@ -2472,7 +2736,22 @@ mod tests {
                                 "crowdsecLapiHost": "http://user:lapipass@crowdsec:8080",
                                 "crowdsecLapiKey": "super-secret-lapi-key-999",
                                 "crowdsecLapiKeyFile": "/run/secrets/crowdsec_key",
+                                "crowdsecLapiTlsCertificateAuthority": "-----BEGIN CERTIFICATE-----\nSECRET_CA_PEM",
+                                "crowdsecLapiTlsCertificateAuthorityFile": "/run/secrets/lapi_ca.pem",
+                                "banHtmlFilePath": "/etc/crowdsec/ban.html",
+                                "captchaHtmlFilePath": "/etc/crowdsec/captcha.html",
+                                "captchaSecretKey": "turnstile-secret-42",
+                                "captchaVerifyUrl": "https://user:capverifypass@captcha.internal/verify",
                                 "captchaProviderKey": "captcha-secret-xyz"
+                            }
+                        }
+                    },
+                    "geo-mw": {
+                        "plugin": {
+                            "geoblock": {
+                                "enabled": true,
+                                "countries": ["ID", "US"],
+                                "databaseFilePath": "/var/lib/geoblock/GeoLite2-Country.mmdb"
                             }
                         }
                     },
@@ -2487,12 +2766,32 @@ mod tests {
                             "customResponseHeaders": {
                                 "Set-Cookie": "sid=secret-session-id",
                                 "X-Served-By": "axle"
-                            }
+                            },
+                            "accessControlAllowOriginList": ["https://app.example.com"]
                         }
                     },
                     "basic-auth-mw": {
                         "basicAuth": {
-                            "users": ["admin:$apr1$secret$hashvalue"]
+                            "users": ["admin:$apr1$secret$hashvalue"],
+                            "usersFile": "/etc/axle/htpasswd",
+                            "realm": "Admin"
+                        }
+                    },
+                    "digest-auth-mw": {
+                        "digestAuth": {
+                            "users": ["bob:realm:deadbeefdigest"],
+                            "usersFile": "/etc/axle/htdigest"
+                        }
+                    },
+                    "fwd-auth-mw": {
+                        "forwardAuth": {
+                            "address": "https://svc:fwdsecret@auth.internal/verify",
+                            "trustForwardHeader": true
+                        }
+                    },
+                    "ip-allow-mw": {
+                        "ipAllowList": {
+                            "sourceRange": ["10.0.0.0/8"]
                         }
                     }
                 },
@@ -2511,12 +2810,52 @@ mod tests {
                                 { "url": "https://admin:topsecret@backend.internal:8443" }
                             ]
                         }
+                    },
+                    "canary-svc": {
+                        "weighted": {
+                            "services": [{ "name": "dash-svc", "weight": 3 }]
+                        }
+                    },
+                    "mirror-svc": {
+                        "mirroring": {
+                            "service": "dash-svc",
+                            "mirrors": [{ "name": "dash-svc", "percent": 10 }]
+                        }
+                    },
+                    "failover-svc": {
+                        "failover": {
+                            "service": "dash-svc",
+                            "fallback": "dash-svc"
+                        }
+                    }
+                }
+            },
+            "tcp": {
+                "middlewares": {
+                    "tcp-ip-allow": {
+                        "ipAllowList": { "sourceRange": ["10.0.0.0/8"] }
+                    }
+                },
+                "routers": {
+                    "pg-tcp": {
+                        "entryPoints": ["postgres"],
+                        "rule": "HostSNI(`*`)",
+                        "service": "pg-svc"
+                    }
+                },
+                "services": {
+                    "pg-svc": {
+                        "loadBalancer": {
+                            "servers": [{ "address": "127.0.0.1:5432" }]
+                        }
                     }
                 }
             }
         }))
         .unwrap();
 
+        let mut tcp_entrypoints = BTreeMap::new();
+        tcp_entrypoints.insert("postgres".to_string(), 5432);
         let opts = TranslatorOptions {
             server: ServerConfig::default(),
             http_entrypoint: "web".to_string(),
@@ -2528,15 +2867,28 @@ mod tests {
             trust_ips: Vec::new(),
             disable_default_cf_ips: false,
             allow_raw_resources: true,
-            tcp_entrypoints: Default::default(),
+            tcp_entrypoints,
             udp_entrypoints: Default::default(),
         };
+
+        let mut l4_state = L4DesiredState::default();
+        l4_state.tcp_ports.insert(
+            5432,
+            crate::proxy::l4::tcp::TcpTargetSet {
+                servers: vec!["127.0.0.1:5432".to_string()],
+                proxy_protocol: None,
+                sticky_ip: false,
+                entrypoint: Some("postgres".to_string()),
+                router_name: Some("pg-tcp".to_string()),
+                routes: Vec::new(),
+            },
+        );
 
         let snap = TraefikApiSnapshot::build(
             &file_cfg,
             &TraefikDynamicConfig::default(),
             &opts,
-            &L4DesiredState::default(),
+            &l4_state,
             &HashMap::new(),
         );
 
@@ -2547,12 +2899,23 @@ mod tests {
         for secret in [
             "super-secret-lapi-key-999",
             "/run/secrets/crowdsec_key",
+            "SECRET_CA_PEM",
+            "/run/secrets/lapi_ca.pem",
+            "/etc/crowdsec/ban.html",
+            "/etc/crowdsec/captcha.html",
+            "turnstile-secret-42",
+            "capverifypass",
+            "/var/lib/geoblock/GeoLite2-Country.mmdb",
             "lapipass",
             "captcha-secret-xyz",
             "ultra-secret-token",
             "secret-api-key-123",
             "secret-session-id",
             "$apr1$secret$hashvalue",
+            "/etc/axle/htpasswd",
+            "deadbeefdigest",
+            "/etc/axle/htdigest",
+            "fwdsecret",
             "topsecret",
         ] {
             assert!(
@@ -2560,6 +2923,45 @@ mod tests {
                 "secret '{secret}' leaked into Traefik API snapshot: {combined}"
             );
         }
+
+        // Typed Phase 1 & Phase 5 middlewares are actually present with accurate `kind` and redacted configs.
+        assert_eq!(
+            snap.http_middlewares["basic-auth-mw@file"].kind,
+            "basicAuth"
+        );
+        assert!(snap.http_middlewares["basic-auth-mw@file"]
+            .config
+            .contains_key("basicAuth"));
+        assert_eq!(
+            snap.http_middlewares["digest-auth-mw@file"].kind,
+            "digestAuth"
+        );
+        assert_eq!(
+            snap.http_middlewares["fwd-auth-mw@file"].kind,
+            "forwardAuth"
+        );
+        assert_eq!(
+            snap.http_middlewares["ip-allow-mw@file"].kind,
+            "ipAllowList"
+        );
+        assert_eq!(snap.http_middlewares["geo-mw@file"].kind, "plugin");
+        assert!(snap.http_middlewares["geo-mw@file"].config["plugin"]
+            .get("geoblock")
+            .is_some());
+        assert!(mw_json.contains("accessControlAllowOriginList"));
+
+        // Phase 2 non-LB services report accurate `kind` and config blocks.
+        assert_eq!(snap.http_services["canary-svc@file"].kind, "weighted");
+        assert!(snap.http_services["canary-svc@file"].weighted.is_some());
+        assert_eq!(snap.http_services["mirror-svc@file"].kind, "mirroring");
+        assert!(snap.http_services["mirror-svc@file"].mirroring.is_some());
+        assert_eq!(snap.http_services["failover-svc@file"].kind, "failover");
+        assert!(snap.http_services["failover-svc@file"].failover.is_some());
+
+        // Phase 3 custom TCP entrypoint name & tcp.middlewares overview count.
+        assert!(snap.entrypoints.contains_key("postgres"));
+        assert!(!snap.entrypoints.contains_key("tcp-5432"));
+        assert_eq!(snap.overview.tcp.middlewares.total, 1);
 
         // Benign headers and values remain intact.
         assert!(mw_json.contains("public-value"));
@@ -2723,6 +3125,9 @@ mod tests {
                 servers_transport: None,
                 sticky: None,
             }),
+            weighted: None,
+            mirroring: None,
+            failover: None,
             status: "enabled".to_string(),
             used_by: Vec::new(),
             server_status: BTreeMap::new(),

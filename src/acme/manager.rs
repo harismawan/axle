@@ -295,6 +295,30 @@ impl AcmeManager {
         let res = tokio::task::spawn_blocking(move || {
             let refs: Vec<&StoredCert> = active_acme.iter().collect();
             let storage_acme_path = storage.as_ref().map(|st| st.dir().join("acme.json"));
+            let export_same_as_storage = match (&storage_acme_path, &export_path) {
+                (Some(sp), Some(ep)) => paths_equivalent(sp, ep),
+                _ => false,
+            };
+            if export_same_as_storage {
+                if let Some(ref exp_path) = export_path {
+                    if !refs.is_empty() || !exp_path.exists() {
+                        if let Err(e) = export_traefik_acme_json(
+                            exp_path,
+                            &default_res,
+                            &email,
+                            account_kid.as_deref(),
+                            &refs,
+                        ) {
+                            warn!(
+                                path = %exp_path.display(),
+                                error = %e,
+                                "failed to sync/export ACME certificates to Traefik acme.json"
+                            );
+                        }
+                    }
+                }
+                return;
+            }
             if let (Some(st), Some(ref acme_path)) = (&storage, &storage_acme_path) {
                 if !refs.is_empty() {
                     if let Err(e) = st.sync_traefik_acme_json(acme_path, &refs) {
@@ -307,43 +331,23 @@ impl AcmeManager {
                 }
             }
             if let Some(ref exp_path) = export_path {
-                let same_as_storage = storage_acme_path
-                    .as_ref()
-                    .is_some_and(|sp| paths_equivalent(sp, exp_path));
-                if same_as_storage && !refs.is_empty() {
-                    // Already synced above; only fill Account metadata if needed.
-                    if let Err(e) = export_traefik_acme_json(
-                        exp_path,
-                        &default_res,
-                        &email,
-                        account_kid.as_deref(),
-                        &refs,
-                    ) {
-                        warn!(
-                            path = %exp_path.display(),
-                            error = %e,
-                            "failed to export ACME certificates to Traefik acme.json"
-                        );
-                    }
-                } else if !same_as_storage {
-                    if refs.is_empty() && exp_path.exists() {
-                        debug!(
-                            path = %exp_path.display(),
-                            "skipping Traefik acme.json export with zero active ACME certs to preserve existing file"
-                        );
-                    } else if let Err(e) = export_traefik_acme_json(
-                        exp_path,
-                        &default_res,
-                        &email,
-                        account_kid.as_deref(),
-                        &refs,
-                    ) {
-                        warn!(
-                            path = %exp_path.display(),
-                            error = %e,
-                            "failed to export ACME certificates to Traefik acme.json"
-                        );
-                    }
+                if refs.is_empty() && exp_path.exists() {
+                    debug!(
+                        path = %exp_path.display(),
+                        "skipping Traefik acme.json export with zero active ACME certs to preserve existing file"
+                    );
+                } else if let Err(e) = export_traefik_acme_json(
+                    exp_path,
+                    &default_res,
+                    &email,
+                    account_kid.as_deref(),
+                    &refs,
+                ) {
+                    warn!(
+                        path = %exp_path.display(),
+                        error = %e,
+                        "failed to export ACME certificates to Traefik acme.json"
+                    );
                 }
             }
         })
@@ -414,14 +418,14 @@ impl AcmeManager {
     }
 
     /// Snapshot `(common_name, sans, not_after_unix)` for every currently active (non-expired)
-    /// loaded certificate (deduplicated by `(cn, joined_sans)` keeping the newest `not_after_unix`
-    /// so Prometheus never sees duplicate label sets).
+    /// loaded certificate (ACME, CLI static, and `@file` `tls.certificates` / `tls.stores`),
+    /// deduplicated by `(cn, joined_sans)` keeping the newest `not_after_unix` so Prometheus
+    /// never sees duplicate label sets.
     pub fn active_certs_metadata(&self) -> Vec<(String, Vec<String>, u64)> {
-        let certs_guard = self.certs.read();
         let mut dedup: BTreeMap<(String, String), (Vec<String>, u64)> = BTreeMap::new();
-        for cert in certs_guard.values() {
+        let mut record_cert = |cert: &StoredCert| {
             if cert.is_expired() {
-                continue;
+                return;
             }
             let cn = if cert.common_name.is_empty() {
                 cert.main_domain.clone()
@@ -437,6 +441,18 @@ impl AcmeManager {
                     }
                 })
                 .or_insert_with(|| (cert.sans.clone(), cert.not_after_unix));
+        };
+        {
+            let certs_guard = self.certs.read();
+            for cert in certs_guard.values() {
+                record_cert(cert);
+            }
+        }
+        {
+            let file_certs_guard = self.file_certs.read();
+            for (_, cert) in file_certs_guard.iter() {
+                record_cert(cert);
+            }
         }
         dedup
             .into_iter()
