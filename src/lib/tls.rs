@@ -1147,6 +1147,88 @@ impl PerHostTlsConfig {
     }
 }
 
+/// Live-swappable SNI certificate resolver for per-route raw TCP TLS termination so ACME cert
+/// renewals and static cert reloads propagate immediately without rebuilding per-route acceptors.
+#[cfg(feature = "pangolin")]
+#[derive(Debug)]
+pub struct DynamicSniCertResolver(pub Arc<arc_swap::ArcSwap<SniCertResolver>>);
+
+#[cfg(feature = "pangolin")]
+impl ResolvesServerCert for DynamicSniCertResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        self.0.load().resolve_name(client_hello.server_name())
+    }
+}
+
+/// Per-route client certificate authentication policy for L4 TCP TLS termination (`passthrough: false`).
+/// Bound directly to the matched `TcpRoute` so `HostSNI(*)` and `ClientIP`-matched routes enforce
+/// mTLS cleanly without polluting L7 `:443` `PerHostTlsConfig`.
+#[cfg(feature = "pangolin")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum TcpRouteTlsAuth {
+    /// Inherit `tls.options.default.clientAuth` (if configured) or no client auth.
+    #[default]
+    InheritDefault,
+    /// Explicitly disable client certificate verification (`NoClientCert` or non-mTLS `tls.options`).
+    NoClientAuth,
+    /// Enforce route-specific client certificate verification against `ca_entries`.
+    ClientAuth {
+        ca_entries: Vec<String>,
+        require: bool,
+    },
+    /// Fail-closed sentinel (unknown `tls.options`, invalid `clientAuthType`, empty required `caFiles`,
+    /// or remote `@http` local filesystem path in `caFiles`).
+    FailClosed,
+}
+
+/// Build a raw-TCP `TlsAcceptor` honoring `auth` and `default_opts` with empty `alpn_protocols`
+/// so non-HTTP TLS protocols (Postgres, MQTT, Redis, DoT, custom TCP TLS) negotiate without HTTP ALPN.
+#[cfg(feature = "pangolin")]
+pub fn build_raw_tcp_tls_acceptor(
+    resolver: Arc<dyn ResolvesServerCert>,
+    auth: &TcpRouteTlsAuth,
+    default_opts: &TlsServerOptions,
+) -> TlsAcceptor {
+    ensure_crypto_provider();
+    let builder = build_server_config_builder(default_opts)
+        .unwrap_or_else(|_| rustls::ServerConfig::builder());
+    let mut cfg = match auth {
+        TcpRouteTlsAuth::NoClientAuth => builder.with_no_client_auth().with_cert_resolver(resolver),
+        TcpRouteTlsAuth::FailClosed => builder
+            .with_client_cert_verifier(Arc::new(RejectAllClientCertVerifier))
+            .with_cert_resolver(resolver),
+        TcpRouteTlsAuth::ClientAuth {
+            ca_entries,
+            require,
+        } => {
+            let (verifier, ph) = build_ca_entries_verifier(ca_entries, *require, "tcp-route");
+            if !*require && ph == REJECT_ALL_MTLS_POLICY_HASH {
+                builder.with_no_client_auth().with_cert_resolver(resolver)
+            } else {
+                builder
+                    .with_client_cert_verifier(verifier)
+                    .with_cert_resolver(resolver)
+            }
+        }
+        TcpRouteTlsAuth::InheritDefault => {
+            if let Some((ca_entries, require)) = &default_opts.default_client_auth {
+                let (verifier, ph) = build_ca_entries_verifier(ca_entries, *require, "tcp-default");
+                if !*require && ph == REJECT_ALL_MTLS_POLICY_HASH {
+                    builder.with_no_client_auth().with_cert_resolver(resolver)
+                } else {
+                    builder
+                        .with_client_cert_verifier(verifier)
+                        .with_cert_resolver(resolver)
+                }
+            } else {
+                builder.with_no_client_auth().with_cert_resolver(resolver)
+            }
+        }
+    };
+    cfg.alpn_protocols = Vec::new();
+    TlsAcceptor::from(Arc::new(cfg))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

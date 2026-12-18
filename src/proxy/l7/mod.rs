@@ -336,6 +336,8 @@ pub struct GatewayState {
     pub per_host_tls: Option<Arc<arc_swap::ArcSwap<Option<Arc<crate::tls::PerHostTlsConfig>>>>>,
     #[cfg(feature = "pangolin")]
     pub pangolin_access_log: Option<Arc<crate::pangolin::access_log::PangolinAccessLog>>,
+    #[cfg(feature = "pangolin")]
+    pub https_tcp_passthrough: Arc<Vec<crate::proxy::l4::tcp::TcpRoute>>,
 }
 
 impl GatewayState {
@@ -639,6 +641,10 @@ impl GatewayState {
             per_host_tls: prev.and_then(|p| p.per_host_tls.clone()),
             #[cfg(feature = "pangolin")]
             pangolin_access_log: prev.and_then(|p| p.pangolin_access_log.clone()),
+            #[cfg(feature = "pangolin")]
+            https_tcp_passthrough: prev
+                .map(|p| Arc::clone(&p.https_tcp_passthrough))
+                .unwrap_or_else(|| Arc::new(Vec::new())),
         })
     }
 

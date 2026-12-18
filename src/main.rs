@@ -79,6 +79,8 @@ Options:
   --disable-default-cf-ips              Disable Badger's built-in Cloudflare IP trust list
   --disable-raw-resources               Disable dynamic L4 raw TCP/UDP proxy listeners
   --l4-bind-ip <IP>                     Bind IP for dynamic L4 TCP/UDP listeners [default: 0.0.0.0]
+  --tcp-entrypoint <NAME=PORT>          Map custom TCP entryPoint name to port (repeatable, e.g. ssh=2222)
+  --udp-entrypoint <NAME=PORT>          Map custom UDP entryPoint name to port (repeatable, e.g. wg=51820)
   --default-timeout <DURATION>          Default upstream timeout [default: 30m]
   --connect-timeout <DURATION>          Upstream TCP connect timeout [default: 10s]
   --max-body-bytes <SIZE>               Max request body size [default: 10g]
@@ -179,6 +181,8 @@ struct PangolinCliArgs {
     disable_default_cf_ips: bool,
     allow_raw_resources: bool,
     l4_bind_ip: std::net::IpAddr,
+    tcp_entrypoints: std::collections::BTreeMap<String, u16>,
+    udp_entrypoints: std::collections::BTreeMap<String, u16>,
     default_timeout: std::time::Duration,
     connect_timeout: std::time::Duration,
     max_body_bytes: usize,
@@ -688,6 +692,45 @@ fn parse_kube_flags(mut args: impl Iterator<Item = OsString>) -> Result<KubeCliA
 }
 
 #[cfg(feature = "pangolin")]
+fn parse_l4_entrypoint_mapping(
+    flag: &str,
+    raw: &str,
+    out: &mut std::collections::BTreeMap<String, u16>,
+) -> Result<(), i32> {
+    let mut added = false;
+    for part in raw.split(',') {
+        let entry = part.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((name_raw, port_raw)) = entry.split_once('=') else {
+            eprintln!("error: invalid {flag} '{entry}' (expected NAME=PORT)");
+            return Err(2);
+        };
+        let name = name_raw.trim();
+        if name.is_empty() {
+            eprintln!("error: empty entrypoint name in {flag} '{entry}'");
+            return Err(2);
+        }
+        let port: u16 = port_raw.trim().parse().map_err(|_| {
+            eprintln!("error: invalid port in {flag} '{entry}' (expected 1..=65535)");
+            2
+        })?;
+        if port == 0 {
+            eprintln!("error: port must be 1..=65535 in {flag} '{entry}'");
+            return Err(2);
+        }
+        out.insert(name.to_string(), port);
+        added = true;
+    }
+    if !added {
+        eprintln!("error: empty value for {flag} (expected NAME=PORT)");
+        return Err(2);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "pangolin")]
 fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<PangolinCliArgs, i32> {
     let mut endpoint = std::env::var("PANGOLIN_ENDPOINT")
         .ok()
@@ -741,6 +784,8 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
     let mut disable_default_cf_ips = false;
     let mut allow_raw_resources = true;
     let mut l4_bind_ip: std::net::IpAddr = "0.0.0.0".parse().unwrap();
+    let mut tcp_entrypoints = std::collections::BTreeMap::new();
+    let mut udp_entrypoints = std::collections::BTreeMap::new();
     let mut default_timeout = std::time::Duration::from_secs(30 * 60);
     let mut connect_timeout = std::time::Duration::from_secs(10);
     #[cfg(target_pointer_width = "64")]
@@ -912,6 +957,14 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
                     2
                 })?;
             }
+            "--tcp-entrypoint" => {
+                let v = next_val("--tcp-entrypoint")?;
+                parse_l4_entrypoint_mapping("--tcp-entrypoint", &v, &mut tcp_entrypoints)?;
+            }
+            "--udp-entrypoint" => {
+                let v = next_val("--udp-entrypoint")?;
+                parse_l4_entrypoint_mapping("--udp-entrypoint", &v, &mut udp_entrypoints)?;
+            }
             "--default-timeout" => {
                 let v = next_val("--default-timeout")?;
                 default_timeout = parse_positive_kube_duration("--default-timeout", &v)?;
@@ -1059,6 +1112,8 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
         disable_default_cf_ips,
         allow_raw_resources,
         l4_bind_ip,
+        tcp_entrypoints,
+        udp_entrypoints,
         default_timeout,
         connect_timeout,
         max_body_bytes,
@@ -1480,6 +1535,8 @@ async fn main() -> ExitCode {
                 disable_default_cf_ips: cli.disable_default_cf_ips,
                 allow_raw_resources: cli.allow_raw_resources,
                 l4_bind_ip: cli.l4_bind_ip,
+                tcp_entrypoints: cli.tcp_entrypoints,
+                udp_entrypoints: cli.udp_entrypoints,
                 server,
                 tls_enabled: !cli.no_tls,
                 acme: axle::acme::manager::AcmeManagerConfig {
@@ -1782,12 +1839,36 @@ mod tests {
             &["pangolin", "--log-level=verbose"][..],
             &["pangolin", "--log-format=text"][..],
             &["pangolin", "--log-format=xml"][..],
+            &["pangolin", "--tcp-entrypoint=badformat"][..],
+            &["pangolin", "--tcp-entrypoint==2222"][..],
+            &["pangolin", "--tcp-entrypoint=ssh=0"][..],
+            &["pangolin", "--udp-entrypoint=wg=99999"][..],
         ] {
             assert_eq!(
                 parse_cli_from(os(bad)),
                 Err(2),
                 "expected failure for {bad:?}"
             );
+        }
+        // Repeatable --tcp-entrypoint and --udp-entrypoint mappings
+        match parse_cli_from(os(&[
+            "pangolin",
+            "--tcp-entrypoint",
+            "ssh=2222",
+            "--tcp-entrypoint=postgres=5432",
+            "--udp-entrypoint",
+            "wg=51820",
+            "--udp-entrypoint=dns=5353",
+        ]))
+        .expect("valid custom L4 entrypoints")
+        {
+            Commands::Pangolin(p) => {
+                assert_eq!(p.tcp_entrypoints.get("ssh"), Some(&2222));
+                assert_eq!(p.tcp_entrypoints.get("postgres"), Some(&5432));
+                assert_eq!(p.udp_entrypoints.get("wg"), Some(&51820));
+                assert_eq!(p.udp_entrypoints.get("dns"), Some(&5353));
+            }
+            other => panic!("expected Pangolin, got {other:?}"),
         }
         // Ephemeral port 0 listeners must not falsely collide
         assert!(parse_cli_from(os(&[

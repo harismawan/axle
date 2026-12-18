@@ -12,6 +12,7 @@ use crate::pangolin::translator::{
     synthesize_dashboard_config, translate_pangolin_configs, translate_pangolin_configs_with_cache,
     TranslatorOptions,
 };
+use crate::proxy::l4::tcp::L4RuntimeContext;
 use crate::proxy::l4::L4Manager;
 use crate::proxy::l7::aggregate::read_limited_body;
 use crate::proxy::l7::client::{build_upstream_client, UpstreamBody, UpstreamClient};
@@ -58,6 +59,8 @@ pub struct PangolinControllerConfig {
     pub disable_default_cf_ips: bool,
     pub allow_raw_resources: bool,
     pub l4_bind_ip: IpAddr,
+    pub tcp_entrypoints: std::collections::BTreeMap<String, u16>,
+    pub udp_entrypoints: std::collections::BTreeMap<String, u16>,
     pub server: ServerConfig,
     pub tls_enabled: bool,
     pub acme: AcmeManagerConfig,
@@ -182,7 +185,6 @@ pub fn spawn_pangolin_reconciler(
         Arc::clone(&challenge_store),
         Arc::clone(&tls_holder),
     )?;
-    let l4_manager = Arc::new(L4Manager::new(cfg.l4_bind_ip));
 
     if cfg.allow_encoded_slash {
         warn!(
@@ -214,6 +216,8 @@ pub fn spawn_pangolin_reconciler(
         trust_ips: cfg.trust_ips.clone(),
         disable_default_cf_ips: cfg.disable_default_cf_ips,
         allow_raw_resources: cfg.allow_raw_resources,
+        tcp_entrypoints: cfg.tcp_entrypoints.clone(),
+        udp_entrypoints: cfg.udp_entrypoints.clone(),
     };
 
     let per_host_tls_holder = Arc::new(ArcSwap::from_pointee(None));
@@ -221,6 +225,26 @@ pub fn spawn_pangolin_reconciler(
     acme_manager.set_per_host_tls_callback(move |new_per_host| {
         per_host_cb.store(Arc::new(new_per_host));
     });
+
+    let l4_runtime = L4RuntimeContext {
+        tcp_cert_resolver: if tls_mode {
+            Some(acme_manager.sni_resolver_holder())
+        } else {
+            None
+        },
+        tls_options: if tls_mode {
+            Some(acme_manager.tls_options_holder())
+        } else {
+            None
+        },
+        tls_gen: if tls_mode {
+            Some(acme_manager.tls_generation())
+        } else {
+            None
+        },
+        access_log: pangolin_access_log.clone(),
+    };
+    let l4_manager = Arc::new(L4Manager::new_with_context(cfg.l4_bind_ip, l4_runtime));
 
     // Build initial state from static dynamic_config.yml / directory / dashboard routes immediately
     // so the Pangolin dashboard is reachable even before the first HTTP poll succeeds.
@@ -282,6 +306,7 @@ pub fn spawn_pangolin_reconciler(
             .set_access_log_dropped_counter(pg_log.dropped_counter());
     }
     initial_state.pangolin_access_log = pangolin_access_log;
+    initial_state.https_tcp_passthrough = Arc::new(initial_translated.https_tcp_passthrough);
     initial_state.metrics.set_ready(false);
 
     let state_holder = Arc::new(ArcSwap::from_pointee(initial_state));
@@ -494,6 +519,13 @@ pub fn spawn_pangolin_reconciler(
                 Ok(mut next_state) => {
                     next_state.config.startup_tls_enabled = tls_mode;
                     next_state.config.allow_encoded_slash = cfg.allow_encoded_slash;
+                    next_state.https_tcp_passthrough =
+                        if *prev.https_tcp_passthrough == translated.https_tcp_passthrough {
+                            Arc::clone(&prev.https_tcp_passthrough)
+                        } else {
+                            Arc::new(translated.https_tcp_passthrough)
+                        };
+                    let https_passthrough_count = next_state.https_tcp_passthrough.len();
                     let metrics_ref = Arc::clone(&next_state.metrics);
                     // Commit TLS/mTLS (offloaded off async worker since CA file I/O + TLS build
                     // may block) & L4 listeners, publish live state, THEN mark /__ready
@@ -523,6 +555,7 @@ pub fn spawn_pangolin_reconciler(
                         http_routes = route_count,
                         tcp_ports = tcp_count,
                         udp_ports = udp_count,
+                        https_passthrough_routes = https_passthrough_count,
                         "reconciled Pangolin dynamic configuration"
                     );
                 }

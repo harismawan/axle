@@ -1672,6 +1672,8 @@ fn pangolin_remote_cafiles_and_unknown_mw_fail_closed_without_poison_pill() {
         trust_ips: Vec::new(),
         disable_default_cf_ips: false,
         allow_raw_resources: false,
+        tcp_entrypoints: Default::default(),
+        udp_entrypoints: Default::default(),
     };
     let translated = translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &opts);
 
@@ -2034,6 +2036,8 @@ fn pangolin_default_tls_options_precedence_hash_and_router_path_collision() {
         trust_ips: Vec::new(),
         disable_default_cf_ips: false,
         allow_raw_resources: false,
+        tcp_entrypoints: Default::default(),
+        udp_entrypoints: Default::default(),
     };
     let tr = translate_pangolin_configs(&file_cfg, &http_cfg, &tr_opts);
     assert!(
