@@ -129,26 +129,9 @@ const OID_SUBJECT_ALT_NAME: &[u8] = &[0x06, 0x03, 0x55, 0x1D, 0x11];
 // 1.3.6.1.5.5.7.1.31 (id-pe-acmeIdentifier, RFC 8737 §3)
 const OID_ACME_IDENTIFIER: &[u8] = &[0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x1F];
 
-/// Convert Unix epoch seconds to UTC `(year, month, day, hour, minute, second)` using Howard
-/// Hinnant's civil-from-days algorithm (zero external date/time dependencies).
+/// Convert Unix epoch seconds to UTC `(year, month, day, hour, minute, second)`.
 pub(crate) fn unix_to_utc_ymdhms(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
-    let days = (secs / 86_400) as i64;
-    let rem = (secs % 86_400) as u32;
-    let hour = rem / 3600;
-    let minute = (rem % 3600) / 60;
-    let second = rem % 60;
-
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let year = if month <= 2 { y + 1 } else { y };
-    (year, month, day, hour, minute, second)
+    crate::util::unix_to_utc_ymdhms(secs)
 }
 
 fn der_asn1_time(unix_secs: u64) -> Vec<u8> {

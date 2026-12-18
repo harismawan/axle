@@ -120,25 +120,15 @@ fn acme_http_err(context: &str, resp: &AcmeHttpResp) -> AcmeIssueError {
     }
 }
 
+use crate::util::{
+    civil_utc_to_unix, parse_ascii_digits_i64, parse_ascii_digits_u32, parse_imf_fixdate_unix,
+};
+
 fn parse_ascii_digits_u64(s: &str) -> Option<u64> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     s.parse::<u64>().ok()
-}
-
-fn parse_ascii_digits_u32(s: &str) -> Option<u32> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    s.parse::<u32>().ok()
-}
-
-fn parse_ascii_digits_i64(s: &str) -> Option<i64> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    s.parse::<i64>().ok()
 }
 
 /// Extract a retry delay from an ACME 429/503 response (`Retry-After` header delta-seconds or
@@ -169,85 +159,6 @@ pub(crate) fn parse_retry_after(
         }
     }
     None
-}
-
-/// Howard Hinnant's civil-to-days algorithm (inverse of civil-from-days), returning Unix seconds.
-fn civil_utc_to_unix(
-    year: i64,
-    month: u32,
-    day: u32,
-    hour: u32,
-    min: u32,
-    sec: u32,
-) -> Option<u64> {
-    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) {
-        return None;
-    }
-    let is_leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-    let max_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap {
-                29
-            } else {
-                28
-            }
-        }
-        _ => return None,
-    };
-    if day == 0 || day > max_day || hour > 23 || min > 59 || sec > 60 {
-        return None;
-    }
-    let y = year - i64::from(month <= 2);
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let m = month as u64;
-    let d = day as u64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + (doe as i64) - 719_468;
-    if days < 0 {
-        return None;
-    }
-    let secs = (days as u64)
-        .checked_mul(86_400)?
-        .checked_add(u64::from(hour) * 3_600 + u64::from(min) * 60 + u64::from(sec))?;
-    Some(secs)
-}
-
-/// Parse RFC 7231 IMF-fixdate (e.g. `Fri, 18 Dec 2026 07:12:08 GMT`).
-fn parse_imf_fixdate_unix(raw: &str) -> Option<u64> {
-    let (_, rest) = raw.split_once(',')?;
-    let parts: Vec<&str> = rest.split_whitespace().collect();
-    if parts.len() != 5 || !parts[4].eq_ignore_ascii_case("GMT") {
-        return None;
-    }
-    let day: u32 = parse_ascii_digits_u32(parts[0])?;
-    let month: u32 = match parts[1] {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
-    };
-    let year: i64 = parse_ascii_digits_i64(parts[2])?;
-    let mut hms = parts[3].split(':');
-    let hour: u32 = parse_ascii_digits_u32(hms.next()?)?;
-    let min: u32 = parse_ascii_digits_u32(hms.next()?)?;
-    let sec: u32 = parse_ascii_digits_u32(hms.next()?)?;
-    if hms.next().is_some() {
-        return None;
-    }
-    civil_utc_to_unix(year, month, day, hour, min, sec)
 }
 
 /// Parse Let's Encrypt rate-limit detail snippet `retry after YYYY-MM-DD HH:MM:SS UTC`,

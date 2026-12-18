@@ -782,12 +782,11 @@ impl AcmeManager {
         let certs = self.certs.read();
         let file_certs = self.file_certs.read();
         order.all_domains().iter().all(|needed| {
-            certs
-                .values()
-                .any(|c| !c.needs_renewal() && cert_covers_domain(&c.sans, needed))
-                || file_certs
-                    .iter()
-                    .any(|(_, c)| !c.is_expired() && cert_covers_domain(&c.sans, needed))
+            certs.values().any(|c| {
+                !c.needs_renewal() && crate::acme::storage::san_list_covers_domain(&c.sans, needed)
+            }) || file_certs.iter().any(|(_, c)| {
+                !c.is_expired() && crate::acme::storage::san_list_covers_domain(&c.sans, needed)
+            })
         })
     }
 
@@ -1035,24 +1034,6 @@ impl AcmeManager {
             }
         }
     }
-}
-
-fn cert_covers_domain(cert_sans: &[String], needed: &str) -> bool {
-    let lower = needed.trim().trim_end_matches('.').to_ascii_lowercase();
-    if cert_sans.iter().any(|s| s == &lower) {
-        return true;
-    }
-    if !lower.starts_with("*.") {
-        if let Some(dot) = lower.find('.') {
-            if dot > 0 {
-                let wild = format!("*.{}", &lower[dot + 1..]);
-                if cert_sans.iter().any(|s| s == &wild) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
 }
 
 fn normalize_path_for_compare(path: &std::path::Path) -> PathBuf {

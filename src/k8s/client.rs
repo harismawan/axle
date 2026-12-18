@@ -12,7 +12,7 @@ use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use parking_lot::RwLock;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::Deserialize;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -137,46 +137,6 @@ impl TokenSource {
                 }
             }
         }
-    }
-}
-
-#[derive(Debug)]
-struct InsecureServerCertVerifier;
-
-impl rustls::client::danger::ServerCertVerifier for InsecureServerCertVerifier {
-    fn verify_server_cert(
-        &self,
-        _: &CertificateDer<'_>,
-        _: &[CertificateDer<'_>],
-        _: &ServerName<'_>,
-        _: &[u8],
-        _: UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _: &[u8],
-        _: &CertificateDer<'_>,
-        _: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _: &[u8],
-        _: &CertificateDer<'_>,
-        _: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::aws_lc_rs::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
     }
 }
 
@@ -1141,18 +1101,7 @@ fn trim_ascii_slice(mut s: &[u8]) -> &[u8] {
 
 /// RFC 3986 percent-encode a URL path segment or query parameter value (unreserved chars only).
 pub(crate) fn percent_encode_component(input: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(input.len());
-    for &b in input.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push('%');
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
-        }
-    }
-    out
+    crate::util::percent_encode_unreserved(input)
 }
 
 fn extract_api_error_msg(bytes: &[u8]) -> String {
@@ -1205,7 +1154,7 @@ fn build_client_tls_config(
         warn!("k8s API client TLS certificate verification is disabled (insecure-skip-tls-verify)");
         rustls::ClientConfig::builder()
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(InsecureServerCertVerifier))
+            .with_custom_certificate_verifier(Arc::new(crate::tls::NoCertificateVerification))
     } else if let Some(pem_bytes) = ca_pem {
         let mut roots = rustls::RootCertStore::empty();
         let mut added = 0usize;

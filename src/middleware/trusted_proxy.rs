@@ -13,21 +13,7 @@ impl TrustedProxies {
         let mut nets = Vec::with_capacity(entries.len());
         for raw in entries {
             if let Ok(net) = raw.parse::<IpNet>() {
-                // Canonicalize IPv4-mapped IPv6 CIDRs (::ffff:a.b.c.d/96..=128) into IPv4 CIDRs
-                // so `is_trusted` (which canonicalizes incoming IPs via `to_canonical()`) matches.
-                let canonical_net = match net {
-                    IpNet::V6(v6) if v6.prefix_len() >= 96 => {
-                        if let Some(v4_addr) = v6.network().to_ipv4_mapped() {
-                            ipnet::Ipv4Net::new(v4_addr, v6.prefix_len() - 96)
-                                .map(IpNet::V4)
-                                .unwrap_or(net)
-                        } else {
-                            net
-                        }
-                    }
-                    other => other,
-                };
-                nets.push(canonical_net);
+                nets.push(crate::util::canonicalize_ip_net(net));
             } else if let Ok(ip) = raw.parse::<IpAddr>() {
                 nets.push(IpNet::from(ip.to_canonical()));
             } else {

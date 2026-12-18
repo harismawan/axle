@@ -256,43 +256,8 @@ impl CompiledCompression {
             }
         }
 
-        let mut br_q: Option<u16> = None;
-        let mut gzip_q: Option<u16> = None;
-        let mut star_q: Option<u16> = None;
-
-        for hdr in std::iter::once(first).chain(second).chain(all) {
-            let Ok(ae) = hdr.to_str() else {
-                continue;
-            };
-            for token in ae.split(',') {
-                let mut parts = token.trim().split(';');
-                let enc = parts.next().unwrap_or("").trim();
-                if enc.is_empty() {
-                    continue;
-                }
-                let Some(q) = parse_q_value(parts) else {
-                    continue;
-                };
-                if enc.eq_ignore_ascii_case("br") {
-                    br_q = Some(br_q.map_or(q, |prev| prev.min(q)));
-                } else if enc.eq_ignore_ascii_case("gzip") || enc.eq_ignore_ascii_case("x-gzip") {
-                    gzip_q = Some(gzip_q.map_or(q, |prev| prev.min(q)));
-                } else if enc == "*" {
-                    star_q = Some(star_q.map_or(q, |prev| prev.min(q)));
-                }
-            }
-        }
-
-        let eff_br = if self.brotli {
-            br_q.or(star_q).unwrap_or(0)
-        } else {
-            0
-        };
-        let eff_gzip = if self.gzip {
-            gzip_q.or(star_q).unwrap_or(0)
-        } else {
-            0
-        };
+        let (eff_br, eff_gzip) =
+            self.negotiate_q_values(std::iter::once(first).chain(second).chain(all));
 
         if eff_br == 0 && eff_gzip == 0 {
             None
@@ -311,11 +276,31 @@ impl CompiledCompression {
         if !self.enabled || (!self.gzip && !self.brotli) {
             return out;
         }
+        let (eff_br, eff_gzip) =
+            self.negotiate_q_values(req_headers.get_all(ACCEPT_ENCODING).iter());
+
+        if eff_br > 0 && eff_gzip > 0 {
+            if eff_br >= eff_gzip {
+                out.push(Encoding::Brotli);
+                out.push(Encoding::Gzip);
+            } else {
+                out.push(Encoding::Gzip);
+                out.push(Encoding::Brotli);
+            }
+        } else if eff_br > 0 {
+            out.push(Encoding::Brotli);
+        } else if eff_gzip > 0 {
+            out.push(Encoding::Gzip);
+        }
+        out
+    }
+
+    fn negotiate_q_values<'a>(&self, headers: impl Iterator<Item = &'a HeaderValue>) -> (u16, u16) {
         let mut br_q: Option<u16> = None;
         let mut gzip_q: Option<u16> = None;
         let mut star_q: Option<u16> = None;
 
-        for hdr in req_headers.get_all(ACCEPT_ENCODING) {
+        for hdr in headers {
             let Ok(ae) = hdr.to_str() else {
                 continue;
             };
@@ -348,21 +333,7 @@ impl CompiledCompression {
         } else {
             0
         };
-
-        if eff_br > 0 && eff_gzip > 0 {
-            if eff_br >= eff_gzip {
-                out.push(Encoding::Brotli);
-                out.push(Encoding::Gzip);
-            } else {
-                out.push(Encoding::Gzip);
-                out.push(Encoding::Brotli);
-            }
-        } else if eff_br > 0 {
-            out.push(Encoding::Brotli);
-        } else if eff_gzip > 0 {
-            out.push(Encoding::Gzip);
-        }
-        out
+        (eff_br, eff_gzip)
     }
 
     #[inline]

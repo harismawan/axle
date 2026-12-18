@@ -1922,12 +1922,8 @@ fn format_http_date(unix_secs: u64) -> String {
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
     let days = (unix_secs / 86_400) as i64;
-    let sod = unix_secs % 86_400;
-    let hour = sod / 3_600;
-    let min = (sod % 3_600) / 60;
-    let sec = sod % 60;
     let dow = (days.rem_euclid(7)) as usize;
-    let (year, month, day) = civil_from_days(days);
+    let (year, month, day, hour, min, sec) = crate::util::unix_to_utc_ymdhms(unix_secs);
     format!(
         "{}, {:02} {} {:04} {:02}:{:02}:{:02} GMT",
         DAYS[dow],
@@ -1940,78 +1936,9 @@ fn format_http_date(unix_secs: u64) -> String {
     )
 }
 
-/// Howard Hinnant's civil-from-days algorithm (days since 1970-01-01 -> (year, 1..=12, 1..=31)).
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-    (year, m as u32, d as u32)
-}
-
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = year - if month <= 2 { 1 } else { 0 };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let m = month as u64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + (doe as i64) - 719_468
-}
-
 /// Parse RFC 7231 IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) into Unix seconds.
 fn parse_http_date(raw: &str) -> Option<u64> {
-    let s = raw.trim();
-    let (_, rest) = s.split_once(',')?;
-    let mut parts = rest.split_whitespace();
-    let day: u32 = parts.next()?.parse().ok()?;
-    let mon_str = parts.next()?;
-    let year: i64 = parts.next()?.parse().ok()?;
-    let time_str = parts.next()?;
-    let tz = parts.next()?;
-    if !tz.eq_ignore_ascii_case("GMT") || parts.next().is_some() {
-        return None;
-    }
-    let month = match mon_str {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
-    };
-    if !(1..=31).contains(&day) || !(1970..=9999).contains(&year) {
-        return None;
-    }
-    let mut t = time_str.split(':');
-    let hour: u64 = t.next()?.parse().ok()?;
-    let min: u64 = t.next()?.parse().ok()?;
-    let sec: u64 = t.next()?.parse().ok()?;
-    if t.next().is_some() || hour > 23 || min > 59 || sec > 60 {
-        return None;
-    }
-    let days = days_from_civil(year, month, day);
-    if days < 0 {
-        return None;
-    }
-    let (cy, cm, cd) = civil_from_days(days);
-    if cy != year || cm != month || cd != day {
-        return None;
-    }
-    Some((days as u64) * 86_400 + hour * 3_600 + min * 60 + sec.min(59))
+    crate::util::parse_imf_fixdate_unix(raw)
 }
 
 #[cfg(test)]

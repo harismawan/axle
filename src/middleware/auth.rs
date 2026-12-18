@@ -673,19 +673,7 @@ const DEFAULT_INTROSPECTION_CB_MAX_ERRORS: u32 = 5;
 const DEFAULT_INTROSPECTION_CB_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn form_urlencode(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for &b in input.as_bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            _ => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "%{b:02X}");
-            }
-        }
-    }
-    out
+    crate::util::percent_encode_unreserved(input)
 }
 
 #[derive(Clone)]
