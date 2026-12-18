@@ -1408,6 +1408,29 @@ async fn test_pangolin_mtls_sni_fronting_421_spoof_strip_and_fail_closed_isolati
         "SNI/Host mismatch against mTLS host must return 421"
     );
 
+    // 1b. Domain fronting on an active HTTPS ACME HTTP-01 challenge path for an mTLS host
+    // MUST still be rejected with 421 Misdirected Request (never bypass mTLS enforcement)!
+    let acme_token = "MtlsGuardToken0123456789abcdefgh";
+    handles.challenge_store.insert_for_domain(
+        "mtls.example.com",
+        acme_token.into(),
+        format!("{acme_token}.thumbprint"),
+    );
+    let fronted_acme = open_client
+        .get(format!(
+            "https://open.example.com:{}/.well-known/acme-challenge/{acme_token}",
+            tls_addr.port()
+        ))
+        .header(HOST, "mtls.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        fronted_acme.status(),
+        StatusCode::MISDIRECTED_REQUEST,
+        "SNI/Host mismatch against mTLS host on /.well-known/acme-challenge/* must return 421"
+    );
+
     // 2. Spoofed X-Forwarded-Tls-Client-Cert(-Info) headers on open host are stripped before upstream!
     let spoof_resp = open_client
         .get(format!(

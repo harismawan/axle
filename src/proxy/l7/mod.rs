@@ -1432,6 +1432,48 @@ async fn handle_request_parts(
         }
     };
 
+    // Enforce standalone listener mTLS policy consistency across live SIGHUP rotations (CRL
+    // revocations, CA rotations, or `optional` -> `required` upgrades): force persistent
+    // HTTP/1.1, HTTP/2, and HTTP/3 sessions to re-handshake with `421 Misdirected Request`.
+    // Must execute BEFORE ACME HTTP-01 over HTTPS so stale/mismatched TLS sessions never bypass mTLS.
+    if is_tls && state.config.listener_mtls_policy_hash != handshake_listener_mtls_policy {
+        state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+        let mut resp = error_json(
+            StatusCode::MISDIRECTED_REQUEST,
+            "TLS client certificate policy changed; please reconnect",
+        );
+        if parts.version <= http::Version::HTTP_11 {
+            resp.headers_mut()
+                .insert(http::header::CONNECTION, HeaderValue::from_static("close"));
+        }
+        return Ok(finish_early(resp, None));
+    }
+
+    // Enforce per-host mTLS SNI/Host binding and live CA policy match: reject TLS connection
+    // coalescing, domain fronting, or stale keep-alive connections across live CA rotations (RFC 9110 §15.5.22).
+    #[cfg(feature = "pangolin")]
+    if is_tls {
+        if let Some(ph_holder) = &state.per_host_tls {
+            if let Some(ph) = ph_holder.load().as_ref() {
+                if ph.has_mtls_hosts()
+                    && (!ph.configs_match(negotiated_sni, validated_host)
+                        || ph.policy_hash_for_host(validated_host) != handshake_mtls_policy)
+                {
+                    state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+                    let mut resp = error_json(
+                        StatusCode::MISDIRECTED_REQUEST,
+                        "TLS SNI or mTLS policy does not match Host header",
+                    );
+                    if parts.version <= http::Version::HTTP_11 {
+                        resp.headers_mut()
+                            .insert(http::header::CONNECTION, HeaderValue::from_static("close"));
+                    }
+                    return Ok(finish_early(resp, None));
+                }
+            }
+        }
+    }
+
     // Serve active ACME HTTP-01 challenge responses on both HTTP and HTTPS before redirects or
     // routing, bound to the validated request Host and strict RFC 8555 token syntax. Supporting
     // HTTPS as well handles RFC 8555 §8.3 HTTP->HTTPS redirects and CDNs (e.g. Cloudflare SSL
@@ -1471,47 +1513,6 @@ async fn handle_request_parts(
     }
 
     let https_redirect = https_redirect_cfg.filter(|hr| hr.should_redirect(path));
-
-    // Enforce standalone listener mTLS policy consistency across live SIGHUP rotations (CRL
-    // revocations, CA rotations, or `optional` -> `required` upgrades): force persistent
-    // HTTP/1.1, HTTP/2, and HTTP/3 sessions to re-handshake with `421 Misdirected Request`.
-    if is_tls && state.config.listener_mtls_policy_hash != handshake_listener_mtls_policy {
-        state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
-        let mut resp = error_json(
-            StatusCode::MISDIRECTED_REQUEST,
-            "TLS client certificate policy changed; please reconnect",
-        );
-        if parts.version <= http::Version::HTTP_11 {
-            resp.headers_mut()
-                .insert(http::header::CONNECTION, HeaderValue::from_static("close"));
-        }
-        return Ok(finish_early(resp, None));
-    }
-
-    // Enforce per-host mTLS SNI/Host binding and live CA policy match: reject TLS connection
-    // coalescing, domain fronting, or stale keep-alive connections across live CA rotations (RFC 9110 §15.5.22).
-    #[cfg(feature = "pangolin")]
-    if is_tls {
-        if let Some(ph_holder) = &state.per_host_tls {
-            if let Some(ph) = ph_holder.load().as_ref() {
-                if ph.has_mtls_hosts()
-                    && (!ph.configs_match(negotiated_sni, validated_host)
-                        || ph.policy_hash_for_host(validated_host) != handshake_mtls_policy)
-                {
-                    state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
-                    let mut resp = error_json(
-                        StatusCode::MISDIRECTED_REQUEST,
-                        "TLS SNI or mTLS policy does not match Host header",
-                    );
-                    if parts.version <= http::Version::HTTP_11 {
-                        resp.headers_mut()
-                            .insert(http::header::CONNECTION, HeaderValue::from_static("close"));
-                    }
-                    return Ok(finish_early(resp, None));
-                }
-            }
-        }
-    }
 
     // Validate request paths before Traefik rule matching so dot-segment traversal (`/public/../admin`),
     // repeated slashes (`//admin`), backslashes, and non-'/' paths (`OPTIONS *`) cannot bypass

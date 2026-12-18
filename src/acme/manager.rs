@@ -137,31 +137,67 @@ impl AcmeManager {
         });
         if mgr.cfg.tls_enabled {
             mgr.rebuild_tls_acceptor();
-            mgr.sync_traefik_acme_json();
+            mgr.sync_traefik_acme_json_blocking();
         }
         Ok(mgr)
     }
 
-    fn sync_traefik_acme_json(&self) {
+    fn snapshot_active_acme_certs(&self) -> Vec<StoredCert> {
+        let certs_guard = self.certs.read();
+        certs_guard
+            .iter()
+            .filter(|(k, c)| !k.starts_with("__static__:") && !c.is_expired())
+            .map(|(_, c)| c.clone())
+            .collect()
+    }
+
+    fn sync_traefik_acme_json_blocking(&self) {
         let Some(ref storage) = self.storage else {
             return;
         };
-        let certs_guard = self.certs.read();
-        let active_acme: Vec<&StoredCert> = certs_guard
-            .iter()
-            .filter(|(k, c)| !k.starts_with("__static__:") && !c.is_expired())
-            .map(|(_, c)| c)
-            .collect();
+        let active_acme = self.snapshot_active_acme_certs();
         if active_acme.is_empty() {
             return;
         }
         let acme_json_path = storage.dir().join("acme.json");
-        if let Err(e) = storage.sync_traefik_acme_json(&acme_json_path, &active_acme) {
+        let refs: Vec<&StoredCert> = active_acme.iter().collect();
+        if let Err(e) = storage.sync_traefik_acme_json(&acme_json_path, &refs) {
             warn!(
                 path = %acme_json_path.display(),
                 error = %e,
                 "failed to sync ACME certificates to Traefik acme.json"
             );
+        }
+    }
+
+    async fn sync_traefik_acme_json_async(&self) {
+        let Some(storage) = self.storage.clone() else {
+            return;
+        };
+        let active_acme = self.snapshot_active_acme_certs();
+        if active_acme.is_empty() {
+            return;
+        }
+        let acme_json_path = storage.dir().join("acme.json");
+        let res = tokio::task::spawn_blocking(move || {
+            let refs: Vec<&StoredCert> = active_acme.iter().collect();
+            storage.sync_traefik_acme_json(&acme_json_path, &refs)
+        })
+        .await;
+        match res {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                warn!(
+                    error = %e,
+                    "failed to sync ACME certificates to Traefik acme.json"
+                );
+            }
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "blocking task panicked while syncing ACME certificates to Traefik acme.json"
+                );
+            }
         }
     }
 
@@ -576,7 +612,7 @@ impl AcmeManager {
                     }
                     if issued_any {
                         self.rebuild_tls_acceptor();
-                        self.sync_traefik_acme_json();
+                        self.sync_traefik_acme_json_async().await;
                     }
                 }
             }
