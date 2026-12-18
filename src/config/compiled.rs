@@ -2045,7 +2045,9 @@ impl CompiledMirror {
 #[derive(Debug, Clone)]
 pub enum CompiledPathOp {
     StripPrefix(Vec<String>),
+    StripPrefixRegex(Vec<crate::pangolin::regex::SimpleRegex>),
     AddPrefix(String),
+    ReplacePath(String),
     ReplacePathRegex {
         regex: crate::pangolin::regex::SimpleRegex,
         replacement: String,
@@ -2156,12 +2158,23 @@ pub struct CompiledPangolinEndpoint {
     pub router_name: String,
     pub crowdsecs: Vec<Arc<crate::middleware::crowdsec::CompiledCrowdSec>>,
     pub badgers: Vec<Arc<crate::middleware::badger::CompiledBadger>>,
-    pub pass_tls_client_cert: bool,
+    pub ip_allow_lists:
+        Vec<Arc<crate::middleware::traefik_http::ip_allow_list::CompiledIpAllowList>>,
+    pub basic_auths: Vec<Arc<crate::middleware::traefik_http::basic_auth::CompiledBasicAuth>>,
+    pub digest_auths: Vec<Arc<crate::middleware::traefik_http::digest_auth::CompiledDigestAuth>>,
+    pub forward_auths: Vec<Arc<crate::middleware::traefik_http::forward_auth::CompiledForwardAuth>>,
+    pub in_flight_reqs: Vec<Arc<crate::middleware::traefik_http::in_flight::CompiledInFlightReq>>,
+    pub errors: Vec<Arc<crate::middleware::traefik_http::errors::CompiledErrors>>,
+    pub pass_tls_client_cert: Option<crate::middleware::traefik_http::CompiledPassTlsClientCert>,
     pub require_client_cert: bool,
     pub redirect_regexes: Vec<CompiledRedirectRegex>,
     pub path_ops: Vec<CompiledPathOp>,
     pub sticky_cookie: Option<CompiledStickyCookie>,
     pub noop_service: bool,
+    pub max_response_body_bytes: Option<usize>,
+    pub content_type_auto_detect: Option<bool>,
+    pub rate_limit_ip_strategy: Option<crate::middleware::traefik_http::CompiledIpStrategy>,
+    pub rate_limit_use_host: bool,
 }
 
 #[cfg(feature = "pangolin")]
@@ -2212,6 +2225,48 @@ impl CompiledPangolinEndpoint {
                         }
                     }
                 }
+                CompiledPathOp::StripPrefixRegex(regexes) => {
+                    for re in regexes {
+                        let raw_end = if allow_encoded_slash {
+                            if let Some((decoded, byte_map)) = decode_encoded_slashes_with_map(&cur)
+                            {
+                                re.captures(&decoded)
+                                    .and_then(|c| c.first().copied().flatten())
+                                    .filter(|&(s, _)| s == 0)
+                                    .and_then(|(_, e)| byte_map.get(e).copied())
+                            } else {
+                                re.captures(&cur)
+                                    .and_then(|c| c.first().copied().flatten())
+                                    .filter(|&(s, _)| s == 0)
+                                    .map(|(_, e)| e)
+                            }
+                        } else {
+                            re.captures(&cur)
+                                .and_then(|c| c.first().copied().flatten())
+                                .filter(|&(s, _)| s == 0)
+                                .map(|(_, e)| e)
+                        };
+                        if let Some(end) = raw_end {
+                            let stripped = &cur[end..];
+                            cur = if stripped.is_empty() {
+                                "/".to_string()
+                            } else if stripped.starts_with('/') {
+                                stripped.to_string()
+                            } else if allow_encoded_slash
+                                && stripped.len() >= 3
+                                && stripped.as_bytes()[0] == b'%'
+                                && stripped.as_bytes()[1] == b'2'
+                                && matches!(stripped.as_bytes()[2], b'f' | b'F')
+                            {
+                                format!("/{}", &stripped[3..])
+                            } else {
+                                format!("/{stripped}")
+                            };
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
                 CompiledPathOp::AddPrefix(prefix) => {
                     let p = prefix.trim().trim_end_matches('/');
                     if !p.is_empty() {
@@ -2225,6 +2280,17 @@ impl CompiledPangolinEndpoint {
                         }
                         changed = true;
                     }
+                }
+                CompiledPathOp::ReplacePath(new_path) => {
+                    let trimmed = new_path.trim();
+                    cur = if trimmed.is_empty() {
+                        "/".to_string()
+                    } else if trimmed.starts_with('/') {
+                        trimmed.to_string()
+                    } else {
+                        format!("/{trimmed}")
+                    };
+                    changed = true;
                 }
                 CompiledPathOp::ReplacePathRegex { regex, replacement } => {
                     let replaced = if allow_encoded_slash {

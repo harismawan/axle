@@ -58,6 +58,7 @@ const fn next_gen(gen: u32) -> u32 {
 pub struct CircuitBreaker {
     max_errors: u32,
     timeout_ms: u64,
+    response_code: http::StatusCode,
     epoch: Instant,
     state_and_data: AtomicU64,
     cluster_sink: ClusterEventSink,
@@ -124,13 +125,23 @@ impl CircuitBreaker {
         let timeout_ms = u64::try_from(cfg.timeout.as_millis())
             .unwrap_or(u64::MAX)
             .clamp(1, PAYLOAD_MASK / 2);
+        let response_code = cfg
+            .response_code
+            .and_then(|c| http::StatusCode::from_u16(c).ok())
+            .unwrap_or(http::StatusCode::SERVICE_UNAVAILABLE);
         Self {
             max_errors: cfg.max_errors.max(1),
             timeout_ms,
+            response_code,
             epoch: Instant::now(),
             state_and_data: AtomicU64::new(pack_state(STATE_CLOSED, 0, 0)),
             cluster_sink: ClusterEventSink::empty(),
         }
+    }
+
+    #[inline]
+    pub fn response_code(&self) -> http::StatusCode {
+        self.response_code
     }
 
     /// Attach (or re-attach) this breaker to the cluster event bus.
@@ -469,6 +480,7 @@ mod tests {
         CircuitBreaker::from_config(&CircuitBreakerConfig {
             max_errors,
             timeout: Duration::from_millis(timeout_ms),
+            response_code: None,
         })
     }
 
@@ -919,6 +931,7 @@ mod tests {
             let cb = CircuitBreaker::from_config(&CircuitBreakerConfig {
                 max_errors: 2,
                 timeout,
+                response_code: None,
             });
             assert_eq!(
                 cb.timeout_ms,

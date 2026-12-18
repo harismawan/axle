@@ -1416,6 +1416,13 @@ fn validate_backend(
             false,
             errors,
         );
+        if let Some(code) = cb.response_code {
+            if !(100..=599).contains(&code) {
+                errors.push(format!(
+                    "{b_prefix}.circuit_breaker.response_code ({code}) must be between 100 and 599"
+                ));
+            }
+        }
     }
 
     for (i, &code) in backend.retry_on_status.iter().enumerate() {
@@ -1823,6 +1830,13 @@ fn validate_cors(prefix: &str, cors: &CorsConfig, errors: &mut Vec<String>) {
         errors.push(format!(
             "{prefix}: cannot combine allow_origins '*' with allow_credentials: true"
         ));
+    }
+    for (i, pat) in cors.allow_origin_regexes.iter().enumerate() {
+        if let Err(e) = crate::regex_engine::SimpleRegex::new(pat) {
+            errors.push(format!(
+                "{prefix}.allow_origin_regexes[{i}] invalid regex '{pat}': {e}"
+            ));
+        }
     }
     if HeaderValue::from_str(&cors.allow_methods.join(", ")).is_err() {
         errors.push(format!(

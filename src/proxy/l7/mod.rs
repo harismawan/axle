@@ -1588,26 +1588,58 @@ async fn handle_request_parts(
             .get(ACCESS_CONTROL_REQUEST_METHOD)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| Method::from_bytes(s.as_bytes()).ok());
+        #[cfg(feature = "pangolin")]
+        let has_traefik = state.router.has_traefik_routes();
+        #[cfg(not(feature = "pangolin"))]
+        let has_traefik = false;
+
         let is_browser_preflight = req_method.is_some()
-            || state
-                .router
-                .find_for_request(
+            || (!has_traefik
+                && state
+                    .router
+                    .find_for_request(
+                        is_tls,
+                        req_host,
+                        &Method::OPTIONS,
+                        path,
+                        &parts.headers,
+                        parts.uri.query(),
+                    )
+                    .is_none());
+        if is_browser_preflight {
+            let preflight_ep = {
+                #[cfg(feature = "pangolin")]
+                if has_traefik {
+                    state
+                        .router
+                        .find_traefik_route(
+                            is_tls,
+                            req_host,
+                            req_method.as_ref().unwrap_or(&Method::OPTIONS),
+                            path,
+                            &parts.headers,
+                            parts.uri.query(),
+                            client_ip,
+                        )
+                        .map(|m| m.endpoint)
+                } else {
+                    state.router.find_for_preflight_protocol(
+                        is_tls,
+                        req_host,
+                        path,
+                        req_method.as_ref(),
+                    )
+                }
+                #[cfg(not(feature = "pangolin"))]
+                state.router.find_for_preflight_protocol(
                     is_tls,
                     req_host,
-                    &Method::OPTIONS,
                     path,
-                    &parts.headers,
-                    parts.uri.query(),
+                    req_method.as_ref(),
                 )
-                .is_none();
-        if is_browser_preflight {
-            let preflight_ep = state.router.find_for_preflight_protocol(
-                is_tls,
-                req_host,
-                path,
-                req_method.as_ref(),
-            );
+            };
             let effective_cors = match preflight_ep {
+                Some(ep) if ep.static_status.is_some() => None,
                 Some(ep) => ep.cors.as_ref(),
                 None => state.config.cors.as_ref(),
             };
@@ -1836,10 +1868,30 @@ async fn handle_request_parts(
             } else {
                 None
             };
-            match state
+            #[cfg(feature = "pangolin")]
+            let fallback_ep = if state.router.has_traefik_routes() {
+                state
+                    .router
+                    .find_traefik_route(
+                        is_tls,
+                        req_host,
+                        &parts.method,
+                        path,
+                        &parts.headers,
+                        parts.uri.query(),
+                        client_ip,
+                    )
+                    .map(|m| m.endpoint)
+            } else {
+                state
+                    .router
+                    .find_for_preflight_protocol(is_tls, req_host, path, None)
+            };
+            #[cfg(not(feature = "pangolin"))]
+            let fallback_ep = state
                 .router
-                .find_for_preflight_protocol(is_tls, req_host, path, None)
-            {
+                .find_for_preflight_protocol(is_tls, req_host, path, None);
+            match fallback_ep {
                 Some(ep) => ep.cors.as_ref(),
                 None => state.config.cors.as_ref(),
             }
@@ -2734,15 +2786,65 @@ async fn dispatch_request<'a>(
     // 3. Pre-auth rate limit (`global`, `ip`, `header`) — rejects floods before auth crypto/IO
     if let Some(rl) = &endpoint.rate_limit {
         if !rl.local().is_post_auth() {
-            if let Some(resp) = enforce_pre_auth_rate_limit(
-                rl,
-                client_ip,
-                &parts.headers,
-                &state.metrics,
-                Some((&mut endpoint_deadline, endpoint.timeout)),
-            )
-            .await
-            {
+            #[cfg(feature = "pangolin")]
+            let rl_client_ip = endpoint
+                .pangolin
+                .as_ref()
+                .and_then(|pg| pg.rate_limit_ip_strategy.as_ref())
+                .and_then(|strat| {
+                    strat.extract_ip(peer_ip, client_ip, is_l7_trusted, &parts.headers)
+                })
+                .unwrap_or(client_ip);
+            #[cfg(not(feature = "pangolin"))]
+            let rl_client_ip = client_ip;
+
+            #[cfg(feature = "pangolin")]
+            let rl_host_override = endpoint
+                .pangolin
+                .as_ref()
+                .is_some_and(|pg| pg.rate_limit_use_host);
+            #[cfg(not(feature = "pangolin"))]
+            let rl_host_override = false;
+
+            let rl_resp = if rl_host_override {
+                let host_norm = validated_host
+                    .or_else(|| extract_request_host(parts))
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let key = IdentityBucketKey::from_identity_bytes(host_norm.as_bytes());
+                let decision = match rl {
+                    EffectiveRateLimiter::Local(l) => l.check_with_identity(key),
+                    EffectiveRateLimiter::Cluster(c) => match c.try_check_identity_sync(key) {
+                        Some(d) => d,
+                        None => {
+                            endpoint_deadline.get_or_insert_with(|| {
+                                upstream::deadline_after(
+                                    tokio::time::Instant::now(),
+                                    endpoint.timeout,
+                                )
+                            });
+                            Box::pin(c.check_exact_identity(key)).await
+                        }
+                    },
+                };
+                if !decision.allowed {
+                    state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
+                    Some(rate_limit_response(decision))
+                } else {
+                    None
+                }
+            } else {
+                enforce_pre_auth_rate_limit(
+                    rl,
+                    rl_client_ip,
+                    &parts.headers,
+                    &state.metrics,
+                    Some((&mut endpoint_deadline, endpoint.timeout)),
+                )
+                .await
+            };
+            if let Some(resp) = rl_resp {
                 return (resp, matched_ep);
             }
         }
@@ -2950,7 +3052,9 @@ async fn dispatch_request<'a>(
         }
     }
 
-    // 4e. Optional Pangolin middleware chain (mTLS guard -> passTLSClientCert -> Badger auth/IP -> noop@internal -> path ops).
+    // 4e. Optional Pangolin middleware chain:
+    //     inFlightReq -> CrowdSec -> ipAllowList -> mTLS guard + passTLSClientCert ->
+    //     basicAuth -> digestAuth -> forwardAuth -> Badger -> redirectRegex -> noop@internal -> path ops.
     //     Boxed out-of-line so non-Pangolin endpoints pay only 8 bytes in `dispatch_request`'s Future frame.
     #[cfg(feature = "pangolin")]
     struct PangolinOverrides {
@@ -2962,9 +3066,33 @@ async fn dispatch_request<'a>(
 
     #[cfg(feature = "pangolin")]
     let mut pangolin_ov: Option<Box<PangolinOverrides>> = None;
+    #[cfg(feature = "pangolin")]
+    let mut _in_flight_guards: SmallVec<
+        [crate::middleware::traefik_http::in_flight::InFlightGuard; 2],
+    > = SmallVec::new();
 
     #[cfg(feature = "pangolin")]
     if let Some(pg) = &endpoint.pangolin {
+        // Acquire inFlightReq RAII guards first so limits cover downstream middleware & upstream I/O
+        // and release automatically on any early return, cancel, or panic.
+        if !pg.in_flight_reqs.is_empty() {
+            let host_opt = validated_host.or_else(|| extract_request_host(parts));
+            for ifr in &pg.in_flight_reqs {
+                match ifr.try_acquire(peer_ip, client_ip, is_l7_trusted, &parts.headers, host_opt) {
+                    Some(guard) => _in_flight_guards.push(guard),
+                    None => {
+                        state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
+                        let mut resp = error_json(
+                            StatusCode::TOO_MANY_REQUESTS,
+                            "too many in-flight requests",
+                        );
+                        endpoint.apply_response_headers(resp.headers_mut());
+                        return (resp, matched_ep);
+                    }
+                }
+            }
+        }
+
         // CrowdSec LAPI + AppSec WAF runs FIRST (matching Traefik entrypoint middleware order).
         // Enforce fast pre-flight Content-Length 413 BEFORE CrowdSec buffers any request body.
         if !pg.crowdsecs.is_empty() {
@@ -3013,6 +3141,22 @@ async fn dispatch_request<'a>(
             }
         }
 
+        // Native Traefik `ipAllowList` / `ipWhiteList` check.
+        if !pg.ip_allow_lists.is_empty() {
+            for ip_mw in &pg.ip_allow_lists {
+                if let Err(reject_status) =
+                    ip_mw.check(peer_ip, client_ip, is_l7_trusted, &parts.headers)
+                {
+                    let mut resp = error_json(
+                        reject_status,
+                        reject_status.canonical_reason().unwrap_or("forbidden"),
+                    );
+                    endpoint.apply_response_headers(resp.headers_mut());
+                    return (resp, matched_ep);
+                }
+            }
+        }
+
         // Defense-in-depth: reject requests to mTLS-required routes when no verified client cert is present.
         if pg.require_client_cert && client_cert.is_none() {
             state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
@@ -3022,28 +3166,30 @@ async fn dispatch_request<'a>(
             );
         }
 
-        // Always strip client-supplied TLS client cert forwarding headers before Badger executes
-        // so clients cannot spoof X-Forwarded-Tls-Client-Cert(-Info) to Badger or upstreams.
-        // passTLSClientCert runs before Badger in Pangolin's middleware order so Badger sees the
-        // gateway-verified X-Forwarded-Tls-Client-Cert-Info in `req.headers` during verify-session.
+        // Always strip client-supplied TLS client cert forwarding headers before auth/Badger executes
+        // so clients cannot spoof X-Forwarded-Tls-Client-Cert(-Info) to auth middlewares or upstreams.
         const XF_TLS_CERT: HeaderName = HeaderName::from_static("x-forwarded-tls-client-cert");
         const XF_TLS_CERT_INFO: HeaderName =
             HeaderName::from_static("x-forwarded-tls-client-cert-info");
 
         let has_client_tls_hdr = parts.headers.contains_key(&XF_TLS_CERT)
             || parts.headers.contains_key(&XF_TLS_CERT_INFO);
-        let verified_cert_info = if pg.pass_tls_client_cert {
-            client_cert.and_then(|c| c.traefik_cert_info.as_ref())
-        } else {
-            None
+        let (verified_cert_pem, verified_cert_info) = match (&pg.pass_tls_client_cert, client_cert)
+        {
+            (Some(ptc), Some(cert)) => cert.format_traefik_cert_headers(ptc),
+            _ => (None, None),
         };
-        if has_client_tls_hdr || verified_cert_info.is_some() {
+        if has_client_tls_hdr || verified_cert_pem.is_some() || verified_cert_info.is_some() {
             let mut hdrs = parts.headers.clone();
             hdrs.remove(&XF_TLS_CERT);
             hdrs.remove(&XF_TLS_CERT_INFO);
+            if let Some(pem_hv) = verified_cert_pem {
+                let _ = hdrs.try_insert(XF_TLS_CERT, pem_hv.clone());
+                propagated_headers.push((XF_TLS_CERT, pem_hv));
+            }
             if let Some(info_hv) = verified_cert_info {
                 let _ = hdrs.try_insert(XF_TLS_CERT_INFO, info_hv.clone());
-                propagated_headers.push((XF_TLS_CERT_INFO, info_hv.clone()));
+                propagated_headers.push((XF_TLS_CERT_INFO, info_hv));
             }
             pangolin_ov
                 .get_or_insert_with(|| {
@@ -3055,6 +3201,246 @@ async fn dispatch_request<'a>(
                     })
                 })
                 .headers = Some(hdrs);
+        }
+
+        // Native Traefik `basicAuth` middleware(s).
+        for ba in &pg.basic_auths {
+            // Strip spoofable client-supplied `headerField` before auth runs.
+            if let Some(hf) = ba.header_field() {
+                propagated_headers.retain(|(k, _)| k != hf);
+                let has_spoof = pangolin_ov
+                    .as_deref()
+                    .and_then(|o| o.headers.as_ref())
+                    .unwrap_or(&parts.headers)
+                    .contains_key(hf);
+                if has_spoof {
+                    let ov = pangolin_ov.get_or_insert_with(|| {
+                        Box::new(PangolinOverrides {
+                            headers: None,
+                            query: None,
+                            path: None,
+                            resp_headers: Vec::new(),
+                        })
+                    });
+                    let hdrs = ov.headers.get_or_insert_with(|| parts.headers.clone());
+                    hdrs.remove(hf);
+                }
+            }
+            let cur_hdrs = pangolin_ov
+                .as_deref()
+                .and_then(|o| o.headers.as_ref())
+                .unwrap_or(&parts.headers);
+            match Box::pin(ba.authenticate(cur_hdrs)).await {
+                Some(ok) => {
+                    if ok.remove_authorization || ok.header_field.is_some() {
+                        let ov = pangolin_ov.get_or_insert_with(|| {
+                            Box::new(PangolinOverrides {
+                                headers: None,
+                                query: None,
+                                path: None,
+                                resp_headers: Vec::new(),
+                            })
+                        });
+                        let hdrs = ov.headers.get_or_insert_with(|| parts.headers.clone());
+                        if ok.remove_authorization {
+                            hdrs.remove(http::header::AUTHORIZATION);
+                            propagated_headers.retain(|(k, _)| *k != http::header::AUTHORIZATION);
+                        }
+                        if let Some(hf) = ok.header_field {
+                            hdrs.remove(&hf);
+                            propagated_headers.retain(|(k, _)| k != &hf);
+                            if let Ok(hv) = HeaderValue::from_str(&ok.username) {
+                                let _ = hdrs.try_insert(hf.clone(), hv.clone());
+                                propagated_headers.push((hf, hv));
+                            }
+                        }
+                    }
+                }
+                None => {
+                    state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+                    let mut resp = error_json(StatusCode::UNAUTHORIZED, "unauthorized");
+                    let _ = resp
+                        .headers_mut()
+                        .try_insert(WWW_AUTHENTICATE, ba.www_authenticate().clone());
+                    endpoint.apply_response_headers(resp.headers_mut());
+                    return (resp, matched_ep);
+                }
+            }
+        }
+
+        // Native Traefik `digestAuth` middleware(s).
+        for da in &pg.digest_auths {
+            if let Some(hf) = da.header_field() {
+                propagated_headers.retain(|(k, _)| k != hf);
+                let has_spoof = pangolin_ov
+                    .as_deref()
+                    .and_then(|o| o.headers.as_ref())
+                    .unwrap_or(&parts.headers)
+                    .contains_key(hf);
+                if has_spoof {
+                    let ov = pangolin_ov.get_or_insert_with(|| {
+                        Box::new(PangolinOverrides {
+                            headers: None,
+                            query: None,
+                            path: None,
+                            resp_headers: Vec::new(),
+                        })
+                    });
+                    let hdrs = ov.headers.get_or_insert_with(|| parts.headers.clone());
+                    hdrs.remove(hf);
+                }
+            }
+            let cur_hdrs = pangolin_ov
+                .as_deref()
+                .and_then(|o| o.headers.as_ref())
+                .unwrap_or(&parts.headers);
+            let req_pq = parts
+                .uri
+                .path_and_query()
+                .map(|pq| pq.as_str())
+                .unwrap_or(path);
+            match da.authenticate(parts.method.as_str(), req_pq, cur_hdrs) {
+                crate::middleware::traefik_http::digest_auth::DigestAuthResult::Authenticated {
+                    username,
+                    remove_authorization,
+                    header_field,
+                } => {
+                    if remove_authorization || header_field.is_some() {
+                        let ov = pangolin_ov.get_or_insert_with(|| {
+                            Box::new(PangolinOverrides {
+                                headers: None,
+                                query: None,
+                                path: None,
+                                resp_headers: Vec::new(),
+                            })
+                        });
+                        let hdrs = ov.headers.get_or_insert_with(|| parts.headers.clone());
+                        if remove_authorization {
+                            hdrs.remove(http::header::AUTHORIZATION);
+                            propagated_headers.retain(|(k, _)| *k != http::header::AUTHORIZATION);
+                        }
+                        if let Some(hf) = header_field {
+                            hdrs.remove(&hf);
+                            propagated_headers.retain(|(k, _)| k != &hf);
+                            if let Ok(hv) = HeaderValue::from_str(&username) {
+                                let _ = hdrs.try_insert(hf.clone(), hv.clone());
+                                propagated_headers.push((hf, hv));
+                            }
+                        }
+                    }
+                }
+                crate::middleware::traefik_http::digest_auth::DigestAuthResult::Challenge {
+                    www_authenticate,
+                } => {
+                    state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+                    let mut resp = error_json(StatusCode::UNAUTHORIZED, "unauthorized");
+                    for ch in www_authenticate {
+                        let _ = resp.headers_mut().try_append(WWW_AUTHENTICATE, ch);
+                    }
+                    endpoint.apply_response_headers(resp.headers_mut());
+                    return (resp, matched_ep);
+                }
+            }
+        }
+
+        // Native Traefik `forwardAuth` middleware(s).
+        if !pg.forward_auths.is_empty() {
+            let host_str = validated_host
+                .or_else(|| extract_request_host(parts))
+                .unwrap_or("");
+            let effective_scheme = resolve_effective_scheme(parts, is_tls, is_l7_trusted);
+            let fa_deadline = *endpoint_deadline.get_or_insert_with(|| {
+                upstream::deadline_after(tokio::time::Instant::now(), endpoint.timeout)
+            });
+
+            for fa in &pg.forward_auths {
+                let forwarded_body = if fa.forward_body() {
+                    let fa_max = fa
+                        .max_body_size()
+                        .map_or(endpoint.max_body_bytes, |m| m.min(endpoint.max_body_bytes));
+                    if let Some(cl) = parts
+                        .headers
+                        .get(CONTENT_LENGTH)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                    {
+                        if cl > fa_max as u64 {
+                            return (
+                                error_json(
+                                    StatusCode::PAYLOAD_TOO_LARGE,
+                                    "request body too large for forwardAuth",
+                                ),
+                                matched_ep,
+                            );
+                        }
+                    }
+                    let body_bytes = if incoming_body.is_end_stream() {
+                        Bytes::new()
+                    } else {
+                        match read_incoming_body_bounded(incoming_body, fa_max, fa_deadline).await {
+                            Ok(b) => b,
+                            Err(resp) => return (resp, matched_ep),
+                        }
+                    };
+                    incoming_body = IncomingReqBody::Buffered(body_bytes.clone());
+                    Some(body_bytes)
+                } else {
+                    None
+                };
+
+                let cur_hdrs = pangolin_ov
+                    .as_deref()
+                    .and_then(|o| o.headers.as_ref())
+                    .unwrap_or(&parts.headers);
+                match Box::pin(fa.execute(
+                    parts,
+                    cur_hdrs,
+                    forwarded_body,
+                    client_ip,
+                    host_str,
+                    effective_scheme,
+                    &state.client,
+                    fa_deadline,
+                ))
+                .await
+                {
+                    crate::middleware::traefik_http::forward_auth::ForwardAuthOutcome::Allow(
+                        mut mut_data,
+                    ) => {
+                        let ov = pangolin_ov.get_or_insert_with(|| {
+                            Box::new(PangolinOverrides {
+                                headers: None,
+                                query: None,
+                                path: None,
+                                resp_headers: Vec::new(),
+                            })
+                        });
+                        let hdrs = ov.headers.get_or_insert_with(|| parts.headers.clone());
+                        for rm in &mut_data.remove_request_headers {
+                            hdrs.remove(rm);
+                            propagated_headers.retain(|(k, _)| k != rm);
+                        }
+                        // Remove each distinct auth response header name once before appending
+                        // all values so multi-value headers from the auth server are preserved.
+                        for (k, _) in &mut_data.set_request_headers {
+                            hdrs.remove(k);
+                            propagated_headers.retain(|(existing, _)| existing != k);
+                        }
+                        for (k, v) in mut_data.set_request_headers {
+                            let _ = hdrs.try_append(k.clone(), v.clone());
+                            propagated_headers.push((k, v));
+                        }
+                        ov.resp_headers
+                            .append(&mut mut_data.append_response_headers);
+                    }
+                    crate::middleware::traefik_http::forward_auth::ForwardAuthOutcome::Respond(
+                        mut resp,
+                    ) => {
+                        endpoint.apply_response_headers(resp.headers_mut());
+                        return (resp, matched_ep);
+                    }
+                }
+            }
         }
 
         for (badger_idx, badger) in pg.badgers.iter().enumerate() {
@@ -3588,6 +3974,60 @@ async fn dispatch_request<'a>(
     })
     .await;
 
+    // 9b. Traefik `errors` middleware: intercept matching error status codes (from upstream
+    //     responses or backend errors) and serve custom error page from the configured service.
+    #[cfg(feature = "pangolin")]
+    if let Some(pg) = &endpoint.pangolin {
+        if !pg.errors.is_empty()
+            && !crate::middleware::traefik_http::errors::CompiledErrors::has_recursion_guard(
+                &parts.headers,
+            )
+        {
+            let maybe_status = match &exec_result {
+                Ok(Ok(ExecOutput::Buffered { status, .. })) => Some(*status),
+                Ok(Ok(ExecOutput::Stream { status, .. })) => Some(*status),
+                Ok(Err(err)) => Some(err.status),
+                Err(_) => Some(StatusCode::GATEWAY_TIMEOUT),
+            };
+            if let Some(orig_status) = maybe_status {
+                if let Some(err_mw) = pg.errors.iter().find(|e| e.matches_status(orig_status)) {
+                    let err_deadline = upstream::deadline_after(
+                        tokio::time::Instant::now(),
+                        Duration::from_secs(5),
+                    );
+                    if let Some(mut custom_resp) = Box::pin(err_mw.fetch_error_page(
+                        orig_status,
+                        validated_host.or_else(|| extract_request_host(parts)),
+                        &forwarding_headers,
+                        &state.client,
+                        err_deadline,
+                    ))
+                    .await
+                    {
+                        if let Some(leader) = coalesce_leader.take() {
+                            leader.complete_uncacheable();
+                        }
+                        if let Some(ov) = &pangolin_ov {
+                            for (k, v) in &ov.resp_headers {
+                                let _ = custom_resp.headers_mut().try_append(k.clone(), v.clone());
+                            }
+                        }
+                        endpoint.apply_response_headers(custom_resp.headers_mut());
+                        if is_head {
+                            let len = custom_resp.body().size_hint().exact().unwrap_or(0);
+                            custom_resp.headers_mut().remove(CONTENT_LENGTH);
+                            let _ = custom_resp
+                                .headers_mut()
+                                .try_insert(CONTENT_LENGTH, HeaderValue::from(len));
+                            *custom_resp.body_mut() = full_body(Bytes::new());
+                        }
+                        return (custom_resp, matched_ep);
+                    }
+                }
+            }
+        }
+    }
+
     let output = match exec_result {
         Ok(Ok(out)) => out,
         Ok(Err(err)) => {
@@ -3678,6 +4118,18 @@ async fn dispatch_request<'a>(
                     HeaderName::from_static("x-axle-cache"),
                     HeaderValue::from_static("MISS"),
                 );
+            }
+
+            #[cfg(feature = "pangolin")]
+            if endpoint
+                .pangolin
+                .as_ref()
+                .is_some_and(|p| p.content_type_auto_detect == Some(true))
+                && !headers.contains_key(CONTENT_TYPE)
+                && !body.is_empty()
+            {
+                let detected = detect_basic_content_type(&body);
+                let _ = headers.try_insert(CONTENT_TYPE, HeaderValue::from_static(detected));
             }
 
             let out_bytes = maybe_compress_async(
@@ -4176,8 +4628,26 @@ fn json_response(status: StatusCode, body: Bytes) -> Response<ProxyBody> {
         .unwrap()
 }
 
+#[cfg(feature = "pangolin")]
+fn detect_basic_content_type(body: &[u8]) -> &'static str {
+    let trimmed = body.trim_ascii_start();
+    if trimmed.starts_with(b"<!DOCTYPE html")
+        || trimmed.starts_with(b"<!doctype html")
+        || trimmed.starts_with(b"<html")
+        || trimmed.starts_with(b"<HTML")
+    {
+        "text/html; charset=utf-8"
+    } else if trimmed.starts_with(b"{") || trimmed.starts_with(b"[") {
+        "application/json"
+    } else if std::str::from_utf8(body).is_ok() {
+        "text/plain; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    }
+}
+
 #[inline]
-fn error_json(status: StatusCode, msg: &str) -> Response<ProxyBody> {
+pub(crate) fn error_json(status: StatusCode, msg: &str) -> Response<ProxyBody> {
     let payload = serde_json::json!({
         "error": msg,
         "status": status.as_u16()

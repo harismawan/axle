@@ -7,17 +7,27 @@
 use crate::acme::manager::DesiredCertOrder;
 use crate::config::compiled::{CompiledPangolinEndpoint, CompiledPathOp, CompiledStickyCookie};
 use crate::config::{
-    BackendConfig, BackendTlsConfig, EndpointConfig, GatewayConfig, HostEntry, LbStrategy,
-    ListenerProtocol, OutputEncoding, PathType, RateLimitConfig, RateLimitStrategy, RedirectConfig,
-    ServerConfig,
+    BackendConfig, BackendTlsConfig, CircuitBreakerConfig, CompressionConfig, CorsConfig,
+    EndpointConfig, GatewayConfig, HostEntry, LbStrategy, ListenerProtocol, OutputEncoding,
+    PathType, RateLimitConfig, RateLimitStrategy, RedirectConfig, ServerConfig,
 };
 use crate::middleware::badger::{BadgerConfig, CompiledBadger};
 use crate::middleware::crowdsec::CompiledCrowdSec;
+use crate::middleware::traefik_http::basic_auth::CompiledBasicAuth;
+use crate::middleware::traefik_http::digest_auth::CompiledDigestAuth;
+use crate::middleware::traefik_http::errors::CompiledErrors;
+use crate::middleware::traefik_http::forward_auth::CompiledForwardAuth;
+use crate::middleware::traefik_http::in_flight::CompiledInFlightReq;
+use crate::middleware::traefik_http::ip_allow_list::CompiledIpAllowList;
+use crate::middleware::traefik_http::{
+    parse_safe_header_name, parse_traefik_duration, CompiledIpStrategy, CompiledPassTlsClientCert,
+};
 use crate::pangolin::regex::SimpleRegex;
 use crate::pangolin::rule::TraefikRule;
 use crate::pangolin::traefik_types::{
-    strip_provider_suffix, TraefikDynamicConfig, TraefikHttpConfig, TraefikHttpMiddleware,
-    TraefikHttpServersTransport, TraefikHttpService, TraefikTcpServersTransport, TraefikTlsOption,
+    strip_provider_suffix, TraefikCircuitBreaker, TraefikDynamicConfig, TraefikHttpConfig,
+    TraefikHttpMiddleware, TraefikHttpServersTransport, TraefikHttpService,
+    TraefikTcpServersTransport, TraefikTlsOption,
 };
 use crate::proxy::l4::proxy_protocol::ProxyProtocolOutVersion;
 use crate::proxy::l4::tcp::TcpTargetSet;
@@ -253,6 +263,8 @@ struct ScopedRegistry<'a> {
     default_http_badger: Result<Arc<CompiledBadger>, String>,
     file_crowdsecs: HashMap<String, Result<Option<Arc<CompiledCrowdSec>>, String>>,
     http_crowdsecs: HashMap<String, Result<Option<Arc<CompiledCrowdSec>>, String>>,
+    file_in_flights: HashMap<String, Result<Arc<CompiledInFlightReq>, String>>,
+    http_in_flights: HashMap<String, Result<Arc<CompiledInFlightReq>, String>>,
 }
 
 impl<'a> ScopedRegistry<'a> {
@@ -286,6 +298,16 @@ impl<'a> ScopedRegistry<'a> {
             .as_ref()
             .map(|h| precompile_crowdsecs(h, ProviderScope::Http, prev_crowdsecs))
             .unwrap_or_default();
+        let file_in_flights = file
+            .http
+            .as_ref()
+            .map(precompile_in_flights)
+            .unwrap_or_default();
+        let http_in_flights = http
+            .http
+            .as_ref()
+            .map(precompile_in_flights)
+            .unwrap_or_default();
         Self {
             file,
             http,
@@ -294,6 +316,26 @@ impl<'a> ScopedRegistry<'a> {
             default_http_badger,
             file_crowdsecs,
             http_crowdsecs,
+            file_in_flights,
+            http_in_flights,
+        }
+    }
+
+    fn resolve_in_flight(
+        &self,
+        raw_ref: &str,
+        owner: ProviderScope,
+    ) -> Option<Result<Arc<CompiledInFlightReq>, String>> {
+        let lookup = |scope: ProviderScope, name: &str| match scope {
+            ProviderScope::File => self.file_in_flights.get(name).cloned(),
+            ProviderScope::Http => self.http_in_flights.get(name).cloned(),
+        };
+        match split_provider_ref(raw_ref) {
+            ProviderRef::External(_, _) => None,
+            ProviderRef::Scoped(n, target) => lookup(target, n),
+            ProviderRef::Unqualified(n) => {
+                lookup(owner, n).or_else(|| lookup(Self::other_scope(owner), n))
+            }
         }
     }
 
@@ -578,15 +620,7 @@ impl<'a> ScopedRegistry<'a> {
         for raw in names {
             if let Some((mw, mw_scope)) = self.resolve_middleware(raw, owner) {
                 if let Some(chain) = &mw.chain {
-                    let has_sibling = mw.plugin.is_some()
-                        || mw.redirect_scheme.is_some()
-                        || mw.redirect_regex.is_some()
-                        || mw.headers.is_some()
-                        || mw.strip_prefix.is_some()
-                        || mw.add_prefix.is_some()
-                        || mw.replace_path_regex.is_some()
-                        || mw.pass_tls_client_cert.is_some()
-                        || mw.rate_limit.is_some();
+                    let has_sibling = mw.has_any_non_chain_field();
                     if chain.middlewares.is_empty() || !mw.extra.is_empty() || has_sibling {
                         broken_chain = true;
                         continue;
@@ -831,16 +865,31 @@ pub fn translate_pangolin_configs_with_cache(
                 let mut crowdsec_failed = false;
                 let mut badgers: Vec<Arc<CompiledBadger>> = Vec::new();
                 let mut badger_failed = false;
+                let mut ip_allow_lists: Vec<Arc<CompiledIpAllowList>> = Vec::new();
+                let mut basic_auths: Vec<Arc<CompiledBasicAuth>> = Vec::new();
+                let mut digest_auths: Vec<Arc<CompiledDigestAuth>> = Vec::new();
+                let mut forward_auths: Vec<Arc<CompiledForwardAuth>> = Vec::new();
+                let mut in_flight_reqs: Vec<Arc<CompiledInFlightReq>> = Vec::new();
+                let mut errors_mws: Vec<Arc<CompiledErrors>> = Vec::new();
                 let mut redirect_cfg: Option<RedirectConfig> = None;
                 let mut redirect_regexes: Vec<crate::config::compiled::CompiledRedirectRegex> =
                     Vec::new();
-                let mut pass_tls_client_cert = false;
+                let mut pass_tls_client_cert: Option<CompiledPassTlsClientCert> = None;
                 let mut req_headers: HashMap<String, String> = HashMap::new();
                 let mut remove_req_headers: Vec<String> = Vec::new();
                 let mut set_resp_headers: HashMap<String, String> = HashMap::new();
                 let mut remove_resp_headers: Vec<String> = Vec::new();
                 let mut path_ops: Vec<CompiledPathOp> = Vec::new();
                 let mut rate_limit: Option<RateLimitConfig> = None;
+                let mut rate_limit_ip_strategy: Option<CompiledIpStrategy> = None;
+                let mut rate_limit_use_host = false;
+                let mut compression: Option<CompressionConfig> = None;
+                let mut cors: Option<CorsConfig> = None;
+                let mut circuit_breaker: Option<CircuitBreakerConfig> = None;
+                let mut retry_cfg: Option<(u32, std::time::Duration)> = None;
+                let mut max_request_body_bytes: Option<usize> = None;
+                let mut max_response_body_bytes: Option<usize> = None;
+                let mut content_type_auto_detect: Option<bool> = None;
 
                 for (mw_ref, mw_owner, is_injected) in &flat_mws {
                     let resolved_mw = reg.resolve_middleware(mw_ref, *mw_owner);
@@ -923,7 +972,7 @@ pub fn translate_pangolin_configs_with_cache(
                         BadgerResolution::NotBadger => {}
                     }
 
-                    let Some((mw, _)) = resolved_mw else {
+                    let Some((mw, mw_scope)) = resolved_mw else {
                         if !handled_plugin {
                             warn!(
                                 router = %router_name,
@@ -937,15 +986,7 @@ pub fn translate_pangolin_configs_with_cache(
                         continue;
                     };
 
-                    let has_recognized_feature = handled_plugin
-                        || mw.redirect_scheme.is_some()
-                        || mw.redirect_regex.is_some()
-                        || mw.headers.is_some()
-                        || mw.strip_prefix.is_some()
-                        || mw.add_prefix.is_some()
-                        || mw.replace_path_regex.is_some()
-                        || mw.pass_tls_client_cert.is_some()
-                        || mw.rate_limit.is_some();
+                    let has_recognized_feature = handled_plugin || mw.has_any_non_chain_field();
                     if *is_injected && !has_recognized_feature {
                         warn!(
                             router = %router_name,
@@ -1187,6 +1228,22 @@ pub fn translate_pangolin_configs_with_cache(
                                 set_resp_headers.insert(k.clone(), v.clone());
                             }
                         }
+
+                        if hdrs.has_cors_fields() {
+                            match build_cors_from_traefik_headers(hdrs) {
+                                Ok(c) => cors = Some(c),
+                                Err(e) => {
+                                    warn!(
+                                        router = %router_name,
+                                        provider = scope.tag(),
+                                        middleware = %mw_ref,
+                                        error = %e,
+                                        "invalid CORS configuration in headers middleware; failing closed with 500"
+                                    );
+                                    injected_mw_failed = true;
+                                }
+                            }
+                        }
                     }
 
                     if let Some(sp) = &mw.strip_prefix {
@@ -1201,10 +1258,62 @@ pub fn translate_pangolin_configs_with_cache(
                         }
                     }
 
+                    if let Some(spr) = &mw.strip_prefix_regex {
+                        let mut compiled_list = Vec::with_capacity(spr.regex.len());
+                        let mut regex_ok = true;
+                        for pat in &spr.regex {
+                            let trimmed = pat.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            let anchored = if trimmed.starts_with('^') {
+                                trimmed.to_string()
+                            } else {
+                                format!("^(?:{trimmed})")
+                            };
+                            match SimpleRegex::new(&anchored) {
+                                Ok(re) => compiled_list.push(re),
+                                Err(e) => {
+                                    warn!(
+                                        router = %router_name,
+                                        provider = scope.tag(),
+                                        middleware = %mw_ref,
+                                        regex = %pat,
+                                        error = %e,
+                                        "invalid stripPrefixRegex pattern; failing closed with 500"
+                                    );
+                                    injected_mw_failed = true;
+                                    regex_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if regex_ok && !compiled_list.is_empty() {
+                            path_ops.push(CompiledPathOp::StripPrefixRegex(compiled_list));
+                        }
+                    }
+
                     if let Some(ap) = &mw.add_prefix {
                         let p = ap.prefix.trim();
                         if !p.is_empty() {
                             path_ops.push(CompiledPathOp::AddPrefix(p.to_string()));
+                        }
+                    }
+
+                    if let Some(rp) = &mw.replace_path {
+                        let p = rp.path.trim();
+                        if p.bytes()
+                            .any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
+                        {
+                            warn!(
+                                router = %router_name,
+                                provider = scope.tag(),
+                                middleware = %mw_ref,
+                                "invalid replacePath value containing control/whitespace bytes; failing closed with 500"
+                            );
+                            injected_mw_failed = true;
+                        } else if !p.is_empty() {
+                            path_ops.push(CompiledPathOp::ReplacePath(p.to_string()));
                         }
                     }
 
@@ -1223,23 +1332,391 @@ pub fn translate_pangolin_configs_with_cache(
                         }
                     }
 
-                    if mw.pass_tls_client_cert.is_some() {
-                        pass_tls_client_cert = true;
+                    if let Some(ptc) = &mw.pass_tls_client_cert {
+                        pass_tls_client_cert = Some(CompiledPassTlsClientCert::from_traefik(ptc));
                     }
 
                     if let Some(rl) = &mw.rate_limit {
-                        if rl.average.is_finite() && rl.average > 0.0 {
-                            rate_limit = Some(RateLimitConfig {
-                                disabled: false,
-                                per_second: rl.average,
-                                burst: rl.burst.filter(|&b| b > 0),
-                                strategy: RateLimitStrategy::Ip,
-                                header: None,
-                                claim: None,
-                                overflow_multiplier: 10,
-                                cluster_mode: None,
+                        let period_res = match rl.period.as_deref() {
+                            Some(raw) => parse_traefik_duration(raw, false),
+                            None => Ok(std::time::Duration::from_secs(1)),
+                        };
+                        match period_res {
+                            Ok(period_dur) => {
+                                let per_sec = rl.average / period_dur.as_secs_f64();
+                                if per_sec.is_finite() && per_sec > 0.0 {
+                                    let mut strategy = RateLimitStrategy::Ip;
+                                    let mut header_name: Option<String> = None;
+                                    let mut ip_strat: Option<CompiledIpStrategy> = None;
+                                    let mut use_host = false;
+                                    let mut sc_ok = true;
+                                    if let Some(sc) = &rl.source_criterion {
+                                        if let Some(hdr) = sc
+                                            .request_header_name
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            match parse_safe_header_name(
+                                                hdr,
+                                                "rateLimit.sourceCriterion.requestHeaderName",
+                                            ) {
+                                                Ok(hn) => {
+                                                    strategy = RateLimitStrategy::Header;
+                                                    header_name = Some(hn.as_str().to_string());
+                                                }
+                                                Err(e) => {
+                                                    warn!(
+                                                        router = %router_name,
+                                                        middleware = %mw_ref,
+                                                        error = %e,
+                                                        "invalid rateLimit sourceCriterion header; failing closed with 500"
+                                                    );
+                                                    injected_mw_failed = true;
+                                                    sc_ok = false;
+                                                }
+                                            }
+                                        } else if sc.request_host == Some(true) {
+                                            strategy = RateLimitStrategy::Header;
+                                            header_name = Some("host".to_string());
+                                            use_host = true;
+                                        } else if let Some(ips) = &sc.ip_strategy {
+                                            match CompiledIpStrategy::compile(Some(ips)) {
+                                                Ok(compiled) => ip_strat = Some(compiled),
+                                                Err(e) => {
+                                                    warn!(
+                                                        router = %router_name,
+                                                        middleware = %mw_ref,
+                                                        error = %e,
+                                                        "invalid rateLimit sourceCriterion ipStrategy; failing closed with 500"
+                                                    );
+                                                    injected_mw_failed = true;
+                                                    sc_ok = false;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if sc_ok {
+                                        rate_limit = Some(RateLimitConfig {
+                                            disabled: false,
+                                            per_second: per_sec,
+                                            burst: rl.burst.filter(|&b| b > 0),
+                                            strategy,
+                                            header: header_name,
+                                            claim: None,
+                                            overflow_multiplier: 10,
+                                            cluster_mode: None,
+                                        });
+                                        rate_limit_ip_strategy = ip_strat;
+                                        rate_limit_use_host = use_host;
+                                    }
+                                } else if !rl.average.is_finite() || rl.average < 0.0 {
+                                    warn!(
+                                        router = %router_name,
+                                        middleware = %mw_ref,
+                                        average = rl.average,
+                                        "invalid rateLimit average; failing closed with 500"
+                                    );
+                                    injected_mw_failed = true;
+                                }
+                            }
+                            Err(e) => {
+                                warn!(
+                                    router = %router_name,
+                                    middleware = %mw_ref,
+                                    error = %e,
+                                    "invalid rateLimit period; failing closed with 500"
+                                );
+                                injected_mw_failed = true;
+                            }
+                        }
+                    }
+
+                    if let Some(comp) = &mw.compress {
+                        let def_enc = match comp
+                            .default_encoding
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            Some(enc)
+                                if enc.eq_ignore_ascii_case("gzip")
+                                    || enc.eq_ignore_ascii_case("br")
+                                    || enc.eq_ignore_ascii_case("brotli")
+                                    || enc.eq_ignore_ascii_case("identity") =>
+                            {
+                                Some(Some(enc.to_ascii_lowercase()))
+                            }
+                            Some(bad) => {
+                                warn!(
+                                    router = %router_name,
+                                    middleware = %mw_ref,
+                                    default_encoding = %bad,
+                                    "unsupported compress defaultEncoding; failing closed with 500"
+                                );
+                                injected_mw_failed = true;
+                                None
+                            }
+                            None => Some(None),
+                        };
+                        if let Some(default_encoding) = def_enc {
+                            compression = Some(CompressionConfig {
+                                enabled: true,
+                                min_bytes: comp.min_response_body_bytes.unwrap_or(1024),
+                                gzip: true,
+                                brotli: true,
+                                excluded_content_types: comp.excluded_content_types.clone(),
+                                included_content_types: comp.included_content_types.clone(),
+                                default_encoding,
                             });
                         }
+                    }
+
+                    if let Some(cb) = &mw.circuit_breaker {
+                        match parse_circuit_breaker_config(cb) {
+                            Ok(cfg) => circuit_breaker = Some(cfg),
+                            Err(e) => {
+                                warn!(
+                                    router = %router_name,
+                                    provider = scope.tag(),
+                                    middleware = %mw_ref,
+                                    error = %e,
+                                    "invalid circuitBreaker middleware; failing closed with 500"
+                                );
+                                injected_mw_failed = true;
+                            }
+                        }
+                    }
+
+                    if let Some(rt) = &mw.retry {
+                        let attempts = rt.attempts.unwrap_or(1);
+                        if attempts == 0 {
+                            warn!(
+                                router = %router_name,
+                                middleware = %mw_ref,
+                                "retry.attempts must be >= 1; failing closed with 500"
+                            );
+                            injected_mw_failed = true;
+                        } else {
+                            let backoff_res = match rt.initial_interval.as_deref() {
+                                Some(raw) => parse_traefik_duration(raw, true),
+                                None => Ok(std::time::Duration::from_millis(100)),
+                            };
+                            match backoff_res {
+                                Ok(backoff) => {
+                                    let retries = attempts.saturating_sub(1).min(16);
+                                    retry_cfg = Some((retries, backoff));
+                                }
+                                Err(e) => {
+                                    warn!(
+                                        router = %router_name,
+                                        middleware = %mw_ref,
+                                        error = %e,
+                                        "invalid retry.initialInterval; failing closed with 500"
+                                    );
+                                    injected_mw_failed = true;
+                                }
+                            }
+                        }
+                    }
+
+                    for ip_cfg in mw.ip_allow_list.iter().chain(mw.ip_white_list.iter()) {
+                        match CompiledIpAllowList::compile(ip_cfg) {
+                            Ok(compiled) => ip_allow_lists.push(Arc::new(compiled)),
+                            Err(e) => {
+                                warn!(
+                                    router = %router_name,
+                                    provider = scope.tag(),
+                                    middleware = %mw_ref,
+                                    error = %e,
+                                    "invalid ipAllowList/ipWhiteList middleware; failing closed with 500"
+                                );
+                                injected_mw_failed = true;
+                            }
+                        }
+                    }
+
+                    if let Some(ba) = &mw.basic_auth {
+                        let allow_users_file = mw_scope == ProviderScope::File;
+                        match CompiledBasicAuth::compile(ba, allow_users_file) {
+                            Ok(compiled) => basic_auths.push(Arc::new(compiled)),
+                            Err(e) => {
+                                warn!(
+                                    router = %router_name,
+                                    provider = scope.tag(),
+                                    middleware = %mw_ref,
+                                    error = %e,
+                                    "invalid basicAuth middleware; failing closed with 500"
+                                );
+                                injected_mw_failed = true;
+                            }
+                        }
+                    }
+
+                    if let Some(da) = &mw.digest_auth {
+                        let allow_users_file = mw_scope == ProviderScope::File;
+                        match CompiledDigestAuth::compile(da, allow_users_file) {
+                            Ok(compiled) => digest_auths.push(Arc::new(compiled)),
+                            Err(e) => {
+                                warn!(
+                                    router = %router_name,
+                                    provider = scope.tag(),
+                                    middleware = %mw_ref,
+                                    error = %e,
+                                    "invalid digestAuth middleware; failing closed with 500"
+                                );
+                                injected_mw_failed = true;
+                            }
+                        }
+                    }
+
+                    if let Some(fa) = &mw.forward_auth {
+                        match CompiledForwardAuth::compile(fa, &opts.server) {
+                            Ok(compiled) => forward_auths.push(Arc::new(compiled)),
+                            Err(e) => {
+                                warn!(
+                                    router = %router_name,
+                                    provider = scope.tag(),
+                                    middleware = %mw_ref,
+                                    error = %e,
+                                    "invalid forwardAuth middleware; failing closed with 500"
+                                );
+                                injected_mw_failed = true;
+                            }
+                        }
+                    }
+
+                    if let Some(buf) = &mw.buffering {
+                        if let Some(max_req) = buf.max_request_body_bytes {
+                            match usize::try_from(max_req) {
+                                Err(_) => {
+                                    warn!(
+                                        router = %router_name,
+                                        middleware = %mw_ref,
+                                        value = max_req,
+                                        "invalid/overflowing buffering.maxRequestBodyBytes; failing closed with 500"
+                                    );
+                                    injected_mw_failed = true;
+                                }
+                                Ok(0) => {}
+                                Ok(raw_lim) => {
+                                    // Remote `@http` config can only tighten (never raise) server max_body_bytes.
+                                    let lim = if mw_scope == ProviderScope::Http {
+                                        raw_lim.min(opts.server.max_body_bytes)
+                                    } else {
+                                        raw_lim
+                                    };
+                                    max_request_body_bytes = Some(
+                                        max_request_body_bytes.map_or(lim, |prev| prev.min(lim)),
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(max_resp) = buf.max_response_body_bytes {
+                            match usize::try_from(max_resp) {
+                                Err(_) => {
+                                    warn!(
+                                        router = %router_name,
+                                        middleware = %mw_ref,
+                                        value = max_resp,
+                                        "invalid/overflowing buffering.maxResponseBodyBytes; failing closed with 500"
+                                    );
+                                    injected_mw_failed = true;
+                                }
+                                Ok(0) => {}
+                                Ok(raw_lim) => {
+                                    // Cap response buffering limit at server.max_body_bytes to prevent OOM.
+                                    let lim = raw_lim.min(opts.server.max_body_bytes);
+                                    max_response_body_bytes = Some(
+                                        max_response_body_bytes.map_or(lim, |prev| prev.min(lim)),
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    if mw.in_flight_req.is_some() {
+                        match reg.resolve_in_flight(mw_ref, *mw_owner) {
+                            Some(Ok(compiled)) => {
+                                if !in_flight_reqs
+                                    .iter()
+                                    .any(|existing| Arc::ptr_eq(existing, &compiled))
+                                {
+                                    in_flight_reqs.push(compiled);
+                                }
+                            }
+                            Some(Err(e)) => {
+                                warn!(
+                                    router = %router_name,
+                                    provider = scope.tag(),
+                                    middleware = %mw_ref,
+                                    error = %e,
+                                    "invalid inFlightReq middleware; failing closed with 500"
+                                );
+                                injected_mw_failed = true;
+                            }
+                            None => {
+                                warn!(
+                                    router = %router_name,
+                                    middleware = %mw_ref,
+                                    "inFlightReq middleware could not be resolved; failing closed with 500"
+                                );
+                                injected_mw_failed = true;
+                            }
+                        }
+                    }
+
+                    if let Some(err_mw) = &mw.errors {
+                        match reg.resolve_service(&err_mw.service, mw_scope) {
+                            Some((err_svc, err_svc_scope)) => {
+                                let (err_backends, _, err_status) = build_backend_for_service(
+                                    err_svc,
+                                    err_svc_scope,
+                                    &reg,
+                                    opts,
+                                    None,
+                                    false,
+                                );
+                                if let (None, Some(err_backend)) =
+                                    (err_status, err_backends.first())
+                                {
+                                    match CompiledErrors::compile(err_mw, err_backend, &opts.server)
+                                    {
+                                        Ok(compiled) => errors_mws.push(Arc::new(compiled)),
+                                        Err(e) => {
+                                            warn!(
+                                                router = %router_name,
+                                                middleware = %mw_ref,
+                                                error = %e,
+                                                "invalid errors middleware; failing closed with 500"
+                                            );
+                                            injected_mw_failed = true;
+                                        }
+                                    }
+                                } else {
+                                    warn!(
+                                        router = %router_name,
+                                        middleware = %mw_ref,
+                                        service = %err_mw.service,
+                                        "errors middleware references service with no valid servers; failing closed with 500"
+                                    );
+                                    injected_mw_failed = true;
+                                }
+                            }
+                            None => {
+                                warn!(
+                                    router = %router_name,
+                                    middleware = %mw_ref,
+                                    service = %err_mw.service,
+                                    "errors middleware references unknown service; failing closed with 500"
+                                );
+                                injected_mw_failed = true;
+                            }
+                        }
+                    }
+
+                    if let Some(ct) = &mw.content_type {
+                        content_type_auto_detect = Some(ct.auto_detect.unwrap_or(false));
                     }
                 }
 
@@ -1252,9 +1729,10 @@ pub fn translate_pangolin_configs_with_cache(
                 let is_noop_service =
                     router.service.eq_ignore_ascii_case("noop@internal") || clean_service == "noop";
 
-                let (backends, sticky_cookie, static_status) =
+                let (mut backends, sticky_cookie, static_status) =
                     if badger_failed || crowdsec_failed || injected_mw_failed {
                         redirect_cfg = None;
+                        cors = None;
                         (Vec::new(), None, Some(500))
                     } else if redirect_cfg.is_some() || is_noop_service {
                         (Vec::new(), None, None)
@@ -1279,6 +1757,16 @@ pub fn translate_pangolin_configs_with_cache(
                             }
                         }
                     };
+
+                for b in &mut backends {
+                    if let Some(ref cb) = circuit_breaker {
+                        b.circuit_breaker = Some(cb.clone());
+                    }
+                    if let Some((retries, backoff)) = retry_cfg {
+                        b.retries = retries;
+                        b.retry_backoff = backoff;
+                    }
+                }
 
                 let priority = router.priority.unwrap_or_else(|| rule.default_priority());
                 let safe_router = sanitize_synthetic_path_segment(router_name);
@@ -1323,6 +1811,9 @@ pub fn translate_pangolin_configs_with_cache(
                     path_type: PathType::Exact,
                     listener_protocol: effective_proto,
                     method: "ANY".to_string(),
+                    max_body_bytes: max_request_body_bytes,
+                    compression,
+                    cors,
                     output_encoding: OutputEncoding::NoOp,
                     rate_limit,
                     input_headers: Some(vec!["*".to_string()]),
@@ -1341,12 +1832,22 @@ pub fn translate_pangolin_configs_with_cache(
                     router_name: qualified_name.clone(),
                     crowdsecs,
                     badgers,
+                    ip_allow_lists,
+                    basic_auths,
+                    digest_auths,
+                    forward_auths,
+                    in_flight_reqs,
+                    errors: errors_mws,
                     pass_tls_client_cert,
                     require_client_cert,
                     redirect_regexes,
                     path_ops,
                     sticky_cookie,
                     noop_service: is_noop_service,
+                    max_response_body_bytes,
+                    content_type_auto_detect,
+                    rate_limit_ip_strategy,
+                    rate_limit_use_host,
                 };
 
                 endpoints.push(ep);
@@ -1594,6 +2095,184 @@ fn is_valid_cookie_name(name: &str) -> bool {
                     | b'_' | b'`' | b'|' | b'~' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
             )
         })
+}
+
+fn precompile_in_flights(
+    http: &TraefikHttpConfig,
+) -> HashMap<String, Result<Arc<CompiledInFlightReq>, String>> {
+    let mut map = HashMap::new();
+    for (name, mw) in &http.middlewares {
+        if let Some(ifr) = &mw.in_flight_req {
+            match CompiledInFlightReq::compile(ifr) {
+                Ok(compiled) => {
+                    map.insert(name.clone(), Ok(Arc::new(compiled)));
+                }
+                Err(e) => {
+                    warn!(middleware = %name, error = %e, "failed to compile inFlightReq middleware; referencing routes will fail closed");
+                    map.insert(name.clone(), Err(e));
+                }
+            }
+        }
+    }
+    map
+}
+
+fn build_cors_from_traefik_headers(
+    hdrs: &crate::pangolin::traefik_types::TraefikHeadersMiddleware,
+) -> Result<CorsConfig, String> {
+    let allow_credentials = hdrs.access_control_allow_credentials.unwrap_or(false);
+    let allow_origins: Vec<String> = hdrs
+        .access_control_allow_origin_list
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if allow_credentials && allow_origins.iter().any(|o| o == "*") {
+        return Err(
+            "cannot combine accessControlAllowOriginList '*' with accessControlAllowCredentials: true"
+                .to_string(),
+        );
+    }
+    let mut allow_origin_regexes =
+        Vec::with_capacity(hdrs.access_control_allow_origin_list_regex.len());
+    for pat in &hdrs.access_control_allow_origin_list_regex {
+        let trimmed = pat.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        SimpleRegex::new(trimmed)
+            .map_err(|e| format!("invalid accessControlAllowOriginListRegex '{trimmed}': {e}"))?;
+        allow_origin_regexes.push(trimmed.to_string());
+    }
+    let allow_methods: Vec<String> = hdrs
+        .access_control_allow_methods
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !allow_methods.is_empty() && http::HeaderValue::from_str(&allow_methods.join(", ")).is_err()
+    {
+        return Err("invalid accessControlAllowMethods header value".to_string());
+    }
+    let allow_headers: Vec<String> = hdrs
+        .access_control_allow_headers
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !allow_headers.is_empty() && http::HeaderValue::from_str(&allow_headers.join(", ")).is_err()
+    {
+        return Err("invalid accessControlAllowHeaders header value".to_string());
+    }
+    let expose_headers: Vec<String> = hdrs
+        .access_control_expose_headers
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !expose_headers.is_empty()
+        && http::HeaderValue::from_str(&expose_headers.join(", ")).is_err()
+    {
+        return Err("invalid accessControlExposeHeaders header value".to_string());
+    }
+    let max_age = match hdrs.access_control_max_age {
+        Some(n) if n < 0 => return Err("accessControlMaxAge must be >= 0".to_string()),
+        Some(n) => std::time::Duration::from_secs(n as u64),
+        None => std::time::Duration::from_secs(0),
+    };
+    Ok(CorsConfig {
+        disabled: false,
+        allow_origins,
+        allow_origin_regexes,
+        allow_methods,
+        allow_headers,
+        expose_headers,
+        allow_credentials,
+        max_age,
+        add_vary_header: hdrs.add_vary_header.unwrap_or(false),
+    })
+}
+
+/// Map a Traefik `circuitBreaker` middleware expression + durations to Axle's `CircuitBreakerConfig`.
+fn parse_circuit_breaker_config(
+    cb: &TraefikCircuitBreaker,
+) -> Result<CircuitBreakerConfig, String> {
+    let expr = cb.expression.trim();
+    if expr.is_empty() {
+        return Err("circuitBreaker.expression must not be empty".to_string());
+    }
+    let has_network_ratio = expr.contains("NetworkErrorRatio(");
+    let has_code_ratio = expr.contains("ResponseCodeRatio(");
+    let has_latency = expr.contains("LatencyAtQuantileMS(");
+    if !has_network_ratio && !has_code_ratio && !has_latency {
+        return Err(format!(
+            "unrecognized circuitBreaker.expression '{expr}' (expected NetworkErrorRatio, ResponseCodeRatio, or LatencyAtQuantileMS)"
+        ));
+    }
+
+    if let Some(cp) = cb.check_period.as_deref() {
+        parse_traefik_duration(cp, false)?;
+    }
+
+    let parsed_recovery = match cb.recovery_duration.as_deref() {
+        Some(rec) => Some(parse_traefik_duration(rec, false)?),
+        None => None,
+    };
+    let timeout = if let Some(fb) = cb.fallback_duration.as_deref() {
+        parse_traefik_duration(fb, false)?
+    } else if let Some(rec) = parsed_recovery {
+        rec
+    } else {
+        std::time::Duration::from_secs(10)
+    };
+
+    if let Some(code) = cb.response_code {
+        if !(100..=599).contains(&code) {
+            return Err(format!("invalid circuitBreaker.responseCode '{code}'"));
+        }
+    }
+
+    // Extract the lowest ratio threshold from NetworkErrorRatio / ResponseCodeRatio clauses
+    // (e.g. `> 0.30` -> 3 consecutive errors, `> 0.25` -> 3, `> 0.10` -> 1, `> 0.50` -> 5).
+    let mut min_ratio: Option<f64> = None;
+    for marker in ["NetworkErrorRatio(", "ResponseCodeRatio("] {
+        let mut search = expr;
+        while let Some(idx) = search.find(marker) {
+            let after_marker = &search[idx + marker.len()..];
+            if let Some(close_paren) = after_marker.find(')') {
+                let after_paren = after_marker[close_paren + 1..].trim_start();
+                let after_op = after_paren
+                    .strip_prefix(">=")
+                    .or_else(|| after_paren.strip_prefix('>'))
+                    .map(str::trim_start);
+                if let Some(num_start) = after_op {
+                    let num_end = num_start
+                        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+                        .unwrap_or(num_start.len());
+                    if let Ok(r) = num_start[..num_end].parse::<f64>() {
+                        if r.is_finite() && (0.0..=1.0).contains(&r) {
+                            min_ratio = Some(min_ratio.map_or(r, |prev| prev.min(r)));
+                        }
+                    }
+                }
+                search = &after_marker[close_paren + 1..];
+            } else {
+                break;
+            }
+        }
+    }
+
+    let max_errors = match min_ratio {
+        Some(r) if r <= 0.0 => 1,
+        Some(r) => ((r * 10.0).ceil() as u32).clamp(1, 20),
+        None => 5,
+    };
+
+    Ok(CircuitBreakerConfig {
+        max_errors,
+        timeout,
+        response_code: cb.response_code,
+    })
 }
 
 fn precompile_badgers(
@@ -2282,6 +2961,153 @@ http:
         assert_eq!(
             ep.apply_path_ops("/v10/other").as_deref(),
             Some("/internal/v10/other")
+        );
+
+        // stripPrefixRegex and replacePath in ordered path_ops
+        let ep2 = CompiledPangolinEndpoint {
+            path_ops: vec![
+                CompiledPathOp::StripPrefixRegex(vec![SimpleRegex::new(
+                    r"^(?:/api/v[0-9]+/[a-z]+)",
+                )
+                .unwrap()]),
+                CompiledPathOp::AddPrefix("/svc".into()),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            ep2.apply_path_ops("/api/v2/tenant/items").as_deref(),
+            Some("/svc/items")
+        );
+
+        let ep3 = CompiledPangolinEndpoint {
+            path_ops: vec![CompiledPathOp::ReplacePath("/fixed/target".into())],
+            ..Default::default()
+        };
+        assert_eq!(
+            ep3.apply_path_ops("/anything/here").as_deref(),
+            Some("/fixed/target")
+        );
+    }
+
+    #[test]
+    fn parses_circuit_breaker_expressions_and_rejects_remote_users_file() {
+        let cb1 = parse_circuit_breaker_config(&TraefikCircuitBreaker {
+            expression: "NetworkErrorRatio() > 0.30".into(),
+            check_period: Some("100ms".into()),
+            fallback_duration: Some("15s".into()),
+            recovery_duration: Some("10s".into()),
+            response_code: Some(429),
+        })
+        .unwrap();
+        assert_eq!(cb1.max_errors, 3);
+        assert_eq!(cb1.timeout, std::time::Duration::from_secs(15));
+        assert_eq!(cb1.response_code, Some(429));
+
+        let cb2 = parse_circuit_breaker_config(&TraefikCircuitBreaker {
+            expression: "ResponseCodeRatio(500, 600, 0, 600) > 0.25".into(),
+            fallback_duration: Some("5s".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(cb2.max_errors, 3);
+        assert_eq!(cb2.timeout, std::time::Duration::from_secs(5));
+
+        assert!(parse_circuit_breaker_config(&TraefikCircuitBreaker {
+            expression: "UnknownMetric() > 0.5".into(),
+            ..Default::default()
+        })
+        .is_err());
+
+        // Malformed recoveryDuration must fail closed even when fallbackDuration is also set
+        assert!(parse_circuit_breaker_config(&TraefikCircuitBreaker {
+            expression: "NetworkErrorRatio() > 0.3".into(),
+            fallback_duration: Some("10s".into()),
+            recovery_duration: Some("not-a-duration".into()),
+            ..Default::default()
+        })
+        .is_err());
+
+        // Remote @http basicAuth.usersFile MUST fail closed (static_status == Some(500))
+        let http_json = r#"{
+            "http": {
+                "middlewares": {
+                    "remote-ba": {
+                        "basicAuth": { "usersFile": "/etc/passwd" }
+                    },
+                    "remote-da": {
+                        "digestAuth": { "usersFile": "/etc/passwd" }
+                    }
+                },
+                "routers": {
+                    "r-ba": { "rule": "Host(`ba.example.com`)", "service": "s1", "middlewares": ["remote-ba"] },
+                    "r-da": { "rule": "Host(`da.example.com`)", "service": "s1", "middlewares": ["remote-da"] }
+                },
+                "services": {
+                    "s1": { "loadBalancer": { "servers": [{ "url": "http://127.0.0.1:9001" }] } }
+                }
+            }
+        }"#;
+        let http_cfg: TraefikDynamicConfig = serde_json::from_str(http_json).unwrap();
+        let opts = TranslatorOptions {
+            server: ServerConfig::default(),
+            http_entrypoint: "web".into(),
+            https_entrypoint: "websecure".into(),
+            web_middlewares: Vec::new(),
+            websecure_middlewares: Vec::new(),
+            api_base_url: "http://127.0.0.1:3001/api/v1".into(),
+            insecure_skip_verify: true,
+            trust_ips: vec![],
+            disable_default_cf_ips: false,
+            allow_raw_resources: false,
+        };
+        let out = translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &opts);
+        assert_eq!(out.gateway_config.endpoints.len(), 2);
+        for ep in &out.gateway_config.endpoints {
+            assert_eq!(
+                ep.static_status,
+                Some(500),
+                "remote @http usersFile must fail closed with 500"
+            );
+        }
+
+        // Remote @http buffering MUST NOT raise maxRequestBodyBytes or maxResponseBodyBytes
+        // above server.max_body_bytes.
+        let http_buf_json = r#"{
+            "http": {
+                "middlewares": {
+                    "huge-buf": {
+                        "buffering": {
+                            "maxRequestBodyBytes": 999999999,
+                            "maxResponseBodyBytes": 999999999
+                        }
+                    }
+                },
+                "routers": {
+                    "r-buf": { "rule": "Host(`buf.example.com`)", "service": "s1", "middlewares": ["huge-buf"] }
+                },
+                "services": {
+                    "s1": { "loadBalancer": { "servers": [{ "url": "http://127.0.0.1:9001" }] } }
+                }
+            }
+        }"#;
+        let http_buf_cfg: TraefikDynamicConfig = serde_json::from_str(http_buf_json).unwrap();
+        let mut bounded_opts = opts.clone();
+        bounded_opts.server.max_body_bytes = 4096;
+        let out_buf = translate_pangolin_configs(
+            &TraefikDynamicConfig::default(),
+            &http_buf_cfg,
+            &bounded_opts,
+        );
+        assert_eq!(
+            out_buf.gateway_config.endpoints[0].max_body_bytes,
+            Some(4096)
+        );
+        assert_eq!(
+            out_buf.pangolin_extras[0]
+                .as_ref()
+                .unwrap()
+                .max_response_body_bytes,
+            Some(4096)
         );
     }
 }

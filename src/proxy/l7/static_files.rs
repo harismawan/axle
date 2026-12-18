@@ -1576,6 +1576,9 @@ fn negotiate_default_precompressed_ordered(req_headers: &HeaderMap) -> SmallVec<
         min_bytes: 0,
         gzip: true,
         brotli: true,
+        excluded_content_types: Vec::new(),
+        included_content_types: Vec::new(),
+        default_encoding: None,
     };
     default_comp.negotiate_ordered(req_headers)
 }

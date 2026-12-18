@@ -967,7 +967,27 @@ async fn execute_fast_http1_inner(
         });
     }
 
-    // Case 2: Known Content-Length fitting inline fast path (<= 256 KiB) or buffering for cache
+    #[cfg(feature = "pangolin")]
+    let compress_eligible = header_ctx.endpoint.pangolin.is_some()
+        && header_ctx
+            .endpoint
+            .compression
+            .as_ref()
+            .is_some_and(|c| c.enabled && c.could_compress_headers(&head.headers));
+    #[cfg(not(feature = "pangolin"))]
+    let compress_eligible = false;
+    #[cfg(feature = "pangolin")]
+    let auto_detect_eligible = header_ctx
+        .endpoint
+        .pangolin
+        .as_ref()
+        .is_some_and(|p| p.content_type_auto_detect == Some(true))
+        && !head.headers.contains_key(http::header::CONTENT_TYPE);
+    #[cfg(not(feature = "pangolin"))]
+    let auto_detect_eligible = false;
+    let inspect_buffer_eligible = compress_eligible || auto_detect_eligible;
+
+    // Case 2: Known Content-Length fitting inline fast path (<= 256 KiB) or buffering for cache/compression/autoDetect
     if let Some(cl) = head.content_length {
         if buffer_for_cache && cl > max_body_bytes {
             return Err((
@@ -976,7 +996,10 @@ async fn execute_fast_http1_inner(
                 false,
             ));
         }
-        if buffer_for_cache || cl <= INLINE_BODY_MAX_BYTES {
+        if buffer_for_cache
+            || cl <= INLINE_BODY_MAX_BYTES
+            || (inspect_buffer_eligible && cl <= max_body_bytes)
+        {
             if conn.read_buf.len() < cl {
                 // Cap initial pre-allocation to 64 KiB so slow/malicious upstreams advertising huge
                 // Content-Length cannot force immediate multi-MiB heap allocation per request.
@@ -1035,7 +1058,7 @@ async fn execute_fast_http1_inner(
 
     // Case 3: Chunked response
     if head.is_chunked {
-        if buffer_for_cache {
+        if buffer_for_cache || inspect_buffer_eligible {
             let body = read_chunked_buffered(&mut conn, max_body_bytes).await?;
             if !head.conn_close && conn.read_buf.is_empty() {
                 pool.push(authority, conn);
