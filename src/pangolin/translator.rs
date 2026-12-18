@@ -4,7 +4,7 @@
 //! `badger@file` with `disableForwardAuth: true` vs `badger@http` with forward auth enabled),
 //! routers, services, transports, and TLS options NEVER collide.
 
-use crate::acme::manager::DesiredCertOrder;
+use crate::acme::manager::{DesiredCertOrder, FileTlsCertRef};
 use crate::config::compiled::{
     CompiledPangolinEndpoint, CompiledPathOp, CompiledStickyCookie, CookieSameSite,
 };
@@ -93,7 +93,9 @@ pub struct TranslatedPangolin {
     pub route_specs: Vec<(String, TraefikRule, i64, Option<ListenerProtocol>)>,
     pub cert_orders: BTreeSet<DesiredCertOrder>,
     pub mtls_hosts: Vec<(String, Vec<String>, bool)>,
+    pub host_tls_entries: Vec<crate::tls::PerHostTlsEntry>,
     pub default_tls_options: crate::tls::TlsServerOptions,
+    pub file_tls_certs: Vec<FileTlsCertRef>,
     pub l4_state: L4DesiredState,
     /// TCP TLS passthrough routes bound to the HTTPS entrypoint (e.g. `websecure` on `:443`),
     /// sorted by priority descending.
@@ -767,6 +769,10 @@ pub fn translate_pangolin_configs_with_cache(
     let mut route_specs = Vec::new();
     let mut cert_orders = BTreeSet::new();
     let mut mtls_host_map: BTreeMap<String, (Vec<String>, bool)> = BTreeMap::new();
+    let mut host_tls_map: BTreeMap<String, crate::tls::TlsServerOptions> = BTreeMap::new();
+    let default_tls_options = extract_default_tls_options(file_cfg, http_cfg);
+    let file_tls_certs =
+        extract_file_tls_certs_and_store_orders(file_cfg, http_cfg, &mut cert_orders);
 
     for (scope, cfg) in [
         (ProviderScope::File, file_cfg),
@@ -808,13 +814,15 @@ pub fn translate_pangolin_configs_with_cache(
             let mut require_client_cert = false;
             if let Some(tls) = &router.tls {
                 collect_cert_orders(tls, &rule, &mut cert_orders);
-                if let Some(req) = collect_mtls_hosts(
+                if let Some(req) = collect_host_tls_options(
                     tls.options.as_deref(),
                     scope,
                     tls,
                     &rule,
                     &reg,
+                    &default_tls_options,
                     &mut mtls_host_map,
+                    &mut host_tls_map,
                 ) {
                     require_client_cert = req;
                 }
@@ -1948,6 +1956,10 @@ pub fn translate_pangolin_configs_with_cache(
         .into_iter()
         .map(|(h, (cas, req))| (h, cas, req))
         .collect();
+    let host_tls_entries: Vec<crate::tls::PerHostTlsEntry> = host_tls_map
+        .into_iter()
+        .map(|(host, options)| crate::tls::PerHostTlsEntry { host, options })
+        .collect();
 
     let gateway_config = GatewayConfig {
         version: 1,
@@ -1973,7 +1985,6 @@ pub fn translate_pangolin_configs_with_cache(
     };
 
     let compiled_crowdsecs = reg.export_crowdsec_cache();
-    let default_tls_options = extract_default_tls_options(file_cfg, http_cfg);
 
     TranslatedPangolin {
         gateway_config,
@@ -1981,7 +1992,9 @@ pub fn translate_pangolin_configs_with_cache(
         route_specs,
         cert_orders,
         mtls_hosts,
+        host_tls_entries,
         default_tls_options,
+        file_tls_certs,
         l4_state,
         https_tcp_passthrough,
         compiled_crowdsecs,
@@ -2031,13 +2044,137 @@ fn validate_ca_entries_for_scope(
     Ok(ca_files.to_vec())
 }
 
+/// Extract `@file`-only `tls.certificates` and `tls.stores.default.defaultCertificate`,
+/// warn & reject any remote `@http` local certificate/key paths, and feed `defaultGeneratedCert`
+/// domains into `cert_orders`.
+fn extract_file_tls_certs_and_store_orders(
+    file_cfg: &TraefikDynamicConfig,
+    http_cfg: &TraefikDynamicConfig,
+    cert_orders: &mut BTreeSet<DesiredCertOrder>,
+) -> Vec<FileTlsCertRef> {
+    let mut out = Vec::new();
+
+    // Strict @file vs @http isolation: NEVER load local certFile/keyFile paths from remote @http!
+    if let Some(http_tls) = &http_cfg.tls {
+        if !http_tls.certificates.is_empty() {
+            warn!(
+                count = http_tls.certificates.len(),
+                "ignoring tls.certificates from remote @http provider (local certFile/keyFile paths are only allowed in @file)"
+            );
+        }
+        for (store_name, store) in &http_tls.stores {
+            if let Some(def_cert) = &store.default_certificate {
+                if !def_cert.cert_file.trim().is_empty() || !def_cert.key_file.trim().is_empty() {
+                    warn!(
+                        store = %store_name,
+                        "ignoring tls.stores.{store_name}.defaultCertificate from remote @http provider (local paths are only allowed in @file)"
+                    );
+                }
+            }
+            if let Some(gen) = &store.default_generated_cert {
+                collect_default_generated_cert_order(gen, cert_orders);
+            }
+        }
+    }
+
+    if let Some(file_tls) = &file_cfg.tls {
+        // 1. Default store defaultCertificate (highest default fallback priority)
+        for (store_name, store) in &file_tls.stores {
+            if store_name.eq_ignore_ascii_case("default") {
+                if let Some(def_cert) = &store.default_certificate {
+                    let cf = def_cert.cert_file.trim();
+                    let kf = def_cert.key_file.trim();
+                    if !cf.is_empty() && !kf.is_empty() {
+                        out.push(FileTlsCertRef {
+                            cert_file: cf.to_string(),
+                            key_file: kf.to_string(),
+                            is_default: true,
+                        });
+                    } else if !cf.is_empty() || !kf.is_empty() {
+                        warn!(
+                            store = %store_name,
+                            "ignoring incomplete tls.stores.{store_name}.defaultCertificate (both certFile and keyFile required)"
+                        );
+                    }
+                }
+            }
+            if let Some(gen) = &store.default_generated_cert {
+                collect_default_generated_cert_order(gen, cert_orders);
+            }
+        }
+
+        // 2. Static tls.certificates entries targeting default store (or unspecified stores)
+        for cert in &file_tls.certificates {
+            let targets_default = cert.stores.is_empty()
+                || cert
+                    .stores
+                    .iter()
+                    .any(|s| s.trim().eq_ignore_ascii_case("default"));
+            if !targets_default {
+                continue;
+            }
+            let cf = cert.cert_file.trim();
+            let kf = cert.key_file.trim();
+            if cf.is_empty() || kf.is_empty() {
+                warn!("ignoring incomplete @file tls.certificates entry (both certFile and keyFile required)");
+                continue;
+            }
+            out.push(FileTlsCertRef {
+                cert_file: cf.to_string(),
+                key_file: kf.to_string(),
+                is_default: false,
+            });
+        }
+    }
+
+    out
+}
+
+fn collect_default_generated_cert_order(
+    gen: &crate::pangolin::traefik_types::TraefikDefaultGeneratedCert,
+    out: &mut BTreeSet<DesiredCertOrder>,
+) {
+    let Some(domain) = &gen.domain else {
+        return;
+    };
+    let main = domain
+        .main
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if main.is_empty() {
+        return;
+    }
+    let sans: Vec<String> = domain
+        .sans
+        .iter()
+        .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != &main)
+        .collect();
+    let resolver = gen
+        .resolver
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    out.insert(DesiredCertOrder {
+        main,
+        sans,
+        resolver,
+    });
+}
+
 fn extract_default_tls_options(
     file_cfg: &TraefikDynamicConfig,
     http_cfg: &TraefikDynamicConfig,
 ) -> crate::tls::TlsServerOptions {
     let mut out = crate::tls::TlsServerOptions::default();
     let mut file_set_min_version = false;
+    let mut file_set_max_version = false;
+    let mut file_set_ciphers = false;
     let mut file_set_curves = false;
+    let mut file_set_sni_strict = false;
+    let mut file_set_alpn = false;
     let mut file_set_client_auth = false;
     for (cfg, scope) in [
         (file_cfg, ProviderScope::File),
@@ -2063,15 +2200,66 @@ fn extract_default_tls_options(
                         }
                     }
                     Err(e) => {
-                        warn!(error = %e, "ignoring invalid tls.options.default.minVersion")
+                        warn!(
+                            error = %e,
+                            provider = scope.tag(),
+                            "invalid tls.options.default.minVersion; failing closed"
+                        );
+                        out.fail_closed = true;
+                        if scope == ProviderScope::File {
+                            file_set_min_version = true;
+                        }
                     }
                 }
+            }
+        }
+        if let Some(max_v) = opt.max_version.as_deref() {
+            if !(scope == ProviderScope::Http && file_set_max_version) {
+                match crate::tls::parse_tls_max_version_is_12(max_v) {
+                    Ok(is_12) => {
+                        out.max_tls12 = is_12;
+                        if scope == ProviderScope::File {
+                            file_set_max_version = true;
+                        }
+                    }
+                    Err(e) => {
+                        warn!(
+                            error = %e,
+                            provider = scope.tag(),
+                            "invalid tls.options.default.maxVersion; failing closed"
+                        );
+                        out.fail_closed = true;
+                        if scope == ProviderScope::File {
+                            file_set_max_version = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !opt.cipher_suites.is_empty() && !(scope == ProviderScope::Http && file_set_ciphers) {
+            out.cipher_suites = opt.cipher_suites.clone();
+            if scope == ProviderScope::File {
+                file_set_ciphers = true;
             }
         }
         if !opt.curve_preferences.is_empty() && !(scope == ProviderScope::Http && file_set_curves) {
             out.curve_preferences = opt.curve_preferences.clone();
             if scope == ProviderScope::File {
                 file_set_curves = true;
+            }
+        }
+        if let Some(strict) = opt.sni_strict {
+            if !(scope == ProviderScope::Http && file_set_sni_strict) {
+                out.sni_strict = strict;
+                if scope == ProviderScope::File {
+                    file_set_sni_strict = true;
+                }
+            }
+        }
+        if !opt.alpn_protocols.is_empty() && !(scope == ProviderScope::Http && file_set_alpn) {
+            out.alpn_protocols = opt.alpn_protocols.clone();
+            if scope == ProviderScope::File {
+                file_set_alpn = true;
             }
         }
         if let Some(ca) = &opt.client_auth {
@@ -2135,6 +2323,22 @@ fn extract_default_tls_options(
                 }
             }
         }
+    }
+    if out.min_tls13 && out.max_tls12 {
+        warn!("tls.options.default has minVersion=1.3 > maxVersion=1.2; failing closed");
+        out.fail_closed = true;
+    }
+    if !out.cipher_suites.is_empty()
+        && !out
+            .cipher_suites
+            .iter()
+            .any(|s| crate::tls::resolve_cipher_suite(s).is_some())
+    {
+        warn!(
+            cipher_suites = ?out.cipher_suites,
+            "tls.options.default cipherSuites contains no supported suites; failing closed"
+        );
+        out.fail_closed = true;
     }
     out
 }
@@ -2453,9 +2657,15 @@ fn resolve_listener_protocol(
 
 fn collect_cert_orders_from_domains(
     tls_domains: &[TraefikTlsDomain],
+    cert_resolver: Option<&str>,
     rule_domains: &[String],
     out: &mut BTreeSet<DesiredCertOrder>,
 ) {
+    let resolver = cert_resolver
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
     if !tls_domains.is_empty() {
         for d in tls_domains {
             let main = d.main.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -2468,7 +2678,11 @@ fn collect_cert_orders_from_domains(
                 .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
                 .filter(|s| !s.is_empty() && s != &main)
                 .collect();
-            out.insert(DesiredCertOrder { main, sans });
+            out.insert(DesiredCertOrder {
+                main,
+                sans,
+                resolver: resolver.clone(),
+            });
         }
         return;
     }
@@ -2478,6 +2692,7 @@ fn collect_cert_orders_from_domains(
         out.insert(DesiredCertOrder {
             main: first.clone(),
             sans,
+            resolver,
         });
     }
 }
@@ -2488,7 +2703,7 @@ fn collect_cert_orders(
     out: &mut BTreeSet<DesiredCertOrder>,
 ) {
     let domains = rule.extract_domains();
-    collect_cert_orders_from_domains(&tls.domains, &domains, out);
+    collect_cert_orders_from_domains(&tls.domains, tls.cert_resolver.as_deref(), &domains, out);
 }
 
 fn merge_mtls_host_entry(
@@ -2519,13 +2734,149 @@ fn merge_mtls_host_entry(
     }
 }
 
-fn collect_mtls_hosts(
+fn merge_host_tls_entry(
+    out: &mut BTreeMap<String, crate::tls::TlsServerOptions>,
+    domain: String,
+    opts: crate::tls::TlsServerOptions,
+) {
+    match out.get_mut(&domain) {
+        None => {
+            out.insert(domain, opts);
+        }
+        Some(existing) => {
+            if *existing == opts {
+                return;
+            }
+            warn!(
+                host = %domain,
+                "conflicting per-host tls.options across routers on shared host; failing closed"
+            );
+            existing.fail_closed = true;
+            existing.default_client_auth = Some((Vec::new(), true));
+        }
+    }
+}
+
+fn translate_named_tls_option(
+    opt: &TraefikTlsOption,
+    opt_scope: ProviderScope,
+    opt_label: &str,
+) -> (crate::tls::TlsServerOptions, Option<bool>) {
+    let mut compiled = crate::tls::TlsServerOptions::default();
+
+    if let Some(min_v) = opt.min_version.as_deref() {
+        match crate::tls::parse_tls_min_version_is_13(min_v) {
+            Ok(is_13) => compiled.min_tls13 = is_13,
+            Err(e) => {
+                warn!(option = %opt_label, error = %e, "invalid tls.options minVersion; failing closed");
+                compiled.fail_closed = true;
+            }
+        }
+    }
+    if let Some(max_v) = opt.max_version.as_deref() {
+        match crate::tls::parse_tls_max_version_is_12(max_v) {
+            Ok(is_12) => compiled.max_tls12 = is_12,
+            Err(e) => {
+                warn!(option = %opt_label, error = %e, "invalid tls.options maxVersion; failing closed");
+                compiled.fail_closed = true;
+            }
+        }
+    }
+    if compiled.min_tls13 && compiled.max_tls12 {
+        warn!(option = %opt_label, "tls.options minVersion > maxVersion; failing closed");
+        compiled.fail_closed = true;
+    }
+    if !opt.cipher_suites.is_empty() {
+        if !opt
+            .cipher_suites
+            .iter()
+            .any(|s| crate::tls::resolve_cipher_suite(s).is_some())
+        {
+            warn!(
+                option = %opt_label,
+                cipher_suites = ?opt.cipher_suites,
+                "tls.options cipherSuites has no supported suites; failing closed"
+            );
+            compiled.fail_closed = true;
+        }
+        compiled.cipher_suites = opt.cipher_suites.clone();
+    }
+    if !opt.curve_preferences.is_empty() {
+        compiled.curve_preferences = opt.curve_preferences.clone();
+    }
+    if let Some(strict) = opt.sni_strict {
+        compiled.sni_strict = strict;
+    }
+    if !opt.alpn_protocols.is_empty() {
+        compiled.alpn_protocols = opt.alpn_protocols.clone();
+    }
+
+    let mut mtls_req = None;
+    if let Some(ca) = &opt.client_auth {
+        let auth_type = ca.client_auth_type.trim();
+        if !auth_type.is_empty() && !auth_type.eq_ignore_ascii_case("NoClientCert") {
+            let require = if auth_type.eq_ignore_ascii_case("RequireAndVerifyClientCert")
+                || auth_type.eq_ignore_ascii_case("RequireAnyClientCert")
+            {
+                true
+            } else if auth_type.eq_ignore_ascii_case("VerifyClientCertIfGiven")
+                || auth_type.eq_ignore_ascii_case("RequestClientCert")
+            {
+                false
+            } else {
+                warn!(
+                    option = %opt_label,
+                    client_auth_type = %auth_type,
+                    "unrecognized mTLS clientAuthType; failing closed"
+                );
+                compiled.default_client_auth = Some((Vec::new(), true));
+                compiled.fail_closed = true;
+                return (compiled, Some(true));
+            };
+
+            match validate_ca_entries_for_scope(&ca.ca_files, opt_scope) {
+                Ok(validated_cas) if !validated_cas.is_empty() => {
+                    compiled.default_client_auth = Some((validated_cas, require));
+                    mtls_req = Some(require);
+                }
+                Ok(_) if require => {
+                    warn!(
+                        option = %opt_label,
+                        "mTLS tls.options requires client cert but caFiles is empty; failing closed"
+                    );
+                    compiled.default_client_auth = Some((Vec::new(), true));
+                    compiled.fail_closed = true;
+                    mtls_req = Some(true);
+                }
+                Ok(_) => {}
+                Err(reason) => {
+                    warn!(
+                        option = %opt_label,
+                        provider = opt_scope.tag(),
+                        reason,
+                        "rejecting invalid mTLS caFiles; failing closed"
+                    );
+                    compiled.default_client_auth = Some((Vec::new(), true));
+                    compiled.fail_closed = true;
+                    mtls_req = Some(true);
+                }
+            }
+        }
+    }
+
+    (compiled, mtls_req)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_host_tls_options(
     explicit_opt: Option<&str>,
     owner: ProviderScope,
     tls: &crate::pangolin::traefik_types::TraefikRouterTls,
     rule: &TraefikRule,
     reg: &ScopedRegistry<'_>,
-    out: &mut BTreeMap<String, (Vec<String>, bool)>,
+    default_tls_options: &crate::tls::TlsServerOptions,
+    mtls_out: &mut BTreeMap<String, (Vec<String>, bool)>,
+    host_tls_out: &mut BTreeMap<String, crate::tls::TlsServerOptions>,
 ) -> Option<bool> {
     let rule_domains = rule.extract_domains();
     collect_mtls_hosts_for_domains(explicit_opt, owner, &tls.domains, rule_domains, reg, out)
@@ -2553,93 +2904,61 @@ fn collect_mtls_hosts_for_domains(
     }
 
     let trimmed_opt = explicit_opt.map(str::trim).filter(|s| !s.is_empty());
-    let (opt, opt_scope, opt_label): (&TraefikTlsOption, ProviderScope, &str) = match trimmed_opt {
-        None => {
-            // Implicit default: only enforce if `@file` or `@http` defines default.clientAuth.
-            let (o, sc) = reg.resolve_default_tls_option_with_client_auth(owner)?;
-            (o, sc, "default")
-        }
-        Some(raw) if raw.eq_ignore_ascii_case("default") => {
-            // Bare `"default"` is common Traefik boilerplate; apply merged default.clientAuth if
-            // defined, otherwise treat as no per-host mTLS.
-            let (o, sc) = reg.resolve_default_tls_option_with_client_auth(owner)?;
-            (o, sc, raw)
-        }
-        Some(raw) => match reg.resolve_tls_option(raw, owner) {
-            Some((o, sc)) => (o, sc, raw),
-            None => {
-                warn!(
-                    option = %raw,
-                    provider = owner.tag(),
-                    "router references unknown tls.options; failing closed with RejectAllClientCertVerifier"
-                );
-                for domain in domains {
-                    merge_mtls_host_entry(out, domain, Vec::new(), true);
-                }
-                return Some(true);
-            }
-        },
+    let is_implicit_default = match trimmed_opt {
+        None => true,
+        Some(raw) if raw.eq_ignore_ascii_case("default") => true,
+        Some(_) => false,
     };
 
-    let ca = opt.client_auth.as_ref()?;
-    let auth_type = ca.client_auth_type.trim();
-    if auth_type.eq_ignore_ascii_case("NoClientCert") {
-        return None;
+    if is_implicit_default {
+        // Implicit default: apply default.clientAuth if defined (non-clientAuth fields of
+        // `tls.options.default` are already applied to the default ServerConfig).
+        let (o, sc) = reg.resolve_default_tls_option_with_client_auth(owner)?;
+        let (mut compiled, mtls_req) = translate_named_tls_option(o, sc, "default");
+        // Keep listener-level default protocol/curve/cipher/sni settings alongside default clientAuth.
+        compiled.min_tls13 = default_tls_options.min_tls13;
+        compiled.max_tls12 = default_tls_options.max_tls12;
+        compiled.cipher_suites = default_tls_options.cipher_suites.clone();
+        compiled.curve_preferences = default_tls_options.curve_preferences.clone();
+        compiled.sni_strict = default_tls_options.sni_strict;
+        compiled.alpn_protocols = default_tls_options.alpn_protocols.clone();
+        compiled.fail_closed |= default_tls_options.fail_closed;
+        if let Some((ref cas, req)) = compiled.default_client_auth {
+            for domain in &domains {
+                merge_mtls_host_entry(mtls_out, domain.clone(), cas.clone(), req);
+                merge_host_tls_entry(host_tls_out, domain.clone(), compiled.clone());
+            }
+        }
+        return mtls_req;
     }
-    let require = if auth_type.eq_ignore_ascii_case("RequireAndVerifyClientCert")
-        || auth_type.eq_ignore_ascii_case("RequireAnyClientCert")
-    {
-        true
-    } else if auth_type.eq_ignore_ascii_case("VerifyClientCertIfGiven")
-        || auth_type.eq_ignore_ascii_case("RequestClientCert")
-    {
-        false
-    } else {
+
+    let raw = trimmed_opt.unwrap();
+    let Some((opt, opt_scope)) = reg.resolve_tls_option(raw, owner) else {
         warn!(
-            option = %opt_label,
-            client_auth_type = %auth_type,
-            "unrecognized mTLS clientAuthType; failing closed"
+            option = %raw,
+            provider = owner.tag(),
+            "router references unknown tls.options; failing closed"
         );
+        let fail_opts = crate::tls::TlsServerOptions {
+            default_client_auth: Some((Vec::new(), true)),
+            fail_closed: true,
+            ..Default::default()
+        };
         for domain in domains {
-            merge_mtls_host_entry(out, domain, Vec::new(), true);
+            merge_mtls_host_entry(mtls_out, domain.clone(), Vec::new(), true);
+            merge_host_tls_entry(host_tls_out, domain, fail_opts.clone());
         }
         return Some(true);
     };
 
-    let validated_cas = match validate_ca_entries_for_scope(&ca.ca_files, opt_scope) {
-        Ok(cas) => cas,
-        Err(reason) => {
-            warn!(
-                option = %opt_label,
-                provider = opt_scope.tag(),
-                reason,
-                "rejecting invalid mTLS caFiles; failing closed"
-            );
-            for domain in domains {
-                merge_mtls_host_entry(out, domain, Vec::new(), true);
-            }
-            return Some(true);
-        }
-    };
-
-    if validated_cas.is_empty() {
-        if require {
-            warn!(
-                option = %opt_label,
-                "mTLS tls.options requires client cert but caFiles is empty; failing closed"
-            );
-            for domain in domains {
-                merge_mtls_host_entry(out, domain, Vec::new(), true);
-            }
-            return Some(true);
-        }
-        return None;
-    }
-
+    let (compiled, mtls_req) = translate_named_tls_option(opt, opt_scope, raw);
     for domain in domains {
-        merge_mtls_host_entry(out, domain, validated_cas.clone(), require);
+        if let Some((ref cas, req)) = compiled.default_client_auth {
+            merge_mtls_host_entry(mtls_out, domain.clone(), cas.clone(), req);
+        }
+        merge_host_tls_entry(host_tls_out, domain, compiled.clone());
     }
-    Some(require)
+    mtls_req
 }
 
 #[derive(Default)]
@@ -4222,6 +4541,7 @@ fn translate_l4_state(
                         let rule_domains = rule.extract_domains();
                         collect_cert_orders_from_domains(
                             &tcp_tls.domains,
+                            tcp_tls.cert_resolver.as_deref(),
                             &rule_domains,
                             cert_orders,
                         );

@@ -44,6 +44,8 @@ impl TraefikDynamicConfig {
         if let Some(o_tls) = other.tls {
             let dst = self.tls.get_or_insert_with(Default::default);
             dst.options.extend(o_tls.options);
+            dst.certificates.extend(o_tls.certificates);
+            dst.stores.extend(o_tls.stores);
         }
     }
 }
@@ -941,7 +943,7 @@ pub struct TraefikL4Server {
 }
 
 // ---------------------------------------------------------------------------
-// TLS Options (Per-resource mTLS CA bundles from Pangolin)
+// TLS Options, Certificates, & Stores (mTLS, TLS policy, & static certs)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -949,6 +951,39 @@ pub struct TraefikL4Server {
 pub struct TraefikTlsConfig {
     #[serde(default)]
     pub options: HashMap<String, TraefikTlsOption>,
+    #[serde(default)]
+    pub certificates: Vec<TraefikTlsCertificate>,
+    #[serde(default)]
+    pub stores: HashMap<String, TraefikTlsStore>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikTlsCertificate {
+    #[serde(default)]
+    pub cert_file: String,
+    #[serde(default)]
+    pub key_file: String,
+    #[serde(default)]
+    pub stores: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikTlsStore {
+    #[serde(default)]
+    pub default_certificate: Option<TraefikTlsCertificate>,
+    #[serde(default)]
+    pub default_generated_cert: Option<TraefikDefaultGeneratedCert>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikDefaultGeneratedCert {
+    #[serde(default)]
+    pub resolver: Option<String>,
+    #[serde(default)]
+    pub domain: Option<TraefikTlsDomain>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -959,7 +994,15 @@ pub struct TraefikTlsOption {
     #[serde(default)]
     pub min_version: Option<String>,
     #[serde(default)]
+    pub max_version: Option<String>,
+    #[serde(default)]
+    pub cipher_suites: Vec<String>,
+    #[serde(default)]
     pub curve_preferences: Vec<String>,
+    #[serde(default)]
+    pub sni_strict: Option<bool>,
+    #[serde(default)]
+    pub alpn_protocols: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

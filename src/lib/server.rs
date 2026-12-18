@@ -1982,13 +1982,22 @@ async fn serve_stream_with_tls_inner<S>(
 {
     if let Some(tls) = acceptor.as_ref() {
         #[cfg(feature = "pangolin")]
-        let per_host_tls = holder.load().per_host_tls.as_ref().and_then(|sw| {
-            sw.load()
+        let (per_host_tls, acme_challenges) = {
+            let st = holder.load();
+            let ph = st.per_host_tls.as_ref().and_then(|sw| {
+                sw.load()
+                    .as_ref()
+                    .as_ref()
+                    .filter(|ph| ph.has_mtls_hosts())
+                    .cloned()
+            });
+            let acme = st
+                .acme_challenges
                 .as_ref()
-                .as_ref()
-                .filter(|ph| ph.has_mtls_hosts())
-                .cloned()
-        });
+                .filter(|s| s.has_tls_alpn_challenges())
+                .cloned();
+            (ph, acme)
+        };
 
         #[cfg(feature = "pangolin")]
         let mut handshake_mtls_policy: u64 = crate::tls::DEFAULT_MTLS_POLICY_HASH;
@@ -1997,31 +2006,62 @@ async fn serve_stream_with_tls_inner<S>(
 
         let tls_stream = {
             #[cfg(feature = "pangolin")]
-            if let Some(ph) = per_host_tls {
+            if per_host_tls.is_some() || acme_challenges.is_some() {
+                let fallback_cfg = Arc::clone(tls.config());
                 let accept_fut = async move {
                     let start = tokio_rustls::LazyConfigAcceptor::new(
                         rustls::server::Acceptor::default(),
                         stream,
                     )
                     .await?;
-                    let (cfg, policy_hash) =
-                        ph.resolve_server_config_with_policy(start.client_hello().server_name());
-                    let tls_s = start.into_stream(cfg).await?;
-                    Ok::<_, std::io::Error>((tls_s, policy_hash))
+                    let (offers_acme_alpn, sni_owned) = {
+                        let ch = start.client_hello();
+                        let offers = ch.alpn().is_some_and(|mut it| {
+                            it.any(|proto| proto == crate::tls::ACME_TLS_ALPN)
+                        });
+                        (offers, ch.server_name().map(str::to_string))
+                    };
+
+                    if offers_acme_alpn {
+                        if let (Some(store), Some(sni)) = (&acme_challenges, sni_owned.as_deref()) {
+                            if let Some(alpn_cert) = store.get_tls_alpn(sni) {
+                                let acme_cfg =
+                                    crate::tls::build_acme_tls_alpn_server_config(alpn_cert)?;
+                                let mut acme_stream = start.into_stream(acme_cfg).await?;
+                                let _ = tokio::io::AsyncWriteExt::shutdown(&mut acme_stream).await;
+                                // RFC 8737: close cleanly after TLS-ALPN-01 handshake; never serve HTTP.
+                                return Ok::<_, std::io::Error>(None);
+                            }
+                        }
+                    }
+
+                    let (cfg, policy_hash) = if let Some(ph) = per_host_tls {
+                        ph.resolve_server_config_with_policy(sni_owned.as_deref())
+                    } else {
+                        (fallback_cfg, crate::tls::DEFAULT_MTLS_POLICY_HASH)
+                    };
+                    let mut tls_s = start.into_stream(cfg).await?;
+                    // Defense in depth: never route HTTP traffic if acme-tls/1 was ever negotiated.
+                    if tls_s.get_ref().1.alpn_protocol() == Some(crate::tls::ACME_TLS_ALPN) {
+                        let _ = tokio::io::AsyncWriteExt::shutdown(&mut tls_s).await;
+                        return Ok(None);
+                    }
+                    Ok(Some((tls_s, policy_hash)))
                 };
                 tokio::select! {
                     _ = conn_shutdown.changed() => return,
                     res = tokio::time::timeout(tls_handshake_timeout, accept_fut) => match res {
-                        Ok(Ok((s, policy_hash))) => {
+                        Ok(Ok(Some((s, policy_hash)))) => {
                             handshake_mtls_policy = policy_hash;
                             s
                         }
+                        Ok(Ok(None)) => return,
                         Ok(Err(err)) => {
-                            debug!(peer = %peer_addr, error = %err, "per-host TLS handshake failed");
+                            debug!(peer = %peer_addr, error = %err, "per-host/ACME TLS handshake failed");
                             return;
                         }
                         Err(_) => {
-                            debug!(peer = %peer_addr, "per-host TLS handshake timed out");
+                            debug!(peer = %peer_addr, "per-host/ACME TLS handshake timed out");
                             return;
                         }
                     }
