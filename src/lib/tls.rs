@@ -10,7 +10,7 @@ use std::sync::{Arc, Once, OnceLock, Weak};
 use tokio_rustls::TlsAcceptor;
 
 /// Maximum bytes read from a single TLS certificate, key, CA bundle, or CRL file (4 MiB).
-const MAX_TLS_FILE_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_TLS_FILE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Open and read a regular TLS PEM file with `O_NONBLOCK` on Unix (preventing hangs on FIFOs or
 /// device nodes like `/dev/zero`) and an explicit upper byte cap.
@@ -158,26 +158,26 @@ fn build_server_config_builder(
         })
 }
 
-/// Parse one or more PEM-encoded CA certificates from raw bytes into a `RootCertStore`.
-fn load_root_cert_store_from_bytes(
+/// Append one or more PEM-encoded CA certificates from raw bytes into `root_store`.
+fn append_root_certs_from_bytes(
+    root_store: &mut rustls::RootCertStore,
     pem_bytes: &[u8],
-    path: &str,
+    source: &str,
     label: &str,
-) -> io::Result<rustls::RootCertStore> {
-    let mut root_store = rustls::RootCertStore::empty();
+) -> io::Result<usize> {
     let mut added = 0usize;
     for cert_res in CertificateDer::pem_slice_iter(pem_bytes) {
         let cert = cert_res.map_err(|e| {
             let io_err = pem_to_io(e);
             io::Error::new(
                 io_err.kind(),
-                format!("failed to parse PEM certs in {label} '{path}': {io_err}"),
+                format!("failed to parse PEM certs in {label} '{source}': {io_err}"),
             )
         })?;
         root_store.add(cert).map_err(|e| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("invalid CA cert in {label} '{path}': {e}"),
+                format!("invalid CA cert in {label} '{source}': {e}"),
             )
         })?;
         added += 1;
@@ -185,16 +185,59 @@ fn load_root_cert_store_from_bytes(
     if added == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("no CA certificates found in {label} '{path}'"),
+            format!("no CA certificates found in {label} '{source}'"),
         ));
     }
+    Ok(added)
+}
+
+/// Parse one or more PEM-encoded CA certificates from raw bytes into a `RootCertStore`.
+pub(crate) fn load_root_cert_store_from_bytes(
+    pem_bytes: &[u8],
+    path: &str,
+    label: &str,
+) -> io::Result<rustls::RootCertStore> {
+    let mut root_store = rustls::RootCertStore::empty();
+    append_root_certs_from_bytes(&mut root_store, pem_bytes, path, label)?;
     Ok(root_store)
 }
 
 /// Load one or more PEM-encoded CA certificates from `path` into a `RootCertStore`.
+#[cfg(feature = "pangolin")]
 pub(crate) fn load_root_cert_store(path: &str, label: &str) -> io::Result<rustls::RootCertStore> {
     let bytes = read_bounded_tls_file(path, label, MAX_TLS_FILE_BYTES)?;
     load_root_cert_store_from_bytes(&bytes, path, label)
+}
+
+/// Load PEM-encoded CA certificates from any combination of `ca_file`, `ca_files`, and inline
+/// `ca_pems` into a single `RootCertStore`.
+pub(crate) fn load_root_cert_store_from_sources(
+    ca_file: Option<&str>,
+    ca_files: &[String],
+    ca_pems: &[String],
+    label: &str,
+) -> io::Result<rustls::RootCertStore> {
+    let mut root_store = rustls::RootCertStore::empty();
+    let mut total = 0usize;
+    if let Some(path) = ca_file {
+        let bytes = read_bounded_tls_file(path, label, MAX_TLS_FILE_BYTES)?;
+        total += append_root_certs_from_bytes(&mut root_store, &bytes, path, label)?;
+    }
+    for path in ca_files {
+        let bytes = read_bounded_tls_file(path, label, MAX_TLS_FILE_BYTES)?;
+        total += append_root_certs_from_bytes(&mut root_store, &bytes, path, label)?;
+    }
+    for (idx, pem) in ca_pems.iter().enumerate() {
+        let source = format!("inline[{idx}]");
+        total += append_root_certs_from_bytes(&mut root_store, pem.as_bytes(), &source, label)?;
+    }
+    if total == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("no CA certificates found in {label}"),
+        ));
+    }
+    Ok(root_store)
 }
 
 fn pem_to_io(e: pem::Error) -> io::Error {

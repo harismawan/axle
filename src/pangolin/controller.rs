@@ -156,6 +156,16 @@ pub fn spawn_pangolin_reconciler(
     mut cfg: PangolinControllerConfig,
     shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<PangolinControllerHandles> {
+    if cfg.server.proxy_protocol
+        && cfg.server.trusted_proxies.is_empty()
+        && cfg.server.proxy_protocol_trusted_proxies.is_empty()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "server.proxy_protocol requires non-empty trusted_proxies or proxy_protocol_trusted_proxies",
+        ));
+    }
+
     let tls_mode = cfg.tls_enabled || cfg.server.http_listen.is_some() || cfg.server.tls.is_some();
     cfg.acme.tls_enabled = tls_mode;
 

@@ -1448,6 +1448,34 @@ fn validate_backend(
         }
     }
 
+    if backend.http1_only && backend.http2_only {
+        errors.push(format!(
+            "{b_prefix}: cannot set both 'http1_only: true' and 'http2_only: true'"
+        ));
+    }
+    if let Some(d) = backend.connect_timeout {
+        check_duration_bounds(&format!("{b_prefix}.connect_timeout"), d, false, errors);
+    }
+    if let Some(d) = backend.pool_idle_timeout {
+        check_duration_bounds(&format!("{b_prefix}.pool_idle_timeout"), d, true, errors);
+    }
+    if let Some(d) = backend.http2_keep_alive_interval {
+        check_duration_bounds(
+            &format!("{b_prefix}.http2_keep_alive_interval"),
+            d,
+            true,
+            errors,
+        );
+    }
+    if let Some(d) = backend.http2_keep_alive_timeout {
+        check_duration_bounds(
+            &format!("{b_prefix}.http2_keep_alive_timeout"),
+            d,
+            false,
+            errors,
+        );
+    }
+
     if let Some(tls) = &backend.tls {
         if tls.client_cert_file.is_some() != tls.client_key_file.is_some() {
             errors.push(format!(
@@ -1457,6 +1485,18 @@ fn validate_backend(
         if let Some(p) = &tls.ca_file {
             if p.trim().is_empty() {
                 errors.push(format!("{b_prefix}.tls.ca_file must not be empty"));
+            }
+        }
+        for (i, p) in tls.ca_files.iter().enumerate() {
+            if p.trim().is_empty() {
+                errors.push(format!("{b_prefix}.tls.ca_files[{i}] must not be empty"));
+            }
+        }
+        for (i, pem) in tls.ca_pems.iter().enumerate() {
+            if !pem.contains("-----BEGIN ") {
+                errors.push(format!(
+                    "{b_prefix}.tls.ca_pems[{i}] must contain PEM-encoded certificate data"
+                ));
             }
         }
         if let Some(p) = &tls.client_cert_file {
@@ -1530,6 +1570,52 @@ fn validate_backend(
                 "{b_prefix}.health_check.expected_status {} must be between 100 and 599",
                 hc.expected_status
             ));
+        }
+        if let Some(sc) = &hc.scheme {
+            if !sc.eq_ignore_ascii_case("http") && !sc.eq_ignore_ascii_case("https") {
+                errors.push(format!(
+                    "{b_prefix}.health_check.scheme '{sc}' must be 'http' or 'https'"
+                ));
+            }
+        }
+        if let Some(port) = hc.port {
+            if port == 0 {
+                errors.push(format!("{b_prefix}.health_check.port must be >= 1"));
+            }
+        }
+        if let Some(host) = &hc.hostname {
+            if host.trim().is_empty()
+                || host.parse::<http::uri::Authority>().is_err()
+                || HeaderValue::from_str(host).is_err()
+            {
+                errors.push(format!(
+                    "{b_prefix}.health_check.hostname '{host}' is not a valid Host value"
+                ));
+            }
+        }
+        for (k, v) in &hc.headers {
+            match http::header::HeaderName::from_bytes(k.as_bytes()) {
+                Ok(hn) => {
+                    if hn == http::header::HOST {
+                        let trimmed = v.trim();
+                        if trimmed.is_empty() || trimmed.parse::<http::uri::Authority>().is_err() {
+                            errors.push(format!(
+                                "{b_prefix}.health_check.headers['{k}'] '{v}' is not a valid Host value"
+                            ));
+                        }
+                    }
+                }
+                Err(_) => {
+                    errors.push(format!(
+                        "{b_prefix}.health_check.headers key '{k}' is not a valid HTTP header name"
+                    ));
+                }
+            }
+            if HeaderValue::from_str(v).is_err() {
+                errors.push(format!(
+                    "{b_prefix}.health_check.headers['{k}'] is not a valid HTTP header value"
+                ));
+            }
         }
     }
 
@@ -4002,5 +4088,25 @@ endpoints:
       - hosts: ["http://127.0.0.1:9001"]
 "#;
         assert!(GatewayConfig::from_yaml_str(pp_sep).is_ok());
+    }
+
+    #[test]
+    fn health_check_headers_rejects_invalid_host_value() {
+        let yaml = r#"
+version: 1
+endpoints:
+  - path: "/ok"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+        health_check:
+          path: "/health"
+          headers:
+            Host: "bad host/path"
+"#;
+        let err = GatewayConfig::from_yaml_str(yaml).unwrap_err().to_string();
+        assert!(
+            err.contains("is not a valid Host value"),
+            "expected invalid Host error, got: {err}"
+        );
     }
 }

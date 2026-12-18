@@ -5659,3 +5659,1344 @@ http:
     let _ = stop_tx.send(true);
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn test_pangolin_inbound_proxy_protocol_v1_v2_preserves_client_ip_through_badger_and_rules() {
+    use axle::proxy::l4::proxy_protocol::{encode_proxy_header, ProxyProtocolOutVersion};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 0. Fail-closed check: spawn_pangolin_reconciler rejects proxy_protocol without trusted proxies
+    {
+        let (_tx, rx) = watch::channel(false);
+        let bad_cfg = PangolinControllerConfig {
+            endpoint: "http://127.0.0.1:1/api/v1/traefik-config".into(),
+            poll_interval: Duration::from_secs(5),
+            config_token: None,
+            api_base_url: "http://127.0.0.1:1/api/v1".into(),
+            dynamic_config_path: None,
+            dashboard_domain: None,
+            dashboard_next_url: "http://127.0.0.1:3002".into(),
+            dashboard_api_url: "http://127.0.0.1:3000".into(),
+            http_entrypoint: "web".into(),
+            https_entrypoint: "websecure".into(),
+            web_middlewares: vec![],
+            websecure_middlewares: vec![],
+            allow_encoded_slash: false,
+            access_log_file: None,
+            insecure_skip_verify: true,
+            trust_ips: vec![],
+            disable_default_cf_ips: true,
+            allow_raw_resources: false,
+            l4_bind_ip: "127.0.0.1".parse().unwrap(),
+            server: ServerConfig {
+                proxy_protocol: true,
+                ..Default::default()
+            },
+            tls_enabled: false,
+            acme: AcmeManagerConfig {
+                enabled: false,
+                tls_enabled: false,
+                email: String::new(),
+                directory_url: String::new(),
+                storage_dir: std::env::temp_dir(),
+                dns_provider: None,
+                static_cert_path: None,
+                static_key_path: None,
+                import_traefik_acme: None,
+            },
+        };
+        assert!(
+            spawn_pangolin_reconciler(bad_cfg, rx).is_err(),
+            "proxy_protocol without trusted proxies must fail closed"
+        );
+    }
+
+    let (backend_addr, _stop_backend) = spawn_echo_backend("pp-backend").await;
+    let badger_seen_ips = Arc::new(RwLock::new(Vec::<String>::new()));
+    let badger_hits = Arc::new(AtomicUsize::new(0));
+    let seen_ips_clone = Arc::clone(&badger_seen_ips);
+    let hits_clone = Arc::clone(&badger_hits);
+
+    let (pangolin_addr, _stop_pangolin) = spawn_http_mock(move |req| {
+        let seen_ips = Arc::clone(&seen_ips_clone);
+        let hits = Arc::clone(&hits_clone);
+        async move {
+            let body = req.into_body().collect().await.unwrap().to_bytes();
+            let val: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            if let Some(ip) = val.get("requestIp").and_then(|v| v.as_str()) {
+                seen_ips.write().push(ip.to_string());
+            }
+            hits.fetch_add(1, Ordering::Relaxed);
+            let resp_json = serde_json::json!({
+                "data": {
+                    "valid": true,
+                    "username": "alice",
+                    "responseHeaders": { "X-Badger-Checked": "yes" }
+                }
+            });
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(
+                    serde_json::to_vec(&resp_json).unwrap(),
+                )))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let http_cfg: TraefikDynamicConfig = serde_json::from_value(serde_json::json!({
+        "http": {
+            "routers": {
+                "pp-router": {
+                    "entryPoints": ["web"],
+                    "middlewares": ["badger"],
+                    "service": "pp-svc",
+                    "rule": "Host(`pp.example.com`) && ClientIP(`198.51.100.0/24`)"
+                }
+            },
+            "services": {
+                "pp-svc": {
+                    "loadBalancer": {
+                        "servers": [{ "url": format!("http://{backend_addr}") }]
+                    }
+                }
+            }
+        }
+    }))
+    .unwrap();
+
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+
+    let opts = TranslatorOptions {
+        server: ServerConfig {
+            listen: gw_addr.to_string(),
+            proxy_protocol: true,
+            proxy_protocol_trusted_proxies: vec!["127.0.0.1/32".into()],
+            ..Default::default()
+        },
+        http_entrypoint: "web".into(),
+        https_entrypoint: "websecure".into(),
+        web_middlewares: vec![],
+        websecure_middlewares: vec![],
+        api_base_url: format!("http://{pangolin_addr}/api/v1"),
+        insecure_skip_verify: true,
+        trust_ips: vec![],
+        disable_default_cf_ips: true,
+        allow_raw_resources: false,
+    };
+    let tr = translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &opts);
+    let state = GatewayState::from_pangolin(
+        &tr.gateway_config,
+        tr.pangolin_extras,
+        tr.route_specs,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let holder = Arc::new(ArcSwap::from_pointee(state));
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv = tokio::spawn(async move {
+        let _ = serve_with_listener(gw_listener, holder, None, async move {
+            let _ = stop_rx.await;
+        })
+        .await;
+    });
+
+    // Helper: send raw PROXY header + HTTP/1.1 GET and return raw response string
+    let send_raw = |prefix: Vec<u8>| async move {
+        let mut sock = TcpStream::connect(gw_addr).await.unwrap();
+        sock.write_all(&prefix).await.unwrap();
+        sock.write_all(b"GET /hello HTTP/1.1\r\nHost: pp.example.com\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        sock.read_to_end(&mut resp).await.unwrap();
+        String::from_utf8_lossy(&resp).into_owned()
+    };
+
+    // 1. PROXY v1 with real client IP 198.51.100.42 -> matches ClientIP, passes Badger, reaches backend
+    let v1_hdr = encode_proxy_header(
+        ProxyProtocolOutVersion::V1,
+        "198.51.100.42:54321".parse().unwrap(),
+        gw_addr,
+    );
+    let r_v1 = send_raw(v1_hdr).await;
+    assert!(r_v1.starts_with("HTTP/1.1 200"), "PROXY v1 failed: {r_v1}");
+    assert!(
+        r_v1.contains("\"x-real-ip\":\"198.51.100.42\""),
+        "expected backend x-real-ip=198.51.100.42, got: {r_v1}"
+    );
+    assert!(r_v1.contains("x-badger-checked: yes") || r_v1.contains("X-Badger-Checked: yes"));
+
+    // 2. PROXY v2 with real client IP 198.51.100.77 -> matches ClientIP, passes Badger, reaches backend
+    let v2_hdr = encode_proxy_header(
+        ProxyProtocolOutVersion::V2,
+        "198.51.100.77:51111".parse().unwrap(),
+        gw_addr,
+    );
+    let r_v2 = send_raw(v2_hdr).await;
+    assert!(r_v2.starts_with("HTTP/1.1 200"), "PROXY v2 failed: {r_v2}");
+    assert!(
+        r_v2.contains("\"x-real-ip\":\"198.51.100.77\""),
+        "expected backend x-real-ip=198.51.100.77, got: {r_v2}"
+    );
+
+    // Verify Badger received the real PROXY-protocol client IPs (never 127.0.0.1)
+    assert_eq!(badger_hits.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        *badger_seen_ips.read(),
+        vec!["198.51.100.42".to_string(), "198.51.100.77".to_string()]
+    );
+
+    // 3. PROXY v1 with IP outside 198.51.100.0/24 -> ClientIP rule rejects with 404
+    let v1_other = encode_proxy_header(
+        ProxyProtocolOutVersion::V1,
+        "203.0.113.9:40000".parse().unwrap(),
+        gw_addr,
+    );
+    let r_other = send_raw(v1_other).await;
+    assert!(
+        r_other.starts_with("HTTP/1.1 404"),
+        "non-matching ClientIP must return 404, got: {r_other}"
+    );
+
+    let _ = stop_tx.send(());
+    let _ = srv.await;
+}
+
+#[tokio::test]
+async fn test_pangolin_h2c_grpc_cleartext_http2_with_trailers() {
+    use hyper::body::{Body, Frame};
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    struct TrailerBody {
+        data: Option<Bytes>,
+        trailers: Option<http::HeaderMap>,
+    }
+
+    impl Body for TrailerBody {
+        type Data = Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            if let Some(d) = self.data.take() {
+                return Poll::Ready(Some(Ok(Frame::data(d))));
+            }
+            if let Some(t) = self.trailers.take() {
+                return Poll::Ready(Some(Ok(Frame::trailers(t))));
+            }
+            Poll::Ready(None)
+        }
+    }
+
+    // Spawn a cleartext HTTP/2 (h2c) gRPC-style upstream returning data + HTTP/2 trailers
+    let h2c_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h2c_addr = h2c_listener.local_addr().unwrap();
+    let h2c_srv = tokio::spawn(async move {
+        while let Ok((stream, _)) = h2c_listener.accept().await {
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let _ =
+                    hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                        .serve_connection(
+                            io,
+                            service_fn(|req: Request<Incoming>| async move {
+                                assert_eq!(req.version(), http::Version::HTTP_2);
+                                let ct = req
+                                    .headers()
+                                    .get("content-type")
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let te = req
+                                    .headers()
+                                    .get("te")
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let body = req.into_body().collect().await.unwrap().to_bytes();
+                                let mut trailers = http::HeaderMap::new();
+                                trailers.insert("grpc-status", "0".parse().unwrap());
+                                trailers.insert("grpc-message", "ok-from-h2c".parse().unwrap());
+                                let payload = format!("v=h2 ct={ct} te={te} len={}", body.len());
+                                Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/grpc")
+                                        .body(TrailerBody {
+                                            data: Some(Bytes::from(payload)),
+                                            trailers: Some(trailers),
+                                        })
+                                        .unwrap(),
+                                )
+                            }),
+                        )
+                        .await;
+            });
+        }
+    });
+
+    let http_cfg: TraefikDynamicConfig = serde_json::from_value(serde_json::json!({
+        "http": {
+            "routers": {
+                "grpc-router": {
+                    "entryPoints": ["web"],
+                    "service": "grpc-svc",
+                    "rule": "Host(`grpc.example.com`)"
+                }
+            },
+            "services": {
+                "grpc-svc": {
+                    "loadBalancer": {
+                        "servers": [{ "url": format!("h2c://{h2c_addr}") }]
+                    }
+                }
+            }
+        }
+    }))
+    .unwrap();
+
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    let opts = TranslatorOptions {
+        server: ServerConfig {
+            listen: gw_addr.to_string(),
+            ..Default::default()
+        },
+        http_entrypoint: "web".into(),
+        https_entrypoint: "websecure".into(),
+        web_middlewares: vec![],
+        websecure_middlewares: vec![],
+        api_base_url: "http://127.0.0.1:1/api/v1".into(),
+        insecure_skip_verify: true,
+        trust_ips: vec![],
+        disable_default_cf_ips: true,
+        allow_raw_resources: false,
+    };
+    let tr = translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &opts);
+    let state = GatewayState::from_pangolin(
+        &tr.gateway_config,
+        tr.pangolin_extras,
+        tr.route_specs,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let holder = Arc::new(ArcSwap::from_pointee(state));
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let gw_srv = tokio::spawn(async move {
+        let _ = serve_with_listener(gw_listener, holder, None, async move {
+            let _ = stop_rx.await;
+        })
+        .await;
+    });
+
+    // Send a cleartext HTTP/2 (h2c) gRPC request to the Pangolin gateway
+    let stream = TcpStream::connect(gw_addr).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        TokioIo::new(stream),
+    )
+    .await
+    .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("http://grpc.example.com/pkg.Svc/Echo")
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .body(Full::new(Bytes::from_static(b"\x00\x00\x00\x00\x05hello")))
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let collected = resp.into_body().collect().await.unwrap();
+    let trailers = collected.trailers().cloned();
+    let body_str = String::from_utf8(collected.to_bytes().to_vec()).unwrap();
+    assert_eq!(body_str, "v=h2 ct=application/grpc te=trailers len=10");
+    let trailers = trailers.expect("HTTP/2 gRPC trailers must flow intact through Pangolin");
+    assert_eq!(trailers.get("grpc-status").unwrap(), "0");
+    assert_eq!(trailers.get("grpc-message").unwrap(), "ok-from-h2c");
+
+    let _ = stop_tx.send(());
+    let _ = gw_srv.await;
+    h2c_srv.abort();
+}
+
+#[tokio::test]
+async fn test_pangolin_servers_transport_root_cas_mtls_disable_http2_and_timeouts() {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    // Generate CA, server cert (SAN: upstream.internal + 127.0.0.1), client cert, and an unrelated CA
+    let mut ca_params = rcgen::CertificateParams::new(vec![]).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_pem = ca_cert.pem();
+    let ca_issuer = rcgen::Issuer::new(ca_params, ca_key);
+
+    let mut srv_params =
+        rcgen::CertificateParams::new(vec!["upstream.internal".into(), "127.0.0.1".into()])
+            .unwrap();
+    srv_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "upstream.internal");
+    let srv_key = rcgen::KeyPair::generate().unwrap();
+    let srv_cert = srv_params.signed_by(&srv_key, &ca_issuer).unwrap();
+
+    let mut cli_params = rcgen::CertificateParams::new(vec!["axle-client".into()]).unwrap();
+    cli_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "axle-client");
+    let cli_key = rcgen::KeyPair::generate().unwrap();
+    let cli_cert = cli_params.signed_by(&cli_key, &ca_issuer).unwrap();
+
+    let mut other_ca_params = rcgen::CertificateParams::new(vec![]).unwrap();
+    other_ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let other_ca_key = rcgen::KeyPair::generate().unwrap();
+    let other_ca_pem = other_ca_params.self_signed(&other_ca_key).unwrap().pem();
+
+    let tmp_dir = std::env::temp_dir().join(format!("axle-p2-transport-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let ca_path = tmp_dir.join("ca.pem");
+    let cli_cert_path = tmp_dir.join("client.crt");
+    let cli_key_path = tmp_dir.join("client.key");
+    std::fs::write(&ca_path, &ca_pem).unwrap();
+    std::fs::write(&cli_cert_path, cli_cert.pem()).unwrap();
+    std::fs::write(&cli_key_path, cli_key.serialize_pem()).unwrap();
+
+    // 1. HTTPS upstream advertising BOTH h2 and http/1.1 ALPN
+    let mut tls_auto = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(srv_cert.der().to_vec())],
+            PrivateKeyDer::from_pem_slice(srv_key.serialize_pem().as_bytes()).unwrap(),
+        )
+        .unwrap();
+    tls_auto.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let auto_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_auto));
+    let auto_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let auto_addr = auto_listener.local_addr().unwrap();
+    let auto_srv = tokio::spawn(async move {
+        while let Ok((tcp, _)) = auto_listener.accept().await {
+            let acc = auto_acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acc.accept(tcp).await else {
+                    return;
+                };
+                let alpn = tls
+                    .get_ref()
+                    .1
+                    .alpn_protocol()
+                    .map(|p| String::from_utf8_lossy(p).into_owned())
+                    .unwrap_or_else(|| "none".into());
+                let io = TokioIo::new(tls);
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let alpn = alpn.clone();
+                    async move {
+                        let ver = format!("{:?}", req.version());
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from(format!("alpn={alpn} ver={ver}"))))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper_util::server::conn::auto::Builder::new(
+                    hyper_util::rt::TokioExecutor::new(),
+                )
+                .serve_connection(io, svc)
+                .await;
+            });
+        }
+    });
+
+    // 2. HTTPS upstream REQUIRING client mTLS certificate signed by ca_cert
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store
+        .add(CertificateDer::from(ca_cert.der().to_vec()))
+        .unwrap();
+    let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(root_store))
+        .build()
+        .unwrap();
+    let mut tls_mtls = rustls::ServerConfig::builder()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(
+            vec![CertificateDer::from(srv_cert.der().to_vec())],
+            PrivateKeyDer::from_pem_slice(srv_key.serialize_pem().as_bytes()).unwrap(),
+        )
+        .unwrap();
+    tls_mtls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let mtls_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_mtls));
+    let mtls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mtls_addr = mtls_listener.local_addr().unwrap();
+    let mtls_srv = tokio::spawn(async move {
+        while let Ok((tcp, _)) = mtls_listener.accept().await {
+            let acc = mtls_acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acc.accept(tcp).await else {
+                    return;
+                };
+                let has_peer_cert = tls
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .is_some_and(|c| !c.is_empty());
+                let io = TokioIo::new(tls);
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(move |_req| async move {
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from(format!("mtls={has_peer_cert}"))))
+                                    .unwrap(),
+                            )
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    // 3. Slow HTTP upstream (sleeps 500ms) for responseHeaderTimeout test
+    let (slow_addr, _stop_slow) = spawn_http_mock(|_req| async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        Response::builder()
+            .status(StatusCode::OK)
+            .body(Full::new(Bytes::from_static(b"slow-ok")))
+            .unwrap()
+    })
+    .await;
+
+    let file_yaml = format!(
+        r#"
+http:
+  serversTransports:
+    file-mtls:
+      serverName: "upstream.internal"
+      rootCAs:
+        - "{ca}"
+      certificates:
+        - certFile: "{cc}"
+          keyFile: "{ck}"
+  routers:
+    mtls-router:
+      entryPoints: [web]
+      rule: "Host(`mtls.example.com`)"
+      service: mtls-svc
+  services:
+    mtls-svc:
+      loadBalancer:
+        serversTransport: file-mtls
+        servers:
+          - url: "https://{mtls_addr}"
+"#,
+        ca = ca_path.display(),
+        cc = cli_cert_path.display(),
+        ck = cli_key_path.display(),
+    );
+    let file_cfg: TraefikDynamicConfig = serde_saphyr::from_str(&file_yaml).unwrap();
+
+    let http_cfg: TraefikDynamicConfig = serde_json::from_value(serde_json::json!({
+        "http": {
+            "serversTransports": {
+                "inline-ca-ok": {
+                    "serverName": "upstream.internal",
+                    "rootCAs": [ca_pem]
+                },
+                "inline-ca-wrong": {
+                    "serverName": "upstream.internal",
+                    "rootCAs": [other_ca_pem]
+                },
+                "h1-only": {
+                    "insecureSkipVerify": true,
+                    "disableHTTP2": true,
+                    "maxIdleConnsPerHost": 16
+                },
+                "fast-timeout": {
+                    "forwardingTimeouts": {
+                        "dialTimeout": "2s",
+                        "responseHeaderTimeout": "120ms",
+                        "idleConnTimeout": "30s"
+                    }
+                },
+                "remote-file-ca-blocked": {
+                    "rootCAs": [ca_path.display().to_string()]
+                },
+                "remote-mtls-blocked": {
+                    "certificates": [{
+                        "certFile": cli_cert_path.display().to_string(),
+                        "keyFile": cli_key_path.display().to_string()
+                    }]
+                }
+            },
+            "routers": {
+                "ca-ok": { "entryPoints": ["web"], "rule": "Host(`ca-ok.example.com`)", "service": "s-ca-ok" },
+                "ca-bad": { "entryPoints": ["web"], "rule": "Host(`ca-bad.example.com`)", "service": "s-ca-bad" },
+                "h1-only": { "entryPoints": ["web"], "rule": "Host(`h1.example.com`)", "service": "s-h1" },
+                "timeout": { "entryPoints": ["web"], "rule": "Host(`to.example.com`)", "service": "s-to" },
+                "remote-ca": { "entryPoints": ["web"], "rule": "Host(`rca.example.com`)", "service": "s-rca" },
+                "remote-mtls": { "entryPoints": ["web"], "rule": "Host(`rmtls.example.com`)", "service": "s-rmtls" }
+            },
+            "services": {
+                "s-ca-ok": { "loadBalancer": { "serversTransport": "inline-ca-ok", "servers": [{ "url": format!("https://{auto_addr}") }] } },
+                "s-ca-bad": { "loadBalancer": { "serversTransport": "inline-ca-wrong", "servers": [{ "url": format!("https://{auto_addr}") }] } },
+                "s-h1": { "loadBalancer": { "serversTransport": "h1-only", "servers": [{ "url": format!("https://{auto_addr}") }] } },
+                "s-to": { "loadBalancer": { "serversTransport": "fast-timeout", "servers": [{ "url": format!("http://{slow_addr}") }] } },
+                "s-rca": { "loadBalancer": { "serversTransport": "remote-file-ca-blocked", "servers": [{ "url": format!("https://{auto_addr}") }] } },
+                "s-rmtls": { "loadBalancer": { "serversTransport": "remote-mtls-blocked", "servers": [{ "url": format!("https://{mtls_addr}") }] } }
+            }
+        }
+    }))
+    .unwrap();
+
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    let opts = TranslatorOptions {
+        server: ServerConfig {
+            listen: gw_addr.to_string(),
+            ..Default::default()
+        },
+        http_entrypoint: "web".into(),
+        https_entrypoint: "websecure".into(),
+        web_middlewares: vec![],
+        websecure_middlewares: vec![],
+        api_base_url: "http://127.0.0.1:1/api/v1".into(),
+        insecure_skip_verify: true, // Default pangolin flag; inline rootCAs must still verify!
+        trust_ips: vec![],
+        disable_default_cf_ips: true,
+        allow_raw_resources: false,
+    };
+    let tr = translate_pangolin_configs(&file_cfg, &http_cfg, &opts);
+    let state = GatewayState::from_pangolin(
+        &tr.gateway_config,
+        tr.pangolin_extras,
+        tr.route_specs,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let holder = Arc::new(ArcSwap::from_pointee(state));
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let gw_srv = tokio::spawn(async move {
+        let _ = serve_with_listener(gw_listener, holder, None, async move {
+            let _ = stop_rx.await;
+        })
+        .await;
+    });
+
+    let client = reqwest::Client::new();
+
+    // 1. Inline rootCAs matching CA -> succeeds over h2!
+    let r_ok = client
+        .get(format!("http://{gw_addr}/test"))
+        .header(HOST, "ca-ok.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ok.status(), 200);
+    let ok_body = r_ok.text().await.unwrap();
+    assert!(
+        ok_body.contains("alpn=h2") && ok_body.contains("ver=HTTP/2.0"),
+        "expected HTTP/2 over ALPN h2, got: {ok_body}"
+    );
+
+    // 2. Inline rootCAs with mismatched CA -> fails verification (502 Bad Gateway)!
+    let r_bad = client
+        .get(format!("http://{gw_addr}/test"))
+        .header(HOST, "ca-bad.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bad.status(), 502);
+
+    // 3. @file mTLS certificates + rootCAs file -> succeeds and presents client cert!
+    let r_mtls = client
+        .get(format!("http://{gw_addr}/test"))
+        .header(HOST, "mtls.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_mtls.status(), 200);
+    assert_eq!(r_mtls.text().await.unwrap(), "mtls=true");
+
+    // 4. disableHTTP2: true -> forces HTTP/1.1 instead of h2!
+    let r_h1 = client
+        .get(format!("http://{gw_addr}/test"))
+        .header(HOST, "h1.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_h1.status(), 200);
+    let h1_body = r_h1.text().await.unwrap();
+    assert!(
+        h1_body.contains("ver=HTTP/1.1") && !h1_body.contains("h2"),
+        "disableHTTP2=true must force HTTP/1.1 (no h2 ALPN), got: {h1_body}"
+    );
+
+    // 5. forwardingTimeouts.responseHeaderTimeout: 120ms -> 504 on 500ms upstream!
+    let r_to = client
+        .get(format!("http://{gw_addr}/test"))
+        .header(HOST, "to.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_to.status(), 504);
+
+    // 6. @http local file rootCAs and @http certificates -> fail closed 503!
+    let r_rca = client
+        .get(format!("http://{gw_addr}/test"))
+        .header(HOST, "rca.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_rca.status(), 503);
+
+    let r_rmtls = client
+        .get(format!("http://{gw_addr}/test"))
+        .header(HOST, "rmtls.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_rmtls.status(), 503);
+
+    let _ = stop_tx.send(());
+    let _ = gw_srv.await;
+    auto_srv.abort();
+    mtls_srv.abort();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn test_pangolin_load_balancer_health_check_sticky_attrs_and_preserve_path() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let b1_healthy = Arc::new(AtomicBool::new(true));
+    let b1_flag = Arc::clone(&b1_healthy);
+    let b1_saw_probe_hdr = Arc::new(AtomicBool::new(false));
+    let b1_hdr_flag = Arc::clone(&b1_saw_probe_hdr);
+
+    let (b1_addr, _stop_b1) = spawn_http_mock(move |req| {
+        let healthy = Arc::clone(&b1_flag);
+        let saw_hdr = Arc::clone(&b1_hdr_flag);
+        async move {
+            let path = req.uri().path().to_string();
+            if path == "/healthz" {
+                let host_ok =
+                    req.headers().get(HOST).and_then(|v| v.to_str().ok()) == Some("probe.internal");
+                let tok_ok = req
+                    .headers()
+                    .get("x-probe-key")
+                    .and_then(|v| v.to_str().ok())
+                    == Some("secret-probe");
+                if host_ok && tok_ok {
+                    saw_hdr.store(true, Ordering::Relaxed);
+                }
+                let st = if healthy.load(Ordering::Relaxed) {
+                    StatusCode::NO_CONTENT
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                };
+                return Response::builder()
+                    .status(st)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap();
+            }
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(Full::new(Bytes::from(format!("b1:{path}"))))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let (b2_addr, _stop_b2) = spawn_http_mock(|req| async move {
+        let path = req.uri().path().to_string();
+        if path == "/healthz" {
+            return Response::builder()
+                .status(StatusCode::NO_CONTENT)
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+        }
+        Response::builder()
+            .status(StatusCode::OK)
+            .body(Full::new(Bytes::from(format!("b2:{path}"))))
+            .unwrap()
+    })
+    .await;
+
+    let http_cfg: TraefikDynamicConfig = serde_json::from_value(serde_json::json!({
+        "http": {
+            "routers": {
+                "hc-router": { "entryPoints": ["web"], "rule": "Host(`hc.example.com`)", "service": "hc-svc" },
+                "sticky-router": { "entryPoints": ["web"], "rule": "Host(`sticky.example.com`)", "service": "sticky-svc" },
+                "preserve-router": { "entryPoints": ["web"], "rule": "Host(`keep.example.com`)", "service": "preserve-svc" },
+                "strip-router": { "entryPoints": ["web"], "rule": "Host(`strip.example.com`)", "service": "strip-svc" }
+            },
+            "services": {
+                "hc-svc": {
+                    "loadBalancer": {
+                        "servers": [
+                            { "url": format!("http://{b1_addr}") },
+                            { "url": format!("http://{b2_addr}") }
+                        ],
+                        "healthCheck": {
+                            "path": "/healthz",
+                            "hostname": "probe.internal",
+                            "headers": { "X-Probe-Key": "secret-probe" },
+                            "interval": "40ms",
+                            "timeout": "500ms",
+                            "status": 204,
+                            "followRedirects": false
+                        },
+                        "responseForwarding": {
+                            "flushInterval": "50ms"
+                        }
+                    }
+                },
+                "sticky-svc": {
+                    "loadBalancer": {
+                        "servers": [
+                            { "url": format!("http://{b1_addr}") },
+                            { "url": format!("http://{b2_addr}") }
+                        ],
+                        "sticky": {
+                            "cookie": {
+                                "name": "lb_pin",
+                                "httpOnly": true,
+                                "secure": false,
+                                "sameSite": "none",
+                                "maxAge": 1800,
+                                "path": "/api",
+                                "domain": "sticky.example.com"
+                            }
+                        }
+                    }
+                },
+                "preserve-svc": {
+                    "loadBalancer": {
+                        "servers": [{
+                            "url": format!("http://{b1_addr}/base/v2"),
+                            "preservePath": true
+                        }]
+                    }
+                },
+                "strip-svc": {
+                    "loadBalancer": {
+                        "servers": [{
+                            "url": format!("http://{b1_addr}/base/v2"),
+                            "preservePath": false
+                        }]
+                    }
+                }
+            }
+        }
+    }))
+    .unwrap();
+
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    let opts = TranslatorOptions {
+        server: ServerConfig {
+            listen: gw_addr.to_string(),
+            ..Default::default()
+        },
+        http_entrypoint: "web".into(),
+        https_entrypoint: "websecure".into(),
+        web_middlewares: vec![],
+        websecure_middlewares: vec![],
+        api_base_url: "http://127.0.0.1:1/api/v1".into(),
+        insecure_skip_verify: true,
+        trust_ips: vec![],
+        disable_default_cf_ips: true,
+        allow_raw_resources: false,
+    };
+    let tr = translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &opts);
+    let state = GatewayState::from_pangolin(
+        &tr.gateway_config,
+        tr.pangolin_extras,
+        tr.route_specs,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let holder = Arc::new(ArcSwap::from_pointee(state));
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let gw_srv = tokio::spawn(async move {
+        let _ = serve_with_listener(gw_listener, holder, None, async move {
+            let _ = stop_rx.await;
+        })
+        .await;
+    });
+
+    let client = reqwest::Client::new();
+
+    // Wait for initial active health probe to confirm custom Host + headers were sent
+    for _ in 0..30 {
+        if b1_saw_probe_hdr.load(Ordering::Relaxed) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        b1_saw_probe_hdr.load(Ordering::Relaxed),
+        "active health probe must send custom hostname & headers"
+    );
+
+    // Mark b1 unhealthy -> active health check ejects b1 -> 100% of requests route to b2
+    b1_healthy.store(false, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    for _ in 0..8 {
+        let body = client
+            .get(format!("http://{gw_addr}/work"))
+            .header(HOST, "hc.example.com")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(
+            body, "b2:/work",
+            "unhealthy b1 must be ejected by healthCheck"
+        );
+    }
+
+    // Sticky cookie emits full attributes and pins subsequent requests
+    let r_sticky = client
+        .get(format!("http://{gw_addr}/api/item"))
+        .header(HOST, "sticky.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_sticky.status(), 200);
+    let sc_hdr = r_sticky
+        .headers()
+        .get(SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let first_body = r_sticky.text().await.unwrap();
+    assert!(sc_hdr.starts_with("lb_pin="), "got: {sc_hdr}");
+    assert!(sc_hdr.contains("; Path=/api"), "got: {sc_hdr}");
+    assert!(
+        sc_hdr.contains("; Domain=sticky.example.com"),
+        "got: {sc_hdr}"
+    );
+    assert!(sc_hdr.contains("; Max-Age=1800"), "got: {sc_hdr}");
+    assert!(sc_hdr.contains("; HttpOnly"), "got: {sc_hdr}");
+    assert!(sc_hdr.contains("; Secure"), "got: {sc_hdr}");
+    assert!(sc_hdr.contains("; SameSite=None"), "got: {sc_hdr}");
+    let cookie_pair = sc_hdr.split(';').next().unwrap();
+    for _ in 0..5 {
+        let pinned = client
+            .get(format!("http://{gw_addr}/api/item"))
+            .header(HOST, "sticky.example.com")
+            .header(COOKIE, cookie_pair)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(pinned, first_body, "sticky cookie must pin to same backend");
+    }
+
+    // preservePath: true vs false
+    let r_keep = client
+        .get(format!("http://{gw_addr}/items"))
+        .header(HOST, "keep.example.com")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(r_keep, "b1:/base/v2/items");
+
+    let r_strip = client
+        .get(format!("http://{gw_addr}/items"))
+        .header(HOST, "strip.example.com")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(r_strip, "b1:/items");
+
+    let _ = stop_tx.send(());
+    let _ = gw_srv.await;
+}
+
+#[tokio::test]
+async fn test_pangolin_weighted_mirroring_and_failover_services() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    // Weighted backends: child A = [a1, a2] (weight 3), child B = [b1] (weight 1)
+    let (a1_addr, _stop_a1) = spawn_echo_backend("a1").await;
+    let (a2_addr, _stop_a2) = spawn_echo_backend("a2").await;
+    let (b1_addr, _stop_b1) = spawn_echo_backend("b1").await;
+
+    // Mirroring backends: primary + 2 shadows recording received bodies
+    let (m_prim_addr, _stop_mp) = spawn_echo_backend("mirror-primary").await;
+    let shadow1_bodies = Arc::new(RwLock::new(Vec::<String>::new()));
+    let s1_ref = Arc::clone(&shadow1_bodies);
+    let (m_s1_addr, _stop_ms1) = spawn_http_mock(move |req| {
+        let bodies = Arc::clone(&s1_ref);
+        async move {
+            let b = req.into_body().collect().await.unwrap().to_bytes();
+            bodies
+                .write()
+                .push(String::from_utf8_lossy(&b).into_owned());
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(Full::new(Bytes::new()))
+                .unwrap()
+        }
+    })
+    .await;
+    let shadow2_bodies = Arc::new(RwLock::new(Vec::<String>::new()));
+    let s2_ref = Arc::clone(&shadow2_bodies);
+    let (m_s2_addr, _stop_ms2) = spawn_http_mock(move |req| {
+        let bodies = Arc::clone(&s2_ref);
+        async move {
+            let b = req.into_body().collect().await.unwrap().to_bytes();
+            bodies
+                .write()
+                .push(String::from_utf8_lossy(&b).into_owned());
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(Full::new(Bytes::new()))
+                .unwrap()
+        }
+    })
+    .await;
+
+    // Failover 1 (runtime 5xx + connect-error failover without healthCheck)
+    let fo1_prim_fail = Arc::new(AtomicBool::new(false));
+    let fo1_flag = Arc::clone(&fo1_prim_fail);
+    let (fo1_prim_addr, stop_fo1_prim) = spawn_http_mock(move |_req| {
+        let fail = Arc::clone(&fo1_flag);
+        async move {
+            if fail.load(Ordering::Relaxed) {
+                Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .body(Full::new(Bytes::from_static(b"primary-500")))
+                    .unwrap()
+            } else {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .body(Full::new(Bytes::from_static(b"primary-ok")))
+                    .unwrap()
+            }
+        }
+    })
+    .await;
+    let (fo1_fb_addr, _stop_fo1_fb) = spawn_http_mock(|_req| async {
+        Response::builder()
+            .status(StatusCode::OK)
+            .body(Full::new(Bytes::from_static(b"fallback-ok")))
+            .unwrap()
+    })
+    .await;
+
+    // Failover 2 (active healthCheck marks primary unhealthy -> bypasses primary completely)
+    let fo2_prim_healthy = Arc::new(AtomicBool::new(true));
+    let fo2_flag = Arc::clone(&fo2_prim_healthy);
+    let fo2_prim_req_hits = Arc::new(AtomicUsize::new(0));
+    let fo2_hits = Arc::clone(&fo2_prim_req_hits);
+    let (fo2_prim_addr, _stop_fo2_prim) = spawn_http_mock(move |req| {
+        let healthy = Arc::clone(&fo2_flag);
+        let hits = Arc::clone(&fo2_hits);
+        async move {
+            if req.uri().path() == "/hc" {
+                let st = if healthy.load(Ordering::Relaxed) {
+                    StatusCode::OK
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                };
+                return Response::builder()
+                    .status(st)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap();
+            }
+            hits.fetch_add(1, Ordering::Relaxed);
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(Full::new(Bytes::from_static(b"hc-primary-ok")))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let http_cfg: TraefikDynamicConfig = serde_json::from_value(serde_json::json!({
+        "http": {
+            "routers": {
+                "r-weighted": { "entryPoints": ["web"], "rule": "Host(`weighted.example.com`)", "service": "svc-weighted" },
+                "r-mirror": { "entryPoints": ["web"], "rule": "Host(`mirror.example.com`)", "service": "svc-mirror" },
+                "r-fo-rt": { "entryPoints": ["web"], "rule": "Host(`fo-rt.example.com`)", "service": "svc-fo-rt" },
+                "r-fo-hc": { "entryPoints": ["web"], "rule": "Host(`fo-hc.example.com`)", "service": "svc-fo-hc" }
+            },
+            "services": {
+                "svc-a": {
+                    "loadBalancer": {
+                        "servers": [
+                            { "url": format!("http://{a1_addr}") },
+                            { "url": format!("http://{a2_addr}") }
+                        ]
+                    }
+                },
+                "svc-b": {
+                    "loadBalancer": {
+                        "servers": [{ "url": format!("http://{b1_addr}") }]
+                    }
+                },
+                "svc-weighted": {
+                    "weighted": {
+                        "services": [
+                            { "name": "svc-a", "weight": 3 },
+                            { "name": "svc-b", "weight": 1 }
+                        ]
+                    }
+                },
+                "svc-m-prim": { "loadBalancer": { "servers": [{ "url": format!("http://{m_prim_addr}") }] } },
+                "svc-m-s1": { "loadBalancer": { "servers": [{ "url": format!("http://{m_s1_addr}") }] } },
+                "svc-m-s2": { "loadBalancer": { "servers": [{ "url": format!("http://{m_s2_addr}") }] } },
+                "svc-mirror": {
+                    "mirroring": {
+                        "service": "svc-m-prim",
+                        "maxBodySize": 16,
+                        "mirrors": [
+                            { "name": "svc-m-s1", "percent": 100 },
+                            { "name": "svc-m-s2", "percent": 100 }
+                        ]
+                    }
+                },
+                "svc-fo1-prim": { "loadBalancer": { "servers": [{ "url": format!("http://{fo1_prim_addr}") }] } },
+                "svc-fo1-fb": { "loadBalancer": { "servers": [{ "url": format!("http://{fo1_fb_addr}") }] } },
+                "svc-fo-rt": {
+                    "failover": {
+                        "service": "svc-fo1-prim",
+                        "fallback": "svc-fo1-fb"
+                    }
+                },
+                "svc-fo2-prim": {
+                    "loadBalancer": {
+                        "servers": [{ "url": format!("http://{fo2_prim_addr}") }],
+                        "healthCheck": { "path": "/hc", "interval": "40ms", "timeout": "500ms" }
+                    }
+                },
+                "svc-fo-hc": {
+                    "failover": {
+                        "service": "svc-fo2-prim",
+                        "fallback": "svc-fo1-fb"
+                    }
+                }
+            }
+        }
+    }))
+    .unwrap();
+
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    let opts = TranslatorOptions {
+        server: ServerConfig {
+            listen: gw_addr.to_string(),
+            ..Default::default()
+        },
+        http_entrypoint: "web".into(),
+        https_entrypoint: "websecure".into(),
+        web_middlewares: vec![],
+        websecure_middlewares: vec![],
+        api_base_url: "http://127.0.0.1:1/api/v1".into(),
+        insecure_skip_verify: true,
+        trust_ips: vec![],
+        disable_default_cf_ips: true,
+        allow_raw_resources: false,
+    };
+    let tr = translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &opts);
+    let state = GatewayState::from_pangolin(
+        &tr.gateway_config,
+        tr.pangolin_extras,
+        tr.route_specs,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let holder = Arc::new(ArcSwap::from_pointee(state));
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let gw_srv = tokio::spawn(async move {
+        let _ = serve_with_listener(gw_listener, holder, None, async move {
+            let _ = stop_rx.await;
+        })
+        .await;
+    });
+
+    let client = reqwest::Client::new();
+
+    // 1. Weighted: exact 3:1 across child-a (2 servers) and child-b (1 server)
+    let (mut c_a1, mut c_a2, mut c_b1) = (0usize, 0usize, 0usize);
+    for _ in 0..40 {
+        let v: serde_json::Value = client
+            .get(format!("http://{gw_addr}/w"))
+            .header(HOST, "weighted.example.com")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        match v["tag"].as_str().unwrap() {
+            "a1" => c_a1 += 1,
+            "a2" => c_a2 += 1,
+            "b1" => c_b1 += 1,
+            other => panic!("unexpected tag {other}"),
+        }
+    }
+    assert_eq!(c_a1, 15);
+    assert_eq!(c_a2, 15);
+    assert_eq!(c_b1, 10);
+
+    // 2. Mirroring: small body mirrored to BOTH shadows; oversized body (> maxBodySize=16) skipped
+    let r_m1 = client
+        .post(format!("http://{gw_addr}/shadow"))
+        .header(HOST, "mirror.example.com")
+        .body("small-payload")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_m1.status(), 200);
+    let r_m2 = client
+        .post(format!("http://{gw_addr}/shadow"))
+        .header(HOST, "mirror.example.com")
+        .body("this-payload-exceeds-sixteen-bytes-limit")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_m2.status(), 200);
+
+    for _ in 0..30 {
+        if !shadow1_bodies.read().is_empty() && !shadow2_bodies.read().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(*shadow1_bodies.read(), vec!["small-payload".to_string()]);
+    assert_eq!(*shadow2_bodies.read(), vec!["small-payload".to_string()]);
+
+    // 3a. Failover (runtime 5xx and connection refused)
+    let r_fo_ok = client
+        .get(format!("http://{gw_addr}/f"))
+        .header(HOST, "fo-rt.example.com")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(r_fo_ok, "primary-ok");
+
+    fo1_prim_fail.store(true, Ordering::Relaxed);
+    let r_fo_500 = client
+        .get(format!("http://{gw_addr}/f"))
+        .header(HOST, "fo-rt.example.com")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(
+        r_fo_500, "fallback-ok",
+        "failover must switch to fallback when primary returns 500"
+    );
+
+    // Shut down primary completely (connection refused) -> still serves fallback!
+    let _ = stop_fo1_prim.send(true);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let r_fo_down = client
+        .get(format!("http://{gw_addr}/f"))
+        .header(HOST, "fo-rt.example.com")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(
+        r_fo_down, "fallback-ok",
+        "failover must switch to fallback when primary is unreachable"
+    );
+
+    // 3b. Failover with active healthCheck: unhealthy primary is skipped directly; recovers when healthy
+    let r_hc_ok = client
+        .get(format!("http://{gw_addr}/f"))
+        .header(HOST, "fo-hc.example.com")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(r_hc_ok, "hc-primary-ok");
+
+    fo2_prim_healthy.store(false, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let hits_before = fo2_prim_req_hits.load(Ordering::Relaxed);
+    for _ in 0..4 {
+        let body = client
+            .get(format!("http://{gw_addr}/f"))
+            .header(HOST, "fo-hc.example.com")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, "fallback-ok");
+    }
+    assert_eq!(
+        fo2_prim_req_hits.load(Ordering::Relaxed),
+        hits_before,
+        "unhealthy primary should be bypassed directly without sending requests to it"
+    );
+
+    // Restore primary health -> traffic automatically returns to primary
+    fo2_prim_healthy.store(true, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let r_hc_recovered = client
+        .get(format!("http://{gw_addr}/f"))
+        .header(HOST, "fo-hc.example.com")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(r_hc_recovered, "hc-primary-ok");
+
+    let _ = stop_tx.send(());
+    let _ = gw_srv.await;
+}

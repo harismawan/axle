@@ -1234,6 +1234,12 @@ impl CompiledBackend {
             None
         };
 
+        if cfg.http1_only && cfg.http2_only {
+            return Err(ConfigError::Compile(
+                "backend cannot set both 'http1_only' and 'http2_only'".into(),
+            ));
+        }
+
         let effective_tls = match (&cfg.tls, &cfg.discovery) {
             (Some(tls), Some(disc)) if disc.scheme.eq_ignore_ascii_case("https") => {
                 let mut t = tls.clone();
@@ -1251,13 +1257,47 @@ impl CompiledBackend {
             (other, _) => other.clone(),
         };
 
-        let (client, ws_client) = if let Some(tls_cfg) = &effective_tls {
+        let has_transport_override = cfg.connect_timeout.is_some()
+            || cfg.pool_max_idle_per_host.is_some()
+            || cfg.pool_idle_timeout.is_some()
+            || cfg.http2_keep_alive_interval.is_some()
+            || cfg.http2_keep_alive_timeout.is_some();
+
+        let (client, ws_client) = if effective_tls.is_some()
+            || has_transport_override
+            || cfg.http1_only
+        {
+            let tls_cfg = effective_tls.unwrap_or_default();
+            let mut effective_server_owned;
+            let effective_server: &ServerConfig = if has_transport_override {
+                effective_server_owned = server_cfg.clone();
+                if let Some(d) = cfg.connect_timeout {
+                    effective_server_owned.connect_timeout = Some(d);
+                }
+                if let Some(max_idle) = cfg.pool_max_idle_per_host {
+                    effective_server_owned.pool_max_idle_per_host = max_idle;
+                }
+                if let Some(d) = cfg.pool_idle_timeout {
+                    effective_server_owned.pool_idle_timeout = d;
+                }
+                if let Some(d) = cfg.http2_keep_alive_interval {
+                    effective_server_owned.upstream_http2_keep_alive_interval = Some(d);
+                }
+                if let Some(d) = cfg.http2_keep_alive_timeout {
+                    effective_server_owned.upstream_http2_keep_alive_timeout = d;
+                }
+                &effective_server_owned
+            } else {
+                server_cfg
+            };
             let mode = if cfg.http2_only {
                 UpstreamProtocolMode::Http2Only
+            } else if cfg.http1_only {
+                UpstreamProtocolMode::Http1Only
             } else {
                 UpstreamProtocolMode::Auto
             };
-            let key = CustomTlsClientKey::new(server_cfg, tls_cfg, mode);
+            let key = CustomTlsClientKey::new(effective_server, &tls_cfg, mode);
             let built = reuse_or_init_dedup(
                 key,
                 prev_state.map(|p| &p.custom_tls_clients),
@@ -1266,13 +1306,20 @@ impl CompiledBackend {
                 || format!("endpoint {ep_metrics_key} backend[{backend_idx}] upstream_tls_client"),
                 || {
                     Ok(Arc::new(build_custom_upstream_client_with_mode(
-                        server_cfg, tls_cfg, mode,
+                        effective_server,
+                        &tls_cfg,
+                        mode,
                     )?))
                 },
             )?;
-            let ws_built = if !cfg.http2_only {
-                let ws_key =
-                    CustomTlsClientKey::new(server_cfg, tls_cfg, UpstreamProtocolMode::Http1Only);
+            let ws_built = if mode == UpstreamProtocolMode::Http1Only {
+                Some(Arc::clone(&built))
+            } else if !cfg.http2_only {
+                let ws_key = CustomTlsClientKey::new(
+                    effective_server,
+                    &tls_cfg,
+                    UpstreamProtocolMode::Http1Only,
+                );
                 Some(reuse_or_init_dedup(
                     ws_key,
                     prev_state.map(|p| &p.custom_tls_clients),
@@ -1285,8 +1332,8 @@ impl CompiledBackend {
                     },
                     || {
                         Ok(Arc::new(build_custom_upstream_client_with_mode(
-                            server_cfg,
-                            tls_cfg,
+                            effective_server,
+                            &tls_cfg,
                             UpstreamProtocolMode::Http1Only,
                         )?))
                     },
@@ -1438,6 +1485,16 @@ impl CompiledBackend {
             cluster_cb_id,
             metrics: registry.register_backend_key(ep_metrics_key, backend_idx),
         })
+    }
+
+    /// Returns `true` if this backend currently has at least one healthy, non-ejected host.
+    #[inline]
+    pub fn has_available_host(&self) -> bool {
+        if let Some(pool) = &self.health_pool {
+            pool.has_available_host()
+        } else {
+            !self.hosts.is_empty()
+        }
     }
 
     /// Lock-free round-robin / weighted starting cursor.
@@ -2021,6 +2078,8 @@ pub struct CompiledMirror {
     /// Fixed-point sampling rate in parts-per-million (`0..=1_000_000`, where `1_000_000` == `100%`).
     ppm: u32,
     counter: AtomicU64,
+    /// Optional per-mirror maximum buffered request body bytes (always capped at 1 MiB at runtime).
+    pub max_body_size: Option<usize>,
 }
 
 impl CompiledMirror {
@@ -2054,6 +2113,15 @@ pub enum CompiledPathOp {
     },
 }
 
+/// `SameSite` attribute for Traefik/Pangolin sticky session cookies.
+#[cfg(feature = "pangolin")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CookieSameSite {
+    None,
+    Lax,
+    Strict,
+}
+
 /// Pre-compiled cookie-based sticky session config (`loadBalancer.sticky.cookie`) with precomputed
 /// host hashes so no SHA-256 work occurs per request.
 #[cfg(feature = "pangolin")]
@@ -2062,13 +2130,27 @@ pub struct CompiledStickyCookie {
     pub name: String,
     pub secure: bool,
     pub http_only: bool,
+    pub same_site: Option<CookieSameSite>,
+    pub max_age: Option<i64>,
+    pub path: String,
+    pub domain: Option<String>,
     /// `(host_url, 16-char sha256 hex hash)` aligned 1:1 with `backend.hosts`.
     pub host_hashes: Vec<(String, String)>,
 }
 
 #[cfg(feature = "pangolin")]
 impl CompiledStickyCookie {
-    pub fn compile(name: String, secure: bool, http_only: bool, hosts: &[String]) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile(
+        name: String,
+        secure: bool,
+        http_only: bool,
+        same_site: Option<CookieSameSite>,
+        max_age: Option<i64>,
+        path: String,
+        domain: Option<String>,
+        hosts: &[String],
+    ) -> Self {
         use sha2::{Digest, Sha256};
         use std::fmt::Write as _;
 
@@ -2087,6 +2169,10 @@ impl CompiledStickyCookie {
             name,
             secure,
             http_only,
+            same_site,
+            max_age,
+            path,
+            domain,
             host_hashes,
         }
     }
@@ -2098,13 +2184,30 @@ impl CompiledStickyCookie {
     }
 
     pub fn build_set_cookie_for_index(&self, host_idx: usize) -> Option<HeaderValue> {
+        use std::fmt::Write as _;
+
         let (_, hash) = self.host_hashes.get(host_idx)?;
-        let mut val = format!("{}={hash}; Path=/", self.name);
+        let mut val = format!("{}={hash}; Path={}", self.name, self.path);
+        if let Some(ref domain) = self.domain {
+            val.push_str("; Domain=");
+            val.push_str(domain);
+        }
+        if let Some(max_age) = self.max_age {
+            let _ = write!(val, "; Max-Age={max_age}");
+        }
         if self.http_only {
             val.push_str("; HttpOnly");
         }
         if self.secure {
             val.push_str("; Secure");
+        }
+        if let Some(same_site) = self.same_site {
+            val.push_str("; SameSite=");
+            val.push_str(match same_site {
+                CookieSameSite::None => "None",
+                CookieSameSite::Lax => "Lax",
+                CookieSameSite::Strict => "Strict",
+            });
         }
         HeaderValue::from_str(&val).ok()
     }
@@ -2472,7 +2575,9 @@ pub struct CompiledEndpoint {
     pub static_status: Option<StatusCode>,
     pub static_files: Option<Arc<crate::proxy::l7::static_files::CompiledStaticFiles>>,
     pub mirror: Option<Arc<CompiledMirror>>,
+    pub extra_mirrors: Vec<Arc<CompiledMirror>>,
     pub backends: Vec<CompiledBackend>,
+    pub fallback_backends: Vec<CompiledBackend>,
     pub metrics: Arc<EndpointMetrics>,
     #[cfg(feature = "pangolin")]
     pub pangolin: Option<Box<CompiledPangolinEndpoint>>,
@@ -2614,10 +2719,22 @@ struct HealthCheckFingerprint {
     healthy_threshold: u32,
     unhealthy_threshold: u32,
     expected_status: u16,
+    scheme: Option<String>,
+    port: Option<u16>,
+    hostname: Option<String>,
+    headers: Vec<(String, String)>,
+    accept_2xx_3xx: bool,
+    follow_redirects: bool,
 }
 
 impl HealthCheckFingerprint {
     fn from_cfg(cfg: &HealthCheckConfig) -> Self {
+        let mut headers: Vec<(String, String)> = cfg
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        headers.sort();
         Self {
             path: cfg.path.clone(),
             interval: cfg.interval,
@@ -2625,6 +2742,12 @@ impl HealthCheckFingerprint {
             healthy_threshold: cfg.healthy_threshold,
             unhealthy_threshold: cfg.unhealthy_threshold,
             expected_status: cfg.expected_status,
+            scheme: cfg.scheme.as_deref().map(|s| s.to_ascii_lowercase()),
+            port: cfg.port,
+            hostname: cfg.hostname.clone(),
+            headers,
+            accept_2xx_3xx: cfg.accept_2xx_3xx,
+            follow_redirects: cfg.follow_redirects,
         }
     }
 }
@@ -3056,6 +3179,9 @@ fn file_stamp(path: Option<&str>) -> Option<(u64, u64, [u8; 32])> {
     use sha2::{Digest, Sha256};
     let p = path?;
     let meta = std::fs::metadata(p).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
     let mtime_ns = meta
         .modified()
         .ok()
@@ -3063,8 +3189,8 @@ fn file_stamp(path: Option<&str>) -> Option<(u64, u64, [u8; 32])> {
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
     // Hash PEM contents (up to 4 MiB) so same-second equal-length rotations still trigger reload.
-    let hash: [u8; 32] = if meta.len() <= 4 * 1024 * 1024 {
-        std::fs::read(p)
+    let hash: [u8; 32] = if meta.len() <= crate::tls::MAX_TLS_FILE_BYTES as u64 {
+        crate::tls::read_bounded_tls_file(p, "tls file stamp", crate::tls::MAX_TLS_FILE_BYTES)
             .ok()
             .map(|b| Sha256::digest(&b).into())
             .unwrap_or([0u8; 32])
@@ -3080,6 +3206,7 @@ struct CustomTlsClientKey {
     tls: BackendTlsConfig,
     proto_mode: UpstreamProtocolMode,
     file_stamps: [Option<(u64, u64, [u8; 32])>; 3],
+    ca_files_stamps: Vec<Option<(u64, u64, [u8; 32])>>,
 }
 
 impl CustomTlsClientKey {
@@ -3097,6 +3224,11 @@ impl CustomTlsClientKey {
                 file_stamp(tls.client_cert_file.as_deref()),
                 file_stamp(tls.client_key_file.as_deref()),
             ],
+            ca_files_stamps: tls
+                .ca_files
+                .iter()
+                .map(|p| file_stamp(Some(p.as_str())))
+                .collect(),
         }
     }
 }
@@ -3544,39 +3676,68 @@ impl CompiledEndpoint {
             )?);
         }
 
-        let mirror = match &cfg.mirror {
-            Some(m) => {
-                if !m.percentage.is_finite() || !(0.0..=100.0).contains(&m.percentage) {
-                    return Err(ConfigError::Compile(format!(
-                        "invalid mirror percentage {}",
-                        m.percentage
-                    )));
-                }
-                let ppm = ((m.percentage * 10_000.0).round() as i64).clamp(0, 1_000_000) as u32;
-                let backend = CompiledBackend::compile(
-                    &m.backend,
-                    ep_timeout,
-                    defaults.server,
-                    &ep_id,
-                    &metrics_key,
-                    usize::MAX,
-                    &merged_req_hdrs,
-                    &add_request_headers,
-                    &remove_request_headers,
-                    registry,
-                    prev_state,
-                    next_state,
-                    resets,
-                    defaults.cluster,
-                )?;
-                Some(Arc::new(CompiledMirror {
-                    backend: Arc::new(backend),
-                    ppm,
-                    counter: AtomicU64::new(0),
-                }))
+        let mut fallback_backends = Vec::with_capacity(cfg.fallback_backends.len());
+        for (idx, fb_cfg) in cfg.fallback_backends.iter().enumerate() {
+            fallback_backends.push(CompiledBackend::compile(
+                fb_cfg,
+                ep_timeout,
+                defaults.server,
+                &ep_id,
+                &metrics_key,
+                1_000_000usize.saturating_add(idx),
+                &merged_req_hdrs,
+                &add_request_headers,
+                &remove_request_headers,
+                registry,
+                prev_state,
+                next_state,
+                resets,
+                defaults.cluster,
+            )?);
+        }
+
+        let mut compile_mirror = |m: &super::MirrorConfig,
+                                  slot_idx: usize|
+         -> Result<Arc<CompiledMirror>, ConfigError> {
+            if !m.percentage.is_finite() || !(0.0..=100.0).contains(&m.percentage) {
+                return Err(ConfigError::Compile(format!(
+                    "invalid mirror percentage {}",
+                    m.percentage
+                )));
             }
+            let ppm = ((m.percentage * 10_000.0).round() as i64).clamp(0, 1_000_000) as u32;
+            let backend = CompiledBackend::compile(
+                &m.backend,
+                ep_timeout,
+                defaults.server,
+                &ep_id,
+                &metrics_key,
+                slot_idx,
+                &merged_req_hdrs,
+                &add_request_headers,
+                &remove_request_headers,
+                registry,
+                prev_state,
+                next_state,
+                resets,
+                defaults.cluster,
+            )?;
+            Ok(Arc::new(CompiledMirror {
+                backend: Arc::new(backend),
+                ppm,
+                counter: AtomicU64::new(0),
+                max_body_size: m.max_body_size,
+            }))
+        };
+
+        let mirror = match &cfg.mirror {
+            Some(m) => Some(compile_mirror(m, usize::MAX)?),
             None => None,
         };
+        let mut extra_mirrors = Vec::with_capacity(cfg.extra_mirrors.len());
+        for (idx, m) in cfg.extra_mirrors.iter().enumerate() {
+            extra_mirrors.push(compile_mirror(m, usize::MAX - 1 - idx)?);
+        }
 
         let (cache, cluster_cache) = match cfg.cache_ttl {
             Some(ttl) => {
@@ -3665,6 +3826,7 @@ impl CompiledEndpoint {
         };
         let has_preserve_host = backends
             .iter()
+            .chain(fallback_backends.iter())
             .any(|b| matches!(b.host_override, HostOverride::Preserve));
         let cache_varies_by_host = has_variable_host || has_preserve_host;
         let needs_path_validation = match cfg.path_type {
@@ -3706,7 +3868,9 @@ impl CompiledEndpoint {
             static_status,
             static_files,
             mirror,
+            extra_mirrors,
             backends,
+            fallback_backends,
             metrics,
             #[cfg(feature = "pangolin")]
             pangolin: None,
@@ -4099,7 +4263,14 @@ impl CompiledGateway {
                 activate_rl(rl);
             }
             let mirror_backend = ep.mirror.as_ref().map(|m| m.backend.as_ref());
-            for backend in ep.backends.iter().chain(mirror_backend) {
+            let extra_mirror_backends = ep.extra_mirrors.iter().map(|m| m.backend.as_ref());
+            for backend in ep
+                .backends
+                .iter()
+                .chain(ep.fallback_backends.iter())
+                .chain(mirror_backend)
+                .chain(extra_mirror_backends)
+            {
                 if let Some(pool) = &backend.health_pool {
                     if let (Some(handle), Some(pool_id)) = (
                         cluster.filter(|h| h.cfg.health.enabled),

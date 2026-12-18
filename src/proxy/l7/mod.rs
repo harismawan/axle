@@ -30,8 +30,8 @@ use crate::proxy::l7::fast_http1::{
     FastHttp1Stream, FastPoolConfig, FastPoolHandle, ProxyBodyError,
 };
 use crate::proxy::l7::passthrough::{
-    execute_passthrough, is_h2_websocket_connect, is_websocket_upgrade, PassthroughBody,
-    PassthroughReqBody, WsTunnelTracker, WsUpgradeMode,
+    execute_passthrough, execute_passthrough_backend, is_h2_websocket_connect,
+    is_websocket_upgrade, PassthroughBody, PassthroughReqBody, WsTunnelTracker, WsUpgradeMode,
 };
 use crate::proxy::l7::upstream::UpstreamHeaderCtx;
 use crate::router::{RouteMatch, Router};
@@ -510,10 +510,20 @@ impl GatewayState {
                 .all_endpoints()
                 .flat_map(|ep| {
                     let key = ep.metrics_key.clone();
+                    let fb_keys = (0..ep.fallback_backends.len()).map({
+                        let key = key.clone();
+                        move |idx| (key.clone(), 1_000_000usize.saturating_add(idx))
+                    });
                     let mirror_key = ep.mirror.as_ref().map(|_| (key.clone(), usize::MAX));
+                    let extra_mirror_keys = (0..ep.extra_mirrors.len()).map({
+                        let key = key.clone();
+                        move |idx| (key.clone(), usize::MAX - 1 - idx)
+                    });
                     (0..ep.backends.len())
                         .map(move |idx| (key.clone(), idx))
+                        .chain(fb_keys)
                         .chain(mirror_key)
+                        .chain(extra_mirror_keys)
                 })
                 .collect();
             metrics.prune_unused(&active_endpoints, &active_backends);
@@ -534,7 +544,14 @@ impl GatewayState {
         if spawn_bg && tokio::runtime::Handle::try_current().is_ok() {
             for ep in compiled.all_endpoints() {
                 let mirror_backend = ep.mirror.as_ref().map(|m| m.backend.as_ref());
-                for backend in ep.backends.iter().chain(mirror_backend) {
+                let extra_mirror_backends = ep.extra_mirrors.iter().map(|m| m.backend.as_ref());
+                for backend in ep
+                    .backends
+                    .iter()
+                    .chain(ep.fallback_backends.iter())
+                    .chain(mirror_backend)
+                    .chain(extra_mirror_backends)
+                {
                     if let Some(pool) = &backend.health_pool {
                         let (host_override_bytes, preserve_host) = match &backend.host_override {
                             HostOverride::Default => (None, false),
@@ -933,9 +950,21 @@ fn append_operational_metrics(state: &GatewayState, out: &mut String) {
             .enumerate()
             .map(|(i, b)| (i.to_string(), b))
             .chain(
+                ep.fallback_backends
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| (format!("fallback-{i}"), b)),
+            )
+            .chain(
                 ep.mirror
                     .as_ref()
                     .map(|m| ("mirror".to_string(), m.backend.as_ref())),
+            )
+            .chain(
+                ep.extra_mirrors
+                    .iter()
+                    .enumerate()
+                    .map(|(i, m)| (format!("mirror-{}", i + 1), m.backend.as_ref())),
             );
 
         for (b_label, backend) in indexed_backends {
@@ -3746,25 +3775,35 @@ async fn dispatch_request<'a>(
     // Never pre-buffer streaming gRPC requests without Content-Length (prevents bidi stream deadlock)
     // or request bodies larger than MAX_MIRROR_BODY_BYTES (prevents mirror RAM amplification).
     // Only inspect Content-Type and mirror permits when the endpoint actually configures a mirror.
-    let mirror_target = if let Some(mirror) = &endpoint.mirror {
-        let is_unbounded_grpc_stream = has_incoming_body
-            && parsed_content_length.is_none()
-            && is_grpc_content_type(&parts.headers);
-        let mirror_body_too_large =
-            parsed_content_length.is_some_and(|cl| cl > MAX_MIRROR_BODY_BYTES as u64);
-        if client_upgrade.is_none()
-            && !is_unbounded_grpc_stream
-            && !mirror_body_too_large
-            && state.mirror_semaphore.available_permits() > 0
-            && mirror.should_mirror()
-        {
-            Some(Arc::clone(mirror))
-        } else {
-            None
+    let mut mirror_targets: SmallVec<[(Arc<crate::config::compiled::CompiledMirror>, usize); 2]> =
+        SmallVec::new();
+    let is_unbounded_grpc_stream = (endpoint.mirror.is_some()
+        || !endpoint.extra_mirrors.is_empty()
+        || !endpoint.fallback_backends.is_empty())
+        && has_incoming_body
+        && parsed_content_length.is_none()
+        && is_grpc_content_type(&parts.headers);
+    if (endpoint.mirror.is_some() || !endpoint.extra_mirrors.is_empty())
+        && client_upgrade.is_none()
+        && !is_unbounded_grpc_stream
+        && state.mirror_semaphore.available_permits() > 0
+    {
+        for mirror in endpoint.mirror.iter().chain(endpoint.extra_mirrors.iter()) {
+            let cap = mirror
+                .max_body_size
+                .map_or(MAX_MIRROR_BODY_BYTES, |s| s.min(MAX_MIRROR_BODY_BYTES));
+            let too_large = parsed_content_length.is_some_and(|cl| cl > cap as u64);
+            if !too_large && mirror.should_mirror() {
+                mirror_targets.push((Arc::clone(mirror), cap));
+            }
         }
-    } else {
-        None
-    };
+    }
+    let max_selected_mirror_cap = mirror_targets.iter().map(|(_, c)| *c).max().unwrap_or(0);
+    let can_buffer_for_failover = !endpoint.fallback_backends.is_empty()
+        && client_upgrade.is_none()
+        && !is_unbounded_grpc_stream
+        && parsed_content_length.is_none_or(|cl| cl <= MAX_MIRROR_BODY_BYTES as u64)
+        && (max_body <= MAX_MIRROR_BODY_BYTES || parsed_content_length.is_some());
 
     enum PreparedReqBody {
         Buffered(Bytes),
@@ -3775,12 +3814,13 @@ async fn dispatch_request<'a>(
     let prepared_body = match endpoint.output_encoding {
         OutputEncoding::NoOp => {
             if client_upgrade.is_some() || incoming_body.is_end_stream() {
-                if mirror_target.is_some() {
+                if !mirror_targets.is_empty() {
                     mirror_body = Some(Bytes::new());
                 }
                 PreparedReqBody::Passthrough(PassthroughReqBody::Empty)
-            } else if mirror_target.is_some()
-                && (max_body <= MAX_MIRROR_BODY_BYTES || parsed_content_length.is_some())
+            } else if (!mirror_targets.is_empty()
+                && (max_body <= max_selected_mirror_cap || parsed_content_length.is_some()))
+                || can_buffer_for_failover
             {
                 let req_body =
                     match read_incoming_body_bounded(incoming_body, max_body, endpoint_deadline)
@@ -3789,7 +3829,7 @@ async fn dispatch_request<'a>(
                         Ok(b) => b,
                         Err(resp) => return (resp, matched_ep),
                     };
-                if req_body.len() <= MAX_MIRROR_BODY_BYTES {
+                if !mirror_targets.is_empty() && req_body.len() <= max_selected_mirror_cap {
                     mirror_body = Some(req_body.clone());
                 }
                 PreparedReqBody::Passthrough(PassthroughReqBody::Buffered(req_body))
@@ -3806,7 +3846,7 @@ async fn dispatch_request<'a>(
                     Err(resp) => return (resp, matched_ep),
                 }
             };
-            if mirror_target.is_some() && req_body.len() <= MAX_MIRROR_BODY_BYTES {
+            if !mirror_targets.is_empty() && req_body.len() <= max_selected_mirror_cap {
                 mirror_body = Some(req_body.clone());
             }
             PreparedReqBody::Buffered(req_body)
@@ -3825,24 +3865,29 @@ async fn dispatch_request<'a>(
         normalize_xf_host,
     );
 
-    // 8b. Acquire bounded permit AFTER body readiness (prevents slow-loris permit starvation) and spawn mirror
-    if let (Some(mirror), Some(m_body)) = (mirror_target, mirror_body) {
-        if let Ok(permit) = state.mirror_semaphore.clone().try_acquire_owned() {
-            spawn_mirror_request(
-                state,
-                endpoint,
-                mirror,
-                permit,
-                upstream_method,
-                path,
-                &parts.headers,
-                parts.uri.authority(),
-                &forwarding_headers,
-                &propagated_headers,
-                &matched.params,
-                filtered_query.as_deref(),
-                m_body,
-            );
+    // 8b. Acquire bounded permit AFTER body readiness (prevents slow-loris permit starvation) and spawn mirror(s)
+    if let Some(m_body) = mirror_body {
+        for (mirror, cap) in mirror_targets {
+            if m_body.len() > cap {
+                continue;
+            }
+            if let Ok(permit) = state.mirror_semaphore.clone().try_acquire_owned() {
+                spawn_mirror_request(
+                    state,
+                    endpoint,
+                    mirror,
+                    permit,
+                    upstream_method,
+                    effective_path,
+                    effective_req_headers,
+                    parts.uri.authority(),
+                    &forwarding_headers,
+                    &propagated_headers,
+                    &matched.params,
+                    filtered_query.as_deref(),
+                    m_body.clone(),
+                );
+            }
         }
     }
 
@@ -3869,47 +3914,179 @@ async fn dispatch_request<'a>(
     let exec_result = tokio::time::timeout_at(outer_safety_deadline, async {
         match prepared_body {
             PreparedReqBody::Passthrough(req_body) => {
-                let Some(first_backend) = endpoint.backends.first() else {
-                    return Err(aggregate::BackendCallError {
-                        status: StatusCode::SERVICE_UNAVAILABLE,
-                        message: "no upstream backends configured".into(),
-                    });
-                };
-                let is_h1_ws_upstream = client_upgrade.is_some()
-                    && !first_backend.http2_only
-                    && (ws_mode == WsUpgradeMode::Http2Connect
-                        || (ws_mode == WsUpgradeMode::Http1
-                            && is_websocket_upgrade(effective_req_headers)));
-                let upstream_client = if is_h1_ws_upstream {
-                    first_backend.select_ws_client(&state.h1_client)
+                let res = if endpoint.fallback_backends.is_empty() {
+                    let Some(first_backend) = endpoint.backends.first() else {
+                        return Err(aggregate::BackendCallError {
+                            status: StatusCode::SERVICE_UNAVAILABLE,
+                            message: "no upstream backends configured".into(),
+                        });
+                    };
+                    let is_h1_ws_upstream = client_upgrade.is_some()
+                        && !first_backend.http2_only
+                        && (ws_mode == WsUpgradeMode::Http2Connect
+                            || (ws_mode == WsUpgradeMode::Http1
+                                && is_websocket_upgrade(effective_req_headers)));
+                    let upstream_client = if is_h1_ws_upstream {
+                        first_backend.select_ws_client(&state.h1_client)
+                    } else {
+                        first_backend.select_client(&state.client, &state.h2_client)
+                    };
+                    execute_passthrough(
+                        upstream_client,
+                        Some(&state.fast_pool),
+                        &state.metrics,
+                        state.config.server.metrics_enabled,
+                        endpoint,
+                        upstream_method,
+                        effective_path,
+                        effective_req_headers,
+                        parts.uri.authority(),
+                        &forwarding_headers,
+                        &propagated_headers,
+                        &matched.params,
+                        filtered_query.as_deref(),
+                        req_body,
+                        client_upgrade,
+                        ws_mode,
+                        ws_tracker,
+                        is_cacheable,
+                        is_head && !(is_cacheable && matched.head_fallback_to_get),
+                        max_body,
+                        endpoint_deadline,
+                        state.config.tracing_enabled,
+                    )
+                    .await?
                 } else {
-                    first_backend.select_client(&state.client, &state.h2_client)
+                    let Some(first_backend) = endpoint.backends.first() else {
+                        return Err(aggregate::BackendCallError {
+                            status: StatusCode::SERVICE_UNAVAILABLE,
+                            message: "no upstream backends configured".into(),
+                        });
+                    };
+                    let total_candidates = 1 + endpoint.fallback_backends.len();
+                    let replay_bytes = match &req_body {
+                        PassthroughReqBody::Empty => Some(Bytes::new()),
+                        PassthroughReqBody::Buffered(b) => Some(b.clone()),
+                        _ => None,
+                    };
+                    let mut initial_body = Some(req_body);
+                    let mut pending_upgrade = client_upgrade;
+                    let mut final_res: Option<
+                        Result<passthrough::PassthroughResponse, aggregate::BackendCallError>,
+                    > = None;
+
+                    for (idx, candidate) in std::iter::once(first_backend)
+                        .chain(endpoint.fallback_backends.iter())
+                        .enumerate()
+                    {
+                        let has_more = idx + 1 < total_candidates;
+                        if has_more && !candidate.has_available_host() {
+                            tracing::debug!(
+                                candidate_idx = idx,
+                                "failover backend has no available hosts; failing over to fallback"
+                            );
+                            continue;
+                        }
+                        let attempt_body = if let Some(b) = initial_body.take() {
+                            b
+                        } else if let Some(ref rb) = replay_bytes {
+                            if rb.is_empty() {
+                                PassthroughReqBody::Empty
+                            } else {
+                                PassthroughReqBody::Buffered(rb.clone())
+                            }
+                        } else {
+                            break;
+                        };
+                        let is_ws_req = pending_upgrade.is_some();
+                        let is_h1_ws_upstream = is_ws_req
+                            && !candidate.http2_only
+                            && (ws_mode == WsUpgradeMode::Http2Connect
+                                || (ws_mode == WsUpgradeMode::Http1
+                                    && is_websocket_upgrade(effective_req_headers)));
+                        let upstream_client = if is_h1_ws_upstream {
+                            candidate.select_ws_client(&state.h1_client)
+                        } else {
+                            candidate.select_client(&state.client, &state.h2_client)
+                        };
+                        let attempt_upgrade = pending_upgrade.take();
+                        let res = execute_passthrough_backend(
+                            upstream_client,
+                            Some(&state.fast_pool),
+                            &state.metrics,
+                            state.config.server.metrics_enabled,
+                            endpoint,
+                            candidate,
+                            idx == 0,
+                            upstream_method,
+                            effective_path,
+                            effective_req_headers,
+                            parts.uri.authority(),
+                            &forwarding_headers,
+                            &propagated_headers,
+                            &matched.params,
+                            filtered_query.as_deref(),
+                            attempt_body,
+                            attempt_upgrade,
+                            ws_mode,
+                            ws_tracker,
+                            is_cacheable,
+                            is_head && !(is_cacheable && matched.head_fallback_to_get),
+                            max_body,
+                            endpoint_deadline,
+                            state.config.tracing_enabled,
+                        )
+                        .await;
+                        match res {
+                            Ok(r) => {
+                                if has_more
+                                    && !is_ws_req
+                                    && replay_bytes.is_some()
+                                    && r.status.is_server_error()
+                                {
+                                    tracing::debug!(
+                                        candidate_idx = idx,
+                                        status = r.status.as_u16(),
+                                        "failover primary returned 5xx; failing over to fallback"
+                                    );
+                                    final_res = Some(Ok(r));
+                                    continue;
+                                }
+                                final_res = Some(Ok(r));
+                                break;
+                            }
+                            Err(err) => {
+                                let is_client_err = matches!(
+                                    err.status,
+                                    StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE
+                                );
+                                if has_more
+                                    && !is_ws_req
+                                    && !is_client_err
+                                    && replay_bytes.is_some()
+                                {
+                                    tracing::debug!(
+                                        candidate_idx = idx,
+                                        status = err.status.as_u16(),
+                                        error = %err.message,
+                                        "failover primary failed; failing over to fallback"
+                                    );
+                                    final_res = Some(Err(err));
+                                    continue;
+                                }
+                                final_res = Some(Err(err));
+                                break;
+                            }
+                        }
+                    }
+
+                    final_res.unwrap_or_else(|| {
+                        Err(aggregate::BackendCallError {
+                            status: StatusCode::SERVICE_UNAVAILABLE,
+                            message: "all failover backends unavailable".into(),
+                        })
+                    })?
                 };
-                let res = execute_passthrough(
-                    upstream_client,
-                    Some(&state.fast_pool),
-                    &state.metrics,
-                    state.config.server.metrics_enabled,
-                    endpoint,
-                    upstream_method,
-                    effective_path,
-                    effective_req_headers,
-                    parts.uri.authority(),
-                    &forwarding_headers,
-                    &propagated_headers,
-                    &matched.params,
-                    filtered_query.as_deref(),
-                    req_body,
-                    client_upgrade,
-                    ws_mode,
-                    ws_tracker,
-                    is_cacheable,
-                    is_head && !(is_cacheable && matched.head_fallback_to_get),
-                    max_body,
-                    endpoint_deadline,
-                    state.config.tracing_enabled,
-                )
-                .await?;
                 match res.body {
                     PassthroughBody::Buffered(body) => {
                         let upstream_cacheable = is_response_cacheable_for_endpoint(
