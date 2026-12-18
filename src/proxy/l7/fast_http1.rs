@@ -967,11 +967,15 @@ async fn execute_fast_http1_inner(
         });
     }
 
-    let compress_eligible = header_ctx
-        .endpoint
-        .compression
-        .as_ref()
-        .is_some_and(|c| c.enabled && c.could_compress_headers(&head.headers));
+    #[cfg(feature = "pangolin")]
+    let compress_eligible = header_ctx.endpoint.pangolin.is_some()
+        && header_ctx
+            .endpoint
+            .compression
+            .as_ref()
+            .is_some_and(|c| c.enabled && c.could_compress_headers(&head.headers));
+    #[cfg(not(feature = "pangolin"))]
+    let compress_eligible = false;
     #[cfg(feature = "pangolin")]
     let auto_detect_eligible = header_ctx
         .endpoint

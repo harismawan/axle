@@ -693,11 +693,16 @@ pub async fn execute_passthrough(
                             status.is_server_error(),
                         );
 
+                        #[cfg(feature = "pangolin")]
+                        let pangolin_compress = !is_ws
+                            && endpoint.pangolin.is_some()
+                            && endpoint.compression.as_ref().is_some_and(|c| {
+                                c.enabled && c.could_compress_headers(&fresp.headers)
+                            });
+                        #[cfg(not(feature = "pangolin"))]
+                        let pangolin_compress = false;
                         let want_buffered = must_buffer_resp
-                            || (!is_ws
-                                && endpoint.compression.as_ref().is_some_and(|c| {
-                                    c.enabled && c.could_compress_headers(&fresp.headers)
-                                }))
+                            || pangolin_compress
                             || (content_type_auto_detect
                                 && !fresp.headers.contains_key(http::header::CONTENT_TYPE));
                         let body = match fresp.body {
@@ -1196,7 +1201,9 @@ pub async fn execute_passthrough(
         let (mut resp_parts, resp_body) = resp.into_parts();
         strip_hop_by_hop_in_place(&mut resp_parts.headers, false, preserve_content_length);
 
+        #[cfg(feature = "pangolin")]
         let compress_buffer = !is_ws
+            && endpoint.pangolin.is_some()
             && endpoint.compression.as_ref().is_some_and(|c| {
                 c.enabled
                     && c.could_compress_headers(&resp_parts.headers)
@@ -1207,6 +1214,8 @@ pub async fn execute_passthrough(
                         .and_then(|s| s.trim().parse::<usize>().ok())
                         .is_none_or(|cl| cl <= effective_resp_max_bytes)
             });
+        #[cfg(not(feature = "pangolin"))]
+        let compress_buffer = false;
         let auto_detect_buffer = content_type_auto_detect
             && !resp_parts.headers.contains_key(http::header::CONTENT_TYPE);
 
