@@ -203,7 +203,7 @@ pub(crate) fn load_root_cert_store_from_bytes(
 }
 
 /// Load one or more PEM-encoded CA certificates from `path` into a `RootCertStore`.
-#[cfg(any(feature = "pangolin", test))]
+#[cfg(feature = "pangolin")]
 pub(crate) fn load_root_cert_store(path: &str, label: &str) -> io::Result<rustls::RootCertStore> {
     let bytes = read_bounded_tls_file(path, label, MAX_TLS_FILE_BYTES)?;
     load_root_cert_store_from_bytes(&bytes, path, label)
