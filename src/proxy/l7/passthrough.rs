@@ -486,7 +486,10 @@ pub async fn execute_passthrough(
     #[cfg(not(feature = "pangolin"))]
     let max_resp_body_bytes: Option<usize> = None;
 
+    #[cfg(feature = "pangolin")]
     let effective_resp_max_bytes = max_resp_body_bytes.unwrap_or(max_body_bytes);
+    #[cfg(not(feature = "pangolin"))]
+    let effective_resp_max_bytes = max_body_bytes;
     let must_buffer_resp = buffer_for_cache || max_resp_body_bytes.is_some();
 
     #[cfg(feature = "pangolin")]
