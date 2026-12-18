@@ -966,17 +966,12 @@ endpoints:
     let _ = sc.send(());
 }
 
-fn make_batched_limiter(
+fn make_batched_handle(
     url: &str,
     prefix: &str,
-    scope_id: &str,
-    rl_cfg: &axle::config::RateLimitConfig,
     max_batch: u32,
     settle_interval: Duration,
-) -> (
-    Arc<axle::cluster::ClusterHandle>,
-    Arc<axle::cluster::ClusterRateLimiter>,
-) {
+) -> Arc<axle::cluster::ClusterHandle> {
     let cluster_cfg = axle::config::ClusterConfig {
         enabled: true,
         redis: ClusterRedisConfig {
@@ -994,26 +989,65 @@ fn make_batched_limiter(
         },
         ..Default::default()
     };
-    let handle = axle::cluster::ClusterHandle::start(&cluster_cfg, Arc::new(Metrics::new()))
-        .expect("handle");
+    axle::cluster::ClusterHandle::start(&cluster_cfg, Arc::new(Metrics::new())).expect("handle")
+}
+
+fn attach_batched_limiter(
+    handle: &Arc<axle::cluster::ClusterHandle>,
+    scope_id: &str,
+    rl_cfg: &axle::config::RateLimitConfig,
+) -> Arc<axle::cluster::ClusterRateLimiter> {
     let local = Arc::new(axle::middleware::rate_limit::RateLimiter::from_config(
         rl_cfg,
     ));
-    let limiter = axle::cluster::ClusterRateLimiter::new(
+    axle::cluster::ClusterRateLimiter::new(
         local,
-        &handle,
+        handle,
         scope_id.to_string(),
         rl_cfg,
         axle::config::ClusterRateLimitMode::Batched,
-    );
+    )
+}
+
+fn make_batched_limiter(
+    url: &str,
+    prefix: &str,
+    scope_id: &str,
+    rl_cfg: &axle::config::RateLimitConfig,
+    max_batch: u32,
+    settle_interval: Duration,
+) -> (
+    Arc<axle::cluster::ClusterHandle>,
+    Arc<axle::cluster::ClusterRateLimiter>,
+) {
+    let handle = make_batched_handle(url, prefix, max_batch, settle_interval);
+    let limiter = attach_batched_limiter(&handle, scope_id, rl_cfg);
     (handle, limiter)
 }
 
-async fn warm_cluster_handle(handle: &axle::cluster::ClusterHandle) {
-    // Warm both slots of the test pool (pool_size=2) so cold TCP connects do not
-    // skew tight timing assertions on loaded CI runners.
-    let _ = handle.store.get("__axle_test_warmup__").await;
-    let _ = handle.store.get("__axle_test_warmup__").await;
+async fn make_warm_batched_limiter(
+    url: &str,
+    prefix: &str,
+    scope_id: &str,
+    rl_cfg: &axle::config::RateLimitConfig,
+    max_batch: u32,
+    settle_interval: Duration,
+) -> (
+    Arc<axle::cluster::ClusterHandle>,
+    Arc<axle::cluster::ClusterRateLimiter>,
+) {
+    let handle = make_batched_handle(url, prefix, max_batch, settle_interval);
+    // Warm every pool slot before registering the batched limiter so the periodic
+    // settle interval starts cleanly after TCP connection setup.
+    for _ in 0..handle.cfg.redis.pool_size.max(1) {
+        handle
+            .store
+            .get("__axle_test_warmup__")
+            .await
+            .expect("warmup get");
+    }
+    let limiter = attach_batched_limiter(&handle, scope_id, rl_cfg);
+    (handle, limiter)
 }
 
 #[tokio::test]
@@ -1035,15 +1069,15 @@ async fn batched_never_rejects_while_quota_remains() {
     };
     let sid = axle::cluster::rate_limit::scope_id("GET", Some("/v1/batched"), &rl_cfg);
 
-    let (h1, l1) =
-        make_batched_limiter(&url, &prefix, &sid, &rl_cfg, 16, Duration::from_millis(50));
-    let (h2, l2) =
-        make_batched_limiter(&url, &prefix, &sid, &rl_cfg, 16, Duration::from_millis(50));
-    let (h3, l3) =
-        make_batched_limiter(&url, &prefix, &sid, &rl_cfg, 16, Duration::from_millis(50));
-    warm_cluster_handle(&h1).await;
-    warm_cluster_handle(&h2).await;
-    warm_cluster_handle(&h3).await;
+    let (_h1, l1) =
+        make_warm_batched_limiter(&url, &prefix, &sid, &rl_cfg, 16, Duration::from_millis(50))
+            .await;
+    let (_h2, l2) =
+        make_warm_batched_limiter(&url, &prefix, &sid, &rl_cfg, 16, Duration::from_millis(50))
+            .await;
+    let (_h3, l3) =
+        make_warm_batched_limiter(&url, &prefix, &sid, &rl_cfg, 16, Duration::from_millis(50))
+            .await;
     let limiters = [l1, l2, l3];
     let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
 
@@ -1115,9 +1149,9 @@ async fn batched_idle_key_settle_does_not_reject_at_steady_state() {
             cluster_mode: Some(axle::config::ClusterRateLimitMode::Batched),
         };
         let sid = axle::cluster::rate_limit::scope_id("GET", Some("/v1/steady"), &rl_cfg);
-        let (h, limiter) =
-            make_batched_limiter(&url, &prefix, &sid, &rl_cfg, 16, Duration::from_millis(80));
-        warm_cluster_handle(&h).await;
+        let (_h, limiter) =
+            make_warm_batched_limiter(&url, &prefix, &sid, &rl_cfg, 16, Duration::from_millis(80))
+                .await;
         let ip: std::net::IpAddr = "198.51.100.55".parse().unwrap();
 
         // Request 1 at t=0ms admitted; settle fires around t=80ms against idle Redis key.

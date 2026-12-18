@@ -1207,4 +1207,92 @@ mod tests {
         drop(guards);
         assert_eq!(store.in_flight_writes.load(Ordering::Acquire), 0);
     }
+
+    #[tokio::test]
+    async fn gcra_batch_anchored_adds_elapsed_time_since_age_base_and_across_noscript() {
+        let Ok(url) = std::env::var("AXLE_TEST_REDIS_URL") else {
+            return;
+        };
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let store = RedisStore::new(
+            &ClusterRedisConfig {
+                url: url.clone(),
+                key_prefix: format!("axleunit:{unique}:"),
+                timeout: Duration::from_secs(1),
+                pool_size: 2,
+                ..Default::default()
+            },
+            Arc::new(Metrics::new()),
+        )
+        .expect("redis store");
+
+        // Flush Redis script cache to exercise the NOSCRIPT reload + refreshed send_time path.
+        let raw_client = redis::Client::open(url.as_str()).expect("raw redis client");
+        let mut conn = raw_client
+            .get_multiplexed_async_connection()
+            .await
+            .expect("raw redis conn");
+        let _: () = redis::cmd("SCRIPT")
+            .arg("FLUSH")
+            .query_async(&mut conn)
+            .await
+            .expect("SCRIPT FLUSH");
+
+        // Prepare age_base 60ms before dispatch with earliest_age = 20ms (~80ms total age).
+        let interval = Duration::from_millis(200);
+        let age_base = Instant::now();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let reqs = vec![GcraRequest {
+            key: store.key("rl", "anchored-noscript", ""),
+            interval,
+            tolerance: interval,
+            count: 1,
+            force: true,
+            earliest_age: Duration::from_millis(20),
+        }];
+
+        let (replies, send_time) = store
+            .gcra_batch_anchored(&reqs, age_base)
+            .await
+            .expect("gcra_batch_anchored across NOSCRIPT");
+        assert_eq!(replies.len(), 1);
+        assert!(replies[0].allowed);
+        assert!(
+            send_time.saturating_duration_since(age_base) >= Duration::from_millis(60),
+            "send_time must reflect dispatch after elapsed delay"
+        );
+        // Expected debt ~200ms - 80ms = ~120ms (well below the ~180ms unadjusted debt).
+        assert!(
+            replies[0].debt <= Duration::from_millis(145),
+            "expected anchored debt <= 145ms (~120ms), got {:?}",
+            replies[0].debt
+        );
+
+        // Warm path (no NOSCRIPT): repeat with a fresh idle key and 60ms elapsed delay.
+        let age_base2 = Instant::now();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let reqs2 = vec![GcraRequest {
+            key: store.key("rl", "anchored-warm", ""),
+            interval,
+            tolerance: interval,
+            count: 1,
+            force: true,
+            earliest_age: Duration::from_millis(20),
+        }];
+        let (replies2, send_time2) = store
+            .gcra_batch_anchored(&reqs2, age_base2)
+            .await
+            .expect("gcra_batch_anchored warm");
+        assert_eq!(replies2.len(), 1);
+        assert!(replies2[0].allowed);
+        assert!(send_time2.saturating_duration_since(age_base2) >= Duration::from_millis(60));
+        assert!(
+            replies2[0].debt <= Duration::from_millis(145),
+            "expected warm anchored debt <= 145ms (~120ms), got {:?}",
+            replies2[0].debt
+        );
+    }
 }
