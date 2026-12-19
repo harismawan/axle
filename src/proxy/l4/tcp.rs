@@ -7,18 +7,29 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Semaphore};
 use tracing::{debug, info, warn};
 
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Aggregate connect budget across all multi-server failover attempts so blackholed upstreams
+/// cannot hold a connection semaphore slot for `4 * 10s = 40s`.
+const TCP_FAILOVER_TOTAL_TIMEOUT: Duration = Duration::from_secs(15);
 #[cfg(feature = "pangolin")]
 const TCP_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default graceful drain timeout for active L4 TCP tunnels on shutdown or listener removal.
+pub const DEFAULT_TCP_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum distinct upstream servers tried per L4 TCP connection during connect failover.
+const TCP_FAILOVER_MAX_ATTEMPTS: usize = 4;
+/// Passive cooldown after a failed upstream TCP connect before retrying that server (unless all are ejected).
+const TCP_PASSIVE_EJECT_COOLDOWN: Duration = Duration::from_secs(5);
+/// Bounded capacity of the per-listener passive TCP health ejection map.
+const TCP_PASSIVE_HEALTH_MAX_ENTRIES: usize = 256;
 /// Idle timeout check interval (30s) and threshold (20 ticks = 600s).
 const TCP_IDLE_TICK: Duration = Duration::from_secs(30);
 const TCP_IDLE_MAX_TICKS: u32 = 20;
@@ -27,9 +38,98 @@ const TCP_COPY_BUF_BYTES: usize = 32 * 1024;
 /// Hard cap on distinct client IP entries tracked by a single `inFlightConn` limiter.
 const MAX_INFLIGHT_IP_ENTRIES: usize = 65_536;
 
+/// Lock-free-fast-path passive connect-failure tracker for L4 TCP upstreams.
+/// When all backends are healthy (`any_ejected == false`), every check is a single `Acquire`
+/// atomic load with zero locking or allocations; expired entries are pruned in a single lock
+/// acquisition so `any_ejected` automatically clears back to `false` once cooldowns expire.
+#[derive(Debug, Default)]
+pub(crate) struct TcpPassiveHealth {
+    any_ejected: AtomicBool,
+    ejected_until: Mutex<HashMap<String, Instant>>,
+}
+
+impl TcpPassiveHealth {
+    pub(crate) fn mark_failed(&self, addr: &str, now: Instant) {
+        self.mark_failed_for(addr, now, TCP_PASSIVE_EJECT_COOLDOWN);
+    }
+
+    pub(crate) fn mark_failed_for(&self, addr: &str, now: Instant, cooldown: Duration) {
+        let mut guard = self.ejected_until.lock();
+        guard.retain(|_, until| *until > now);
+        if guard.len() < TCP_PASSIVE_HEALTH_MAX_ENTRIES || guard.contains_key(addr) {
+            guard.insert(addr.to_string(), now + cooldown);
+            self.any_ejected.store(true, Ordering::Release);
+        } else if guard.is_empty() {
+            self.any_ejected.store(false, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_healthy(&self, addr: &str, now: Instant) {
+        if !self.any_ejected.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self.ejected_until.lock();
+        guard.remove(addr);
+        guard.retain(|_, until| *until > now);
+        if guard.is_empty() {
+            self.any_ejected.store(false, Ordering::Release);
+        }
+    }
+
+    /// Build an ordered candidate list (up to `TCP_FAILOVER_MAX_ATTEMPTS`) starting from
+    /// `start_idx`, preferring healthy (non-ejected) servers first and falling back to ejected
+    /// servers if all are in cooldown so recovery probing always happens. Acquires the mutex at
+    /// most once when `any_ejected` is true, pruning expired cooldowns and restoring the lock-free
+    /// fast path as soon as the map empties.
+    pub(crate) fn ordered_candidates(
+        &self,
+        servers: &[String],
+        start_idx: usize,
+        now: Instant,
+    ) -> smallvec::SmallVec<[usize; TCP_FAILOVER_MAX_ATTEMPTS]> {
+        let mut candidates = smallvec::SmallVec::<[usize; TCP_FAILOVER_MAX_ATTEMPTS]>::new();
+        let max_attempts = servers.len().min(TCP_FAILOVER_MAX_ATTEMPTS);
+        if max_attempts == 0 {
+            return candidates;
+        }
+        if !self.any_ejected.load(Ordering::Acquire) {
+            for offset in 0..max_attempts {
+                candidates.push((start_idx + offset) % servers.len());
+            }
+            return candidates;
+        }
+        let mut guard = self.ejected_until.lock();
+        guard.retain(|_, until| *until > now);
+        if guard.is_empty() {
+            self.any_ejected.store(false, Ordering::Release);
+            drop(guard);
+            for offset in 0..max_attempts {
+                candidates.push((start_idx + offset) % servers.len());
+            }
+            return candidates;
+        }
+        for offset in 0..servers.len() {
+            let idx = (start_idx + offset) % servers.len();
+            if !guard.contains_key(servers[idx].as_str()) {
+                candidates.push(idx);
+                if candidates.len() >= max_attempts {
+                    return candidates;
+                }
+            }
+        }
+        if candidates.is_empty() {
+            for offset in 0..max_attempts {
+                candidates.push((start_idx + offset) % servers.len());
+            }
+        }
+        candidates
+    }
+}
+
 /// Runtime hooks shared with L4 TCP/UDP listeners (live SNI cert resolver & TLS options
 /// for per-route raw TCP TLS termination, optional non-blocking Pangolin access log writer,
-/// and optional lock-free Prometheus metrics collector).
+/// optional lock-free Prometheus metrics collector, and live-updatable graceful drain timeout).
 #[derive(Clone, Default)]
 pub struct L4RuntimeContext {
     #[cfg(feature = "pangolin")]
@@ -37,16 +137,18 @@ pub struct L4RuntimeContext {
     #[cfg(feature = "pangolin")]
     pub tls_options: Option<Arc<ArcSwap<crate::tls::TlsServerOptions>>>,
     #[cfg(feature = "pangolin")]
-    pub tls_gen: Option<Arc<std::sync::atomic::AtomicU64>>,
+    pub tls_gen: Option<Arc<AtomicU64>>,
     #[cfg(feature = "pangolin")]
     pub access_log: Option<Arc<crate::pangolin::access_log::PangolinAccessLog>>,
     pub metrics: Option<Arc<crate::metrics::Metrics>>,
+    pub tcp_drain_timeout_ms: Option<Arc<AtomicU64>>,
 }
 
 impl L4RuntimeContext {
     pub fn with_metrics(metrics: Arc<crate::metrics::Metrics>) -> Self {
         Self {
             metrics: Some(metrics),
+            tcp_drain_timeout_ms: None,
             #[cfg(feature = "pangolin")]
             tcp_cert_resolver: None,
             #[cfg(feature = "pangolin")]
@@ -56,6 +158,15 @@ impl L4RuntimeContext {
             #[cfg(feature = "pangolin")]
             access_log: None,
         }
+    }
+
+    #[inline]
+    pub fn tcp_drain_timeout(&self) -> Duration {
+        self.tcp_drain_timeout_ms
+            .as_ref()
+            .map_or(DEFAULT_TCP_DRAIN_TIMEOUT, |ms| {
+                Duration::from_millis(ms.load(Ordering::Relaxed))
+            })
     }
 }
 
@@ -263,6 +374,7 @@ pub struct TcpRoute {
     pub tls_options: Option<crate::tls::TlsServerOptions>,
     pub middlewares: Vec<CompiledTcpMiddleware>,
     rr: Arc<AtomicUsize>,
+    health: Arc<TcpPassiveHealth>,
     tls_acceptor_cache: Arc<Mutex<Option<(u64, tokio_rustls::TlsAcceptor)>>>,
 }
 
@@ -312,6 +424,7 @@ impl TcpRoute {
             tls_options: None,
             middlewares,
             rr: Arc::new(AtomicUsize::new(0)),
+            health: Arc::new(TcpPassiveHealth::default()),
             tls_acceptor_cache: Arc::new(Mutex::new(None)),
         }
     }
@@ -323,6 +436,22 @@ impl TcpRoute {
 
     pub fn select_server(&self, peer: SocketAddr) -> Option<&str> {
         select_tcp_server(&self.servers, self.sticky_ip, peer, &self.rr)
+    }
+
+    async fn connect_upstream_failover<'a>(
+        &'a self,
+        peer: SocketAddr,
+        conn_shutdown: &mut watch::Receiver<bool>,
+    ) -> Option<(TcpStream, &'a str)> {
+        connect_upstream_tcp_failover(
+            &self.servers,
+            self.sticky_ip,
+            peer,
+            &self.rr,
+            &self.health,
+            conn_shutdown,
+        )
+        .await
     }
 }
 
@@ -347,6 +476,23 @@ impl PartialEq for TcpRoute {
 impl Eq for TcpRoute {}
 
 #[inline]
+fn starting_tcp_server_index(
+    servers_len: usize,
+    sticky_ip: bool,
+    peer: SocketAddr,
+    rr: &AtomicUsize,
+) -> usize {
+    if sticky_ip && servers_len > 1 {
+        let mut h = DefaultHasher::new();
+        peer.ip().to_canonical().hash(&mut h);
+        (h.finish() as usize) % servers_len
+    } else {
+        rr.fetch_add(1, Ordering::Relaxed) % servers_len
+    }
+}
+
+#[cfg(feature = "pangolin")]
+#[inline]
 fn select_tcp_server<'a>(
     servers: &'a [String],
     sticky_ip: bool,
@@ -356,13 +502,7 @@ fn select_tcp_server<'a>(
     if servers.is_empty() {
         return None;
     }
-    let idx = if sticky_ip && servers.len() > 1 {
-        let mut h = DefaultHasher::new();
-        peer.ip().to_canonical().hash(&mut h);
-        (h.finish() as usize) % servers.len()
-    } else {
-        rr.fetch_add(1, Ordering::Relaxed) % servers.len()
-    };
+    let idx = starting_tcp_server_index(servers.len(), sticky_ip, peer, rr);
     Some(servers[idx].as_str())
 }
 
@@ -378,12 +518,6 @@ pub struct TcpTargetSet {
     /// without middlewares, preserving the zero-overhead fast path.
     #[cfg(feature = "pangolin")]
     pub routes: Vec<TcpRoute>,
-}
-
-impl TcpTargetSet {
-    fn select<'a>(&'a self, peer: SocketAddr, rr: &AtomicUsize) -> Option<&'a str> {
-        select_tcp_server(&self.servers, self.sticky_ip, peer, rr)
-    }
 }
 
 /// Bind `count` Linux `SO_REUSEPORT` non-blocking TCP sockets for thread-per-core L4 TCP scaling.
@@ -445,28 +579,82 @@ pub async fn run_tcp_proxy_listener(
     serve_tcp_proxy_listener(listener, targets, conn_sem, runtime, shutdown).await
 }
 
-async fn connect_upstream_tcp(
+enum TcpConnectOutcome {
+    Connected(TcpStream),
+    Failed,
+    Shutdown,
+}
+
+async fn connect_upstream_tcp_once(
     target_addr: &str,
+    attempt_timeout: Duration,
     conn_shutdown: &mut watch::Receiver<bool>,
-) -> Option<TcpStream> {
+) -> TcpConnectOutcome {
+    if *conn_shutdown.borrow() || attempt_timeout.is_zero() {
+        return if *conn_shutdown.borrow() {
+            TcpConnectOutcome::Shutdown
+        } else {
+            TcpConnectOutcome::Failed
+        };
+    }
     let upstream_res = tokio::select! {
-        _ = conn_shutdown.changed() => return None,
-        res = tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(target_addr)) => res,
+        _ = conn_shutdown.changed() => return TcpConnectOutcome::Shutdown,
+        res = tokio::time::timeout(attempt_timeout, TcpStream::connect(target_addr)) => res,
     };
     match upstream_res {
         Ok(Ok(s)) => {
             let _ = s.set_nodelay(true);
-            Some(s)
+            TcpConnectOutcome::Connected(s)
         }
         Ok(Err(e)) => {
             debug!(target = target_addr, error = %e, "L4 TCP upstream connect failed");
-            None
+            TcpConnectOutcome::Failed
         }
         Err(_) => {
             debug!(target = target_addr, "L4 TCP upstream connect timed out");
-            None
+            TcpConnectOutcome::Failed
         }
     }
+}
+
+/// Connect to an L4 TCP upstream with multi-server failover (up to `TCP_FAILOVER_MAX_ATTEMPTS`),
+/// aggregate connect timeout (`TCP_FAILOVER_TOTAL_TIMEOUT`), and passive connect-failure cooldown.
+async fn connect_upstream_tcp_failover<'a>(
+    servers: &'a [String],
+    sticky_ip: bool,
+    peer: SocketAddr,
+    rr: &AtomicUsize,
+    health: &TcpPassiveHealth,
+    conn_shutdown: &mut watch::Receiver<bool>,
+) -> Option<(TcpStream, &'a str)> {
+    if servers.is_empty() {
+        return None;
+    }
+    let start_idx = starting_tcp_server_index(servers.len(), sticky_ip, peer, rr);
+    let started = Instant::now();
+    let total_deadline = started + TCP_FAILOVER_TOTAL_TIMEOUT;
+    let candidates = health.ordered_candidates(servers, start_idx, started);
+
+    for idx in candidates {
+        let now = Instant::now();
+        let remaining = total_deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            break;
+        }
+        let attempt_timeout = remaining.min(TCP_CONNECT_TIMEOUT);
+        let target_addr = servers[idx].as_str();
+        match connect_upstream_tcp_once(target_addr, attempt_timeout, conn_shutdown).await {
+            TcpConnectOutcome::Connected(stream) => {
+                health.mark_healthy(target_addr, Instant::now());
+                return Some((stream, target_addr));
+            }
+            TcpConnectOutcome::Failed => {
+                health.mark_failed(target_addr, Instant::now());
+            }
+            TcpConnectOutcome::Shutdown => return None,
+        }
+    }
+    None
 }
 
 async fn write_bounded(
@@ -504,6 +692,7 @@ async fn pump_bidirectional<I, O>(
     outbound: O,
     peer_addr: SocketAddr,
     target_addr: &str,
+    resolve_drain_timeout: impl FnOnce() -> Duration,
     conn_shutdown: &mut watch::Receiver<bool>,
 ) where
     I: AsyncRead + AsyncWrite + Unpin,
@@ -518,7 +707,7 @@ async fn pump_bidirectional<I, O>(
         inner: outbound,
         activity: Arc::clone(&activity),
     };
-    let idle_watch = async {
+    let idle_fut = async {
         let mut tick = tokio::time::interval(TCP_IDLE_TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         tick.tick().await;
@@ -535,20 +724,56 @@ async fn pump_bidirectional<I, O>(
             }
         }
     };
+    let copy_fut = tokio::io::copy_bidirectional_with_sizes(
+        &mut in_io,
+        &mut out_io,
+        TCP_COPY_BUF_BYTES,
+        TCP_COPY_BUF_BYTES,
+    );
+    tokio::pin!(idle_fut);
+    tokio::pin!(copy_fut);
 
-    tokio::select! {
-        _ = conn_shutdown.changed() => {}
-        _ = idle_watch => {
-            debug!(peer = %peer_addr, target = target_addr, "closing idle L4 TCP tunnel");
+    let shutdown_signaled = if *conn_shutdown.borrow() {
+        true
+    } else {
+        tokio::select! {
+            _ = conn_shutdown.changed() => true,
+            _ = &mut idle_fut => {
+                debug!(peer = %peer_addr, target = target_addr, "closing idle L4 TCP tunnel");
+                false
+            }
+            res = &mut copy_fut => {
+                if let Err(e) = res {
+                    debug!(peer = %peer_addr, target = target_addr, error = %e, "L4 TCP tunnel closed");
+                }
+                false
+            }
         }
-        res = tokio::io::copy_bidirectional_with_sizes(
-            &mut in_io,
-            &mut out_io,
-            TCP_COPY_BUF_BYTES,
-            TCP_COPY_BUF_BYTES,
-        ) => {
-            if let Err(e) = res {
-                debug!(peer = %peer_addr, target = target_addr, error = %e, "L4 TCP tunnel closed");
+    };
+
+    if shutdown_signaled {
+        // Resolve the live (SIGHUP-updatable) drain timeout lazily at shutdown time so long-lived
+        // tunnels opened before a SIGHUP reload still honor the updated timeout.
+        let drain_timeout = resolve_drain_timeout();
+        if !drain_timeout.is_zero() {
+            debug!(
+                peer = %peer_addr,
+                target = target_addr,
+                drain_ms = drain_timeout.as_millis(),
+                "draining active L4 TCP tunnel"
+            );
+            tokio::select! {
+                _ = tokio::time::sleep(drain_timeout) => {
+                    debug!(peer = %peer_addr, target = target_addr, "L4 TCP tunnel drain timeout reached");
+                }
+                _ = &mut idle_fut => {
+                    debug!(peer = %peer_addr, target = target_addr, "closing idle L4 TCP tunnel during drain");
+                }
+                res = &mut copy_fut => {
+                    if let Err(e) = res {
+                        debug!(peer = %peer_addr, target = target_addr, error = %e, "L4 TCP tunnel drained with close");
+                    }
+                }
             }
         }
     }
@@ -672,6 +897,7 @@ pub async fn serve_matched_passthrough_stream<S>(
     sni: Option<&str>,
     access_log: Option<&crate::pangolin::access_log::PangolinAccessLog>,
     metrics: Option<Arc<crate::metrics::Metrics>>,
+    resolve_drain_timeout: impl FnOnce() -> Duration,
     mut conn_shutdown: watch::Receiver<bool>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -686,21 +912,18 @@ pub async fn serve_matched_passthrough_stream<S>(
         );
         return;
     };
-    let Some(target_addr) = route.select_server(peer_addr) else {
+    let Some((mut outbound, target_addr)) = route
+        .connect_upstream_failover(peer_addr, &mut conn_shutdown)
+        .await
+    else {
         if let Some(ref m) = metrics {
             m.record_l4_tcp_error();
         }
         debug!(
             peer = %peer_addr,
             router = %route.router_name,
-            "TCP passthrough route has no upstream targets"
+            "TCP passthrough route failed to connect to any upstream"
         );
-        return;
-    };
-    let Some(mut outbound) = connect_upstream_tcp(target_addr, &mut conn_shutdown).await else {
-        if let Some(ref m) = metrics {
-            m.record_l4_tcp_error();
-        }
         return;
     };
 
@@ -754,6 +977,7 @@ pub async fn serve_matched_passthrough_stream<S>(
         outbound,
         peer_addr,
         target_addr,
+        resolve_drain_timeout,
         &mut conn_shutdown,
     )
     .await;
@@ -820,7 +1044,7 @@ async fn serve_multi_router_tcp_conn(
         return;
     };
 
-    let Some(target_addr) = route.select_server(peer_addr) else {
+    if route.servers.is_empty() {
         if let Some(ref m) = runtime.metrics {
             m.record_l4_tcp_error();
         }
@@ -831,7 +1055,7 @@ async fn serve_multi_router_tcp_conn(
             "L4 TCP route has no upstream targets"
         );
         return;
-    };
+    }
 
     let dst_local = inbound.local_addr().unwrap_or(local_addr);
 
@@ -848,8 +1072,7 @@ async fn serve_multi_router_tcp_conn(
             }
             return;
         };
-        let Some(outbound) = connect_and_prepare_upstream(
-            target_addr,
+        let Some((outbound, target_addr)) = connect_and_prepare_upstream(
             peer_addr,
             dst_local,
             route,
@@ -869,12 +1092,12 @@ async fn serve_multi_router_tcp_conn(
             outbound,
             peer_addr,
             target_addr,
+            || runtime.tcp_drain_timeout(),
             &mut conn_shutdown,
         )
         .await;
     } else {
-        let Some(mut outbound) = connect_and_prepare_upstream(
-            target_addr,
+        let Some((mut outbound, target_addr)) = connect_and_prepare_upstream(
             peer_addr,
             dst_local,
             route,
@@ -908,6 +1131,7 @@ async fn serve_multi_router_tcp_conn(
             outbound,
             peer_addr,
             target_addr,
+            || runtime.tcp_drain_timeout(),
             &mut conn_shutdown,
         )
         .await;
@@ -915,16 +1139,17 @@ async fn serve_multi_router_tcp_conn(
 }
 
 #[cfg(feature = "pangolin")]
-async fn connect_and_prepare_upstream(
-    target_addr: &str,
+async fn connect_and_prepare_upstream<'a>(
     peer_addr: SocketAddr,
     dst_local: SocketAddr,
-    route: &TcpRoute,
+    route: &'a TcpRoute,
     sni: Option<&str>,
     runtime: &L4RuntimeContext,
     conn_shutdown: &mut watch::Receiver<bool>,
-) -> Option<TcpStream> {
-    let mut outbound = connect_upstream_tcp(target_addr, conn_shutdown).await?;
+) -> Option<(TcpStream, &'a str)> {
+    let (mut outbound, target_addr) = route
+        .connect_upstream_failover(peer_addr, conn_shutdown)
+        .await?;
     if let Some(ref log) = runtime.access_log {
         let dst = outbound.peer_addr().unwrap_or(dst_local);
         log.record_l4(
@@ -950,11 +1175,12 @@ async fn connect_and_prepare_upstream(
             return None;
         }
     }
-    Some(outbound)
+    Some((outbound, target_addr))
 }
 
 /// Serve an already-bound `TcpListener` (either single-listener fallback or a per-core
-/// `SO_REUSEPORT` worker socket) until `shutdown` fires.
+/// `SO_REUSEPORT` worker socket) until `shutdown` fires, then drop the listener immediately
+/// and gracefully drain active TCP tunnels up to `runtime.tcp_drain_timeout()`.
 pub async fn serve_tcp_proxy_listener(
     listener: TcpListener,
     targets: Arc<ArcSwap<TcpTargetSet>>,
@@ -964,6 +1190,8 @@ pub async fn serve_tcp_proxy_listener(
 ) -> std::io::Result<()> {
     let local_addr = listener.local_addr()?;
     let rr = Arc::new(AtomicUsize::new(0));
+    let health = Arc::new(TcpPassiveHealth::default());
+    let mut conn_tasks = tokio::task::JoinSet::new();
     loop {
         if *shutdown.borrow() {
             break;
@@ -973,8 +1201,12 @@ pub async fn serve_tcp_proxy_listener(
                 debug!(listen = %local_addr, "L4 TCP proxy listener stopping");
                 break;
             }
+            // Reap completed connection tasks even while the listener is idle so `JoinSet` never
+            // retains completed stubs after a traffic burst subsides.
+            Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => continue,
             res = listener.accept() => res,
         };
+        while conn_tasks.try_join_next().is_some() {}
         match accepted {
             Ok((inbound, peer_addr)) => {
                 let Ok(_permit) = conn_sem.clone().try_acquire_owned() else {
@@ -987,9 +1219,10 @@ pub async fn serve_tcp_proxy_listener(
                 let _ = inbound.set_nodelay(true);
                 let snap = targets.load_full();
                 let rr = Arc::clone(&rr);
+                let health = Arc::clone(&health);
                 let runtime_conn = runtime.clone();
                 let mut conn_shutdown = shutdown.clone();
-                tokio::spawn(async move {
+                conn_tasks.spawn(async move {
                     let _conn_permit = _permit;
                     let _metric_guard = L4TcpConnMetricGuard::new(runtime_conn.metrics.clone());
 
@@ -1009,18 +1242,21 @@ pub async fn serve_tcp_proxy_listener(
 
                     // Zero-overhead fast path for standalone YAML `l4:` and simple single-router
                     // unconditional `HostSNI(*)` plain TCP listeners (no SNI peek, no extra buffers).
-                    let Some(target_addr) = snap.select(peer_addr, &rr) else {
-                        if let Some(ref m) = runtime_conn.metrics {
-                            m.record_l4_tcp_error();
-                        }
-                        debug!(peer = %peer_addr, listen = %local_addr, "L4 TCP: no upstream targets");
-                        return;
-                    };
-                    let Some(mut outbound) =
-                        connect_upstream_tcp(target_addr, &mut conn_shutdown).await
+                    let Some((mut outbound, target_addr)) = connect_upstream_tcp_failover(
+                        &snap.servers,
+                        snap.sticky_ip,
+                        peer_addr,
+                        &rr,
+                        &health,
+                        &mut conn_shutdown,
+                    )
+                    .await
                     else {
                         if let Some(ref m) = runtime_conn.metrics {
                             m.record_l4_tcp_error();
+                        }
+                        if snap.servers.is_empty() {
+                            debug!(peer = %peer_addr, listen = %local_addr, "L4 TCP: no upstream targets");
                         }
                         return;
                     };
@@ -1062,6 +1298,7 @@ pub async fn serve_tcp_proxy_listener(
                         outbound,
                         peer_addr,
                         target_addr,
+                        || runtime_conn.tcp_drain_timeout(),
                         &mut conn_shutdown,
                     )
                     .await;
@@ -1073,5 +1310,146 @@ pub async fn serve_tcp_proxy_listener(
             }
         }
     }
+
+    // Drop the listening socket immediately so the port can be rebound without waiting for drain.
+    drop(listener);
+    while conn_tasks.try_join_next().is_some() {}
+    if !conn_tasks.is_empty() {
+        let drain_timeout = runtime.tcp_drain_timeout();
+        if !drain_timeout.is_zero() {
+            let _ = tokio::time::timeout(
+                drain_timeout.saturating_add(Duration::from_millis(100)),
+                async { while conn_tasks.join_next().await.is_some() {} },
+            )
+            .await;
+        }
+        conn_tasks.abort_all();
+        while conn_tasks.join_next().await.is_some() {}
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn passive_health_skips_ejected_and_falls_back_when_all_ejected() {
+        let health = TcpPassiveHealth::default();
+        let servers = vec![
+            "127.0.0.1:1001".to_string(),
+            "127.0.0.1:1002".to_string(),
+            "127.0.0.1:1003".to_string(),
+        ];
+        let now = Instant::now();
+        assert_eq!(
+            health.ordered_candidates(&servers, 0, now).as_slice(),
+            &[0, 1, 2]
+        );
+        assert!(!health.any_ejected.load(Ordering::Acquire));
+
+        health.mark_failed_for(&servers[0], now, Duration::from_secs(5));
+        assert!(health.any_ejected.load(Ordering::Acquire));
+        assert_eq!(
+            health.ordered_candidates(&servers, 0, now).as_slice(),
+            &[1, 2]
+        );
+
+        health.mark_failed_for(&servers[1], now, Duration::from_secs(5));
+        health.mark_failed_for(&servers[2], now, Duration::from_secs(5));
+        // All ejected -> fallback keeps probing in rotation order instead of deadlocking
+        assert_eq!(
+            health.ordered_candidates(&servers, 1, now).as_slice(),
+            &[1, 2, 0]
+        );
+
+        // mark_healthy restores candidate immediately
+        health.mark_healthy(&servers[2], now);
+        assert_eq!(health.ordered_candidates(&servers, 0, now).as_slice(), &[2]);
+        // Once cooldown expires, ordered_candidates prunes expired entries and clears `any_ejected`
+        // back to `false` so the lock-free fast path resumes automatically.
+        assert_eq!(
+            health
+                .ordered_candidates(&servers, 0, now + Duration::from_secs(6))
+                .as_slice(),
+            &[0, 1, 2]
+        );
+        assert!(
+            !health.any_ejected.load(Ordering::Acquire),
+            "expired passive ejections must clear any_ejected back to false"
+        );
+    }
+
+    #[tokio::test]
+    async fn tcp_proxy_fails_over_from_dead_backend_and_drains_gracefully() {
+        // Reserve a dead port (bind and drop immediately) + live echo backend
+        let dead_addr = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let live_up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live_up.local_addr().unwrap();
+        let up_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = live_up.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    loop {
+                        match s.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if s.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let front_addr = front.local_addr().unwrap();
+        let targets = Arc::new(ArcSwap::from_pointee(TcpTargetSet {
+            servers: vec![dead_addr.to_string(), live_addr.to_string()],
+            sticky_ip: false,
+            ..Default::default()
+        }));
+        let drain_ms = Arc::new(AtomicU64::new(1500));
+        let runtime = L4RuntimeContext {
+            tcp_drain_timeout_ms: Some(drain_ms),
+            ..Default::default()
+        };
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let listener_task = tokio::spawn(serve_tcp_proxy_listener(
+            front,
+            targets,
+            Arc::new(Semaphore::new(64)),
+            runtime,
+            stop_rx,
+        ));
+
+        // 1. Connect when RR picks dead_addr first -> must automatically fail over to live_addr!
+        let mut client = TcpStream::connect(front_addr).await.unwrap();
+        client.write_all(b"ping1").await.unwrap();
+        let mut buf = [0u8; 32];
+        let n = client.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"ping1");
+
+        // 2. Trigger shutdown while tunnel is still open -> active tunnel MUST survive drain!
+        let _ = stop_tx.send(true);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        client.write_all(b"during-drain").await.unwrap();
+        let n2 = client.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n2], b"during-drain");
+
+        // 3. Closing client finishes drain promptly (well before 1500ms timeout)
+        drop(client);
+        tokio::time::timeout(Duration::from_millis(500), listener_task)
+            .await
+            .expect("listener must finish promptly after drained client closes")
+            .unwrap()
+            .unwrap();
+        up_task.abort();
+    }
 }

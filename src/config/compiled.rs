@@ -1544,6 +1544,15 @@ impl CompiledBackend {
         }
     }
 
+    /// Returns `true` when this backend's circuit breaker is actively blocking new requests
+    /// (open cooldown not yet elapsed or half-open probe already in flight).
+    #[inline]
+    pub fn is_circuit_open(&self) -> bool {
+        self.circuit_breaker
+            .as_ref()
+            .is_some_and(|cb| cb.is_open_blocking())
+    }
+
     /// Lock-free round-robin / weighted starting cursor.
     #[inline]
     pub fn next_host_index(&self) -> usize {

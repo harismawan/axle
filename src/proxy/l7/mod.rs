@@ -37,9 +37,9 @@ use crate::proxy::l7::upstream::UpstreamHeaderCtx;
 use crate::router::{RouteMatch, Router};
 use bytes::Bytes;
 use http::header::{
-    HeaderMap, HeaderName, HeaderValue, ACCESS_CONTROL_REQUEST_METHOD, ALLOW, ALT_SVC,
-    CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION, ORIGIN, RETRY_AFTER, SET_COOKIE,
-    VARY, WWW_AUTHENTICATE,
+    HeaderMap, HeaderName, HeaderValue, ACCESS_CONTROL_REQUEST_METHOD, AGE, ALLOW, ALT_SVC,
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, EXPECT, HOST, LOCATION, ORIGIN,
+    RETRY_AFTER, SET_COOKIE, VARY, WWW_AUTHENTICATE,
 };
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -179,47 +179,279 @@ pub fn full_body(bytes: Bytes) -> ProxyBody {
     ProxyBody::Full(Full::new(bytes))
 }
 
+/// Maximum incoming request body size pre-buffered for small `no-op` retries (64 KiB).
+const MAX_RETRY_BODY_BYTES: usize = 64 * 1024;
+
+/// Parsed RFC 9111 response caching policy extracted from upstream/gateway HTTP headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UpstreamCachePolicy {
+    pub cacheable: bool,
+    /// Remaining freshness lifetime after subtracting incoming `Age` (derived from `s-maxage`
+    /// with precedence over `max-age`). `None` means upstream did not specify a freshness cap.
+    pub max_age: Option<Duration>,
+    /// Upstream `Age` header value in whole seconds (RFC 9111 §5.1).
+    pub initial_age_secs: u64,
+    /// RFC 9111 §3.5: response explicitly authorizes shared caching for requests carrying
+    /// `Authorization` (`Cache-Control: public`, `s-maxage`, or `must-revalidate` with explicit
+    /// freshness lifetime).
+    pub allow_shared_with_auth: bool,
+    /// RFC 9111 §5.2.2.2 / §5.2.2.8 / §5.2.2.10: `must-revalidate`, `proxy-revalidate`, or
+    /// `s-maxage` forbids serving stale entries via `stale-while-revalidate`.
+    pub must_revalidate: bool,
+}
+
+impl UpstreamCachePolicy {
+    #[inline]
+    pub(crate) const fn uncacheable() -> Self {
+        Self {
+            cacheable: false,
+            max_age: None,
+            initial_age_secs: 0,
+            allow_shared_with_auth: false,
+            must_revalidate: false,
+        }
+    }
+
+    /// Combine policies across multiple aggregated upstream backends (most conservative wins).
+    #[inline]
+    pub(crate) fn merge(self, other: Self) -> Self {
+        if !self.cacheable || !other.cacheable {
+            return Self::uncacheable();
+        }
+        let max_age = match (self.max_age, other.max_age) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        Self {
+            cacheable: true,
+            max_age,
+            initial_age_secs: self.initial_age_secs.max(other.initial_age_secs),
+            allow_shared_with_auth: self.allow_shared_with_auth && other.allow_shared_with_auth,
+            must_revalidate: self.must_revalidate || other.must_revalidate,
+        }
+    }
+
+    /// Combine upstream policy with post-`apply_response_headers` gateway response headers.
+    /// Either layer may forbid caching, shorten TTL, or demand revalidation (`must_revalidate`).
+    /// For RFC 9111 §3.5 `allow_shared_with_auth`, upstream origin authorization is ALWAYS required
+    /// (gateway `set_response_headers` can never widen an un-opted-in upstream response), and if
+    /// the final headers carry an explicit `Cache-Control`, both layers must permit it.
+    #[inline]
+    fn combine_with_final_headers(self, final_hdrs: Self, final_has_cache_control: bool) -> Self {
+        if !self.cacheable || !final_hdrs.cacheable {
+            return Self::uncacheable();
+        }
+        let max_age = match (self.max_age, final_hdrs.max_age) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let allow_shared_with_auth = if final_has_cache_control {
+            self.allow_shared_with_auth && final_hdrs.allow_shared_with_auth
+        } else {
+            self.allow_shared_with_auth
+        };
+        Self {
+            cacheable: true,
+            max_age,
+            initial_age_secs: self.initial_age_secs.max(final_hdrs.initial_age_secs),
+            allow_shared_with_auth,
+            must_revalidate: self.must_revalidate || final_hdrs.must_revalidate,
+        }
+    }
+}
+
+/// Quote-aware RFC 9111 `Cache-Control` directive iterator (yields `(name, optional_value)`
+/// without splitting commas inside quoted-strings like `no-cache="Set-Cookie, Authorization"`).
+/// Returns `false` if a quoted string is unterminated so callers fail closed.
+fn for_each_cache_control_directive<'a>(
+    s: &'a str,
+    mut f: impl FnMut(&'a str, Option<&'a str>),
+) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b',') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        let mut eq_pos: Option<usize> = None;
+        let mut in_quotes = false;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' if in_quotes => {
+                    if i + 1 >= bytes.len() {
+                        return false;
+                    }
+                    i += 2;
+                }
+                b'"' => {
+                    in_quotes = !in_quotes;
+                    i += 1;
+                }
+                b'=' if !in_quotes && eq_pos.is_none() => {
+                    eq_pos = Some(i);
+                    i += 1;
+                }
+                b',' if !in_quotes => break,
+                _ => i += 1,
+            }
+        }
+        if in_quotes {
+            return false;
+        }
+        let (name, val) = match eq_pos {
+            Some(eq) => {
+                let k = s[start..eq].trim();
+                let mut v = s[eq + 1..i].trim();
+                if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+                    v = &v[1..v.len() - 1];
+                }
+                (k, Some(v))
+            }
+            None => (s[start..i].trim(), None),
+        };
+        if !name.is_empty() {
+            f(name, val);
+        }
+    }
+    true
+}
+
+/// Parse RFC 9111 §5.1 `Age` header value(s) in whole seconds, splitting proxy-folded commas and
+/// taking the conservative maximum. Returns `None` on malformed/non-UTF8 `Age` (fail closed).
+fn parse_age_header(headers: &HeaderMap) -> Option<u64> {
+    let mut max_age = 0u64;
+    for hv in headers.get_all(AGE) {
+        let s = hv.to_str().ok()?;
+        for part in s.split(',') {
+            let t = part.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if !t.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let secs = t.parse::<u64>().unwrap_or(u64::MAX);
+            max_age = max_age.max(secs);
+        }
+    }
+    Some(max_age)
+}
+
+/// Parse RFC 9111 §3 / §4.2 / §5.2.2 shared response cacheability, effective `s-maxage`/`max-age`
+/// freshness remaining (after subtracting incoming `Age`), revalidation requirements, and
+/// `Authorization` opt-in directives. Fails closed on malformed headers/quotes/negative max-age.
+pub(crate) fn parse_response_cache_control(headers: &HeaderMap) -> UpstreamCachePolicy {
+    if headers.contains_key(SET_COOKIE) {
+        return UpstreamCachePolicy::uncacheable();
+    }
+    for val in headers.get_all(VARY) {
+        let Ok(s) = val.to_str() else {
+            return UpstreamCachePolicy::uncacheable();
+        };
+        if s.split(',').any(|t| t.trim() == "*") {
+            return UpstreamCachePolicy::uncacheable();
+        }
+    }
+
+    let Some(initial_age_secs) = parse_age_header(headers) else {
+        return UpstreamCachePolicy::uncacheable();
+    };
+
+    let mut s_maxage: Option<u64> = None;
+    let mut max_age: Option<u64> = None;
+    let mut has_public = false;
+    let mut has_must_revalidate = false;
+    let mut has_proxy_revalidate = false;
+    let mut forbidden = false;
+
+    for val in headers.get_all(CACHE_CONTROL) {
+        let Ok(s) = val.to_str() else {
+            return UpstreamCachePolicy::uncacheable();
+        };
+        let well_formed = for_each_cache_control_directive(s, |name, opt_val| {
+            if forbidden {
+                return;
+            }
+            if name.eq_ignore_ascii_case("no-store")
+                || name.eq_ignore_ascii_case("private")
+                || name.eq_ignore_ascii_case("no-cache")
+            {
+                forbidden = true;
+                return;
+            }
+            if name.eq_ignore_ascii_case("public") {
+                has_public = true;
+                return;
+            }
+            if name.eq_ignore_ascii_case("must-revalidate") {
+                has_must_revalidate = true;
+                return;
+            }
+            if name.eq_ignore_ascii_case("proxy-revalidate") {
+                has_proxy_revalidate = true;
+                return;
+            }
+            if name.eq_ignore_ascii_case("s-maxage") {
+                // Fail closed: missing, negative, or non-digit `s-maxage` is treated as 0 (expired).
+                let secs = opt_val
+                    .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+                    .map_or(0, |v| v.parse::<u64>().unwrap_or(u64::MAX));
+                s_maxage = Some(s_maxage.map_or(secs, |prev| prev.min(secs)));
+                return;
+            }
+            if name.eq_ignore_ascii_case("max-age") {
+                // Fail closed: missing, negative (`max-age=-1`), or non-digit `max-age` is 0.
+                let secs = opt_val
+                    .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+                    .map_or(0, |v| v.parse::<u64>().unwrap_or(u64::MAX));
+                max_age = Some(max_age.map_or(secs, |prev| prev.min(secs)));
+            }
+        });
+        if !well_formed || forbidden {
+            return UpstreamCachePolicy::uncacheable();
+        }
+    }
+
+    // RFC 9111 §5.2.2.10: `s-maxage` takes precedence over `max-age` for shared caches and
+    // incorporates the semantics of `proxy-revalidate`.
+    let effective_max_age = if let Some(secs) = s_maxage.or(max_age) {
+        let remaining = secs.saturating_sub(initial_age_secs);
+        if remaining == 0 {
+            return UpstreamCachePolicy::uncacheable();
+        }
+        Some(Duration::from_secs(remaining))
+    } else {
+        None
+    };
+
+    let must_revalidate = has_must_revalidate || has_proxy_revalidate || s_maxage.is_some();
+    // RFC 9111 §3.5: shared caching of `Authorization` requests is permitted only on explicit
+    // `public`, positive `s-maxage`, or `must-revalidate` paired with explicit origin freshness.
+    let allow_shared_with_auth =
+        has_public || s_maxage.is_some() || (has_must_revalidate && effective_max_age.is_some());
+
+    UpstreamCachePolicy {
+        cacheable: true,
+        max_age: effective_max_age,
+        initial_age_secs,
+        allow_shared_with_auth,
+        must_revalidate,
+    }
+}
+
 /// Returns `false` if response headers forbid shared caching:
 /// `Set-Cookie`, `Vary: *`, or `Cache-Control` `no-store`, `private`, `no-cache`,
 /// `max-age=0`, or `s-maxage=0` (RFC 9111 §4.1 & §5.2.2).
 pub fn is_response_cacheable(headers: &HeaderMap) -> bool {
-    if headers.contains_key(SET_COOKIE) {
-        return false;
-    }
-    for val in headers.get_all(VARY) {
-        let Ok(s) = val.to_str() else {
-            return false;
-        };
-        if s.split(',').any(|t| t.trim() == "*") {
-            return false;
-        }
-    }
-    for val in headers.get_all(CACHE_CONTROL) {
-        let Ok(s) = val.to_str() else {
-            return false;
-        };
-        for directive in s.split(',') {
-            let d = directive.trim();
-            if d.eq_ignore_ascii_case("no-store")
-                || d.eq_ignore_ascii_case("private")
-                || d.eq_ignore_ascii_case("no-cache")
-                || (d.len() > 8 && d.as_bytes()[..8].eq_ignore_ascii_case(b"private="))
-                || (d.len() > 9 && d.as_bytes()[..9].eq_ignore_ascii_case(b"no-cache="))
-            {
-                return false;
-            }
-            if let Some((k, v)) = d.split_once('=') {
-                let k = k.trim();
-                let v = v.trim().trim_matches('"');
-                if (k.eq_ignore_ascii_case("max-age") || k.eq_ignore_ascii_case("s-maxage"))
-                    && v.parse::<u64>().ok() == Some(0)
-                {
-                    return false;
-                }
-            }
-        }
-    }
-    true
+    parse_response_cache_control(headers).cacheable
 }
 
 /// Normalize HTTP method names per OpenTelemetry HTTP semantic conventions so attacker-supplied
@@ -258,23 +490,24 @@ fn is_excluded_from_cache_key(
         || (!remove_request_headers.is_empty() && remove_request_headers.contains(name))
 }
 
-/// Endpoint-aware cacheability check: rejects responses carrying `Vary` header names (other
-/// than `Accept-Encoding`, which is handled by lazy variant memoization) that are not actually
-/// incorporated into `build_cache_key` for this endpoint (preventing cross-client cache poisoning).
-pub(crate) fn is_response_cacheable_for_endpoint(
+/// Endpoint-aware RFC 9111 cache policy evaluation: rejects responses carrying `Vary` header
+/// names (other than `Accept-Encoding`, which is handled by lazy variant memoization) that are
+/// not actually incorporated into `build_cache_key` for this endpoint.
+pub(crate) fn evaluate_response_cache_policy_for_endpoint(
     headers: &HeaderMap,
     endpoint: &CompiledEndpoint,
     req_id_header: &HeaderName,
     req_headers: &HeaderMap,
-) -> bool {
-    if !is_response_cacheable(headers) {
-        return false;
+) -> UpstreamCachePolicy {
+    let policy = parse_response_cache_control(headers);
+    if !policy.cacheable {
+        return UpstreamCachePolicy::uncacheable();
     }
     let mut conn_nominated: Option<SmallVec<[HeaderName; 4]>> = None;
     let is_json = endpoint.output_encoding == OutputEncoding::Json;
     for val in headers.get_all(VARY) {
         let Ok(s) = val.to_str() else {
-            return false;
+            return UpstreamCachePolicy::uncacheable();
         };
         for token in s.split(',') {
             let name = token.trim();
@@ -282,7 +515,7 @@ pub(crate) fn is_response_cacheable_for_endpoint(
                 continue;
             }
             let Ok(hn) = HeaderName::from_bytes(name.as_bytes()) else {
-                return false;
+                return UpstreamCachePolicy::uncacheable();
             };
             if hn == HOST && (endpoint.has_preserve_host || endpoint.cache_varies_by_host) {
                 continue;
@@ -292,7 +525,7 @@ pub(crate) fn is_response_cacheable_for_endpoint(
             if !matches!(endpoint.input_headers, HeaderFilter::AllowList { .. })
                 || !endpoint.input_headers.allows(&hn)
             {
-                return false;
+                return UpstreamCachePolicy::uncacheable();
             }
             let nominated =
                 conn_nominated.get_or_insert_with(|| parse_connection_headers(req_headers));
@@ -303,11 +536,11 @@ pub(crate) fn is_response_cacheable_for_endpoint(
                 nominated,
                 &endpoint.remove_request_headers,
             ) {
-                return false;
+                return UpstreamCachePolicy::uncacheable();
             }
         }
     }
-    true
+    policy
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -2699,8 +2932,9 @@ impl CachePayload<'_> {
     }
 }
 
-/// Insert a cacheable buffered response into L1 (and L2 cluster cache when enabled).
-/// Defers cloning borrowed payloads until all cacheability checks pass.
+/// Insert a cacheable buffered response into L1 (and L2 cluster cache when enabled), honoring
+/// RFC 9111 `s-maxage`/`max-age` TTL clamping, incoming `Age`, and RFC 9111 §3.5 `Authorization`
+/// restrictions. Defers cloning borrowed payloads until all cacheability checks pass.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn try_store_cache_entry(
@@ -2709,30 +2943,72 @@ fn try_store_cache_entry(
     key: String,
     status: StatusCode,
     payload: CachePayload<'_>,
-    upstream_cacheable: bool,
+    upstream_policy: UpstreamCachePolicy,
     req_id_header: &HeaderName,
     req_headers: &HeaderMap,
+    req_has_authorization: bool,
 ) -> Option<Arc<CachedResponse>> {
-    if !status.is_success()
-        || !upstream_cacheable
-        || !is_response_cacheable_for_endpoint(
-            payload.headers(),
-            endpoint,
-            req_id_header,
-            req_headers,
-        )
-    {
+    if !status.is_success() || !upstream_policy.cacheable {
         return None;
     }
+    let final_headers = payload.headers();
+    let final_policy = evaluate_response_cache_policy_for_endpoint(
+        final_headers,
+        endpoint,
+        req_id_header,
+        req_headers,
+    );
+    let effective = upstream_policy
+        .combine_with_final_headers(final_policy, final_headers.contains_key(CACHE_CONTROL));
+    if !effective.cacheable {
+        return None;
+    }
+    // RFC 9111 §3.5: shared caches MUST NOT store responses to requests carrying `Authorization`
+    // unless the response explicitly opts in via `public`, `s-maxage`, or `must-revalidate` with
+    // explicit freshness.
+    if req_has_authorization && !effective.allow_shared_with_auth {
+        return None;
+    }
+    let fresh_for = effective
+        .max_age
+        .map_or_else(|| cache.ttl(), |m| cache.ttl().min(m));
+    if fresh_for.is_zero() {
+        return None;
+    }
+    let stale_for = if effective.must_revalidate {
+        Duration::ZERO
+    } else {
+        cache.stale_while_revalidate()
+    };
     let (headers, body) = payload.into_owned();
     if let Some(cluster_cache) = &endpoint.cluster_cache {
-        let entry = cache.insert(key.clone(), status, headers, body);
+        let entry = cache.insert_with_metadata(
+            key.clone(),
+            status,
+            headers,
+            body,
+            fresh_for,
+            stale_for,
+            effective.initial_age_secs,
+            effective.allow_shared_with_auth,
+            effective.must_revalidate,
+        );
         if let Some(e) = &entry {
             cluster_cache.put_detached(&key, e);
         }
         entry
     } else {
-        cache.insert(key, status, headers, body)
+        cache.insert_with_metadata(
+            key,
+            status,
+            headers,
+            body,
+            fresh_for,
+            stale_for,
+            effective.initial_age_secs,
+            effective.allow_shared_with_auth,
+            effective.must_revalidate,
+        )
     }
 }
 
@@ -4102,6 +4378,7 @@ async fn dispatch_request<'a>(
         && !matches!(endpoint.input_headers, HeaderFilter::All)
         && client_upgrade.is_none()
         && (parts.method == Method::GET || parts.method == Method::HEAD);
+    let req_has_authorization = is_cacheable && parts.headers.contains_key(AUTHORIZATION);
 
     let cache_key = if is_cacheable {
         Some(build_cache_key(
@@ -4123,46 +4400,63 @@ async fn dispatch_request<'a>(
     //    compact `dispatch_request` Future frame.
     let mut coalesce_leader: Option<Box<InFlightLeader>> = None;
     if let (Some(cache), Some(key)) = (&endpoint.cache, &cache_key) {
-        match cache.lookup(key) {
-            CacheLookup::Fresh(cached) => {
-                state.metrics.inc_cache_hit();
-                let resp =
-                    build_cached_response(endpoint, &parts.headers, is_head, &cached, "HIT").await;
-                return (resp, matched_ep);
+        if req_has_authorization {
+            // RFC 9111 §3.5: when a request carries `Authorization`, only serve an existing
+            // cached entry if the stored response explicitly opted into shared caching
+            // (`public`, `s-maxage`, or `must-revalidate`). Never coalesce authenticated misses
+            // with unauthenticated singleflight waiters or capture credentials in SWR tasks.
+            if let CacheLookup::Fresh(cached) = cache.lookup(key) {
+                if cached.allow_shared_with_auth {
+                    state.metrics.inc_cache_hit();
+                    let resp =
+                        build_cached_response(endpoint, &parts.headers, is_head, &cached, "HIT")
+                            .await;
+                    return (resp, matched_ep);
+                }
             }
-            initial_miss_or_stale => {
-                let dl = *endpoint_deadline.get_or_insert_with(|| {
-                    let base = req_start
-                        .map(tokio::time::Instant::from_std)
-                        .unwrap_or_else(tokio::time::Instant::now);
-                    upstream::deadline_after(base, endpoint.timeout)
-                });
-                match Box::pin(resolve_cache_miss_or_stale(
-                    state,
-                    endpoint,
-                    cache,
-                    key,
-                    initial_miss_or_stale,
-                    parts,
-                    peer_ip,
-                    peer_ip_header,
-                    client_ip,
-                    is_l7_trusted,
-                    is_tls,
-                    upstream_method,
-                    &propagated_headers,
-                    &matched.params,
-                    filtered_query.as_deref(),
-                    is_head,
-                    dl,
-                ))
-                .await
-                {
-                    CacheMissResolution::Serve(resp) => return (resp, matched_ep),
-                    CacheMissResolution::FetchAsLeader(leader) => {
-                        coalesce_leader = Some(Box::new(leader));
+        } else {
+            match cache.lookup(key) {
+                CacheLookup::Fresh(cached) => {
+                    state.metrics.inc_cache_hit();
+                    let resp =
+                        build_cached_response(endpoint, &parts.headers, is_head, &cached, "HIT")
+                            .await;
+                    return (resp, matched_ep);
+                }
+                initial_miss_or_stale => {
+                    let dl = *endpoint_deadline.get_or_insert_with(|| {
+                        let base = req_start
+                            .map(tokio::time::Instant::from_std)
+                            .unwrap_or_else(tokio::time::Instant::now);
+                        upstream::deadline_after(base, endpoint.timeout)
+                    });
+                    match Box::pin(resolve_cache_miss_or_stale(
+                        state,
+                        endpoint,
+                        cache,
+                        key,
+                        initial_miss_or_stale,
+                        parts,
+                        peer_ip,
+                        peer_ip_header,
+                        client_ip,
+                        is_l7_trusted,
+                        is_tls,
+                        upstream_method,
+                        &propagated_headers,
+                        &matched.params,
+                        filtered_query.as_deref(),
+                        is_head,
+                        dl,
+                    ))
+                    .await
+                    {
+                        CacheMissResolution::Serve(resp) => return (resp, matched_ep),
+                        CacheMissResolution::FetchAsLeader(leader) => {
+                            coalesce_leader = Some(Box::new(leader));
+                        }
+                        CacheMissResolution::FetchUncoalesced => {}
                     }
-                    CacheMissResolution::FetchUncoalesced => {}
                 }
             }
         }
@@ -4239,6 +4533,19 @@ async fn dispatch_request<'a>(
         && !is_unbounded_grpc_stream
         && parsed_content_length.is_none_or(|cl| cl <= MAX_MIRROR_BODY_BYTES as u64)
         && (max_body <= MAX_MIRROR_BODY_BYTES || parsed_content_length.is_some());
+    // Pre-buffer small retry-eligible `no-op` bodies (<= 64 KiB with explicit Content-Length and
+    // no `Expect: 100-continue`) so retries and `fast_http1` keep-alive replay work seamlessly.
+    let can_buffer_for_retry = client_upgrade.is_none()
+        && !is_unbounded_grpc_stream
+        && endpoint.backends.first().is_some_and(|b| {
+            if b.retries == 0 {
+                return false;
+            }
+            let effective_method = b.method_override.as_ref().unwrap_or(upstream_method);
+            b.can_retry_method(effective_method)
+        })
+        && parsed_content_length.is_some_and(|cl| cl <= MAX_RETRY_BODY_BYTES as u64)
+        && !parts.headers.contains_key(EXPECT);
 
     enum PreparedReqBody {
         Buffered(Bytes),
@@ -4253,23 +4560,32 @@ async fn dispatch_request<'a>(
                     mirror_body = Some(Bytes::new());
                 }
                 PreparedReqBody::Passthrough(PassthroughReqBody::Empty)
-            } else if (!mirror_targets.is_empty()
-                && (max_body <= max_selected_mirror_cap || parsed_content_length.is_some()))
-                || can_buffer_for_failover
-            {
-                let req_body =
-                    match read_incoming_body_bounded(incoming_body, max_body, endpoint_deadline)
-                        .await
+            } else {
+                let need_mirror_buffer = !mirror_targets.is_empty()
+                    && (max_body <= max_selected_mirror_cap || parsed_content_length.is_some());
+                if need_mirror_buffer || can_buffer_for_failover || can_buffer_for_retry {
+                    let read_cap = if !need_mirror_buffer && !can_buffer_for_failover {
+                        max_body.min(MAX_RETRY_BODY_BYTES)
+                    } else {
+                        max_body
+                    };
+                    let req_body = match read_incoming_body_bounded(
+                        incoming_body,
+                        read_cap,
+                        endpoint_deadline,
+                    )
+                    .await
                     {
                         Ok(b) => b,
                         Err(resp) => return (resp, matched_ep),
                     };
-                if !mirror_targets.is_empty() && req_body.len() <= max_selected_mirror_cap {
-                    mirror_body = Some(req_body.clone());
+                    if !mirror_targets.is_empty() && req_body.len() <= max_selected_mirror_cap {
+                        mirror_body = Some(req_body.clone());
+                    }
+                    PreparedReqBody::Passthrough(PassthroughReqBody::Buffered(req_body))
+                } else {
+                    PreparedReqBody::Passthrough(incoming_body.into_passthrough())
                 }
-                PreparedReqBody::Passthrough(PassthroughReqBody::Buffered(req_body))
-            } else {
-                PreparedReqBody::Passthrough(incoming_body.into_passthrough())
             }
         }
         OutputEncoding::Json => {
@@ -4335,7 +4651,7 @@ async fn dispatch_request<'a>(
             status: StatusCode,
             headers: HeaderMap,
             body: Bytes,
-            upstream_cacheable: bool,
+            upstream_cache_policy: UpstreamCachePolicy,
         },
         Stream {
             status: StatusCode,
@@ -4419,6 +4735,17 @@ async fn dispatch_request<'a>(
                             tracing::debug!(
                                 candidate_idx = idx,
                                 "failover backend has no available hosts; failing over to fallback"
+                            );
+                            continue;
+                        }
+                        if has_more && candidate.is_circuit_open() {
+                            state
+                                .metrics
+                                .circuit_open_rejections
+                                .fetch_add(1, Ordering::Relaxed);
+                            tracing::debug!(
+                                candidate_idx = idx,
+                                "failover backend circuit breaker open; failing over to fallback"
                             );
                             continue;
                         }
@@ -4535,7 +4862,7 @@ async fn dispatch_request<'a>(
                 };
                 match res.body {
                     PassthroughBody::Buffered(body) => {
-                        let upstream_cacheable = is_response_cacheable_for_endpoint(
+                        let upstream_cache_policy = evaluate_response_cache_policy_for_endpoint(
                             &res.headers,
                             endpoint,
                             req_id_header,
@@ -4545,7 +4872,7 @@ async fn dispatch_request<'a>(
                             status: res.status,
                             headers: res.headers,
                             body,
-                            upstream_cacheable,
+                            upstream_cache_policy,
                         })
                     }
                     PassthroughBody::Stream(body) => Ok(ExecOutput::Stream {
@@ -4590,7 +4917,7 @@ async fn dispatch_request<'a>(
                     status: res.status,
                     headers,
                     body: res.body,
-                    upstream_cacheable: res.upstream_cacheable,
+                    upstream_cache_policy: res.upstream_cache_policy,
                 })
             }
         }
@@ -4706,7 +5033,7 @@ async fn dispatch_request<'a>(
             status,
             mut headers,
             body,
-            upstream_cacheable,
+            upstream_cache_policy,
         } => {
             #[cfg(feature = "pangolin")]
             if let Some(ov) = &pangolin_ov {
@@ -4717,7 +5044,8 @@ async fn dispatch_request<'a>(
             endpoint.apply_response_headers(&mut headers);
 
             // Store uncompressed response in cache only when status is 2xx and neither upstream
-            // nor endpoint response headers forbid caching (Set-Cookie, Cache-Control: no-store/private).
+            // nor endpoint response headers forbid caching (Set-Cookie, Cache-Control: no-store/private,
+            // RFC 9111 §3.5 Authorization rules, and s-maxage/max-age TTL clamping).
             let stored_entry = match (&endpoint.cache, cache_key) {
                 (Some(cache), Some(key)) => try_store_cache_entry(
                     endpoint,
@@ -4725,21 +5053,28 @@ async fn dispatch_request<'a>(
                     key,
                     status,
                     CachePayload::Borrowed(&headers, &body),
-                    upstream_cacheable,
+                    upstream_cache_policy,
                     req_id_header,
                     &parts.headers,
+                    req_has_authorization,
                 ),
                 _ => None,
             };
+            let stored_ok = stored_entry.is_some();
             if let Some(leader) = coalesce_leader.take() {
                 complete_coalesce_leader(*leader, stored_entry);
             }
 
             if is_cacheable {
+                let cache_status = if req_has_authorization && !stored_ok {
+                    "BYPASS"
+                } else {
+                    "MISS"
+                };
                 headers.remove("x-axle-cache");
                 let _ = headers.try_insert(
                     HeaderName::from_static("x-axle-cache"),
-                    HeaderValue::from_static("MISS"),
+                    HeaderValue::from_static(cache_status),
                 );
             }
 
@@ -4885,15 +5220,23 @@ async fn resolve_cache_miss_or_stale(
                             .flatten()
                     {
                         let fresh_for = l2.fresh_for.min(cache.ttl());
-                        let stale_for = l2.stale_for.min(cache.stale_while_revalidate());
+                        let stale_for = if l2.must_revalidate {
+                            Duration::ZERO
+                        } else {
+                            l2.stale_for.min(cache.stale_while_revalidate())
+                        };
+                        let initial_age = l2.age_secs;
                         if !fresh_for.is_zero() {
-                            let inserted = cache.insert_with_deadlines(
+                            let inserted = cache.insert_with_metadata(
                                 key.to_string(),
                                 l2.status,
                                 l2.headers.clone(),
                                 l2.body.clone(),
                                 fresh_for,
                                 stale_for,
+                                initial_age,
+                                l2.allow_shared_with_auth,
+                                l2.must_revalidate,
                             );
                             state.metrics.inc_cache_hit_l2();
                             state.metrics.inc_cache_hit();
@@ -4916,6 +5259,7 @@ async fn resolve_cache_miss_or_stale(
                                     l2.status,
                                     l2.headers,
                                     l2.body,
+                                    initial_age,
                                     "HIT",
                                 )
                                 .await
@@ -4923,13 +5267,16 @@ async fn resolve_cache_miss_or_stale(
                             return CacheMissResolution::Serve(resp);
                         } else if !stale_for.is_zero()
                             && cache
-                                .insert_with_deadlines(
+                                .insert_with_metadata(
                                     key.to_string(),
                                     l2.status,
                                     l2.headers,
                                     l2.body,
                                     Duration::ZERO,
                                     stale_for,
+                                    initial_age,
+                                    l2.allow_shared_with_auth,
+                                    l2.must_revalidate,
                                 )
                                 .is_some()
                         {
@@ -5067,13 +5414,13 @@ fn spawn_swr_background_refresh(
                     .ok()?;
                     match res.body {
                         PassthroughBody::Buffered(body) => {
-                            let upstream_cacheable = is_response_cacheable_for_endpoint(
+                            let upstream_cache_policy = evaluate_response_cache_policy_for_endpoint(
                                 &res.headers,
                                 &endpoint,
                                 &req_id_header,
                                 &req_headers,
                             );
-                            Some((res.status, res.headers, body, upstream_cacheable))
+                            Some((res.status, res.headers, body, upstream_cache_policy))
                         }
                         PassthroughBody::Stream(_) => None,
                     }
@@ -5111,7 +5458,7 @@ fn spawn_swr_background_refresh(
                         .min(1024);
                     let mut headers = HeaderMap::with_capacity(cap);
                     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-                    Some((res.status, headers, res.body, res.upstream_cacheable))
+                    Some((res.status, headers, res.body, res.upstream_cache_policy))
                 }
             }
         });
@@ -5127,7 +5474,7 @@ fn spawn_swr_background_refresh(
             res = refresh_fut => res,
         };
 
-        if let Ok(Some((status, mut headers, body, upstream_cacheable))) = result {
+        if let Ok(Some((status, mut headers, body, upstream_cache_policy))) = result {
             endpoint.apply_response_headers(&mut headers);
             let stored = try_store_cache_entry(
                 &endpoint,
@@ -5135,9 +5482,10 @@ fn spawn_swr_background_refresh(
                 cache_key,
                 status,
                 CachePayload::Owned(headers, body),
-                upstream_cacheable,
+                upstream_cache_policy,
                 &req_id_header,
                 &req_headers,
+                req_headers.contains_key(AUTHORIZATION),
             );
             // Non-cacheable response keeps any existing stale entry intact and releases singleflight slot.
             complete_coalesce_leader(leader, stored);
@@ -5168,6 +5516,8 @@ async fn build_cached_response(
         HeaderName::from_static("x-axle-cache"),
         HeaderValue::from_static(cache_status),
     );
+    resp_headers.remove(AGE);
+    let _ = resp_headers.try_insert(AGE, HeaderValue::from(cached.current_age_secs()));
 
     let out_bytes = if let Some(comp) = endpoint.compression.as_ref() {
         if let Some(enc) =
@@ -5192,6 +5542,7 @@ async fn build_cached_response(
     finalize_buffered_response(cached.status, resp_headers, out_bytes, is_head)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn build_l2_response(
     endpoint: &CompiledEndpoint,
     req_headers: &HeaderMap,
@@ -5199,6 +5550,7 @@ async fn build_l2_response(
     status: StatusCode,
     mut resp_headers: HeaderMap,
     body: Bytes,
+    age_secs: u64,
     cache_status: &'static str,
 ) -> Response<ProxyBody> {
     resp_headers.remove("x-axle-cache");
@@ -5206,6 +5558,8 @@ async fn build_l2_response(
         HeaderName::from_static("x-axle-cache"),
         HeaderValue::from_static(cache_status),
     );
+    resp_headers.remove(AGE);
+    let _ = resp_headers.try_insert(AGE, HeaderValue::from(age_secs));
     let out_bytes = maybe_compress_async(
         endpoint.compression.as_ref(),
         req_headers,
@@ -5464,5 +5818,100 @@ mod tests {
         assert!(!check(b"application/json"));
         // Non-ASCII bytes fail HeaderValue::to_str() cleanly without panicking
         assert!(!check(b"application/grp\xc3\xa9"));
+    }
+
+    #[test]
+    fn parse_response_cache_control_honors_rfc9111_directives() {
+        let eval = |cc: Option<&str>, age: Option<&str>| {
+            let mut h = HeaderMap::new();
+            if let Some(c) = cc {
+                h.insert(CACHE_CONTROL, HeaderValue::from_str(c).unwrap());
+            }
+            if let Some(a) = age {
+                h.insert(AGE, HeaderValue::from_str(a).unwrap());
+            }
+            parse_response_cache_control(&h)
+        };
+
+        // No directives -> cacheable with endpoint TTL, not authorized for Authorization requests
+        let p0 = eval(None, None);
+        assert!(p0.cacheable);
+        assert_eq!(p0.max_age, None);
+        assert!(!p0.allow_shared_with_auth);
+
+        // s-maxage takes precedence over max-age and permits shared auth caching
+        let p1 = eval(Some("max-age=60, s-maxage=15"), None);
+        assert!(p1.cacheable);
+        assert_eq!(p1.max_age, Some(Duration::from_secs(15)));
+        assert!(p1.allow_shared_with_auth);
+
+        // s-maxage=60 overrides max-age=0 for shared caches; s-maxage=0 overrides max-age=60
+        let p2 = eval(Some("max-age=0, s-maxage=60"), None);
+        assert!(p2.cacheable);
+        assert_eq!(p2.max_age, Some(Duration::from_secs(60)));
+        assert!(!eval(Some("s-maxage=0, max-age=60"), None).cacheable);
+
+        // Incoming Age is subtracted from max-age; already-expired responses are uncacheable
+        let p3 = eval(Some("public, max-age=30"), Some("12"));
+        assert!(p3.cacheable);
+        assert_eq!(p3.max_age, Some(Duration::from_secs(18)));
+        assert_eq!(p3.initial_age_secs, 12);
+        assert!(p3.allow_shared_with_auth);
+        assert!(!eval(Some("public, max-age=10"), Some("10")).cacheable);
+        assert!(!eval(Some("public, max-age=10"), Some("25")).cacheable);
+
+        // Quote-aware parsing: no-cache="Set-Cookie, Authorization" and private="X-Secret" forbid caching
+        assert!(!eval(Some("public, no-cache=\"Set-Cookie, Authorization\""), None).cacheable);
+        assert!(!eval(Some("private=\"X-Token\", max-age=60"), None).cacheable);
+        assert!(!eval(Some("no-store, public, max-age=60"), None).cacheable);
+
+        // Duplicate max-age picks conservative minimum
+        let p4 = eval(Some("max-age=120, max-age=10"), None);
+        assert_eq!(p4.max_age, Some(Duration::from_secs(10)));
+        assert!(!p4.must_revalidate);
+
+        // Fail-closed on unterminated quote, negative/malformed max-age/s-maxage, and malformed Age
+        assert!(!eval(Some("ext=\"foo, no-store, private"), None).cacheable);
+        assert!(!eval(Some("max-age=-1"), None).cacheable);
+        assert!(!eval(Some("s-maxage=-5, max-age=60"), None).cacheable);
+        assert!(!eval(Some("max-age=0s"), None).cacheable);
+        assert!(!eval(Some("max-age"), None).cacheable);
+        assert!(!eval(Some("public, max-age=30"), Some("not-a-number")).cacheable);
+        // Comma-folded Age takes conservative maximum
+        let p_folded = eval(Some("public, max-age=30"), Some("5, 12"));
+        assert!(p_folded.cacheable);
+        assert_eq!(p_folded.initial_age_secs, 12);
+        assert_eq!(p_folded.max_age, Some(Duration::from_secs(18)));
+
+        // must-revalidate / proxy-revalidate / s-maxage enforce must_revalidate (disable SWR);
+        // bare must-revalidate without max-age must NOT authorize shared Authorization caching
+        let p_mr_bare = eval(Some("must-revalidate"), None);
+        assert!(p_mr_bare.cacheable);
+        assert!(p_mr_bare.must_revalidate);
+        assert!(!p_mr_bare.allow_shared_with_auth);
+
+        let p_mr_fresh = eval(Some("must-revalidate, max-age=20"), None);
+        assert!(p_mr_fresh.must_revalidate);
+        assert!(p_mr_fresh.allow_shared_with_auth);
+
+        let p_pr = eval(Some("proxy-revalidate, max-age=20"), None);
+        assert!(p_pr.must_revalidate);
+        assert!(!p_pr.allow_shared_with_auth);
+
+        assert!(p1.must_revalidate); // s-maxage implies proxy-revalidate
+
+        // combine_with_final_headers must NEVER allow gateway `Cache-Control: public` to widen a
+        // non-public upstream response into shared auth caching
+        let up_no_pub = eval(Some("max-age=30"), None);
+        let gw_pub = eval(Some("public, max-age=60"), None);
+        let combined = up_no_pub.combine_with_final_headers(gw_pub, true);
+        assert!(!combined.allow_shared_with_auth);
+        assert_eq!(combined.max_age, Some(Duration::from_secs(30)));
+        // Conversely, stripping `public` in gateway Cache-Control narrows allow_shared_with_auth -> false
+        let combined_strip = gw_pub.combine_with_final_headers(up_no_pub, true);
+        assert!(!combined_strip.allow_shared_with_auth);
+        // JSON aggregate fresh HeaderMap (no Cache-Control) preserves origin `public`
+        let combined_json = gw_pub.combine_with_final_headers(eval(None, None), false);
+        assert!(combined_json.allow_shared_with_auth);
     }
 }

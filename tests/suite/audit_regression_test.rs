@@ -3180,3 +3180,745 @@ endpoints:
     let _ = tx.send(());
     let _ = srv_task.await;
 }
+
+#[tokio::test]
+async fn static_files_http_byte_range_buffered_precompressed_and_streamed_end_to_end() {
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write as _;
+
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let dir = TempDirGuard(std::env::temp_dir().join(format!(
+        "axle-range-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    )));
+    std::fs::create_dir_all(&dir.0).unwrap();
+
+    // 1. Small buffered file (26 bytes) + precompressed .gz sidecar
+    let alphabet = b"abcdefghijklmnopqrstuvwxyz";
+    std::fs::write(dir.0.join("alpha.txt"), alphabet).unwrap();
+    let mut gz_enc = GzEncoder::new(Vec::new(), Compression::default());
+    gz_enc.write_all(alphabet).unwrap();
+    let gz_bytes = gz_enc.finish().unwrap();
+    std::fs::write(dir.0.join("alpha.txt.gz"), &gz_bytes).unwrap();
+
+    // 2. Empty file (0 bytes)
+    std::fs::write(dir.0.join("empty.txt"), b"").unwrap();
+
+    // 3. Large streamed file (> 4 MiB = 4,194,304 bytes -> 4,200,000 bytes)
+    let large_len = 4 * 1024 * 1024 + 5696;
+    let mut large_buf = vec![b'A'; large_len];
+    let marker_offset = 4 * 1024 * 1024;
+    large_buf[marker_offset..marker_offset + 16].copy_from_slice(b"STREAM_RANGE_OK!");
+    std::fs::write(dir.0.join("large.bin"), &large_buf).unwrap();
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  compression:
+    enabled: true
+    min_bytes: 1
+    gzip: true
+endpoints:
+  - path: "/files"
+    path_type: "prefix"
+    method: "ANY"
+    static_files:
+      root: "{}"
+      precompressed: true
+      max_memory_cache_bytes: 1048576
+"#,
+        dir.0.display()
+    );
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let client = reqwest::Client::builder().no_gzip().build().unwrap();
+
+    // Full GET returns 200 + Accept-Ranges: bytes + strong ETag + Last-Modified
+    let full = client
+        .get(format!("{gw_url}/files/alpha.txt"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(full.status(), 200);
+    assert_eq!(full.headers().get("accept-ranges").unwrap(), "bytes");
+    let strong_etag = full
+        .headers()
+        .get("etag")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(strong_etag.starts_with('"'));
+    let last_mod = full
+        .headers()
+        .get("last-modified")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(full.bytes().await.unwrap().as_ref(), alphabet);
+
+    // Warm sync hot-hit partial ranges (closed, open-ended, suffix, clamped end)
+    let r_closed = client
+        .get(format!("{gw_url}/files/alpha.txt"))
+        .header("range", "bytes=0-4")
+        .header("accept-encoding", "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_closed.status(), 206);
+    assert_eq!(r_closed.headers().get("accept-ranges").unwrap(), "bytes");
+    assert_eq!(
+        r_closed.headers().get("content-range").unwrap(),
+        "bytes 0-4/26"
+    );
+    assert_eq!(r_closed.headers().get("content-length").unwrap(), "5");
+    assert!(
+        r_closed.headers().get("content-encoding").is_none(),
+        "206 Partial Content must bypass precompressed sidecar and compression"
+    );
+    assert_eq!(
+        r_closed.headers().get("etag").unwrap(),
+        strong_etag.as_str()
+    );
+    assert_eq!(r_closed.bytes().await.unwrap().as_ref(), b"abcde");
+
+    let r_open = client
+        .get(format!("{gw_url}/files/alpha.txt"))
+        .header("range", "bytes=20-")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_open.status(), 206);
+    assert_eq!(
+        r_open.headers().get("content-range").unwrap(),
+        "bytes 20-25/26"
+    );
+    assert_eq!(r_open.bytes().await.unwrap().as_ref(), b"uvwxyz");
+
+    let r_suffix = client
+        .get(format!("{gw_url}/files/alpha.txt"))
+        .header("range", "bytes=-5")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_suffix.status(), 206);
+    assert_eq!(
+        r_suffix.headers().get("content-range").unwrap(),
+        "bytes 21-25/26"
+    );
+    assert_eq!(r_suffix.bytes().await.unwrap().as_ref(), b"vwxyz");
+
+    let r_clamp = client
+        .get(format!("{gw_url}/files/alpha.txt"))
+        .header("range", "bytes=22-999")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_clamp.status(), 206);
+    assert_eq!(
+        r_clamp.headers().get("content-range").unwrap(),
+        "bytes 22-25/26"
+    );
+    assert_eq!(r_clamp.bytes().await.unwrap().as_ref(), b"wxyz");
+
+    // Out-of-bounds & empty file -> 416 Range Not Satisfiable with Content-Range: bytes */total,
+    // Cache-Control: no-store, and NO file ETag (preventing CDN cache poisoning).
+    let r_oob = client
+        .get(format!("{gw_url}/files/alpha.txt"))
+        .header("range", "bytes=100-200")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_oob.status(), 416);
+    assert_eq!(r_oob.headers().get("content-range").unwrap(), "bytes */26");
+    assert_eq!(r_oob.headers().get("accept-ranges").unwrap(), "bytes");
+    assert_eq!(r_oob.headers().get("cache-control").unwrap(), "no-store");
+    assert!(
+        r_oob.headers().get("etag").is_none(),
+        "416 error response must not attach the target file's ETag"
+    );
+
+    // Compressed 200 OK response omits Accept-Ranges so clients never range-slice compressed lengths
+    let r_gz = client
+        .get(format!("{gw_url}/files/alpha.txt"))
+        .header("accept-encoding", "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_gz.status(), 200);
+    assert_eq!(r_gz.headers().get("content-encoding").unwrap(), "gzip");
+    assert!(
+        r_gz.headers().get("accept-ranges").is_none(),
+        "compressed 200 response must not advertise Accept-Ranges: bytes"
+    );
+
+    // RFC 9110 §13.2.2 precedence: If-None-Match (304) takes precedence over Range (206 & 416)
+    let r_304_over_206 = client
+        .get(format!("{gw_url}/files/alpha.txt"))
+        .header("if-none-match", &strong_etag)
+        .header("range", "bytes=0-4")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_304_over_206.status(), 304);
+
+    let r_304_over_416 = client
+        .get(format!("{gw_url}/files/alpha.txt"))
+        .header("if-none-match", &strong_etag)
+        .header("range", "bytes=999-1000")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_304_over_416.status(), 304);
+
+    let r_empty = client
+        .get(format!("{gw_url}/files/empty.txt"))
+        .header("range", "bytes=0-0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_empty.status(), 416);
+    assert_eq!(r_empty.headers().get("content-range").unwrap(), "bytes */0");
+
+    // Multi-range -> ignored, returns full 200 OK
+    let r_multi = client
+        .get(format!("{gw_url}/files/alpha.txt"))
+        .header("range", "bytes=0-4, 10-14")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_multi.status(), 200);
+    assert_eq!(r_multi.bytes().await.unwrap().as_ref(), alphabet);
+
+    // HEAD with Range -> RFC 9110 §14.2 ignores Range on HEAD -> 200 with full Content-Length
+    let r_head = client
+        .head(format!("{gw_url}/files/alpha.txt"))
+        .header("range", "bytes=0-4")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_head.status(), 200);
+    assert_eq!(r_head.headers().get("content-length").unwrap(), "26");
+    assert_eq!(r_head.headers().get("accept-ranges").unwrap(), "bytes");
+
+    // If-Range: strong ETag matches (206), weak ETag fails (200), exact Last-Modified matches (206), stale date fails (200)
+    let r_ir_strong = client
+        .get(format!("{gw_url}/files/alpha.txt"))
+        .header("range", "bytes=0-3")
+        .header("if-range", &strong_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ir_strong.status(), 206);
+    assert_eq!(r_ir_strong.bytes().await.unwrap().as_ref(), b"abcd");
+
+    let r_ir_weak = client
+        .get(format!("{gw_url}/files/alpha.txt"))
+        .header("range", "bytes=0-3")
+        .header("if-range", format!("W/{strong_etag}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ir_weak.status(), 200);
+    assert_eq!(r_ir_weak.bytes().await.unwrap().as_ref(), alphabet);
+
+    let r_ir_date = client
+        .get(format!("{gw_url}/files/alpha.txt"))
+        .header("range", "bytes=0-3")
+        .header("if-range", &last_mod)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ir_date.status(), 206);
+    assert_eq!(r_ir_date.bytes().await.unwrap().as_ref(), b"abcd");
+
+    let r_ir_stale = client
+        .get(format!("{gw_url}/files/alpha.txt"))
+        .header("range", "bytes=0-3")
+        .header("if-range", "Sun, 06 Nov 1994 08:49:37 GMT")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ir_stale.status(), 200);
+    assert_eq!(r_ir_stale.bytes().await.unwrap().as_ref(), alphabet);
+
+    // Large streamed (> 4 MiB) file seek & 206 + 416
+    let r_stream = client
+        .get(format!("{gw_url}/files/large.bin"))
+        .header(
+            "range",
+            format!("bytes={}-{}", marker_offset, marker_offset + 15),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_stream.status(), 206);
+    assert_eq!(
+        r_stream.headers().get("content-range").unwrap(),
+        format!(
+            "bytes {}-{}/{}",
+            marker_offset,
+            marker_offset + 15,
+            large_len
+        )
+        .as_str()
+    );
+    assert_eq!(r_stream.headers().get("content-length").unwrap(), "16");
+    assert_eq!(
+        r_stream.bytes().await.unwrap().as_ref(),
+        b"STREAM_RANGE_OK!"
+    );
+
+    let r_stream_oob = client
+        .get(format!("{gw_url}/files/large.bin"))
+        .header("range", format!("bytes={large_len}-"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_stream_oob.status(), 416);
+    assert_eq!(
+        r_stream_oob.headers().get("content-range").unwrap(),
+        format!("bytes */{large_len}").as_str()
+    );
+
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn rfc9111_response_cache_max_age_clamping_age_header_and_authorization_isolation() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_up = Arc::clone(&hits);
+
+    let upstream_url = spawn_mock_server(move |req| {
+        let hits = Arc::clone(&hits_up);
+        let path = req.uri().path().to_string();
+        async move {
+            let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+            let body = serde_json::json!({ "hit": n, "path": path }).to_string();
+            let mut b = Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/json");
+            match path.as_str() {
+                "/short-max-age" => {
+                    b = b.header("Cache-Control", "max-age=1");
+                }
+                "/s-maxage-wins" => {
+                    b = b.header("Cache-Control", "max-age=60, s-maxage=1");
+                }
+                "/with-age" => {
+                    b = b.header("Cache-Control", "max-age=30").header("Age", "5");
+                }
+                "/plain-auth" => {
+                    // No `public` / `s-maxage` / `must-revalidate`: must NOT be cached for Authorization requests
+                    b = b.header("Cache-Control", "max-age=30");
+                }
+                "/public-auth" => {
+                    b = b.header("Cache-Control", "public, max-age=30");
+                }
+                "/must-reval" => {
+                    b = b.header("Cache-Control", "max-age=1, must-revalidate");
+                }
+                _ => {}
+            }
+            b.body(Full::new(Bytes::from(body))).unwrap()
+        }
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+endpoints:
+  - path: "/short-max-age"
+    method: "GET"
+    output_encoding: "no-op"
+    cache_ttl: "30s"
+    backends:
+      - hosts: ["{upstream_url}"]
+  - path: "/s-maxage-wins"
+    method: "GET"
+    output_encoding: "no-op"
+    cache_ttl: "30s"
+    backends:
+      - hosts: ["{upstream_url}"]
+  - path: "/with-age"
+    method: "GET"
+    output_encoding: "no-op"
+    cache_ttl: "30s"
+    backends:
+      - hosts: ["{upstream_url}"]
+  - path: "/plain-auth"
+    method: "GET"
+    output_encoding: "no-op"
+    cache_ttl: "30s"
+    set_response_headers:
+      Cache-Control: "public, max-age=30"
+    backends:
+      - hosts: ["{upstream_url}"]
+  - path: "/public-auth"
+    method: "GET"
+    output_encoding: "no-op"
+    cache_ttl: "30s"
+    backends:
+      - hosts: ["{upstream_url}"]
+  - path: "/must-reval"
+    method: "GET"
+    output_encoding: "no-op"
+    cache_ttl: "30s"
+    cache_stale_while_revalidate: "30s"
+    backends:
+      - hosts: ["{upstream_url}"]
+"#
+    );
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let client = reqwest::Client::new();
+
+    // 1. max-age=1 clamps 30s endpoint cache_ttl to 1s and emits Age on HIT
+    let r1 = client
+        .get(format!("{gw_url}/short-max-age"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.headers().get("x-axle-cache").unwrap(), "MISS");
+    let r2 = client
+        .get(format!("{gw_url}/short-max-age"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.headers().get("x-axle-cache").unwrap(), "HIT");
+    assert!(
+        r2.headers().get("age").is_some(),
+        "cached HIT must emit RFC 9111 Age header"
+    );
+
+    // 2. s-maxage=1 overrides max-age=60 for shared cache
+    let s1 = client
+        .get(format!("{gw_url}/s-maxage-wins"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(s1.headers().get("x-axle-cache").unwrap(), "MISS");
+    let s2 = client
+        .get(format!("{gw_url}/s-maxage-wins"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(s2.headers().get("x-axle-cache").unwrap(), "HIT");
+
+    // 3. Upstream Age: 5 is preserved and incremented on HIT; must-revalidate disables SWR
+    let a1 = client
+        .get(format!("{gw_url}/with-age"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(a1.headers().get("x-axle-cache").unwrap(), "MISS");
+    let mr1 = client
+        .get(format!("{gw_url}/must-reval"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mr1.headers().get("x-axle-cache").unwrap(), "MISS");
+
+    tokio::time::sleep(Duration::from_millis(1150)).await;
+
+    // After 1.15s `must-revalidate` must NOT serve STALE even with 30s SWR configured -> MISS!
+    let mr2 = client
+        .get(format!("{gw_url}/must-reval"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        mr2.headers().get("x-axle-cache").unwrap(),
+        "MISS",
+        "Cache-Control: must-revalidate must disable stale-while-revalidate"
+    );
+
+    let a2 = client
+        .get(format!("{gw_url}/with-age"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(a2.headers().get("x-axle-cache").unwrap(), "HIT");
+    let age_val: u64 = a2
+        .headers()
+        .get("age")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        age_val >= 6,
+        "Age header must preserve upstream Age (5) + resident time (>=1s), got {age_val}"
+    );
+
+    // After 1.15s both max-age=1 and s-maxage=1 entries must have expired -> MISS
+    let r3 = client
+        .get(format!("{gw_url}/short-max-age"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.headers().get("x-axle-cache").unwrap(), "MISS");
+    let s3 = client
+        .get(format!("{gw_url}/s-maxage-wins"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(s3.headers().get("x-axle-cache").unwrap(), "MISS");
+
+    // 4. RFC 9111 §3.5 Authorization isolation:
+    //    Populate unauthenticated cache first, then request with Authorization -> must BYPASS
+    let p_unauth = client
+        .get(format!("{gw_url}/plain-auth"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(p_unauth.headers().get("x-axle-cache").unwrap(), "MISS");
+    let p_auth1 = client
+        .get(format!("{gw_url}/plain-auth"))
+        .header("Authorization", "Bearer user-alice")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        p_auth1.headers().get("x-axle-cache").unwrap(),
+        "BYPASS",
+        "Authorization request must bypass non-public shared cache entry"
+    );
+    let p_auth2 = client
+        .get(format!("{gw_url}/plain-auth"))
+        .header("Authorization", "Bearer user-bob")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(p_auth2.headers().get("x-axle-cache").unwrap(), "BYPASS");
+
+    // 5. Response with `Cache-Control: public` explicitly authorizes shared caching with Authorization
+    let pub1 = client
+        .get(format!("{gw_url}/public-auth"))
+        .header("Authorization", "Bearer user-alice")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pub1.headers().get("x-axle-cache").unwrap(), "MISS");
+    let pub2 = client
+        .get(format!("{gw_url}/public-auth"))
+        .header("Authorization", "Bearer user-bob")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pub2.headers().get("x-axle-cache").unwrap(), "HIT");
+    assert!(pub2.headers().get("age").is_some());
+
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn noop_small_body_retry_and_open_circuit_breaker_immediate_failover() {
+    use http_body_util::BodyExt as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Flaky PUT upstream: fails attempt #1 with 503, echoes body on attempt #2
+    let put_attempts = Arc::new(AtomicUsize::new(0));
+    let put_attempts_up = Arc::clone(&put_attempts);
+    let retry_up = spawn_mock_server(move |req| {
+        let attempts = Arc::clone(&put_attempts_up);
+        async move {
+            let body = req.into_body().collect().await.unwrap().to_bytes();
+            let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                return Response::builder()
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .body(Full::new(Bytes::from_static(b"temporary failure")))
+                    .unwrap();
+            }
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(body))
+                .unwrap()
+        }
+    })
+    .await;
+
+    // 2. Failover primary (controllable health) + fallback upstream
+    let primary_fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let primary_hits = Arc::new(AtomicUsize::new(0));
+    let p_fail_up = Arc::clone(&primary_fail);
+    let p_hits_up = Arc::clone(&primary_hits);
+    let primary_up = spawn_mock_server(move |_req| {
+        let fail = Arc::clone(&p_fail_up);
+        let hits = Arc::clone(&p_hits_up);
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            if fail.load(Ordering::SeqCst) {
+                Response::builder()
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .body(Full::new(Bytes::from_static(b"primary-down")))
+                    .unwrap()
+            } else {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .body(Full::new(Bytes::from_static(b"primary-recovered")))
+                    .unwrap()
+            }
+        }
+    })
+    .await;
+
+    let fallback_up = spawn_mock_server(|_req| async move {
+        Response::builder()
+            .status(StatusCode::OK)
+            .body(Full::new(Bytes::from_static(b"fallback-ok")))
+            .unwrap()
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  metrics_enabled: true
+endpoints:
+  - path: "/put-retry"
+    method: "PUT"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["{retry_up}"]
+        retries: 2
+        retry_backoff: "10ms"
+  - path: "/cb-failover"
+    method: "GET"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["{primary_up}"]
+        circuit_breaker:
+          max_errors: 1
+          timeout: "400ms"
+"#
+    );
+    let mut cfg = GatewayConfig::from_yaml_str(&yaml).unwrap();
+    cfg.endpoints[1]
+        .fallback_backends
+        .push(axle::config::BackendConfig {
+            hosts: vec![axle::config::HostEntry::Url(fallback_up)],
+            ..Default::default()
+        });
+    let (gw_url, shutdown, _holder) = crate::common::start_gateway_from_config(&cfg).await;
+    let client = reqwest::Client::new();
+
+    // Part A: small no-op PUT body (<= 64 KiB) is pre-buffered and retried cleanly
+    let payload = r#"{"key":"small-body-retry","seq":42}"#;
+    let r_put = client
+        .put(format!("{gw_url}/put-retry"))
+        .header("content-type", "application/json")
+        .body(payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_put.status(), 200);
+    assert_eq!(r_put.text().await.unwrap(), payload);
+    assert_eq!(put_attempts.load(Ordering::SeqCst), 2);
+
+    // Part B1: 1st request hits primary -> 503 trips CB -> fails over to fallback
+    let f1 = client
+        .get(format!("{gw_url}/cb-failover"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(f1.status(), 200);
+    assert_eq!(f1.text().await.unwrap(), "fallback-ok");
+    assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+
+    // Part B2: 2nd request while primary CB is open skips primary immediately -> fallback!
+    let f2 = client
+        .get(format!("{gw_url}/cb-failover"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(f2.status(), 200);
+    assert_eq!(f2.text().await.unwrap(), "fallback-ok");
+    assert_eq!(
+        primary_hits.load(Ordering::SeqCst),
+        1,
+        "open-CB pre-check must skip primary immediately without hitting it again"
+    );
+
+    // Metrics must reflect the circuit_open_rejections increment from pre-check skip
+    let metrics_txt = client
+        .get(format!("{gw_url}/__metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        metrics_txt.contains("axle_circuit_open_total 1"),
+        "expected axle_circuit_open_total 1 in metrics, got:\n{metrics_txt}"
+    );
+
+    // Part B3: Wait past CB timeout (400ms) and recover primary -> half-open probe succeeds!
+    primary_fail.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(480)).await;
+    let f3 = client
+        .get(format!("{gw_url}/cb-failover"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(f3.status(), 200);
+    assert_eq!(f3.text().await.unwrap(), "primary-recovered");
+    assert_eq!(primary_hits.load(Ordering::SeqCst), 2);
+
+    let _ = shutdown.send(());
+}
+
+#[test]
+fn l4_limits_config_validation() {
+    let valid = r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+l4:
+  max_tcp_connections: 2048
+  max_udp_sessions: 512
+  max_udp_sessions_per_port: 256
+  tcp_drain_timeout: "10s"
+  tcp:
+    - listen: "127.0.0.1:15432"
+      backends: ["127.0.0.1:5432"]
+"#;
+    assert!(GatewayConfig::from_yaml_str(valid).is_ok());
+
+    for (field, val) in [
+        ("max_tcp_connections", "0"),
+        ("max_udp_sessions", "0"),
+        ("max_udp_sessions_per_port", "0"),
+        ("tcp_drain_timeout", "\"301s\""),
+    ] {
+        let bad = format!(
+            "version: 1\nserver:\n  listen: \"127.0.0.1:0\"\nl4:\n  {field}: {val}\nendpoints: []\n"
+        );
+        assert!(
+            GatewayConfig::from_yaml_str(&bad).is_err(),
+            "l4.{field} = {val} must be rejected by config validation"
+        );
+    }
+}

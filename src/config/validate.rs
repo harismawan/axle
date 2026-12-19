@@ -694,6 +694,32 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         port_str.parse::<u16>().is_ok_and(|p| p > 0)
     }
 
+    // Validate L4 global limits and graceful drain timeout
+    if cfg.l4.max_tcp_connections == 0 || cfg.l4.max_tcp_connections > 1_000_000 {
+        errors.push(format!(
+            "l4.max_tcp_connections ({}) must be between 1 and 1000000",
+            cfg.l4.max_tcp_connections
+        ));
+    }
+    if cfg.l4.max_udp_sessions == 0 || cfg.l4.max_udp_sessions > 1_000_000 {
+        errors.push(format!(
+            "l4.max_udp_sessions ({}) must be between 1 and 1000000",
+            cfg.l4.max_udp_sessions
+        ));
+    }
+    if cfg.l4.max_udp_sessions_per_port == 0 || cfg.l4.max_udp_sessions_per_port > 1_000_000 {
+        errors.push(format!(
+            "l4.max_udp_sessions_per_port ({}) must be between 1 and 1000000",
+            cfg.l4.max_udp_sessions_per_port
+        ));
+    }
+    if cfg.l4.tcp_drain_timeout > std::time::Duration::from_secs(300) {
+        errors.push(format!(
+            "l4.tcp_drain_timeout ({:?}) must not exceed 300s",
+            cfg.l4.tcp_drain_timeout
+        ));
+    }
+
     // Validate L4 TCP and UDP proxy configurations
     let mut seen_l4_tcp: Vec<SocketAddr> = Vec::new();
     for (idx, tcp) in cfg.l4.tcp.iter().enumerate() {

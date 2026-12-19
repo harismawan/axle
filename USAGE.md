@@ -563,7 +563,7 @@ Security & resilience notes:
 | `response_headers` | `map<string, string>` | No | Merged with global `response_headers` | Static headers appended to responses. On case-insensitive key conflict, the endpoint value wins. |
 | `set_response_headers` | `map<string, string>` | No | Merged with global `set_response_headers` | Static headers set/overwritten on responses (replaces upstream values instead of appending). Applied after `remove_response_headers`. |
 | `remove_response_headers` | `string[]` | No | Merged with global `remove_response_headers` | Upstream response headers stripped before applying `set_response_headers` / `response_headers` and before caching (e.g. `Server`, `X-Powered-By`). |
-| `cache_ttl` | `duration` | No | `null` (disabled) | Stateless in-memory TTL response cache (`GET`/`HEAD` only, bypassed when `auth` or a client cert is active or `input_headers` is `["*"]`, `2xx` responses without `Set-Cookie`/`no-store`/`private`, up to 10,000 entries and `cache_max_bytes` / `cache_total_max_bytes`). Concurrent misses per key are coalesced via per-cache singleflight (bounded to 10,000 distinct in-flight keys; non-cacheable leader responses fall back uncoalesced). Sets `X-Axle-Cache: HIT \| MISS \| COALESCED \| STALE`. Must be `> 0` if set. |
+| `cache_ttl` | `duration` | No | `null` (disabled) | Stateless in-memory TTL response cache (`GET`/`HEAD` only, bypassed when `auth` or a client cert is active or `input_headers` is `["*"]`, `2xx` responses without `Set-Cookie`/`Vary: *`/`no-store`/`private`/`no-cache`/`max-age=0`/`s-maxage=0`, up to 10,000 entries and `cache_max_bytes` / `cache_total_max_bytes`). Honors RFC 9111 `s-maxage`/`max-age` TTL clamping (subtracting incoming `Age`), disables `stale-while-revalidate` on `must-revalidate`/`proxy-revalidate`/`s-maxage`, emits `Age` on cached hits, and enforces RFC 9111 §3.5 `Authorization` isolation (`BYPASS` unless the origin response carries `public`, positive `s-maxage`, or `must-revalidate` with explicit freshness). Concurrent misses per key are coalesced via per-cache singleflight (bounded to 10,000 distinct in-flight keys; non-cacheable leader responses fall back uncoalesced). Sets `X-Axle-Cache: HIT \| MISS \| COALESCED \| STALE \| BYPASS`. Must be `> 0` if set. |
 | `cache_max_bytes` | `usize` | No | Inherits `server.cache_max_bytes` | Per-endpoint response cache byte budget override. Must be `> 0` and `<= server.cache_total_max_bytes` if set. |
 | `cache_stale_while_revalidate` | `duration` | No | Inherits `server.cache_stale_while_revalidate` (`null` / disabled) | Window after `cache_ttl` expiry during which Axle serves the expired entry immediately (`X-Axle-Cache: STALE`) while running at most one background refresh bounded by `endpoint.timeout` (cancelled if `GatewayState` drops on reload). Set `"0s"` to disable a server-level default on an endpoint. Requires `cache_ttl` to be set when `> 0`. |
 | `rate_limit` | `RateLimitConfig` | No | Inherits global `rate_limit` | Per-endpoint rate limit override (`disabled: true` disables global rate limiting). |
@@ -571,7 +571,7 @@ Security & resilience notes:
 | `authorization` | `AuthorizationConfig` | No | `null` | Per-endpoint scope/role claim checks applied on top of effective `jwt` (or `introspection`) auth, even when inheriting global `auth` (see [Section 9.1](#91-endpointsauthorization)). |
 | `redirect` | `RedirectConfig` | No | `null` | Built-in HTTP redirect response (Gateway API `RequestRedirect` compatible): `status_code` (`301\|302\|307\|308`, default `301`), optional `scheme` (`"http"\|"https"`), `hostname`, `port`, `path` (full path replacement), or `replace_prefix` (requires `path_type: "prefix"`, mutually exclusive with `path`). Mutually exclusive with `backends`, `static_files`, `static_status`, `cache_*`, and `mirror`. |
 | `static_status` | `u16` | No | `null` | Returns a fixed HTTP error status (`400..=599`) directly without contacting upstreams. Mutually exclusive with `backends`, `redirect`, `static_files`, `cache_*`, and `mirror`. |
-| `static_files` | `StaticFilesConfig` | No | `null` | Built-in zero-copy static file & SPA server (`root`, `index` default `"index.html"`, `spa_fallback`, `cache_control`, `immutable_cache_control`, `immutable_prefixes`, `immutable_extensions`, `precompressed` default `false`, `allow_hidden` default `false`, `max_memory_cache_bytes` default `16 MiB`). Only allows `GET`/`HEAD`/`ANY` without template params; mutually exclusive with `backends`, `redirect`, `static_status`, `cache_*`, and `mirror`. |
+| `static_files` | `StaticFilesConfig` | No | `null` | Built-in zero-copy static file & SPA server (`root`, `index` default `"index.html"`, `spa_fallback`, `cache_control`, `immutable_cache_control`, `immutable_prefixes`, `immutable_extensions`, `precompressed` default `false`, `allow_hidden` default `false`, `max_memory_cache_bytes` default `16 MiB`). Supports `ETag` / `Last-Modified` (`304 Not Modified`) and RFC 9110 single-range HTTP byte ranges (`Accept-Ranges: bytes`, `Range`, `If-Range`, `206 Partial Content`, `416 Range Not Satisfiable`) across both in-memory cached and `> 4 MiB` streamed files. Only allows `GET`/`HEAD`/`ANY` without template params; mutually exclusive with `backends`, `redirect`, `static_status`, `cache_*`, and `mirror`. |
 | `mirror` | `MirrorConfig` | No | `null` | Fire-and-forget traffic shadowing (`backend: BackendConfig`, `percentage`: `0.0..=100.0` default `100.0`, optional `max_body_size`). Disallowed on `redirect`, `static_status`, and `static_files`. |
 | `backends` | `BackendConfig[]` | Yes, unless `redirect`, `static_files`, or `static_status` is set | `[]` | Upstream backend definitions (`output_encoding: no-op` requires exactly 1 backend). Mutually exclusive with `redirect`, `static_files`, and `static_status`. |
 
@@ -658,15 +658,17 @@ endpoints:
   - Requires exactly **1 backend**.
   - Skips JSON parsing/serialization completely; streams **both request bodies and response bodies** chunk-by-chunk without buffering (enforcing `max_body_bytes` incrementally and returning `413` if exceeded before response headers are sent, or `400` if the client aborts its upload), preserving request/response HTTP/2 trailers and `TE: trailers` for **gRPC** (unary, client-streaming, server-streaming, and bidirectional, including h2c via `backends[].http2_only: true`) as well as **SSE**.
   - Supports full-duplex **WebSocket upgrades** (`Connection: Upgrade`, `Upgrade: websocket` -> `101 Switching Protocols`).
-  - Retries in `no-op` mode apply only when the request body is not streamed (e.g. `GET`/`HEAD` or empty body).
+  - Retries in `no-op` mode apply to empty-body requests (`GET`/`HEAD`) and small retry-eligible request bodies (`0 < Content-Length <= 64 KiB`, without `Expect: 100-continue` or unbounded gRPC streams), which are pre-buffered automatically when `retries > 0`. Larger or chunked streamed request bodies are never buffered and do not retry.
   - When `cache_ttl` is enabled on a `no-op` endpoint, responses are buffered for caching.
 
 ### 9.5 Cache Security, Forwarding Headers, & Route Param Validation
 
 - **Response Cache Rules (`cache_ttl`)**:
-  - Endpoints with active `auth` (global or per-endpoint) **always bypass the cache** (both read and write) to prevent cross-user leaks.
+  - Endpoints with active `auth` (global or per-endpoint) or verified client certs **always bypass the cache** (both read and write) to prevent cross-user leaks.
+  - Requests carrying an `Authorization` header on a cached endpoint without gateway `auth` follow **RFC 9111 §3.5**: Axle bypasses shared cache (`X-Axle-Cache: BYPASS`) unless the upstream origin response explicitly authorizes shared caching via `Cache-Control: public`, positive `s-maxage`, or `must-revalidate` with explicit freshness.
   - Endpoints with wildcard `input_headers: ["*"]` **always bypass the cache** (both read and write) to prevent unbounded cache cardinality from headers like `User-Agent` or `Cookie`.
-  - Responses containing `Set-Cookie` or `Cache-Control` with `no-store` or `private` are **never cached**.
+  - Responses containing `Set-Cookie`, `Vary: *`, or `Cache-Control` with `no-store`, `private`, `no-cache`, `max-age=0`, `s-maxage=0`, or malformed directives/quotes are **never cached** (fail closed).
+  - Upstream `Cache-Control: s-maxage` (taking precedence over `max-age` per RFC 9111 §5.2.2.10) clamps the effective TTL to `min(cache_ttl, max_age - incoming_Age)` (skipping caching if already expired); `must-revalidate`, `proxy-revalidate`, and `s-maxage` disable `stale-while-revalidate`; and cached hits/stale responses emit RFC 9111 `Age` headers (preserved across L2 Redis nodes).
   - Cache keys include `method`, `path`, filtered query string, allowlisted forwarded request headers (excluding `server.request_id_header`, `Connection`-nominated hop-by-hop headers, and `Accept-Encoding` in `json` mode since `json` never forwards `Accept-Encoding` upstream), plus the incoming `Host` header (raw lowercased when `preserve_host: true`, or normalized with `:port` and trailing `.` stripped for wildcard/multi-host routes without `preserve_host`) and lowercased `X-Forwarded-Host` when the peer matches `trusted_proxies`.
 - **Header Anti-Spoofing & Hop-by-Hop Stripping**:
   - All `auth.jwt.propagate_claims` target headers are stripped from client headers (even if the claim is absent from the JWT) before gateway values are inserted.
@@ -828,9 +830,9 @@ All dot-notation paths are validated during `axle check` (must not be empty, sta
 ### 10.8 Retry, Failover, Circuit Breaker, & Fallback
 
 Backend execution order:
-1. If `circuit_breaker` is **Open**, the call fails immediately (`503`) without contacting upstream (falling back to `fallback` / `on_error: ignore` in `json` mode).
+1. If `circuit_breaker` is **Open** (or a half-open probe is already in flight): on failover services (e.g. Pangolin `failover` routes with fallback backends), Axle immediately increments `axle_circuit_open_total` and fails over to the next fallback backend without consuming the request body; otherwise the call fails immediately (`503` or `circuit_breaker.response_code`) without contacting upstream (falling back to `fallback` / `on_error: ignore` in `json` mode). Once `circuit_breaker.timeout` elapses, the pre-check admits a single half-open recovery probe to primary.
 2. Host selection uses lock-free round-robin; when `health_check`, `outlier_detection`, or `discovery` is configured, unhealthy/ejected hosts are skipped (failing open round-robin if all hosts are unhealthy).
-3. If `retries > 0` and the request is retry-eligible (idempotent method or `retry_non_idempotent: true`, and not a streamed `no-op` request body), connect errors, timeouts, and retryable responses (default: `5xx` excluding `501`/`505`, or explicit `retry_on_status`) retry on the next host with jittered exponential backoff subject to optional `retry_budget`. Non-retryable `4xx` responses and client-aborted/oversized uploads (`400`/`413`) do not retry and do not count against `circuit_breaker`, `outlier_detection`, or `axle_backend_errors_total`.
+3. If `retries > 0` and the request is retry-eligible (idempotent method or `retry_non_idempotent: true`, and either empty body, `json` mode, or small `no-op` body with `Content-Length <= 64 KiB` and no `Expect` header), connect errors, timeouts, and retryable responses (default: `5xx` excluding `501`/`505`, or explicit `retry_on_status`) retry on the next host with jittered exponential backoff subject to optional `retry_budget`. Non-retryable `4xx` responses and client-aborted/oversized uploads (`400`/`413`) do not retry and do not count against `circuit_breaker`, `outlier_detection`, or `axle_backend_errors_total`.
 4. If all attempts fail, `circuit_breaker` records 1 failure.
 5. In `json` mode: if `fallback` is set -> return fallback JSON (`200 OK`); else if `on_error: ignore` -> omit this backend from the merged response; else -> short-circuit sibling fan-out backends immediately and return the error status (`502` / `503` / `504`).
 
@@ -1457,10 +1459,14 @@ The following Prometheus metrics are appended to `GET /__metrics` only when `clu
 
 ## 15. `l4` (Standalone TCP/UDP Proxy)
 
-Standalone Layer 4 TCP and UDP proxying is available in both full and `-standalone` builds and reconciles live on `SIGHUP`:
+Standalone Layer 4 TCP and UDP proxying is available in both full and `-standalone` builds and reconciles live on `SIGHUP`. TCP listeners support automatic multi-server connect failover (up to 4 backends with 5s passive failure cooldown) and graceful connection draining on shutdown or listener removal:
 
 ```yaml
 l4:
+  max_tcp_connections: 4096      # global TCP cap across all L4 listeners (restart required on change)
+  max_udp_sessions: 1024         # global UDP NAT session cap (restart required on change)
+  max_udp_sessions_per_port: 512 # per-port UDP NAT session cap (clamped to max_udp_sessions)
+  tcp_drain_timeout: "5s"        # grace period for active TCP tunnels on shutdown/removal (live-reloaded)
   tcp:
     - listen: "0.0.0.0:5432"
       backends: ["10.0.0.10:5432", "10.0.0.11:5432"]
@@ -1474,8 +1480,12 @@ l4:
 
 | Field | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
+| `l4.max_tcp_connections` | `usize` | No | `4096` | Global concurrent TCP connection cap across all L4 TCP listeners (`1..=1000000`; restart required if changed on `SIGHUP`). |
+| `l4.max_udp_sessions` | `usize` | No | `1024` | Global concurrent UDP NAT session cap across all L4 UDP listeners (`1..=1000000`; restart required if changed on `SIGHUP`). |
+| `l4.max_udp_sessions_per_port` | `usize` | No | `512` | Per-port concurrent UDP NAT session cap (`1..=1000000`, clamped at runtime to `max_udp_sessions`; applied to newly started UDP listeners). |
+| `l4.tcp_drain_timeout` | `duration` | No | `"5s"` | Grace period (`0s..=300s`) allowing active L4 TCP tunnels to finish cleanly after listener removal or shutdown (`0s` closes immediately; live-reloaded on `SIGHUP`). |
 | `l4.tcp[].listen` | `string` (`ip:port`) | **Yes** | — | TCP listen address (`port > 0`, must not overlap `server.listen`, `server.http_listen`, `server.admin_listen`, or another `l4.tcp` entry). |
-| `l4.tcp[].backends` | `string[]` (`host:port`) | **Yes** | — | Non-empty list of upstream `host:port` targets. |
+| `l4.tcp[].backends` | `string[]` (`host:port`) | **Yes** | — | Non-empty list of upstream `host:port` targets (automatic connect failover + passive 5s ejection cooldown when multiple backends are configured). |
 | `l4.tcp[].proxy_protocol` | `"v1" \| "v2"` | No | `null` | Optional outbound HAProxy PROXY protocol header prepended to upstream TCP connections. |
 | `l4.tcp[].sticky_ip` | `bool` | No | `false` | Pins client IPs consistently to the same backend target. |
 | `l4.udp[].listen` | `string` (`ip:port`) | **Yes** | — | UDP listen address (`port > 0`, must not overlap another `l4.udp` entry or `server.listen` when HTTP/3 is enabled). |

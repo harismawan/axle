@@ -109,8 +109,29 @@ pub struct GatewayConfig {
     pub l4: L4Config,
 }
 
+pub const DEFAULT_L4_MAX_TCP_CONNECTIONS: usize = 4096;
+pub const DEFAULT_L4_MAX_UDP_SESSIONS: usize = 1024;
+pub const DEFAULT_L4_MAX_UDP_SESSIONS_PER_PORT: usize = 512;
+pub const DEFAULT_L4_TCP_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn default_l4_max_tcp_connections() -> usize {
+    DEFAULT_L4_MAX_TCP_CONNECTIONS
+}
+
+fn default_l4_max_udp_sessions() -> usize {
+    DEFAULT_L4_MAX_UDP_SESSIONS
+}
+
+fn default_l4_max_udp_sessions_per_port() -> usize {
+    DEFAULT_L4_MAX_UDP_SESSIONS_PER_PORT
+}
+
+fn default_l4_tcp_drain_timeout() -> Duration {
+    DEFAULT_L4_TCP_DRAIN_TIMEOUT
+}
+
 /// Layer 4 raw TCP and UDP proxy configuration.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct L4Config {
     /// Raw TCP proxy listeners
@@ -119,6 +140,31 @@ pub struct L4Config {
     /// Raw UDP proxy listeners
     #[serde(default)]
     pub udp: Vec<L4UdpProxyConfig>,
+    /// Global maximum concurrent L4 TCP connections across all listeners (default: 4096)
+    #[serde(default = "default_l4_max_tcp_connections")]
+    pub max_tcp_connections: usize,
+    /// Global maximum concurrent L4 UDP NAT sessions across all listeners (default: 1024)
+    #[serde(default = "default_l4_max_udp_sessions")]
+    pub max_udp_sessions: usize,
+    /// Maximum concurrent L4 UDP sessions per listening port (default: 512)
+    #[serde(default = "default_l4_max_udp_sessions_per_port")]
+    pub max_udp_sessions_per_port: usize,
+    /// Grace period allowing active L4 TCP tunnels to finish on shutdown/listener removal (default: 5s)
+    #[serde(default = "default_l4_tcp_drain_timeout", with = "duration_serde")]
+    pub tcp_drain_timeout: Duration,
+}
+
+impl Default for L4Config {
+    fn default() -> Self {
+        Self {
+            tcp: Vec::new(),
+            udp: Vec::new(),
+            max_tcp_connections: DEFAULT_L4_MAX_TCP_CONNECTIONS,
+            max_udp_sessions: DEFAULT_L4_MAX_UDP_SESSIONS,
+            max_udp_sessions_per_port: DEFAULT_L4_MAX_UDP_SESSIONS_PER_PORT,
+            tcp_drain_timeout: DEFAULT_L4_TCP_DRAIN_TIMEOUT,
+        }
+    }
 }
 
 impl L4Config {

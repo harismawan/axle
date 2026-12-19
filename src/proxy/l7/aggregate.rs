@@ -11,10 +11,12 @@ use http::{Method, Request, StatusCode};
 use serde_json::{Map, Value};
 use std::sync::atomic::Ordering;
 
+use crate::proxy::l7::UpstreamCachePolicy;
+
 pub struct AggregatedResponse {
     pub status: StatusCode,
     pub body: Bytes,
-    pub upstream_cacheable: bool,
+    pub(crate) upstream_cache_policy: UpstreamCachePolicy,
 }
 
 #[derive(Debug)]
@@ -106,12 +108,13 @@ pub async fn execute_aggregate(
                     } else {
                         body
                     },
-                    upstream_cacheable: crate::proxy::l7::is_response_cacheable_for_endpoint(
-                        &upstream_hdrs,
-                        endpoint,
-                        req_id_header,
-                        req_headers,
-                    ),
+                    upstream_cache_policy:
+                        crate::proxy::l7::evaluate_response_cache_policy_for_endpoint(
+                            &upstream_hdrs,
+                            endpoint,
+                            req_id_header,
+                            req_headers,
+                        ),
                 }),
                 Err(err) => resolve_single_backend_error(backend, err, false),
             };
@@ -146,12 +149,13 @@ pub async fn execute_aggregate(
                 Ok(AggregatedResponse {
                     status,
                     body,
-                    upstream_cacheable: crate::proxy::l7::is_response_cacheable_for_endpoint(
-                        &upstream_hdrs,
-                        endpoint,
-                        req_id_header,
-                        req_headers,
-                    ),
+                    upstream_cache_policy:
+                        crate::proxy::l7::evaluate_response_cache_policy_for_endpoint(
+                            &upstream_hdrs,
+                            endpoint,
+                            req_id_header,
+                            req_headers,
+                        ),
                 })
             }
             Err(err) => resolve_single_backend_error(backend, err, true),
@@ -320,14 +324,14 @@ fn resolve_single_backend_error(
         return Ok(AggregatedResponse {
             status: StatusCode::OK,
             body,
-            upstream_cacheable: false,
+            upstream_cache_policy: UpstreamCachePolicy::uncacheable(),
         });
     }
     if backend.on_error == ErrorStrategy::Ignore {
         return Ok(AggregatedResponse {
             status: StatusCode::OK,
             body: Bytes::from_static(b"{}"),
-            upstream_cacheable: false,
+            upstream_cache_policy: UpstreamCachePolicy::uncacheable(),
         });
     }
     Err(err)
@@ -343,24 +347,26 @@ fn merge_backend_results<'a>(
 ) -> Result<AggregatedResponse, BackendCallError> {
     let mut merged = Map::with_capacity(capacity_hint);
     let mut estimated_bytes = 64usize;
-    let mut all_cacheable = true;
+    let mut combined_policy: Option<UpstreamCachePolicy> = None;
 
     for (backend, res) in items {
         match res {
             Ok((_status, val, raw_len, upstream_hdrs)) => {
                 estimated_bytes = estimated_bytes.saturating_add(raw_len);
-                if !crate::proxy::l7::is_response_cacheable_for_endpoint(
+                let p = crate::proxy::l7::evaluate_response_cache_policy_for_endpoint(
                     &upstream_hdrs,
                     endpoint,
                     req_id_header,
                     req_headers,
-                ) {
-                    all_cacheable = false;
-                }
+                );
+                combined_policy = Some(match combined_policy {
+                    Some(prev) => prev.merge(p),
+                    None => p,
+                });
                 merge_value(&mut merged, val, backend.group.as_deref());
             }
             Err(err) => {
-                all_cacheable = false;
+                combined_policy = Some(UpstreamCachePolicy::uncacheable());
                 if let Some(fb) = &backend.fallback {
                     merge_value(&mut merged, fb.clone(), backend.group.as_deref());
                 } else if backend.on_error == ErrorStrategy::Fail {
@@ -374,7 +380,7 @@ fn merge_backend_results<'a>(
     Ok(AggregatedResponse {
         status: StatusCode::OK,
         body,
-        upstream_cacheable: all_cacheable,
+        upstream_cache_policy: combined_policy.unwrap_or_else(UpstreamCachePolicy::uncacheable),
     })
 }
 

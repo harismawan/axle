@@ -326,12 +326,14 @@ fn sockaddr_storage_to_socket_addr(
 }
 
 /// Bind a single UDP listener (with `AddrInUse` retry backoff) and serve it on the current runtime.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_udp_proxy_listener(
     bind_addr: SocketAddr,
     targets: Arc<ArcSwap<UdpTargetSet>>,
     target_gen: Arc<AtomicU64>,
     global_session_sem: Arc<Semaphore>,
     unverified_session_sem: Arc<Semaphore>,
+    per_port_cap: usize,
     runtime: crate::proxy::l4::tcp::L4RuntimeContext,
     mut shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
@@ -367,7 +369,7 @@ pub async fn run_udp_proxy_listener(
         resolved_cache,
         global_session_sem,
         unverified_session_sem,
-        UDP_PER_PORT_MAX_SESSIONS,
+        per_port_cap.max(1),
         runtime,
         shutdown,
     )

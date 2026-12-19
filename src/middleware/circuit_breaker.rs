@@ -461,6 +461,22 @@ impl CircuitBreaker {
         unpack_state(self.state_and_data.load(Ordering::Acquire)) == STATE_OPEN
     }
 
+    /// Lock-free read-only pre-check for failover routing: returns `true` ONLY when an immediate
+    /// `acquire()` call would be rejected (`STATE_OPEN` with cooldown still active, or
+    /// `STATE_HALF_OPEN` with an active probe inside its timeout window). Returns `false` when
+    /// `STATE_CLOSED` or once `timeout_ms` has elapsed so the caller proceeds to `acquire()` and
+    /// transitions to a half-open recovery probe.
+    #[inline]
+    pub fn is_open_blocking(&self) -> bool {
+        let cur = self.state_and_data.load(Ordering::Acquire);
+        if unpack_state(cur) == STATE_CLOSED {
+            return false;
+        }
+        let now = self.now_ms();
+        let ts = unpack_payload(cur);
+        now.saturating_sub(ts) < self.timeout_ms
+    }
+
     /// Return current breaker state code for Prometheus exposition:
     /// `0` = closed, `1` = open, `2` = half-open.
     #[inline]
@@ -960,5 +976,27 @@ mod tests {
                 "breaker with extreme timeout {timeout:?} must remain open (not wrap to a tiny timeout)"
             );
         }
+    }
+
+    #[test]
+    fn is_open_blocking_tracks_open_cooldown_and_allows_half_open_probe() {
+        let cb = breaker(1, 40);
+        assert!(!cb.is_open_blocking());
+
+        cb.acquire().expect("closed").record_failure();
+        assert!(cb.is_open_blocking());
+
+        std::thread::sleep(Duration::from_millis(55));
+        assert!(
+            !cb.is_open_blocking(),
+            "once open cooldown elapses, is_open_blocking must return false so half-open probe runs"
+        );
+
+        // While the single half-open probe is in flight, concurrent callers see is_open_blocking == true
+        let probe = cb.acquire().expect("half-open probe");
+        assert!(cb.is_open_blocking());
+
+        probe.record_success();
+        assert!(!cb.is_open_blocking());
     }
 }

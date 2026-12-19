@@ -3,23 +3,57 @@ pub mod sni;
 pub mod tcp;
 pub mod udp;
 
-use crate::config::{L4Config, L4ProxyProtocolVersion};
+use crate::config::{
+    L4Config, L4ProxyProtocolVersion, DEFAULT_L4_MAX_TCP_CONNECTIONS, DEFAULT_L4_MAX_UDP_SESSIONS,
+    DEFAULT_L4_MAX_UDP_SESSIONS_PER_PORT, DEFAULT_L4_TCP_DRAIN_TIMEOUT,
+};
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use proxy_protocol::ProxyProtocolOutVersion;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tcp::{run_tcp_proxy_listener, L4RuntimeContext, TcpTargetSet};
 use tokio::sync::{watch, Semaphore};
 use tracing::{info, warn};
 use udp::{run_udp_proxy_listener, UdpTargetSet};
 
-/// Global concurrency/FD caps shared across all dynamic L4 listeners so raw-port floods
-/// can never exhaust process file descriptors and impact L7 HTTPS traffic.
-const L4_MAX_TCP_CONNECTIONS: usize = 4096;
-const L4_MAX_UDP_SESSIONS: usize = 1024;
+/// Configurable global concurrency/FD caps and graceful TCP drain timeout shared across all L4
+/// listeners so raw-port floods cannot exhaust process file descriptors and impact L7 HTTPS traffic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct L4Limits {
+    pub max_tcp_connections: usize,
+    pub max_udp_sessions: usize,
+    pub max_udp_sessions_per_port: usize,
+    pub tcp_drain_timeout: Duration,
+}
+
+impl Default for L4Limits {
+    fn default() -> Self {
+        Self {
+            max_tcp_connections: DEFAULT_L4_MAX_TCP_CONNECTIONS,
+            max_udp_sessions: DEFAULT_L4_MAX_UDP_SESSIONS,
+            max_udp_sessions_per_port: DEFAULT_L4_MAX_UDP_SESSIONS_PER_PORT,
+            tcp_drain_timeout: DEFAULT_L4_TCP_DRAIN_TIMEOUT,
+        }
+    }
+}
+
+impl L4Limits {
+    pub fn from_config(cfg: &L4Config) -> Self {
+        let max_tcp_connections = cfg.max_tcp_connections.max(1);
+        let max_udp_sessions = cfg.max_udp_sessions.max(1);
+        let max_udp_sessions_per_port = cfg.max_udp_sessions_per_port.min(max_udp_sessions).max(1);
+        Self {
+            max_tcp_connections,
+            max_udp_sessions,
+            max_udp_sessions_per_port,
+            tcp_drain_timeout: cfg.tcp_drain_timeout,
+        }
+    }
+}
 
 /// Desired snapshot of all L4 raw TCP and UDP listeners reconciled from Pangolin.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -67,11 +101,13 @@ pub(crate) enum L4WorkerCmd {
 pub(crate) async fn run_l4_worker_dispatcher(
     mut rx: tokio::sync::mpsc::UnboundedReceiver<L4WorkerCmd>,
     num_workers: usize,
+    limits: L4Limits,
+    drain_timeout_ms: Arc<AtomicU64>,
     mut pool_stop_rx: watch::Receiver<bool>,
 ) {
     let num_workers = num_workers.max(1);
-    let per_worker_tcp_cap = L4_MAX_TCP_CONNECTIONS.div_ceil(num_workers).max(1);
-    let per_worker_udp_cap = L4_MAX_UDP_SESSIONS.div_ceil(num_workers).max(1);
+    let per_worker_tcp_cap = limits.max_tcp_connections.div_ceil(num_workers).max(1);
+    let per_worker_udp_cap = limits.max_udp_sessions.div_ceil(num_workers).max(1);
     let tcp_sem = Arc::new(Semaphore::new(per_worker_tcp_cap));
     let udp_sem = Arc::new(Semaphore::new(per_worker_udp_cap));
     let udp_unverified_sem = Arc::new(Semaphore::new((per_worker_udp_cap / 2).max(1)));
@@ -83,12 +119,13 @@ pub(crate) async fn run_l4_worker_dispatcher(
         }
         let cmd = tokio::select! {
             _ = pool_stop_rx.changed() => break,
+            // Reap finished listener tasks even when no new commands arrive.
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
             maybe = rx.recv() => match maybe {
                 Some(c) => c,
                 None => break,
             },
         };
-        // Reap finished listener tasks opportunistically.
         while tasks.try_join_next().is_some() {}
         match cmd {
             L4WorkerCmd::ServeTcp {
@@ -98,11 +135,24 @@ pub(crate) async fn run_l4_worker_dispatcher(
                 stop_rx,
             } => {
                 let sem = Arc::clone(&tcp_sem);
+                let mut pool_rx = pool_stop_rx.clone();
                 tasks.spawn(async move {
+                    let (merged_tx, merged_rx) =
+                        watch::channel(*stop_rx.borrow() || *pool_rx.borrow());
+                    let mut port_rx = stop_rx;
+                    let _fwd = AbortOnDrop(tokio::spawn(async move {
+                        if !*port_rx.borrow() && !*pool_rx.borrow() {
+                            tokio::select! {
+                                _ = port_rx.changed() => {}
+                                _ = pool_rx.changed() => {}
+                            }
+                        }
+                        let _ = merged_tx.send(true);
+                    }));
                     match tokio::net::TcpListener::from_std(socket) {
                         Ok(l) => {
                             if let Err(e) =
-                                tcp::serve_tcp_proxy_listener(l, targets, sem, runtime, stop_rx)
+                                tcp::serve_tcp_proxy_listener(l, targets, sem, runtime, merged_rx)
                                     .await
                             {
                                 warn!(error = %e, "L4 TCP worker listener failed");
@@ -125,7 +175,20 @@ pub(crate) async fn run_l4_worker_dispatcher(
             } => {
                 let sem = Arc::clone(&udp_sem);
                 let unverified_sem = Arc::clone(&udp_unverified_sem);
+                let mut pool_rx = pool_stop_rx.clone();
                 tasks.spawn(async move {
+                    let (merged_tx, merged_rx) =
+                        watch::channel(*stop_rx.borrow() || *pool_rx.borrow());
+                    let mut port_rx = stop_rx;
+                    let _fwd = AbortOnDrop(tokio::spawn(async move {
+                        if !*port_rx.borrow() && !*pool_rx.borrow() {
+                            tokio::select! {
+                                _ = port_rx.changed() => {}
+                                _ = pool_rx.changed() => {}
+                            }
+                        }
+                        let _ = merged_tx.send(true);
+                    }));
                     match tokio::net::UdpSocket::from_std(socket) {
                         Ok(s) => {
                             if let Err(e) = udp::serve_udp_proxy_listener(
@@ -137,7 +200,7 @@ pub(crate) async fn run_l4_worker_dispatcher(
                                 unverified_sem,
                                 per_worker_port_cap,
                                 runtime,
-                                stop_rx,
+                                merged_rx,
                             )
                             .await
                             {
@@ -153,10 +216,13 @@ pub(crate) async fn run_l4_worker_dispatcher(
         }
     }
 
-    // Give listener tasks a brief window to exit cleanly on `stop_rx`, then abort any stragglers
-    // (e.g. if an external worker shut down due to a sibling L7 listener error before `L4Manager`
-    // signaled per-port `stop_tx`).
-    let _ = tokio::time::timeout(std::time::Duration::from_millis(250), async {
+    // Read the live (SIGHUP-updatable) graceful drain timeout so configured timeouts up to 300s
+    // are honored cleanly; idle listeners exit immediately in 0ms because `pool_stop_rx` wakes
+    // every per-port `merged_rx`.
+    let live_drain = Duration::from_millis(drain_timeout_ms.load(Ordering::Relaxed))
+        .min(Duration::from_secs(300));
+    let worker_drain_wait = live_drain.saturating_add(Duration::from_millis(250));
+    let _ = tokio::time::timeout(worker_drain_wait, async {
         while tasks.join_next().await.is_some() {}
     })
     .await;
@@ -164,10 +230,8 @@ pub(crate) async fn run_l4_worker_dispatcher(
     while tasks.join_next().await.is_some() {}
 }
 
-#[cfg(target_os = "linux")]
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
-#[cfg(target_os = "linux")]
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
@@ -183,7 +247,7 @@ struct L4WorkerPool {
 
 #[cfg(target_os = "linux")]
 impl L4WorkerPool {
-    fn start(num_workers: usize) -> Self {
+    fn start(num_workers: usize, limits: L4Limits, drain_timeout_ms: Arc<AtomicU64>) -> Self {
         let num_workers = num_workers.clamp(1, 1024);
         let (pool_stop_tx, _) = watch::channel(false);
         let mut senders = Vec::with_capacity(num_workers);
@@ -192,6 +256,7 @@ impl L4WorkerPool {
         for worker_idx in 0..num_workers {
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<L4WorkerCmd>();
             let pool_stop_rx = pool_stop_tx.subscribe();
+            let worker_drain_ms = Arc::clone(&drain_timeout_ms);
             let handle = std::thread::Builder::new()
                 .name(format!("axle-l4-{worker_idx}"))
                 .spawn(move || {
@@ -202,7 +267,13 @@ impl L4WorkerPool {
                         warn!(worker = worker_idx, "failed to build L4 worker runtime");
                         return;
                     };
-                    rt.block_on(run_l4_worker_dispatcher(rx, num_workers, pool_stop_rx));
+                    rt.block_on(run_l4_worker_dispatcher(
+                        rx,
+                        num_workers,
+                        limits,
+                        worker_drain_ms,
+                        pool_stop_rx,
+                    ));
                 });
             match handle {
                 Ok(h) => {
@@ -248,6 +319,9 @@ impl L4WorkerPool {
 pub struct L4Manager {
     bind_ip: IpAddr,
     runtime: L4RuntimeContext,
+    limits: L4Limits,
+    max_udp_sessions_per_port: AtomicUsize,
+    drain_timeout_ms: Arc<AtomicU64>,
     shutting_down: AtomicBool,
     #[cfg(target_os = "linux")]
     num_workers: usize,
@@ -268,17 +342,30 @@ impl L4Manager {
     }
 
     pub fn new_with_context(bind_ip: IpAddr, runtime: L4RuntimeContext) -> Self {
+        Self::new_with_limits_and_context(bind_ip, L4Limits::default(), runtime)
+    }
+
+    pub fn new_with_limits_and_context(
+        bind_ip: IpAddr,
+        limits: L4Limits,
+        runtime: L4RuntimeContext,
+    ) -> Self {
         let available = std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(1)
             .max(1);
         let env_workers = std::env::var("TOKIO_WORKER_THREADS").ok();
         let num_workers = crate::server::resolve_worker_count(env_workers.as_deref(), available);
-        Self::with_workers_and_context(bind_ip, num_workers, runtime)
+        Self::with_workers_limits_and_context(bind_ip, num_workers, limits, runtime)
     }
 
     pub fn with_workers(bind_ip: IpAddr, num_workers: usize) -> Self {
-        Self::with_workers_and_context(bind_ip, num_workers, L4RuntimeContext::default())
+        Self::with_workers_limits_and_context(
+            bind_ip,
+            num_workers,
+            L4Limits::default(),
+            L4RuntimeContext::default(),
+        )
     }
 
     pub fn with_workers_and_context(
@@ -286,11 +373,38 @@ impl L4Manager {
         num_workers: usize,
         runtime: L4RuntimeContext,
     ) -> Self {
+        Self::with_workers_limits_and_context(bind_ip, num_workers, L4Limits::default(), runtime)
+    }
+
+    pub fn with_workers_limits_and_context(
+        bind_ip: IpAddr,
+        num_workers: usize,
+        limits: L4Limits,
+        mut runtime: L4RuntimeContext,
+    ) -> Self {
         #[cfg(not(target_os = "linux"))]
         let _ = num_workers;
+        let drain_ms_val = u64::try_from(limits.tcp_drain_timeout.as_millis()).unwrap_or(u64::MAX);
+        let drain_timeout_ms = runtime
+            .tcp_drain_timeout_ms
+            .clone()
+            .unwrap_or_else(|| Arc::new(AtomicU64::new(drain_ms_val)));
+        drain_timeout_ms.store(drain_ms_val, Ordering::Relaxed);
+        runtime.tcp_drain_timeout_ms = Some(Arc::clone(&drain_timeout_ms));
+        let max_tcp = limits.max_tcp_connections.max(1);
+        let max_udp = limits.max_udp_sessions.max(1);
+        let per_port = limits.max_udp_sessions_per_port.min(max_udp).max(1);
         Self {
             bind_ip,
             runtime,
+            limits: L4Limits {
+                max_tcp_connections: max_tcp,
+                max_udp_sessions: max_udp,
+                max_udp_sessions_per_port: per_port,
+                tcp_drain_timeout: limits.tcp_drain_timeout,
+            },
+            max_udp_sessions_per_port: AtomicUsize::new(per_port),
+            drain_timeout_ms,
             shutting_down: AtomicBool::new(false),
             #[cfg(target_os = "linux")]
             num_workers: num_workers.max(1),
@@ -298,9 +412,9 @@ impl L4Manager {
             external_senders: Mutex::new(None),
             #[cfg(target_os = "linux")]
             pool: Mutex::new(None),
-            tcp_sem: Arc::new(Semaphore::new(L4_MAX_TCP_CONNECTIONS)),
-            udp_sem: Arc::new(Semaphore::new(L4_MAX_UDP_SESSIONS)),
-            udp_unverified_sem: Arc::new(Semaphore::new((L4_MAX_UDP_SESSIONS / 2).max(1))),
+            tcp_sem: Arc::new(Semaphore::new(max_tcp)),
+            udp_sem: Arc::new(Semaphore::new(max_udp)),
+            udp_unverified_sem: Arc::new(Semaphore::new((max_udp / 2).max(1))),
             tcp: Mutex::new(HashMap::new()),
             udp: Mutex::new(HashMap::new()),
         }
@@ -313,19 +427,38 @@ impl L4Manager {
     pub(crate) fn with_external_workers_and_context(
         bind_ip: IpAddr,
         senders: Vec<tokio::sync::mpsc::UnboundedSender<L4WorkerCmd>>,
-        runtime: L4RuntimeContext,
+        limits: L4Limits,
+        mut runtime: L4RuntimeContext,
     ) -> Self {
         let num_workers = senders.len().max(1);
+        let drain_ms_val = u64::try_from(limits.tcp_drain_timeout.as_millis()).unwrap_or(u64::MAX);
+        let drain_timeout_ms = runtime
+            .tcp_drain_timeout_ms
+            .clone()
+            .unwrap_or_else(|| Arc::new(AtomicU64::new(drain_ms_val)));
+        drain_timeout_ms.store(drain_ms_val, Ordering::Relaxed);
+        runtime.tcp_drain_timeout_ms = Some(Arc::clone(&drain_timeout_ms));
+        let max_tcp = limits.max_tcp_connections.max(1);
+        let max_udp = limits.max_udp_sessions.max(1);
+        let per_port = limits.max_udp_sessions_per_port.min(max_udp).max(1);
         Self {
             bind_ip,
             runtime,
+            limits: L4Limits {
+                max_tcp_connections: max_tcp,
+                max_udp_sessions: max_udp,
+                max_udp_sessions_per_port: per_port,
+                tcp_drain_timeout: limits.tcp_drain_timeout,
+            },
+            max_udp_sessions_per_port: AtomicUsize::new(per_port),
+            drain_timeout_ms,
             shutting_down: AtomicBool::new(false),
             num_workers,
             external_senders: Mutex::new(Some(senders)),
             pool: Mutex::new(None),
-            tcp_sem: Arc::new(Semaphore::new(L4_MAX_TCP_CONNECTIONS)),
-            udp_sem: Arc::new(Semaphore::new(L4_MAX_UDP_SESSIONS)),
-            udp_unverified_sem: Arc::new(Semaphore::new((L4_MAX_UDP_SESSIONS / 2).max(1))),
+            tcp_sem: Arc::new(Semaphore::new(max_tcp)),
+            udp_sem: Arc::new(Semaphore::new(max_udp)),
+            udp_unverified_sem: Arc::new(Semaphore::new((max_udp / 2).max(1))),
             tcp: Mutex::new(HashMap::new()),
             udp: Mutex::new(HashMap::new()),
         }
@@ -346,8 +479,32 @@ impl L4Manager {
         self.reconcile_addrs(&tcp, &udp);
     }
 
-    /// Reconcile standalone YAML `L4Config` listeners.
+    /// Reconcile standalone YAML `L4Config` listeners and live-updatable limits.
     pub fn reconcile_config(&self, cfg: &L4Config) {
+        if cfg.max_tcp_connections != self.limits.max_tcp_connections {
+            warn!(
+                active = self.limits.max_tcp_connections,
+                configured = cfg.max_tcp_connections,
+                "l4.max_tcp_connections changed on reload; restart required to apply global TCP cap"
+            );
+        }
+        if cfg.max_udp_sessions != self.limits.max_udp_sessions {
+            warn!(
+                active = self.limits.max_udp_sessions,
+                configured = cfg.max_udp_sessions,
+                "l4.max_udp_sessions changed on reload; restart required to apply global UDP cap"
+            );
+        }
+        let next_per_port = cfg
+            .max_udp_sessions_per_port
+            .min(self.limits.max_udp_sessions)
+            .max(1);
+        self.max_udp_sessions_per_port
+            .store(next_per_port, Ordering::Relaxed);
+        let next_drain_ms = u64::try_from(cfg.tcp_drain_timeout.as_millis()).unwrap_or(u64::MAX);
+        self.drain_timeout_ms
+            .store(next_drain_ms, Ordering::Relaxed);
+
         let mut tcp = HashMap::with_capacity(cfg.tcp.len());
         for entry in &cfg.tcp {
             if let Ok(addr) = entry.listen.parse::<SocketAddr>() {
@@ -382,6 +539,11 @@ impl L4Manager {
         self.reconcile_addrs(&tcp, &udp);
     }
 
+    /// Shared live-updatable graceful TCP drain timeout (milliseconds) wired to external workers.
+    pub fn drain_timeout_ms(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.drain_timeout_ms)
+    }
+
     #[cfg(target_os = "linux")]
     fn ensure_worker_senders(&self) -> Vec<tokio::sync::mpsc::UnboundedSender<L4WorkerCmd>> {
         if self.num_workers <= 1 || self.shutting_down.load(Ordering::Acquire) {
@@ -394,7 +556,13 @@ impl L4Manager {
         if self.shutting_down.load(Ordering::Acquire) {
             return Vec::new();
         }
-        let pool = guard.get_or_insert_with(|| L4WorkerPool::start(self.num_workers));
+        let pool = guard.get_or_insert_with(|| {
+            L4WorkerPool::start(
+                self.num_workers,
+                self.limits,
+                Arc::clone(&self.drain_timeout_ms),
+            )
+        });
         pool.senders.clone()
     }
 
@@ -428,9 +596,11 @@ impl L4Manager {
                 .collect();
             for addr in to_remove {
                 if let Some(running) = map.remove(&addr) {
+                    // Signal graceful drain without aborting the listener task so the listening
+                    // socket closes immediately while active TCP tunnels finish draining up to
+                    // `tcp_drain_timeout`.
                     let _ = running.stop_tx.send(true);
-                    running.task.abort();
-                    info!(listen = %addr, "stopping removed L4 TCP listener");
+                    info!(listen = %addr, "draining removed L4 TCP listener");
                 }
             }
 
@@ -614,6 +784,7 @@ impl L4Manager {
 
                     #[cfg(target_os = "linux")]
                     let task = if worker_senders.len() > 1 {
+                        let per_port_cap = self.max_udp_sessions_per_port.load(Ordering::Relaxed);
                         tokio::spawn(async move {
                             let mut stop_rx = stop_rx;
                             let count = worker_senders.len();
@@ -655,8 +826,7 @@ impl L4Manager {
                             )
                             .await;
                             let _resolver_guard = AbortOnDrop(resolver_task);
-                            let per_worker_port_cap =
-                                udp::UDP_PER_PORT_MAX_SESSIONS.div_ceil(count).max(1);
+                            let per_worker_port_cap = per_port_cap.div_ceil(count).max(1);
                             let mut sent = 0usize;
                             for (tx, sock) in worker_senders.into_iter().zip(sockets) {
                                 if tx
@@ -683,6 +853,7 @@ impl L4Manager {
                     } else {
                         let sem = Arc::clone(&self.udp_sem);
                         let unverified_sem = Arc::clone(&self.udp_unverified_sem);
+                        let per_port_cap = self.max_udp_sessions_per_port.load(Ordering::Relaxed);
                         tokio::spawn(async move {
                             if let Err(e) = run_udp_proxy_listener(
                                 addr,
@@ -690,6 +861,7 @@ impl L4Manager {
                                 task_gen,
                                 sem,
                                 unverified_sem,
+                                per_port_cap,
                                 task_runtime,
                                 stop_rx,
                             )
@@ -704,6 +876,7 @@ impl L4Manager {
                     let task = {
                         let sem = Arc::clone(&self.udp_sem);
                         let unverified_sem = Arc::clone(&self.udp_unverified_sem);
+                        let per_port_cap = self.max_udp_sessions_per_port.load(Ordering::Relaxed);
                         tokio::spawn(async move {
                             if let Err(e) = run_udp_proxy_listener(
                                 addr,
@@ -711,6 +884,7 @@ impl L4Manager {
                                 task_gen,
                                 sem,
                                 unverified_sem,
+                                per_port_cap,
                                 task_runtime,
                                 stop_rx,
                             )
@@ -735,12 +909,14 @@ impl L4Manager {
         }
     }
 
-    fn stop_listeners(&self) {
+    fn stop_listeners(&self) -> Vec<tokio::task::JoinHandle<()>> {
         self.shutting_down.store(true, Ordering::Release);
         let mut tcp = self.tcp.lock();
+        let mut tcp_tasks = Vec::with_capacity(tcp.len());
         for (_, r) in tcp.drain() {
+            // Signal graceful drain without immediate abort so active TCP tunnels can finish cleanly.
             let _ = r.stop_tx.send(true);
-            r.task.abort();
+            tcp_tasks.push(r.task);
         }
         drop(tcp);
         let mut udp = self.udp.lock();
@@ -753,22 +929,57 @@ impl L4Manager {
         {
             let _ = self.external_senders.lock().take();
         }
+        tcp_tasks
     }
 
     /// Signal all L4 listeners and worker pool threads to stop without blocking on thread joins
     /// (safe to call from async `Drop` paths).
     pub fn stop_all_nonblocking(&self) {
-        self.stop_listeners();
+        let _ = self.stop_listeners();
         #[cfg(target_os = "linux")]
         if let Some(pool) = self.pool.lock().take() {
             pool.signal_stop();
         }
     }
 
+    /// Stop all L4 listeners, asynchronously await graceful TCP draining on single-worker /
+    /// non-Linux / port-0 listeners up to the live `tcp_drain_timeout`, and join dedicated
+    /// `L4WorkerPool` OS threads on Linux.
+    pub async fn shutdown_all_async(&self) {
+        let tcp_tasks = self.stop_listeners();
+        if !tcp_tasks.is_empty() {
+            let live_drain = Duration::from_millis(self.drain_timeout_ms.load(Ordering::Relaxed))
+                .min(Duration::from_secs(300));
+            let wait_cap = live_drain.saturating_add(Duration::from_millis(250));
+            let mut join_set = tokio::task::JoinSet::new();
+            for handle in tcp_tasks {
+                join_set.spawn(async move {
+                    // Ensure `join_set.abort_all()` aborts the underlying listener task on
+                    // timeout instead of merely detaching its `JoinHandle`.
+                    let mut guard = AbortOnDrop(handle);
+                    let _ = (&mut guard.0).await;
+                });
+            }
+            let _ = tokio::time::timeout(wait_cap, async {
+                while join_set.join_next().await.is_some() {}
+            })
+            .await;
+            join_set.abort_all();
+            while join_set.join_next().await.is_some() {}
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let pool = self.pool.lock().take();
+            if let Some(pool) = pool {
+                let _ = tokio::task::spawn_blocking(move || pool.shutdown()).await;
+            }
+        }
+    }
+
     /// Stop all L4 listeners and join all dedicated `L4WorkerPool` OS threads (call from a
     /// blocking thread / `spawn_blocking` during clean shutdown or reload).
     pub fn shutdown_all(&self) {
-        self.stop_listeners();
+        let _ = self.stop_listeners();
         #[cfg(target_os = "linux")]
         if let Some(pool) = self.pool.lock().take() {
             pool.shutdown();

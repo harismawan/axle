@@ -6,9 +6,12 @@ use http::StatusCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const ENTRY_VERSION: u8 = 2;
+const ENTRY_VERSION: u8 = 3;
+const FLAG_ALLOW_SHARED_WITH_AUTH: u8 = 1 << 0;
+const FLAG_MUST_REVALIDATE: u8 = 1 << 1;
+const KNOWN_FLAGS_MASK: u8 = FLAG_ALLOW_SHARED_WITH_AUTH | FLAG_MUST_REVALIDATE;
 
-/// Decoded L2 response cache entry with relative remaining deadlines.
+/// Decoded L2 response cache entry with relative remaining deadlines and exact RFC 9111 metadata.
 #[derive(Debug, Clone)]
 pub struct L2Entry {
     pub status: StatusCode,
@@ -16,10 +19,19 @@ pub struct L2Entry {
     pub body: Bytes,
     pub fresh_for: Duration,
     pub stale_for: Duration,
+    pub age_secs: u64,
+    pub allow_shared_with_auth: bool,
+    pub must_revalidate: bool,
 }
 
 fn sha256_hex(input: &str) -> String {
     crate::util::sha256_hex(input.as_bytes())
+}
+
+fn read_u8(cur: &mut &[u8]) -> Option<u8> {
+    let (&head, rest) = cur.split_first()?;
+    *cur = rest;
+    Some(head)
 }
 
 fn read_u16(cur: &mut &[u8]) -> Option<u16> {
@@ -48,20 +60,51 @@ fn read_bytes<'a>(cur: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
     Some(head)
 }
 
-/// Encode a cached response with relative stale-while-revalidate duration (ms) and leading version byte `2`.
+/// Encode a cached response with relative stale-while-revalidate duration (ms) and leading version byte `3`.
 /// Total remaining lifetime is tracked exclusively by Redis `PX`/`PTTL` so pods never compare wall clocks.
 pub fn encode_entry(status: StatusCode, headers: &HeaderMap, body: &Bytes, swr: Duration) -> Bytes {
-    let swr_ms = u64::try_from(swr.as_millis()).unwrap_or(u64::MAX);
+    encode_entry_with_metadata(status, headers, body, swr, Duration::ZERO, 0, false, false)
+}
+
+/// Encode a version-3 L2 response cache entry preserving exact RFC 9111 metadata (`total_px`,
+/// `age_at_write_secs`, `allow_shared_with_auth`, `must_revalidate`) across pods.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_entry_with_metadata(
+    status: StatusCode,
+    headers: &HeaderMap,
+    body: &Bytes,
+    swr: Duration,
+    total_px: Duration,
+    age_at_write_secs: u64,
+    allow_shared_with_auth: bool,
+    must_revalidate: bool,
+) -> Bytes {
+    let swr_ms = if must_revalidate {
+        0u64
+    } else {
+        u64::try_from(swr.as_millis()).unwrap_or(u64::MAX)
+    };
+    let total_px_ms = u64::try_from(total_px.as_millis()).unwrap_or(u64::MAX);
+    let mut flags = 0u8;
+    if allow_shared_with_auth {
+        flags |= FLAG_ALLOW_SHARED_WITH_AUTH;
+    }
+    if must_revalidate {
+        flags |= FLAG_MUST_REVALIDATE;
+    }
     let headers_wire_bytes: usize = headers
         .iter()
         .map(|(k, v)| 8 + k.as_str().len() + v.as_bytes().len())
         .sum();
-    let total_len = 1 + 2 + 8 + 4 + headers_wire_bytes + 4 + body.len();
+    let total_len = 1 + 2 + 8 + 8 + 8 + 1 + 4 + headers_wire_bytes + 4 + body.len();
 
     let mut buf = BytesMut::with_capacity(total_len);
     buf.put_u8(ENTRY_VERSION);
     buf.put_u16(status.as_u16());
     buf.put_u64(swr_ms);
+    buf.put_u64(total_px_ms);
+    buf.put_u64(age_at_write_secs);
+    buf.put_u8(flags);
     buf.put_u32(headers.len() as u32);
     for (name, val) in headers.iter() {
         let name_bytes = name.as_str().as_bytes();
@@ -77,7 +120,7 @@ pub fn encode_entry(status: StatusCode, headers: &HeaderMap, body: &Bytes, swr: 
 }
 
 /// Decode a versioned L2 response cache entry using the key's remaining Redis `PTTL`.
-/// Returns `None` on zero `remaining_pttl`, unknown version, or malformed/truncated input.
+/// Returns `None` on zero `remaining_pttl`, unknown version/flags, or malformed/truncated input.
 pub fn decode_entry(raw: &[u8], remaining_pttl: Duration) -> Option<L2Entry> {
     if remaining_pttl.is_zero() {
         return None;
@@ -89,6 +132,14 @@ pub fn decode_entry(raw: &[u8], remaining_pttl: Duration) -> Option<L2Entry> {
 
     let status = StatusCode::from_u16(read_u16(&mut cur)?).ok()?;
     let swr_ms = read_u64(&mut cur)?;
+    let total_px_ms = read_u64(&mut cur)?;
+    let age_at_write_secs = read_u64(&mut cur)?;
+    let flags = read_u8(&mut cur)?;
+    if flags & !KNOWN_FLAGS_MASK != 0 {
+        return None;
+    }
+    let allow_shared_with_auth = flags & FLAG_ALLOW_SHARED_WITH_AUTH != 0;
+    let must_revalidate = flags & FLAG_MUST_REVALIDATE != 0;
 
     const MAX_L2_HEADERS: usize = 1024;
     let header_count = read_u32(&mut cur)? as usize;
@@ -114,9 +165,17 @@ pub fn decode_entry(raw: &[u8], remaining_pttl: Duration) -> Option<L2Entry> {
         return None;
     }
 
-    let swr = Duration::from_millis(swr_ms);
+    let swr = if must_revalidate {
+        Duration::ZERO
+    } else {
+        Duration::from_millis(swr_ms)
+    };
     let fresh_for = remaining_pttl.saturating_sub(swr);
     let stale_for = remaining_pttl.min(swr);
+    let elapsed_in_l2_secs = Duration::from_millis(total_px_ms)
+        .saturating_sub(remaining_pttl)
+        .as_secs();
+    let age_secs = age_at_write_secs.saturating_add(elapsed_in_l2_secs);
 
     Some(L2Entry {
         status,
@@ -124,6 +183,9 @@ pub fn decode_entry(raw: &[u8], remaining_pttl: Duration) -> Option<L2Entry> {
         body: Bytes::copy_from_slice(body_bytes),
         fresh_for,
         stale_for,
+        age_secs,
+        allow_shared_with_auth,
+        must_revalidate,
     })
 }
 
@@ -188,16 +250,27 @@ impl ClusterCache {
             return;
         }
         let fresh_remaining = entry.expires_at.saturating_duration_since(now_inst);
-        let swr_remaining = total_remaining.saturating_sub(fresh_remaining);
+        let swr_remaining = if entry.must_revalidate {
+            Duration::ZERO
+        } else {
+            total_remaining.saturating_sub(fresh_remaining)
+        };
+        let age_at_write = entry.current_age_secs();
+        let allow_shared_with_auth = entry.allow_shared_with_auth;
+        let must_revalidate = entry.must_revalidate;
 
         self.store.put_l2_detached(
             || self.redis_key(cache_key),
             || {
-                Some(encode_entry(
+                Some(encode_entry_with_metadata(
                     entry.status,
                     &entry.headers,
                     &entry.body,
                     swr_remaining,
+                    total_remaining,
+                    age_at_write,
+                    allow_shared_with_auth,
+                    must_revalidate,
                 ))
             },
             total_remaining,
@@ -231,7 +304,7 @@ mod tests {
         let swr = Duration::from_secs(15);
 
         let encoded = encode_entry(StatusCode::CREATED, &headers, &body, swr);
-        assert_eq!(encoded.first().copied(), Some(2), "leading version byte 2");
+        assert_eq!(encoded.first().copied(), Some(3), "leading version byte 3");
 
         // Fresh decode: remaining PTTL = 21s, SWR = 15s -> fresh_for = 6s, stale_for = 15s
         let decoded =
@@ -268,15 +341,52 @@ mod tests {
         // Zero remaining PTTL -> None
         assert!(decode_entry(&encoded, Duration::ZERO).is_none());
 
-        // Legacy v1 and other wrong version bytes -> None
+        // Legacy v1/v2 and other wrong version bytes -> None
         let mut wrong_ver = encoded.to_vec();
-        for bad_ver in [0u8, 1, 3, 255] {
+        for bad_ver in [0u8, 1, 2, 4, 255] {
             wrong_ver[0] = bad_ver;
             assert!(
                 decode_entry(&wrong_ver, Duration::from_secs(21)).is_none(),
                 "version byte {bad_ver} must be rejected"
             );
         }
+
+        // Metadata roundtrip: exact Age across both fresh and stale windows + auth/must-revalidate flags
+        let meta_enc = encode_entry_with_metadata(
+            StatusCode::OK,
+            &headers,
+            &body,
+            Duration::from_secs(60),
+            Duration::from_secs(70), // 10s fresh + 60s swr
+            5,                       // age_at_write_secs = 5
+            true,
+            false,
+        );
+        // At t=+40s (remaining_pttl = 30s -> inside SWR window): age = 5 + (70 - 30) = 45
+        let meta_stale =
+            decode_entry(&meta_enc, Duration::from_secs(30)).expect("stale meta entry");
+        assert_eq!(meta_stale.fresh_for, Duration::ZERO);
+        assert_eq!(meta_stale.stale_for, Duration::from_secs(30));
+        assert_eq!(meta_stale.age_secs, 45);
+        assert!(meta_stale.allow_shared_with_auth);
+        assert!(!meta_stale.must_revalidate);
+
+        // must_revalidate forces swr = 0 even if non-zero swr was passed
+        let mr_enc = encode_entry_with_metadata(
+            StatusCode::OK,
+            &headers,
+            &body,
+            Duration::from_secs(60),
+            Duration::from_secs(10),
+            2,
+            true,
+            true,
+        );
+        let mr_dec = decode_entry(&mr_enc, Duration::from_secs(9)).expect("must-revalidate entry");
+        assert_eq!(mr_dec.fresh_for, Duration::from_secs(9));
+        assert_eq!(mr_dec.stale_for, Duration::ZERO);
+        assert_eq!(mr_dec.age_secs, 3);
+        assert!(mr_dec.must_revalidate);
 
         // Every truncated prefix -> None
         for cut in 0..encoded.len() {

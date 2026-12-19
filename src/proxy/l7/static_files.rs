@@ -6,8 +6,10 @@
 //!   containment via `canonicalize` against a compile-time canonical `root`.
 //! - Optional SPA fallback (`try_files $uri $uri/ /index.html`) that never shadows missing files
 //!   under `immutable_prefixes` (e.g. `/assets/`) or hidden/traversal paths.
-//! - Strong/weak `ETag` (`"<len>-<secs>-<nanos>"`), RFC 7231 `Last-Modified`, and quote-aware
-//!   `If-None-Match` / `If-Modified-Since` → `304 Not Modified` conditional responses.
+//! - Strong/weak `ETag` (`"<len>-<secs>-<nanos>"`), RFC 7231 `Last-Modified`, quote-aware
+//!   `If-None-Match` / `If-Modified-Since` → `304 Not Modified` conditional responses, and
+//!   RFC 9110 single-range HTTP byte ranges (`Accept-Ranges: bytes`, `Range`, `If-Range`,
+//!   `206 Partial Content`, `416 Range Not Satisfiable`) across both cached and streamed files.
 //! - Ordered `Accept-Encoding` pre-compressed `.br` / `.gz` sidecar support (`precompressed: true`)
 //!   with freshness checks and in-memory caching, plus seamless integration with Axle's
 //!   `CompiledCompression` (coalesced via `tokio::sync::OnceCell` and strictly charged to the
@@ -23,8 +25,9 @@ use crate::proxy::l7::{error_json, full_body, ProxyBody};
 use crate::sharded_map::FastShardedMap;
 use bytes::{Bytes, BytesMut};
 use http::header::{
-    HeaderMap, HeaderValue, ALLOW, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE,
-    ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, VARY,
+    HeaderMap, HeaderValue, ACCEPT_RANGES, ALLOW, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH,
+    CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, LAST_MODIFIED,
+    RANGE, VARY,
 };
 use http::{Method, Response, StatusCode};
 use hyper::body::{Body, Frame, SizeHint};
@@ -39,7 +42,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::UNIX_EPOCH;
-use tokio::io::{AsyncRead, ReadBuf};
+use tokio::io::{AsyncRead, AsyncSeekExt, ReadBuf};
 use tokio::sync::OnceCell;
 
 /// Files up to 4 MiB are read into `Bytes` (eligible for on-the-fly compression); larger files
@@ -623,17 +626,27 @@ impl CompiledStaticFiles {
         let cached_route = cache.get_fresh_route(clean_url)?;
 
         let sidecar = if self.precompressed && !cached_route.sidecars.is_empty() {
-            let sidecar_encs: SmallVec<[Encoding; 2]> = if let Some(comp) = compression {
-                comp.negotiate_ordered(req_headers)
+            let range_active = !is_head
+                && req_headers.contains_key(RANGE)
+                && !matches!(
+                    evaluate_byte_range_fp(req_headers, cached_route.fp, false),
+                    ByteRangeOutcome::Ignore
+                );
+            if range_active {
+                None
             } else {
-                negotiate_default_precompressed_ordered(req_headers)
-            };
-            sidecar_encs.iter().find_map(|&want| {
-                cached_route
-                    .sidecars
-                    .iter()
-                    .find(|(enc, _, _)| *enc == want)
-            })
+                let sidecar_encs: SmallVec<[Encoding; 2]> = if let Some(comp) = compression {
+                    comp.negotiate_ordered(req_headers)
+                } else {
+                    negotiate_default_precompressed_ordered(req_headers)
+                };
+                sidecar_encs.iter().find_map(|&want| {
+                    cached_route
+                        .sidecars
+                        .iter()
+                        .find(|(enc, _, _)| *enc == want)
+                })
+            }
         } else {
             None
         };
@@ -672,7 +685,8 @@ impl CompiledStaticFiles {
     }
 
     /// Synchronous helper for warm buffered hits when no async compression work is needed
-    /// (uncompressed hit, `304 Not Modified`, or already-memoized `OnceCell` compressed variant).
+    /// (uncompressed hit, `304 Not Modified`, `206 Partial Content`, `416 Range Not Satisfiable`,
+    /// or already-memoized `OnceCell` compressed variant).
     #[inline]
     fn try_serve_buffered_hit_sync(
         &self,
@@ -687,6 +701,37 @@ impl CompiledStaticFiles {
             c.should_compress_static(cached.bytes.len(), content_type, cache_control)
         });
         let vary_accept_encoding = self.precompressed || eligible_for_compression;
+
+        if !is_head && req_headers.contains_key(RANGE) {
+            let outcome = evaluate_byte_range(req_headers, cached.fp, &cached.etag, false);
+            if !matches!(outcome, ByteRangeOutcome::Ignore) {
+                if is_not_modified(req_headers, &cached.etag, cached.fp.mtime_secs) {
+                    return Some(build_not_modified_response(
+                        &cached.etag,
+                        cached.last_modified.as_ref(),
+                        cache_control,
+                        vary_accept_encoding,
+                    ));
+                }
+                return Some(match outcome {
+                    ByteRangeOutcome::Satisfiable { start, end } => {
+                        build_buffered_partial_response(
+                            cached,
+                            start,
+                            end,
+                            content_type.clone(),
+                            cache_control,
+                            vary_accept_encoding,
+                        )
+                    }
+                    ByteRangeOutcome::Unsatisfiable => {
+                        build_range_not_satisfiable_response(cached.fp.len)
+                    }
+                    ByteRangeOutcome::Ignore => unreachable!(),
+                });
+            }
+        }
+
         let chosen_enc = if eligible_for_compression {
             compression.and_then(|c| c.negotiate(req_headers))
         } else {
@@ -743,10 +788,13 @@ impl CompiledStaticFiles {
         };
         let mut resp = Response::new(body);
         let headers = resp.headers_mut();
-        headers.reserve(7);
+        headers.reserve(8);
         headers.insert(CONTENT_TYPE, content_type.clone());
         headers.insert(ETAG, etag_hdr);
         headers.insert(CONTENT_LENGTH, content_len_hdr);
+        if applied_enc.is_none() {
+            headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        }
         if let Some(lm) = &cached.last_modified {
             headers.insert(LAST_MODIFIED, lm.clone());
         }
@@ -810,12 +858,26 @@ impl CompiledStaticFiles {
         // an `entries` hit so disk opens never skip containment verification).
         if let Some(cache) = &self.mem_cache {
             if let Some(cached_route) = cache.get_fresh_route(&decoded.normalized_url) {
-                let sidecar = sidecar_encs.iter().find_map(|&want| {
-                    cached_route
-                        .sidecars
-                        .iter()
-                        .find(|(enc, _, _)| *enc == want)
-                });
+                let sidecar = if !cached_route.sidecars.is_empty() && !sidecar_encs.is_empty() {
+                    let range_active = !is_head
+                        && req_headers.contains_key(RANGE)
+                        && !matches!(
+                            evaluate_byte_range_fp(req_headers, cached_route.fp, false),
+                            ByteRangeOutcome::Ignore
+                        );
+                    if range_active {
+                        None
+                    } else {
+                        sidecar_encs.iter().find_map(|&want| {
+                            cached_route
+                                .sidecars
+                                .iter()
+                                .find(|(enc, _, _)| *enc == want)
+                        })
+                    }
+                } else {
+                    None
+                };
                 let cache_control = if cached_route.is_immutable {
                     self.immutable_cache_control
                         .as_ref()
@@ -919,24 +981,34 @@ impl CompiledStaticFiles {
         };
 
         // 1. Pre-compressed sidecar path (`.br` / `.gz`, ordered by client preference).
+        //    Bypass precompressed sidecars when serving an active byte-range request so offsets
+        //    always correspond to the uncompressed canonical representation and strong ETag.
         //    If the sidecar vanished concurrently (NotFound), fall through cleanly to serve the
         //    uncompressed file instead of failing with 404.
         if let Some((enc, sidecar_path, sidecar_fp)) = resolved.sidecar {
-            if let Some(resp) = self
-                .serve_precompressed_sidecar(
-                    enc,
-                    sidecar_path,
-                    sidecar_fp,
-                    resolved.fp,
-                    url_key,
-                    content_type.clone(),
-                    cache_control,
-                    req_headers,
-                    is_head,
-                )
-                .await
-            {
-                return resp;
+            let range_active = !is_head
+                && req_headers.contains_key(RANGE)
+                && !matches!(
+                    evaluate_byte_range_fp(req_headers, resolved.fp, false),
+                    ByteRangeOutcome::Ignore
+                );
+            if !range_active {
+                if let Some(resp) = self
+                    .serve_precompressed_sidecar(
+                        enc,
+                        sidecar_path,
+                        sidecar_fp,
+                        resolved.fp,
+                        url_key,
+                        content_type.clone(),
+                        cache_control,
+                        req_headers,
+                        is_head,
+                    )
+                    .await
+                {
+                    return resp;
+                }
             }
         }
 
@@ -1213,20 +1285,21 @@ impl CompiledStaticFiles {
                     }
                 }
                 Ok(BoundedRead::Stream(file, actual_fp)) => {
-                    // File grew past 4 MiB between stat and open: switch cleanly to streaming.
+                    // File grew past 4 MiB between stat and open: switch cleanly to streaming
+                    // (including byte-range seek when `Range` is active).
                     if let Some(cache) = &self.mem_cache {
                         cache.remove_route(url_key);
                     }
-                    return build_streamed_response(
+                    return serve_opened_stream(
                         file,
                         actual_fp,
-                        None,
                         content_type,
-                        None,
                         cache_control,
                         self.precompressed,
+                        req_headers,
                         is_head,
-                    );
+                    )
+                    .await;
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     if let Some(cache) = &self.mem_cache {
@@ -1270,6 +1343,37 @@ impl CompiledStaticFiles {
             c.should_compress_static(cached.bytes.len(), &content_type, cache_control)
         });
         let vary_accept_encoding = self.precompressed || eligible_for_compression;
+
+        if !is_head && req_headers.contains_key(RANGE) {
+            let outcome = evaluate_byte_range(req_headers, cached.fp, &cached.etag, false);
+            if !matches!(outcome, ByteRangeOutcome::Ignore) {
+                if is_not_modified(req_headers, &cached.etag, cached.fp.mtime_secs) {
+                    return build_not_modified_response(
+                        &cached.etag,
+                        cached.last_modified.as_ref(),
+                        cache_control,
+                        vary_accept_encoding,
+                    );
+                }
+                return match outcome {
+                    ByteRangeOutcome::Satisfiable { start, end } => {
+                        build_buffered_partial_response(
+                            &cached,
+                            start,
+                            end,
+                            content_type,
+                            cache_control,
+                            vary_accept_encoding,
+                        )
+                    }
+                    ByteRangeOutcome::Unsatisfiable => {
+                        build_range_not_satisfiable_response(cached.fp.len)
+                    }
+                    ByteRangeOutcome::Ignore => unreachable!(),
+                };
+            }
+        }
+
         let chosen_enc = if eligible_for_compression {
             compression.and_then(|c| c.negotiate(req_headers))
         } else {
@@ -1379,10 +1483,13 @@ impl CompiledStaticFiles {
         };
         let mut resp = Response::new(body);
         let headers = resp.headers_mut();
-        headers.reserve(7);
+        headers.reserve(8);
         headers.insert(CONTENT_TYPE, content_type);
         headers.insert(ETAG, etag_hdr);
         headers.insert(CONTENT_LENGTH, content_len_hdr);
+        if applied_enc.is_none() {
+            headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        }
         if let Some(lm) = &cached.last_modified {
             headers.insert(LAST_MODIFIED, lm.clone());
         }
@@ -1426,16 +1533,18 @@ impl CompiledStaticFiles {
         )
         .await
         {
-            Ok((file, actual_fp)) => build_streamed_response(
-                file,
-                actual_fp,
-                None,
-                content_type,
-                None,
-                cache_control,
-                self.precompressed,
-                is_head,
-            ),
+            Ok((file, actual_fp)) => {
+                serve_opened_stream(
+                    file,
+                    actual_fp,
+                    content_type,
+                    cache_control,
+                    self.precompressed,
+                    req_headers,
+                    is_head,
+                )
+                .await
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 static_error(StatusCode::NOT_FOUND, "not found", is_head)
             }
@@ -1762,6 +1871,84 @@ async fn read_bounded_file(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn serve_opened_stream(
+    mut file: tokio::fs::File,
+    actual_fp: FileFingerprint,
+    content_type: HeaderValue,
+    cache_control: Option<&HeaderValue>,
+    vary_accept_encoding: bool,
+    req_headers: &HeaderMap,
+    is_head: bool,
+) -> Response<ProxyBody> {
+    let (strong_etag, _) = actual_fp.etag_headers();
+    let last_modified = actual_fp.last_modified_header();
+
+    if is_not_modified(req_headers, &strong_etag, actual_fp.mtime_secs) {
+        return build_not_modified_response(
+            &strong_etag,
+            last_modified.as_ref(),
+            cache_control,
+            vary_accept_encoding,
+        );
+    }
+
+    if !is_head && req_headers.contains_key(RANGE) {
+        match evaluate_byte_range(req_headers, actual_fp, &strong_etag, false) {
+            ByteRangeOutcome::Satisfiable { start, end } => {
+                if start > 0 && file.seek(io::SeekFrom::Start(start)).await.is_err() {
+                    return static_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "failed to seek static file",
+                        false,
+                    );
+                }
+                let range_len = end.saturating_sub(start).saturating_add(1);
+                let content_range = format_content_range(start, end, actual_fp.len);
+                let mut builder = Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(CONTENT_TYPE, content_type)
+                    .header(ETAG, strong_etag)
+                    .header(ACCEPT_RANGES, HeaderValue::from_static("bytes"))
+                    .header(CONTENT_RANGE, content_range)
+                    .header(CONTENT_LENGTH, HeaderValue::from(range_len));
+                if let Some(lm) = last_modified {
+                    builder = builder.header(LAST_MODIFIED, lm);
+                }
+                if let Some(cc) = cache_control {
+                    builder = builder.header(CACHE_CONTROL, cc.clone());
+                }
+                let mut resp = builder
+                    .body(ProxyBody::FileStream(Box::new(StaticFileStream::new(
+                        file, range_len,
+                    ))))
+                    .unwrap_or_else(|_| {
+                        static_error(StatusCode::INTERNAL_SERVER_ERROR, "response error", false)
+                    });
+                if vary_accept_encoding {
+                    ensure_vary_accept_encoding(resp.headers_mut());
+                }
+                return resp;
+            }
+            ByteRangeOutcome::Unsatisfiable => {
+                return build_range_not_satisfiable_response(actual_fp.len);
+            }
+            ByteRangeOutcome::Ignore => {}
+        }
+    }
+
+    build_streamed_response(
+        file,
+        actual_fp,
+        last_modified,
+        content_type,
+        None,
+        cache_control,
+        vary_accept_encoding,
+        is_head,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_streamed_response(
     file: tokio::fs::File,
     fp: FileFingerprint,
@@ -1785,6 +1972,9 @@ fn build_streamed_response(
         .header(CONTENT_TYPE, content_type)
         .header(ETAG, etag)
         .header(CONTENT_LENGTH, fp.len.to_string());
+    if content_encoding.is_none() {
+        builder = builder.header(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    }
     if let Some(lm) = last_modified {
         builder = builder.header(LAST_MODIFIED, lm);
     }
@@ -2045,6 +2235,258 @@ pub(crate) fn parse_safe_relative_path(raw: &str) -> Option<PathBuf> {
     (count > 0).then_some(clean)
 }
 
+/// Outcome of evaluating a single RFC 9110 §14.1.2 `Range: bytes=...` request header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ByteRangeOutcome {
+    /// No applicable single byte range (absent, non-`GET`, `If-Range` mismatch, non-`bytes` unit,
+    /// multi-range, or syntactically invalid — serve full `200 OK`).
+    Ignore,
+    /// Satisfiable inclusive byte range `[start..=end]` (`start <= end < total`).
+    Satisfiable { start: u64, end: u64 },
+    /// Syntactically valid single byte range that cannot be satisfied on `total` bytes (`416`).
+    Unsatisfiable,
+}
+
+#[inline]
+fn format_content_range(start: u64, end: u64, total: u64) -> HeaderValue {
+    let mut s = String::with_capacity(48);
+    let _ = write!(s, "bytes {start}-{end}/{total}");
+    HeaderValue::from_str(&s).unwrap_or_else(|_| HeaderValue::from_static("bytes */0"))
+}
+
+#[inline]
+fn build_buffered_partial_response(
+    cached: &CachedStaticFile,
+    start: u64,
+    end: u64,
+    content_type: HeaderValue,
+    cache_control: Option<&HeaderValue>,
+    vary_accept_encoding: bool,
+) -> Response<ProxyBody> {
+    let (Ok(s), Ok(e)) = (usize::try_from(start), usize::try_from(end)) else {
+        return build_range_not_satisfiable_response(cached.fp.len);
+    };
+    let Some(end_excl) = e.checked_add(1) else {
+        return build_range_not_satisfiable_response(cached.fp.len);
+    };
+    if s >= end_excl || end_excl > cached.bytes.len() {
+        return build_range_not_satisfiable_response(cached.fp.len);
+    }
+    let slice = cached.bytes.slice(s..end_excl);
+    let range_len = slice.len();
+    let mut resp = Response::new(full_body(slice));
+    *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+    let headers = resp.headers_mut();
+    headers.reserve(8);
+    headers.insert(CONTENT_TYPE, content_type);
+    headers.insert(ETAG, cached.etag.clone());
+    headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    headers.insert(
+        CONTENT_RANGE,
+        format_content_range(start, end, cached.fp.len),
+    );
+    headers.insert(CONTENT_LENGTH, HeaderValue::from(range_len));
+    if let Some(lm) = &cached.last_modified {
+        headers.insert(LAST_MODIFIED, lm.clone());
+    }
+    if let Some(cc) = cache_control {
+        headers.insert(CACHE_CONTROL, cc.clone());
+    }
+    if vary_accept_encoding {
+        headers.insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
+    resp
+}
+
+/// Build an RFC 9110 §15.5.17 `416 Range Not Satisfiable` response without attaching the target
+/// file's `Cache-Control` (preventing CDN cache poisoning of `immutable` URLs), `ETag`,
+/// `Last-Modified`, or `Vary`.
+fn build_range_not_satisfiable_response(total: u64) -> Response<ProxyBody> {
+    let mut resp = error_json(StatusCode::RANGE_NOT_SATISFIABLE, "range not satisfiable");
+    let mut cr = String::with_capacity(28);
+    let _ = write!(cr, "bytes */{total}");
+    let headers = resp.headers_mut();
+    if let Ok(hv) = HeaderValue::from_str(&cr) {
+        headers.insert(CONTENT_RANGE, hv);
+    }
+    headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+/// Evaluate `If-Range` + single `Range: bytes=...` when only `FileFingerprint` is available
+/// (only formats the strong ETag if an `If-Range` header starting with `"` is present).
+#[inline]
+fn evaluate_byte_range_fp(
+    req_headers: &HeaderMap,
+    fp: FileFingerprint,
+    is_head: bool,
+) -> ByteRangeOutcome {
+    if is_head || !req_headers.contains_key(RANGE) {
+        return ByteRangeOutcome::Ignore;
+    }
+    if req_headers.contains_key(IF_RANGE) {
+        let (strong_etag, _) = fp.etag_headers();
+        if !if_range_matches(req_headers, &strong_etag, fp.mtime_secs) {
+            return ByteRangeOutcome::Ignore;
+        }
+    }
+    parse_single_byte_range(req_headers, fp.len)
+}
+
+#[inline]
+fn evaluate_byte_range(
+    req_headers: &HeaderMap,
+    fp: FileFingerprint,
+    strong_etag: &HeaderValue,
+    is_head: bool,
+) -> ByteRangeOutcome {
+    if is_head || !req_headers.contains_key(RANGE) {
+        return ByteRangeOutcome::Ignore;
+    }
+    if !if_range_matches(req_headers, strong_etag, fp.mtime_secs) {
+        return ByteRangeOutcome::Ignore;
+    }
+    parse_single_byte_range(req_headers, fp.len)
+}
+
+/// RFC 9110 §13.1.5 `If-Range`: matches ONLY on exact strong ETag equality (weak `W/` tags
+/// MUST NOT match) OR exact `Last-Modified` HTTP-date equality. Missing `If-Range` matches.
+fn if_range_matches(req_headers: &HeaderMap, strong_etag: &HeaderValue, mtime_secs: u64) -> bool {
+    let mut vals = req_headers.get_all(IF_RANGE).iter();
+    let Some(hv) = vals.next() else {
+        return true;
+    };
+    if vals.next().is_some() {
+        // Multiple If-Range headers are malformed: fail closed to full 200 OK.
+        return false;
+    }
+    let Ok(raw) = hv.to_str() else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with('"') {
+        return strong_etag.to_str().ok() == Some(trimmed);
+    }
+    if trimmed.starts_with("W/") || trimmed.starts_with("w/") {
+        return false;
+    }
+    mtime_secs > 0 && parse_http_date(trimmed) == Some(mtime_secs)
+}
+
+/// Compare two non-empty ASCII digit strings numerically without overflowing `u64`.
+fn decimal_str_gt(a: &str, b: &str) -> bool {
+    let a = a.trim_start_matches('0');
+    let b = b.trim_start_matches('0');
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b)).is_gt()
+}
+
+/// RFC 9110 §14.1.2 single byte-range parser (`bytes=start-end`, `bytes=start-`, `bytes=-suffix`).
+/// Multi-range specs, non-`bytes` units, and syntactically invalid specs return `Ignore` (serve 200).
+fn parse_single_byte_range(req_headers: &HeaderMap, total: u64) -> ByteRangeOutcome {
+    let mut vals = req_headers.get_all(RANGE).iter();
+    let Some(hv) = vals.next() else {
+        return ByteRangeOutcome::Ignore;
+    };
+    if vals.next().is_some() {
+        // Multiple Range headers combine with `,` (multi-range): ignore and serve 200 OK.
+        return ByteRangeOutcome::Ignore;
+    }
+    let Ok(raw) = hv.to_str() else {
+        return ByteRangeOutcome::Ignore;
+    };
+    let trimmed = raw.trim();
+    let Some((unit, spec)) = trimmed.split_once('=') else {
+        return ByteRangeOutcome::Ignore;
+    };
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return ByteRangeOutcome::Ignore;
+    }
+    let spec = spec.trim();
+    if spec.is_empty() || spec.contains(',') {
+        return ByteRangeOutcome::Ignore;
+    }
+    let Some((first_str, last_str)) = spec.split_once('-') else {
+        return ByteRangeOutcome::Ignore;
+    };
+    if first_str.is_empty() && last_str.is_empty() {
+        return ByteRangeOutcome::Ignore;
+    }
+    if (!first_str.is_empty() && !first_str.bytes().all(|b| b.is_ascii_digit()))
+        || (!last_str.is_empty() && !last_str.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return ByteRangeOutcome::Ignore;
+    }
+
+    // Suffix-byte-range: `bytes=-N`
+    if first_str.is_empty() {
+        let suffix = last_str.parse::<u64>().unwrap_or(u64::MAX);
+        if suffix == 0 || total == 0 {
+            return ByteRangeOutcome::Unsatisfiable;
+        }
+        let len = suffix.min(total);
+        return ByteRangeOutcome::Satisfiable {
+            start: total - len,
+            end: total - 1,
+        };
+    }
+
+    // Open-ended int-range: `bytes=N-`
+    if last_str.is_empty() {
+        let Ok(start) = first_str.parse::<u64>() else {
+            return ByteRangeOutcome::Unsatisfiable;
+        };
+        if total == 0 || start >= total {
+            return ByteRangeOutcome::Unsatisfiable;
+        }
+        return ByteRangeOutcome::Satisfiable {
+            start,
+            end: total - 1,
+        };
+    }
+
+    // Closed int-range: `bytes=M-N`
+    match (first_str.parse::<u64>(), last_str.parse::<u64>()) {
+        (Ok(start), Ok(end)) => {
+            if start > end {
+                ByteRangeOutcome::Ignore
+            } else if total == 0 || start >= total {
+                ByteRangeOutcome::Unsatisfiable
+            } else {
+                ByteRangeOutcome::Satisfiable {
+                    start,
+                    end: end.min(total - 1),
+                }
+            }
+        }
+        (Ok(start), Err(_)) => {
+            // `end` > u64::MAX >= start
+            if total == 0 || start >= total {
+                ByteRangeOutcome::Unsatisfiable
+            } else {
+                ByteRangeOutcome::Satisfiable {
+                    start,
+                    end: total - 1,
+                }
+            }
+        }
+        (Err(_), Ok(_)) => {
+            // `start` > u64::MAX >= end => start > end => invalid
+            ByteRangeOutcome::Ignore
+        }
+        (Err(_), Err(_)) => {
+            if decimal_str_gt(first_str, last_str) {
+                ByteRangeOutcome::Ignore
+            } else {
+                ByteRangeOutcome::Unsatisfiable
+            }
+        }
+    }
+}
+
 /// RFC 9110 §13.1.2 / §13.1.3 conditional GET/HEAD evaluation with quote-aware entity-tag splitting.
 fn is_not_modified(req_headers: &HeaderMap, current_etag: &HeaderValue, mtime_secs: u64) -> bool {
     if req_headers.contains_key(IF_NONE_MATCH) {
@@ -2294,5 +2736,94 @@ mod tests {
             mime_type_for_path(Path::new("unknown.bin")),
             "application/octet-stream"
         );
+    }
+
+    #[test]
+    fn byte_range_parser_and_if_range_follow_rfc9110() {
+        let parse = |hdr: &str, total: u64| {
+            let mut h = HeaderMap::new();
+            h.insert(RANGE, HeaderValue::from_str(hdr).unwrap());
+            parse_single_byte_range(&h, total)
+        };
+
+        assert_eq!(
+            parse("bytes=0-9", 100),
+            ByteRangeOutcome::Satisfiable { start: 0, end: 9 }
+        );
+        assert_eq!(
+            parse("BYTES=90-999", 100),
+            ByteRangeOutcome::Satisfiable { start: 90, end: 99 }
+        );
+        assert_eq!(
+            parse("bytes=95-", 100),
+            ByteRangeOutcome::Satisfiable { start: 95, end: 99 }
+        );
+        assert_eq!(
+            parse("bytes=-10", 100),
+            ByteRangeOutcome::Satisfiable { start: 90, end: 99 }
+        );
+        assert_eq!(
+            parse("bytes=-500", 100),
+            ByteRangeOutcome::Satisfiable { start: 0, end: 99 }
+        );
+        // Unsatisfiable ranges -> 416
+        assert_eq!(parse("bytes=100-110", 100), ByteRangeOutcome::Unsatisfiable);
+        assert_eq!(parse("bytes=100-", 100), ByteRangeOutcome::Unsatisfiable);
+        assert_eq!(parse("bytes=-0", 100), ByteRangeOutcome::Unsatisfiable);
+        assert_eq!(parse("bytes=0-0", 0), ByteRangeOutcome::Unsatisfiable);
+        assert_eq!(parse("bytes=-1", 0), ByteRangeOutcome::Unsatisfiable);
+        assert_eq!(
+            parse("bytes=999999999999999999999999999-", 100),
+            ByteRangeOutcome::Unsatisfiable
+        );
+        assert_eq!(
+            parse("bytes=0-999999999999999999999999999", 100),
+            ByteRangeOutcome::Satisfiable { start: 0, end: 99 }
+        );
+        // Syntactically invalid / multi-range / non-bytes -> Ignore (serve 200)
+        assert_eq!(parse("bytes=20-10", 100), ByteRangeOutcome::Ignore);
+        assert_eq!(parse("bytes=0-5, 10-15", 100), ByteRangeOutcome::Ignore);
+        assert_eq!(parse("items=0-5", 100), ByteRangeOutcome::Ignore);
+        assert_eq!(parse("bytes=-", 100), ByteRangeOutcome::Ignore);
+        assert_eq!(parse("bytes=+0-5", 100), ByteRangeOutcome::Ignore);
+        assert_eq!(parse("bytes=abc-def", 100), ByteRangeOutcome::Ignore);
+        assert_eq!(
+            parse("bytes=999999999999999999999999999-10", 100),
+            ByteRangeOutcome::Ignore
+        );
+
+        // Multiple Range headers combine as multi-range -> Ignore
+        let mut multi = HeaderMap::new();
+        multi.append(RANGE, HeaderValue::from_static("bytes=0-4"));
+        multi.append(RANGE, HeaderValue::from_static("bytes=10-14"));
+        assert_eq!(
+            parse_single_byte_range(&multi, 100),
+            ByteRangeOutcome::Ignore
+        );
+
+        // If-Range: strong ETag matches, weak ETag MUST NOT match, exact HTTP-date matches
+        let strong = HeaderValue::from_static("\"64-2ec10c31-0\"");
+        let mtime = 784_111_777u64;
+        let date_str = format_http_date(mtime);
+        let stale_date = format_http_date(mtime - 1);
+
+        let mut h = HeaderMap::new();
+        assert!(if_range_matches(&h, &strong, mtime));
+
+        h.insert(IF_RANGE, strong.clone());
+        assert!(if_range_matches(&h, &strong, mtime));
+
+        h.insert(IF_RANGE, HeaderValue::from_static("W/\"64-2ec10c31-0\""));
+        assert!(!if_range_matches(&h, &strong, mtime));
+
+        h.insert(IF_RANGE, HeaderValue::from_str(&date_str).unwrap());
+        assert!(if_range_matches(&h, &strong, mtime));
+
+        h.insert(IF_RANGE, HeaderValue::from_str(&stale_date).unwrap());
+        assert!(!if_range_matches(&h, &strong, mtime));
+
+        // Duplicate If-Range fails closed
+        h.append(IF_RANGE, strong.clone());
+        assert!(!if_range_matches(&h, &strong, mtime));
     }
 }

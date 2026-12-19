@@ -202,7 +202,7 @@ pub async fn run_pangolin_controller(
         async move {
             shutdown.await;
             let _ = stop_tx.send(true);
-            let _ = tokio::task::spawn_blocking(move || l4_for_shutdown.shutdown_all()).await;
+            l4_for_shutdown.shutdown_all_async().await;
         },
     )
     .await;
@@ -217,8 +217,7 @@ pub async fn run_pangolin_controller(
         }
     }
 
-    let l4_final = Arc::clone(&handles.l4_manager);
-    let _ = tokio::task::spawn_blocking(move || l4_final.shutdown_all()).await;
+    handles.l4_manager.shutdown_all_async().await;
     if let Some(pg_log) = handles.state_holder.load().pangolin_access_log.clone() {
         let _ = tokio::task::spawn_blocking(move || pg_log.flush_and_shutdown()).await;
     }
@@ -405,6 +404,7 @@ pub fn spawn_pangolin_reconciler(
         },
         access_log: pangolin_access_log.clone(),
         metrics: Some(Arc::clone(&initial_state.metrics)),
+        tcp_drain_timeout_ms: None,
     };
     let l4_manager = Arc::new(L4Manager::new_with_context(cfg.l4_bind_ip, l4_runtime));
     // Start any static L4 TCP/UDP listeners defined in `dynamic_config.yml` immediately on boot.

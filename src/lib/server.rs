@@ -922,12 +922,13 @@ struct StandaloneL4Guard {
 
 impl StandaloneL4Guard {
     fn start(bind_ip: std::net::IpAddr, state_holder: Arc<ArcSwap<GatewayState>>) -> Self {
-        let runtime = crate::proxy::l4::tcp::L4RuntimeContext::with_metrics(Arc::clone(
-            &state_holder.load().metrics,
-        ));
+        let initial = state_holder.load();
+        let limits = crate::proxy::l4::L4Limits::from_config(&initial.config.l4);
+        let runtime =
+            crate::proxy::l4::tcp::L4RuntimeContext::with_metrics(Arc::clone(&initial.metrics));
         Self::start_with_manager(
-            Arc::new(crate::proxy::l4::L4Manager::new_with_context(
-                bind_ip, runtime,
+            Arc::new(crate::proxy::l4::L4Manager::new_with_limits_and_context(
+                bind_ip, limits, runtime,
             )),
             state_holder,
         )
@@ -939,13 +940,14 @@ impl StandaloneL4Guard {
         senders: Vec<tokio::sync::mpsc::UnboundedSender<crate::proxy::l4::L4WorkerCmd>>,
         state_holder: Arc<ArcSwap<GatewayState>>,
     ) -> Self {
-        let runtime = crate::proxy::l4::tcp::L4RuntimeContext::with_metrics(Arc::clone(
-            &state_holder.load().metrics,
-        ));
+        let initial = state_holder.load();
+        let limits = crate::proxy::l4::L4Limits::from_config(&initial.config.l4);
+        let runtime =
+            crate::proxy::l4::tcp::L4RuntimeContext::with_metrics(Arc::clone(&initial.metrics));
         Self::start_with_manager(
             Arc::new(
                 crate::proxy::l4::L4Manager::with_external_workers_and_context(
-                    bind_ip, senders, runtime,
+                    bind_ip, senders, limits, runtime,
                 ),
             ),
             state_holder,
@@ -989,14 +991,18 @@ impl StandaloneL4Guard {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn drain_timeout_ms(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        self.manager.drain_timeout_ms()
+    }
+
     async fn shutdown(mut self) {
         self.shut_down = true;
         if let Some(task) = self.watch_task.take() {
             task.abort();
             let _ = task.await;
         }
-        let mgr = Arc::clone(&self.manager);
-        let _ = tokio::task::spawn_blocking(move || mgr.shutdown_all()).await;
+        self.manager.shutdown_all_async().await;
     }
 }
 
@@ -1590,11 +1596,13 @@ pub async fn run_server_thread_per_core(
             l4_senders.push(tx);
             l4_receivers.push(rx);
         }
+        let l4_limits = crate::proxy::l4::L4Limits::from_config(&state_holder.load().config.l4);
         let l4_guard = StandaloneL4Guard::start_with_workers(
             bound_pub_addr.ip(),
             l4_senders,
             Arc::clone(&state_holder),
         );
+        let l4_drain_timeout_ms = l4_guard.drain_timeout_ms();
         let mut worker_handles = Vec::with_capacity(num_workers);
         for worker_idx in 0..num_workers {
             let pub_std = pub_listeners.remove(0);
@@ -1610,6 +1618,7 @@ pub async fn run_server_thread_per_core(
             };
             let h3_cfg = http3_initial_cfg.clone();
             let l4_rx = l4_receivers.remove(0);
+            let w_l4_drain_ms = Arc::clone(&l4_drain_timeout_ms);
             let w_holder = Arc::clone(&state_holder);
             let w_tls = Arc::clone(&tls_holder);
             let w_stop = stop_tx.subscribe();
@@ -1724,6 +1733,8 @@ pub async fn run_server_thread_per_core(
                             let l4_fut = crate::proxy::l4::run_l4_worker_dispatcher(
                                 l4_rx,
                                 num_workers,
+                                l4_limits,
+                                w_l4_drain_ms,
                                 l4_stop,
                             );
 
@@ -2053,6 +2064,7 @@ async fn serve_stream_with_optional_tls<S>(
                         Some(sni_host),
                         access_log.as_deref(),
                         passthrough_metrics,
+                        || holder.load().config.l4.tcp_drain_timeout,
                         conn_shutdown,
                     )
                     .await;

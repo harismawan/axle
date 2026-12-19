@@ -5016,7 +5016,7 @@ endpoints:
     }
     let l2_key = l2_key.expect("L2 cache key must be written to Redis");
 
-    // Verify leading version byte is 2 (relative SWR + PTTL encoding; no cross-pod wall clocks).
+    // Verify leading version byte is 3 (relative SWR + PTTL + RFC 9111 metadata; no cross-pod wall clocks).
     let raw_bytes: Vec<u8> = redis::cmd("GET")
         .arg(&l2_key)
         .query_async(&mut conn)
@@ -5024,8 +5024,8 @@ endpoints:
         .expect("GET l2_key");
     assert_eq!(
         raw_bytes.first().copied(),
-        Some(2),
-        "L2 response cache entry must use version byte 2"
+        Some(3),
+        "L2 response cache entry must use version byte 3"
     );
 
     // Inflate the Redis key's TTL far beyond the reader's cache_ttl (400ms) and SWR (400ms).
@@ -5073,8 +5073,8 @@ endpoints:
     tokio::time::sleep(Duration::from_millis(100)).await;
     let hits_before_swr = hits.load(Ordering::SeqCst);
 
-    // Overwrite Redis key with a stale-only v2 entry claiming 60s SWR + 60s PEXPIRE.
-    let stale_v2 = axle::cluster::cache::encode_entry(
+    // Overwrite Redis key with a stale-only v3 entry claiming 60s SWR + 60s PEXPIRE.
+    let stale_v3 = axle::cluster::cache::encode_entry(
         StatusCode::OK,
         &http::HeaderMap::new(),
         &Bytes::from_static(br#"{"from":"inflated-swr"}"#),
@@ -5082,16 +5082,16 @@ endpoints:
     );
     let _: () = redis::cmd("SET")
         .arg(&l2_key)
-        .arg(stale_v2.as_ref())
+        .arg(stale_v3.as_ref())
         .arg("PX")
         .arg(60_000)
         .query_async(&mut conn)
         .await
-        .expect("SET inflated swr v2");
+        .expect("SET inflated swr v3");
 
     // Start fresh gateway C and wait past its capped 400ms SWR window after reading L2:
     // First confirm C serves STALE once, and verify a legacy v1 payload is rejected as a miss.
-    let mut legacy_v1 = stale_v2.to_vec();
+    let mut legacy_v1 = stale_v3.to_vec();
     legacy_v1[0] = 1;
     let _: () = redis::cmd("SET")
         .arg(&l2_key)
@@ -5114,35 +5114,35 @@ endpoints:
     );
     assert_eq!(hits.load(Ordering::SeqCst), hits_before_swr + 1);
 
-    // Wait for C's detached L2 SET (version byte 2) to land before overwriting l2_key for D,
+    // Wait for C's detached L2 SET (version byte 3) to land before overwriting l2_key for D,
     // so C's background write cannot race with our manual SET below.
     let c_write_deadline = std::time::Instant::now() + Duration::from_secs(2);
-    let mut c_wrote_v2 = false;
+    let mut c_wrote_v3 = false;
     while std::time::Instant::now() < c_write_deadline {
         let cur: Option<Vec<u8>> = redis::cmd("GET")
             .arg(&l2_key)
             .query_async(&mut conn)
             .await
             .expect("GET l2_key after C");
-        if cur.as_deref().and_then(|b| b.first().copied()) == Some(2) {
-            c_wrote_v2 = true;
+        if cur.as_deref().and_then(|b| b.first().copied()) == Some(3) {
+            c_wrote_v3 = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(c_wrote_v2, "gateway C must write v2 entry to L2 after MISS");
+    assert!(c_wrote_v3, "gateway C must write v3 entry to L2 after MISS");
 
     // Now exercise stale_while_revalidate capping through actual HTTP requests to gateway D
-    // with a 60s-SWR v2 entry: D must serve STALE during its 400ms SWR window, then MISS once
+    // with a 60s-SWR v3 entry: D must serve STALE during its 400ms SWR window, then MISS once
     // 400ms elapses (far before the 60s claimed by the L2 entry).
     let _: () = redis::cmd("SET")
         .arg(&l2_key)
-        .arg(stale_v2.as_ref())
+        .arg(stale_v3.as_ref())
         .arg("PX")
         .arg(60_000)
         .query_async(&mut conn)
         .await
-        .expect("SET inflated swr v2 for D");
+        .expect("SET inflated swr v3 for D");
 
     // Fail upstream during D's background SWR refresh so D keeps the capped L1 stale entry
     // rather than replacing it with a fresh upstream response.

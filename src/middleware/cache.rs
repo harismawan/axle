@@ -236,6 +236,10 @@ pub struct CachedResponse {
     pub status: StatusCode,
     pub headers: HeaderMap,
     pub body: Bytes,
+    pub stored_at: Instant,
+    pub initial_age_secs: u64,
+    pub allow_shared_with_auth: bool,
+    pub must_revalidate: bool,
     pub expires_at: Instant,
     pub stale_until: Instant,
     generation: u64,
@@ -248,6 +252,13 @@ pub struct CachedResponse {
 }
 
 impl CachedResponse {
+    /// Current RFC 9111 §5.1 `Age` in whole seconds (`initial_age_secs + resident_time`).
+    #[inline]
+    pub fn current_age_secs(&self) -> u64 {
+        self.initial_age_secs
+            .saturating_add(self.stored_at.elapsed().as_secs())
+    }
+
     /// Atomically mark this entry removed from the cache and release its base + memoized
     /// compressed bytes exactly once without double-counting or underflow.
     #[inline]
@@ -728,12 +739,35 @@ impl ResponseCache {
         fresh_for: Duration,
         stale_for: Duration,
     ) -> Option<Arc<CachedResponse>> {
+        self.insert_with_metadata(
+            key, status, headers, body, fresh_for, stale_for, 0, false, false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_with_metadata(
+        &self,
+        key: String,
+        status: StatusCode,
+        headers: HeaderMap,
+        body: Bytes,
+        fresh_for: Duration,
+        stale_for: Duration,
+        initial_age_secs: u64,
+        allow_shared_with_auth: bool,
+        must_revalidate: bool,
+    ) -> Option<Arc<CachedResponse>> {
         if body.len() > self.max_entry_bytes {
             return None;
         }
+        let effective_stale_for = if must_revalidate {
+            Duration::ZERO
+        } else {
+            stale_for
+        };
         let now = Instant::now();
         let expires_at = now.checked_add(fresh_for)?;
-        let stale_until = expires_at.checked_add(stale_for)?;
+        let stale_until = expires_at.checked_add(effective_stale_for)?;
         let base_bytes = estimate_entry_bytes(&key, &headers, &body);
         if base_bytes > self.budget.endpoint_max_bytes
             || base_bytes > self.budget.global.max_bytes()
@@ -769,6 +803,10 @@ impl ResponseCache {
             status,
             headers,
             body,
+            stored_at: now,
+            initial_age_secs,
+            allow_shared_with_auth,
+            must_revalidate,
             expires_at,
             stale_until,
             generation: gen,
