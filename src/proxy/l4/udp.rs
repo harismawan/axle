@@ -53,6 +53,7 @@ struct UdpSession {
     /// Held only until the first upstream reply (`reply_seen = true`) is observed; caps total
     /// unverified sessions across all ports so a spoofed flood on one port cannot starve others.
     _unverified_permit: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
+    metrics: Option<Arc<crate::metrics::Metrics>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -61,6 +62,9 @@ impl Drop for UdpSession {
         // Release the unverified permit synchronously BEFORE aborting the pump task so
         // `try_acquire_owned()` immediately after `sessions.remove()` observes the freed slot.
         let _ = self._unverified_permit.lock().take();
+        if let Some(ref m) = self.metrics {
+            m.dec_l4_udp_session();
+        }
         self.task.abort();
     }
 }
@@ -441,6 +445,9 @@ async fn forward_udp_packet(
     } else {
         let snap = targets.load();
         let Some(target_addr) = snap.select(peer_addr, rr) else {
+            if let Some(ref m) = runtime.metrics {
+                m.record_l4_udp_error();
+            }
             debug!(peer = %peer_addr, listen = %local_addr, "L4 UDP: no upstream targets");
             return;
         };
@@ -486,12 +493,20 @@ async fn forward_udp_packet(
                     }
                 };
                 if !evicted {
+                    if let Some(ref m) = runtime.metrics {
+                        m.record_l4_udp_error();
+                    }
                     debug!(peer = %peer_addr, listen = %local_addr, "L4 UDP unverified session cap reached; dropping packet");
                     return;
                 }
                 match unverified_session_sem.clone().try_acquire_owned() {
                     Ok(p) => p,
-                    Err(_) => return,
+                    Err(_) => {
+                        if let Some(ref m) = runtime.metrics {
+                            m.record_l4_udp_error();
+                        }
+                        return;
+                    }
                 }
             }
         };
@@ -506,6 +521,9 @@ async fn forward_udp_packet(
                         drop(map);
                         drop(p);
                         drop(unverified_permit);
+                        if let Some(ref m) = runtime.metrics {
+                            m.record_l4_udp_error();
+                        }
                         debug!(peer = %peer_addr, listen = %local_addr, "L4 UDP per-port established session cap reached; dropping packet");
                         return;
                     }
@@ -524,6 +542,9 @@ async fn forward_udp_packet(
                 };
                 if !evicted {
                     drop(unverified_permit);
+                    if let Some(ref m) = runtime.metrics {
+                        m.record_l4_udp_error();
+                    }
                     debug!(peer = %peer_addr, listen = %local_addr, "L4 UDP global session cap reached; dropping packet");
                     return;
                 }
@@ -531,6 +552,9 @@ async fn forward_udp_packet(
                     Ok(p) => p,
                     Err(_) => {
                         drop(unverified_permit);
+                        if let Some(ref m) = runtime.metrics {
+                            m.record_l4_udp_error();
+                        }
                         return;
                     }
                 }
@@ -538,6 +562,9 @@ async fn forward_udp_packet(
         };
 
         let Some(upstream_sock) = bind_and_connect_any(&candidates).await else {
+            if let Some(ref m) = runtime.metrics {
+                m.record_l4_udp_error();
+            }
             debug!(target = %target_addr_owned, "L4 UDP failed to bind/connect to any resolved address");
             return;
         };
@@ -546,8 +573,6 @@ async fn forward_udp_packet(
             let dst = upstream_sock.peer_addr().unwrap_or(local_addr);
             log.record_l4("udp", peer_addr, dst, rname.as_deref(), ep.as_deref(), None);
         }
-        #[cfg(not(feature = "pangolin"))]
-        let _ = runtime;
         let upstream = Arc::new(upstream_sock);
         let last_activity_ms = Arc::new(AtomicU64::new(now_ms));
         let reply_seen = Arc::new(AtomicBool::new(false));
@@ -652,6 +677,9 @@ async fn forward_udp_packet(
             }
         });
 
+        if let Some(ref m) = runtime.metrics {
+            m.inc_l4_udp_session();
+        }
         let new_session = Arc::new(UdpSession {
             target_addr: target_addr_owned,
             target_gen: AtomicU64::new(cur_gen),
@@ -660,6 +688,7 @@ async fn forward_udp_packet(
             reply_seen,
             _global_permit: global_permit,
             _unverified_permit: unverified_slot,
+            metrics: runtime.metrics.clone(),
             task,
         });
         sessions.lock().insert(peer_addr, Arc::clone(&new_session));
@@ -672,9 +701,15 @@ async fn forward_udp_packet(
     match socket2::SockRef::from(&*session.upstream).send(pkt) {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            if let Some(ref m) = runtime.metrics {
+                m.record_l4_udp_error();
+            }
             debug!(peer = %peer_addr, "L4 UDP upstream send buffer full; dropping datagram");
         }
         Err(e) => {
+            if let Some(ref m) = runtime.metrics {
+                m.record_l4_udp_error();
+            }
             debug!(peer = %peer_addr, error = %e, "L4 UDP forward to upstream failed");
         }
     }

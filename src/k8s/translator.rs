@@ -1220,7 +1220,7 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
         server: ctrl.server.clone(),
         logging: Default::default(),
         metrics: Default::default(),
-        tracing: Default::default(),
+        tracing: ctrl.tracing.clone(),
         cluster: None,
         cors: None,
         rate_limit: None,

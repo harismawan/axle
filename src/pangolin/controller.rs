@@ -6,7 +6,7 @@
 
 use crate::acme::challenge::AcmeChallengeStore;
 use crate::acme::manager::{AcmeManager, AcmeManagerConfig};
-use crate::config::ServerConfig;
+use crate::config::{ServerConfig, TracingConfig};
 use crate::pangolin::access_log::format_rfc3339_utc_nanos;
 use crate::pangolin::traefik_api::{TraefikApiRuntimeMeta, TraefikApiSnapshot};
 use crate::pangolin::traefik_types::TraefikDynamicConfig;
@@ -70,6 +70,7 @@ pub struct PangolinControllerConfig {
     pub tcp_entrypoints: std::collections::BTreeMap<String, u16>,
     pub udp_entrypoints: std::collections::BTreeMap<String, u16>,
     pub server: ServerConfig,
+    pub tracing: TracingConfig,
     pub tls_enabled: bool,
     pub acme: AcmeManagerConfig,
 }
@@ -99,6 +100,7 @@ impl std::fmt::Debug for PangolinControllerConfig {
             .field("traefik_api_listen", &self.traefik_api_listen)
             .field("traefik_metrics", &self.traefik_metrics)
             .field("insecure_skip_verify", &self.insecure_skip_verify)
+            .field("tracing", &self.tracing)
             .field("tls_enabled", &self.tls_enabled)
             .field("acme", &self.acme)
             .finish()
@@ -297,26 +299,6 @@ pub fn spawn_pangolin_reconciler(
         per_host_cb.store(Arc::new(new_per_host));
     });
 
-    let l4_runtime = L4RuntimeContext {
-        tcp_cert_resolver: if tls_mode {
-            Some(acme_manager.sni_resolver_holder())
-        } else {
-            None
-        },
-        tls_options: if tls_mode {
-            Some(acme_manager.tls_options_holder())
-        } else {
-            None
-        },
-        tls_gen: if tls_mode {
-            Some(acme_manager.tls_generation())
-        } else {
-            None
-        },
-        access_log: pangolin_access_log.clone(),
-    };
-    let l4_manager = Arc::new(L4Manager::new_with_context(cfg.l4_bind_ip, l4_runtime));
-
     // Build initial state from static dynamic_config.yml / directory / dashboard routes immediately
     // so the Pangolin dashboard is reachable even before the first HTTP poll succeeds.
     let initial_files = cfg
@@ -339,6 +321,7 @@ pub fn spawn_pangolin_reconciler(
     let empty_http_cfg = TraefikDynamicConfig::default();
     let mut initial_translated =
         translate_pangolin_configs(&initial_file_cfg, &empty_http_cfg, &translator_opts);
+    initial_translated.gateway_config.tracing = cfg.tracing.clone();
 
     let api_runtime_meta = TraefikApiRuntimeMeta {
         start_date: format_rfc3339_utc_nanos(SystemTime::now()),
@@ -346,7 +329,14 @@ pub fn spawn_pangolin_reconciler(
         l4_bind_ip: cfg.l4_bind_ip,
         metrics_enabled: cfg.server.metrics_enabled,
         access_log_enabled: pangolin_access_log.is_some() || cfg.server.access_log,
-        tracing_name: String::new(),
+        tracing_name: if cfg.tracing.enabled {
+            cfg.tracing
+                .service_name
+                .clone()
+                .unwrap_or_else(|| "otlp".to_string())
+        } else {
+            String::new()
+        },
     };
     initial_translated.api_snapshot.apply_runtime_meta(
         &translator_opts,
@@ -371,8 +361,6 @@ pub fn spawn_pangolin_reconciler(
         }
     }
 
-    // Start any static L4 TCP/UDP listeners defined in `dynamic_config.yml` immediately on boot.
-    l4_manager.reconcile(&initial_translated.l4_state);
     let initial_l4_state = initial_translated.l4_state;
     let initial_crowdsecs = initial_translated.compiled_crowdsecs;
     let initial_geoblocks = initial_translated.compiled_geoblocks;
@@ -399,6 +387,29 @@ pub fn spawn_pangolin_reconciler(
             .metrics
             .set_access_log_dropped_counter(pg_log.dropped_counter());
     }
+    let l4_runtime = L4RuntimeContext {
+        tcp_cert_resolver: if tls_mode {
+            Some(acme_manager.sni_resolver_holder())
+        } else {
+            None
+        },
+        tls_options: if tls_mode {
+            Some(acme_manager.tls_options_holder())
+        } else {
+            None
+        },
+        tls_gen: if tls_mode {
+            Some(acme_manager.tls_generation())
+        } else {
+            None
+        },
+        access_log: pangolin_access_log.clone(),
+        metrics: Some(Arc::clone(&initial_state.metrics)),
+    };
+    let l4_manager = Arc::new(L4Manager::new_with_context(cfg.l4_bind_ip, l4_runtime));
+    // Start any static L4 TCP/UDP listeners defined in `dynamic_config.yml` immediately on boot.
+    l4_manager.reconcile(&initial_l4_state);
+
     initial_state.pangolin_access_log = pangolin_access_log;
     initial_state.https_tcp_passthrough = Arc::new(initial_translated.https_tcp_passthrough);
     initial_state.ping_on_web = cfg.ping_on_web;
@@ -406,6 +417,7 @@ pub fn spawn_pangolin_reconciler(
     initial_state.traefik_api_snapshot = Some(Arc::clone(&traefik_api_snapshot));
     initial_state.acme_manager = Some(Arc::clone(&acme_manager));
     initial_state.metrics.set_ready(false);
+    initial_state.metrics.set_controller_kind("pangolin");
 
     let state_holder = Arc::new(ArcSwap::from_pointee(initial_state));
     let reconciled = Arc::new(Notify::new());
@@ -465,6 +477,10 @@ pub fn spawn_pangolin_reconciler(
             {
                 Ok(b) => b,
                 Err(e) => {
+                    worker_state
+                        .load()
+                        .metrics
+                        .record_controller_reconcile("pangolin", false);
                     warn!(
                         endpoint = %crate::config::redact_url_userinfo(&cfg.endpoint),
                         error = %e,
@@ -486,6 +502,10 @@ pub fn spawn_pangolin_reconciler(
                     {
                         Ok(Ok(files)) => Some(files),
                         Ok(Err(e)) => {
+                            worker_state
+                                .load()
+                                .metrics
+                                .record_controller_reconcile("pangolin", false);
                             warn!(
                                 path = %path.display(),
                                 error = %e,
@@ -495,6 +515,10 @@ pub fn spawn_pangolin_reconciler(
                             continue;
                         }
                         Err(e) => {
+                            worker_state
+                                .load()
+                                .metrics
+                                .record_controller_reconcile("pangolin", false);
                             warn!(
                                 path = %path.display(),
                                 error = %e,
@@ -558,6 +582,10 @@ pub fn spawn_pangolin_reconciler(
             let digest: [u8; 32] = hasher.finalize().into();
 
             if last_hash == Some(digest) {
+                worker_state
+                    .load()
+                    .metrics
+                    .record_controller_reconcile("pangolin", true);
                 // Keep dead L4 listener recovery active even when config digest is unchanged.
                 worker_l4.reconcile(&last_l4_state);
                 continue;
@@ -569,6 +597,10 @@ pub fn spawn_pangolin_reconciler(
                 match serde_json::from_slice(&polled_bytes) {
                     Ok(c) => c,
                     Err(e) => {
+                        worker_state
+                            .load()
+                            .metrics
+                            .record_controller_reconcile("pangolin", false);
                         warn!(error = %e, "failed to parse Pangolin traefik-config JSON");
                         worker_l4.reconcile(&last_l4_state);
                         continue;
@@ -579,6 +611,10 @@ pub fn spawn_pangolin_reconciler(
             let file_cfg = match build_file_provider_config(&cfg, static_files.as_deref()) {
                 Ok(c) => c,
                 Err(e) => {
+                    worker_state
+                        .load()
+                        .metrics
+                        .record_controller_reconcile("pangolin", false);
                     warn!(
                         error = %e,
                         "failed to parse static dynamic_config; keeping previous snapshot"
@@ -604,6 +640,10 @@ pub fn spawn_pangolin_reconciler(
             {
                 Ok(t) => t,
                 Err(e) => {
+                    worker_state
+                        .load()
+                        .metrics
+                        .record_controller_reconcile("pangolin", false);
                     warn!(error = %e, "blocking Pangolin config translation failed; keeping previous snapshot");
                     worker_l4.reconcile(&last_l4_state);
                     continue;
@@ -618,7 +658,8 @@ pub fn spawn_pangolin_reconciler(
             // worker and no `arc_swap::Guard` is ever held across `.await`.
             let prev = worker_state.load_full();
             let prev_https_passthrough = Arc::clone(&prev.https_tcp_passthrough);
-            let gateway_config = translated.gateway_config;
+            let mut gateway_config = translated.gateway_config;
+            gateway_config.tracing = cfg.tracing.clone();
             let pangolin_extras = translated.pangolin_extras;
             let route_specs = translated.route_specs;
             let challenges_bg = Arc::clone(&worker_challenges);
@@ -637,6 +678,10 @@ pub fn spawn_pangolin_reconciler(
             let compile_res = match compile_res {
                 Ok(r) => r,
                 Err(join_err) => {
+                    worker_state
+                        .load()
+                        .metrics
+                        .record_controller_reconcile("pangolin", false);
                     error!(error = %join_err, "Pangolin GatewayState compilation task panicked; keeping previous snapshot");
                     continue;
                 }
@@ -689,6 +734,7 @@ pub fn spawn_pangolin_reconciler(
                         metrics_ref.prune_traefik_unused(&active_routers, &active_services);
                         metrics_ref.record_traefik_config_reload();
                     }
+                    metrics_ref.record_controller_reconcile("pangolin", true);
                     metrics_ref.set_ready(true);
                     last_hash = Some(digest);
                     worker_reconciled.notify_waiters();
@@ -701,6 +747,10 @@ pub fn spawn_pangolin_reconciler(
                     );
                 }
                 Err(e) => {
+                    worker_state
+                        .load()
+                        .metrics
+                        .record_controller_reconcile("pangolin", false);
                     warn!(error = %e, "failed to compile reconciled Pangolin GatewayState; keeping previous snapshot");
                     worker_l4.reconcile(&last_l4_state);
                 }

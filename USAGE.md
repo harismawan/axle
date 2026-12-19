@@ -889,6 +889,17 @@ Enabled when `server.metrics_enabled: true`, returning **Prometheus 0.0.4** text
 | `axle_backend_retries_total` | counter | Total upstream retry attempts. |
 | `axle_retry_budget_exhausted_total` | counter | Upstream retries skipped because `retry_budget` was exhausted. |
 | `axle_backend_errors_total` | counter | Total upstream connect errors, timeouts, and `5xx` responses. |
+| `axle_l4_connections_total{protocol="tcp"}` | counter | Total L4 TCP proxy connections accepted (emitted when L4 traffic is observed). |
+| `axle_l4_active_connections{protocol="tcp"}` | gauge | Current active L4 TCP proxy connections. |
+| `axle_l4_udp_sessions_active` | gauge | Current active L4 UDP proxy sessions. |
+| `axle_l4_errors_total{protocol="tcp\|udp"}` | counter | Total L4 proxy connection, forwarding, or concurrency-cap errors. |
+| `axle_tls_handshakes_total{result="ok\|error"}` | counter | Completed and failed TLS/QUIC handshakes (emitted when TLS/QUIC is active). |
+| `axle_tls_policy_rejections_total` | counter | Requests rejected with `421` due to stale mTLS policy or SNI/Host mismatch. |
+| `axle_acme_orders_total{result="ok\|error"}` | counter | ACME v2 certificate issuance outcomes (emitted when ACME manager is active). |
+| `axle_acme_certs_loaded` | gauge | Number of active non-expired TLS certificates loaded in the ACME manager. |
+| `axle_acme_cert_expiry_min_seconds` | gauge | Minimum remaining TTL in seconds across active loaded TLS certificates. |
+| `axle_controller_reconciles_total{controller="k8s\|pangolin",result="ok\|error"}` | counter | Control-plane reconciliation cycles by outcome (`axle kube` / `axle pangolin`). |
+| `axle_controller_last_sync_timestamp_seconds{controller="k8s\|pangolin"}` | gauge | Unix timestamp of the last successful control-plane sync. |
 | `axle_request_duration_seconds` | histogram | End-to-end gateway request latency histogram (configurable via `metrics.latency_buckets`; defaults to 1ms through 1000ms + `+Inf`). |
 | `axle_endpoint_requests_total{endpoint="...",class="..."}` | counter | Per-endpoint request breakdown by status class. |
 | `axle_endpoint_duration_seconds_sum{endpoint="..."}` | counter | Per-endpoint cumulative latency in seconds (kept for dashboard compatibility). |
@@ -896,7 +907,7 @@ Enabled when `server.metrics_enabled: true`, returning **Prometheus 0.0.4** text
 | `axle_backend_request_duration_seconds{endpoint="...",backend="..."}` | histogram | Per-endpoint and per-backend upstream call latency histogram (`backend` = index, `"mirror"`, `"mirror-N"`, or `"fallback-N"`; `_bucket` with `le`, `_sum`, `_count`). |
 | `axle_backend_host_healthy{endpoint="...",backend="...",host="..."}` | gauge | Per-host upstream health (`1` = healthy and active, `0` = unhealthy or ejected). |
 
-When `cluster.enabled: true`, `/__metrics` also emits cluster-specific Prometheus series (`axle_cluster_redis_up`, `axle_cluster_redis_errors_total`, `axle_cluster_redis_latency_seconds`, `axle_cluster_fallback_total`, `axle_cache_l2_hits_total`, and `axle_cluster_events_dropped_total`). See [Section 14.4](#144-metrics) for details and cache hit-ratio notes. When running `axle pangolin --traefik-metrics`, `/__metrics` additionally exports Traefik v3 compatible series (`traefik_entrypoint_requests_total`, `traefik_router_requests_total`, `traefik_service_requests_total`, `traefik_router_request_duration_seconds`, `traefik_open_connections`, `traefik_config_reloads_total`, `traefik_config_last_reload_success`, `traefik_tls_certs_not_after`).
+When `cluster.enabled: true`, `/__metrics` also emits cluster-specific Prometheus series (`axle_cluster_redis_up`, `axle_cluster_redis_errors_total`, `axle_cluster_redis_latency_seconds`, `axle_cluster_fallback_total`, `axle_cache_l2_hits_total`, and `axle_cluster_events_dropped_total`). See [Section 14.4](#144-metrics) for details and cache hit-ratio notes. When running `axle pangolin --traefik-metrics`, `/__metrics` additionally exports Traefik v3 compatible series (`traefik_entrypoint_requests_total`, `traefik_router_requests_total`, `traefik_service_requests_total`, `traefik_router_request_duration_seconds`, `traefik_open_connections`, `traefik_config_reloads_total`, `traefik_config_last_reload_success`, `traefik_tls_certs_not_after`) plus `axle_traefik_metrics_overflow_total` to surface label-cardinality cap drops.
 
 #### `metrics` Configuration
 

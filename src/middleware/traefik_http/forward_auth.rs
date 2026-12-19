@@ -32,6 +32,7 @@ pub struct CompiledForwardAuth {
     max_body_size: Option<usize>,
     custom_client: Option<UpstreamClient>,
     timeout: Duration,
+    warn_throttle: std::sync::Arc<crate::util::LogThrottle>,
 }
 
 impl std::fmt::Debug for CompiledForwardAuth {
@@ -202,6 +203,7 @@ impl CompiledForwardAuth {
             max_body_size,
             custom_client,
             timeout: DEFAULT_FORWARD_AUTH_TIMEOUT,
+            warn_throttle: std::sync::Arc::new(crate::util::LogThrottle::new(30)),
         })
     }
 
@@ -367,14 +369,21 @@ impl CompiledForwardAuth {
         let resp = match tokio::time::timeout_at(auth_deadline, client.request(auth_req)).await {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
-                warn!(error = %e, "forwardAuth subrequest failed; failing closed");
+                if let Some(suppressed) = self.warn_throttle.should_log() {
+                    warn!(error = %e, suppressed, "forwardAuth subrequest failed; failing closed");
+                }
                 return ForwardAuthOutcome::Respond(crate::proxy::l7::error_json(
                     StatusCode::BAD_GATEWAY,
                     "forwardAuth upstream error",
                 ));
             }
             Err(_) => {
-                warn!("forwardAuth subrequest timed out; failing closed");
+                if let Some(suppressed) = self.warn_throttle.should_log() {
+                    warn!(
+                        suppressed,
+                        "forwardAuth subrequest timed out; failing closed"
+                    );
+                }
                 return ForwardAuthOutcome::Respond(crate::proxy::l7::error_json(
                     StatusCode::GATEWAY_TIMEOUT,
                     "forwardAuth timeout exceeded",

@@ -922,8 +922,13 @@ struct StandaloneL4Guard {
 
 impl StandaloneL4Guard {
     fn start(bind_ip: std::net::IpAddr, state_holder: Arc<ArcSwap<GatewayState>>) -> Self {
+        let runtime = crate::proxy::l4::tcp::L4RuntimeContext::with_metrics(Arc::clone(
+            &state_holder.load().metrics,
+        ));
         Self::start_with_manager(
-            Arc::new(crate::proxy::l4::L4Manager::new(bind_ip)),
+            Arc::new(crate::proxy::l4::L4Manager::new_with_context(
+                bind_ip, runtime,
+            )),
             state_holder,
         )
     }
@@ -934,10 +939,15 @@ impl StandaloneL4Guard {
         senders: Vec<tokio::sync::mpsc::UnboundedSender<crate::proxy::l4::L4WorkerCmd>>,
         state_holder: Arc<ArcSwap<GatewayState>>,
     ) -> Self {
+        let runtime = crate::proxy::l4::tcp::L4RuntimeContext::with_metrics(Arc::clone(
+            &state_holder.load().metrics,
+        ));
         Self::start_with_manager(
-            Arc::new(crate::proxy::l4::L4Manager::with_external_workers(
-                bind_ip, senders,
-            )),
+            Arc::new(
+                crate::proxy::l4::L4Manager::with_external_workers_and_context(
+                    bind_ip, senders, runtime,
+                ),
+            ),
             state_holder,
         )
     }
@@ -2009,6 +2019,10 @@ async fn serve_stream_with_optional_tls<S>(
             let (sni, peeked) = match peek_res {
                 Ok(pair) => pair,
                 Err(err) => {
+                    let st = holder.load();
+                    if st.config.server.metrics_enabled {
+                        st.metrics.record_tls_handshake(false);
+                    }
                     debug!(peer = %peer_addr, error = %err, "HTTPS listener SNI peek failed");
                     return;
                 }
@@ -2021,7 +2035,15 @@ async fn serve_stream_with_optional_tls<S>(
                     .iter()
                     .find(|r| r.rule.matches(Some(sni_host), peer_addr.ip()))
                 {
-                    let access_log = holder.load().pangolin_access_log.clone();
+                    let (access_log, passthrough_metrics) = {
+                        let st = holder.load();
+                        let m = st
+                            .config
+                            .server
+                            .metrics_enabled
+                            .then(|| Arc::clone(&st.metrics));
+                        (st.pangolin_access_log.clone(), m)
+                    };
                     crate::proxy::l4::tcp::serve_matched_passthrough_stream(
                         stream,
                         peeked,
@@ -2030,6 +2052,7 @@ async fn serve_stream_with_optional_tls<S>(
                         route,
                         Some(sni_host),
                         access_log.as_deref(),
+                        passthrough_metrics,
                         conn_shutdown,
                     )
                     .await;
@@ -2160,15 +2183,27 @@ async fn serve_stream_with_tls_inner<S>(
                     _ = conn_shutdown.changed() => return,
                     res = tokio::time::timeout(tls_handshake_timeout, accept_fut) => match res {
                         Ok(Ok(Some((s, policy_hash)))) => {
+                            let st = holder.load();
+                            if st.config.server.metrics_enabled {
+                                st.metrics.record_tls_handshake(true);
+                            }
                             handshake_mtls_policy = policy_hash;
                             s
                         }
                         Ok(Ok(None)) => return,
                         Ok(Err(err)) => {
+                            let st = holder.load();
+                            if st.config.server.metrics_enabled {
+                                st.metrics.record_tls_handshake(false);
+                            }
                             debug!(peer = %peer_addr, error = %err, "per-host/ACME TLS handshake failed");
                             return;
                         }
                         Err(_) => {
+                            let st = holder.load();
+                            if st.config.server.metrics_enabled {
+                                st.metrics.record_tls_handshake(false);
+                            }
                             debug!(peer = %peer_addr, "per-host/ACME TLS handshake timed out");
                             return;
                         }
@@ -2178,12 +2213,26 @@ async fn serve_stream_with_tls_inner<S>(
                 tokio::select! {
                     _ = conn_shutdown.changed() => return,
                     res = tokio::time::timeout(tls_handshake_timeout, tls.accept(stream)) => match res {
-                        Ok(Ok(s)) => s,
+                        Ok(Ok(s)) => {
+                            let st = holder.load();
+                            if st.config.server.metrics_enabled {
+                                st.metrics.record_tls_handshake(true);
+                            }
+                            s
+                        }
                         Ok(Err(err)) => {
+                            let st = holder.load();
+                            if st.config.server.metrics_enabled {
+                                st.metrics.record_tls_handshake(false);
+                            }
                             debug!(peer = %peer_addr, error = %err, "TLS handshake failed");
                             return;
                         }
                         Err(_) => {
+                            let st = holder.load();
+                            if st.config.server.metrics_enabled {
+                                st.metrics.record_tls_handshake(false);
+                            }
                             debug!(peer = %peer_addr, "TLS handshake timed out");
                             return;
                         }
@@ -2194,12 +2243,26 @@ async fn serve_stream_with_tls_inner<S>(
             tokio::select! {
                 _ = conn_shutdown.changed() => return,
                 res = tokio::time::timeout(tls_handshake_timeout, tls.accept(stream)) => match res {
-                    Ok(Ok(s)) => s,
+                    Ok(Ok(s)) => {
+                        let st = holder.load();
+                        if st.config.server.metrics_enabled {
+                            st.metrics.record_tls_handshake(true);
+                        }
+                        s
+                    }
                     Ok(Err(err)) => {
+                        let st = holder.load();
+                        if st.config.server.metrics_enabled {
+                            st.metrics.record_tls_handshake(false);
+                        }
                         debug!(peer = %peer_addr, error = %err, "TLS handshake failed");
                         return;
                     }
                     Err(_) => {
+                        let st = holder.load();
+                        if st.config.server.metrics_enabled {
+                            st.metrics.record_tls_handshake(false);
+                        }
                         debug!(peer = %peer_addr, "TLS handshake timed out");
                         return;
                     }

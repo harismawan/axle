@@ -838,6 +838,7 @@ struct CompiledIntrospection {
     propagate_claims: Vec<(String, HeaderName)>,
     cache: Arc<IntrospectionCache>,
     cluster: Option<Arc<ClusterIntrospectionCache>>,
+    warn_throttle: crate::util::LogThrottle,
 }
 
 impl CompiledIntrospection {
@@ -898,6 +899,7 @@ impl CompiledIntrospection {
             propagate_claims,
             cache,
             cluster,
+            warn_throttle: crate::util::LogThrottle::new(30),
         })
     }
 
@@ -1105,10 +1107,13 @@ impl CompiledIntrospection {
 
     async fn call_idp(&self, token: &str, client: &UpstreamClient) -> IntrospectionOutcome {
         let Some(permit) = self.cache.circuit_breaker.acquire() else {
-            warn!(
-                url = %self.url_str,
-                "token introspection circuit breaker is open; failing closed with 503"
-            );
+            if let Some(suppressed) = self.warn_throttle.should_log() {
+                warn!(
+                    url = %self.url_str,
+                    suppressed,
+                    "token introspection circuit breaker is open; failing closed with 503"
+                );
+            }
             return IntrospectionOutcome::Unavailable("token introspection service unavailable");
         };
 
@@ -1145,31 +1150,40 @@ impl CompiledIntrospection {
             Ok(Ok(r)) => r,
             Ok(Err(_)) => {
                 permit.record_failure();
-                warn!(
-                    url = %self.url_str,
-                    "token introspection request failed; failing closed with 503"
-                );
+                if let Some(suppressed) = self.warn_throttle.should_log() {
+                    warn!(
+                        url = %self.url_str,
+                        suppressed,
+                        "token introspection request failed; failing closed with 503"
+                    );
+                }
                 return IntrospectionOutcome::Unavailable(
                     "token introspection service unavailable",
                 );
             }
             Err(_) => {
                 permit.record_failure();
-                warn!(
-                    url = %self.url_str,
-                    "token introspection request timed out; failing closed with 503"
-                );
+                if let Some(suppressed) = self.warn_throttle.should_log() {
+                    warn!(
+                        url = %self.url_str,
+                        suppressed,
+                        "token introspection request timed out; failing closed with 503"
+                    );
+                }
                 return IntrospectionOutcome::Unavailable("token introspection service timed out");
             }
         };
 
         if resp.status() != StatusCode::OK {
             permit.record_failure();
-            warn!(
-                url = %self.url_str,
-                status = resp.status().as_u16(),
-                "token introspection returned non-200 status; failing closed with 503"
-            );
+            if let Some(suppressed) = self.warn_throttle.should_log() {
+                warn!(
+                    url = %self.url_str,
+                    status = resp.status().as_u16(),
+                    suppressed,
+                    "token introspection returned non-200 status; failing closed with 503"
+                );
+            }
             return IntrospectionOutcome::Unavailable("token introspection service unavailable");
         }
 
@@ -1182,20 +1196,26 @@ impl CompiledIntrospection {
             Ok(Ok(b)) => b,
             Ok(Err(BodyReadError::TooLarge)) => {
                 permit.record_failure();
-                warn!(
-                    url = %self.url_str,
-                    "token introspection response exceeded 1 MiB limit; failing closed with 503"
-                );
+                if let Some(suppressed) = self.warn_throttle.should_log() {
+                    warn!(
+                        url = %self.url_str,
+                        suppressed,
+                        "token introspection response exceeded 1 MiB limit; failing closed with 503"
+                    );
+                }
                 return IntrospectionOutcome::Unavailable(
                     "token introspection service unavailable",
                 );
             }
             Ok(Err(BodyReadError::Io(_))) | Err(_) => {
                 permit.record_failure();
-                warn!(
-                    url = %self.url_str,
-                    "token introspection response read failed; failing closed with 503"
-                );
+                if let Some(suppressed) = self.warn_throttle.should_log() {
+                    warn!(
+                        url = %self.url_str,
+                        suppressed,
+                        "token introspection response read failed; failing closed with 503"
+                    );
+                }
                 return IntrospectionOutcome::Unavailable(
                     "token introspection service unavailable",
                 );
@@ -1206,10 +1226,13 @@ impl CompiledIntrospection {
             Ok(m) => m,
             Err(_) => {
                 permit.record_failure();
-                warn!(
-                    url = %self.url_str,
-                    "token introspection returned invalid JSON; failing closed with 503"
-                );
+                if let Some(suppressed) = self.warn_throttle.should_log() {
+                    warn!(
+                        url = %self.url_str,
+                        suppressed,
+                        "token introspection returned invalid JSON; failing closed with 503"
+                    );
+                }
                 return IntrospectionOutcome::Unavailable(
                     "token introspection service unavailable",
                 );
@@ -1218,10 +1241,13 @@ impl CompiledIntrospection {
 
         let Some(active) = parsed.get("active").and_then(Value::as_bool) else {
             permit.record_failure();
-            warn!(
-                url = %self.url_str,
-                "token introspection response missing boolean 'active' field; failing closed with 503"
-            );
+            if let Some(suppressed) = self.warn_throttle.should_log() {
+                warn!(
+                    url = %self.url_str,
+                    suppressed,
+                    "token introspection response missing boolean 'active' field; failing closed with 503"
+                );
+            }
             return IntrospectionOutcome::Unavailable("token introspection service unavailable");
         };
 

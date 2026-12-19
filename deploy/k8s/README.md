@@ -46,6 +46,7 @@ Key flags (run `axle kube --help` for the complete list):
 - `--default-timeout` / `--connect-timeout` / `--max-body-bytes` / `--idle-timeout` / `--write-timeout`: Configure controller-wide default upstream timeout (default `3s`), upstream TCP connect timeout (defaults to `--default-timeout`), max request body size (default `4Mi`, overridable per Ingress via `axle.io/max-body-bytes`), keep-alive/WebSocket idle timeout (default `60s`), and response write timeout (default `60s`).
 - `--allow-loopback-endpoints`: Opt-in override allowing `EndpointSlice` targets pointing at loopback IPs (blocked by default for SSRF protection).
 - `--publish-address` / `--no-leader-election` / `--lease-namespace` / `--lease-name`: Control status address publishing and `Lease` leader election.
+- `--tracing-enabled` / `--tracing-endpoint <URL>` / `--tracing-protocol <grpc|http>` / `--tracing-service-name <NAME>` / `--tracing-sample-ratio <0.0..=1.0>` / `--tracing-trust-incoming`: Enable OpenTelemetry OTLP span export and W3C `traceparent`/`tracestate` propagation on `axle kube`.
 
 ### Deploy Controller Manifests (`deploy/k8s/controller/`)
 

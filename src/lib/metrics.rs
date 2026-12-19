@@ -413,8 +413,23 @@ pub struct Metrics {
     cluster_fallbacks: FastShardedMap<&'static str, AtomicU64>,
     cache_hits_l2: CachePadded<AtomicU64>,
     cluster_events_dropped: CachePadded<AtomicU64>,
+    // L4 TCP/UDP, TLS/mTLS, and controller reconciliation observability counters/gauges
+    // Isolated in cache-padded blocks so L4/TLS writes never false-share with read-mostly OnceLocks.
+    l4_tcp_connections_total: CachePadded<AtomicU64>,
+    l4_tcp_active_connections: CachePadded<AtomicUsize>,
+    l4_udp_active_sessions: CachePadded<AtomicUsize>,
+    l4_udp_sessions_seen: AtomicBool,
+    l4_tcp_errors_total: AtomicU64,
+    l4_udp_errors_total: AtomicU64,
+    tls_handshakes_ok: CachePadded<AtomicU64>,
+    tls_handshakes_err: AtomicU64,
+    tls_policy_rejections: AtomicU64,
+    controller_reconciles_ok: CachePadded<AtomicU64>,
+    controller_reconciles_err: AtomicU64,
+    controller_last_sync_unix: AtomicU64,
+    controller_kind: CachePadded<std::sync::OnceLock<&'static str>>,
     #[cfg(feature = "pangolin")]
-    traefik: std::sync::OnceLock<Arc<TraefikMetrics>>,
+    traefik: CachePadded<std::sync::OnceLock<Arc<TraefikMetrics>>>,
 }
 
 impl Metrics {
@@ -451,8 +466,101 @@ impl Metrics {
             cluster_fallbacks: FastShardedMap::new(),
             cache_hits_l2: CachePadded(AtomicU64::new(0)),
             cluster_events_dropped: CachePadded(AtomicU64::new(0)),
+            l4_tcp_connections_total: CachePadded(AtomicU64::new(0)),
+            l4_tcp_active_connections: CachePadded(AtomicUsize::new(0)),
+            l4_udp_active_sessions: CachePadded(AtomicUsize::new(0)),
+            l4_udp_sessions_seen: AtomicBool::new(false),
+            l4_tcp_errors_total: AtomicU64::new(0),
+            l4_udp_errors_total: AtomicU64::new(0),
+            tls_handshakes_ok: CachePadded(AtomicU64::new(0)),
+            tls_handshakes_err: AtomicU64::new(0),
+            tls_policy_rejections: AtomicU64::new(0),
+            controller_reconciles_ok: CachePadded(AtomicU64::new(0)),
+            controller_reconciles_err: AtomicU64::new(0),
+            controller_last_sync_unix: AtomicU64::new(0),
+            controller_kind: CachePadded(std::sync::OnceLock::new()),
             #[cfg(feature = "pangolin")]
-            traefik: std::sync::OnceLock::new(),
+            traefik: CachePadded(std::sync::OnceLock::new()),
+        }
+    }
+
+    #[inline]
+    pub fn record_l4_tcp_connect(&self) {
+        self.l4_tcp_connections_total
+            .0
+            .fetch_add(1, Ordering::Relaxed);
+        self.l4_tcp_active_connections
+            .0
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_l4_tcp_disconnect(&self) {
+        self.l4_tcp_active_connections
+            .0
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_l4_tcp_error(&self) {
+        self.l4_tcp_errors_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn inc_l4_udp_session(&self) {
+        if !self.l4_udp_sessions_seen.load(Ordering::Relaxed) {
+            self.l4_udp_sessions_seen.store(true, Ordering::Relaxed);
+        }
+        self.l4_udp_active_sessions
+            .0
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn dec_l4_udp_session(&self) {
+        self.l4_udp_active_sessions
+            .0
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_l4_udp_error(&self) {
+        self.l4_udp_errors_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_tls_handshake(&self, ok: bool) {
+        if ok {
+            self.tls_handshakes_ok.0.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.tls_handshakes_err.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn record_tls_policy_rejection(&self) {
+        self.tls_policy_rejections.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn set_controller_kind(&self, kind: &'static str) {
+        let _ = self.controller_kind.0.set(kind);
+    }
+
+    pub fn record_controller_reconcile(&self, kind: &'static str, ok: bool) {
+        let _ = self.controller_kind.0.set(kind);
+        if ok {
+            self.controller_reconciles_ok
+                .0
+                .fetch_add(1, Ordering::Relaxed);
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            self.controller_last_sync_unix
+                .store(now_secs, Ordering::Relaxed);
+        } else {
+            self.controller_reconciles_err
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -727,13 +835,13 @@ impl Metrics {
             Arc::clone(&self.bounds_secs),
             Arc::clone(&self.bounds_us),
         ));
-        let _ = self.traefik.set(tm);
+        let _ = self.traefik.0.set(tm);
     }
 
     #[cfg(feature = "pangolin")]
     #[inline]
     pub fn has_traefik_metrics(&self) -> bool {
-        self.traefik.get().is_some()
+        self.traefik.0.get().is_some()
     }
 
     #[cfg(feature = "pangolin")]
@@ -747,7 +855,7 @@ impl Metrics {
         router: Option<&Arc<str>>,
         service: Option<&Arc<str>>,
     ) {
-        if let Some(tm) = self.traefik.get() {
+        if let Some(tm) = self.traefik.0.get() {
             tm.record_request(is_tls, status, method, elapsed_us, router, service);
         }
     }
@@ -755,7 +863,7 @@ impl Metrics {
     #[cfg(feature = "pangolin")]
     #[inline]
     pub fn inc_traefik_open_connection(&self, is_tls: bool, protocol: &'static str) {
-        if let Some(tm) = self.traefik.get() {
+        if let Some(tm) = self.traefik.0.get() {
             tm.inc_open_connection(is_tls, protocol);
         }
     }
@@ -763,14 +871,14 @@ impl Metrics {
     #[cfg(feature = "pangolin")]
     #[inline]
     pub fn dec_traefik_open_connection(&self, is_tls: bool, protocol: &'static str) {
-        if let Some(tm) = self.traefik.get() {
+        if let Some(tm) = self.traefik.0.get() {
             tm.dec_open_connection(is_tls, protocol);
         }
     }
 
     #[cfg(feature = "pangolin")]
     pub fn record_traefik_config_reload(&self) {
-        if let Some(tm) = self.traefik.get() {
+        if let Some(tm) = self.traefik.0.get() {
             tm.record_config_reload();
         }
     }
@@ -781,7 +889,7 @@ impl Metrics {
         active_routers: &HashSet<String>,
         active_services: &HashSet<String>,
     ) {
-        if let Some(tm) = self.traefik.get() {
+        if let Some(tm) = self.traefik.0.get() {
             tm.prune_unused(active_routers, active_services);
         }
     }
@@ -792,7 +900,7 @@ impl Metrics {
         out: &mut String,
         certs: &[(String, Vec<String>, u64)],
     ) {
-        if let Some(tm) = self.traefik.get() {
+        if let Some(tm) = self.traefik.0.get() {
             tm.append_prometheus(out, certs);
         }
     }
@@ -925,6 +1033,84 @@ impl Metrics {
         out.push_str("# HELP axle_backend_errors_total Total upstream backend errors.\n");
         out.push_str("# TYPE axle_backend_errors_total counter\n");
         let _ = writeln!(out, "axle_backend_errors_total {berr}");
+
+        let l4_tcp_total = self.l4_tcp_connections_total.0.load(Ordering::Relaxed);
+        let l4_tcp_active = self.l4_tcp_active_connections.0.load(Ordering::Relaxed);
+        let l4_udp_active = self.l4_udp_active_sessions.0.load(Ordering::Relaxed);
+        let l4_udp_seen = self.l4_udp_sessions_seen.load(Ordering::Relaxed);
+        let l4_tcp_err = self.l4_tcp_errors_total.load(Ordering::Relaxed);
+        let l4_udp_err = self.l4_udp_errors_total.load(Ordering::Relaxed);
+        if l4_tcp_total > 0
+            || l4_tcp_active > 0
+            || l4_udp_active > 0
+            || l4_udp_seen
+            || l4_tcp_err > 0
+            || l4_udp_err > 0
+        {
+            out.push_str("# HELP axle_l4_connections_total Total L4 proxy connections accepted.\n");
+            out.push_str("# TYPE axle_l4_connections_total counter\n");
+            let _ = writeln!(
+                out,
+                "axle_l4_connections_total{{protocol=\"tcp\"}} {l4_tcp_total}"
+            );
+            out.push_str(
+                "# HELP axle_l4_active_connections Current active L4 proxy connections.\n",
+            );
+            out.push_str("# TYPE axle_l4_active_connections gauge\n");
+            let _ = writeln!(
+                out,
+                "axle_l4_active_connections{{protocol=\"tcp\"}} {l4_tcp_active}"
+            );
+            out.push_str(
+                "# HELP axle_l4_udp_sessions_active Current active L4 UDP proxy sessions.\n",
+            );
+            out.push_str("# TYPE axle_l4_udp_sessions_active gauge\n");
+            let _ = writeln!(out, "axle_l4_udp_sessions_active {l4_udp_active}");
+            out.push_str("# HELP axle_l4_errors_total Total L4 proxy connection, forwarding, or cap errors.\n");
+            out.push_str("# TYPE axle_l4_errors_total counter\n");
+            let _ = writeln!(out, "axle_l4_errors_total{{protocol=\"tcp\"}} {l4_tcp_err}");
+            let _ = writeln!(out, "axle_l4_errors_total{{protocol=\"udp\"}} {l4_udp_err}");
+        }
+
+        let tls_ok = self.tls_handshakes_ok.0.load(Ordering::Relaxed);
+        let tls_err = self.tls_handshakes_err.load(Ordering::Relaxed);
+        let tls_rej = self.tls_policy_rejections.load(Ordering::Relaxed);
+        if tls_ok > 0 || tls_err > 0 || tls_rej > 0 {
+            out.push_str(
+                "# HELP axle_tls_handshakes_total Completed and failed TLS/QUIC handshakes.\n",
+            );
+            out.push_str("# TYPE axle_tls_handshakes_total counter\n");
+            let _ = writeln!(out, "axle_tls_handshakes_total{{result=\"ok\"}} {tls_ok}");
+            let _ = writeln!(
+                out,
+                "axle_tls_handshakes_total{{result=\"error\"}} {tls_err}"
+            );
+            out.push_str("# HELP axle_tls_policy_rejections_total Requests rejected with 421 due to stale mTLS policy or SNI/Host mismatch.\n");
+            out.push_str("# TYPE axle_tls_policy_rejections_total counter\n");
+            let _ = writeln!(out, "axle_tls_policy_rejections_total {tls_rej}");
+        }
+
+        if let Some(ctrl_kind) = self.controller_kind.0.get().copied() {
+            let rec_ok = self.controller_reconciles_ok.0.load(Ordering::Relaxed);
+            let rec_err = self.controller_reconciles_err.load(Ordering::Relaxed);
+            let last_sync = self.controller_last_sync_unix.load(Ordering::Relaxed);
+            out.push_str("# HELP axle_controller_reconciles_total Control-plane reconciliation cycles by outcome.\n");
+            out.push_str("# TYPE axle_controller_reconciles_total counter\n");
+            let _ = writeln!(
+                out,
+                "axle_controller_reconciles_total{{controller=\"{ctrl_kind}\",result=\"ok\"}} {rec_ok}"
+            );
+            let _ = writeln!(
+                out,
+                "axle_controller_reconciles_total{{controller=\"{ctrl_kind}\",result=\"error\"}} {rec_err}"
+            );
+            out.push_str("# HELP axle_controller_last_sync_timestamp_seconds Unix timestamp of the last successful control-plane sync.\n");
+            out.push_str("# TYPE axle_controller_last_sync_timestamp_seconds gauge\n");
+            let _ = writeln!(
+                out,
+                "axle_controller_last_sync_timestamp_seconds{{controller=\"{ctrl_kind}\"}} {last_sync}"
+            );
+        }
 
         out.push_str(
             "# HELP axle_request_duration_seconds End-to-end request latency histogram.\n",
@@ -1130,6 +1316,8 @@ pub struct TraefikMetrics {
     open_connections: FastShardedMap<(bool, &'static str), AtomicI64>,
     config_reloads_total: AtomicU64,
     config_last_reload_success: AtomicU64,
+    overflow_dropped: AtomicU64,
+    overflow_warn: crate::util::LogThrottle,
 }
 
 #[cfg(feature = "pangolin")]
@@ -1154,6 +1342,22 @@ impl TraefikMetrics {
             open_connections,
             config_reloads_total: AtomicU64::new(0),
             config_last_reload_success: AtomicU64::new(0),
+            overflow_dropped: AtomicU64::new(0),
+            overflow_warn: crate::util::LogThrottle::new(60),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_series_overflow(&self, table: &'static str, cap: usize) {
+        self.overflow_dropped.fetch_add(1, Ordering::Relaxed);
+        if let Some(suppressed) = self.overflow_warn.should_log() {
+            tracing::warn!(
+                table,
+                cap,
+                suppressed,
+                "Traefik metrics cardinality cap reached; dropping new label series"
+            );
         }
     }
 
@@ -1195,6 +1399,8 @@ impl TraefikMetrics {
                     c.fetch_add(1, Ordering::Relaxed);
                 },
             );
+        } else {
+            self.record_series_overflow("entrypoint_requests", MAX_TRAEFIK_ENTRYPOINT_SERIES);
         }
 
         if let Some(r_lbl) = router.filter(|r| !r.is_empty()) {
@@ -1215,6 +1421,8 @@ impl TraefikMetrics {
                     || Arc::new(TraefikRouterStats::new(bounds_us)),
                     |stats| stats.record(elapsed_us),
                 );
+            } else {
+                self.record_series_overflow("router_stats", MAX_TRAEFIK_ROUTER_SERIES);
             }
 
             if !s_lbl.is_empty() {
@@ -1234,6 +1442,8 @@ impl TraefikMetrics {
                             c.fetch_add(1, Ordering::Relaxed);
                         },
                     );
+                } else {
+                    self.record_series_overflow("service_requests", MAX_TRAEFIK_SERVICE_SERIES);
                 }
             }
         }
@@ -1252,6 +1462,8 @@ impl TraefikMetrics {
                     g.fetch_add(1, Ordering::Relaxed);
                 },
             );
+        } else {
+            self.record_series_overflow("open_connections", MAX_TRAEFIK_OPEN_CONN_SERIES);
         }
     }
 
@@ -1450,6 +1662,12 @@ impl TraefikMetrics {
                 );
             }
         }
+
+        // 9. axle_traefik_metrics_overflow_total
+        let overflow = self.overflow_dropped.load(Ordering::Relaxed);
+        out.push_str("# HELP axle_traefik_metrics_overflow_total Traefik metric updates dropped due to series cardinality caps.\n");
+        out.push_str("# TYPE axle_traefik_metrics_overflow_total counter\n");
+        let _ = writeln!(out, "axle_traefik_metrics_overflow_total {overflow}");
     }
 }
 
@@ -1587,6 +1805,74 @@ mod tests {
         assert!(
             !after_repoint.contains("router=\"r1@http\",service=\"s1@http\""),
             "stale (router, old_service) series must be pruned: {after_repoint}"
+        );
+        assert!(after_repoint.contains("axle_traefik_metrics_overflow_total 0\n"));
+    }
+
+    #[test]
+    fn renders_l4_tls_and_controller_observability_metrics() {
+        let m = Metrics::new();
+        // Clean by default when no L4/TLS/controller activity occurred
+        let empty = m.render_prometheus();
+        assert!(!empty.contains("axle_l4_connections_total"));
+        assert!(!empty.contains("axle_tls_handshakes_total"));
+        assert!(!empty.contains("axle_controller_reconciles_total"));
+
+        m.record_l4_tcp_connect();
+        m.record_l4_tcp_connect();
+        m.record_l4_tcp_disconnect();
+        m.record_l4_tcp_error();
+        m.inc_l4_udp_session();
+        m.record_l4_udp_error();
+        m.record_tls_handshake(true);
+        m.record_tls_handshake(false);
+        m.record_tls_policy_rejection();
+        m.record_controller_reconcile("k8s", true);
+        m.record_controller_reconcile("k8s", false);
+
+        let prom = m.render_prometheus();
+        assert!(prom.contains("axle_l4_connections_total{protocol=\"tcp\"} 2\n"));
+        assert!(prom.contains("axle_l4_active_connections{protocol=\"tcp\"} 1\n"));
+        assert!(prom.contains("axle_l4_udp_sessions_active 1\n"));
+        assert!(prom.contains("axle_l4_errors_total{protocol=\"tcp\"} 1\n"));
+        assert!(prom.contains("axle_l4_errors_total{protocol=\"udp\"} 1\n"));
+        assert!(prom.contains("axle_tls_handshakes_total{result=\"ok\"} 1\n"));
+        assert!(prom.contains("axle_tls_handshakes_total{result=\"error\"} 1\n"));
+        assert!(prom.contains("axle_tls_policy_rejections_total 1\n"));
+        assert!(
+            prom.contains("axle_controller_reconciles_total{controller=\"k8s\",result=\"ok\"} 1\n")
+        );
+        assert!(prom
+            .contains("axle_controller_reconciles_total{controller=\"k8s\",result=\"error\"} 1\n"));
+        assert!(prom.contains("axle_controller_last_sync_timestamp_seconds{controller=\"k8s\"} "));
+
+        // UDP-only deployment: gauge must continue reporting `0` after the last session closes.
+        let m_udp = Metrics::new();
+        m_udp.inc_l4_udp_session();
+        m_udp.dec_l4_udp_session();
+        let udp_prom = m_udp.render_prometheus();
+        assert!(udp_prom.contains("axle_l4_udp_sessions_active 0\n"));
+    }
+
+    #[cfg(feature = "pangolin")]
+    #[test]
+    fn traefik_metrics_counts_series_cardinality_overflow() {
+        let tm = TraefikMetrics::new(
+            "web".into(),
+            "websecure".into(),
+            Arc::from(vec![0.1]),
+            Arc::from(vec![100_000]),
+        );
+        // Saturate open_connections cap (64) via distinct protocol labels
+        for i in 0..=MAX_TRAEFIK_OPEN_CONN_SERIES {
+            let proto: &'static str = Box::leak(format!("p{i}").into_boxed_str());
+            tm.inc_open_connection(false, proto);
+        }
+        let mut out = String::new();
+        tm.append_prometheus(&mut out, &[]);
+        assert!(
+            out.contains("axle_traefik_metrics_overflow_total 3\n"),
+            "expected 3 overflow drops (2 pre-inserted + 65 attempts > 64 cap), got:\n{out}"
         );
     }
 }

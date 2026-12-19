@@ -128,6 +128,8 @@ pub struct AcmeManager {
     tls_options: RwLock<TlsServerOptions>,
     notify: Notify,
     on_tls_updated: RwLock<Option<PerHostTlsCallback>>,
+    orders_ok: AtomicU64,
+    orders_err: AtomicU64,
 }
 
 impl AcmeManager {
@@ -215,6 +217,8 @@ impl AcmeManager {
             tls_options: RwLock::new(TlsServerOptions::default()),
             notify: Notify::new(),
             on_tls_updated: RwLock::new(None),
+            orders_ok: AtomicU64::new(0),
+            orders_err: AtomicU64::new(0),
         });
         if mgr.cfg.tls_enabled {
             mgr.rebuild_tls_acceptor();
@@ -428,6 +432,14 @@ impl AcmeManager {
 
     pub fn tls_generation(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.tls_gen)
+    }
+
+    /// Snapshot cumulative ACME certificate order outcomes `(ok, error)`.
+    pub fn order_stats(&self) -> (u64, u64) {
+        (
+            self.orders_ok.load(Ordering::Relaxed),
+            self.orders_err.load(Ordering::Relaxed),
+        )
     }
 
     /// Snapshot `(common_name, sans, not_after_unix)` for every currently active (non-expired)
@@ -1022,9 +1034,11 @@ impl AcmeManager {
                                             !superseded
                                         });
                                         backoff.remove(&order);
+                                        self.orders_ok.fetch_add(1, Ordering::Relaxed);
                                         issued_any = true;
                                     }
                                     Err(e) => {
+                                        self.orders_err.fetch_add(1, Ordering::Relaxed);
                                         let next_delay = backoff
                                             .get(&order)
                                             .map(|(_, d)| (*d * 2).min(FAILURE_BACKOFF_MAX))
@@ -1043,6 +1057,7 @@ impl AcmeManager {
                                 }
                             }
                             Err(e) => {
+                                self.orders_err.fetch_add(1, Ordering::Relaxed);
                                 if e.message.contains("accountDoesNotExist") {
                                     warn!(
                                         error = %e,

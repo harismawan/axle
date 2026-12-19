@@ -1249,6 +1249,7 @@ pub struct CompiledCrowdSec {
 
     trusted_proxies: TrustedProxies,
     client_trusted_ips: TrustedProxies,
+    warn_throttle: crate::util::LogThrottle,
 }
 
 impl Drop for CompiledCrowdSec {
@@ -1689,6 +1690,7 @@ impl CompiledCrowdSec {
             appsec_unreadable_body_block: cfg.crowdsec_appsec_unreadable_body_block,
             trusted_proxies,
             client_trusted_ips,
+            warn_throttle: crate::util::LogThrottle::new(30),
         }))
     }
 
@@ -2276,30 +2278,39 @@ impl CompiledCrowdSec {
         *self.lapi_backoff_until.lock() = Some(Instant::now() + Duration::from_secs(backoff_secs));
 
         if self.update_max_failure < 0 {
-            warn!(
-                reason,
-                consecutive_failures = fails,
-                backoff_secs,
-                "CrowdSec LAPI failure (fail-open)"
-            );
+            if let Some(suppressed) = self.warn_throttle.should_log() {
+                warn!(
+                    reason,
+                    consecutive_failures = fails,
+                    backoff_secs,
+                    suppressed,
+                    "CrowdSec LAPI failure (fail-open)"
+                );
+            }
             DecisionAction::Allow
         } else if (fails as i64) > self.update_max_failure {
-            warn!(
-                reason,
-                consecutive_failures = fails,
-                update_max_failure = self.update_max_failure,
-                backoff_secs,
-                "CrowdSec LAPI failure exceeded threshold (failing closed)"
-            );
+            if let Some(suppressed) = self.warn_throttle.should_log() {
+                warn!(
+                    reason,
+                    consecutive_failures = fails,
+                    update_max_failure = self.update_max_failure,
+                    backoff_secs,
+                    suppressed,
+                    "CrowdSec LAPI failure exceeded threshold (failing closed)"
+                );
+            }
             DecisionAction::Ban
         } else {
-            warn!(
-                reason,
-                consecutive_failures = fails,
-                update_max_failure = self.update_max_failure,
-                backoff_secs,
-                "CrowdSec LAPI failure within tolerance (allowing)"
-            );
+            if let Some(suppressed) = self.warn_throttle.should_log() {
+                warn!(
+                    reason,
+                    consecutive_failures = fails,
+                    update_max_failure = self.update_max_failure,
+                    backoff_secs,
+                    suppressed,
+                    "CrowdSec LAPI failure within tolerance (allowing)"
+                );
+            }
             DecisionAction::Allow
         }
     }
@@ -2457,11 +2468,14 @@ impl CompiledCrowdSec {
             }
 
             let Some(appsec_budget) = self.remaining_lapi_budget(body_read_deadline) else {
-                warn!(
-                    ip = %client_ip,
-                    unreachable_block = self.appsec_unreachable_block,
-                    "CrowdSec AppSec skipped: request deadline exceeded"
-                );
+                if let Some(suppressed) = self.warn_throttle.should_log() {
+                    warn!(
+                        ip = %client_ip,
+                        unreachable_block = self.appsec_unreachable_block,
+                        suppressed,
+                        "CrowdSec AppSec skipped: request deadline exceeded"
+                    );
+                }
                 return if self.appsec_unreachable_block {
                     CrowdSecOutcome::Block(self.ban_response())
                 } else {
@@ -2490,12 +2504,15 @@ impl CompiledCrowdSec {
                     debug!(ip = %client_ip, host = req_host, uri = orig_uri, "CrowdSec AppSec blocked request");
                     CrowdSecOutcome::Block(self.ban_response())
                 } else {
-                    warn!(
-                        ip = %client_ip,
-                        status = status.as_u16(),
-                        failure_block = self.appsec_failure_block,
-                        "CrowdSec AppSec returned unexpected status"
-                    );
+                    if let Some(suppressed) = self.warn_throttle.should_log() {
+                        warn!(
+                            ip = %client_ip,
+                            status = status.as_u16(),
+                            failure_block = self.appsec_failure_block,
+                            suppressed,
+                            "CrowdSec AppSec returned unexpected status"
+                        );
+                    }
                     if self.appsec_failure_block {
                         CrowdSecOutcome::Block(self.ban_response())
                     } else {
@@ -2504,12 +2521,15 @@ impl CompiledCrowdSec {
                 }
             }
             Ok(Err(e)) => {
-                warn!(
-                    ip = %client_ip,
-                    error = %e,
-                    unreachable_block = self.appsec_unreachable_block,
-                    "CrowdSec AppSec unreachable"
-                );
+                if let Some(suppressed) = self.warn_throttle.should_log() {
+                    warn!(
+                        ip = %client_ip,
+                        error = %e,
+                        unreachable_block = self.appsec_unreachable_block,
+                        suppressed,
+                        "CrowdSec AppSec unreachable"
+                    );
+                }
                 if self.appsec_unreachable_block {
                     CrowdSecOutcome::Block(self.ban_response())
                 } else {
@@ -2517,11 +2537,14 @@ impl CompiledCrowdSec {
                 }
             }
             Err(_) => {
-                warn!(
-                    ip = %client_ip,
-                    unreachable_block = self.appsec_unreachable_block,
-                    "CrowdSec AppSec request timed out"
-                );
+                if let Some(suppressed) = self.warn_throttle.should_log() {
+                    warn!(
+                        ip = %client_ip,
+                        unreachable_block = self.appsec_unreachable_block,
+                        suppressed,
+                        "CrowdSec AppSec request timed out"
+                    );
+                }
                 if self.appsec_unreachable_block {
                     CrowdSecOutcome::Block(self.ban_response())
                 } else {

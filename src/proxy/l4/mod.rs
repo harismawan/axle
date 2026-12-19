@@ -310,14 +310,15 @@ impl L4Manager {
     /// `axle-worker-*` threads) so L7, HTTP/3, and L4 share one worker thread per core with zero
     /// duplicate OS threads or allocator arenas.
     #[cfg(target_os = "linux")]
-    pub(crate) fn with_external_workers(
+    pub(crate) fn with_external_workers_and_context(
         bind_ip: IpAddr,
         senders: Vec<tokio::sync::mpsc::UnboundedSender<L4WorkerCmd>>,
+        runtime: L4RuntimeContext,
     ) -> Self {
         let num_workers = senders.len().max(1);
         Self {
             bind_ip,
-            runtime: L4RuntimeContext::default(),
+            runtime,
             shutting_down: AtomicBool::new(false),
             num_workers,
             external_senders: Mutex::new(Some(senders)),

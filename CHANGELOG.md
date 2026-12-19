@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Observability & tracing parity**:
+  - Added OpenTelemetry OTLP tracing CLI flags (`--tracing-enabled`, `--tracing-endpoint`, `--tracing-protocol`, `--tracing-service-name`, `--tracing-sample-ratio`, `--tracing-trust-incoming`) to both `axle kube` and `axle pangolin` (wired into `GatewayConfig.tracing` and Pangolin `/api/overview`).
+  - Added lock-free Prometheus metrics for L4 TCP/UDP (`axle_l4_connections_total`, `axle_l4_active_connections`, `axle_l4_udp_sessions_active`, `axle_l4_errors_total`), TLS/QUIC handshakes & policy rejections (`axle_tls_handshakes_total`, `axle_tls_policy_rejections_total`), ACME orders & certificate expiry (`axle_acme_orders_total`, `axle_acme_certs_loaded`, `axle_acme_cert_expiry_min_seconds`), control-plane reconciliation (`axle_controller_reconciles_total`, `axle_controller_last_sync_timestamp_seconds`), and `TraefikMetrics` cardinality saturation (`axle_traefik_metrics_overflow_total`).
+  - Added lock-free atomic `LogThrottle` warning rate-limiting (with `suppressed` counts) across `TokenIntrospector`, `forwardAuth`, `Badger`, `CrowdSec` LAPI/AppSec, and `TraefikMetrics` overflow paths to prevent log storms during upstream auth/WAF outages.
+
 ### Performance
 - **Hot-path hashing, allocation, and syscall reductions**:
   - Added a zero-dependency per-instance randomly-seeded 64-bit fast hasher (`SeededFastBuildHasher` / `FastShardedMap`): replaced outer SipHash shard selection in `ShardedMap` (eliminating double SipHash on every lookup while keeping `RandomState` inside shards by default for untrusted keys), and upgraded immutable/operator-bounded lookup tables (`RouterTable`, `MethodRouter`, `PrefixMap`, `TemplateRouter`, `TraefikProtocolIndex`, `Metrics`, `TraefikMetrics`, `IntrospectionCache`, and `StaticMemoryCache`) to word-at-a-time seeded 64-bit hashing.

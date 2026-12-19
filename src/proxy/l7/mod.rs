@@ -979,18 +979,25 @@ fn try_serve_operational(
 
 fn render_prometheus_response(state: &GatewayState) -> Response<ProxyBody> {
     let mut text = state.metrics.render_prometheus();
-    append_operational_metrics(state, &mut text);
+    #[cfg(feature = "pangolin")]
+    let acme_certs = state
+        .acme_manager
+        .as_ref()
+        .map(|mgr| mgr.active_certs_metadata());
+    append_operational_metrics(
+        state,
+        &mut text,
+        #[cfg(feature = "pangolin")]
+        acme_certs.as_deref(),
+    );
     if state.cluster.is_some() {
         state.metrics.append_cluster_prometheus(&mut text);
     }
     #[cfg(feature = "pangolin")]
     if state.metrics.has_traefik_metrics() {
-        let certs = state
-            .acme_manager
-            .as_ref()
-            .map(|mgr| mgr.active_certs_metadata())
-            .unwrap_or_default();
-        state.metrics.append_traefik_prometheus(&mut text, &certs);
+        state
+            .metrics
+            .append_traefik_prometheus(&mut text, acme_certs.as_deref().unwrap_or(&[]));
     }
     Response::builder()
         .status(StatusCode::OK)
@@ -1050,7 +1057,11 @@ fn try_serve_ping(
     )
 }
 
-fn append_operational_metrics(state: &GatewayState, out: &mut String) {
+fn append_operational_metrics(
+    state: &GatewayState,
+    out: &mut String,
+    #[cfg(feature = "pangolin")] acme_certs: Option<&[(String, Vec<String>, u64)]>,
+) {
     out.push_str(
         "# HELP axle_max_connections Configured maximum concurrent client TCP connections.\n",
     );
@@ -1171,6 +1182,35 @@ fn append_operational_metrics(state: &GatewayState, out: &mut String) {
         "axle_cache_total_max_bytes {}",
         state.config.global_cache_budget.max_bytes()
     );
+
+    #[cfg(feature = "pangolin")]
+    if let Some(mgr) = &state.acme_manager {
+        let (ok, err) = mgr.order_stats();
+        let certs = acme_certs.unwrap_or(&[]);
+        out.push_str("# HELP axle_acme_orders_total ACME certificate order outcomes.\n");
+        out.push_str("# TYPE axle_acme_orders_total counter\n");
+        let _ = writeln!(out, "axle_acme_orders_total{{result=\"ok\"}} {ok}");
+        let _ = writeln!(out, "axle_acme_orders_total{{result=\"error\"}} {err}");
+        out.push_str(
+            "# HELP axle_acme_certs_loaded Number of currently active non-expired TLS certificates.\n",
+        );
+        out.push_str("# TYPE axle_acme_certs_loaded gauge\n");
+        let _ = writeln!(out, "axle_acme_certs_loaded {}", certs.len());
+        if !certs.is_empty() {
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let min_ttl = certs
+                .iter()
+                .map(|(_, _, not_after)| not_after.saturating_sub(now_secs))
+                .min()
+                .unwrap_or(0);
+            out.push_str("# HELP axle_acme_cert_expiry_min_seconds Minimum remaining TTL in seconds across active loaded TLS certificates.\n");
+            out.push_str("# TYPE axle_acme_cert_expiry_min_seconds gauge\n");
+            let _ = writeln!(out, "axle_acme_cert_expiry_min_seconds {min_ttl}");
+        }
+    }
 }
 
 /// Request handler for the dedicated admin listener (`server.admin_listen`).
@@ -1689,6 +1729,7 @@ async fn handle_request_parts(
     // Must execute BEFORE ACME HTTP-01 over HTTPS so stale/mismatched TLS sessions never bypass mTLS.
     if is_tls && state.config.listener_mtls_policy_hash != handshake_listener_mtls_policy {
         state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+        state.metrics.record_tls_policy_rejection();
         let mut resp = error_json(
             StatusCode::MISDIRECTED_REQUEST,
             "TLS client certificate policy changed; please reconnect",
@@ -1710,6 +1751,7 @@ async fn handle_request_parts(
                     && !ph.verify_host_policy(negotiated_sni, validated_host, handshake_mtls_policy)
                 {
                     state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+                    state.metrics.record_tls_policy_rejection();
                     let mut resp = error_json(
                         StatusCode::MISDIRECTED_REQUEST,
                         "TLS SNI or mTLS policy does not match Host header",

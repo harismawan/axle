@@ -91,6 +91,7 @@ pub fn spawn_kube_reconciler(
     initial_state.config.startup_tls_enabled = tls_mode;
     // Gate `/__ready` (503) until initial core + primary resource LISTs have synced and reconciled
     initial_state.metrics.set_ready(false);
+    initial_state.metrics.set_controller_kind("k8s");
     let state_holder = Arc::new(ArcSwap::from_pointee(initial_state));
     let initial_acceptor = if tls_mode {
         let resolver = Arc::new(SniCertResolver::empty());
@@ -334,6 +335,10 @@ pub fn spawn_kube_reconciler(
             {
                 Ok(pair) => pair,
                 Err(err) => {
+                    rec_state
+                        .load()
+                        .metrics
+                        .record_controller_reconcile("k8s", false);
                     error!(error = %err, "k8s reconciler translate task panicked");
                     continue;
                 }
@@ -424,6 +429,11 @@ pub fn spawn_kube_reconciler(
                     }
                 }
             }
+
+            rec_state
+                .load()
+                .metrics
+                .record_controller_reconcile("k8s", compile_ok && tls_ok);
 
             // Mark `/__ready` healthy only once initial LISTs completed, TLS built cleanly, and config compiled.
             if !marked_ready && compile_ok && tls_ok && rec_syncs.load(Ordering::Acquire) == 0 {

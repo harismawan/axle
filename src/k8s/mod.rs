@@ -4,7 +4,7 @@ pub mod leader;
 pub mod translator;
 pub mod types;
 
-use crate::config::{HttpsRedirectConfig, ServerConfig};
+use crate::config::{HttpsRedirectConfig, ServerConfig, TracingConfig};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -38,6 +38,8 @@ pub struct KubeControllerConfig {
     pub publish_address: Option<String>,
     /// Base data-plane server settings (listen addresses, timeouts, proxy protocol, etc.).
     pub server: ServerConfig,
+    /// Optional OpenTelemetry distributed tracing configuration (`--tracing-*` flags).
+    pub tracing: TracingConfig,
     /// Explicitly enable TLS termination on `server.listen` (also implied when `server.http_listen` is set).
     pub tls_enabled: bool,
     /// Enable `coordination.k8s.io/v1` `Lease` leader election for status writes.
@@ -77,6 +79,7 @@ impl Default for KubeControllerConfig {
             kubeconfig: None,
             publish_address: None,
             server,
+            tracing: TracingConfig::default(),
             tls_enabled: false,
             leader_election: true,
             lease_namespace,

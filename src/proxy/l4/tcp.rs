@@ -28,7 +28,8 @@ const TCP_COPY_BUF_BYTES: usize = 32 * 1024;
 const MAX_INFLIGHT_IP_ENTRIES: usize = 65_536;
 
 /// Runtime hooks shared with L4 TCP/UDP listeners (live SNI cert resolver & TLS options
-/// for per-route raw TCP TLS termination, plus optional non-blocking Pangolin access log writer).
+/// for per-route raw TCP TLS termination, optional non-blocking Pangolin access log writer,
+/// and optional lock-free Prometheus metrics collector).
 #[derive(Clone, Default)]
 pub struct L4RuntimeContext {
     #[cfg(feature = "pangolin")]
@@ -39,6 +40,44 @@ pub struct L4RuntimeContext {
     pub tls_gen: Option<Arc<std::sync::atomic::AtomicU64>>,
     #[cfg(feature = "pangolin")]
     pub access_log: Option<Arc<crate::pangolin::access_log::PangolinAccessLog>>,
+    pub metrics: Option<Arc<crate::metrics::Metrics>>,
+}
+
+impl L4RuntimeContext {
+    pub fn with_metrics(metrics: Arc<crate::metrics::Metrics>) -> Self {
+        Self {
+            metrics: Some(metrics),
+            #[cfg(feature = "pangolin")]
+            tcp_cert_resolver: None,
+            #[cfg(feature = "pangolin")]
+            tls_options: None,
+            #[cfg(feature = "pangolin")]
+            tls_gen: None,
+            #[cfg(feature = "pangolin")]
+            access_log: None,
+        }
+    }
+}
+
+struct L4TcpConnMetricGuard(Option<Arc<crate::metrics::Metrics>>);
+
+impl L4TcpConnMetricGuard {
+    #[inline]
+    fn new(metrics: Option<Arc<crate::metrics::Metrics>>) -> Self {
+        if let Some(ref m) = metrics {
+            m.record_l4_tcp_connect();
+        }
+        Self(metrics)
+    }
+}
+
+impl Drop for L4TcpConnMetricGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(ref m) = self.0 {
+            m.record_l4_tcp_disconnect();
+        }
+    }
 }
 
 struct IdleTrackedTcp<T> {
@@ -595,12 +634,23 @@ where
     tokio::select! {
         _ = conn_shutdown.changed() => None,
         res = tokio::time::timeout(TCP_TLS_HANDSHAKE_TIMEOUT, tls.accept(stream)) => match res {
-            Ok(Ok(s)) => Some(s),
+            Ok(Ok(s)) => {
+                if let Some(ref m) = runtime.metrics {
+                    m.record_tls_handshake(true);
+                }
+                Some(s)
+            }
             Ok(Err(e)) => {
+                if let Some(ref m) = runtime.metrics {
+                    m.record_tls_handshake(false);
+                }
                 debug!(peer = %peer_addr, router = %route.router_name, error = %e, "L4 TCP TLS handshake failed");
                 None
             }
             Err(_) => {
+                if let Some(ref m) = runtime.metrics {
+                    m.record_tls_handshake(false);
+                }
                 debug!(peer = %peer_addr, router = %route.router_name, "L4 TCP TLS handshake timed out");
                 None
             }
@@ -621,10 +671,12 @@ pub async fn serve_matched_passthrough_stream<S>(
     route: &TcpRoute,
     sni: Option<&str>,
     access_log: Option<&crate::pangolin::access_log::PangolinAccessLog>,
+    metrics: Option<Arc<crate::metrics::Metrics>>,
     mut conn_shutdown: watch::Receiver<bool>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let _metric_guard = L4TcpConnMetricGuard::new(metrics.clone());
     let Some(_mw_guards) = enforce_tcp_middlewares(&route.middlewares, peer_addr.ip()) else {
         debug!(
             peer = %peer_addr,
@@ -635,6 +687,9 @@ pub async fn serve_matched_passthrough_stream<S>(
         return;
     };
     let Some(target_addr) = route.select_server(peer_addr) else {
+        if let Some(ref m) = metrics {
+            m.record_l4_tcp_error();
+        }
         debug!(
             peer = %peer_addr,
             router = %route.router_name,
@@ -643,6 +698,9 @@ pub async fn serve_matched_passthrough_stream<S>(
         return;
     };
     let Some(mut outbound) = connect_upstream_tcp(target_addr, &mut conn_shutdown).await else {
+        if let Some(ref m) = metrics {
+            m.record_l4_tcp_error();
+        }
         return;
     };
 
@@ -669,6 +727,9 @@ pub async fn serve_matched_passthrough_stream<S>(
         )
         .await
         {
+            if let Some(ref m) = metrics {
+                m.record_l4_tcp_error();
+            }
             return;
         }
     }
@@ -682,6 +743,9 @@ pub async fn serve_matched_passthrough_stream<S>(
     )
     .await
     {
+        if let Some(ref m) = metrics {
+            m.record_l4_tcp_error();
+        }
         return;
     }
 
@@ -720,6 +784,9 @@ async fn serve_multi_router_tcp_conn(
         match peek_res {
             Ok(pair) => pair,
             Err(e) => {
+                if let Some(ref m) = runtime.metrics {
+                    m.record_l4_tcp_error();
+                }
                 debug!(peer = %peer_addr, listen = %local_addr, error = %e, "L4 TCP SNI peek failed");
                 return;
             }
@@ -754,6 +821,9 @@ async fn serve_multi_router_tcp_conn(
     };
 
     let Some(target_addr) = route.select_server(peer_addr) else {
+        if let Some(ref m) = runtime.metrics {
+            m.record_l4_tcp_error();
+        }
         debug!(
             peer = %peer_addr,
             listen = %local_addr,
@@ -773,6 +843,9 @@ async fn serve_multi_router_tcp_conn(
         let Some(tls_stream) =
             terminate_tcp_tls(prefixed, peer_addr, route, &runtime, &mut conn_shutdown).await
         else {
+            if let Some(ref m) = runtime.metrics {
+                m.record_l4_tcp_error();
+            }
             return;
         };
         let Some(outbound) = connect_and_prepare_upstream(
@@ -786,6 +859,9 @@ async fn serve_multi_router_tcp_conn(
         )
         .await
         else {
+            if let Some(ref m) = runtime.metrics {
+                m.record_l4_tcp_error();
+            }
             return;
         };
         pump_bidirectional(
@@ -808,6 +884,9 @@ async fn serve_multi_router_tcp_conn(
         )
         .await
         else {
+            if let Some(ref m) = runtime.metrics {
+                m.record_l4_tcp_error();
+            }
             return;
         };
         if !write_bounded(
@@ -819,6 +898,9 @@ async fn serve_multi_router_tcp_conn(
         )
         .await
         {
+            if let Some(ref m) = runtime.metrics {
+                m.record_l4_tcp_error();
+            }
             return;
         }
         pump_bidirectional(
@@ -896,19 +978,20 @@ pub async fn serve_tcp_proxy_listener(
         match accepted {
             Ok((inbound, peer_addr)) => {
                 let Ok(_permit) = conn_sem.clone().try_acquire_owned() else {
+                    if let Some(ref m) = runtime.metrics {
+                        m.record_l4_tcp_error();
+                    }
                     debug!(peer = %peer_addr, listen = %local_addr, "L4 TCP max concurrent connections reached; dropping");
                     continue;
                 };
                 let _ = inbound.set_nodelay(true);
                 let snap = targets.load_full();
                 let rr = Arc::clone(&rr);
-                #[cfg(feature = "pangolin")]
                 let runtime_conn = runtime.clone();
-                #[cfg(not(feature = "pangolin"))]
-                let _ = &runtime;
                 let mut conn_shutdown = shutdown.clone();
                 tokio::spawn(async move {
                     let _conn_permit = _permit;
+                    let _metric_guard = L4TcpConnMetricGuard::new(runtime_conn.metrics.clone());
 
                     #[cfg(feature = "pangolin")]
                     if !snap.routes.is_empty() {
@@ -927,12 +1010,18 @@ pub async fn serve_tcp_proxy_listener(
                     // Zero-overhead fast path for standalone YAML `l4:` and simple single-router
                     // unconditional `HostSNI(*)` plain TCP listeners (no SNI peek, no extra buffers).
                     let Some(target_addr) = snap.select(peer_addr, &rr) else {
+                        if let Some(ref m) = runtime_conn.metrics {
+                            m.record_l4_tcp_error();
+                        }
                         debug!(peer = %peer_addr, listen = %local_addr, "L4 TCP: no upstream targets");
                         return;
                     };
                     let Some(mut outbound) =
                         connect_upstream_tcp(target_addr, &mut conn_shutdown).await
                     else {
+                        if let Some(ref m) = runtime_conn.metrics {
+                            m.record_l4_tcp_error();
+                        }
                         return;
                     };
 
@@ -961,6 +1050,9 @@ pub async fn serve_tcp_proxy_listener(
                         )
                         .await
                         {
+                            if let Some(ref m) = runtime_conn.metrics {
+                                m.record_l4_tcp_error();
+                            }
                             return;
                         }
                     }

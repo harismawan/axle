@@ -306,6 +306,7 @@ async fn test_pangolin_badger_sso_acme_http01_and_dynamic_hot_reload() {
         udp_entrypoints: Default::default(),
         server: ServerConfig::default(),
         tls_enabled: false,
+        tracing: Default::default(),
         acme: AcmeManagerConfig {
             enabled: false,
             tls_enabled: false,
@@ -621,6 +622,7 @@ async fn test_pangolin_raw_tcp_with_proxy_protocol_v2_and_udp_proxy() {
         udp_entrypoints: Default::default(),
         server: ServerConfig::default(),
         tls_enabled: false,
+        tracing: Default::default(),
         acme: AcmeManagerConfig {
             enabled: false,
             tls_enabled: false,
@@ -786,6 +788,7 @@ async fn test_pangolin_per_host_mtls_and_pass_tls_client_cert() {
         udp_entrypoints: Default::default(),
         server: ServerConfig::default(),
         tls_enabled: true,
+        tracing: Default::default(),
         acme: AcmeManagerConfig {
             enabled: false,
             tls_enabled: true,
@@ -967,6 +970,7 @@ async fn test_pangolin_sticky_cookie_and_dashboard_routing() {
         udp_entrypoints: Default::default(),
         server: ServerConfig::default(),
         tls_enabled: false,
+        tracing: Default::default(),
         acme: AcmeManagerConfig {
             enabled: false,
             tls_enabled: false,
@@ -1185,6 +1189,7 @@ http:
         udp_entrypoints: Default::default(),
         server: ServerConfig::default(),
         tls_enabled: false,
+        tracing: Default::default(),
         acme: AcmeManagerConfig {
             enabled: false,
             tls_enabled: false,
@@ -1395,6 +1400,7 @@ async fn test_pangolin_mtls_sni_fronting_421_spoof_strip_and_fail_closed_isolati
         udp_entrypoints: Default::default(),
         server: ServerConfig::default(),
         tls_enabled: true,
+        tracing: Default::default(),
         acme: AcmeManagerConfig {
             enabled: false,
             tls_enabled: true,
@@ -1629,6 +1635,7 @@ async fn test_pangolin_weighted_sticky_cookie_and_ordered_path_ops() {
         udp_entrypoints: Default::default(),
         server: ServerConfig::default(),
         tls_enabled: false,
+        tracing: Default::default(),
         acme: AcmeManagerConfig {
             enabled: false,
             tls_enabled: false,
@@ -1853,6 +1860,7 @@ async fn test_pangolin_security_regressions_utf8_cert_traversal_fail_closed_and_
         udp_entrypoints: Default::default(),
         server: ServerConfig::default(),
         tls_enabled: false,
+        tracing: Default::default(),
         acme: AcmeManagerConfig {
             enabled: false,
             tls_enabled: false,
@@ -2013,6 +2021,7 @@ async fn test_pangolin_security_regressions_utf8_cert_traversal_fail_closed_and_
         udp_entrypoints: Default::default(),
         server: ServerConfig::default(),
         tls_enabled: true,
+        tracing: Default::default(),
         acme: AcmeManagerConfig {
             enabled: false,
             tls_enabled: true,
@@ -2348,6 +2357,7 @@ http:
         udp_entrypoints: Default::default(),
         server: ServerConfig::default(),
         tls_enabled: true,
+        tracing: Default::default(),
         acme: AcmeManagerConfig {
             enabled: false,
             tls_enabled: true,
@@ -3872,6 +3882,7 @@ async fn test_pangolin_acme_http01_served_over_https_for_cloudflare_full_and_red
                 ..Default::default()
             },
             tls_enabled: true,
+            tracing: Default::default(),
             acme: AcmeManagerConfig {
                 tls_enabled: true,
                 enabled: false,
@@ -4100,6 +4111,7 @@ http:
         l4_bind_ip: "127.0.0.1".parse().unwrap(),
         server: ServerConfig::default(),
         tls_enabled: false,
+        tracing: Default::default(),
         acme: AcmeManagerConfig {
             enabled: false,
             tls_enabled: false,
@@ -5634,6 +5646,7 @@ http:
         l4_bind_ip: "127.0.0.1".parse().unwrap(),
         server: ServerConfig::default(),
         tls_enabled: true,
+        tracing: Default::default(),
         acme: AcmeManagerConfig {
             enabled: false,
             tls_enabled: true,
@@ -5796,6 +5809,7 @@ async fn test_pangolin_inbound_proxy_protocol_v1_v2_preserves_client_ip_through_
                 ..Default::default()
             },
             tls_enabled: false,
+            tracing: Default::default(),
             acme: AcmeManagerConfig {
                 enabled: false,
                 tls_enabled: false,
@@ -7644,6 +7658,7 @@ async fn test_tcp_tls_termination_decrypts_to_plaintext_backend() {
         udp_entrypoints: Default::default(),
         server: ServerConfig::default(),
         tls_enabled: true,
+        tracing: Default::default(),
         acme: AcmeManagerConfig {
             enabled: false,
             tls_enabled: true,
@@ -7992,6 +8007,7 @@ async fn test_custom_tcp_udp_entrypoints_and_l4_access_logs() {
         udp_entrypoints: udp_eps,
         server: ServerConfig::default(),
         tls_enabled: false,
+        tracing: Default::default(),
         acme: AcmeManagerConfig {
             enabled: false,
             tls_enabled: false,
@@ -8309,6 +8325,7 @@ async fn test_tcp_tls_termination_per_route_mtls_fail_closed_and_l7_isolation() 
         udp_entrypoints: Default::default(),
         server: ServerConfig::default(),
         tls_enabled: true,
+        tracing: Default::default(),
         acme: AcmeManagerConfig {
             enabled: false,
             tls_enabled: true,
@@ -8879,6 +8896,7 @@ async fn pangolin_tls_alpn01_live_handshake_serves_validation_cert_and_blocks_ht
         l4_bind_ip: "127.0.0.1".parse().unwrap(),
         server: ServerConfig::default(),
         tls_enabled: true,
+        tracing: Default::default(),
         acme: AcmeManagerConfig {
             enabled: false,
             tls_enabled: true,
@@ -9689,6 +9707,7 @@ tls:
         l4_bind_ip: "127.0.0.1".parse().unwrap(),
         server: ServerConfig::default(),
         tls_enabled: true,
+        tracing: Default::default(),
         acme: AcmeManagerConfig {
             enabled: false,
             tls_enabled: true,
@@ -9876,6 +9895,7 @@ async fn pangolin_per_router_named_tls_options_versions_sni_strict_and_mtls() {
         l4_bind_ip: "127.0.0.1".parse().unwrap(),
         server: ServerConfig::default(),
         tls_enabled: true,
+        tracing: Default::default(),
         acme: AcmeManagerConfig {
             enabled: false,
             tls_enabled: true,
@@ -11611,6 +11631,7 @@ async fn test_pangolin_ping_endpoint_admin_api_web_opt_in_and_draining() {
             ..Default::default()
         },
         tls_enabled: false,
+        tracing: Default::default(),
         acme: AcmeManagerConfig {
             enabled: false,
             tls_enabled: false,
@@ -11757,6 +11778,7 @@ async fn test_pangolin_ping_endpoint_admin_api_web_opt_in_and_draining() {
         l4_bind_ip: "127.0.0.1".parse().unwrap(),
         server: ServerConfig::default(),
         tls_enabled: false,
+        tracing: Default::default(),
         acme: AcmeManagerConfig {
             enabled: false,
             tls_enabled: false,
@@ -11997,6 +12019,7 @@ http:
             ..Default::default()
         },
         tls_enabled: false,
+        tracing: Default::default(),
         acme: AcmeManagerConfig {
             enabled: false,
             tls_enabled: false,
@@ -12415,6 +12438,7 @@ async fn test_pangolin_traefik_prometheus_metrics_certs_and_reload_pruning() {
             ..Default::default()
         },
         tls_enabled: true,
+        tracing: Default::default(),
         acme: AcmeManagerConfig {
             enabled: false,
             tls_enabled: true,

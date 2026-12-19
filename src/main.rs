@@ -105,6 +105,12 @@ Options:
   --max-body-bytes <SIZE>               Max request body size [default: 10g]
   --idle-timeout <DURATION>             Keep-alive and WebSocket idle timeout [default: 5m]
   --write-timeout <DURATION>            Slow-reader response write timeout [default: 5m]
+  --tracing-enabled                     Enable OpenTelemetry span export & W3C trace propagation
+  --tracing-endpoint <URL>              OTLP collector endpoint URL (fallback: $OTEL_EXPORTER_OTLP_TRACES_ENDPOINT / $OTEL_EXPORTER_OTLP_ENDPOINT)
+  --tracing-protocol <grpc|http>        OTLP transport protocol [default: $OTEL_EXPORTER_OTLP_TRACES_PROTOCOL / $OTEL_EXPORTER_OTLP_PROTOCOL or grpc]
+  --tracing-service-name <NAME>         OpenTelemetry service.name [default: $OTEL_SERVICE_NAME or axle-pangolin]
+  --tracing-sample-ratio <FLOAT>        ParentBased head sampling ratio in [0.0, 1.0] [default: 1.0]
+  --tracing-trust-incoming              Trust incoming W3C traceparent/tracestate headers as parent context
   --log-level <LEVEL>                   Log level (trace|debug|info|warn|error) [default: info]
   --log-format <pretty|json>            Log format [default: json]
   -h, --help                            Print help";
@@ -142,11 +148,17 @@ Options:
   --allow-loopback-endpoints            Allow loopback EndpointSlice/ClusterIP targets (local dev/bench only)
   --lease-namespace <NS>                Namespace for leader election Lease [default: $POD_NAMESPACE or default]
   --lease-name <NAME>                   Name for leader election Lease [default: axle-controller-leader]
+  --tracing-enabled                     Enable OpenTelemetry span export & W3C trace propagation
+  --tracing-endpoint <URL>              OTLP collector endpoint URL (fallback: $OTEL_EXPORTER_OTLP_TRACES_ENDPOINT / $OTEL_EXPORTER_OTLP_ENDPOINT)
+  --tracing-protocol <grpc|http>        OTLP transport protocol [default: $OTEL_EXPORTER_OTLP_TRACES_PROTOCOL / $OTEL_EXPORTER_OTLP_PROTOCOL or grpc]
+  --tracing-service-name <NAME>         OpenTelemetry service.name [default: $OTEL_SERVICE_NAME or axle-kube]
+  --tracing-sample-ratio <FLOAT>        ParentBased head sampling ratio in [0.0, 1.0] [default: 1.0]
+  --tracing-trust-incoming              Trust incoming W3C traceparent/tracestate headers as parent context
   --log-level <LEVEL>                   Log level (trace|debug|info|warn|error) [default: info]
   --log-format <pretty|json>            Log format [default: json]
   -h, --help                            Print help";
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 enum Commands {
     Run {
         config: PathBuf,
@@ -161,7 +173,7 @@ enum Commands {
 }
 
 #[cfg(feature = "pangolin")]
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq)]
 struct PangolinCliArgs {
     endpoint: String,
     poll_interval: std::time::Duration,
@@ -215,6 +227,7 @@ struct PangolinCliArgs {
     max_body_bytes: usize,
     idle_timeout: std::time::Duration,
     write_timeout: std::time::Duration,
+    tracing: axle::config::TracingConfig,
     log_level: String,
     log_format: String,
 }
@@ -271,7 +284,7 @@ impl std::fmt::Debug for PangolinCliArgs {
 }
 
 #[cfg(feature = "k8s")]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 struct KubeCliArgs {
     mode: axle::k8s::KubeMode,
     listen: String,
@@ -299,6 +312,7 @@ struct KubeCliArgs {
     allow_loopback_endpoints: bool,
     lease_namespace: Option<String>,
     lease_name: Option<String>,
+    tracing: axle::config::TracingConfig,
     log_level: String,
     log_format: String,
 }
@@ -397,6 +411,62 @@ fn parse_positive_kube_duration(flag: &str, raw: &str) -> Result<std::time::Dura
     }
 }
 
+#[cfg(any(feature = "k8s", feature = "pangolin"))]
+fn parse_tracing_protocol_flag(raw: &str) -> Result<axle::config::OtlpProtocol, i32> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "grpc" => Ok(axle::config::OtlpProtocol::Grpc),
+        "http" | "http/protobuf" => Ok(axle::config::OtlpProtocol::Http),
+        _ => {
+            eprintln!("error: invalid --tracing-protocol '{raw}' (expected 'grpc' or 'http')");
+            Err(2)
+        }
+    }
+}
+
+#[cfg(any(feature = "k8s", feature = "pangolin"))]
+fn parse_tracing_sample_ratio_flag(raw: &str) -> Result<f64, i32> {
+    match raw.trim().parse::<f64>() {
+        Ok(r) if r.is_finite() && (0.0..=1.0).contains(&r) => Ok(r),
+        _ => {
+            eprintln!(
+                "error: invalid --tracing-sample-ratio '{raw}' (expected finite number in 0.0..=1.0)"
+            );
+            Err(2)
+        }
+    }
+}
+
+#[cfg(any(feature = "k8s", feature = "pangolin"))]
+fn validate_cli_tracing(tracing: &mut axle::config::TracingConfig) -> Result<(), i32> {
+    if !tracing.sample_ratio.is_finite() || !(0.0..=1.0).contains(&tracing.sample_ratio) {
+        eprintln!("error: --tracing-sample-ratio must be between 0.0 and 1.0");
+        return Err(2);
+    }
+    if let Some(ep) = &mut tracing.otlp_endpoint {
+        let trimmed = ep.trim();
+        let valid_url = trimmed.parse::<http::Uri>().ok().is_some_and(|u| {
+            matches!(u.scheme_str(), Some("http") | Some("https")) && u.authority().is_some()
+        });
+        if !valid_url {
+            eprintln!(
+                "error: invalid --tracing-endpoint '{}' (expected http:// or https:// URL)",
+                axle::config::redact_url_userinfo(ep)
+            );
+            return Err(2);
+        }
+        *ep = trimmed.to_string();
+    }
+    if let Some(svc) = &mut tracing.service_name {
+        let trimmed = svc.trim();
+        if trimmed.is_empty() {
+            eprintln!("error: --tracing-service-name must not be empty");
+            return Err(2);
+        }
+        *svc = trimmed.to_string();
+    }
+    Ok(())
+}
+
 #[cfg(feature = "k8s")]
 fn parse_kube_flags(mut args: impl Iterator<Item = OsString>) -> Result<KubeCliArgs, i32> {
     let mut mode = axle::k8s::KubeMode::Auto;
@@ -425,6 +495,7 @@ fn parse_kube_flags(mut args: impl Iterator<Item = OsString>) -> Result<KubeCliA
     let mut allow_loopback_endpoints = false;
     let mut lease_namespace = None;
     let mut lease_name = None;
+    let mut tracing = axle::config::TracingConfig::default();
     let mut log_level = "info".to_string();
     let mut log_format = "json".to_string();
 
@@ -432,6 +503,14 @@ fn parse_kube_flags(mut args: impl Iterator<Item = OsString>) -> Result<KubeCliA
         if arg == "-h" || arg == "--help" {
             println!("{KUBE_USAGE}");
             return Err(0);
+        }
+        if arg == "--tracing-enabled" {
+            tracing.enabled = true;
+            continue;
+        }
+        if arg == "--tracing-trust-incoming" {
+            tracing.trust_incoming_trace = true;
+            continue;
         }
         if arg == "--tls" {
             tls = true;
@@ -583,6 +662,18 @@ fn parse_kube_flags(mut args: impl Iterator<Item = OsString>) -> Result<KubeCliA
             "--publish-address" => publish_address = Some(next_val("--publish-address")?),
             "--lease-namespace" => lease_namespace = Some(next_val("--lease-namespace")?),
             "--lease-name" => lease_name = Some(next_val("--lease-name")?),
+            "--tracing-endpoint" => tracing.otlp_endpoint = Some(next_val("--tracing-endpoint")?),
+            "--tracing-protocol" => {
+                let v = next_val("--tracing-protocol")?;
+                tracing.protocol = Some(parse_tracing_protocol_flag(&v)?);
+            }
+            "--tracing-service-name" => {
+                tracing.service_name = Some(next_val("--tracing-service-name")?)
+            }
+            "--tracing-sample-ratio" => {
+                let v = next_val("--tracing-sample-ratio")?;
+                tracing.sample_ratio = parse_tracing_sample_ratio_flag(&v)?;
+            }
             "--log-level" => log_level = next_val("--log-level")?,
             "--log-format" => log_format = next_val("--log-format")?,
             _ => {
@@ -694,6 +785,7 @@ fn parse_kube_flags(mut args: impl Iterator<Item = OsString>) -> Result<KubeCliA
         eprintln!("error: invalid --log-level '{log_level}'");
         return Err(2);
     }
+    validate_cli_tracing(&mut tracing)?;
 
     Ok(KubeCliArgs {
         mode,
@@ -722,6 +814,7 @@ fn parse_kube_flags(mut args: impl Iterator<Item = OsString>) -> Result<KubeCliA
         allow_loopback_endpoints,
         lease_namespace,
         lease_name,
+        tracing,
         log_level,
         log_format,
     })
@@ -853,6 +946,7 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
     let mut max_body_bytes: usize = 1024 * 1024 * 1024; // 1 GiB
     let mut idle_timeout = std::time::Duration::from_secs(300);
     let mut write_timeout = std::time::Duration::from_secs(300);
+    let mut tracing = axle::config::TracingConfig::default();
     let mut log_level = "info".to_string();
     let mut log_format = "json".to_string();
 
@@ -860,6 +954,14 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
         if arg == "-h" || arg == "--help" {
             println!("{PANGOLIN_USAGE}");
             return Err(0);
+        }
+        if arg == "--tracing-enabled" {
+            tracing.enabled = true;
+            continue;
+        }
+        if arg == "--tracing-trust-incoming" {
+            tracing.trust_incoming_trace = true;
+            continue;
         }
         if arg == "--no-tls" {
             no_tls = true;
@@ -1132,6 +1234,18 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
                 let v = next_val("--write-timeout")?;
                 write_timeout = parse_positive_kube_duration("--write-timeout", &v)?;
             }
+            "--tracing-endpoint" => tracing.otlp_endpoint = Some(next_val("--tracing-endpoint")?),
+            "--tracing-protocol" => {
+                let v = next_val("--tracing-protocol")?;
+                tracing.protocol = Some(parse_tracing_protocol_flag(&v)?);
+            }
+            "--tracing-service-name" => {
+                tracing.service_name = Some(next_val("--tracing-service-name")?)
+            }
+            "--tracing-sample-ratio" => {
+                let v = next_val("--tracing-sample-ratio")?;
+                tracing.sample_ratio = parse_tracing_sample_ratio_flag(&v)?;
+            }
             "--log-level" => log_level = next_val("--log-level")?,
             "--log-format" => log_format = next_val("--log-format")?,
             other => {
@@ -1298,6 +1412,7 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
         eprintln!("error: invalid --log-format '{log_format}' (expected 'json' or 'pretty')");
         return Err(2);
     }
+    validate_cli_tracing(&mut tracing)?;
 
     Ok(PangolinCliArgs {
         endpoint,
@@ -1352,6 +1467,7 @@ fn parse_pangolin_flags(mut args: impl Iterator<Item = OsString>) -> Result<Pang
         max_body_bytes,
         idle_timeout,
         write_timeout,
+        tracing,
         log_level,
         log_format,
     })
@@ -1803,7 +1919,7 @@ async fn main() -> ExitCode {
                     axle::config::LogFormat::Json
                 },
             };
-            let tracing_cfg = axle::config::TracingConfig::default();
+            let tracing_cfg = cli.tracing;
             let telemetry_guard =
                 match init_logging_and_tracing(&log_cfg, &tracing_cfg, "axle-kube") {
                     Ok(g) => g,
@@ -1820,6 +1936,7 @@ async fn main() -> ExitCode {
                 namespace: cli.namespace,
                 kubeconfig: cli.kubeconfig.clone(),
                 publish_address: cli.publish_address,
+                tracing: tracing_cfg,
                 tls_enabled: cli.tls,
                 leader_election: cli.leader_election,
                 allow_loopback_endpoints: cli.allow_loopback_endpoints,
@@ -1909,7 +2026,7 @@ async fn main() -> ExitCode {
                     axle::config::LogFormat::Json
                 },
             };
-            let tracing_cfg = axle::config::TracingConfig::default();
+            let tracing_cfg = cli.tracing;
             let telemetry_guard =
                 match init_logging_and_tracing(&log_cfg, &tracing_cfg, "axle-pangolin") {
                     Ok(g) => g,
@@ -1971,6 +2088,7 @@ async fn main() -> ExitCode {
                 tcp_entrypoints: cli.tcp_entrypoints,
                 udp_entrypoints: cli.udp_entrypoints,
                 server,
+                tracing: tracing_cfg,
                 tls_enabled: !cli.no_tls,
                 acme: axle::acme::manager::AcmeManagerConfig {
                     enabled: !cli.no_tls && !cli.acme_disable,
@@ -2457,5 +2575,85 @@ mod tests {
                 config: PathBuf::from(OsStr::from_bytes(b"/tmp/\xff.yaml"))
             })
         );
+    }
+
+    #[cfg(feature = "k8s")]
+    #[test]
+    fn cli_parses_and_validates_kube_tracing_flags() {
+        match parse_cli_from(os(&[
+            "kube",
+            "--tracing-enabled",
+            "--tracing-endpoint=  http://otel-collector:4317  ",
+            "--tracing-protocol=grpc",
+            "--tracing-service-name=  axle-kube-prod  ",
+            "--tracing-sample-ratio=0.25",
+            "--tracing-trust-incoming",
+        ]))
+        .expect("valid kube tracing flags")
+        {
+            Commands::Kube(k) => {
+                assert!(k.tracing.enabled);
+                assert_eq!(
+                    k.tracing.otlp_endpoint.as_deref(),
+                    Some("http://otel-collector:4317")
+                );
+                assert_eq!(k.tracing.protocol, Some(axle::config::OtlpProtocol::Grpc));
+                assert_eq!(k.tracing.service_name.as_deref(), Some("axle-kube-prod"));
+                assert_eq!(k.tracing.sample_ratio, 0.25);
+                assert!(k.tracing.trust_incoming_trace);
+            }
+            other => panic!("expected Kube, got {other:?}"),
+        }
+
+        for bad in [
+            &["kube", "--tracing-protocol=invalid"][..],
+            &["kube", "--tracing-sample-ratio=1.5"][..],
+            &["kube", "--tracing-sample-ratio=-0.1"][..],
+            &["kube", "--tracing-sample-ratio=nan"][..],
+            &["kube", "--tracing-endpoint=ftp://otel:4317"][..],
+            &["kube", "--tracing-service-name="][..],
+            &["kube", "--tracing-service-name=   "][..],
+        ] {
+            assert_eq!(parse_cli_from(os(bad)), Err(2), "expected fail for {bad:?}");
+        }
+    }
+
+    #[cfg(feature = "pangolin")]
+    #[test]
+    fn cli_parses_and_validates_pangolin_tracing_flags() {
+        match parse_cli_from(os(&[
+            "pangolin",
+            "--tracing-enabled",
+            "--tracing-endpoint=https://otel.internal/v1/traces",
+            "--tracing-protocol=http",
+            "--tracing-service-name=axle-edge",
+            "--tracing-sample-ratio=0.5",
+            "--tracing-trust-incoming",
+        ]))
+        .expect("valid pangolin tracing flags")
+        {
+            Commands::Pangolin(p) => {
+                assert!(p.tracing.enabled);
+                assert_eq!(
+                    p.tracing.otlp_endpoint.as_deref(),
+                    Some("https://otel.internal/v1/traces")
+                );
+                assert_eq!(p.tracing.protocol, Some(axle::config::OtlpProtocol::Http));
+                assert_eq!(p.tracing.service_name.as_deref(), Some("axle-edge"));
+                assert_eq!(p.tracing.sample_ratio, 0.5);
+                assert!(p.tracing.trust_incoming_trace);
+            }
+            other => panic!("expected Pangolin, got {other:?}"),
+        }
+
+        for bad in [
+            &["pangolin", "--tracing-protocol=udp"][..],
+            &["pangolin", "--tracing-sample-ratio=2.0"][..],
+            &["pangolin", "--tracing-endpoint=not-a-url"][..],
+            &["pangolin", "--tracing-service-name="][..],
+            &["pangolin", "--tracing-service-name=   "][..],
+        ] {
+            assert_eq!(parse_cli_from(os(bad)), Err(2), "expected fail for {bad:?}");
+        }
     }
 }

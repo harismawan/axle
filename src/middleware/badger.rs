@@ -117,6 +117,7 @@ pub struct CompiledBadger {
     remote_name_header: HeaderName,
     remote_role_header: HeaderName,
     timeout: Duration,
+    warn_throttle: std::sync::Arc<crate::util::LogThrottle>,
 }
 
 /// Request and response mutations emitted by Badger when a request is allowed upstream.
@@ -350,6 +351,7 @@ impl CompiledBadger {
                 DEFAULT_REMOTE_ROLE_HEADER,
             )?,
             timeout: DEFAULT_BADGER_TIMEOUT,
+            warn_throttle: std::sync::Arc::new(crate::util::LogThrottle::new(30)),
         })
     }
 
@@ -597,11 +599,14 @@ impl CompiledBadger {
             {
                 Ok(r) => r,
                 Err(e) => {
-                    warn!(
-                        error = %e,
-                        url = %crate::config::redact_url_userinfo(&self.exchange_url),
-                        "badger exchange-session HTTP call failed"
-                    );
+                    if let Some(suppressed) = self.warn_throttle.should_log() {
+                        warn!(
+                            error = %e,
+                            url = %crate::config::redact_url_userinfo(&self.exchange_url),
+                            suppressed,
+                            "badger exchange-session HTTP call failed"
+                        );
+                    }
                     return BadgerOutcome::Respond(plain_error(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "Internal Server Error",
@@ -610,7 +615,9 @@ impl CompiledBadger {
             };
 
             if resp.status.is_server_error() {
-                warn!(status = %resp.status, "badger exchange-session returned 5xx");
+                if let Some(suppressed) = self.warn_throttle.should_log() {
+                    warn!(status = %resp.status, suppressed, "badger exchange-session returned 5xx");
+                }
                 return BadgerOutcome::Respond(plain_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "Internal Server Error",
@@ -620,7 +627,9 @@ impl CompiledBadger {
                 let parsed: ExchangeSessionResponse = match serde_json::from_slice(&resp.body) {
                     Ok(v) => v,
                     Err(e) => {
-                        warn!(error = %e, "badger failed to decode exchange-session JSON");
+                        if let Some(suppressed) = self.warn_throttle.should_log() {
+                            warn!(error = %e, suppressed, "badger failed to decode exchange-session JSON");
+                        }
                         return BadgerOutcome::Respond(plain_error(
                             StatusCode::INTERNAL_SERVER_ERROR,
                             "Internal Server Error",
@@ -764,11 +773,14 @@ impl CompiledBadger {
         {
             Ok(r) => r,
             Err(e) => {
-                warn!(
-                    error = %e,
-                    url = %crate::config::redact_url_userinfo(&self.verify_url),
-                    "badger verify-session HTTP call failed"
-                );
+                if let Some(suppressed) = self.warn_throttle.should_log() {
+                    warn!(
+                        error = %e,
+                        url = %crate::config::redact_url_userinfo(&self.verify_url),
+                        suppressed,
+                        "badger verify-session HTTP call failed"
+                    );
+                }
                 return BadgerOutcome::Respond(plain_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "Internal Server Error",
@@ -784,7 +796,9 @@ impl CompiledBadger {
         }
 
         if resp.status != StatusCode::OK {
-            warn!(status = %resp.status, "badger verify-session returned non-200");
+            if let Some(suppressed) = self.warn_throttle.should_log() {
+                warn!(status = %resp.status, suppressed, "badger verify-session returned non-200");
+            }
             return BadgerOutcome::Respond(attach_headers(
                 plain_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
                 &extra_resp_headers,
@@ -794,7 +808,9 @@ impl CompiledBadger {
         let parsed: VerifyResponse = match serde_json::from_slice(&resp.body) {
             Ok(v) => v,
             Err(e) => {
-                warn!(error = %e, "badger failed to decode verify-session JSON");
+                if let Some(suppressed) = self.warn_throttle.should_log() {
+                    warn!(error = %e, suppressed, "badger failed to decode verify-session JSON");
+                }
                 return BadgerOutcome::Respond(attach_headers(
                     plain_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
                     &extra_resp_headers,

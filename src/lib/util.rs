@@ -82,6 +82,64 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
     crate::cluster::ids::hex_encode(&Sha256::digest(data))
 }
 
+static LOG_THROTTLE_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+#[inline]
+fn monotonic_log_secs() -> u64 {
+    LOG_THROTTLE_EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs()
+        .saturating_add(1)
+}
+
+/// Lock-free atomic warning rate-limiter that allows at most one log emission per `interval_secs`
+/// and reports how many occurrences were suppressed since the previous emission.
+/// Uses a process-wide monotonic clock (immune to backward NTP/wall-clock jumps) and only queries
+/// time on the cold error path (zero hot-path cost on healthy traffic).
+#[derive(Debug)]
+pub(crate) struct LogThrottle {
+    interval_secs: u64,
+    last_emit_secs: std::sync::atomic::AtomicU64,
+    suppressed: std::sync::atomic::AtomicU64,
+}
+
+impl LogThrottle {
+    pub(crate) const fn new(interval_secs: u64) -> Self {
+        Self {
+            interval_secs,
+            last_emit_secs: std::sync::atomic::AtomicU64::new(0),
+            suppressed: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Returns `Some(suppressed_since_last)` when the caller should emit a warning log, or `None`
+    /// when the warning was suppressed inside the active throttle window.
+    #[inline]
+    pub(crate) fn should_log(&self) -> Option<u64> {
+        use std::sync::atomic::Ordering;
+        if self.interval_secs == 0 {
+            return Some(0);
+        }
+        let now = monotonic_log_secs();
+        let prev = self.last_emit_secs.load(Ordering::Relaxed);
+        if prev != 0 && now.saturating_sub(prev) < self.interval_secs {
+            self.suppressed.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        if self
+            .last_emit_secs
+            .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            Some(self.suppressed.swap(0, Ordering::Relaxed))
+        } else {
+            self.suppressed.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
+}
+
 /// Escape HTML special characters (`&`, `<`, `>`, `"`, `'`) to prevent XSS injection.
 #[cfg(feature = "pangolin")]
 pub(crate) fn html_escape(input: &str) -> String {
@@ -282,4 +340,29 @@ pub(crate) fn form_urldecode(raw: &[u8]) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_throttle_emits_once_per_window_and_tracks_suppressed() {
+        let t = LogThrottle::new(60);
+        // First call emits with 0 suppressed
+        assert_eq!(t.should_log(), Some(0));
+        // Subsequent calls inside window are suppressed
+        assert_eq!(t.should_log(), None);
+        assert_eq!(t.should_log(), None);
+        assert_eq!(t.suppressed.load(std::sync::atomic::Ordering::Relaxed), 2);
+        // Resetting `last_emit_secs` to 0 simulates an elapsed window and drains suppressed count
+        t.last_emit_secs
+            .store(0, std::sync::atomic::Ordering::Release);
+        assert_eq!(t.should_log(), Some(2));
+        assert_eq!(t.suppressed.load(std::sync::atomic::Ordering::Relaxed), 0);
+        // Zero interval never suppresses
+        let t0 = LogThrottle::new(0);
+        assert_eq!(t0.should_log(), Some(0));
+        assert_eq!(t0.should_log(), Some(0));
+    }
 }
