@@ -412,3 +412,35 @@ pub fn inject_span_context(span: &tracing::Span, headers: &mut HeaderMap) {
     let cx = span.context();
     TraceContextPropagator::new().inject_context(&cx, &mut SafeHeaderInjector(headers));
 }
+
+/// Lightweight W3C trace propagation headers extracted directly from a `tracing::Span` without
+/// allocating an intermediate `HeaderMap` (used by the lock-free `fast_http1` transport).
+#[derive(Default)]
+pub struct TraceHeaders {
+    pub traceparent: Option<String>,
+    pub tracestate: Option<String>,
+}
+
+impl opentelemetry::propagation::Injector for TraceHeaders {
+    #[inline]
+    fn set(&mut self, key: &str, value: String) {
+        // Validate against CR/LF/control bytes via `HeaderValue::from_str` before raw HTTP/1.1 serialization.
+        if HeaderValue::from_str(&value).is_err() {
+            return;
+        }
+        if key.eq_ignore_ascii_case("traceparent") {
+            self.traceparent = Some(value);
+        } else if key.eq_ignore_ascii_case("tracestate") {
+            self.tracestate = Some(value);
+        }
+    }
+}
+
+/// Extract W3C `traceparent`/`tracestate` directly from `span` for `fast_http1` serialization.
+#[inline]
+pub fn extract_span_trace_headers(span: &tracing::Span) -> TraceHeaders {
+    let mut out = TraceHeaders::default();
+    let cx = span.context();
+    TraceContextPropagator::new().inject_context(&cx, &mut out);
+    out
+}

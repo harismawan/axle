@@ -968,12 +968,34 @@ pub fn translate_pangolin_configs_with_caches(
                 }
             };
 
-            let listener_protocol = resolve_listener_protocol(
+            let listener_protocol = match resolve_listener_protocol(
                 &router.entry_points,
                 &opts.http_entrypoint,
                 &opts.https_entrypoint,
                 router.tls.is_some(),
-            );
+            ) {
+                ResolvedEntryPoints::Http => Some(ListenerProtocol::Http),
+                ResolvedEntryPoints::Https => Some(ListenerProtocol::Https),
+                ResolvedEntryPoints::Both => None,
+                ResolvedEntryPoints::Unmatched => {
+                    warn!(
+                        router = %router_name,
+                        provider = scope.tag(),
+                        entry_points = ?router.entry_points,
+                        http_entrypoint = %opts.http_entrypoint,
+                        https_entrypoint = %opts.https_entrypoint,
+                        "skipping Traefik HTTP router targeting unknown/non-public entryPoints (fail-closed)"
+                    );
+                    router_errors
+                        .entry(api_router_key)
+                        .or_default()
+                        .push(format!(
+                            "entryPoint(s) {:?} do not match configured HTTP/HTTPS entryPoints",
+                            router.entry_points
+                        ));
+                    continue;
+                }
+            };
 
             let mut require_client_cert = false;
             if let Some(tls) = &router.tls {
@@ -1123,6 +1145,7 @@ pub fn translate_pangolin_configs_with_caches(
                 let mut remove_resp_headers: Vec<String> = Vec::new();
                 let mut path_ops: Vec<CompiledPathOp> = Vec::new();
                 let mut rate_limit: Option<RateLimitConfig> = None;
+                let mut rate_limit_from_file = false;
                 let mut rate_limit_ip_strategy: Option<CompiledIpStrategy> = None;
                 let mut rate_limit_use_host = false;
                 let mut compression: Option<CompressionConfig> = None;
@@ -1298,6 +1321,10 @@ pub fn translate_pangolin_configs_with_caches(
                             None => None,
                         };
                         if let Some(scheme) = scheme {
+                            // Keep explicit `port` intact (e.g. `https:443` or `https:8443`) so
+                            // explicit port redirects from non-default ports like `:8443 -> :443`
+                            // work per spec while runtime `is_scheme_only_self_redirect` prevents
+                            // same-scheme+same-port loops (with `router.service` retained below).
                             let is_noop_same_scheme_redirect = port.is_none()
                                 && ((effective_proto == Some(ListenerProtocol::Https)
                                     && scheme == "https")
@@ -1662,7 +1689,7 @@ pub fn translate_pangolin_configs_with_caches(
                                         }
                                     }
                                     if sc_ok {
-                                        rate_limit = Some(RateLimitConfig {
+                                        let candidate = RateLimitConfig {
                                             disabled: false,
                                             per_second: per_sec,
                                             burst: rl.burst.filter(|&b| b > 0),
@@ -1671,16 +1698,80 @@ pub fn translate_pangolin_configs_with_caches(
                                             claim: None,
                                             overflow_multiplier: 10,
                                             cluster_mode: None,
-                                        });
-                                        rate_limit_ip_strategy = ip_strat;
-                                        rate_limit_use_host = use_host;
+                                        };
+                                        let cand_from_file = mw_scope == ProviderScope::File;
+                                        match &mut rate_limit {
+                                            None => {
+                                                rate_limit = Some(candidate);
+                                                rate_limit_from_file = cand_from_file;
+                                                rate_limit_ip_strategy = ip_strat;
+                                                rate_limit_use_host = use_host;
+                                            }
+                                            Some(existing) => {
+                                                let eff_existing_burst =
+                                                    crate::middleware::rate_limit::effective_burst(
+                                                        existing,
+                                                    );
+                                                let eff_cand_burst =
+                                                    crate::middleware::rate_limit::effective_burst(
+                                                        &candidate,
+                                                    );
+                                                // Always clamp BOTH rate and effective burst to the
+                                                // stricter minimum so chained limiters cannot weaken
+                                                // either dimension (including `burst: None` vs large
+                                                // explicit burst, or slightly lower rate + huge burst).
+                                                let merged_per_second =
+                                                    existing.per_second.min(candidate.per_second);
+                                                let merged_burst = Some(
+                                                    eff_existing_burst
+                                                        .min(eff_cand_burst)
+                                                        .min(u32::MAX as u64)
+                                                        as u32,
+                                                );
+
+                                                // Keying strategy precedence:
+                                                // - Operator `@file` strategy ALWAYS wins over remote `@http`
+                                                //   regardless of middleware ordering (prevents remote `@http`
+                                                //   from hijacking a `@file` per-IP limit with a spoofable
+                                                //   `requestHeaderName` sourceCriterion).
+                                                // - Within the same provider scope, adopt the stricter
+                                                //   rate's keying strategy (tie-break on smaller burst).
+                                                let adopt_cand_keying = if rate_limit_from_file
+                                                    && !cand_from_file
+                                                {
+                                                    false
+                                                } else if !rate_limit_from_file && cand_from_file {
+                                                    true
+                                                } else {
+                                                    candidate.per_second < existing.per_second
+                                                        || (candidate.per_second
+                                                            == existing.per_second
+                                                            && eff_cand_burst <= eff_existing_burst)
+                                                };
+
+                                                if adopt_cand_keying {
+                                                    existing.strategy = candidate.strategy;
+                                                    existing.header = candidate.header;
+                                                    rate_limit_ip_strategy = ip_strat;
+                                                    rate_limit_use_host = use_host;
+                                                }
+                                                existing.per_second = merged_per_second;
+                                                existing.burst = merged_burst;
+                                                rate_limit_from_file =
+                                                    rate_limit_from_file || cand_from_file;
+                                            }
+                                        }
                                     }
-                                } else if !rl.average.is_finite() || rl.average < 0.0 {
+                                } else if !rl.average.is_finite()
+                                    || rl.average < 0.0
+                                    || !per_sec.is_finite()
+                                    || (rl.average != 0.0 && per_sec <= 0.0)
+                                {
                                     warn!(
                                         router = %router_name,
                                         middleware = %mw_ref,
                                         average = rl.average,
-                                        "invalid rateLimit average; failing closed with 500"
+                                        "invalid or overflowing rateLimit average/period; failing closed with 500"
                                     );
                                     injected_mw_failed = true;
                                 }
@@ -2015,8 +2106,32 @@ pub fn translate_pangolin_configs_with_caches(
                         redirect_cfg = None;
                         cors = None;
                         ServicePlan::status(500)
-                    } else if redirect_cfg.is_some() || is_noop_service {
+                    } else if is_noop_service {
                         ServicePlan::empty()
+                    } else if redirect_cfg.is_some() {
+                        // Still compile `router.service` backends when resolvable so a plain-HTTP
+                        // router behind a TLS-terminating trusted proxy (`X-Forwarded-Proto: https`)
+                        // falls through to the app on self-scheme requests instead of returning 508,
+                        // while still tolerating stub/omitted services on pure redirect routers.
+                        match reg.resolve_service(&router.service, scope) {
+                            Some((svc, svc_scope)) => {
+                                let mut plan = build_backend_for_service(
+                                    svc,
+                                    svc_scope,
+                                    &reg,
+                                    opts,
+                                    host_override.as_deref(),
+                                    clear_host,
+                                );
+                                if plan.backends.is_empty() {
+                                    ServicePlan::empty()
+                                } else {
+                                    plan.static_status = None;
+                                    plan
+                                }
+                            }
+                            None => ServicePlan::empty(),
+                        }
                     } else {
                         match reg.resolve_service(&router.service, scope) {
                             Some((svc, svc_scope)) => build_backend_for_service(
@@ -2956,32 +3071,38 @@ fn precompile_geoblocks(
     map
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResolvedEntryPoints {
+    Http,
+    Https,
+    Both,
+    Unmatched,
+}
+
 fn resolve_listener_protocol(
     entry_points: &[String],
     http_ep: &str,
     https_ep: &str,
     has_tls: bool,
-) -> Option<ListenerProtocol> {
+) -> ResolvedEntryPoints {
     if entry_points.is_empty() {
         return if has_tls {
-            Some(ListenerProtocol::Https)
+            ResolvedEntryPoints::Https
         } else {
-            None
+            ResolvedEntryPoints::Both
         };
     }
-    let has_http = entry_points.iter().any(|e| e == http_ep);
-    let has_https = entry_points.iter().any(|e| e == https_ep);
+    let has_http = entry_points
+        .iter()
+        .any(|e| e.trim().eq_ignore_ascii_case(http_ep));
+    let has_https = entry_points
+        .iter()
+        .any(|e| e.trim().eq_ignore_ascii_case(https_ep));
     match (has_http, has_https) {
-        (true, false) => Some(ListenerProtocol::Http),
-        (false, true) => Some(ListenerProtocol::Https),
-        (true, true) => None,
-        (false, false) => {
-            if has_tls {
-                Some(ListenerProtocol::Https)
-            } else {
-                Some(ListenerProtocol::Http)
-            }
-        }
+        (true, false) => ResolvedEntryPoints::Http,
+        (false, true) => ResolvedEntryPoints::Https,
+        (true, true) => ResolvedEntryPoints::Both,
+        (false, false) => ResolvedEntryPoints::Unmatched,
     }
 }
 
@@ -3132,6 +3253,18 @@ fn translate_named_tls_option(
         compiled.cipher_suites = opt.cipher_suites.clone();
     }
     if !opt.curve_preferences.is_empty() {
+        if !opt
+            .curve_preferences
+            .iter()
+            .any(|c| crate::tls::is_supported_kx_group(c))
+        {
+            warn!(
+                option = %opt_label,
+                curve_preferences = ?opt.curve_preferences,
+                "tls.options curvePreferences has no supported groups; failing closed"
+            );
+            compiled.fail_closed = true;
+        }
         compiled.curve_preferences = opt.curve_preferences.clone();
     }
     if let Some(strict) = opt.sni_strict {
@@ -3587,7 +3720,7 @@ fn validate_transport_client_cert_pair(cert_path: &str, key_path: &str) -> Resul
         return Err(format!("no certificates found in '{cert_path}'"));
     }
 
-    let key_bytes = crate::tls::read_bounded_tls_file(
+    let key_bytes = crate::tls::read_bounded_private_key_file(
         key_path,
         "serversTransport.certificates.keyFile",
         crate::tls::MAX_TLS_FILE_BYTES,
@@ -5841,5 +5974,220 @@ http:
                 .any(|k| k.eq_ignore_ascii_case("host")),
             "invalid Host value in healthCheck.headers must be rejected"
         );
+    }
+
+    #[test]
+    fn unmatched_entrypoints_fail_closed_redirect_default_port_and_chained_rate_limit() {
+        let file_yaml = r#"
+tls:
+  options:
+    bad-curves:
+      curvePreferences:
+        - "NotARealCurve"
+http:
+  middlewares:
+    file-strict-rl:
+      rateLimit:
+        average: 10
+        burst: 20
+        period: "1s"
+    file-default-burst-rl:
+      rateLimit:
+        average: 10
+        period: "1s"
+    redir-443:
+      redirectScheme:
+        scheme: "https"
+        port: "443"
+        permanent: true
+"#;
+        let file_cfg: TraefikDynamicConfig = serde_saphyr::from_str(file_yaml).unwrap();
+        let http_json = r#"{
+            "http": {
+                "middlewares": {
+                    "remote-loose-rl": {
+                        "rateLimit": { "average": 10000, "burst": 20000, "period": "1s" }
+                    },
+                    "remote-huge-burst-rl": {
+                        "rateLimit": { "average": 10, "burst": 1000000, "period": "1s" }
+                    },
+                    "remote-hijack-rl": {
+                        "rateLimit": {
+                            "average": 9,
+                            "burst": 1000000,
+                            "period": "1s",
+                            "sourceCriterion": { "requestHeaderName": "X-Bypass" }
+                        }
+                    },
+                    "overflow-rl": {
+                        "rateLimit": { "average": 1e308, "period": "1ns" }
+                    }
+                },
+                "routers": {
+                    "internal-only": {
+                        "entryPoints": ["traefik", "metrics"],
+                        "rule": "Host(`internal.example.com`)",
+                        "service": "app-svc"
+                    },
+                    "case-ep": {
+                        "entryPoints": ["WEB"],
+                        "rule": "Host(`case.example.com`)",
+                        "service": "app-svc"
+                    },
+                    "https-redir-443": {
+                        "entryPoints": ["websecure"],
+                        "rule": "Host(`redir443.example.com`)",
+                        "service": "app-svc",
+                        "middlewares": ["redir-443@file"],
+                        "tls": {}
+                    },
+                    "http-redir-with-svc": {
+                        "entryPoints": ["web"],
+                        "rule": "Host(`behind-proxy.example.com`)",
+                        "service": "app-svc",
+                        "middlewares": ["redir-443@file"]
+                    },
+                    "rl-chained": {
+                        "entryPoints": ["web"],
+                        "rule": "Host(`rl.example.com`)",
+                        "service": "app-svc",
+                        "middlewares": ["file-strict-rl@file", "remote-loose-rl"]
+                    },
+                    "rl-default-burst": {
+                        "entryPoints": ["web"],
+                        "rule": "Host(`rl-defburst.example.com`)",
+                        "service": "app-svc",
+                        "middlewares": ["file-default-burst-rl@file", "remote-huge-burst-rl"]
+                    },
+                    "rl-hijack-after": {
+                        "entryPoints": ["web"],
+                        "rule": "Host(`rl-hijack-after.example.com`)",
+                        "service": "app-svc",
+                        "middlewares": ["file-strict-rl@file", "remote-hijack-rl"]
+                    },
+                    "rl-hijack-before": {
+                        "entryPoints": ["web"],
+                        "rule": "Host(`rl-hijack-before.example.com`)",
+                        "service": "app-svc",
+                        "middlewares": ["remote-hijack-rl", "file-strict-rl@file"]
+                    },
+                    "rl-overflow": {
+                        "entryPoints": ["web"],
+                        "rule": "Host(`rl-overflow.example.com`)",
+                        "service": "app-svc",
+                        "middlewares": ["overflow-rl"]
+                    },
+                    "bad-tls-curves": {
+                        "entryPoints": ["websecure"],
+                        "rule": "Host(`badcurves.example.com`)",
+                        "service": "app-svc",
+                        "tls": { "options": "bad-curves@file" }
+                    }
+                },
+                "services": {
+                    "app-svc": {
+                        "loadBalancer": {
+                            "servers": [{ "url": "http://127.0.0.1:8080" }]
+                        }
+                    }
+                }
+            }
+        }"#;
+        let http_cfg: TraefikDynamicConfig = serde_json::from_str(http_json).unwrap();
+        let out = translate_pangolin_configs(&file_cfg, &http_cfg, &test_opts());
+
+        // 1. Unmatched entryPoints ["traefik", "metrics"] MUST NOT bind publicly and MUST report error
+        assert!(
+            !out.route_specs
+                .iter()
+                .any(|(n, _, _, _)| n == "internal-only@http"),
+            "router targeting non-public entryPoints must not be exposed on public listeners"
+        );
+        let internal_api = out
+            .api_snapshot
+            .http_routers
+            .get("internal-only@http")
+            .expect("internal router should appear in Traefik API snapshot with error");
+        assert_eq!(internal_api.status, "disabled");
+        assert!(!internal_api.error.is_empty());
+
+        // 2. Case-insensitive entryPoint ("WEB") binds to HTTP listener
+        let case_spec = out
+            .route_specs
+            .iter()
+            .find(|(n, _, _, _)| n == "case-ep@http")
+            .expect("case-insensitive WEB entrypoint must bind");
+        assert_eq!(case_spec.3, Some(ListenerProtocol::Http));
+
+        // 3. redirectScheme { scheme: "https", port: "443" } preserves explicit port 443 AND
+        //    retains resolvable backends so runtime `is_scheme_only_self_redirect` passes through
+        //    on default port 443 while still redirecting `:8443` -> `:443`.
+        let idx = |name: &str| {
+            out.route_specs
+                .iter()
+                .position(|(n, _, _, _)| n == name)
+                .unwrap()
+        };
+        let ep_https_443 = &out.gateway_config.endpoints[idx("https-redir-443@http")];
+        assert_eq!(
+            ep_https_443.redirect.as_ref().and_then(|r| r.port),
+            Some(443)
+        );
+        assert_eq!(ep_https_443.backends.len(), 1);
+
+        // 4. Plain-HTTP redirectScheme router retains resolvable service backends for self-scheme
+        //    requests behind TLS-terminating proxies (prevents 508 Loop Detected)
+        let ep_http_redir = &out.gateway_config.endpoints[idx("http-redir-with-svc@http")];
+        assert_eq!(
+            ep_http_redir.redirect.as_ref().and_then(|r| r.port),
+            Some(443)
+        );
+        assert_eq!(ep_http_redir.backends.len(), 1);
+
+        // 5. Remote @http loose rateLimit MUST NOT weaken @file strict rateLimit
+        let ep_rl = &out.gateway_config.endpoints[idx("rl-chained@http")];
+        let rl = ep_rl.rate_limit.as_ref().expect("rate limit present");
+        assert!((rl.per_second - 10.0).abs() < 1e-6);
+        assert_eq!(rl.burst, Some(20));
+
+        // 5b. @file with `burst: None` (effective burst 10) must NOT be weakened by @http `burst: 1_000_000`
+        let ep_rl_def = &out.gateway_config.endpoints[idx("rl-default-burst@http")];
+        let rl_def = ep_rl_def.rate_limit.as_ref().expect("rate limit present");
+        assert!((rl_def.per_second - 10.0).abs() < 1e-6);
+        assert_eq!(rl_def.burst, Some(10));
+
+        // 5c. Remote @http with lower average + huge burst + spoofable header MUST NOT weaken burst
+        //     OR hijack @file's IP keying strategy (in either middleware ordering)
+        for name in ["rl-hijack-after@http", "rl-hijack-before@http"] {
+            let ep_hj = &out.gateway_config.endpoints[idx(name)];
+            let rl_hj = ep_hj.rate_limit.as_ref().expect("rate limit present");
+            assert!(
+                (rl_hj.per_second - 9.0).abs() < 1e-6,
+                "{name}: rate clamped"
+            );
+            assert_eq!(
+                rl_hj.burst,
+                Some(20),
+                "{name}: burst must stay clamped to @file's 20"
+            );
+            assert_eq!(
+                rl_hj.strategy,
+                RateLimitStrategy::Ip,
+                "{name}: remote @http must not hijack @file per-IP strategy to Header"
+            );
+            assert!(rl_hj.header.is_none());
+        }
+
+        // 6. Overflowing rateLimit average/period fails closed with 500
+        let ep_ov = &out.gateway_config.endpoints[idx("rl-overflow@http")];
+        assert_eq!(ep_ov.static_status, Some(500));
+
+        // 7. Unsupported curvePreferences in tls.options fails closed
+        let curve_entry = out
+            .host_tls_entries
+            .iter()
+            .find(|e| e.host == "badcurves.example.com")
+            .expect("per-host TLS entry for badcurves.example.com");
+        assert!(curve_entry.options.fail_closed);
     }
 }

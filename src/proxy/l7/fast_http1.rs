@@ -205,6 +205,7 @@ impl PooledH1Conn {
 
 struct FastH1Pool {
     generation: u64,
+    push_ops: u32,
     hosts: HashMap<Box<str>, std::collections::VecDeque<PooledH1Conn>>,
 }
 
@@ -212,8 +213,22 @@ impl FastH1Pool {
     fn new() -> Self {
         Self {
             generation: 0,
+            push_ops: 0,
             hosts: HashMap::with_capacity(16),
         }
+    }
+
+    fn sweep_expired(&mut self, now: Instant, idle_timeout: Duration) {
+        self.hosts.retain(|_, bucket| {
+            while let Some(front) = bucket.front() {
+                if now.saturating_duration_since(front.idle_since) > idle_timeout {
+                    bucket.pop_front();
+                } else {
+                    break;
+                }
+            }
+            !bucket.is_empty()
+        });
     }
 
     #[inline]
@@ -243,6 +258,12 @@ impl FastH1Pool {
         }
         conn.reset_for_pool();
         let now = conn.idle_since;
+        // Periodically reclaim expired sockets from retired host buckets (e.g. rolling K8s pods)
+        // so untouched authorities never leak FDs/buffers indefinitely.
+        self.push_ops = self.push_ops.wrapping_add(1);
+        if self.push_ops & 0x3ff == 0 && self.hosts.len() > 1 {
+            self.sweep_expired(now, idle_timeout);
+        }
         if let Some(bucket) = self.hosts.get_mut(authority) {
             // Because we push/pop at the back, the front is always the oldest idle socket:
             // evict expired front entries in O(1) amortized reusing `conn.idle_since` (avoids a
@@ -260,10 +281,22 @@ impl FastH1Pool {
             return;
         }
         if self.hosts.len() >= MAX_POOLED_HOSTS {
-            // Evict empty buckets first; if still full, drop conn rather than growing unboundedly
-            self.hosts.retain(|_, v| !v.is_empty());
+            // First drain expired sockets across all buckets and drop empty buckets.
+            self.sweep_expired(now, idle_timeout);
+            // If still at capacity, evict the least-recently-used host bucket (oldest newest conn)
+            // so newly scaled/rotated authorities always get pooled rather than permanently failing.
             if self.hosts.len() >= MAX_POOLED_HOSTS {
-                return;
+                if let Some(oldest_key) = self
+                    .hosts
+                    .iter()
+                    .filter_map(|(k, v)| v.back().map(|c| (k, c.idle_since)))
+                    .min_by_key(|(_, ts)| *ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.hosts.remove(&oldest_key);
+                } else {
+                    return;
+                }
             }
         }
         let mut v = std::collections::VecDeque::with_capacity(max_idle_per_host.min(16));
@@ -380,6 +413,7 @@ fn write_usize_ascii(buf: &mut BytesMut, mut n: usize) {
 }
 
 /// Serialize HTTP/1.1 request line, headers, and optional buffered body into `buf`.
+#[allow(clippy::too_many_arguments)]
 fn serialize_request(
     buf: &mut BytesMut,
     method: &Method,
@@ -388,6 +422,7 @@ fn serialize_request(
     ctx: &UpstreamHeaderCtx<'_>,
     body: Option<&Bytes>,
     strip_accept_encoding: bool,
+    trace_headers: Option<&crate::telemetry::TraceHeaders>,
 ) {
     buf.clear();
 
@@ -446,7 +481,20 @@ fn serialize_request(
             }
         }
         for (name, val) in ctx.propagated_headers {
+            if trace_headers.is_some()
+                && (name.as_str() == "traceparent" || name.as_str() == "tracestate")
+            {
+                continue;
+            }
             write_header_line(buf, name.as_str().as_bytes(), val.as_bytes());
+        }
+        if let Some(th) = trace_headers {
+            if let Some(tp) = &th.traceparent {
+                write_header_line(buf, b"traceparent", tp.as_bytes());
+            }
+            if let Some(ts) = &th.tracestate {
+                write_header_line(buf, b"tracestate", ts.as_bytes());
+            }
         }
         if need_cl {
             buf.put_slice(b"content-length: ");
@@ -469,10 +517,22 @@ fn serialize_request(
                 write_header_line(buf, b"host", host_without_userinfo.as_bytes());
             }
             for (name, val) in hdrs.iter() {
-                if is_framing_or_hop_header(name.as_str().as_bytes()) {
+                let lower = name.as_str();
+                if is_framing_or_hop_header(lower.as_bytes()) {
                     continue;
                 }
-                write_header_line(buf, name.as_str().as_bytes(), val.as_bytes());
+                if trace_headers.is_some() && (lower == "traceparent" || lower == "tracestate") {
+                    continue;
+                }
+                write_header_line(buf, lower.as_bytes(), val.as_bytes());
+            }
+            if let Some(th) = trace_headers {
+                if let Some(tp) = &th.traceparent {
+                    write_header_line(buf, b"traceparent", tp.as_bytes());
+                }
+                if let Some(ts) = &th.tracestate {
+                    write_header_line(buf, b"tracestate", ts.as_bytes());
+                }
             }
             if need_cl {
                 buf.put_slice(b"content-length: ");
@@ -761,6 +821,7 @@ pub(crate) async fn execute_fast_http1_attempt(
     target_uri: &Uri,
     header_ctx: &UpstreamHeaderCtx<'_>,
     req_body: Option<&Bytes>,
+    trace_headers: Option<&crate::telemetry::TraceHeaders>,
     pool: &FastPoolHandle,
     buffer_for_cache: bool,
     preserve_content_length: bool,
@@ -777,6 +838,7 @@ pub(crate) async fn execute_fast_http1_attempt(
         target_uri,
         header_ctx,
         req_body,
+        trace_headers,
         pool,
         buffer_for_cache,
         preserve_content_length,
@@ -811,6 +873,7 @@ async fn execute_fast_http1_inner(
     target_uri: &Uri,
     header_ctx: &UpstreamHeaderCtx<'_>,
     req_body: Option<&Bytes>,
+    trace_headers: Option<&crate::telemetry::TraceHeaders>,
     pool: &FastPoolHandle,
     buffer_for_cache: bool,
     preserve_content_length: bool,
@@ -876,6 +939,7 @@ async fn execute_fast_http1_inner(
             header_ctx,
             req_body,
             strip_accept_encoding,
+            trace_headers,
         );
 
         if let Err(e) = conn.stream.write_all(&conn.write_buf).await {
@@ -1968,6 +2032,7 @@ endpoints:
             &uri,
             &ctx,
             None,
+            None,
             &pool,
             false,
             false,
@@ -1994,6 +2059,7 @@ endpoints:
             &uri,
             &ctx_post,
             Some(&body),
+            None,
             &pool,
             false,
             false,
@@ -2011,5 +2077,87 @@ endpoints:
         // Upstream must have seen exactly 1 POST (no silent duplicate retry)
         assert_eq!(post_count.load(Ordering::SeqCst), 1);
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn fast_h1_pool_evicts_expired_and_lru_hosts_at_capacity() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move {
+            let mut conns = Vec::new();
+            while let Ok((s, _)) = listener.accept().await {
+                conns.push(s);
+            }
+        });
+
+        let mut pool = FastH1Pool::new();
+        let long_ttl = Duration::from_secs(60);
+
+        // Fill pool to MAX_POOLED_HOSTS with distinct authorities.
+        for i in 0..MAX_POOLED_HOSTS {
+            let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            pool.push(
+                &format!("10.0.{}.{}:80", i / 256, i % 256),
+                PooledH1Conn::new(stream),
+                4,
+                long_ttl,
+            );
+            if i == 0 {
+                // Backdate host-0 so it is guaranteed to be the oldest bucket for LRU eviction.
+                if let Some(b) = pool.hosts.get_mut("10.0.0.0:80") {
+                    b[0].idle_since = Instant::now() - Duration::from_secs(30);
+                }
+            }
+        }
+        assert_eq!(pool.hosts.len(), MAX_POOLED_HOSTS);
+
+        // 1. Pushing a new host when all buckets are unexpired must evict the LRU host (10.0.0.0:80)
+        //    and successfully pool the new authority instead of permanently dropping it.
+        let s_new = tokio::net::TcpStream::connect(addr).await.unwrap();
+        pool.push("10.99.0.1:80", PooledH1Conn::new(s_new), 4, long_ttl);
+        assert_eq!(pool.hosts.len(), MAX_POOLED_HOSTS);
+        assert!(
+            pool.pop("10.99.0.1:80", long_ttl).is_some(),
+            "new authority must be pooled via LRU host eviction"
+        );
+        assert!(
+            pool.pop("10.0.0.0:80", long_ttl).is_none(),
+            "oldest LRU host bucket must have been evicted"
+        );
+
+        // 2. Backdate all remaining buckets past idle_timeout; pushing a new authority must sweep
+        //    all retired expired buckets immediately.
+        let expired_ts = Instant::now() - Duration::from_secs(120);
+        for bucket in pool.hosts.values_mut() {
+            for c in bucket.iter_mut() {
+                c.idle_since = expired_ts;
+            }
+        }
+        let s_fresh = tokio::net::TcpStream::connect(addr).await.unwrap();
+        pool.push("10.99.0.2:80", PooledH1Conn::new(s_fresh), 4, long_ttl);
+        assert_eq!(
+            pool.hosts.len(),
+            1,
+            "expired retired host buckets must be swept when hitting capacity"
+        );
+        assert!(pool.pop("10.99.0.2:80", long_ttl).is_some());
+
+        // 3. Periodic sweep (`push_ops & 0x3ff == 0` with `hosts.len() > 1`) reclaims retired
+        //    expired buckets even on small 2-host deployments.
+        let s_retired = tokio::net::TcpStream::connect(addr).await.unwrap();
+        pool.push("10.99.0.3:80", PooledH1Conn::new(s_retired), 4, long_ttl);
+        pool.hosts.get_mut("10.99.0.3:80").unwrap()[0].idle_since =
+            Instant::now() - Duration::from_secs(120);
+        pool.push_ops = 1023;
+        let s_active = tokio::net::TcpStream::connect(addr).await.unwrap();
+        pool.push("10.99.0.4:80", PooledH1Conn::new(s_active), 4, long_ttl);
+        assert_eq!(
+            pool.hosts.len(),
+            1,
+            "periodic sweep must reclaim expired retired bucket in a 2-host pool"
+        );
+        assert!(pool.pop("10.99.0.4:80", long_ttl).is_some());
+
+        accept_task.abort();
     }
 }

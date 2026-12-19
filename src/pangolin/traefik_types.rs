@@ -787,7 +787,7 @@ impl std::fmt::Debug for TraefikDigestAuth {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TraefikForwardAuth {
     #[serde(default)]
@@ -812,11 +812,47 @@ pub struct TraefikForwardAuth {
     pub tls: Option<TraefikForwardAuthTls>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+impl std::fmt::Debug for TraefikForwardAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let safe_addr = crate::config::redact_url_userinfo(&self.address);
+        f.debug_struct("TraefikForwardAuth")
+            .field("address", &safe_addr)
+            .field("trust_forward_header", &self.trust_forward_header)
+            .field("auth_response_headers", &self.auth_response_headers)
+            .field(
+                "auth_response_headers_regex",
+                &self.auth_response_headers_regex,
+            )
+            .field("auth_request_headers", &self.auth_request_headers)
+            .field(
+                "add_auth_cookies_to_response",
+                &self.add_auth_cookies_to_response,
+            )
+            .field("header_field", &self.header_field)
+            .field("forward_body", &self.forward_body)
+            .field("max_body_size", &self.max_body_size)
+            .field("tls", &self.tls)
+            .finish()
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TraefikForwardAuthTls {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub insecure_skip_verify: Option<bool>,
+    #[serde(flatten, skip_serializing)]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+impl std::fmt::Debug for TraefikForwardAuthTls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let extra_keys: Vec<&str> = self.extra.keys().map(String::as_str).collect();
+        f.debug_struct("TraefikForwardAuthTls")
+            .field("insecure_skip_verify", &self.insecure_skip_verify)
+            .field("extra_keys", &extra_keys)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -1208,8 +1208,9 @@ pub struct IntrospectionAuthConfig {
 
 impl std::fmt::Debug for IntrospectionAuthConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let safe_url = redact_url_userinfo(&self.url);
         f.debug_struct("IntrospectionAuthConfig")
-            .field("url", &self.url)
+            .field("url", &safe_url)
             .field("client_id", &self.client_id)
             .field("client_secret", &"<redacted>")
             .field("client_auth", &self.client_auth)
@@ -1286,9 +1287,10 @@ pub struct JwtAuthConfig {
 
 impl std::fmt::Debug for JwtAuthConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let safe_jwks = self.jwks_url.as_deref().map(redact_url_userinfo);
         f.debug_struct("JwtAuthConfig")
             .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
-            .field("jwks_url", &self.jwks_url)
+            .field("jwks_url", &safe_jwks)
             .field("jwks_refresh_interval", &self.jwks_refresh_interval)
             .field("algorithm", &self.algorithm)
             .field("header", &self.header)
@@ -1576,12 +1578,18 @@ pub struct EndpointConfig {
     /// Static headers appended to outbound upstream requests for this endpoint (Gateway API `RequestHeaderModifier.add`)
     #[serde(default)]
     pub add_request_headers: HashMap<String, String>,
+    /// Multi-valued headers appended to outbound upstream requests (preserves duplicate names such as `Cookie`/`X-*` from Gateway API `RequestHeaderModifier.add`)
+    #[serde(skip)]
+    pub extra_add_request_headers: Vec<(String, String)>,
     /// Incoming client headers stripped before forwarding upstream for this endpoint (merged with global `remove_request_headers`)
     #[serde(default)]
     pub remove_request_headers: Vec<String>,
     /// Static headers appended to every response from this endpoint (merged over global `response_headers`)
     #[serde(default)]
     pub response_headers: HashMap<String, String>,
+    /// Multi-valued headers appended to every response (preserves duplicate names such as multiple `Set-Cookie` headers from Gateway API `ResponseHeaderModifier.add`)
+    #[serde(skip)]
+    pub extra_response_headers: Vec<(String, String)>,
     /// Static headers set/overwritten on every response from this endpoint (merged over global `set_response_headers`)
     #[serde(default)]
     pub set_response_headers: HashMap<String, String>,
@@ -1654,8 +1662,10 @@ impl Default for EndpointConfig {
             input_query_strings: None,
             request_headers: HashMap::new(),
             add_request_headers: HashMap::new(),
+            extra_add_request_headers: Vec::new(),
             remove_request_headers: Vec::new(),
             response_headers: HashMap::new(),
+            extra_response_headers: Vec::new(),
             set_response_headers: HashMap::new(),
             remove_response_headers: Vec::new(),
             cache_ttl: None,
@@ -2028,6 +2038,10 @@ pub struct BackendConfig {
     /// Optional path prefix prepended to the upstream path after `strip_prefix` (must start with '/')
     #[serde(default)]
     pub add_prefix: Option<String>,
+    /// Optional Gateway API `URLRewrite.ReplacePrefixMatch` pair `(matched_prefix, replacement)`
+    /// preserving exact `/` and trailing-slash semantics.
+    #[serde(skip)]
+    pub replace_prefix: Option<(String, String)>,
     /// Optional HTTP method override (defaults to incoming request method)
     #[serde(default)]
     pub method: Option<String>,
@@ -2133,6 +2147,7 @@ impl Default for BackendConfig {
             url_pattern: None,
             strip_prefix: None,
             add_prefix: None,
+            replace_prefix: None,
             method: None,
             timeout: None,
             group: None,

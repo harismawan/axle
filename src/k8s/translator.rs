@@ -338,6 +338,14 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                 &ctrl.controller_name,
             );
             if !attachment.matched_any_owned_parent {
+                emit_detached_route_status_cleanup(
+                    &HTTP_ROUTE_META,
+                    route_ns,
+                    route_name,
+                    route.status.as_ref().map(|s| s.parents.as_slice()),
+                    &ctrl.controller_name,
+                    &mut status_patches,
+                );
                 continue;
             }
 
@@ -536,9 +544,9 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                                 input_headers: Some(vec!["*".to_string()]),
                                 input_query_strings: Some(vec!["*".to_string()]),
                                 request_headers: parsed_filters.req_set_headers.clone(),
-                                add_request_headers: parsed_filters.req_add_headers.clone(),
+                                extra_add_request_headers: parsed_filters.req_add_headers.clone(),
                                 remove_request_headers: parsed_filters.req_remove_headers.clone(),
-                                response_headers: parsed_filters.resp_add_headers.clone(),
+                                extra_response_headers: parsed_filters.resp_add_headers.clone(),
                                 set_response_headers: parsed_filters.resp_set_headers.clone(),
                                 remove_response_headers: parsed_filters.resp_remove_headers.clone(),
                                 redirect: parsed_filters.redirect.clone(),
@@ -600,6 +608,14 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                 &ctrl.controller_name,
             );
             if !attachment.matched_any_owned_parent {
+                emit_detached_route_status_cleanup(
+                    &GRPC_ROUTE_META,
+                    route_ns,
+                    route_name,
+                    route.status.as_ref().map(|s| s.parents.as_slice()),
+                    &ctrl.controller_name,
+                    &mut status_patches,
+                );
                 continue;
             }
 
@@ -730,9 +746,9 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                                 input_headers: Some(vec!["*".to_string()]),
                                 input_query_strings: Some(vec!["*".to_string()]),
                                 request_headers: parsed_filters.req_set_headers.clone(),
-                                add_request_headers: parsed_filters.req_add_headers.clone(),
+                                extra_add_request_headers: parsed_filters.req_add_headers.clone(),
                                 remove_request_headers: parsed_filters.req_remove_headers.clone(),
-                                response_headers: parsed_filters.resp_add_headers.clone(),
+                                extra_response_headers: parsed_filters.resp_add_headers.clone(),
                                 set_response_headers: parsed_filters.resp_set_headers.clone(),
                                 remove_response_headers: parsed_filters.resp_remove_headers.clone(),
                                 static_status,
@@ -1497,11 +1513,52 @@ fn apply_path_rewrite(
     parsed_filters: &ParsedRouteFilters,
 ) {
     if let Some(rep_prefix) = &parsed_filters.rewrite_replace_prefix {
-        backend.strip_prefix = Some(raw_path.to_string());
-        backend.add_prefix = Some(rep_prefix.clone());
+        // Use dedicated Gateway API `ReplacePrefixMatch` semantics so `/` and trailing-slash
+        // replacements behave per spec without collapsing trailing slashes via `normalize_prefix`.
+        backend.replace_prefix = Some((raw_path.to_string(), rep_prefix.clone()));
     } else if let Some(rep_full) = &parsed_filters.rewrite_replace_full {
         backend.url_pattern = Some(rep_full.clone());
     }
+}
+
+fn emit_detached_route_status_cleanup(
+    meta: &RouteKindMeta,
+    route_ns: &str,
+    route_name: &str,
+    existing_parents: Option<&[serde_json::Value]>,
+    controller_name: &str,
+    status_patches: &mut Vec<StatusPatch>,
+) {
+    if route_name.is_empty() {
+        return;
+    }
+    let Some(parents) = existing_parents else {
+        return;
+    };
+    let has_stale_owned = parents
+        .iter()
+        .any(|p| p.get("controllerName").and_then(|v| v.as_str()) == Some(controller_name));
+    if !has_stale_owned {
+        return;
+    }
+    let remaining: Vec<serde_json::Value> = parents
+        .iter()
+        .filter(|p| p.get("controllerName").and_then(|v| v.as_str()) != Some(controller_name))
+        .cloned()
+        .collect();
+    let enc_ns = percent_encode_component(route_ns);
+    let enc_name = percent_encode_component(route_name);
+    status_patches.push(StatusPatch {
+        status_path: format!(
+            "/apis/gateway.networking.k8s.io/v1/namespaces/{enc_ns}/{}/{enc_name}/status",
+            meta.plural
+        ),
+        body: serde_json::json!({
+            "status": {
+                "parents": remaining
+            }
+        }),
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2357,10 +2414,10 @@ fn resolve_ingress_backend(
 #[derive(Default)]
 struct ParsedRouteFilters {
     req_set_headers: HashMap<String, String>,
-    req_add_headers: HashMap<String, String>,
+    req_add_headers: Vec<(String, String)>,
     req_remove_headers: Vec<String>,
     resp_set_headers: HashMap<String, String>,
-    resp_add_headers: HashMap<String, String>,
+    resp_add_headers: Vec<(String, String)>,
     resp_remove_headers: Vec<String>,
     redirect: Option<RedirectConfig>,
     rewrite_hostname: Option<String>,
@@ -2392,7 +2449,7 @@ fn parse_mirror_percentage(m: &HttpRequestMirrorFilter) -> Result<f64, &'static 
 fn apply_header_modifier(
     modifier: Option<&HttpHeaderFilter>,
     set_dst: &mut HashMap<String, String>,
-    add_dst: &mut HashMap<String, String>,
+    add_dst: &mut Vec<(String, String)>,
     remove_dst: &mut Vec<String>,
 ) -> Result<(), &'static str> {
     let Some(m) = modifier else {
@@ -2404,13 +2461,9 @@ fn apply_header_modifier(
     }
     for h in &m.add {
         let (k, v) = validate_header_kv(&h.name, &h.value).ok_or("UnsupportedValue")?;
-        add_dst
-            .entry(k)
-            .and_modify(|existing| {
-                existing.push(',');
-                existing.push_str(&v);
-            })
-            .or_insert(v);
+        // Preserve multi-valued `add` entries verbatim (essential for `Set-Cookie`, which cannot
+        // be comma-joined per RFC 6265 / RFC 9110).
+        add_dst.push((k, v));
     }
     for r in &m.remove {
         let k = validate_header_name_only(r).ok_or("UnsupportedValue")?;
@@ -2466,20 +2519,34 @@ fn parse_grpc_route_filters(
     filters: &[GrpcRouteFilter],
 ) -> Result<ParsedRouteFilters, &'static str> {
     let mut out = ParsedRouteFilters::default();
+    let mut saw_req_hdr_mod = false;
+    let mut saw_resp_hdr_mod = false;
     for f in filters {
         match f.filter_type.as_str() {
-            "RequestHeaderModifier" => apply_header_modifier(
-                f.request_header_modifier.as_ref(),
-                &mut out.req_set_headers,
-                &mut out.req_add_headers,
-                &mut out.req_remove_headers,
-            )?,
-            "ResponseHeaderModifier" => apply_header_modifier(
-                f.response_header_modifier.as_ref(),
-                &mut out.resp_set_headers,
-                &mut out.resp_add_headers,
-                &mut out.resp_remove_headers,
-            )?,
+            "RequestHeaderModifier" => {
+                if saw_req_hdr_mod {
+                    return Err("IncompatibleFilters");
+                }
+                saw_req_hdr_mod = true;
+                apply_header_modifier(
+                    f.request_header_modifier.as_ref(),
+                    &mut out.req_set_headers,
+                    &mut out.req_add_headers,
+                    &mut out.req_remove_headers,
+                )?
+            }
+            "ResponseHeaderModifier" => {
+                if saw_resp_hdr_mod {
+                    return Err("IncompatibleFilters");
+                }
+                saw_resp_hdr_mod = true;
+                apply_header_modifier(
+                    f.response_header_modifier.as_ref(),
+                    &mut out.resp_set_headers,
+                    &mut out.resp_add_headers,
+                    &mut out.resp_remove_headers,
+                )?
+            }
             "RequestMirror" => {
                 parse_request_mirror_filter(&mut out.mirror, f.request_mirror.as_ref(), false)?
             }
@@ -2493,23 +2560,37 @@ fn parse_http_route_filters(
     filters: &[HttpRouteFilter],
 ) -> Result<ParsedRouteFilters, &'static str> {
     let mut out = ParsedRouteFilters::default();
+    let mut saw_req_hdr_mod = false;
+    let mut saw_resp_hdr_mod = false;
     let mut saw_redirect = false;
     let mut saw_rewrite = false;
 
     for f in filters {
         match f.filter_type.as_str() {
-            "RequestHeaderModifier" => apply_header_modifier(
-                f.request_header_modifier.as_ref(),
-                &mut out.req_set_headers,
-                &mut out.req_add_headers,
-                &mut out.req_remove_headers,
-            )?,
-            "ResponseHeaderModifier" => apply_header_modifier(
-                f.response_header_modifier.as_ref(),
-                &mut out.resp_set_headers,
-                &mut out.resp_add_headers,
-                &mut out.resp_remove_headers,
-            )?,
+            "RequestHeaderModifier" => {
+                if saw_req_hdr_mod {
+                    return Err("IncompatibleFilters");
+                }
+                saw_req_hdr_mod = true;
+                apply_header_modifier(
+                    f.request_header_modifier.as_ref(),
+                    &mut out.req_set_headers,
+                    &mut out.req_add_headers,
+                    &mut out.req_remove_headers,
+                )?
+            }
+            "ResponseHeaderModifier" => {
+                if saw_resp_hdr_mod {
+                    return Err("IncompatibleFilters");
+                }
+                saw_resp_hdr_mod = true;
+                apply_header_modifier(
+                    f.response_header_modifier.as_ref(),
+                    &mut out.resp_set_headers,
+                    &mut out.resp_add_headers,
+                    &mut out.resp_remove_headers,
+                )?
+            }
             "RequestRedirect" => {
                 if saw_redirect || saw_rewrite {
                     return Err("IncompatibleFilters");
@@ -3503,5 +3584,213 @@ mod tests {
                 Some(10 * 1024 * 1024 * 1024)
             );
         }
+    }
+
+    #[test]
+    fn gateway_api_replace_prefix_multivalue_set_cookie_duplicate_filters_and_detached_cleanup() {
+        let mut snap = KubeSnapshot::default();
+        snap.gateway_classes.insert(
+            ResourceKey::new("", "axle"),
+            GatewayClass {
+                metadata: ObjectMeta {
+                    name: Some("axle".into()),
+                    ..Default::default()
+                },
+                spec: GatewayClassSpec {
+                    controller_name: "axle.io/gateway-controller".into(),
+                },
+            },
+        );
+        snap.gateways.insert(
+            ResourceKey::new("app", "gw"),
+            Gateway {
+                metadata: ObjectMeta {
+                    name: Some("gw".into()),
+                    namespace: Some("app".into()),
+                    generation: Some(1),
+                    ..Default::default()
+                },
+                spec: GatewaySpec {
+                    gateway_class_name: "axle".into(),
+                    listeners: vec![GatewayListener {
+                        name: "http".into(),
+                        hostname: None,
+                        port: 80,
+                        protocol: "HTTP".into(),
+                        tls: None,
+                        allowed_routes: None,
+                    }],
+                },
+            },
+        );
+        snap.services.insert(
+            ResourceKey::new("app", "backend"),
+            Service {
+                metadata: ObjectMeta {
+                    name: Some("backend".into()),
+                    namespace: Some("app".into()),
+                    ..Default::default()
+                },
+                spec: Some(ServiceSpec {
+                    cluster_ip: Some("10.96.0.10".into()),
+                    service_type: None,
+                    ports: vec![ServicePort {
+                        name: Some("http".into()),
+                        port: 8080,
+                        target_port: None,
+                        protocol: Some("TCP".into()),
+                        app_protocol: None,
+                    }],
+                }),
+            },
+        );
+
+        // Route 1: ReplacePrefixMatch `/` -> `/v2` and `/v1` -> `/v2/`, plus two Set-Cookie `add` entries
+        let route_ok: HttpRoute = serde_json::from_value(serde_json::json!({
+            "metadata": { "name": "ok-route", "namespace": "app", "generation": 1 },
+            "spec": {
+                "parentRefs": [{ "name": "gw" }],
+                "hostnames": ["app.example.com"],
+                "rules": [
+                    {
+                        "matches": [{ "path": { "type": "PathPrefix", "value": "/" } }],
+                        "filters": [
+                            { "type": "URLRewrite", "urlRewrite": { "path": { "type": "ReplacePrefixMatch", "replacePrefixMatch": "/v2" } } },
+                            { "type": "ResponseHeaderModifier", "responseHeaderModifier": { "add": [
+                                { "name": "Set-Cookie", "value": "a=1; Path=/" },
+                                { "name": "Set-Cookie", "value": "b=2; Path=/" }
+                            ] } }
+                        ],
+                        "backendRefs": [{ "name": "backend", "port": 8080 }]
+                    },
+                    {
+                        "matches": [{ "path": { "type": "PathPrefix", "value": "/v1" } }],
+                        "filters": [
+                            { "type": "URLRewrite", "urlRewrite": { "path": { "type": "ReplacePrefixMatch", "replacePrefixMatch": "/v2/" } } }
+                        ],
+                        "backendRefs": [{ "name": "backend", "port": 8080 }]
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+        snap.http_routes
+            .insert(ResourceKey::new("app", "ok-route"), route_ok);
+
+        // Route 2: Duplicate ResponseHeaderModifier filters -> must reject as IncompatibleFilters
+        let route_dup: HttpRoute = serde_json::from_value(serde_json::json!({
+            "metadata": { "name": "dup-filter", "namespace": "app", "generation": 1 },
+            "spec": {
+                "parentRefs": [{ "name": "gw" }],
+                "hostnames": ["dup.example.com"],
+                "rules": [{
+                    "matches": [{ "path": { "type": "PathPrefix", "value": "/" } }],
+                    "filters": [
+                        { "type": "ResponseHeaderModifier", "responseHeaderModifier": { "set": [{ "name": "X-A", "value": "1" }] } },
+                        { "type": "ResponseHeaderModifier", "responseHeaderModifier": { "set": [{ "name": "X-B", "value": "2" }] } }
+                    ],
+                    "backendRefs": [{ "name": "backend", "port": 8080 }]
+                }]
+            }
+        }))
+        .unwrap();
+        snap.http_routes
+            .insert(ResourceKey::new("app", "dup-filter"), route_dup);
+
+        // Route 3: Detached HTTPRoute (no longer references our Gateway, but has stale axle parent status)
+        let route_detached: HttpRoute = serde_json::from_value(serde_json::json!({
+            "metadata": { "name": "detached-route", "namespace": "app", "generation": 2 },
+            "spec": {
+                "parentRefs": [{ "name": "other-gw" }],
+                "rules": []
+            },
+            "status": {
+                "parents": [
+                    { "controllerName": "axle.io/gateway-controller", "parentRef": { "name": "gw" }, "conditions": [] },
+                    { "controllerName": "other.io/controller", "parentRef": { "name": "other-gw" }, "conditions": [] }
+                ]
+            }
+        }))
+        .unwrap();
+        snap.http_routes
+            .insert(ResourceKey::new("app", "detached-route"), route_detached);
+
+        let ctrl = KubeControllerConfig {
+            mode: KubeMode::Gateway,
+            ..Default::default()
+        };
+        let out = translate_snapshot(&snap, &ctrl);
+
+        // 1. ReplacePrefixMatch & distinct Set-Cookie headers
+        let root_ep = out
+            .config
+            .endpoints
+            .iter()
+            .find(|e| e.hosts == ["app.example.com"] && e.path == "/")
+            .expect("root endpoint");
+        assert_eq!(
+            root_ep.backends[0].replace_prefix,
+            Some(("/".to_string(), "/v2".to_string()))
+        );
+        assert_eq!(
+            root_ep.extra_response_headers,
+            vec![
+                ("set-cookie".to_string(), "a=1; Path=/".to_string()),
+                ("set-cookie".to_string(), "b=2; Path=/".to_string()),
+            ]
+        );
+        let v1_ep = out
+            .config
+            .endpoints
+            .iter()
+            .find(|e| e.hosts == ["app.example.com"] && e.path == "/v1")
+            .expect("v1 endpoint");
+        assert_eq!(
+            v1_ep.backends[0].replace_prefix,
+            Some(("/v1".to_string(), "/v2/".to_string()))
+        );
+
+        // Compile and verify rendered upstream URLs & multiple Set-Cookie headers
+        let state = crate::proxy::l7::GatewayState::from_config(&out.config).unwrap();
+        let compiled_root = state
+            .config
+            .endpoints
+            .iter()
+            .find(|e| e.path == "/")
+            .unwrap();
+        let mut resp_hdrs = http::HeaderMap::new();
+        compiled_root.apply_response_headers(&mut resp_hdrs);
+        let cookies: Vec<&str> = resp_hdrs
+            .get_all(http::header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(cookies, vec!["a=1; Path=/", "b=2; Path=/"]);
+
+        // 2. Duplicate filter route must be rejected with IncompatibleFilters and install no endpoints
+        assert!(!out
+            .config
+            .endpoints
+            .iter()
+            .any(|e| e.hosts.iter().any(|h| h == "dup.example.com")));
+        let dup_patch = out
+            .status_patches
+            .iter()
+            .find(|p| p.status_path.contains("/dup-filter/status"))
+            .expect("status patch for dup-filter");
+        assert_eq!(
+            dup_patch.body["status"]["parents"][0]["conditions"][0]["reason"],
+            "IncompatibleFilters"
+        );
+
+        // 3. Detached route must emit a status patch stripping Axle's stale parent while preserving other controller
+        let detached_patch = out
+            .status_patches
+            .iter()
+            .find(|p| p.status_path.contains("/detached-route/status"))
+            .expect("status patch clearing stale parent on detached-route");
+        let parents = detached_patch.body["status"]["parents"].as_array().unwrap();
+        assert_eq!(parents.len(), 1);
+        assert_eq!(parents[0]["controllerName"], "other.io/controller");
     }
 }

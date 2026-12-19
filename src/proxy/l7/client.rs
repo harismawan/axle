@@ -428,7 +428,7 @@ pub fn build_custom_upstream_client_with_mode(
                 )));
             }
 
-            let key_bytes = crate::tls::read_bounded_tls_file(
+            let key_bytes = crate::tls::read_bounded_private_key_file(
                 key_path,
                 "backend tls.client_key_file",
                 crate::tls::MAX_TLS_FILE_BYTES,

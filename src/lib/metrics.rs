@@ -1,4 +1,4 @@
-use crate::sharded_map::ShardedMap;
+use crate::sharded_map::FastShardedMap;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
@@ -208,7 +208,7 @@ impl StatusClassCounters {
     }
 }
 
-fn inc_labeled_counter(map: &ShardedMap<&'static str, AtomicU64>, label: &'static str) {
+fn inc_labeled_counter(map: &FastShardedMap<&'static str, AtomicU64>, label: &'static str) {
     if let Some(counter) = map.get(label) {
         counter.fetch_add(1, Ordering::Relaxed);
         return;
@@ -224,7 +224,7 @@ fn inc_labeled_counter(map: &ShardedMap<&'static str, AtomicU64>, label: &'stati
 
 fn write_labeled_counters(
     out: &mut String,
-    map: &ShardedMap<&'static str, AtomicU64>,
+    map: &FastShardedMap<&'static str, AtomicU64>,
     metric: &str,
     label_key: &str,
     help: &str,
@@ -405,12 +405,12 @@ pub struct Metrics {
     active_connections: CachePadded<AtomicUsize>,
     draining: AtomicBool,
     ready: AtomicBool,
-    per_endpoint: ShardedMap<String, Arc<EndpointMetrics>>,
-    per_backend: ShardedMap<(String, usize), Arc<BackendMetrics>>,
+    per_endpoint: FastShardedMap<String, Arc<EndpointMetrics>>,
+    per_backend: FastShardedMap<(String, usize), Arc<BackendMetrics>>,
     cluster_redis_up: AtomicBool,
-    cluster_redis_errors: ShardedMap<&'static str, AtomicU64>,
+    cluster_redis_errors: FastShardedMap<&'static str, AtomicU64>,
     cluster_redis_latency: BackendMetrics,
-    cluster_fallbacks: ShardedMap<&'static str, AtomicU64>,
+    cluster_fallbacks: FastShardedMap<&'static str, AtomicU64>,
     cache_hits_l2: CachePadded<AtomicU64>,
     cluster_events_dropped: CachePadded<AtomicU64>,
     #[cfg(feature = "pangolin")]
@@ -443,12 +443,12 @@ impl Metrics {
             active_connections: CachePadded(AtomicUsize::new(0)),
             draining: AtomicBool::new(false),
             ready: AtomicBool::new(true),
-            per_endpoint: ShardedMap::with_capacity(64),
-            per_backend: ShardedMap::with_capacity(64),
+            per_endpoint: FastShardedMap::with_capacity(64),
+            per_backend: FastShardedMap::with_capacity(64),
             cluster_redis_up: AtomicBool::new(false),
-            cluster_redis_errors: ShardedMap::new(),
+            cluster_redis_errors: FastShardedMap::new(),
             cluster_redis_latency,
-            cluster_fallbacks: ShardedMap::new(),
+            cluster_fallbacks: FastShardedMap::new(),
             cache_hits_l2: CachePadded(AtomicU64::new(0)),
             cluster_events_dropped: CachePadded(AtomicU64::new(0)),
             #[cfg(feature = "pangolin")]
@@ -1011,7 +1011,7 @@ impl Metrics {
                 let b_label = if *b_idx == usize::MAX {
                     std::borrow::Cow::Borrowed("mirror")
                 } else if *b_idx >= usize::MAX - 1024 {
-                    std::borrow::Cow::Owned(format!("mirror-{}", usize::MAX - 1 - *b_idx))
+                    std::borrow::Cow::Owned(format!("mirror-{}", usize::MAX - *b_idx))
                 } else if (1_000_000..1_001_024).contains(b_idx) {
                     std::borrow::Cow::Owned(format!("fallback-{}", *b_idx - 1_000_000))
                 } else {
@@ -1124,10 +1124,10 @@ pub struct TraefikMetrics {
     https_entrypoint: String,
     bounds_secs: Arc<[f64]>,
     bounds_us: Arc<[u64]>,
-    entrypoint_requests: ShardedMap<TraefikEntrypointKey, AtomicU64>,
-    router_stats: ShardedMap<TraefikRouterKey, Arc<TraefikRouterStats>>,
-    service_requests: ShardedMap<TraefikServiceKey, AtomicU64>,
-    open_connections: ShardedMap<(bool, &'static str), AtomicI64>,
+    entrypoint_requests: FastShardedMap<TraefikEntrypointKey, AtomicU64>,
+    router_stats: FastShardedMap<TraefikRouterKey, Arc<TraefikRouterStats>>,
+    service_requests: FastShardedMap<TraefikServiceKey, AtomicU64>,
+    open_connections: FastShardedMap<(bool, &'static str), AtomicI64>,
     config_reloads_total: AtomicU64,
     config_last_reload_success: AtomicU64,
 }
@@ -1140,7 +1140,7 @@ impl TraefikMetrics {
         bounds_secs: Arc<[f64]>,
         bounds_us: Arc<[u64]>,
     ) -> Self {
-        let open_connections = ShardedMap::with_capacity(8);
+        let open_connections = FastShardedMap::with_capacity(8);
         open_connections.insert((false, "tcp"), AtomicI64::new(0));
         open_connections.insert((true, "tcp"), AtomicI64::new(0));
         Self {
@@ -1148,9 +1148,9 @@ impl TraefikMetrics {
             https_entrypoint,
             bounds_secs,
             bounds_us,
-            entrypoint_requests: ShardedMap::with_capacity(64),
-            router_stats: ShardedMap::with_capacity(128),
-            service_requests: ShardedMap::with_capacity(64),
+            entrypoint_requests: FastShardedMap::with_capacity(64),
+            router_stats: FastShardedMap::with_capacity(128),
+            service_requests: FastShardedMap::with_capacity(64),
             open_connections,
             config_reloads_total: AtomicU64::new(0),
             config_last_reload_success: AtomicU64::new(0),

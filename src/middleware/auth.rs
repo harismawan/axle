@@ -7,7 +7,7 @@ use crate::middleware::circuit_breaker::CircuitBreaker;
 use crate::middleware::rate_limit::IdentityBucketKey;
 use crate::proxy::l7::aggregate::{read_limited_body, BodyReadError};
 use crate::proxy::l7::client::{UpstreamBody, UpstreamClient};
-use crate::sharded_map::ShardedMap;
+use crate::sharded_map::FastShardedMap;
 use arc_swap::ArcSwap;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
@@ -715,7 +715,7 @@ struct IntrospectionCacheEntry {
 }
 
 struct InFlightCleanup<'a> {
-    map: &'a ShardedMap<[u8; 32], watch::Receiver<Option<IntrospectionOutcome>>>,
+    map: &'a FastShardedMap<[u8; 32], watch::Receiver<Option<IntrospectionOutcome>>>,
     key: [u8; 32],
     disarmed: bool,
 }
@@ -741,10 +741,10 @@ impl Drop for InFlightCleanup<'_> {
 /// RFC 7662 OAuth2 token introspection. Raw tokens are never stored or logged.
 pub struct IntrospectionCache {
     max_entries: usize,
-    entries: ShardedMap<[u8; 32], IntrospectionCacheEntry>,
+    entries: FastShardedMap<[u8; 32], IntrospectionCacheEntry>,
     eviction_order: SyncMutex<VecDeque<([u8; 32], u64)>>,
     next_generation: std::sync::atomic::AtomicU64,
-    in_flight: ShardedMap<[u8; 32], watch::Receiver<Option<IntrospectionOutcome>>>,
+    in_flight: FastShardedMap<[u8; 32], watch::Receiver<Option<IntrospectionOutcome>>>,
     circuit_breaker: CircuitBreaker,
 }
 
@@ -760,10 +760,10 @@ impl IntrospectionCache {
         };
         Self {
             max_entries: max_entries.max(1),
-            entries: ShardedMap::with_capacity(max_entries.min(1024)),
+            entries: FastShardedMap::with_capacity(max_entries.min(1024)),
             eviction_order: SyncMutex::new(VecDeque::with_capacity(max_entries.min(1024))),
             next_generation: std::sync::atomic::AtomicU64::new(1),
-            in_flight: ShardedMap::with_capacity(64),
+            in_flight: FastShardedMap::with_capacity(64),
             circuit_breaker: cb,
         }
     }
@@ -1408,32 +1408,41 @@ impl JwksCache {
         expected_alg: Option<Algorithm>,
         client: &UpstreamClient,
     ) -> Option<DecodingKey> {
-        // Fast lock-free read path
-        let snap = self.snapshot.load();
-        let is_fresh = snap
-            .fetched_at
-            .is_some_and(|t| t.elapsed() < self.refresh_interval);
-        let in_failure_cooldown = snap
-            .last_failure_at
-            .is_some_and(|t| t.elapsed() < self.failure_cooldown);
+        // Fast lock-free read path (drop Guard before any `.await` so thread-local `arc_swap`
+        // fast debt slots are never pinned across suspension points).
+        {
+            let snap = self.snapshot.load();
+            let is_fresh = snap
+                .fetched_at
+                .is_some_and(|t| t.elapsed() < self.refresh_interval);
+            let in_failure_cooldown = snap
+                .last_failure_at
+                .is_some_and(|t| t.elapsed() < self.failure_cooldown);
 
-        if is_fresh || in_failure_cooldown {
-            if is_fresh || self.is_within_stale_cap(&snap) {
-                if let Some(key) = Self::lookup(&snap, kid, expected_alg) {
-                    return Some(key);
+            if is_fresh || in_failure_cooldown {
+                if is_fresh || self.is_within_stale_cap(&snap) {
+                    if let Some(key) = Self::lookup(&snap, kid, expected_alg) {
+                        return Some(key);
+                    }
                 }
-            }
-            // During failure cooldown, do not retry even for unknown kids
-            if in_failure_cooldown {
-                return None;
+                // During failure cooldown or fresh-snapshot cooldown, return immediately without
+                // contending on `refresh_lock` (blocks unauthenticated unknown-`kid` mutex floods).
+                if in_failure_cooldown
+                    || (is_fresh
+                        && snap
+                            .fetched_at
+                            .is_some_and(|t| t.elapsed() < self.failure_cooldown))
+                {
+                    return None;
+                }
             }
         }
 
         // Slow path: serialize refresh to prevent thundering herd
         let _guard = self.refresh_lock.lock().await;
 
-        // Re-check after acquiring lock in case another task just refreshed or recorded a failure
-        let snap2 = self.snapshot.load();
+        // Re-check after acquiring lock using `load_full()` so no `Guard` is held across `.await`.
+        let snap2 = self.snapshot.load_full();
         if snap2
             .last_failure_at
             .is_some_and(|t| t.elapsed() < self.failure_cooldown)

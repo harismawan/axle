@@ -2,6 +2,7 @@
 //! validation, atomic 0600 file writes, and lenient migration import from Traefik's `acme.json`.
 
 use crate::acme::crypto::P256Key;
+use crate::tls::{ZeroizingBytes, MAX_TLS_FILE_BYTES};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine as _;
 use rustls::pki_types::pem::PemObject;
@@ -108,26 +109,137 @@ impl AcmeStorage {
     }
 
     pub fn load_or_create_account_key(&self) -> Result<P256Key, String> {
+        let _lock = acquire_dir_lock(&self.dir);
         let path = self.dir.join("account.key");
-        if path.exists() {
-            let pem = fs::read(&path).map_err(|e| {
-                format!("failed to read ACME account key '{}': {e}", path.display())
-            })?;
-            return P256Key::from_pkcs8_pem(&pem);
+        match crate::util::read_bounded_regular_file(
+            &path,
+            "ACME account key",
+            MAX_TLS_FILE_BYTES as u64,
+            true,
+        ) {
+            Ok(raw) => {
+                let pem = ZeroizingBytes::new(raw);
+                return P256Key::from_pkcs8_pem(&pem);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "failed to read ACME account key '{}': {e}",
+                    path.display()
+                ));
+            }
         }
         let key = P256Key::generate()?;
-        write_atomic(&path, key.to_pkcs8_pem().as_bytes(), true)
-            .map_err(|e| format!("failed to save ACME account key '{}': {e}", path.display()))?;
-        Ok(key)
+        let pem_bytes = ZeroizingBytes::new(key.to_pkcs8_pem().into_bytes());
+        // Write & fsync to a unique 0600 temp file first, then publish exclusively via `hard_link`
+        // so concurrent cold-starting replicas sharing a PVC never observe a 0-byte/partial
+        // `account.key` on `AlreadyExists` and never overwrite each other's registered key.
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = self
+            .dir
+            .join(format!(".account.key.{}.{seq}.tmp", std::process::id()));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let write_tmp = (|| -> std::io::Result<()> {
+            let mut f = opts.open(&tmp)?;
+            f.write_all(&pem_bytes)?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_tmp {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!(
+                "failed to stage ACME account key '{}': {e}",
+                path.display()
+            ));
+        }
+
+        let link_res = fs::hard_link(&tmp, &path);
+        let _ = fs::remove_file(&tmp);
+        match link_res {
+            Ok(()) => {
+                sync_parent_dir(&path);
+                Ok(key)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let raw = crate::util::read_bounded_regular_file(
+                    &path,
+                    "ACME account key",
+                    MAX_TLS_FILE_BYTES as u64,
+                    true,
+                )
+                .map_err(|e2| {
+                    format!("failed to read ACME account key '{}': {e2}", path.display())
+                })?;
+                let pem = ZeroizingBytes::new(raw);
+                P256Key::from_pkcs8_pem(&pem)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                // Fallback for filesystems without hard-link support (e.g. FAT/exFAT).
+                let mut fb = OpenOptions::new();
+                fb.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    fb.mode(0o600);
+                }
+                match fb.open(&path) {
+                    Ok(mut f) => {
+                        if let Err(e2) = f.write_all(&pem_bytes).and_then(|()| f.sync_all()) {
+                            let _ = fs::remove_file(&path);
+                            return Err(format!(
+                                "failed to save ACME account key '{}': {e2}",
+                                path.display()
+                            ));
+                        }
+                        sync_parent_dir(&path);
+                        Ok(key)
+                    }
+                    Err(e2) if e2.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let raw = crate::util::read_bounded_regular_file(
+                            &path,
+                            "ACME account key",
+                            MAX_TLS_FILE_BYTES as u64,
+                            true,
+                        )
+                        .map_err(|e3| {
+                            format!("failed to read ACME account key '{}': {e3}", path.display())
+                        })?;
+                        let pem = ZeroizingBytes::new(raw);
+                        P256Key::from_pkcs8_pem(&pem)
+                    }
+                    Err(e2) => Err(format!(
+                        "failed to create ACME account key '{}': {e2}",
+                        path.display()
+                    )),
+                }
+            }
+            Err(e) => Err(format!(
+                "failed to publish ACME account key '{}': {e}",
+                path.display()
+            )),
+        }
     }
 
     pub fn load_account_meta(&self) -> Option<StoredAccountMeta> {
         let path = self.dir.join("account.json");
-        let bytes = fs::read(path).ok()?;
+        let bytes = crate::util::read_bounded_regular_file(
+            &path,
+            "ACME account metadata",
+            MAX_TLS_FILE_BYTES as u64,
+            true,
+        )
+        .ok()?;
         serde_json::from_slice(&bytes).ok()
     }
 
     pub fn save_account_meta(&self, meta: &StoredAccountMeta) -> std::io::Result<()> {
+        let _lock = acquire_dir_lock(&self.dir);
         let path = self.dir.join("account.json");
         let bytes = serde_json::to_vec_pretty(meta).unwrap_or_default();
         write_atomic(&path, &bytes, false)
@@ -153,6 +265,7 @@ impl AcmeStorage {
         if !combined.ends_with(b"\n") {
             combined.push(b'\n');
         }
+        let combined = ZeroizingBytes::new(combined);
         write_atomic(&certs_dir.join(format!("{base}.pem")), &combined, true)?;
         Ok(())
     }
@@ -169,10 +282,17 @@ impl AcmeStorage {
             let path = entry.path();
             match path.extension().and_then(|e| e.to_str()) {
                 Some("pem") => {
-                    let Ok(bundle) = fs::read(&path) else {
+                    let Ok(raw_bundle) = crate::util::read_bounded_regular_file(
+                        &path,
+                        "ACME cert bundle",
+                        MAX_TLS_FILE_BYTES as u64,
+                        true,
+                    ) else {
                         continue;
                     };
-                    let (cert_pem, key_pem) = split_combined_pem(&bundle);
+                    let bundle = ZeroizingBytes::new(raw_bundle);
+                    let (cert_pem, key_pem_raw) = split_combined_pem(&bundle);
+                    let key_pem = ZeroizingBytes::new(key_pem_raw);
                     if cert_pem.is_empty() || key_pem.is_empty() {
                         continue;
                     }
@@ -190,9 +310,23 @@ impl AcmeStorage {
                     if !key_path.exists() {
                         continue;
                     }
-                    let (Ok(cert_pem), Ok(key_pem)) = (fs::read(&path), fs::read(&key_path)) else {
+                    let (Ok(cert_pem), Ok(key_pem_raw)) = (
+                        crate::util::read_bounded_regular_file(
+                            &path,
+                            "ACME cert file",
+                            MAX_TLS_FILE_BYTES as u64,
+                            true,
+                        ),
+                        crate::util::read_bounded_regular_file(
+                            &key_path,
+                            "ACME key file",
+                            MAX_TLS_FILE_BYTES as u64,
+                            true,
+                        ),
+                    ) else {
                         continue;
                     };
+                    let key_pem = ZeroizingBytes::new(key_pem_raw);
                     match parse_cert_metadata(&cert_pem, &key_pem) {
                         Ok(cert) => out.push(cert),
                         Err(e) => warn!(
@@ -214,23 +348,25 @@ impl AcmeStorage {
     pub fn import_traefik_acme_json(&self, path: &Path) -> usize {
         // Read-only migration import follows symlinks (e.g. Kubernetes Secret volume mounts)
         // while still bounding size and rejecting FIFOs/device nodes.
-        let bytes = match crate::util::read_bounded_regular_file(
-            path,
-            "acme.json",
-            MAX_ACME_JSON_BYTES,
-            true,
-        ) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return 0,
-            Err(e) => {
-                warn!(
-                    path = %path.display(),
-                    error = %e,
-                    "failed to read Traefik acme.json for migration import"
-                );
-                return 0;
-            }
-        };
+        let bytes = ZeroizingBytes::new(
+            match crate::util::read_bounded_regular_file(
+                path,
+                "acme.json",
+                MAX_ACME_JSON_BYTES,
+                true,
+            ) {
+                Ok(b) => b,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return 0,
+                Err(e) => {
+                    warn!(
+                        path = %path.display(),
+                        error = %e,
+                        "failed to read Traefik acme.json for migration import"
+                    );
+                    return 0;
+                }
+            },
+        );
         let Ok(root) = serde_json::from_slice::<HashMap<String, serde_json::Value>>(&bytes) else {
             warn!(path = %path.display(), "failed to parse Traefik acme.json for migration import");
             return 0;
@@ -248,12 +384,13 @@ impl AcmeStorage {
                 else {
                     continue;
                 };
-                let (Ok(cert_pem), Ok(key_pem)) = (
+                let (Ok(cert_pem), Ok(key_pem_raw)) = (
                     BASE64_STD.decode(entry.certificate.trim()),
                     BASE64_STD.decode(entry.key.trim()),
                 ) else {
                     continue;
                 };
+                let key_pem = ZeroizingBytes::new(key_pem_raw);
                 if let Ok(meta) = parse_cert_metadata(&cert_pem, &key_pem) {
                     if !meta.is_expired() {
                         let main = entry
@@ -282,8 +419,17 @@ impl AcmeStorage {
         for (base, (main, meta)) in best_by_base {
             // 1. Never overwrite a newer valid certificate already stored at the exact target path.
             let dest_pem = certs_dir.join(format!("{base}.pem"));
-            let dest_has_newer = fs::read(&dest_pem).ok().is_some_and(|bundle| {
-                let (c_pem, k_pem) = split_combined_pem(&bundle);
+            let dest_has_newer = crate::util::read_bounded_regular_file(
+                &dest_pem,
+                "stored ACME bundle",
+                MAX_TLS_FILE_BYTES as u64,
+                true,
+            )
+            .ok()
+            .is_some_and(|raw_bundle| {
+                let bundle = ZeroizingBytes::new(raw_bundle);
+                let (c_pem, k_pem_raw) = split_combined_pem(&bundle);
+                let k_pem = ZeroizingBytes::new(k_pem_raw);
                 parse_cert_metadata(&c_pem, &k_pem)
                     .is_ok_and(|cur| !cur.is_expired() && cur.not_after_unix >= meta.not_after_unix)
             });
@@ -398,26 +544,37 @@ pub fn sync_traefik_acme_json_with_options(
         by_resolver.entry(default_res.to_string()).or_default();
     }
 
+    // Acquire an exclusive advisory lock around the read-modify-write cycle on `acme.json`
+    // so concurrent Axle instances sharing storage cannot silently lose each other's updates.
+    let lock_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let _ = fs::create_dir_all(lock_dir);
+    let _lock = acquire_dir_lock(lock_dir);
+
     let (file_existed, mut root) = match read_regular_file_capped(path, MAX_ACME_JSON_BYTES)? {
         None => (false, serde_json::Map::new()),
-        Some(existing_bytes) if existing_bytes.trim_ascii().is_empty() => {
-            (true, serde_json::Map::new())
-        }
         Some(existing_bytes) => {
-            let parsed: serde_json::Value =
-                serde_json::from_slice(&existing_bytes).map_err(|e| {
+            let existing_bytes = ZeroizingBytes::new(existing_bytes);
+            if existing_bytes.trim_ascii().is_empty() {
+                (true, serde_json::Map::new())
+            } else {
+                let parsed: serde_json::Value =
+                    serde_json::from_slice(&existing_bytes).map_err(|e| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("existing acme.json is not valid JSON: {e}"),
+                        )
+                    })?;
+                let obj = parsed.as_object().cloned().ok_or_else(|| {
                     std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
-                        format!("existing acme.json is not valid JSON: {e}"),
+                        "existing acme.json root is not a JSON object",
                     )
                 })?;
-            let obj = parsed.as_object().cloned().ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "existing acme.json root is not a JSON object",
-                )
-            })?;
-            (true, obj)
+                (true, obj)
+            }
         }
     };
 
@@ -593,8 +750,10 @@ pub fn sync_traefik_acme_json_with_options(
             fs::create_dir_all(parent)?;
         }
     }
-    let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(root))
-        .map_err(|e| std::io::Error::other(format!("failed to serialize acme.json: {e}")))?;
+    let bytes = ZeroizingBytes::new(
+        serde_json::to_vec_pretty(&serde_json::Value::Object(root))
+            .map_err(|e| std::io::Error::other(format!("failed to serialize acme.json: {e}")))?,
+    );
     write_atomic(path, &bytes, true)?;
     info!(
         count = synced_total,
@@ -864,6 +1023,77 @@ fn sanitize_domain_filename(domain: &str) -> String {
         .collect()
 }
 
+#[cfg(unix)]
+struct DirLockGuard(fs::File);
+
+#[cfg(unix)]
+impl Drop for DirLockGuard {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: `self.0` is an open file descriptor owned by this guard.
+        unsafe {
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn acquire_dir_lock(dir: &Path) -> Option<DirLockGuard> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let lock_path = dir.join(".acme.lock");
+    let file = match OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            warn!(path = %lock_path.display(), error = %e, "failed to open ACME advisory lock file");
+            return None;
+        }
+    };
+    loop {
+        // SAFETY: `file` is a valid open file descriptor.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc == 0 {
+            return Some(DirLockGuard(file));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            warn!(path = %lock_path.display(), error = %err, "failed to acquire ACME advisory flock");
+            return None;
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn acquire_dir_lock(_dir: &Path) -> Option<()> {
+    None
+}
+
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        if let Some(parent) = path.parent() {
+            let dir = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            if let Ok(d) = fs::File::open(dir) {
+                let _ = d.sync_all();
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
 /// Atomically write a file via a unique temp path in the same directory created with `0600` mode
 /// before writing secret bytes (eliminating world-readable TOCTOU windows and `.tmp` collisions).
 fn write_atomic(path: &Path, data: &[u8], secret: bool) -> std::io::Result<()> {
@@ -896,6 +1126,7 @@ fn write_atomic(path: &Path, data: &[u8], secret: bool) -> std::io::Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
+    sync_parent_dir(path);
     Ok(())
 }
 

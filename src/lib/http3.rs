@@ -1,4 +1,4 @@
-//! Native HTTP/3 (QUIC) server built on `quinn` + `h3` + `rustls` (ring, zero OpenSSL).
+//! Native HTTP/3 (QUIC) server built on `quinn` + `h3` + `rustls` (aws-lc-rs, zero OpenSSL).
 //!
 //! Shares Axle's exact `ArcSwap<GatewayState>` and `TlsAcceptorHolder` so certificate rotations
 //! (SIGHUP, Kubernetes TLS Secret updates, ACME renewals) take effect automatically on new QUIC
@@ -117,6 +117,27 @@ const H3_FORBIDDEN_RESPONSE_HEADERS: [HeaderName; 6] = [
     HeaderName::from_static("keep-alive"),
     HeaderName::from_static("proxy-connection"),
 ];
+
+const H3_FORBIDDEN_TRAILER_HEADERS: [HeaderName; 9] = [
+    http::header::CONNECTION,
+    http::header::TRANSFER_ENCODING,
+    http::header::UPGRADE,
+    http::header::TE,
+    HeaderName::from_static("keep-alive"),
+    HeaderName::from_static("proxy-connection"),
+    http::header::HOST,
+    http::header::CONTENT_LENGTH,
+    http::header::TRAILER,
+];
+
+fn validate_h3_request_trailers(trailers: &http::HeaderMap) -> Result<(), &'static str> {
+    for forbidden in &H3_FORBIDDEN_TRAILER_HEADERS {
+        if trailers.contains_key(forbidden) {
+            return Err("HTTP/3 request trailers contain RFC 9114 forbidden header");
+        }
+    }
+    Ok(())
+}
 
 /// Poll `fut` once immediately before allocating/registering a Tokio timer wheel entry.
 /// On hot QUIC streams where request headers or send window space are already ready, this
@@ -655,6 +676,10 @@ async fn handle_h3_stream(
         }
     };
 
+    // Exempt only streaming gRPC requests (no fixed Content-Length) from per-chunk
+    // `header_read_timeout`; fixed-length requests and post-DATA trailers remain bounded.
+    let is_grpc_stream_req =
+        crate::proxy::l7::is_grpc_content_type(&parts.headers) && declared_cl.is_none();
     let body_idle_timeout = ctx
         .header_read_timeout
         .min(crate::config::duration::MAX_SAFE_DURATION);
@@ -669,51 +694,69 @@ async fn handle_h3_stream(
             let mut received_bytes: u64 = initial_received;
             let mut empty_frames: u8 = 0;
             loop {
-                tokio::select! {
+                let next_res = tokio::select! {
                     biased;
                     _ = tx.closed() => {
                         recv_stream.stop_sending(h3::error::Code::H3_NO_ERROR);
                         return;
                     }
-                    res = tokio::time::timeout(body_idle_timeout, recv_stream.recv_data()) => {
-                        match res {
-                            Ok(Ok(Some(mut chunk))) => {
-                                let bytes = chunk.copy_to_bytes(chunk.remaining());
-                                if !bytes.is_empty() {
-                                    empty_frames = 0;
-                                    received_bytes = received_bytes.saturating_add(bytes.len() as u64);
-                                    if let Some(expected) = declared_cl {
-                                        if received_bytes > expected {
-                                            recv_stream.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
-                                            let _ = tx.send(Err("HTTP/3 request body exceeded Content-Length".into())).await;
-                                            return;
-                                        }
-                                    }
-                                    if tx.send(Ok(Frame::data(bytes))).await.is_err() {
-                                        recv_stream.stop_sending(h3::error::Code::H3_NO_ERROR);
-                                        return;
-                                    }
-                                } else {
-                                    empty_frames = empty_frames.saturating_add(1);
-                                    if empty_frames > MAX_CONSECUTIVE_EMPTY_DATA_FRAMES {
-                                        recv_stream.stop_sending(h3::error::Code::H3_REQUEST_INCOMPLETE);
-                                        let _ = tx.send(Err("HTTP/3 too many consecutive empty DATA frames".into())).await;
-                                        return;
-                                    }
+                    res = async {
+                        if is_grpc_stream_req {
+                            // Long-lived gRPC client/bidi streams may pause longer than
+                            // `header_read_timeout` between messages; rely on QUIC transport idle
+                            // timeout and downstream cancellation (`tx.closed()`).
+                            Ok(recv_stream.recv_data().await)
+                        } else {
+                            timeout_fast(body_idle_timeout, recv_stream.recv_data()).await
+                        }
+                    } => res,
+                };
+                match next_res {
+                    Ok(Ok(Some(mut chunk))) => {
+                        let bytes = chunk.copy_to_bytes(chunk.remaining());
+                        if !bytes.is_empty() {
+                            empty_frames = 0;
+                            received_bytes = received_bytes.saturating_add(bytes.len() as u64);
+                            if let Some(expected) = declared_cl {
+                                if received_bytes > expected {
+                                    recv_stream.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
+                                    let _ = tx
+                                        .send(Err(
+                                            "HTTP/3 request body exceeded Content-Length".into()
+                                        ))
+                                        .await;
+                                    return;
                                 }
                             }
-                            Ok(Ok(None)) => break,
-                            Ok(Err(e)) => {
-                                recv_stream.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
-                                let _ = tx.send(Err(e.to_string())).await;
+                            if tx.send(Ok(Frame::data(bytes))).await.is_err() {
+                                recv_stream.stop_sending(h3::error::Code::H3_NO_ERROR);
                                 return;
                             }
-                            Err(_) => {
+                        } else {
+                            empty_frames = empty_frames.saturating_add(1);
+                            if empty_frames > MAX_CONSECUTIVE_EMPTY_DATA_FRAMES {
                                 recv_stream.stop_sending(h3::error::Code::H3_REQUEST_INCOMPLETE);
-                                let _ = tx.send(Err("HTTP/3 request body read timed out".into())).await;
+                                let _ = tx
+                                    .send(Err(
+                                        "HTTP/3 too many consecutive empty DATA frames".into()
+                                    ))
+                                    .await;
                                 return;
                             }
                         }
+                    }
+                    Ok(Ok(None)) => break,
+                    Ok(Err(e)) => {
+                        recv_stream.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
+                        let _ = tx.send(Err(e.to_string())).await;
+                        return;
+                    }
+                    Err(()) => {
+                        recv_stream.stop_sending(h3::error::Code::H3_REQUEST_INCOMPLETE);
+                        let _ = tx
+                            .send(Err("HTTP/3 request body read timed out".into()))
+                            .await;
+                        return;
                     }
                 }
             }
@@ -726,31 +769,45 @@ async fn handle_h3_stream(
                     return;
                 }
             }
-            tokio::select! {
+            let trailer_res = tokio::select! {
                 biased;
                 _ = tx.closed() => {
                     recv_stream.stop_sending(h3::error::Code::H3_NO_ERROR);
+                    return;
                 }
-                res = tokio::time::timeout(body_idle_timeout, recv_stream.recv_trailers()) => {
-                    match res {
-                        Ok(Ok(Some(trailers))) => {
-                            let _ = tx.send(Ok(Frame::trailers(trailers))).await;
-                        }
-                        Ok(Ok(None)) => {}
-                        Ok(Err(e)) => {
-                            recv_stream.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
-                            let _ = tx.send(Err(e.to_string())).await;
-                        }
-                        Err(_) => {
-                            recv_stream.stop_sending(h3::error::Code::H3_REQUEST_INCOMPLETE);
-                            let _ = tx.send(Err("HTTP/3 request trailers read timed out".into())).await;
-                        }
+                res = timeout_fast(body_idle_timeout, recv_stream.recv_trailers()) => res,
+            };
+            match trailer_res {
+                Ok(Ok(Some(trailers))) => {
+                    if let Err(reason) = validate_h3_request_trailers(&trailers) {
+                        recv_stream.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
+                        let _ = tx.send(Err(reason.into())).await;
+                        return;
                     }
+                    let _ = tx.send(Ok(Frame::trailers(trailers))).await;
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(e)) => {
+                    recv_stream.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
+                    let _ = tx.send(Err(e.to_string())).await;
+                }
+                Err(()) => {
+                    recv_stream.stop_sending(h3::error::Code::H3_REQUEST_INCOMPLETE);
+                    let _ = tx
+                        .send(Err("HTTP/3 request trailers read timed out".into()))
+                        .await;
                 }
             }
         });
         rx
     };
+
+    // Load `state` before body assembly (`load_full()` rather than holding an `arc_swap::Guard`
+    // across `.await` so multiplexed HTTP/3 streams never exhaust `arc_swap`'s 8 per-thread fast
+    // debt slots) so we can bound inline small-body buffering against `server.max_body_bytes`.
+    let state = ctx.state_holder.load_full();
+    const INLINE_H3_BODY_LIMIT: usize = 64 * 1024;
+    let inline_body_cap = INLINE_H3_BODY_LIMIT.min(state.config.server.max_body_bytes);
 
     let req_body = if should_probe_empty_body(&parts, declared_cl) {
         // Probe the receive stream inline using `timeout_fast` (zero timer-wheel / `clock_gettime`
@@ -823,9 +880,27 @@ async fn handle_h3_stream(
             let rx = spawn_body_pump(recv_stream, first_bytes.len() as u64);
             IncomingReqBody::PrefixedChannel(Box::new((first_bytes, rx)))
         } else {
-            match timeout_fast(body_idle_timeout, recv_stream.recv_trailers()).await {
+            let trailer_timeout = match probe_deadline {
+                Some(dl) => match dl.checked_duration_since(tokio::time::Instant::now()) {
+                    Some(rem) if !rem.is_zero() => rem,
+                    _ => {
+                        debug!(peer = %peer_addr, "HTTP/3 request trailer probe exceeded total deadline");
+                        recv_stream.stop_sending(h3::error::Code::H3_REQUEST_INCOMPLETE);
+                        send_stream.stop_stream(h3::error::Code::H3_REQUEST_INCOMPLETE);
+                        return;
+                    }
+                },
+                None => body_idle_timeout,
+            };
+            match timeout_fast(trailer_timeout, recv_stream.recv_trailers()).await {
                 Ok(Ok(None)) => IncomingReqBody::Buffered(Bytes::new()),
                 Ok(Ok(Some(trailers))) => {
+                    if let Err(reason) = validate_h3_request_trailers(&trailers) {
+                        debug!(peer = %peer_addr, reason, "rejecting malformed HTTP/3 request trailers");
+                        recv_stream.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
+                        send_stream.stop_stream(h3::error::Code::H3_MESSAGE_ERROR);
+                        return;
+                    }
                     let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, String>>(1);
                     let _ = tx.try_send(Ok(Frame::trailers(trailers)));
                     IncomingReqBody::Channel(rx)
@@ -844,14 +919,171 @@ async fn handle_h3_stream(
                 }
             }
         }
+    } else if let Some(expected_cl) = declared_cl.filter(|&cl| {
+        !is_grpc_stream_req
+            && !parts.headers.contains_key(http::header::EXPECT)
+            && cl > 0
+            && cl <= inline_body_cap as u64
+    }) {
+        // Inline small-body fast path (`0 < Content-Length <= 64 KiB`): collect directly without
+        // allocating an `mpsc::channel` or calling `tokio::spawn`, so small HTTP/3 POST/PUT/PATCH
+        // requests stay on `IncomingReqBody::Buffered` (enabling `fast_http1` and avoiding per-req
+        // task spawn + channel hop overhead) while preserving exact RFC 9114 Content-Length,
+        // empty-DATA DoS cap, timeout, and trailer validation semantics.
+        let expected = expected_cl as usize;
+        let mut single: Option<Bytes> = None;
+        let mut multi: Option<bytes::BytesMut> = None;
+        let mut received: usize = 0;
+        let mut empty_frames: u8 = 0;
+        // Lazily arm a total deadline if the small body spans multiple chunks or empty frames so
+        // a slowloris peer dribbling 1 byte per chunk cannot exceed `body_idle_timeout` total,
+        // while keeping zero `Instant::now()` overhead on the common 1-chunk fast path.
+        let mut inline_deadline: Option<tokio::time::Instant> = None;
+        loop {
+            let step_timeout = match inline_deadline {
+                Some(dl) => match dl.checked_duration_since(tokio::time::Instant::now()) {
+                    Some(rem) if !rem.is_zero() => rem,
+                    _ => {
+                        debug!(peer = %peer_addr, "HTTP/3 inline request body exceeded total deadline");
+                        recv_stream.stop_sending(h3::error::Code::H3_REQUEST_INCOMPLETE);
+                        send_stream.stop_stream(h3::error::Code::H3_REQUEST_INCOMPLETE);
+                        return;
+                    }
+                },
+                None => body_idle_timeout,
+            };
+            match timeout_fast(step_timeout, recv_stream.recv_data()).await {
+                Ok(Ok(Some(mut chunk))) => {
+                    let bytes = chunk.copy_to_bytes(chunk.remaining());
+                    if bytes.is_empty() {
+                        empty_frames = empty_frames.saturating_add(1);
+                        if empty_frames > MAX_CONSECUTIVE_EMPTY_DATA_FRAMES {
+                            debug!(peer = %peer_addr, "rejecting HTTP/3 stream with excessive empty DATA frames");
+                            recv_stream.stop_sending(h3::error::Code::H3_REQUEST_INCOMPLETE);
+                            send_stream.stop_stream(h3::error::Code::H3_REQUEST_INCOMPLETE);
+                            return;
+                        }
+                        inline_deadline.get_or_insert_with(|| {
+                            crate::proxy::l7::upstream::deadline_after(
+                                tokio::time::Instant::now(),
+                                body_idle_timeout,
+                            )
+                        });
+                        continue;
+                    }
+                    empty_frames = 0;
+                    let Some(next_received) = received.checked_add(bytes.len()) else {
+                        recv_stream.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
+                        send_stream.stop_stream(h3::error::Code::H3_MESSAGE_ERROR);
+                        return;
+                    };
+                    if next_received > expected {
+                        debug!(peer = %peer_addr, "HTTP/3 request body exceeded Content-Length");
+                        recv_stream.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
+                        send_stream.stop_stream(h3::error::Code::H3_MESSAGE_ERROR);
+                        return;
+                    }
+                    received = next_received;
+                    if let Some(buf) = multi.as_mut() {
+                        buf.extend_from_slice(&bytes);
+                    } else if single.is_none() && received == expected {
+                        // Zero-copy 1-chunk fast path (common case for small QUIC POSTs).
+                        single = Some(bytes);
+                    } else {
+                        // Scale initial capacity with wire bytes actually received (capped at
+                        // 4 KiB) so unauthenticated peers advertising `Content-Length: 65536` with
+                        // 1-byte chunks cannot amplify pre-auth RAM allocation by 64,000x.
+                        let prev_len = single.as_ref().map_or(0, Bytes::len);
+                        let received_so_far = prev_len.saturating_add(bytes.len());
+                        let init_cap = received_so_far
+                            .saturating_mul(2)
+                            .clamp(256, 4096)
+                            .min(expected)
+                            .max(received_so_far);
+                        let mut buf = bytes::BytesMut::with_capacity(init_cap);
+                        if let Some(prev) = single.take() {
+                            buf.extend_from_slice(&prev);
+                        }
+                        buf.extend_from_slice(&bytes);
+                        multi = Some(buf);
+                        inline_deadline.get_or_insert_with(|| {
+                            crate::proxy::l7::upstream::deadline_after(
+                                tokio::time::Instant::now(),
+                                body_idle_timeout,
+                            )
+                        });
+                    }
+                }
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => {
+                    debug!(peer = %peer_addr, error = %e, "HTTP/3 request body read failed");
+                    recv_stream.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
+                    send_stream.stop_stream(h3::error::Code::H3_MESSAGE_ERROR);
+                    return;
+                }
+                Err(()) => {
+                    debug!(peer = %peer_addr, "HTTP/3 request body read timed out");
+                    recv_stream.stop_sending(h3::error::Code::H3_REQUEST_INCOMPLETE);
+                    send_stream.stop_stream(h3::error::Code::H3_REQUEST_INCOMPLETE);
+                    return;
+                }
+            }
+        }
+        if received != expected {
+            debug!(peer = %peer_addr, "HTTP/3 request body shorter than Content-Length");
+            recv_stream.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
+            send_stream.stop_stream(h3::error::Code::H3_MESSAGE_ERROR);
+            return;
+        }
+        let body_bytes = match (single, multi) {
+            (Some(b), _) => b,
+            (None, Some(buf)) => buf.freeze(),
+            (None, None) => Bytes::new(),
+        };
+        let trailer_timeout = match inline_deadline {
+            Some(dl) => match dl.checked_duration_since(tokio::time::Instant::now()) {
+                Some(rem) if !rem.is_zero() => rem,
+                _ => {
+                    debug!(peer = %peer_addr, "HTTP/3 inline request trailers exceeded total deadline");
+                    recv_stream.stop_sending(h3::error::Code::H3_REQUEST_INCOMPLETE);
+                    send_stream.stop_stream(h3::error::Code::H3_REQUEST_INCOMPLETE);
+                    return;
+                }
+            },
+            None => body_idle_timeout,
+        };
+        match timeout_fast(trailer_timeout, recv_stream.recv_trailers()).await {
+            Ok(Ok(None)) => IncomingReqBody::Buffered(body_bytes),
+            Ok(Ok(Some(trailers))) => {
+                if let Err(reason) = validate_h3_request_trailers(&trailers) {
+                    debug!(peer = %peer_addr, reason, "rejecting malformed HTTP/3 request trailers");
+                    recv_stream.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
+                    send_stream.stop_stream(h3::error::Code::H3_MESSAGE_ERROR);
+                    return;
+                }
+                let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, String>>(2);
+                let _ = tx.try_send(Ok(Frame::data(body_bytes)));
+                let _ = tx.try_send(Ok(Frame::trailers(trailers)));
+                IncomingReqBody::Channel(rx)
+            }
+            Ok(Err(e)) => {
+                debug!(peer = %peer_addr, error = %e, "HTTP/3 request trailers read failed");
+                recv_stream.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
+                send_stream.stop_stream(h3::error::Code::H3_MESSAGE_ERROR);
+                return;
+            }
+            Err(()) => {
+                debug!(peer = %peer_addr, "HTTP/3 request trailers read timed out");
+                recv_stream.stop_sending(h3::error::Code::H3_REQUEST_INCOMPLETE);
+                send_stream.stop_stream(h3::error::Code::H3_REQUEST_INCOMPLETE);
+                return;
+            }
+        }
     } else {
         let rx = spawn_body_pump(recv_stream, 0);
         IncomingReqBody::Channel(rx)
     };
 
-    // Use `load_full()` rather than holding an `arc_swap::Guard` across `.await` so multiplexed
-    // HTTP/3 streams never exhaust `arc_swap`'s 8 per-thread fast debt slots.
-    let state = ctx.state_holder.load_full();
     let write_timeout = state.config.server.write_timeout;
     let idle_timeout = state.config.server.idle_timeout;
     let is_head = parts.method == http::Method::HEAD;
@@ -971,14 +1203,13 @@ async fn handle_h3_stream(
             Ok(frame) => match frame.into_data() {
                 Ok(data) => {
                     if !data.is_empty() {
-                        match tokio::time::timeout(write_timeout, send_stream.send_data(data)).await
-                        {
+                        match timeout_fast(write_timeout, send_stream.send_data(data)).await {
                             Ok(Ok(())) => {}
                             Ok(Err(e)) => {
                                 debug!(peer = %peer_addr, error = %e, "HTTP/3 send_data failed");
                                 return;
                             }
-                            Err(_) => {
+                            Err(()) => {
                                 debug!(peer = %peer_addr, "HTTP/3 send_data timed out");
                                 send_stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
                                 return;
@@ -987,22 +1218,25 @@ async fn handle_h3_stream(
                     }
                 }
                 Err(frame) => {
-                    if let Ok(trailers) = frame.into_trailers() {
-                        match tokio::time::timeout(
-                            write_timeout,
-                            send_stream.send_trailers(trailers),
-                        )
-                        .await
-                        {
-                            Ok(Ok(())) => {}
-                            Ok(Err(e)) => {
-                                debug!(peer = %peer_addr, error = %e, "HTTP/3 send_trailers failed");
-                                return;
-                            }
-                            Err(_) => {
-                                debug!(peer = %peer_addr, "HTTP/3 send_trailers timed out");
-                                send_stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
-                                return;
+                    if let Ok(mut trailers) = frame.into_trailers() {
+                        for forbidden in &H3_FORBIDDEN_TRAILER_HEADERS {
+                            trailers.remove(forbidden);
+                        }
+                        if !trailers.is_empty() {
+                            match timeout_fast(write_timeout, send_stream.send_trailers(trailers))
+                                .await
+                            {
+                                Ok(Ok(())) => {}
+                                Ok(Err(e)) => {
+                                    debug!(peer = %peer_addr, error = %e, "HTTP/3 send_trailers failed");
+                                    send_stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
+                                    return;
+                                }
+                                Err(()) => {
+                                    debug!(peer = %peer_addr, "HTTP/3 send_trailers timed out");
+                                    send_stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
+                                    return;
+                                }
                             }
                         }
                     }
@@ -1016,10 +1250,39 @@ async fn handle_h3_stream(
         }
     }
 
-    if tokio::time::timeout(write_timeout, send_stream.finish())
+    if timeout_fast(write_timeout, send_stream.finish())
         .await
         .is_err()
     {
         send_stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::HeaderValue;
+
+    #[test]
+    fn validate_h3_request_trailers_allows_grpc_and_rejects_forbidden_headers() {
+        let mut valid = http::HeaderMap::new();
+        valid.insert(
+            HeaderName::from_static("grpc-status"),
+            HeaderValue::from_static("0"),
+        );
+        valid.insert(
+            HeaderName::from_static("grpc-message"),
+            HeaderValue::from_static("ok"),
+        );
+        assert!(validate_h3_request_trailers(&valid).is_ok());
+
+        for forbidden in &H3_FORBIDDEN_TRAILER_HEADERS {
+            let mut bad = valid.clone();
+            bad.insert(forbidden.clone(), HeaderValue::from_static("1"));
+            assert!(
+                validate_h3_request_trailers(&bad).is_err(),
+                "expected forbidden trailer '{forbidden}' to be rejected"
+            );
+        }
     }
 }

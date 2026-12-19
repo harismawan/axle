@@ -1027,6 +1027,11 @@ impl RateLimiter {
         }
     }
 
+    #[inline]
+    fn fold_key_hash_to_ip_bucket(h: [u8; 16]) -> IpBucketKey {
+        IpBucketKey::V6Prefix(u64::from_be_bytes(h[..8].try_into().unwrap()))
+    }
+
     /// Track an `IdentityBucketKey` in the local bounded key table for cluster `Exact` mode.
     /// Returns `false` when the table is saturated so callers route to the shared overflow Redis key.
     #[inline]
@@ -1035,7 +1040,9 @@ impl RateLimiter {
             RateLimiterInner::Global(_) => true,
             RateLimiterInner::PerIp(table) => match id_key {
                 IdentityBucketKey::Ip(ip_key) => table.admit_key_bounded(ip_key),
-                IdentityBucketKey::KeyHash(_) => true,
+                IdentityBucketKey::KeyHash(h) => {
+                    table.admit_key_bounded(Self::fold_key_hash_to_ip_bucket(h))
+                }
             },
             RateLimiterInner::PerKey(pk) => pk.table.admit_key_bounded(id_key),
         }
@@ -1178,9 +1185,7 @@ impl RateLimiter {
             RateLimiterInner::PerIp(table) => {
                 let ip_key = match key {
                     IdentityBucketKey::Ip(ip) => ip,
-                    IdentityBucketKey::KeyHash(h) => {
-                        IpBucketKey::V6Prefix(u64::from_ne_bytes(h[..8].try_into().unwrap()))
-                    }
+                    IdentityBucketKey::KeyHash(h) => Self::fold_key_hash_to_ip_bucket(h),
                 };
                 table.check(ip_key, now, count_batch, &self.batched_active)
             }
@@ -1286,9 +1291,7 @@ impl RateLimiter {
             RateLimiterInner::PerIp(table) => {
                 let ip_key = key.map(|k| match k {
                     IdentityBucketKey::Ip(ip) => ip,
-                    IdentityBucketKey::KeyHash(h) => {
-                        IpBucketKey::V6Prefix(u64::from_ne_bytes(h[..8].try_into().unwrap()))
-                    }
+                    IdentityBucketKey::KeyHash(h) => Self::fold_key_hash_to_ip_bucket(h),
                 });
                 table.apply_shared_debt_at(ip_key, debt, reference);
             }
@@ -2163,5 +2166,23 @@ mod tests {
             past_50_days - 1_000,
             stale_ms
         ));
+    }
+
+    #[test]
+    fn admit_exact_identity_bounds_key_hash_on_per_ip_limiter() {
+        let rl = RateLimiter::from_config_with_limits(
+            &ip_cfg(10.0, 10),
+            2,
+            10_000,
+            Duration::from_secs(60),
+            10_000,
+        );
+        let k1 = IdentityBucketKey::from_identity_bytes(b"host-a.example.com");
+        let k2 = IdentityBucketKey::from_identity_bytes(b"host-b.example.com");
+        let k3 = IdentityBucketKey::from_identity_bytes(b"host-c.example.com");
+        assert!(rl.admit_exact_identity(k1));
+        assert!(rl.admit_exact_identity(k2));
+        // 3rd distinct KeyHash exceeds max_buckets=2 -> must route to overflow (return false).
+        assert!(!rl.admit_exact_identity(k3));
     }
 }

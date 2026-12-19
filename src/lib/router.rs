@@ -1,11 +1,16 @@
 use crate::config::compiled::{normalize_k8s_prefix, CompiledEndpoint};
 use crate::config::{ConfigError, ListenerProtocol, PathType};
+use crate::sharded_map::SeededFastBuildHasher;
 use http::{HeaderMap, Method};
 use smallvec::SmallVec;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::net::Ipv6Addr;
 use std::sync::Arc;
+
+/// Immutable operator-configured routing map using a per-instance randomly-seeded 64-bit
+/// fast hasher (entries come solely from trusted config, never untrusted request input).
+type FastMap<K, V> = HashMap<K, V, SeededFastBuildHasher>;
 
 #[cold]
 #[inline(never)]
@@ -426,12 +431,12 @@ impl RouteSlot {
     }
 }
 
-/// Segment-boundary prefix routing table backed by `HashMap<String, RouteSlot>`.
+/// Segment-boundary prefix routing table backed by `FastMap<String, RouteSlot>`.
 /// Lookups walk `/`-delimited slices of `path` from longest to shortest in O(path_segments)
 /// with zero heap allocations instead of O(routes) linear scanning.
 #[derive(Default)]
 struct PrefixMap {
-    routes: HashMap<String, RouteSlot>,
+    routes: FastMap<String, RouteSlot>,
     max_prefix_len: usize,
 }
 
@@ -557,7 +562,7 @@ fn has_unescaped_catchall(path: &str) -> bool {
 /// when their header/query predicates do not match.
 #[derive(Default)]
 struct TemplateRouter {
-    static_routes: HashMap<String, RouteSlot>,
+    static_routes: FastMap<String, RouteSlot>,
     dynamic_routes: Option<matchit::Router<RouteSlot>>,
     catchall_fallback: Option<matchit::Router<RouteSlot>>,
 }
@@ -756,8 +761,8 @@ impl<T> MethodMap<T> {
 /// `ANY` fallback, Kubernetes segment-boundary `Prefix` routes, and Gateway API header/query predicates.
 #[derive(Default)]
 struct MethodRouter {
-    exact_by_method: MethodMap<HashMap<String, RouteSlot>>,
-    exact_any_method: HashMap<String, RouteSlot>,
+    exact_by_method: MethodMap<FastMap<String, RouteSlot>>,
+    exact_any_method: FastMap<String, RouteSlot>,
     by_method: MethodMap<TemplateRouter>,
     any_method: Option<TemplateRouter>,
     prefix_by_method: MethodMap<PrefixMap>,
@@ -1182,9 +1187,9 @@ impl MethodRouter {
 
 /// Per-listener-protocol routing table partitioned by exact host, wildcard suffix, and unscoped default.
 struct RouterTable {
-    exact_hosts: HashMap<String, MethodRouter>,
+    exact_hosts: FastMap<String, MethodRouter>,
     /// Keyed by lowercase suffix after `*.` (e.g. `"example.com"` for `"*.example.com"`).
-    wildcard_hosts: HashMap<String, MethodRouter>,
+    wildcard_hosts: FastMap<String, MethodRouter>,
     min_wildcard_suffix_len: usize,
     max_wildcard_suffix_len: usize,
     default_routes: MethodRouter,
@@ -1195,8 +1200,8 @@ impl RouterTable {
     fn build<'a>(
         endpoints: impl Iterator<Item = &'a Arc<CompiledEndpoint>>,
     ) -> Result<Self, ConfigError> {
-        let mut exact_hosts: HashMap<String, MethodRouter> = HashMap::new();
-        let mut wildcard_hosts: HashMap<String, MethodRouter> = HashMap::new();
+        let mut exact_hosts: FastMap<String, MethodRouter> = FastMap::default();
+        let mut wildcard_hosts: FastMap<String, MethodRouter> = FastMap::default();
         let mut default_routes = MethodRouter::default();
 
         for ep in endpoints {
@@ -1374,40 +1379,12 @@ pub struct CompiledTraefikRoute {
     pub endpoint: Arc<CompiledEndpoint>,
 }
 
-/// Fast non-cryptographic FNV-1a hasher for static config-only host lookup tables
-/// (keys come solely from trusted operator config, so HashDoS cannot inject entries).
-#[cfg(feature = "pangolin")]
-#[derive(Default)]
-struct Fnv1aHasher(u64);
-
-#[cfg(feature = "pangolin")]
-impl std::hash::Hasher for Fnv1aHasher {
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let mut h = if self.0 == 0 {
-            0xcbf2_9ce4_8422_2325
-        } else {
-            self.0
-        };
-        for &b in bytes {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        self.0 = h;
-    }
-
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-}
-
 /// Per-protocol exact-host + fallback index over priority-sorted `traefik_routes` indices.
 #[cfg(feature = "pangolin")]
 #[derive(Default)]
 struct TraefikProtocolIndex {
     /// Lowercase exact host -> sorted indices into `Router::traefik_routes` (highest priority first).
-    by_host: HashMap<String, Vec<usize>, std::hash::BuildHasherDefault<Fnv1aHasher>>,
+    by_host: FastMap<String, Vec<usize>>,
     /// Routes that can match arbitrary hosts (`HostRegexp`, negated `Host`, hostless rules),
     /// stored in priority order (ascending index into `traefik_routes`).
     fallback: Vec<usize>,

@@ -2,14 +2,127 @@ use parking_lot::{MappedRwLockReadGuard, RwLock, RwLockReadGuard};
 use std::borrow::Borrow;
 use std::collections::hash_map::{Entry, RandomState};
 use std::collections::HashMap;
-use std::hash::{BuildHasher, Hash};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+const FAST_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
+
+/// Fast, per-instance randomly-seeded 64-bit hasher (`FxHash`-style word-at-a-time mixing with
+/// 64-bit avalanche finalization so both low bucket indices and `hashbrown`'s top-7 H2 tag bits
+/// stay uniformly distributed).
+///
+/// Safe for:
+/// - Shard selection in [`ShardedMap`] (while inner shards default to `RandomState` SipHash),
+/// - Immutable operator-configured lookup tables (`RouterTable`), and
+/// - Pre-hashed or operator-bounded keys (SHA-256 `[u8; 32]`, metric labels, verified disk paths).
+#[derive(Clone)]
+pub struct SeededFastBuildHasher {
+    seed: u64,
+}
+
+impl SeededFastBuildHasher {
+    #[inline]
+    pub fn new() -> Self {
+        let seed = RandomState::new().hash_one(0x9e37_79b9_7f4a_7c15u64) | 1;
+        Self { seed }
+    }
+}
+
+impl Default for SeededFastBuildHasher {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub struct SeededFastHasher {
+    hash: u64,
+}
+
+impl SeededFastHasher {
+    #[inline(always)]
+    fn mix_word(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(FAST_HASH_K);
+    }
+}
+
+impl Hasher for SeededFastHasher {
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let word = u64::from_ne_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            self.mix_word(word);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let word = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64;
+            self.mix_word(word);
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            let word = u16::from_ne_bytes([bytes[0], bytes[1]]) as u64;
+            self.mix_word(word);
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            self.mix_word(b as u64);
+        }
+    }
+
+    #[inline(always)]
+    fn write_u8(&mut self, i: u8) {
+        self.mix_word(i as u64);
+    }
+
+    #[inline(always)]
+    fn write_u16(&mut self, i: u16) {
+        self.mix_word(i as u64);
+    }
+
+    #[inline(always)]
+    fn write_u32(&mut self, i: u32) {
+        self.mix_word(i as u64);
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.mix_word(i);
+    }
+
+    #[inline(always)]
+    fn write_usize(&mut self, i: usize) {
+        self.mix_word(i as u64);
+    }
+
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        let mut h = self.hash;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^ (h >> 33)
+    }
+}
+
+impl BuildHasher for SeededFastBuildHasher {
+    type Hasher = SeededFastHasher;
+
+    #[inline(always)]
+    fn build_hasher(&self) -> Self::Hasher {
+        SeededFastHasher { hash: self.seed }
+    }
+}
 
 #[repr(align(64))]
 struct CachePadded<T>(T);
 
-type Shard<K, V> = CachePadded<RwLock<HashMap<K, V>>>;
+type Shard<K, V, S> = CachePadded<RwLock<HashMap<K, V, S>>>;
+
+/// Sharded map using [`SeededFastBuildHasher`] inside each shard (only for pre-hashed or
+/// operator-bounded keys where untrusted callers cannot inject arbitrary HashDoS keys).
+pub type FastShardedMap<K, V> = ShardedMap<K, V, SeededFastBuildHasher>;
 
 /// Read guard over a value inside a [`ShardedMap`], holding only its shard's shared read lock.
 pub struct Ref<'a, V> {
@@ -32,27 +145,28 @@ impl<V> Deref for Ref<'_, V> {
     }
 }
 
-/// Lock-sharded concurrent hash map backed by `parking_lot::RwLock<HashMap<K, V>>`.
+/// Lock-sharded concurrent hash map backed by `parking_lot::RwLock<HashMap<K, V, S>>`.
 ///
-/// Uses power-of-two cache-line-padded shards and a cache-line-padded `AtomicUsize` length
-/// counter so `len()` / `is_empty()` are O(1) lock-free and hot-path reads acquire only a single
-/// shard's shared read lock without false sharing against writes to `len`.
-pub struct ShardedMap<K, V> {
-    shards: Box<[Shard<K, V>]>,
+/// Uses power-of-two cache-line-padded shards, a per-instance randomly-seeded fast shard
+/// selector (eliminating double SipHash on every lookup while keeping inner shards on
+/// `RandomState` SipHash by default), and a cache-line-padded `AtomicUsize` length counter so
+/// `len()` / `is_empty()` are O(1) lock-free without false sharing.
+pub struct ShardedMap<K, V, S = RandomState> {
+    shards: Box<[Shard<K, V, S>]>,
     shift: u32,
-    hasher: RandomState,
+    shard_hasher: SeededFastBuildHasher,
     len: CachePadded<AtomicUsize>,
 }
 
 /// Ensures `ShardedMap::len` stays synchronized with a shard's `HashMap::len` even if a user
 /// closure panics after mutating the shard (`parking_lot::RwLock` does not poison on panic).
-struct LenSyncGuard<'a, K, V> {
+struct LenSyncGuard<'a, K, V, S> {
     len: &'a AtomicUsize,
-    shard: parking_lot::RwLockWriteGuard<'a, HashMap<K, V>>,
+    shard: parking_lot::RwLockWriteGuard<'a, HashMap<K, V, S>>,
     before: usize,
 }
 
-impl<K, V> Drop for LenSyncGuard<'_, K, V> {
+impl<K, V, S> Drop for LenSyncGuard<'_, K, V, S> {
     fn drop(&mut self) {
         let after = self.shard.len();
         if after > self.before {
@@ -68,18 +182,20 @@ fn default_shard_count() -> usize {
     cpus.saturating_mul(4).next_power_of_two().clamp(16, 64)
 }
 
-impl<K, V> Default for ShardedMap<K, V>
+impl<K, V, S> Default for ShardedMap<K, V, S>
 where
     K: Eq + Hash,
+    S: BuildHasher + Default,
 {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<K, V> ShardedMap<K, V>
+impl<K, V, S> ShardedMap<K, V, S>
 where
     K: Eq + Hash,
+    S: BuildHasher + Default,
 {
     pub fn new() -> Self {
         Self::with_capacity(0)
@@ -94,25 +210,36 @@ where
             capacity.div_ceil(shard_count)
         };
         let shards = (0..shard_count)
-            .map(|_| CachePadded(RwLock::new(HashMap::with_capacity(per_shard))))
+            .map(|_| {
+                CachePadded(RwLock::new(HashMap::with_capacity_and_hasher(
+                    per_shard,
+                    S::default(),
+                )))
+            })
             .collect::<Vec<_>>()
             .into_boxed_slice();
         let shift = u64::BITS - shard_count.trailing_zeros();
         Self {
             shards,
             shift,
-            hasher: RandomState::new(),
+            shard_hasher: SeededFastBuildHasher::new(),
             len: CachePadded(AtomicUsize::new(0)),
         }
     }
+}
 
+impl<K, V, S> ShardedMap<K, V, S>
+where
+    K: Eq + Hash,
+    S: BuildHasher,
+{
     #[inline]
-    fn shard_for<Q>(&self, key: &Q) -> &RwLock<HashMap<K, V>>
+    fn shard_for<Q>(&self, key: &Q) -> &RwLock<HashMap<K, V, S>>
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let h = self.hasher.hash_one(key);
+        let h = self.shard_hasher.hash_one(key);
         // Mix high bits for shard selection so shard bits stay decorrelated from inner HashMap buckets.
         let idx = (h.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> self.shift) as usize;
         &self.shards[idx].0
@@ -333,5 +460,38 @@ mod tests {
         assert_eq!(*map.get(&7).unwrap(), 42);
         assert_eq!(map.remove(&7), Some((7, 42)));
         assert_eq!(map.len(), 0);
+    }
+
+    #[test]
+    fn fast_sharded_map_and_seeded_hasher_roundtrip() {
+        let map: FastShardedMap<String, u64> = FastShardedMap::with_capacity(64);
+        for i in 0..200u64 {
+            assert_eq!(map.insert(format!("/api/v1/items/{i}"), i * 3), None);
+        }
+        assert_eq!(map.len(), 200);
+        for i in 0..200u64 {
+            let k = format!("/api/v1/items/{i}");
+            assert_eq!(*map.get(k.as_str()).unwrap(), i * 3);
+        }
+        map.retain(|_, v| *v % 2 == 0);
+        assert_eq!(map.len(), 100);
+
+        let h1 = SeededFastBuildHasher::new();
+        assert_eq!(
+            h1.hash_one("api.example.com"),
+            h1.hash_one("api.example.com")
+        );
+        let base = h1.hash_one("api.example.com");
+        let mut saw_diff = false;
+        for _ in 0..8 {
+            if SeededFastBuildHasher::new().hash_one("api.example.com") != base {
+                saw_diff = true;
+                break;
+            }
+        }
+        assert!(
+            saw_diff,
+            "SeededFastBuildHasher should use randomized seeds"
+        );
     }
 }

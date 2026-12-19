@@ -1558,10 +1558,34 @@ async fn handle_request_parts(
     };
 
     // Built-in operational endpoints are served on the public listener only when no dedicated
-    // admin listener was started (captured at listener startup so SIGHUP cannot orphan /__health).
-    if serve_ops {
-        if let Some(resp) = try_serve_operational(state, &parts.method, parts.uri.path()) {
-            return Ok(resp);
+    // admin listener was started, never over plain HTTP when required listener mTLS is active,
+    // and never over stale/CRL-revoked or SNI-mismatched TLS connections whose handshake policy
+    // hash no longer matches the live listener or per-host TLS policy (they fall through to the
+    // 400/421 guards below). Short-circuit on `/__` so normal traffic pays zero extra overhead.
+    if serve_ops
+        && parts.uri.path().starts_with("/__")
+        && (is_tls || !state.config.active_mtls_required)
+        && (!is_tls || state.config.listener_mtls_policy_hash == handshake_listener_mtls_policy)
+    {
+        #[cfg(feature = "pangolin")]
+        let per_host_ok = !is_tls
+            || state.per_host_tls.as_ref().is_none_or(|ph_holder| {
+                ph_holder.load().as_ref().as_ref().is_none_or(|ph| {
+                    !ph.has_mtls_hosts()
+                        || extract_validated_request_host(&parts)
+                            .ok()
+                            .is_some_and(|vh| {
+                                ph.verify_host_policy(negotiated_sni, vh, handshake_mtls_policy)
+                            })
+                })
+            });
+        #[cfg(not(feature = "pangolin"))]
+        let per_host_ok = true;
+
+        if per_host_ok {
+            if let Some(resp) = try_serve_operational(state, &parts.method, parts.uri.path()) {
+                return Ok(resp);
+            }
         }
     }
 
@@ -1584,7 +1608,7 @@ async fn handle_request_parts(
     };
 
     // Resolve real client IP honoring trusted_proxies (disabled on PROXY protocol LOCAL/UNKNOWN)
-    let peer_ip = peer_addr.ip();
+    let peer_ip = peer_addr.ip().to_canonical();
     let is_l7_trusted = allow_l7_proxy_trust && state.config.trusted_proxies.is_trusted(peer_ip);
     let client_ip = if is_l7_trusted {
         state
@@ -2027,6 +2051,7 @@ async fn handle_request_parts(
             ws_tracker,
             req_id_header,
             &request_id_val,
+            start,
         )
         .instrument(server_span.clone())
         .await;
@@ -2050,6 +2075,7 @@ async fn handle_request_parts(
             ws_tracker,
             req_id_header,
             &request_id_val,
+            start,
         )
         .await
     };
@@ -2864,6 +2890,7 @@ async fn dispatch_request<'a>(
     ws_tracker: Option<&WsTunnelTracker>,
     req_id_header: &HeaderName,
     request_id_val: &HeaderValue,
+    req_start: Option<Instant>,
 ) -> (Response<ProxyBody>, Option<Arc<CompiledEndpoint>>) {
     // 1. Route matching (reuses pre-resolved match when tracing is enabled; zero extra state when disabled)
     let path = parts.uri.path();
@@ -3107,7 +3134,10 @@ async fn dispatch_request<'a>(
             let (hdrs, rl_claim_identity) = if auth.has_async_io() || rl_claim_path.is_some() {
                 let dl = auth.has_async_io().then(|| {
                     *endpoint_deadline.get_or_insert_with(|| {
-                        upstream::deadline_after(tokio::time::Instant::now(), endpoint.timeout)
+                        let base = req_start
+                            .map(tokio::time::Instant::from_std)
+                            .unwrap_or_else(tokio::time::Instant::now);
+                        upstream::deadline_after(base, endpoint.timeout)
                     })
                 });
                 match Box::pin(authenticate_out_of_line(
@@ -3223,13 +3253,22 @@ async fn dispatch_request<'a>(
             endpoint.apply_response_headers(resp.headers_mut());
             return (resp, matched_ep);
         }
-        let mut resp = Box::pin(static_files.serve(
+        let mut resp = if let Some(hit) = static_files.try_serve_hot_hit(
             &parts.method,
             path,
             &parts.headers,
             endpoint.compression.as_ref(),
-        ))
-        .await;
+        ) {
+            hit
+        } else {
+            Box::pin(static_files.serve(
+                &parts.method,
+                path,
+                &parts.headers,
+                endpoint.compression.as_ref(),
+            ))
+            .await
+        };
         endpoint.apply_response_headers(resp.headers_mut());
         return (resp, matched_ep);
     }
@@ -3237,7 +3276,11 @@ async fn dispatch_request<'a>(
     // 4e. Per-endpoint built-in HTTP redirect (Gateway API `RequestRedirect` / Traefik `redirectScheme`)
     if let Some(redirect) = &endpoint.redirect {
         let incoming_scheme = resolve_effective_scheme(parts, is_tls, is_l7_trusted);
-        if redirect.is_scheme_only_self_redirect(incoming_scheme) {
+        let check_host = match validated_host {
+            Some(h) => Some(h),
+            None => extract_validated_request_host(parts).ok().flatten(),
+        };
+        if redirect.is_scheme_only_self_redirect(incoming_scheme, check_host) {
             if endpoint.backends.is_empty() {
                 return (
                     error_json(
@@ -3253,7 +3296,7 @@ async fn dispatch_request<'a>(
                     && redirect
                         .scheme
                         .as_deref()
-                        .is_none_or(|s| s == incoming_scheme));
+                        .is_none_or(|s| s.eq_ignore_ascii_case(incoming_scheme)));
             let req_host = if need_incoming_host {
                 if let Some(h) = validated_host {
                     Some(h)
@@ -3425,7 +3468,10 @@ async fn dispatch_request<'a>(
                 .or_else(|| extract_request_host(parts))
                 .unwrap_or("");
             let cs_deadline = *endpoint_deadline.get_or_insert_with(|| {
-                upstream::deadline_after(tokio::time::Instant::now(), endpoint.timeout)
+                let base = req_start
+                    .map(tokio::time::Instant::from_std)
+                    .unwrap_or_else(tokio::time::Instant::now);
+                upstream::deadline_after(base, endpoint.timeout)
             });
             for cs in &pg.crowdsecs {
                 match Box::pin(cs.execute(
@@ -3684,7 +3730,10 @@ async fn dispatch_request<'a>(
                 .unwrap_or("");
             let effective_scheme = resolve_effective_scheme(parts, is_tls, is_l7_trusted);
             let fa_deadline = *endpoint_deadline.get_or_insert_with(|| {
-                upstream::deadline_after(tokio::time::Instant::now(), endpoint.timeout)
+                let base = req_start
+                    .map(tokio::time::Instant::from_std)
+                    .unwrap_or_else(tokio::time::Instant::now);
+                upstream::deadline_after(base, endpoint.timeout)
             });
 
             for fa in &pg.forward_auths {
@@ -3731,6 +3780,7 @@ async fn dispatch_request<'a>(
                     cur_hdrs,
                     forwarded_body,
                     client_ip,
+                    is_l7_trusted,
                     host_str,
                     effective_scheme,
                     &state.client,
@@ -3779,7 +3829,10 @@ async fn dispatch_request<'a>(
 
         for (badger_idx, badger) in pg.badgers.iter().enumerate() {
             let badger_deadline = *endpoint_deadline.get_or_insert_with(|| {
-                upstream::deadline_after(tokio::time::Instant::now(), endpoint.timeout)
+                let base = req_start
+                    .map(tokio::time::Instant::from_std)
+                    .unwrap_or_else(tokio::time::Instant::now);
+                upstream::deadline_after(base, endpoint.timeout)
             });
             let host_str = validated_host
                 .or_else(|| extract_request_host(parts))
@@ -4037,7 +4090,10 @@ async fn dispatch_request<'a>(
             }
             initial_miss_or_stale => {
                 let dl = *endpoint_deadline.get_or_insert_with(|| {
-                    upstream::deadline_after(tokio::time::Instant::now(), endpoint.timeout)
+                    let base = req_start
+                        .map(tokio::time::Instant::from_std)
+                        .unwrap_or_else(tokio::time::Instant::now);
+                    upstream::deadline_after(base, endpoint.timeout)
                 });
                 match Box::pin(resolve_cache_miss_or_stale(
                     state,
@@ -4102,8 +4158,12 @@ async fn dispatch_request<'a>(
         }
     }
 
-    let endpoint_deadline = endpoint_deadline
-        .unwrap_or_else(|| upstream::deadline_after(tokio::time::Instant::now(), endpoint.timeout));
+    let endpoint_deadline = endpoint_deadline.unwrap_or_else(|| {
+        let base = req_start
+            .map(tokio::time::Instant::from_std)
+            .unwrap_or_else(tokio::time::Instant::now);
+        upstream::deadline_after(base, endpoint.timeout)
+    });
 
     // Never pre-buffer streaming gRPC requests without Content-Length (prevents bidi stream deadlock)
     // or request bodies larger than MAX_MIRROR_BODY_BYTES (prevents mirror RAM amplification).
@@ -5264,12 +5324,17 @@ fn spawn_mirror_request(
         upstream_req.headers_mut(),
         &header_ctx,
     );
+    if state.config.tracing_enabled && !state.config.trust_incoming_trace {
+        upstream_req.headers_mut().remove("traceparent");
+        upstream_req.headers_mut().remove("tracestate");
+    }
 
     let client = backend
         .select_client(&state.client, &state.h2_client)
         .clone();
     let timeout = backend.timeout;
     let mirror_backend = Arc::clone(&mirror.backend);
+    let metrics_enabled = state.config.server.metrics_enabled;
 
     tokio::spawn(async move {
         let _permit = permit;
@@ -5282,7 +5347,7 @@ fn spawn_mirror_request(
         } else {
             None
         };
-        let mirror_start = Instant::now();
+        let mirror_start = metrics_enabled.then(Instant::now);
         let res = tokio::time::timeout(timeout, async move {
             let mut resp = client.request(upstream_req).await?;
             let status = resp.status();
@@ -5300,9 +5365,11 @@ fn spawn_mirror_request(
             Ok::<StatusCode, hyper_util::client::legacy::Error>(status)
         })
         .await;
-        mirror_backend
-            .metrics
-            .record(mirror_start.elapsed().as_micros() as u64);
+        if let Some(ms) = mirror_start {
+            mirror_backend
+                .metrics
+                .record(ms.elapsed().as_micros() as u64);
+        }
 
         let ok = matches!(res, Ok(Ok(st)) if !st.is_server_error());
         if let Some(slot) = host_slot.as_deref() {

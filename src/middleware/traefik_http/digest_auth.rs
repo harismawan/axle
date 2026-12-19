@@ -312,10 +312,9 @@ impl CompiledDigestAuth {
         let payload = &nonce[..payload_len];
         let expected_tag = hmac::sign(&self.nonce_key, payload.as_bytes());
         let expected_mac_hex = bytes_to_lower_hex(&expected_tag.as_ref()[..16]);
-        if !constant_time_eq(
-            mac_hex.to_ascii_lowercase().as_bytes(),
-            expected_mac_hex.as_bytes(),
-        ) {
+        // Require exact lowercase hex matching what `issue_nonce()` emitted so an authenticated
+        // client cannot craft ~2^20 mixed-case variants of one challenge to flood `NonceReplayState`.
+        if !constant_time_eq(mac_hex.as_bytes(), expected_mac_hex.as_bytes()) {
             return NonceCheck::Invalid;
         }
         let now = unix_now_secs();
@@ -436,11 +435,15 @@ impl CompiledDigestAuth {
             }
         };
 
-        let Some(user) = self.users.iter().find(|u| {
-            u.alg == requested_alg
-                && u.realm == *realm
-                && constant_time_eq(u.username.as_bytes(), username.as_bytes())
-        }) else {
+        // Scan all configured entries without early return to reduce username timing variance.
+        let mut matched_user: Option<&DigestUser> = None;
+        for u in &self.users {
+            let user_eq = constant_time_eq(u.username.as_bytes(), username.as_bytes());
+            if u.alg == requested_alg && u.realm == *realm && user_eq && matched_user.is_none() {
+                matched_user = Some(u);
+            }
+        }
+        let Some(user) = matched_user else {
             return DigestAuthResult::Challenge {
                 www_authenticate: self.build_challenges(false),
             };
@@ -727,5 +730,41 @@ mod tests {
         assert!(!st.check_and_record("n1", 101, exp, issued, exp));
         assert!(st.check_and_record("n2", 1, exp, exp, exp + NONCE_TTL_SECS));
         assert!(!st.check_and_record("n1", 1, exp - 1, issued, exp));
+    }
+
+    #[test]
+    fn verify_nonce_rejects_mixed_case_mac_variants() {
+        let cfg = TraefikDigestAuth {
+            users: vec![format!("alice:myrealm:{}", "a".repeat(32))],
+            realm: Some("myrealm".into()),
+            ..Default::default()
+        };
+        let mw = CompiledDigestAuth::compile(&cfg, false).unwrap();
+        // Loop until the random MAC contains at least one ASCII hex letter (`a..=f`) so the
+        // mixed-case rejection assertion is guaranteed to execute on every test run.
+        let (nonce, upper_mac) = loop {
+            let candidate = mw.issue_nonce();
+            let (_, mac) = candidate.rsplit_once('.').unwrap();
+            let upper: String = mac
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphabetic() {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            if upper != mac {
+                break (candidate, upper);
+            }
+        };
+        assert!(matches!(mw.verify_nonce(&nonce), NonceCheck::Valid { .. }));
+
+        // Uppercasing the MAC suffix must be rejected so authenticated callers cannot generate
+        // ~2^20 accepted case variants from a single challenge to flood `NonceReplayState`.
+        let (prefix, _) = nonce.rsplit_once('.').unwrap();
+        let mixed_nonce = format!("{prefix}.{upper_mac}");
+        assert!(matches!(mw.verify_nonce(&mixed_nonce), NonceCheck::Invalid));
     }
 }

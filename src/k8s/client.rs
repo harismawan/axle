@@ -142,7 +142,7 @@ impl TokenSource {
 
 type K8sHttpClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 
-/// Pure-Rust Kubernetes API client built on Axle's `hyper-rustls` + `ring` stack.
+/// Pure-Rust Kubernetes API client built on Axle's `hyper-rustls` + `aws-lc-rs` stack.
 #[derive(Clone)]
 pub struct KubeClient {
     base_url: String,
@@ -737,6 +737,7 @@ impl KubeClient {
         let max_backoff = Duration::from_secs(30);
         let mut logged_missing_crd = false;
         let mut path_idx = 0usize;
+        let mut not_found_in_cycle = 0usize;
         let mut error_relist = false;
 
         loop {
@@ -754,6 +755,7 @@ impl KubeClient {
             let mut rv = match list_res {
                 Ok(list) => {
                     logged_missing_crd = false;
+                    not_found_in_cycle = 0;
                     // Preserve backoff across error-induced relists so repeated in-stream WATCH
                     // failures cannot tight-loop LIST+WATCH against the API server.
                     if !error_relist {
@@ -767,8 +769,11 @@ impl KubeClient {
                 Err(KubeError::Api {
                     status: StatusCode::NOT_FOUND,
                     ..
-                }) if resource_paths.len() > 1 && path_idx + 1 < resource_paths.len() => {
-                    path_idx += 1;
+                }) if resource_paths.len() > 1 && not_found_in_cycle + 1 < resource_paths.len() => {
+                    // Wrap around all candidate API versions (e.g. ReferenceGrant v1beta1 -> v1
+                    // upgrade) immediately before treating the optional CRD as absent.
+                    not_found_in_cycle += 1;
+                    path_idx = (path_idx + 1) % resource_paths.len();
                     continue;
                 }
                 Err(KubeError::Api {
@@ -776,6 +781,7 @@ impl KubeClient {
                     ..
                 }) if optional_crd => {
                     path_idx = 0;
+                    not_found_in_cycle = 0;
                     if !logged_missing_crd {
                         logged_missing_crd = true;
                         info!(
@@ -794,6 +800,18 @@ impl KubeClient {
                     continue;
                 }
                 Err(err) => {
+                    // Reset version-probe cycle counter after transient non-404 errors (e.g. 503)
+                    // or non-optional 404 exhaustion so subsequent probes wrap all API versions cleanly.
+                    if matches!(
+                        err,
+                        KubeError::Api {
+                            status: StatusCode::NOT_FOUND,
+                            ..
+                        }
+                    ) {
+                        path_idx = 0;
+                    }
+                    not_found_in_cycle = 0;
                     warn!(
                         resource = resource_label,
                         error = %err,
@@ -1297,5 +1315,151 @@ impl fmt::Debug for KubeConfigUser {
                 &(self.client_key.is_some() || self.client_key_data.is_some()),
             )
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::k8s::types::ReferenceGrant;
+    use http_body_util::Full;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn watch_loop_wraps_reference_grant_v1beta1_to_v1_upgrade_without_60s_wipe() {
+        let upgraded = Arc::new(AtomicBool::new(false));
+        let v1_hits = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let upgraded_srv = Arc::clone(&upgraded);
+        let v1_hits_srv = Arc::clone(&v1_hits);
+        let srv_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let upg = Arc::clone(&upgraded_srv);
+                let hits = Arc::clone(&v1_hits_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                        let upg = Arc::clone(&upg);
+                        let hits = Arc::clone(&hits);
+                        async move {
+                            let pq = req
+                                .uri()
+                                .path_and_query()
+                                .map(|p| p.as_str())
+                                .unwrap_or("/");
+                            let is_v1 = pq.starts_with("/apis/gateway.networking.k8s.io/v1/");
+                            let is_beta =
+                                pq.starts_with("/apis/gateway.networking.k8s.io/v1beta1/");
+                            let is_watch = pq.contains("watch=true");
+                            let is_upgraded = upg.load(Ordering::Acquire);
+
+                            if (is_v1 && !is_upgraded) || (is_beta && is_upgraded) {
+                                return Ok::<_, std::convert::Infallible>(
+                                    http::Response::builder()
+                                        .status(StatusCode::NOT_FOUND)
+                                        .body(Full::new(Bytes::from_static(b"not found")))
+                                        .unwrap(),
+                                );
+                            }
+                            if is_watch {
+                                // Simulate API server ending the v1beta1 watch during CRD upgrade
+                                if is_beta {
+                                    upg.store(true, Ordering::Release);
+                                    return Ok(http::Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap());
+                                }
+                                // Keep v1 watch open briefly until test cancels
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                                return Ok(http::Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap());
+                            }
+                            if is_v1 {
+                                hits.fetch_add(1, Ordering::AcqRel);
+                            }
+                            let body = serde_json::json!({
+                                "metadata": { "resourceVersion": "1" },
+                                "items": [{
+                                    "metadata": { "name": "grant-1", "namespace": "shared" },
+                                    "spec": { "from": [], "to": [] }
+                                }]
+                            });
+                            Ok(http::Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(body.to_string())))
+                                .unwrap())
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let client = KubeClient::from_config(KubeClientConfig {
+            base_url: format!("http://{addr}"),
+            ca_pem: None,
+            client_cert_pem: None,
+            client_key_pem: None,
+            insecure_skip_tls_verify: false,
+            bearer_token: None,
+            bearer_token_file: None,
+        })
+        .unwrap();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let saw_empty_relist = Arc::new(AtomicBool::new(false));
+        let saw_empty_cb = Arc::clone(&saw_empty_relist);
+        let (v1_done_tx, mut v1_done_rx) = watch::channel(false);
+        let v1_hits_cb = Arc::clone(&v1_hits);
+
+        let watch_task = tokio::spawn(async move {
+            client
+                .watch_loop::<ReferenceGrant, _, _>(
+                    "referencegrants",
+                    vec![
+                        "/apis/gateway.networking.k8s.io/v1/referencegrants".to_string(),
+                        "/apis/gateway.networking.k8s.io/v1beta1/referencegrants".to_string(),
+                    ],
+                    true,
+                    move |items| {
+                        if items.is_empty() {
+                            saw_empty_cb.store(true, Ordering::Release);
+                        }
+                        if v1_hits_cb.load(Ordering::Acquire) > 0 && !items.is_empty() {
+                            let _ = v1_done_tx.send(true);
+                        }
+                    },
+                    |_| {},
+                    stop_rx,
+                )
+                .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), v1_done_rx.wait_for(|&done| done))
+            .await
+            .expect("watch_loop must wrap v1beta1 -> v1 immediately without 60s optional-CRD sleep")
+            .unwrap();
+
+        assert!(
+            !saw_empty_relist.load(Ordering::Acquire),
+            "ReferenceGrant upgrade from v1beta1 to v1 must not wipe grants with empty relist"
+        );
+
+        let _ = stop_tx.send(true);
+        let _ = watch_task.await;
+        srv_task.abort();
     }
 }

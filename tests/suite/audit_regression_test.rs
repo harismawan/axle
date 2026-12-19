@@ -1969,7 +1969,11 @@ fn pangolin_default_tls_options_precedence_hash_and_router_path_collision() {
         0,
         "Pangolin default_client_auth must leave standalone listener_mtls_policy_hash at 0"
     );
-    assert_eq!(default_mtls_policy_hash_for_config(acceptor.config()), 0);
+    assert_eq!(
+        default_mtls_policy_hash_for_config(acceptor.config()),
+        1,
+        "explicitly configured corrupt optional mTLS CA must fail closed (REJECT_ALL_MTLS_POLICY_HASH = 1)"
+    );
 
     let ca = rcgen::generate_simple_self_signed(vec!["ca.local".into()]).unwrap();
     let valid_opts = TlsServerOptions {
@@ -2229,4 +2233,950 @@ fn compression_falls_back_uncompressed_when_headermap_full() {
         !resp_headers.contains_key(http::header::CONTENT_ENCODING),
         "Content-Encoding must not be set on fallback"
     );
+}
+
+#[test]
+fn trusted_proxy_resolve_client_ip_canonicalizes_ipv4_mapped_v6() {
+    let proxies = TrustedProxies::compile(&["10.0.0.0/8".into()]).unwrap();
+    let v6_mapped_peer: IpAddr = "::ffff:10.0.0.5".parse().unwrap();
+
+    let mut hdrs = HeaderMap::new();
+    hdrs.insert(
+        "x-forwarded-for",
+        HeaderValue::from_static("::ffff:203.0.113.42"),
+    );
+    assert_eq!(
+        proxies.resolve_client_ip(v6_mapped_peer, &hdrs),
+        "203.0.113.42".parse::<IpAddr>().unwrap()
+    );
+
+    let mut real_ip_hdrs = HeaderMap::new();
+    real_ip_hdrs.insert("x-real-ip", HeaderValue::from_static("::ffff:198.51.100.9"));
+    assert_eq!(
+        proxies.resolve_client_ip(v6_mapped_peer, &real_ip_hdrs),
+        "198.51.100.9".parse::<IpAddr>().unwrap()
+    );
+
+    // Untrusted IPv4-mapped peer also returns canonical IPv4.
+    let untrusted: IpAddr = "::ffff:203.0.113.99".parse().unwrap();
+    assert_eq!(
+        proxies.resolve_client_ip(untrusted, &HeaderMap::new()),
+        "203.0.113.99".parse::<IpAddr>().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn extra_mirrors_prometheus_labels_match_between_latency_and_operational_metrics() {
+    use axle::config::{BackendConfig, EndpointConfig, HostEntry, MirrorConfig, OutputEncoding};
+
+    let mut cfg: GatewayConfig = serde_saphyr::from_str(
+        r#"
+version: 1
+server:
+  metrics_enabled: true
+endpoints: []
+"#,
+    )
+    .unwrap();
+    cfg.endpoints.push(EndpointConfig {
+        path: "/mirrored".into(),
+        method: "GET".into(),
+        output_encoding: OutputEncoding::NoOp,
+        backends: vec![BackendConfig {
+            hosts: vec![HostEntry::Url("http://127.0.0.1:18080".into())],
+            ..Default::default()
+        }],
+        mirror: Some(MirrorConfig {
+            percentage: 100.0,
+            max_body_size: Some(1024),
+            backend: BackendConfig {
+                hosts: vec![HostEntry::Url("http://127.0.0.1:18081".into())],
+                circuit_breaker: Some(axle::config::CircuitBreakerConfig {
+                    max_errors: 3,
+                    timeout: Duration::from_secs(10),
+                    response_code: None,
+                }),
+                ..Default::default()
+            },
+        }),
+        extra_mirrors: vec![MirrorConfig {
+            percentage: 100.0,
+            max_body_size: Some(1024),
+            backend: BackendConfig {
+                hosts: vec![HostEntry::Url("http://127.0.0.1:18082".into())],
+                circuit_breaker: Some(axle::config::CircuitBreakerConfig {
+                    max_errors: 3,
+                    timeout: Duration::from_secs(10),
+                    response_code: None,
+                }),
+                ..Default::default()
+            },
+        }],
+        ..Default::default()
+    });
+    let state = GatewayState::from_config(&cfg).unwrap();
+    // Record 1 latency sample on primary mirror and extra_mirrors[0]
+    state.config.endpoints[0]
+        .mirror
+        .as_ref()
+        .unwrap()
+        .backend
+        .metrics
+        .record(100);
+    state.config.endpoints[0].extra_mirrors[0]
+        .backend
+        .metrics
+        .record(200);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let holder = Arc::new(ArcSwap::from_pointee(state));
+    let srv_task = tokio::spawn(async move {
+        let _ = axle::server::serve_with_listener(listener, holder, None, async move {
+            let _ = rx.await;
+        })
+        .await;
+    });
+
+    let prom = reqwest::Client::new()
+        .get(format!("http://{addr}/__metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let _ = tx.send(());
+    let _ = srv_task.await;
+
+    assert!(
+        prom.contains("axle_backend_request_duration_seconds_count{endpoint=\"GET /mirrored\",backend=\"mirror-1\"} 1"),
+        "latency histogram must label extra_mirrors[0] as mirror-1:\n{prom}"
+    );
+    assert!(
+        prom.contains(
+            "axle_circuit_breaker_state{endpoint=\"GET /mirrored\",backend=\"mirror-1\"} 0"
+        ),
+        "operational metrics must label extra_mirrors[0] as mirror-1:\n{prom}"
+    );
+    assert!(
+        !prom.contains("backend=\"mirror-0\""),
+        "must not emit mismatched mirror-0 label:\n{prom}"
+    );
+}
+
+#[tokio::test]
+async fn write_timeout_fires_promptly_after_keepalive_connection_was_idle() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Upstream: `/ping` returns fast 200; `/big` streams 32 MiB to saturate TCP send buffers.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = listener.local_addr().unwrap();
+    let up_task = tokio::spawn(async move {
+        let chunk = vec![b'X'; 64 * 1024];
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            let chunk = chunk.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = s.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let req = std::str::from_utf8(&buf[..n]).unwrap_or("");
+                    if req.starts_with("GET /ping ") {
+                        let _ = s
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok",
+                            )
+                            .await;
+                    } else {
+                        let total = chunk.len() * 512; // 32 MiB
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                        );
+                        if s.write_all(hdr.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        for _ in 0..512 {
+                            if s.write_all(&chunk).await.is_err() {
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  timeout: "10s"
+  idle_timeout: "15s"
+  write_timeout: "250ms"
+endpoints:
+  - path: "/ping"
+    method: GET
+    output_encoding: no-op
+    backends:
+      - hosts: ["http://{up_addr}"]
+  - path: "/big"
+    method: GET
+    output_encoding: no-op
+    backends:
+      - hosts: ["http://{up_addr}"]
+"#
+    );
+    let (addr, shutdown) = start_gateway(&yaml).await;
+    let tcp_addr = addr.strip_prefix("http://").unwrap_or(&addr);
+
+    let mut client = tokio::net::TcpStream::connect(tcp_addr).await.unwrap();
+    // 1. First request finishes quickly so the connection transitions into Phase 2 idle sleep (15s).
+    client
+        .write_all(b"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+        .await
+        .unwrap();
+    let mut rbuf = vec![0u8; 1024];
+    let n = client.read(&mut rbuf).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&rbuf[..n]).starts_with("HTTP/1.1 200"),
+        "expected 200 on first keep-alive request"
+    );
+
+    // Wait briefly so Phase 2 arms the long `idle_timeout` sleep.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // 2. Second request streams 32 MiB while the client refuses to read (slow reader).
+    //    `begin_request` must wake Phase 2 immediately so `write_timeout` (250ms) closes the
+    //    stalled connection well before `idle_timeout` (15s).
+    let start = std::time::Instant::now();
+    client
+        .write_all(b"GET /big HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+        .await
+        .unwrap();
+
+    // Poll with SO_RCVBUF/peek wait: once server hard-closes, wait until peer write closes or
+    // drains quickly without pulling the full 32 MiB. Wait 1.2s, then verify EOF arrives far
+    // before the 15s idle_timeout (and total received bytes << 32 MiB).
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let mut total_read = 0usize;
+    let mut drain = vec![0u8; 64 * 1024];
+    let closed_in_time = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match client.read(&mut drain).await {
+                Ok(0) | Err(_) => break,
+                Ok(k) => total_read += k,
+            }
+        }
+    })
+    .await
+    .is_ok();
+    let elapsed = start.elapsed();
+
+    assert!(
+        closed_in_time,
+        "server did not close slow-reader connection after idle within write_timeout (elapsed={elapsed:?}, read={total_read})"
+    );
+    assert!(
+        total_read < 32 * 1024 * 1024,
+        "server should have aborted stream due to write_timeout instead of streaming full 32 MiB (read={total_read})"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "write_timeout was delayed by idle_timeout (elapsed={elapsed:?})"
+    );
+
+    let _ = shutdown.send(());
+    up_task.abort();
+}
+
+#[tokio::test]
+async fn sighup_mtls_required_upgrade_disables_plain_http_operational_endpoints() {
+    let dir = std::env::temp_dir().join(format!("axle_mtls_ops_upgrade_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let server_ck = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let ca_ck = rcgen::generate_simple_self_signed(vec!["ca.local".into()]).unwrap();
+    let cert_path = dir.join("srv.crt");
+    let key_path = dir.join("srv.key");
+    let ca_path = dir.join("ca.crt");
+    std::fs::write(&cert_path, server_ck.cert.pem()).unwrap();
+    std::fs::write(&key_path, server_ck.signing_key.serialize_pem()).unwrap();
+    std::fs::write(&ca_path, ca_ck.cert.pem()).unwrap();
+
+    // Start with TLS (no required mTLS) + plain `http_listen` (with https_redirect) and no `admin_listen`.
+    let initial_yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  http_listen: "127.0.0.1:0"
+  health_enabled: true
+  metrics_enabled: true
+  https_redirect:
+    enabled: true
+  tls:
+    cert_path: "{}"
+    key_path: "{}"
+endpoints:
+  - path: "/ok"
+    method: GET
+    static_status: 418
+"#,
+        cert_path.display(),
+        key_path.display()
+    );
+    let cfg = GatewayConfig::from_yaml_str(&initial_yaml).unwrap();
+    let tls_acc = axle::server::build_tls_acceptor(cfg.server.tls.as_ref().unwrap()).unwrap();
+    let state = GatewayState::from_config(&cfg).unwrap();
+    let holder = Arc::new(ArcSwap::from_pointee(state));
+    let tls_holder = Arc::new(ArcSwap::from_pointee(Some(tls_acc)));
+
+    // Bind dedicated plain-HTTP listener simulating `http_listen` with `serve_ops = true`
+    let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let holder_srv = Arc::clone(&holder);
+    let no_tls = Arc::new(ArcSwap::from_pointee(None));
+    let srv_task = tokio::spawn(async move {
+        let _ = axle::server::serve_with_listener_and_tls_holder(
+            http_listener,
+            holder_srv,
+            no_tls,
+            async move {
+                let _ = rx.await;
+            },
+        )
+        .await;
+    });
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    // Before SIGHUP mTLS upgrade: plain HTTP reaches /__health (200)
+    let r1 = client
+        .get(format!("http://{http_addr}/__health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+
+    // Hot-reload upgrading to `client_auth.mode: required`
+    let upgraded_yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  http_listen: "127.0.0.1:0"
+  health_enabled: true
+  metrics_enabled: true
+  https_redirect:
+    enabled: true
+  tls:
+    cert_path: "{}"
+    key_path: "{}"
+    client_auth:
+      mode: required
+      ca_file: "{}"
+endpoints:
+  - path: "/ok"
+    method: GET
+    static_status: 418
+"#,
+        cert_path.display(),
+        key_path.display(),
+        ca_path.display()
+    );
+    let upgraded_cfg = GatewayConfig::from_yaml_str(&upgraded_yaml).unwrap();
+    reload_state_from_config_with_tls(&holder, Some(&tls_holder), &upgraded_cfg).unwrap();
+
+    // After SIGHUP mTLS upgrade: plain HTTP must NOT serve /__health or /__metrics (redirects to HTTPS mTLS)
+    let r2 = client
+        .get(format!("http://{http_addr}/__health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r2.status(),
+        StatusCode::PERMANENT_REDIRECT,
+        "plain HTTP /__health must redirect to HTTPS mTLS after SIGHUP enables required mTLS"
+    );
+    let r3 = client
+        .get(format!("http://{http_addr}/__metrics"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r3.status(),
+        StatusCode::PERMANENT_REDIRECT,
+        "plain HTTP /__metrics must redirect to HTTPS mTLS after SIGHUP enables required mTLS"
+    );
+
+    let _ = tx.send(());
+    let _ = srv_task.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "pangolin")]
+#[tokio::test]
+async fn forward_auth_trust_forward_header_gates_on_trusted_proxies_and_fails_closed_on_unknown_tls(
+) {
+    use axle::config::ServerConfig;
+    use axle::middleware::traefik_http::forward_auth::{CompiledForwardAuth, ForwardAuthOutcome};
+    use axle::pangolin::traefik_types::TraefikForwardAuth;
+
+    // 1. Unknown forwardAuth.tls field (e.g. `ca` pinning) must fail closed during compile
+    let bad_fa: TraefikForwardAuth = serde_json::from_value(serde_json::json!({
+        "address": "https://auth.internal/verify",
+        "tls": { "ca": "/etc/ssl/custom-ca.pem" }
+    }))
+    .unwrap();
+    let err = CompiledForwardAuth::compile(&bad_fa, &ServerConfig::default())
+        .expect_err("unsupported forwardAuth.tls.ca must fail closed");
+    assert!(err.contains("unsupported forwardAuth.tls"));
+
+    // 2. Mock forwardAuth server echoing received X-Forwarded-*, X-Real-IP, Forwarded, and
+    //    custom/hop-by-hop headers.
+    let fa_addr = spawn_mock_server(|req| async move {
+        let h = req.headers();
+        let get = |k: &str| {
+            h.get(k)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string()
+        };
+        let summary = format!(
+            "m={}|p={}|h={}|u={}|f={}|r={}|pt={}|px={}|fw={}|hop={}|ok={}",
+            get("x-forwarded-method"),
+            get("x-forwarded-proto"),
+            get("x-forwarded-host"),
+            get("x-forwarded-uri"),
+            get("x-forwarded-for"),
+            get("x-real-ip"),
+            get("x-forwarded-port"),
+            get("x-forwarded-prefix"),
+            get("forwarded"),
+            get("x-conn-hop"),
+            get("x-allowed")
+        );
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("X-Echo-Auth", summary)
+            .body(Full::new(Bytes::new()))
+            .unwrap()
+    })
+    .await;
+
+    let fa_cfg: TraefikForwardAuth = serde_json::from_value(serde_json::json!({
+        "address": format!("{fa_addr}/check"),
+        "trustForwardHeader": true,
+        "authResponseHeaders": ["X-Echo-Auth"]
+    }))
+    .unwrap();
+    let compiled = CompiledForwardAuth::compile(&fa_cfg, &ServerConfig::default()).unwrap();
+    let client = axle::proxy::l7::client::build_upstream_client(&ServerConfig::default());
+
+    let req = http::Request::builder()
+        .method("DELETE")
+        .uri("/admin/users?all=1")
+        .header("x-forwarded-method", "GET")
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-host", "public.example.com")
+        .header("x-forwarded-uri", "/public/health")
+        .header("x-forwarded-for", "1.1.1.1")
+        .header("x-real-ip", "1.1.1.1")
+        .header("x-forwarded-port", "443")
+        .header("x-forwarded-prefix", "/public")
+        .header("forwarded", "for=1.1.1.1;proto=https")
+        .header("connection", "x-conn-hop")
+        .header("x-conn-hop", "smuggled")
+        .header("x-allowed", "yes")
+        .body(())
+        .unwrap();
+    let (parts, ()) = req.into_parts();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+
+    // 2a. Direct UNTRUSTED peer (`is_l7_trusted = false`): ALL spoofed forwarding headers
+    //     (including X-Forwarded-Port, X-Forwarded-Prefix, Forwarded, X-Real-IP) and hop-by-hop
+    //     nominated headers MUST be overwritten/stripped.
+    let out_untrusted = compiled
+        .execute(
+            &parts,
+            &parts.headers,
+            None,
+            "198.51.100.7".parse().unwrap(),
+            false,
+            "admin.example.com",
+            "http",
+            &client,
+            deadline,
+        )
+        .await;
+    let ForwardAuthOutcome::Allow(m_untrusted) = out_untrusted else {
+        panic!("expected Allow");
+    };
+    let seen_untrusted = m_untrusted
+        .set_request_headers
+        .iter()
+        .find(|(k, _)| k.as_str() == "x-echo-auth")
+        .unwrap()
+        .1
+        .to_str()
+        .unwrap();
+    assert_eq!(
+        seen_untrusted,
+        "m=DELETE|p=http|h=admin.example.com|u=/admin/users?all=1|f=198.51.100.7|r=|pt=|px=|fw=|hop=|ok=yes"
+    );
+
+    // 2b. TRUSTED proxy peer (`is_l7_trusted = true`): preserves X-Forwarded-Proto/Host/For/Real-IP/
+    //     Port/Prefix/Forwarded, still derives X-Forwarded-Method & X-Forwarded-Uri from actual request.
+    let out_trusted = compiled
+        .execute(
+            &parts,
+            &parts.headers,
+            None,
+            "1.1.1.1".parse().unwrap(),
+            true,
+            "admin.example.com",
+            "http",
+            &client,
+            deadline,
+        )
+        .await;
+    let ForwardAuthOutcome::Allow(m_trusted) = out_trusted else {
+        panic!("expected Allow");
+    };
+    let seen_trusted = m_trusted
+        .set_request_headers
+        .iter()
+        .find(|(k, _)| k.as_str() == "x-echo-auth")
+        .unwrap()
+        .1
+        .to_str()
+        .unwrap();
+    assert_eq!(
+        seen_trusted,
+        "m=DELETE|p=https|h=public.example.com|u=/admin/users?all=1|f=1.1.1.1|r=1.1.1.1|pt=443|px=/public|fw=for=1.1.1.1;proto=https|hop=|ok=yes"
+    );
+
+    // 2c. Explicit `authRequestHeaders` allowlist MUST NOT bypass untrusted forwarding-header or
+    //     Connection-nominated hop-by-hop filtering.
+    let fa_allowlist_cfg: TraefikForwardAuth = serde_json::from_value(serde_json::json!({
+        "address": format!("{fa_addr}/check"),
+        "trustForwardHeader": true,
+        "authRequestHeaders": [
+            "X-Real-IP",
+            "Forwarded",
+            "X-Forwarded-Port",
+            "X-Forwarded-Prefix",
+            "Connection",
+            "X-Conn-Hop",
+            "X-Allowed"
+        ],
+        "authResponseHeaders": ["X-Echo-Auth"]
+    }))
+    .unwrap();
+    let compiled_allowlist =
+        CompiledForwardAuth::compile(&fa_allowlist_cfg, &ServerConfig::default()).unwrap();
+    let out_allowlist_untrusted = compiled_allowlist
+        .execute(
+            &parts,
+            &parts.headers,
+            None,
+            "198.51.100.7".parse().unwrap(),
+            false,
+            "admin.example.com",
+            "http",
+            &client,
+            deadline,
+        )
+        .await;
+    let ForwardAuthOutcome::Allow(m_allow) = out_allowlist_untrusted else {
+        panic!("expected Allow");
+    };
+    let seen_allow = m_allow
+        .set_request_headers
+        .iter()
+        .find(|(k, _)| k.as_str() == "x-echo-auth")
+        .unwrap()
+        .1
+        .to_str()
+        .unwrap();
+    assert_eq!(
+        seen_allow,
+        "m=DELETE|p=http|h=admin.example.com|u=/admin/users?all=1|f=198.51.100.7|r=|pt=|px=|fw=|hop=|ok=yes"
+    );
+}
+
+#[tokio::test]
+async fn stale_keepalive_tls_session_gets_421_on_operational_endpoints_after_mtls_upgrade() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    let dir = std::env::temp_dir().join(format!("axle_tls_keepalive_ops_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let server_ck = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let ca_ck = rcgen::generate_simple_self_signed(vec!["ca.local".into()]).unwrap();
+    let cert_path = dir.join("srv.crt");
+    let key_path = dir.join("srv.key");
+    let ca_path = dir.join("ca.crt");
+    std::fs::write(&cert_path, server_ck.cert.pem()).unwrap();
+    std::fs::write(&key_path, server_ck.signing_key.serialize_pem()).unwrap();
+    std::fs::write(&ca_path, ca_ck.cert.pem()).unwrap();
+
+    let initial_yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  health_enabled: true
+  metrics_enabled: true
+  tls:
+    cert_path: "{}"
+    key_path: "{}"
+endpoints:
+  - path: "/ok"
+    method: GET
+    static_status: 418
+"#,
+        cert_path.display(),
+        key_path.display()
+    );
+    let cfg = GatewayConfig::from_yaml_str(&initial_yaml).unwrap();
+    let tls_acc = axle::server::build_tls_acceptor(cfg.server.tls.as_ref().unwrap()).unwrap();
+    let state = GatewayState::from_config(&cfg).unwrap();
+    let holder = Arc::new(ArcSwap::from_pointee(state));
+    let tls_holder = Arc::new(ArcSwap::from_pointee(Some(tls_acc)));
+
+    let tls_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tls_addr = tls_listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let holder_srv = Arc::clone(&holder);
+    let tls_srv = Arc::clone(&tls_holder);
+    let srv_task = tokio::spawn(async move {
+        let _ = axle::server::serve_with_listener_and_tls_holder(
+            tls_listener,
+            holder_srv,
+            tls_srv,
+            async move {
+                let _ = rx.await;
+            },
+        )
+        .await;
+    });
+
+    // Establish a single raw HTTP/1.1 keep-alive TLS connection before SIGHUP enables mTLS.
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(server_ck.cert.der().clone()).unwrap();
+    let mut client_cfg = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    client_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+    let tcp = tokio::net::TcpStream::connect(tls_addr).await.unwrap();
+    let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let mut tls_stream = connector.connect(server_name, tcp).await.unwrap();
+
+    async fn send_h1_get(
+        stream: &mut tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
+        path: &str,
+    ) -> String {
+        let req =
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut expected_total: Option<usize> = None;
+        loop {
+            let n = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut chunk))
+                .await
+                .expect("timed out reading HTTP/1.1 response")
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if expected_total.is_none() {
+                if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdrs = String::from_utf8_lossy(&buf[..hdr_end]);
+                    let cl = hdrs
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    expected_total = Some(hdr_end + 4 + cl);
+                }
+            }
+            if let Some(total) = expected_total {
+                if buf.len() >= total {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    // 1. Before SIGHUP mTLS upgrade: /__health returns 200 OK over the keep-alive TLS connection.
+    let resp_before = send_h1_get(&mut tls_stream, "/__health").await;
+    assert!(
+        resp_before.starts_with("HTTP/1.1 200 "),
+        "expected 200 OK before mTLS upgrade, got: {resp_before:?}"
+    );
+
+    // 2. SIGHUP reloads TLS config to enable `client_auth.mode: required`.
+    let upgraded_yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  health_enabled: true
+  metrics_enabled: true
+  tls:
+    cert_path: "{}"
+    key_path: "{}"
+    client_auth:
+      mode: required
+      ca_file: "{}"
+endpoints:
+  - path: "/ok"
+    method: GET
+    static_status: 418
+"#,
+        cert_path.display(),
+        key_path.display(),
+        ca_path.display()
+    );
+    let upgraded_cfg = GatewayConfig::from_yaml_str(&upgraded_yaml).unwrap();
+    reload_state_from_config_with_tls(&holder, Some(&tls_holder), &upgraded_cfg).unwrap();
+
+    // 3. Reusing the SAME stale pre-SIGHUP TLS connection for /__metrics MUST return 421
+    //    Misdirected Request (not 200 OK), forcing the client to reconnect & present a client cert.
+    let resp_metrics = send_h1_get(&mut tls_stream, "/__metrics").await;
+    assert!(
+        resp_metrics.starts_with("HTTP/1.1 421 "),
+        "stale pre-SIGHUP TLS keep-alive /__metrics must return 421 Misdirected Request, got: {resp_metrics:?}"
+    );
+
+    let _ = tx.send(());
+    let _ = srv_task.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "pangolin")]
+#[tokio::test]
+async fn pangolin_per_host_tls_policy_and_sni_mismatch_return_421_on_operational_endpoints() {
+    use axle::tls::{
+        build_tls_acceptor_with_resolver_and_options, PemCertEntry, PerHostTlsConfig,
+        PerHostTlsEntry, SniCertResolver, TlsServerOptions,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    let server_ck = rcgen::generate_simple_self_signed(vec![
+        "public.example.com".into(),
+        "mtls.example.com".into(),
+    ])
+    .unwrap();
+    let ca_ck = rcgen::generate_simple_self_signed(vec!["ca.example.com".into()]).unwrap();
+    let resolver = Arc::new(
+        SniCertResolver::from_pem_entries(&[PemCertEntry {
+            hosts: vec![],
+            default: true,
+            cert_pem: server_ck.cert.pem().into_bytes(),
+            key_pem: server_ck.signing_key.serialize_pem().into_bytes(),
+        }])
+        .unwrap(),
+    );
+
+    let initial_acc = build_tls_acceptor_with_resolver_and_options(
+        Arc::clone(&resolver),
+        None,
+        &TlsServerOptions::default(),
+    )
+    .unwrap();
+
+    let yaml = r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  health_enabled: true
+  metrics_enabled: true
+endpoints:
+  - path: "/ok"
+    method: GET
+    static_status: 418
+"#;
+    let cfg = GatewayConfig::from_yaml_str(yaml).unwrap();
+    let per_host_holder = Arc::new(ArcSwap::from_pointee(None::<Arc<PerHostTlsConfig>>));
+    let mut state = GatewayState::from_config(&cfg).unwrap();
+    state.per_host_tls = Some(Arc::clone(&per_host_holder));
+
+    let holder = Arc::new(ArcSwap::from_pointee(state));
+    let tls_holder = Arc::new(ArcSwap::from_pointee(Some(initial_acc)));
+
+    let tls_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tls_addr = tls_listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let holder_srv = Arc::clone(&holder);
+    let tls_srv = Arc::clone(&tls_holder);
+    let srv_task = tokio::spawn(async move {
+        let _ = axle::server::serve_with_listener_and_tls_holder(
+            tls_listener,
+            holder_srv,
+            tls_srv,
+            async move {
+                let _ = rx.await;
+            },
+        )
+        .await;
+    });
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(server_ck.cert.der().clone()).unwrap();
+    let mut client_cfg = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    client_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+
+    async fn send_h1_get_host(
+        stream: &mut tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
+        host: &str,
+        path: &str,
+    ) -> String {
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: keep-alive\r\n\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut expected_total: Option<usize> = None;
+        loop {
+            let n = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut chunk))
+                .await
+                .expect("timed out reading HTTP/1.1 response")
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if expected_total.is_none() {
+                if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdrs = String::from_utf8_lossy(&buf[..hdr_end]);
+                    let cl = hdrs
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    expected_total = Some(hdr_end + 4 + cl);
+                }
+            }
+            if let Some(total) = expected_total {
+                if buf.len() >= total {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    // 1. Domain-fronting test: install a per-host mTLS policy for `mtls.example.com` while
+    //    keeping default options permissive (`default_policy_hash == 0`).
+    let ph_mtls = Arc::new(PerHostTlsConfig::build_with_per_host_options(
+        Arc::clone(&resolver),
+        &[PerHostTlsEntry {
+            host: "mtls.example.com".into(),
+            options: TlsServerOptions {
+                default_client_auth: Some((vec![ca_ck.cert.pem()], true)),
+                ..Default::default()
+            },
+        }],
+        &TlsServerOptions::default(),
+    ));
+    per_host_holder.store(Arc::new(Some(ph_mtls)));
+
+    let tcp1 = tokio::net::TcpStream::connect(tls_addr).await.unwrap();
+    let sni_pub = rustls::pki_types::ServerName::try_from("public.example.com").unwrap();
+    let mut s1 = connector.connect(sni_pub.clone(), tcp1).await.unwrap();
+    let r_ok = send_h1_get_host(&mut s1, "public.example.com", "/__health").await;
+    assert!(
+        r_ok.starts_with("HTTP/1.1 200 "),
+        "matching public SNI/Host /__health should return 200, got: {r_ok:?}"
+    );
+    // Domain-fronting `Host: mtls.example.com` on a non-mTLS SNI connection must return 421.
+    let r_front = send_h1_get_host(&mut s1, "mtls.example.com", "/__metrics").await;
+    assert!(
+        r_front.starts_with("HTTP/1.1 421 "),
+        "SNI/Host domain-fronting /__metrics must return 421, got: {r_front:?}"
+    );
+
+    // 2. Stale keep-alive test + accept-window policy-hash consistency test:
+    //    Reset per_host_tls to None, open a stale pre-upgrade connection, then upgrade `tls_holder`
+    //    FIRST (simulating AcmeManager::rebuild_tls_acceptor before on_tls_updated), open a fresh
+    //    compliant connection during the window, and finally publish `per_host_tls` with min_tls13.
+    per_host_holder.store(Arc::new(None));
+    let tcp_stale = tokio::net::TcpStream::connect(tls_addr).await.unwrap();
+    let mut s_stale = connector.connect(sni_pub.clone(), tcp_stale).await.unwrap();
+    let r_stale_before = send_h1_get_host(&mut s_stale, "public.example.com", "/__health").await;
+    assert!(r_stale_before.starts_with("HTTP/1.1 200 "));
+
+    let v13_opts = TlsServerOptions {
+        min_tls13: true,
+        ..Default::default()
+    };
+    let upgraded_acc =
+        build_tls_acceptor_with_resolver_and_options(Arc::clone(&resolver), None, &v13_opts)
+            .unwrap();
+    tls_holder.store(Arc::new(Some(upgraded_acc)));
+
+    // Fresh TLS 1.3 connection accepted BEFORE `per_host_tls` is updated must stamp the new
+    // `default_mtls_policy_hash_for_config(tls.config())`, NOT hardcoded 0.
+    let tcp_fresh = tokio::net::TcpStream::connect(tls_addr).await.unwrap();
+    let mut s_fresh = connector.connect(sni_pub, tcp_fresh).await.unwrap();
+    let r_fresh_before = send_h1_get_host(&mut s_fresh, "public.example.com", "/__health").await;
+    assert!(r_fresh_before.starts_with("HTTP/1.1 200 "));
+
+    let ph_v13 = Arc::new(PerHostTlsConfig::build_with_per_host_options(
+        resolver,
+        &[],
+        &v13_opts,
+    ));
+    per_host_holder.store(Arc::new(Some(ph_v13)));
+
+    // Stale pre-upgrade connection must now receive 421 on /__metrics!
+    let r_stale_after = send_h1_get_host(&mut s_stale, "public.example.com", "/__metrics").await;
+    assert!(
+        r_stale_after.starts_with("HTTP/1.1 421 "),
+        "stale pre-upgrade TLS keep-alive /__metrics must return 421 after per_host_tls rotates, got: {r_stale_after:?}"
+    );
+    // Fresh compliant TLS 1.3 connection accepted during the reload window must still get 200!
+    let r_fresh_after = send_h1_get_host(&mut s_fresh, "public.example.com", "/__health").await;
+    assert!(
+        r_fresh_after.starts_with("HTTP/1.1 200 "),
+        "fresh compliant TLS 1.3 connection accepted during reload window must NOT get false 421, got: {r_fresh_after:?}"
+    );
+
+    let _ = tx.send(());
+    let _ = srv_task.await;
 }

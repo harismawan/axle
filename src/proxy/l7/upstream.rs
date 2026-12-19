@@ -295,18 +295,43 @@ pub(crate) fn start_upstream_span(
     if !tracing_enabled {
         return None;
     }
-    // Strip any `userinfo@` from authority before recording in OpenTelemetry spans.
-    let server_addr = upstream_req
+    let authority = upstream_req
         .uri()
         .authority()
-        .map(|a| {
-            let raw = a.as_str();
-            raw.rsplit_once('@').map(|(_, h)| h).unwrap_or(raw)
-        })
+        .map(|a| a.as_str())
         .unwrap_or("");
+    let span = build_upstream_attempt_span(method, authority, attempt);
+    crate::telemetry::inject_span_context(&span, upstream_req.headers_mut());
+    Some(span)
+}
+
+/// Start an OpenTelemetry client span for a `fast_http1` upstream attempt and extract W3C
+/// `traceparent`/`tracestate` headers directly without allocating an intermediate `HeaderMap`.
+#[inline]
+pub(crate) fn start_fast_upstream_span(
+    tracing_enabled: bool,
+    method: &Method,
+    authority: &str,
+    attempt: u32,
+) -> Option<(tracing::Span, crate::telemetry::TraceHeaders)> {
+    if !tracing_enabled {
+        return None;
+    }
+    let span = build_upstream_attempt_span(method, authority, attempt);
+    let trace_headers = crate::telemetry::extract_span_trace_headers(&span);
+    Some((span, trace_headers))
+}
+
+#[inline]
+fn build_upstream_attempt_span(method: &Method, authority: &str, attempt: u32) -> tracing::Span {
+    // Strip any `userinfo@` from authority before recording in OpenTelemetry spans.
+    let server_addr = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
     let safe_method = crate::proxy::l7::otel_normalized_method(method);
     let span_name = format!("upstream {safe_method}");
-    let span = tracing::info_span!(
+    tracing::info_span!(
         "upstream_attempt",
         otel.name = %span_name,
         otel.kind = "client",
@@ -314,9 +339,7 @@ pub(crate) fn start_upstream_span(
         retry.attempt = attempt as i64,
         outcome = tracing::field::Empty,
         http.response.status_code = tracing::field::Empty,
-    );
-    crate::telemetry::inject_span_context(&span, upstream_req.headers_mut());
-    Some(span)
+    )
 }
 
 /// Execute a single upstream HTTP request, optionally bounded by `attempt_deadline`.

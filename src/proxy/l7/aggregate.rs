@@ -552,7 +552,6 @@ async fn call_backend_raw(
         if let Some(pool) = fast_pool.filter(|_| {
             backend.client.is_none()
                 && !backend.http2_only
-                && !tracing_enabled
                 && target_uri.scheme_str() == Some("http")
         }) {
             if let Some(authority) = target_uri.authority().map(|a| a.as_str()) {
@@ -572,6 +571,12 @@ async fn call_backend_raw(
                 if metrics_enabled {
                     metrics.inc_backend_request();
                 }
+                let span_and_trace =
+                    upstream::start_fast_upstream_span(tracing_enabled, method, authority, attempt);
+                let (attempt_span, trace_headers) = match span_and_trace {
+                    Some((s, th)) => (Some(s), Some(th)),
+                    None => (None, None),
+                };
                 let call_start = metrics_enabled.then(std::time::Instant::now);
                 let body_opt = if req_body.is_empty() {
                     None
@@ -585,6 +590,7 @@ async fn call_backend_raw(
                     &target_uri,
                     &header_ctx,
                     body_opt,
+                    trace_headers.as_ref(),
                     pool,
                     true,
                     false,
@@ -598,10 +604,21 @@ async fn call_backend_raw(
 
                 match fast_res {
                     Ok(fresp) => {
+                        let status = fresp.status;
+                        if let Some(span) = &attempt_span {
+                            span.record("http.response.status_code", status.as_u16() as i64);
+                            let outcome = if status.is_server_error() {
+                                "server_error"
+                            } else if status.is_client_error() {
+                                "client_error"
+                            } else {
+                                "ok"
+                            };
+                            span.record("outcome", outcome);
+                        }
                         if let Some(cs) = call_start {
                             backend.metrics.record(cs.elapsed().as_micros() as u64);
                         }
-                        let status = fresp.status;
                         if backend.should_retry_status(status) {
                             if status.is_server_error() {
                                 metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
@@ -626,6 +643,8 @@ async fn call_backend_raw(
                                 endpoint_deadline,
                             ) {
                                 last_err = Some(call_err);
+                                drop(fresp);
+                                drop(attempt_span);
                                 prev_host_slot = host_slot;
                                 if !delay.is_zero() {
                                     tokio::time::sleep(delay).await;
@@ -681,6 +700,18 @@ async fn call_backend_raw(
                         return Ok((status, body_bytes, fresp.headers));
                     }
                     Err((status, message, is_backend_fault)) => {
+                        if let Some(span) = &attempt_span {
+                            span.record(
+                                "outcome",
+                                if status == StatusCode::GATEWAY_TIMEOUT {
+                                    "timeout"
+                                } else if !is_backend_fault {
+                                    "response_too_large"
+                                } else {
+                                    "error"
+                                },
+                            );
+                        }
                         if let Some(cs) = call_start {
                             backend.metrics.record(cs.elapsed().as_micros() as u64);
                         }
@@ -694,6 +725,7 @@ async fn call_backend_raw(
                         metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
                         backend.record_passive_outcome(host_slot.as_deref(), true);
                         last_err = Some(BackendCallError { status, message });
+                        drop(attempt_span);
                         if let Some(delay) = upstream::try_acquire_retry_delay(
                             backend,
                             metrics,
@@ -770,6 +802,7 @@ async fn call_backend_raw(
                 backend.record_passive_outcome(host_slot.as_deref(), true);
                 last_err = Some(BackendCallError { status, message });
                 drop(host_in_flight);
+                drop(attempt_span);
                 if let Some(delay) = upstream::try_acquire_retry_delay(
                     backend,
                     metrics,
@@ -831,6 +864,7 @@ async fn call_backend_raw(
                 last_err = Some(call_err);
                 drop(host_in_flight);
                 drop(resp);
+                drop(attempt_span);
                 prev_host_slot = host_slot;
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
@@ -906,6 +940,12 @@ async fn call_backend_raw(
             Ok(Ok(b)) => Ok(b),
             Ok(Err(BodyReadError::TooLarge)) => {
                 // Local max_body_bytes limit is not an upstream outage: do not retry or trip breaker.
+                if let Some(span) = &attempt_span {
+                    span.record("outcome", "response_too_large");
+                }
+                if let Some(cs) = call_start {
+                    backend.metrics.record(cs.elapsed().as_micros() as u64);
+                }
                 backend.record_passive_outcome(host_slot.as_deref(), false);
                 if let Some(permit) = cb_permit.take() {
                     permit.disarm_non_failure();
@@ -947,6 +987,7 @@ async fn call_backend_raw(
                 backend.record_passive_outcome(host_slot.as_deref(), true);
                 last_err = Some(err);
                 drop(host_in_flight);
+                drop(attempt_span);
                 if let Some(delay) = upstream::try_acquire_retry_delay(
                     backend,
                     metrics,

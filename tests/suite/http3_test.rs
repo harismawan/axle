@@ -498,3 +498,140 @@ endpoints:
     let _ = up_stop_tx.send(());
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_http3_inline_small_body_multichunk_and_content_length_mismatch() {
+    let (up_addr, _up_stop) = start_echo_upstream().await;
+    let tmp = std::env::temp_dir().join(format!(
+        "axle_h3_inline_body_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let (cert_pem, key_pem, cert_der) = make_self_signed_cert("h3inline.example.com");
+    let cert_path = tmp.join("c.crt");
+    let key_path = tmp.join("c.key");
+    std::fs::write(&cert_path, &cert_pem).unwrap();
+    std::fs::write(&key_path, &key_pem).unwrap();
+
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let listen_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:{port}"
+  tls:
+    cert_path: "{}"
+    key_path: "{}"
+    http3: true
+endpoints:
+  - path: "/{{*rest}}"
+    method: "ANY"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["http://{up_addr}"]
+        url_pattern: "/{{rest}}"
+"#,
+        cert_path.display(),
+        key_path.display()
+    );
+    let cfg = GatewayConfig::from_yaml_str(&yaml).unwrap();
+    let state = GatewayState::from_config(&cfg).unwrap();
+    let acceptor = build_tls_acceptor(cfg.server.tls.as_ref().unwrap()).unwrap();
+    let state_holder = Arc::new(ArcSwap::from_pointee(state));
+    let tls_holder = Arc::new(ArcSwap::from_pointee(Some(acceptor)));
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+    let sh = Arc::clone(&state_holder);
+    let th = Arc::clone(&tls_holder);
+    let server_task = tokio::spawn(async move {
+        run_server_with_tls_holder(sh, th, async move {
+            let _ = stop_rx.await;
+        })
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+    let ep = build_h3_client_endpoint(cert_der);
+    let conn = ep
+        .connect(listen_addr, "h3inline.example.com")
+        .unwrap()
+        .await
+        .unwrap();
+    let (mut driver, mut send_req) = h3::client::new(h3_quinn::Connection::new(conn))
+        .await
+        .unwrap();
+    let driver_task = tokio::spawn(async move {
+        let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+
+    // 1. Multi-chunk small POST with matching Content-Length must reassemble cleanly via inline path.
+    let req_ok = Request::builder()
+        .method("POST")
+        .uri("https://h3inline.example.com/multi")
+        .header("content-length", "11")
+        .body(())
+        .unwrap();
+    let mut s_ok = send_req.send_request(req_ok).await.unwrap();
+    s_ok.send_data(Bytes::from_static(b"hello ")).await.unwrap();
+    s_ok.send_data(Bytes::from_static(b"world")).await.unwrap();
+    s_ok.finish().await.unwrap();
+    let resp_ok = s_ok.recv_response().await.unwrap();
+    assert_eq!(resp_ok.status(), StatusCode::OK);
+    let mut out = Vec::new();
+    while let Some(mut chunk) = s_ok.recv_data().await.unwrap() {
+        out.extend_from_slice(chunk.chunk());
+        chunk.advance(chunk.remaining());
+    }
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "POST /multi body=hello world"
+    );
+
+    // 2. Truncated body (shorter than declared Content-Length) must be rejected at H3 layer.
+    let req_short = Request::builder()
+        .method("POST")
+        .uri("https://h3inline.example.com/short")
+        .header("content-length", "20")
+        .body(())
+        .unwrap();
+    let mut s_short = send_req.send_request(req_short).await.unwrap();
+    s_short
+        .send_data(Bytes::from_static(b"short"))
+        .await
+        .unwrap();
+    s_short.finish().await.unwrap();
+    assert!(
+        s_short.recv_response().await.is_err(),
+        "HTTP/3 request body shorter than Content-Length must be rejected"
+    );
+
+    // 3. Oversized body (longer than declared Content-Length) must be rejected at H3 layer.
+    let req_long = Request::builder()
+        .method("POST")
+        .uri("https://h3inline.example.com/long")
+        .header("content-length", "3")
+        .body(())
+        .unwrap();
+    let mut s_long = send_req.send_request(req_long).await.unwrap();
+    let _ = s_long.send_data(Bytes::from_static(b"123456")).await;
+    let _ = s_long.finish().await;
+    assert!(
+        s_long.recv_response().await.is_err(),
+        "HTTP/3 request body exceeding Content-Length must be rejected"
+    );
+
+    drop(send_req);
+    driver_task.abort();
+    let _ = stop_tx.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), server_task).await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}

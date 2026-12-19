@@ -668,13 +668,13 @@ pub async fn execute_passthrough_backend(
         });
 
         // Fast-path direct thread-local HTTP/1.1 keep-alive transport (zero Mutex, zero spawn,
-        // zero mpsc/oneshot channel hop, zero HeaderMap alloc on common passthrough routes).
+        // zero mpsc/oneshot channel hop, zero HeaderMap alloc on common passthrough routes —
+        // including when OpenTelemetry tracing is enabled).
         if let Some(pool) = fast_pool.filter(|_| {
             backend.client.is_none()
                 && !backend.http2_only
                 && !is_ws
                 && !is_streamed
-                && !tracing_enabled
                 && target_uri.scheme_str() == Some("http")
         }) {
             if let Some(authority) = target_uri.authority().map(|a| a.as_str()) {
@@ -694,6 +694,12 @@ pub async fn execute_passthrough_backend(
                 if metrics_enabled {
                     metrics.inc_backend_request();
                 }
+                let span_and_trace =
+                    upstream::start_fast_upstream_span(tracing_enabled, method, authority, attempt);
+                let (attempt_span, trace_headers) = match span_and_trace {
+                    Some((s, th)) => (Some(s), Some(th)),
+                    None => (None, None),
+                };
                 let call_start = metrics_enabled.then(std::time::Instant::now);
 
                 let fast_res = execute_fast_http1_attempt(
@@ -702,6 +708,7 @@ pub async fn execute_passthrough_backend(
                     &target_uri,
                     &header_ctx,
                     buffered_body.as_ref(),
+                    trace_headers.as_ref(),
                     pool,
                     must_buffer_resp,
                     preserve_content_length,
@@ -715,10 +722,21 @@ pub async fn execute_passthrough_backend(
 
                 match fast_res {
                     Ok(fresp) => {
+                        let status = fresp.status;
+                        if let Some(span) = &attempt_span {
+                            span.record("http.response.status_code", status.as_u16() as i64);
+                            let outcome = if status.is_server_error() {
+                                "server_error"
+                            } else if status.is_client_error() {
+                                "client_error"
+                            } else {
+                                "ok"
+                            };
+                            span.record("outcome", outcome);
+                        }
                         if let Some(cs) = call_start {
                             backend.metrics.record(cs.elapsed().as_micros() as u64);
                         }
-                        let status = fresp.status;
                         if backend.should_retry_status(status) {
                             if let Some(delay) = upstream::try_acquire_retry_delay(
                                 backend,
@@ -741,6 +759,7 @@ pub async fn execute_passthrough_backend(
                                     ),
                                 });
                                 drop(fresp);
+                                drop(attempt_span);
                                 prev_host_slot = host_slot;
                                 if !delay.is_zero() {
                                     tokio::time::sleep(delay).await;
@@ -806,6 +825,18 @@ pub async fn execute_passthrough_backend(
                         });
                     }
                     Err((status, message, is_backend_fault)) => {
+                        if let Some(span) = &attempt_span {
+                            span.record(
+                                "outcome",
+                                if status == StatusCode::GATEWAY_TIMEOUT {
+                                    "timeout"
+                                } else if !is_backend_fault {
+                                    "response_too_large"
+                                } else {
+                                    "error"
+                                },
+                            );
+                        }
                         if let Some(cs) = call_start {
                             backend.metrics.record(cs.elapsed().as_micros() as u64);
                         }
@@ -813,6 +844,7 @@ pub async fn execute_passthrough_backend(
                             metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
                             backend.record_passive_outcome(host_slot.as_deref(), true);
                             last_err = Some(BackendCallError { status, message });
+                            drop(attempt_span);
                             if let Some(delay) = upstream::try_acquire_retry_delay(
                                 backend,
                                 metrics,
@@ -971,6 +1003,7 @@ pub async fn execute_passthrough_backend(
                 backend.record_passive_outcome(host_slot.as_deref(), true);
                 last_err = Some(BackendCallError { status, message });
                 drop(host_in_flight);
+                drop(attempt_span);
                 if let Some(delay) = upstream::try_acquire_retry_delay(
                     backend,
                     metrics,
@@ -1036,6 +1069,7 @@ pub async fn execute_passthrough_backend(
                 });
                 drop(host_in_flight);
                 drop(resp);
+                drop(attempt_span);
                 prev_host_slot = host_slot;
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
@@ -1360,6 +1394,7 @@ pub async fn execute_passthrough_backend(
                         last_err = Some(err);
                         drop(body_in);
                         drop(host_in_flight);
+                        drop(attempt_span);
                         if !delay.is_zero() {
                             tokio::time::sleep(delay).await;
                         }
@@ -1483,6 +1518,7 @@ pub async fn execute_passthrough_backend(
                             prev_host_slot = host_slot;
                             last_err = Some(err);
                             drop(host_in_flight);
+                            drop(attempt_span);
                             if !delay.is_zero() {
                                 tokio::time::sleep(delay).await;
                             }

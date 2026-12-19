@@ -94,6 +94,8 @@ pub struct CompiledUrlTemplate {
     strip_prefix: Option<String>,
     /// Normalized prefix prepended after `strip_prefix` (never trailing `'/'`).
     add_prefix: Option<String>,
+    /// Gateway API `ReplacePrefixMatch` `(matched_prefix, rep_exact, rep_trimmed)`.
+    replace_prefix: Option<(String, String, String)>,
 }
 
 /// Small stack-allocated UTF-8 buffer that spills to a heap `String` only when `N` bytes are exceeded.
@@ -641,8 +643,27 @@ impl CompiledUrlTemplate {
         strip_prefix: Option<&str>,
         add_prefix: Option<&str>,
     ) -> Self {
+        Self::compile_with_rewrites_and_replace_prefix(pattern, strip_prefix, add_prefix, None)
+    }
+
+    pub fn compile_with_rewrites_and_replace_prefix(
+        pattern: Option<&str>,
+        strip_prefix: Option<&str>,
+        add_prefix: Option<&str>,
+        replace_prefix: Option<(&str, &str)>,
+    ) -> Self {
         let strip_prefix = normalize_prefix(strip_prefix);
         let add_prefix = normalize_prefix(add_prefix);
+        let replace_prefix = replace_prefix.map(|(matched, rep)| {
+            let matched_norm = normalize_matched_prefix(matched);
+            let rep_exact = if rep.chars().all(|c| c == '/') {
+                "/".to_string()
+            } else {
+                rep.to_string()
+            };
+            let rep_trimmed = normalize_k8s_prefix(rep);
+            (matched_norm, rep_exact, rep_trimmed)
+        });
 
         let Some(pattern) = pattern else {
             return Self {
@@ -650,6 +671,7 @@ impl CompiledUrlTemplate {
                 has_query: false,
                 strip_prefix,
                 add_prefix,
+                replace_prefix,
             };
         };
 
@@ -694,6 +716,7 @@ impl CompiledUrlTemplate {
             segments: Some(segments),
             strip_prefix,
             add_prefix,
+            replace_prefix,
         }
     }
 
@@ -746,6 +769,27 @@ impl CompiledUrlTemplate {
         }
     }
 
+    fn apply_rewrites_into<S: StrSink>(&self, path_and_query: &str, out: &mut S) {
+        if let Some((matched, rep_exact, rep_trimmed)) = &self.replace_prefix {
+            let (path_only, query_suffix) = match path_and_query.split_once('?') {
+                Some((p, q)) => (p, Some(q)),
+                None => (path_and_query, None),
+            };
+            write_replace_prefix(out, path_only, matched, rep_exact, rep_trimmed);
+            if let Some(q) = query_suffix {
+                out.push_char('?');
+                out.push_str(q);
+            }
+            return;
+        }
+        apply_path_prefix_rewrites(
+            path_and_query,
+            self.strip_prefix.as_deref(),
+            self.add_prefix.as_deref(),
+            out,
+        );
+    }
+
     fn render_path_and_query_into<S: StrSink>(
         &self,
         incoming_path: &str,
@@ -755,25 +799,18 @@ impl CompiledUrlTemplate {
     ) {
         match &self.segments {
             None => {
-                apply_path_prefix_rewrites(
-                    incoming_path,
-                    self.strip_prefix.as_deref(),
-                    self.add_prefix.as_deref(),
-                    out,
-                );
+                self.apply_rewrites_into(incoming_path, out);
             }
             Some(segs) => {
-                if self.strip_prefix.is_none() && self.add_prefix.is_none() {
+                if self.strip_prefix.is_none()
+                    && self.add_prefix.is_none()
+                    && self.replace_prefix.is_none()
+                {
                     Self::render_segments(segs, params, out);
                 } else {
                     let mut rendered_path = SmallStr::<256>::new();
                     Self::render_segments(segs, params, &mut rendered_path);
-                    apply_path_prefix_rewrites(
-                        rendered_path.as_str(),
-                        self.strip_prefix.as_deref(),
-                        self.add_prefix.as_deref(),
-                        out,
-                    );
+                    self.apply_rewrites_into(rendered_path.as_str(), out);
                 }
             }
         }
@@ -1206,10 +1243,23 @@ impl CompiledBackend {
             }
         }
 
-        let url_template = CompiledUrlTemplate::compile_with_rewrites(
+        if let Some((mp, rp)) = &cfg.replace_prefix {
+            if !super::validate::is_valid_path_prefix(mp)
+                || !super::validate::is_valid_path_prefix(rp)
+            {
+                return Err(ConfigError::Compile(format!(
+                    "invalid backend replace_prefix ('{mp}' -> '{rp}')"
+                )));
+            }
+        }
+
+        let url_template = CompiledUrlTemplate::compile_with_rewrites_and_replace_prefix(
             cfg.url_pattern.as_deref(),
             cfg.strip_prefix.as_deref(),
             cfg.add_prefix.as_deref(),
+            cfg.replace_prefix
+                .as_ref()
+                .map(|(m, r)| (m.as_str(), r.as_str())),
         );
         let static_uris = if !url_template.has_params() {
             let mut uris = Vec::with_capacity(hosts.len());
@@ -1800,7 +1850,8 @@ pub struct CompiledRedirect {
     /// Pre-normalized `replace_prefix` pair `(exact_when_no_suffix, trimmed_when_suffix)`
     /// kept private so the normalized representation cannot desync from configuration.
     replace_prefix: Option<(String, String)>,
-    /// Normalized matched prefix (trailing `/` stripped unless `"/"`), used with `replace_prefix`.
+    /// Normalized matched prefix (preserves explicit trailing `/` on non-root prefixes so
+    /// Gateway API `ReplacePrefixMatch` honors `/v1/` vs `/v1` segment semantics).
     pub matched_prefix: String,
 }
 
@@ -1815,7 +1866,7 @@ impl CompiledRedirect {
             })?),
             None => None,
         };
-        let matched_prefix = normalize_k8s_prefix(route_path);
+        let matched_prefix = normalize_matched_prefix(route_path);
         let replace_prefix = cfg.replace_prefix.as_deref().map(|rp| {
             let exact = if rp.chars().all(|c| c == '/') {
                 "/".to_string()
@@ -1827,7 +1878,7 @@ impl CompiledRedirect {
         });
         Ok(Self {
             status,
-            scheme: cfg.scheme.clone(),
+            scheme: cfg.scheme.as_deref().map(|s| s.to_ascii_lowercase()),
             hostname,
             port: cfg.port,
             path: cfg.path.clone(),
@@ -1836,17 +1887,38 @@ impl CompiledRedirect {
         })
     }
 
-    /// Returns `true` when this redirect only enforces a scheme and the request already uses it
-    /// with no host, port, or path change (prevents `https -> https` self-redirect loops).
-    pub fn is_scheme_only_self_redirect(&self, incoming_scheme: &str) -> bool {
-        self.hostname.is_none()
-            && self.port.is_none()
-            && self.path.is_none()
-            && self.replace_prefix.is_none()
-            && self
-                .scheme
-                .as_deref()
-                .is_some_and(|s| s.eq_ignore_ascii_case(incoming_scheme))
+    /// Returns `true` when this redirect only enforces a scheme (and optional port) and the
+    /// incoming request already uses the exact target scheme and effective port with no host or
+    /// path change (prevents `https -> https` and `https:8443 -> https:8443` self-redirect loops,
+    /// while preserving explicit port redirects like `https://host:8443 -> https://host:443`).
+    pub fn is_scheme_only_self_redirect(
+        &self,
+        incoming_scheme: &str,
+        incoming_host: Option<&str>,
+    ) -> bool {
+        if self.hostname.is_some() || self.path.is_some() || self.replace_prefix.is_some() {
+            return false;
+        }
+        let Some(target_scheme) = self.scheme.as_deref() else {
+            return false;
+        };
+        if !target_scheme.eq_ignore_ascii_case(incoming_scheme) {
+            return false;
+        }
+        match self.port {
+            None => true,
+            Some(target_port) => {
+                let default_port = if target_scheme.eq_ignore_ascii_case("https") {
+                    443
+                } else {
+                    80
+                };
+                let incoming_port = incoming_host
+                    .and_then(extract_host_port)
+                    .unwrap_or(default_port);
+                target_port == incoming_port
+            }
+        }
     }
 
     pub fn build_location(
@@ -1877,14 +1949,15 @@ impl CompiledRedirect {
         loc.push_str("://");
         loc.push_str(raw_host);
         let effective_port = self.port.or_else(|| {
-            if scheme == incoming_scheme {
+            if scheme.eq_ignore_ascii_case(incoming_scheme) {
                 validated_incoming.and_then(extract_host_port)
             } else {
                 None
             }
         });
         if let Some(p) = effective_port {
-            let is_default = (scheme == "https" && p == 443) || (scheme == "http" && p == 80);
+            let is_default = (scheme.eq_ignore_ascii_case("https") && p == 443)
+                || (scheme.eq_ignore_ascii_case("http") && p == 80);
             if !is_default {
                 use std::fmt::Write as _;
                 let _ = write!(loc, ":{p}");
@@ -2021,6 +2094,15 @@ fn extract_host_port(raw: &str) -> Option<u16> {
 }
 
 #[inline]
+fn normalize_matched_prefix(raw: &str) -> String {
+    if raw.is_empty() || raw.chars().all(|c| c == '/') {
+        "/".to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+#[inline]
 fn write_replace_prefix<S: StrSink>(
     out: &mut S,
     req_path: &str,
@@ -2034,8 +2116,25 @@ fn write_replace_prefix<S: StrSink>(
         } else {
             req_path
         }
+    } else if matched_prefix.ends_with('/') {
+        if let Some(rest) = req_path.strip_prefix(matched_prefix) {
+            rest
+        } else if req_path == matched_prefix.trim_end_matches('/') {
+            ""
+        } else {
+            out.push_str(req_path);
+            return;
+        }
+    } else if let Some(rest) = req_path.strip_prefix(matched_prefix) {
+        if rest.is_empty() || rest.starts_with('/') {
+            rest
+        } else {
+            out.push_str(req_path);
+            return;
+        }
     } else {
-        req_path.strip_prefix(matched_prefix).unwrap_or("")
+        out.push_str(req_path);
+        return;
     };
     if suffix.is_empty() {
         out.push_str(rep_exact);
@@ -2788,6 +2887,7 @@ struct CircuitBreakerFingerprint {
     url_pattern: Option<String>,
     strip_prefix: Option<String>,
     add_prefix: Option<String>,
+    replace_prefix: Option<(String, String)>,
     max_errors: u32,
     timeout: Duration,
 }
@@ -2800,6 +2900,7 @@ impl CircuitBreakerFingerprint {
             url_pattern: cfg.url_pattern.clone(),
             strip_prefix: cfg.strip_prefix.clone(),
             add_prefix: cfg.add_prefix.clone(),
+            replace_prefix: cfg.replace_prefix.clone(),
             max_errors: cb.max_errors,
             timeout: cb.timeout,
         }
@@ -2845,6 +2946,7 @@ struct HealthPoolFingerprint {
     url_pattern: Option<String>,
     strip_prefix: Option<String>,
     add_prefix: Option<String>,
+    replace_prefix: Option<(String, String)>,
     discovery: Option<DiscoveryFingerprint>,
     health_check: Option<HealthCheckFingerprint>,
     outlier_detection: Option<OutlierFingerprint>,
@@ -2859,6 +2961,7 @@ impl HealthPoolFingerprint {
             url_pattern: cfg.url_pattern.clone(),
             strip_prefix: cfg.strip_prefix.clone(),
             add_prefix: cfg.add_prefix.clone(),
+            replace_prefix: cfg.replace_prefix.clone(),
             discovery: cfg.discovery.as_ref().map(DiscoveryFingerprint::from_cfg),
             health_check: cfg
                 .health_check
@@ -2915,9 +3018,12 @@ impl IntrospectionCacheKey {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct EndpointCacheFingerprint {
     hosts: Vec<String>,
+    listener_protocol: Option<ListenerProtocol>,
     method: String,
     path_type: PathType,
     path: String,
+    match_headers: Vec<(String, String)>,
+    match_query_params: Vec<(String, String)>,
     output_encoding: OutputEncoding,
     cache_ttl: Duration,
     cache_stale_while_revalidate: Duration,
@@ -2926,13 +3032,16 @@ struct EndpointCacheFingerprint {
     input_query_strings: Vec<String>,
     request_headers: BTreeMap<String, String>,
     add_request_headers: BTreeMap<String, String>,
+    extra_add_request_headers: Vec<(String, String)>,
     remove_request_headers: Vec<String>,
     response_headers: BTreeMap<String, String>,
+    extra_response_headers: Vec<(String, String)>,
     set_response_headers: BTreeMap<String, String>,
     remove_response_headers: Vec<String>,
     compression: Option<(usize, bool, bool)>,
     auth_canonical: String,
     backends: Vec<BackendCacheFingerprint>,
+    fallback_backends: Vec<BackendCacheFingerprint>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2943,6 +3052,7 @@ struct BackendCacheFingerprint {
     url_pattern: Option<String>,
     strip_prefix: Option<String>,
     add_prefix: Option<String>,
+    replace_prefix: Option<(String, String)>,
     method: Option<String>,
     group: Option<String>,
     target: Option<String>,
@@ -2954,10 +3064,63 @@ struct BackendCacheFingerprint {
     remove_request_headers: Vec<String>,
     on_error: ErrorStrategy,
     fallback_json: Option<String>,
+    http1_only: bool,
     http2_only: bool,
     tls: Option<BackendTlsConfig>,
     host_header: Option<String>,
     preserve_host: bool,
+}
+
+impl BackendCacheFingerprint {
+    fn from_cfg(b: &BackendConfig) -> Self {
+        let mut b_rem: Vec<String> = b
+            .remove_request_headers
+            .iter()
+            .map(|h| h.to_ascii_lowercase())
+            .collect();
+        b_rem.sort();
+        b_rem.dedup();
+        Self {
+            hosts: b
+                .hosts
+                .iter()
+                .map(|h| (h.url().trim_end_matches('/').to_string(), h.weight()))
+                .collect(),
+            lb_strategy: b.lb_strategy,
+            discovery: b.discovery.as_ref().map(DiscoveryFingerprint::from_cfg),
+            url_pattern: b.url_pattern.clone(),
+            strip_prefix: b.strip_prefix.clone(),
+            add_prefix: b.add_prefix.clone(),
+            replace_prefix: b.replace_prefix.clone(),
+            method: b.method.as_ref().map(|m| m.to_uppercase()),
+            group: b.group.clone(),
+            target: b.target.clone(),
+            is_collection: b.is_collection,
+            allow: b.allow.clone(),
+            deny: b.deny.clone(),
+            mapping: b
+                .mapping
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            extra_headers: b
+                .extra_headers
+                .iter()
+                .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+                .collect(),
+            remove_request_headers: b_rem,
+            on_error: b.on_error,
+            fallback_json: b
+                .fallback
+                .as_ref()
+                .and_then(|v| serde_json::to_string(v).ok()),
+            http1_only: b.http1_only,
+            http2_only: b.http2_only,
+            tls: b.tls.clone(),
+            host_header: b.host_header.clone(),
+            preserve_host: b.preserve_host,
+        }
+    }
 }
 
 impl EndpointCacheFingerprint {
@@ -2986,12 +3149,36 @@ impl EndpointCacheFingerprint {
             .to_vec();
         input_query_strings.sort();
 
+        let mut match_headers: Vec<(String, String)> = cfg
+            .match_headers
+            .iter()
+            .map(|h| (h.name.to_ascii_lowercase(), h.value.clone()))
+            .collect();
+        match_headers.sort();
+
+        let mut match_query_params: Vec<(String, String)> = cfg
+            .match_query_params
+            .iter()
+            .map(|q| (q.name.clone(), q.value.clone()))
+            .collect();
+        match_query_params.sort();
+
         let request_headers = merge_lowercase_map(defaults.request_headers, &cfg.request_headers);
         let add_request_headers = merge_lowercase_map(&HashMap::new(), &cfg.add_request_headers);
+        let extra_add_request_headers: Vec<(String, String)> = cfg
+            .extra_add_request_headers
+            .iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+            .collect();
         let remove_request_headers =
             merge_lowercase_list(defaults.remove_request_headers, &cfg.remove_request_headers);
         let response_headers =
             merge_lowercase_map(defaults.response_headers, &cfg.response_headers);
+        let extra_response_headers: Vec<(String, String)> = cfg
+            .extra_response_headers
+            .iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+            .collect();
         let set_response_headers =
             merge_lowercase_map(defaults.set_response_headers, &cfg.set_response_headers);
         let remove_response_headers = merge_lowercase_list(
@@ -3018,53 +3205,12 @@ impl EndpointCacheFingerprint {
         let backends = cfg
             .backends
             .iter()
-            .map(|b| {
-                let mut b_rem: Vec<String> = b
-                    .remove_request_headers
-                    .iter()
-                    .map(|h| h.to_ascii_lowercase())
-                    .collect();
-                b_rem.sort();
-                b_rem.dedup();
-                BackendCacheFingerprint {
-                    hosts: b
-                        .hosts
-                        .iter()
-                        .map(|h| (h.url().trim_end_matches('/').to_string(), h.weight()))
-                        .collect(),
-                    lb_strategy: b.lb_strategy,
-                    discovery: b.discovery.as_ref().map(DiscoveryFingerprint::from_cfg),
-                    url_pattern: b.url_pattern.clone(),
-                    strip_prefix: b.strip_prefix.clone(),
-                    add_prefix: b.add_prefix.clone(),
-                    method: b.method.as_ref().map(|m| m.to_uppercase()),
-                    group: b.group.clone(),
-                    target: b.target.clone(),
-                    is_collection: b.is_collection,
-                    allow: b.allow.clone(),
-                    deny: b.deny.clone(),
-                    mapping: b
-                        .mapping
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect(),
-                    extra_headers: b
-                        .extra_headers
-                        .iter()
-                        .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
-                        .collect(),
-                    remove_request_headers: b_rem,
-                    on_error: b.on_error,
-                    fallback_json: b
-                        .fallback
-                        .as_ref()
-                        .and_then(|v| serde_json::to_string(v).ok()),
-                    http2_only: b.http2_only,
-                    tls: b.tls.clone(),
-                    host_header: b.host_header.clone(),
-                    preserve_host: b.preserve_host,
-                }
-            })
+            .map(BackendCacheFingerprint::from_cfg)
+            .collect();
+        let fallback_backends = cfg
+            .fallback_backends
+            .iter()
+            .map(BackendCacheFingerprint::from_cfg)
             .collect();
 
         let fp_path = if cfg.path_type == PathType::Prefix {
@@ -3075,9 +3221,12 @@ impl EndpointCacheFingerprint {
 
         Self {
             hosts: hosts.to_vec(),
+            listener_protocol: cfg.listener_protocol,
             method: method.to_string(),
             path_type: cfg.path_type,
             path: fp_path,
+            match_headers,
+            match_query_params,
             output_encoding: cfg.output_encoding,
             cache_ttl,
             cache_stale_while_revalidate,
@@ -3086,13 +3235,16 @@ impl EndpointCacheFingerprint {
             input_query_strings,
             request_headers,
             add_request_headers,
+            extra_add_request_headers,
             remove_request_headers,
             response_headers,
+            extra_response_headers,
             set_response_headers,
             remove_response_headers,
             compression: effective_comp,
             auth_canonical,
             backends,
+            fallback_backends,
         }
     }
 }
@@ -3199,10 +3351,14 @@ fn file_stamp(path: Option<&str>) -> Option<(u64, u64, [u8; 32])> {
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
     // Hash PEM contents (up to 4 MiB) so same-second equal-length rotations still trigger reload.
+    // Wrap in `ZeroizingBytes` so private-key PEM bytes read for stamping are scrubbed on drop.
     let hash: [u8; 32] = if meta.len() <= crate::tls::MAX_TLS_FILE_BYTES as u64 {
         crate::tls::read_bounded_tls_file(p, "tls file stamp", crate::tls::MAX_TLS_FILE_BYTES)
             .ok()
-            .map(|b| Sha256::digest(&b).into())
+            .map(|b| {
+                let zb = crate::tls::ZeroizingBytes::new(b);
+                Sha256::digest(&*zb).into()
+            })
             .unwrap_or([0u8; 32])
     } else {
         [0u8; 32]
@@ -3628,8 +3784,17 @@ impl CompiledEndpoint {
         )?;
 
         let mut add_request_headers: Vec<(HeaderName, HeaderValue)> =
-            Vec::with_capacity(cfg.add_request_headers.len());
-        for (k, v) in &cfg.add_request_headers {
+            Vec::with_capacity(cfg.add_request_headers.len() + cfg.extra_add_request_headers.len());
+        for (k, v) in cfg
+            .add_request_headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .chain(
+                cfg.extra_add_request_headers
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str())),
+            )
+        {
             let hn = HeaderName::from_bytes(k.as_bytes()).map_err(|e| {
                 ConfigError::Compile(format!("invalid add_request_headers '{k}': {e}"))
             })?;
@@ -3640,7 +3805,7 @@ impl CompiledEndpoint {
         }
 
         // Merge global response_headers with endpoint response_headers (endpoint wins on same key, case-insensitive)
-        let response_headers: Vec<(HeaderName, HeaderValue)> = merge_header_maps(
+        let mut response_headers: Vec<(HeaderName, HeaderValue)> = merge_header_maps(
             defaults.response_headers,
             &cfg.response_headers,
             "global response header",
@@ -3648,6 +3813,14 @@ impl CompiledEndpoint {
         )?
         .into_iter()
         .collect();
+        for (k, v) in &cfg.extra_response_headers {
+            let hn = HeaderName::from_bytes(k.as_bytes())
+                .map_err(|e| ConfigError::Compile(format!("invalid response header '{k}': {e}")))?;
+            let hv = HeaderValue::from_str(v).map_err(|e| {
+                ConfigError::Compile(format!("invalid response header value for '{k}': {e}"))
+            })?;
+            response_headers.push((hn, hv));
+        }
 
         // Merge global set_response_headers with endpoint set_response_headers (endpoint wins)
         let set_response_headers: Vec<(HeaderName, HeaderValue)> = merge_header_maps(
@@ -3955,11 +4128,7 @@ fn build_cluster_introspection(
 ) -> Option<Arc<ClusterIntrospectionCache>> {
     cluster.and_then(|handle| {
         if handle.cfg.introspection.enabled {
-            Some(ClusterIntrospectionCache::new(
-                handle,
-                &cfg.url,
-                &cfg.client_id,
-            ))
+            Some(ClusterIntrospectionCache::new(handle, cfg))
         } else {
             None
         }
@@ -4951,5 +5120,234 @@ endpoints:
         let mut q = String::new();
         append_encoded_query_param(&mut q, "café&x=1");
         assert_eq!(q, "caf%C3%A9%26x%3D1");
+    }
+
+    #[test]
+    fn url_template_replace_prefix_matches_gateway_api_semantics() {
+        // 1. PathPrefix "/" with ReplacePrefixMatch "/v2": "/" -> "/v2", "/foo" -> "/v2/foo"
+        let root_tpl = CompiledUrlTemplate::compile_with_rewrites_and_replace_prefix(
+            None,
+            None,
+            None,
+            Some(("/", "/v2")),
+        );
+        assert_eq!(
+            root_tpl.render_with_path("http://up", "/", &[], None),
+            "http://up/v2"
+        );
+        assert_eq!(
+            root_tpl.render_with_path("http://up", "/foo", &[], Some("a=1")),
+            "http://up/v2/foo?a=1"
+        );
+
+        // 2. PathPrefix "/v1" with ReplacePrefixMatch "/v2/": "/v1" -> "/v2/", "/v1/bar" -> "/v2/bar"
+        let trail_tpl = CompiledUrlTemplate::compile_with_rewrites_and_replace_prefix(
+            None,
+            None,
+            None,
+            Some(("/v1", "/v2/")),
+        );
+        assert_eq!(
+            trail_tpl.render_with_path("http://up", "/v1", &[], None),
+            "http://up/v2/"
+        );
+        assert_eq!(
+            trail_tpl.render_with_path("http://up", "/v1/bar", &[], None),
+            "http://up/v2/bar"
+        );
+        // Non-matching or non-segment-boundary paths must be left untouched.
+        assert_eq!(
+            trail_tpl.render_with_path("http://up", "/v10", &[], None),
+            "http://up/v10"
+        );
+        assert_eq!(
+            trail_tpl.render_with_path("http://up", "/other", &[], None),
+            "http://up/other"
+        );
+
+        // 3. PathPrefix "/v1/" (trailing slash) with ReplacePrefixMatch "/v2":
+        //    "/v1/" -> "/v2", "/v1/bar" -> "/v2/bar"
+        let match_trail_tpl = CompiledUrlTemplate::compile_with_rewrites_and_replace_prefix(
+            None,
+            None,
+            None,
+            Some(("/v1/", "/v2")),
+        );
+        assert_eq!(
+            match_trail_tpl.render_with_path("http://up", "/v1/", &[], None),
+            "http://up/v2"
+        );
+        assert_eq!(
+            match_trail_tpl.render_with_path("http://up", "/v1/bar", &[], None),
+            "http://up/v2/bar"
+        );
+    }
+
+    #[test]
+    fn compiled_redirect_normalizes_default_ports_for_self_redirect_check() {
+        let https_443 = CompiledRedirect::compile(
+            &RedirectConfig {
+                scheme: Some("https".into()),
+                hostname: None,
+                port: Some(443),
+                path: None,
+                replace_prefix: None,
+                status_code: 301,
+            },
+            "/",
+        )
+        .unwrap();
+        // Default port 443 on HTTPS is a self-redirect no-op, while :8443 -> :443 MUST redirect.
+        assert!(https_443.is_scheme_only_self_redirect("https", Some("example.com")));
+        assert!(https_443.is_scheme_only_self_redirect("https", Some("example.com:443")));
+        assert!(!https_443.is_scheme_only_self_redirect("https", Some("example.com:8443")));
+        assert!(!https_443.is_scheme_only_self_redirect("http", Some("example.com")));
+        assert_eq!(
+            https_443
+                .build_location("https", Some("example.com:8443"), "/old", None)
+                .unwrap(),
+            "https://example.com/old"
+        );
+
+        // Gateway API RequestRedirect { scheme: "https", port: 443, path: "/new" } from :8443
+        // MUST drop :8443 and redirect to default port 443.
+        let https_443_path = CompiledRedirect::compile(
+            &RedirectConfig {
+                scheme: Some("https".into()),
+                hostname: None,
+                port: Some(443),
+                path: Some("/new".into()),
+                replace_prefix: None,
+                status_code: 301,
+            },
+            "/",
+        )
+        .unwrap();
+        assert_eq!(
+            https_443_path
+                .build_location("https", Some("example.com:8443"), "/old", None)
+                .unwrap(),
+            "https://example.com/new"
+        );
+
+        let http_80 = CompiledRedirect::compile(
+            &RedirectConfig {
+                scheme: Some("http".into()),
+                hostname: None,
+                port: Some(80),
+                path: None,
+                replace_prefix: None,
+                status_code: 302,
+            },
+            "/",
+        )
+        .unwrap();
+        assert!(http_80.is_scheme_only_self_redirect("http", Some("example.com")));
+        assert!(!http_80.is_scheme_only_self_redirect("http", Some("example.com:8080")));
+        assert!(!http_80.is_scheme_only_self_redirect("https", Some("example.com")));
+
+        // Explicit non-default port 8443 redirects from 443, and is self-redirect no-op on :8443.
+        let https_8443 = CompiledRedirect::compile(
+            &RedirectConfig {
+                scheme: Some("https".into()),
+                hostname: None,
+                port: Some(8443),
+                path: None,
+                replace_prefix: None,
+                status_code: 301,
+            },
+            "/",
+        )
+        .unwrap();
+        assert!(!https_8443.is_scheme_only_self_redirect("https", Some("example.com")));
+        assert!(https_8443.is_scheme_only_self_redirect("https", Some("example.com:8443")));
+    }
+
+    #[test]
+    fn endpoint_cache_fingerprint_includes_protocol_predicates_fallbacks_and_http1_only() {
+        use crate::config::{HeaderMatch, HostEntry, QueryParamMatch, ServerConfig};
+
+        let server_cfg = ServerConfig::default();
+        let budget = crate::middleware::cache::GlobalCacheBudget::new(1024);
+        let defaults = GlobalDefaults {
+            server: &server_cfg,
+            timeout: Duration::from_secs(3),
+            max_body_bytes: 1024,
+            cache_max_bytes: 1024,
+            cache_stale_while_revalidate: None,
+            global_cache_budget: &budget,
+            cache_budget_reused: true,
+            access_log: false,
+            compression: None,
+            compression_cfg: None,
+            cors: None,
+            rate_limit: None,
+            auth: None,
+            auth_cfg: None,
+            input_headers: &[],
+            input_query_strings: &[],
+            request_headers: &HashMap::new(),
+            remove_request_headers: &[],
+            response_headers: &HashMap::new(),
+            set_response_headers: &HashMap::new(),
+            remove_response_headers: &[],
+            cluster: None,
+        };
+        let ep_base = EndpointConfig {
+            path: "/items".into(),
+            method: "GET".into(),
+            backends: vec![BackendConfig {
+                hosts: vec![HostEntry::Url("http://127.0.0.1:8080".into())],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let fp = |ep: &EndpointConfig| {
+            EndpointCacheFingerprint::from_effective(
+                &[],
+                "GET",
+                ep,
+                Duration::from_secs(30),
+                Duration::ZERO,
+                1024,
+                &defaults,
+            )
+        };
+        let base_fp = fp(&ep_base);
+
+        let mut ep_proto = ep_base.clone();
+        ep_proto.listener_protocol = Some(ListenerProtocol::Https);
+        assert_ne!(fp(&ep_proto), base_fp);
+
+        let mut ep_hdr = ep_base.clone();
+        ep_hdr.match_headers.push(HeaderMatch {
+            name: "X-Tier".into(),
+            value: "pro".into(),
+        });
+        assert_ne!(fp(&ep_hdr), base_fp);
+
+        let mut ep_query = ep_base.clone();
+        ep_query.match_query_params.push(QueryParamMatch {
+            name: "v".into(),
+            value: "2".into(),
+        });
+        assert_ne!(fp(&ep_query), base_fp);
+
+        let mut ep_fb = ep_base.clone();
+        ep_fb.fallback_backends.push(BackendConfig {
+            hosts: vec![HostEntry::Url("http://127.0.0.1:8081".into())],
+            ..Default::default()
+        });
+        assert_ne!(fp(&ep_fb), base_fp);
+
+        let mut ep_h1 = ep_base.clone();
+        ep_h1.backends[0].http1_only = true;
+        assert_ne!(fp(&ep_h1), base_fp);
+
+        let mut ep_extra_resp = ep_base;
+        ep_extra_resp
+            .extra_response_headers
+            .push(("Set-Cookie".into(), "a=1".into()));
+        assert_ne!(fp(&ep_extra_resp), base_fp);
     }
 }

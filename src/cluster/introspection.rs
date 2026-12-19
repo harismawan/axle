@@ -69,8 +69,29 @@ pub struct ClusterIntrospectionCache {
 }
 
 impl ClusterIntrospectionCache {
-    pub fn new(handle: &Arc<ClusterHandle>, url: &str, client_id: &str) -> Arc<Self> {
-        let id = id_hash(&[url.as_bytes(), client_id.as_bytes()]);
+    pub fn new(
+        handle: &Arc<ClusterHandle>,
+        cfg: &crate::config::IntrospectionAuthConfig,
+    ) -> Arc<Self> {
+        use sha2::{Digest, Sha256};
+
+        let secret_hash: [u8; 32] = Sha256::digest(cfg.client_secret.as_bytes()).into();
+        let auth_mode: &[u8] = match cfg.client_auth {
+            crate::config::IntrospectionClientAuth::Basic => b"basic",
+            crate::config::IntrospectionClientAuth::Post => b"post",
+        };
+        let hint_bytes: &[u8] = cfg
+            .token_type_hint
+            .as_deref()
+            .map(str::as_bytes)
+            .unwrap_or(b"");
+        let id = id_hash(&[
+            cfg.url.as_bytes(),
+            cfg.client_id.as_bytes(),
+            &secret_hash,
+            auth_mode,
+            hint_bytes,
+        ]);
         Arc::new(Self {
             store: Arc::clone(&handle.store),
             id,
@@ -135,14 +156,59 @@ mod tests {
             ..Default::default()
         };
         let handle = ClusterHandle::start(&cfg, Arc::new(Metrics::new())).unwrap();
-        let cache = ClusterIntrospectionCache::new(&handle, "https://idp.example/introspect", "gw");
+        let intro_cfg = crate::config::IntrospectionAuthConfig {
+            url: "https://idp.example/introspect".to_string(),
+            client_id: "gw".to_string(),
+            client_secret: "secret-v1".to_string(),
+            client_auth: crate::config::IntrospectionClientAuth::Basic,
+            token_type_hint: Some("access_token".to_string()),
+            timeout: Duration::from_secs(3),
+            cache_ttl: Duration::from_secs(60),
+            cache_max_entries: 1000,
+            negative_cache_ttl: Duration::from_secs(5),
+            header: "Authorization".to_string(),
+            propagate_claims: Default::default(),
+            circuit_breaker: None,
+        };
+        let cache = ClusterIntrospectionCache::new(&handle, &intro_cfg);
         let raw_token = "super-secret-bearer-token";
         let hash: [u8; 32] = Sha256::digest(raw_token.as_bytes()).into();
 
         let key = cache.redis_key(&hash);
-        let expected_id = id_hash(&[b"https://idp.example/introspect", b"gw"]);
+        let secret_hash: [u8; 32] = Sha256::digest(b"secret-v1").into();
+        let expected_id = id_hash(&[
+            b"https://idp.example/introspect",
+            b"gw",
+            &secret_hash,
+            b"basic",
+            b"access_token",
+        ]);
         assert_eq!(key, format!("p:ic:{{{expected_id}}}:{}", hex_encode(&hash)));
         assert!(!key.contains(raw_token));
+        assert!(!key.contains("secret-v1"));
+
+        // Rotating client_secret, changing client_auth, or changing token_type_hint must produce
+        // distinct L2 Redis key namespaces (prevents collisions and stale secret reuse).
+        let mut rotated = intro_cfg.clone();
+        rotated.client_secret = "secret-v2".to_string();
+        assert_ne!(
+            ClusterIntrospectionCache::new(&handle, &rotated).redis_key(&hash),
+            key
+        );
+
+        let mut other_hint = intro_cfg.clone();
+        other_hint.token_type_hint = Some("refresh_token".to_string());
+        assert_ne!(
+            ClusterIntrospectionCache::new(&handle, &other_hint).redis_key(&hash),
+            key
+        );
+
+        let mut post_auth = intro_cfg;
+        post_auth.client_auth = crate::config::IntrospectionClientAuth::Post;
+        assert_ne!(
+            ClusterIntrospectionCache::new(&handle, &post_auth).redis_key(&hash),
+            key
+        );
     }
 
     #[test]

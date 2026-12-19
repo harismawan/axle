@@ -13,7 +13,14 @@ use tokio_rustls::TlsAcceptor;
 pub(crate) const MAX_TLS_FILE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Drop guard that scrubs private key PEM bytes in memory using volatile writes.
-struct ZeroizingBytes(Vec<u8>);
+pub(crate) struct ZeroizingBytes(Vec<u8>);
+
+impl ZeroizingBytes {
+    #[cfg_attr(not(feature = "pangolin"), allow(dead_code))]
+    pub(crate) fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+}
 
 impl std::ops::Deref for ZeroizingBytes {
     type Target = [u8];
@@ -34,7 +41,7 @@ impl Drop for ZeroizingBytes {
 
 /// Read a private key PEM file with bounded size, warning on overly permissive Unix file modes
 /// (`0o077`), and zeroize the PEM buffer on drop.
-fn read_bounded_private_key_file(
+pub(crate) fn read_bounded_private_key_file(
     path: &str,
     label: &str,
     max_bytes: usize,
@@ -153,6 +160,21 @@ pub struct TlsServerOptions {
     /// When `true`, fail closed by rejecting all TLS handshakes governed by this option
     /// (e.g. invalid version range, unknown `tls.options`, or conflicting router policies).
     pub fail_closed: bool,
+}
+
+#[cfg(feature = "pangolin")]
+impl TlsServerOptions {
+    /// Returns `true` when any non-default TLS policy constraint (version range, cipher suites,
+    /// curve preferences, strict SNI, ALPN, or fail-closed) is configured.
+    pub fn has_non_default_policy(&self) -> bool {
+        self.min_tls13
+            || self.max_tls12
+            || self.sni_strict
+            || self.fail_closed
+            || !self.cipher_suites.is_empty()
+            || !self.curve_preferences.is_empty()
+            || !self.alpn_protocols.is_empty()
+    }
 }
 
 /// Parse a Traefik or YAML TLS minimum version string (`"VersionTLS13"`, `"1.3"`,
@@ -327,10 +349,10 @@ fn build_server_config_builder(
         if !kx_groups.is_empty() {
             provider.kx_groups = kx_groups;
         } else {
-            tracing::warn!(
-                curves = ?opts.curve_preferences,
-                "none of the configured TLS curve_preferences are supported by rustls/aws-lc-rs; falling back to defaults"
-            );
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "none of the configured TLS curve_preferences are supported by rustls/aws-lc-rs",
+            ));
         }
     }
     let versions: &[&'static rustls::SupportedProtocolVersion] = if opts.min_tls13 {
@@ -440,12 +462,35 @@ fn pem_to_io(e: pem::Error) -> io::Error {
 }
 
 /// In-memory TLS certificate entry (used by both file-based config and dynamic K8s Secret loaders).
-#[derive(Debug, Clone)]
+///
+/// Redacts `key_pem` in `Debug` output and scrubs private key bytes via volatile writes on drop.
+#[derive(Clone)]
 pub struct PemCertEntry {
     pub hosts: Vec<String>,
     pub cert_pem: Vec<u8>,
     pub key_pem: Vec<u8>,
     pub default: bool,
+}
+
+impl std::fmt::Debug for PemCertEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PemCertEntry")
+            .field("hosts", &self.hosts)
+            .field("cert_pem_len", &self.cert_pem.len())
+            .field("key_pem", &"<redacted>")
+            .field("default", &self.default)
+            .finish()
+    }
+}
+
+impl Drop for PemCertEntry {
+    fn drop(&mut self) {
+        for b in self.key_pem.iter_mut() {
+            // SAFETY: `b` is a valid mutable reference to an initialized `u8`.
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// Multi-certificate SNI resolver supporting exact hostnames, RFC 6125 single-label wildcard
@@ -883,23 +928,34 @@ pub fn build_tls_acceptor_with_resolver_and_options(
         }
         _ => {
             #[cfg(feature = "pangolin")]
-            if let Some((ca_entries, require_cert)) = &opts.default_client_auth {
-                // Keep standalone `policy_hash = 0` here: Pangolin dynamic `default.clientAuth`
+            if opts.fail_closed {
+                default_mtls_policy_hash = REJECT_ALL_MTLS_POLICY_HASH;
+                builder
+                    .with_client_cert_verifier(Arc::new(RejectAllClientCertVerifier))
+                    .with_cert_resolver(effective_resolver)
+            } else if let Some((ca_entries, require_cert)) = &opts.default_client_auth {
+                // Keep standalone `policy_hash = 0` here: Pangolin dynamic `default` policy
                 // rotation is enforced via `PerHostTlsConfig` (`handshake_mtls_policy`), not
                 // standalone `server.tls.client_auth` (`listener_mtls_policy_hash == 0` in Pangolin).
-                let (verifier, ph) =
-                    build_ca_entries_verifier(ca_entries, *require_cert, "default");
-                if !*require_cert && ph == REJECT_ALL_MTLS_POLICY_HASH {
+                if !*require_cert && ca_entries.is_empty() {
+                    default_mtls_policy_hash = compute_default_policy_hash(opts, None);
                     builder
                         .with_no_client_auth()
                         .with_cert_resolver(effective_resolver)
                 } else {
-                    default_mtls_policy_hash = ph;
+                    let (verifier, ph) =
+                        build_ca_entries_verifier(ca_entries, *require_cert, "default");
+                    default_mtls_policy_hash = if ph == REJECT_ALL_MTLS_POLICY_HASH {
+                        REJECT_ALL_MTLS_POLICY_HASH
+                    } else {
+                        compute_default_policy_hash(opts, Some(ph))
+                    };
                     builder
                         .with_client_cert_verifier(verifier)
                         .with_cert_resolver(effective_resolver)
                 }
             } else {
+                default_mtls_policy_hash = compute_default_policy_hash(opts, None);
                 builder
                     .with_no_client_auth()
                     .with_cert_resolver(effective_resolver)
@@ -1299,6 +1355,18 @@ pub struct PerHostTlsEntry {
 }
 
 #[cfg(feature = "pangolin")]
+fn compute_default_policy_hash(opts: &TlsServerOptions, mtls_hash: Option<u64>) -> u64 {
+    if opts.fail_closed {
+        return REJECT_ALL_MTLS_POLICY_HASH;
+    }
+    if opts.has_non_default_policy() {
+        compute_per_host_options_policy_hash(opts, mtls_hash)
+    } else {
+        mtls_hash.unwrap_or(DEFAULT_MTLS_POLICY_HASH)
+    }
+}
+
+#[cfg(feature = "pangolin")]
 fn compute_per_host_options_policy_hash(opts: &TlsServerOptions, mtls_hash: Option<u64>) -> u64 {
     use sha2::{Digest, Sha256};
 
@@ -1426,20 +1494,26 @@ impl PerHostTlsConfig {
                 REJECT_ALL_MTLS_POLICY_HASH,
             )
         } else if let Some((ca_entries, require_cert)) = &default_opts.default_client_auth {
-            let (verifier, ph) = build_ca_entries_verifier(ca_entries, *require_cert, "default");
-            if !*require_cert && ph == REJECT_ALL_MTLS_POLICY_HASH {
+            if !*require_cert && ca_entries.is_empty() {
                 (
                     default_builder
                         .with_no_client_auth()
                         .with_cert_resolver(default_res),
-                    DEFAULT_MTLS_POLICY_HASH,
+                    compute_default_policy_hash(default_opts, None),
                 )
             } else {
+                let (verifier, ph) =
+                    build_ca_entries_verifier(ca_entries, *require_cert, "default");
+                let effective_ph = if ph == REJECT_ALL_MTLS_POLICY_HASH {
+                    REJECT_ALL_MTLS_POLICY_HASH
+                } else {
+                    compute_default_policy_hash(default_opts, Some(ph))
+                };
                 (
                     default_builder
                         .with_client_cert_verifier(verifier)
                         .with_cert_resolver(default_res),
-                    ph,
+                    effective_ph,
                 )
             }
         } else {
@@ -1447,7 +1521,7 @@ impl PerHostTlsConfig {
                 default_builder
                     .with_no_client_auth()
                     .with_cert_resolver(default_res),
-                DEFAULT_MTLS_POLICY_HASH,
+                compute_default_policy_hash(default_opts, None),
             )
         };
         default_cfg.alpn_protocols = effective_alpn_protocols(default_opts);
@@ -1492,42 +1566,52 @@ impl PerHostTlsConfig {
                             || opts.sni_strict != default_opts.sni_strict
                             || opts.alpn_protocols != default_opts.alpn_protocols;
 
-                        let (mut host_cfg, ph) = if let Some((ca_entries, require_cert)) =
-                            &opts.default_client_auth
-                        {
-                            let (verifier, mtls_ph) =
-                                build_ca_entries_verifier(ca_entries, *require_cert, &entry.host);
-                            if !*require_cert && mtls_ph == REJECT_ALL_MTLS_POLICY_HASH {
-                                if !has_non_ca_override {
-                                    continue;
+                        let (mut host_cfg, ph) =
+                            if let Some((ca_entries, require_cert)) = &opts.default_client_auth {
+                                if !*require_cert && ca_entries.is_empty() {
+                                    // Only skip installing a per-host entry if it neither overrides
+                                    // non-CA TLS policy nor overrides a default mTLS policy.
+                                    if !has_non_ca_override
+                                        && default_opts.default_client_auth.is_none()
+                                    {
+                                        continue;
+                                    }
+                                    (
+                                        host_builder
+                                            .with_no_client_auth()
+                                            .with_cert_resolver(host_res),
+                                        compute_per_host_options_policy_hash(opts, None),
+                                    )
+                                } else {
+                                    let (verifier, mtls_ph) = build_ca_entries_verifier(
+                                        ca_entries,
+                                        *require_cert,
+                                        &entry.host,
+                                    );
+                                    let final_ph = if mtls_ph == REJECT_ALL_MTLS_POLICY_HASH {
+                                        REJECT_ALL_MTLS_POLICY_HASH
+                                    } else {
+                                        // Always hash non-default TLS policy fields (not merely
+                                        // diffs from `default_opts`) so upgrading BOTH `default`
+                                        // and per-host together to TLS 1.3 still rotates `final_ph`
+                                        // and evicts stale TLS 1.2 persistent connections with 421.
+                                        compute_default_policy_hash(opts, Some(mtls_ph))
+                                    };
+                                    (
+                                        host_builder
+                                            .with_client_cert_verifier(verifier)
+                                            .with_cert_resolver(host_res),
+                                        final_ph,
+                                    )
                                 }
+                            } else {
                                 (
                                     host_builder
                                         .with_no_client_auth()
                                         .with_cert_resolver(host_res),
                                     compute_per_host_options_policy_hash(opts, None),
                                 )
-                            } else {
-                                let final_ph = if has_non_ca_override {
-                                    compute_per_host_options_policy_hash(opts, Some(mtls_ph))
-                                } else {
-                                    mtls_ph
-                                };
-                                (
-                                    host_builder
-                                        .with_client_cert_verifier(verifier)
-                                        .with_cert_resolver(host_res),
-                                    final_ph,
-                                )
-                            }
-                        } else {
-                            (
-                                host_builder
-                                    .with_no_client_auth()
-                                    .with_cert_resolver(host_res),
-                                compute_per_host_options_policy_hash(opts, None),
-                            )
-                        };
+                            };
                         host_cfg.alpn_protocols = effective_alpn_protocols(opts);
                         (Arc::new(host_cfg), ph)
                     }
@@ -1752,10 +1836,10 @@ pub fn build_raw_tcp_tls_acceptor(
             ca_entries,
             require,
         } => {
-            let (verifier, ph) = build_ca_entries_verifier(ca_entries, *require, "tcp-route");
-            if !*require && ph == REJECT_ALL_MTLS_POLICY_HASH {
+            if !*require && ca_entries.is_empty() {
                 builder.with_no_client_auth().with_cert_resolver(resolver)
             } else {
+                let (verifier, _) = build_ca_entries_verifier(ca_entries, *require, "tcp-route");
                 builder
                     .with_client_cert_verifier(verifier)
                     .with_cert_resolver(resolver)
@@ -1763,10 +1847,11 @@ pub fn build_raw_tcp_tls_acceptor(
         }
         TcpRouteTlsAuth::InheritDefault => {
             if let Some((ca_entries, require)) = &default_opts.default_client_auth {
-                let (verifier, ph) = build_ca_entries_verifier(ca_entries, *require, "tcp-default");
-                if !*require && ph == REJECT_ALL_MTLS_POLICY_HASH {
+                if !*require && ca_entries.is_empty() {
                     builder.with_no_client_auth().with_cert_resolver(resolver)
                 } else {
+                    let (verifier, _) =
+                        build_ca_entries_verifier(ca_entries, *require, "tcp-default");
                     builder
                         .with_client_cert_verifier(verifier)
                         .with_cert_resolver(resolver)
@@ -1779,6 +1864,8 @@ pub fn build_raw_tcp_tls_acceptor(
     cfg.alpn_protocols = default_opts
         .alpn_protocols
         .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("acme-tls/1"))
         .map(|s| s.as_bytes().to_vec())
         .collect();
     TlsAcceptor::from(Arc::new(cfg))
@@ -1936,5 +2023,152 @@ mod tests {
             default: false,
         }])
         .is_err());
+
+        // PemCertEntry Debug must redact private key PEM bytes
+        let (dc, dk) = make_self_signed("redact.example.com");
+        let entry = PemCertEntry {
+            hosts: vec!["redact.example.com".into()],
+            cert_pem: dc,
+            key_pem: dk,
+            default: true,
+        };
+        let dbg = format!("{entry:?}");
+        assert!(
+            !dbg.contains("PRIVATE KEY"),
+            "key_pem leaked in Debug: {dbg}"
+        );
+        assert!(dbg.contains("<redacted>"));
+
+        // Unsupported curve_preferences must fail closed (not silently fall back to defaults)
+        let bad_curves = TlsServerOptions {
+            curve_preferences: vec!["NotACurve".to_string()],
+            ..Default::default()
+        };
+        assert!(build_server_config_builder(&bad_curves).is_err());
+    }
+
+    #[cfg(feature = "pangolin")]
+    #[test]
+    fn pangolin_tls_policy_hash_broken_optional_ca_and_raw_tcp_alpn_filter() {
+        let (c, k) = make_self_signed("tls.example.com");
+        let resolver = Arc::new(
+            SniCertResolver::from_pem_entries(&[PemCertEntry {
+                hosts: vec!["tls.example.com".into()],
+                cert_pem: c,
+                key_pem: k,
+                default: true,
+            }])
+            .unwrap(),
+        );
+
+        // 1. Default non-mTLS policy upgrade (min_tls13 = true) must produce a non-zero
+        //    default_policy_hash matching `default_mtls_policy_hash_for_config`.
+        let tls13_opts = TlsServerOptions {
+            min_tls13: true,
+            ..Default::default()
+        };
+        let acc =
+            build_tls_acceptor_with_resolver_and_options(Arc::clone(&resolver), None, &tls13_opts)
+                .unwrap();
+        let per_host =
+            PerHostTlsConfig::build_with_per_host_options(Arc::clone(&resolver), &[], &tls13_opts);
+        assert_ne!(per_host.default_policy_hash(), DEFAULT_MTLS_POLICY_HASH);
+        assert_eq!(
+            default_mtls_policy_hash_for_config(acc.config()),
+            per_host.default_policy_hash()
+        );
+        assert!(per_host.has_mtls_hosts());
+
+        // 2. Optional mTLS (`require_cert = false`) with explicit corrupt CA must fail closed
+        //    (REJECT_ALL_MTLS_POLICY_HASH), NOT degrade to `with_no_client_auth()`.
+        let broken_opt_mtls = TlsServerOptions {
+            default_client_auth: Some((
+                vec!["-----BEGIN CERTIFICATE-----\nINVALID\n-----END CERTIFICATE-----".into()],
+                false,
+            )),
+            ..Default::default()
+        };
+        let ph_broken = PerHostTlsConfig::build_with_per_host_options(
+            Arc::clone(&resolver),
+            &[],
+            &broken_opt_mtls,
+        );
+        assert_eq!(ph_broken.default_policy_hash(), REJECT_ALL_MTLS_POLICY_HASH);
+
+        // 3. Raw TCP TLS acceptor must filter out `acme-tls/1` and empty ALPN entries.
+        let alpn_opts = TlsServerOptions {
+            alpn_protocols: vec![
+                "acme-tls/1".into(),
+                " ".into(),
+                "h2".into(),
+                "http/1.1".into(),
+            ],
+            ..Default::default()
+        };
+        let tcp_acc = build_raw_tcp_tls_acceptor(
+            Arc::clone(&resolver) as Arc<dyn rustls::server::ResolvesServerCert>,
+            &TcpRouteTlsAuth::NoClientAuth,
+            &alpn_opts,
+        );
+        assert_eq!(
+            tcp_acc.config().alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
+
+        // 4. Upgrading BOTH `default` and a per-host mTLS entry together from TLS 1.2 to
+        //    `min_tls13 = true` must change the per-host policy hash so stale TLS 1.2 sessions
+        //    are evicted with 421, AND an explicit optional empty-CA per-host override must NOT
+        //    be skipped when `default_opts` requires mTLS.
+        let (ca_c, _ca_k) = make_self_signed("ca.example.com");
+        let ca_pem = String::from_utf8(ca_c).unwrap();
+        let entry_v12 = PerHostTlsEntry {
+            host: "mtls.example.com".into(),
+            options: TlsServerOptions {
+                min_tls13: false,
+                default_client_auth: Some((vec![ca_pem.clone()], true)),
+                ..Default::default()
+            },
+        };
+        let ph_v12 = PerHostTlsConfig::build_with_per_host_options(
+            Arc::clone(&resolver),
+            &[entry_v12],
+            &TlsServerOptions::default(),
+        );
+        let entry_v13 = PerHostTlsEntry {
+            host: "mtls.example.com".into(),
+            options: TlsServerOptions {
+                min_tls13: true,
+                default_client_auth: Some((vec![ca_pem.clone()], true)),
+                ..Default::default()
+            },
+        };
+        let entry_no_mtls = PerHostTlsEntry {
+            host: "public.example.com".into(),
+            options: TlsServerOptions {
+                min_tls13: true,
+                default_client_auth: Some((Vec::new(), false)),
+                ..Default::default()
+            },
+        };
+        let def_v13_mtls = TlsServerOptions {
+            min_tls13: true,
+            default_client_auth: Some((vec![ca_pem], true)),
+            ..Default::default()
+        };
+        let ph_v13 = PerHostTlsConfig::build_with_per_host_options(
+            resolver,
+            &[entry_v13, entry_no_mtls],
+            &def_v13_mtls,
+        );
+        assert_ne!(
+            ph_v12.policy_hash_for_host(Some("mtls.example.com")),
+            ph_v13.policy_hash_for_host(Some("mtls.example.com")),
+            "upgrading both default and per-host to TLS 1.3 must rotate per-host policy hash"
+        );
+        assert_ne!(
+            ph_v13.policy_hash_for_host(Some("public.example.com")),
+            ph_v13.default_policy_hash(),
+            "explicit empty-CA optional override must not inherit default required mTLS"
+        );
     }
 }

@@ -42,6 +42,7 @@ impl TrustedProxies {
     /// on any malformed or non-UTF-8 hop, and never falls back to `X-Real-IP` when XFF is present.
     #[inline]
     pub fn resolve_client_ip(&self, peer_ip: IpAddr, headers: &HeaderMap) -> IpAddr {
+        let peer_ip = peer_ip.to_canonical();
         if self.nets.is_empty() || !self.is_trusted(peer_ip) {
             return peer_ip;
         }
@@ -59,6 +60,7 @@ impl TrustedProxies {
                     // spoofed leftward IP cannot be trusted.
                     return last_valid.unwrap_or(peer_ip);
                 };
+                let ip = ip.to_canonical();
                 last_valid = Some(ip);
                 if !self.is_trusted(ip) {
                     return ip;
@@ -76,7 +78,7 @@ impl TrustedProxies {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<IpAddr>().ok())
         {
-            return real_ip;
+            return real_ip.to_canonical();
         }
 
         peer_ip

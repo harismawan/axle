@@ -1,4 +1,4 @@
-use crate::config::{ClientAuthMode, GatewayConfig, ServerConfig};
+use crate::config::{GatewayConfig, ServerConfig};
 use crate::middleware::auth::ClientCertIdentity;
 use crate::proxy::l7::{handle_admin_request, ip_to_header_value, GatewayState};
 use crate::proxy_protocol::{read_proxy_header, ProxyHeader};
@@ -77,6 +77,12 @@ struct ConnActivity {
     has_h2_streams: AtomicBool,
     h2_reset_disabled: &'static AtomicBool,
     first_notify: Notify,
+    /// Set by Phase 2 of `serve_connection_bounded` only when arming a long idle sleep that
+    /// exceeds half a `write_timeout`; allows `begin_request` (`0 -> 1` in-flight transition)
+    /// to wake the loop immediately so `write_timeout` / H2 slow-reader reset is never delayed
+    /// up to `idle_timeout` after a keep-alive connection went idle.
+    idle_sleeping: AtomicBool,
+    wake_notify: Notify,
 }
 
 impl ConnActivity {
@@ -95,6 +101,8 @@ impl ConnActivity {
             has_h2_streams: AtomicBool::new(false),
             h2_reset_disabled,
             first_notify: Notify::new(),
+            idle_sleeping: AtomicBool::new(false),
+            wake_notify: Notify::new(),
         }
     }
 
@@ -118,7 +126,14 @@ impl ConnActivity {
 
     #[inline]
     fn begin_request(self: &Arc<Self>, is_h2: bool) -> RequestActivityGuard {
-        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        // `begin_request` runs synchronously inside `conn.as_mut().poll()` on the exact same
+        // task as Phase 2 of `serve_connection_bounded`, so `idle_sleeping` only needs Relaxed
+        // ordering (avoiding extra `SeqCst` barriers on the hot path while `in_flight` retains
+        // `AcqRel` for H2 `RequestActivityGuard::drop` on spawned stream tasks).
+        let prev_in_flight = self.in_flight.fetch_add(1, Ordering::AcqRel);
+        if prev_in_flight == 0 && self.idle_sleeping.load(Ordering::Relaxed) {
+            self.wake_notify.notify_one();
+        }
         if !self.seen_first.load(Ordering::Relaxed) && !self.seen_first.swap(true, Ordering::AcqRel)
         {
             self.first_notify.notify_waiters();
@@ -662,6 +677,8 @@ async fn serve_connection_bounded<I>(
                 }
             }
 
+            let active_poll_ms = (write_ms / 2).max(1).min(idle_ms);
+            let mut is_idle_wait = false;
             let mut wait_ms = if h1_pending != 0 {
                 let elapsed = now_ms.saturating_sub(h1_pending - 1);
                 write_ms.saturating_sub(elapsed).max(1)
@@ -670,8 +687,9 @@ async fn serve_connection_bounded<I>(
             {
                 // Active response stream(s): wake within half a write_timeout so a newly stalled
                 // frame is caught promptly without per-frame Notify overhead on the hot path.
-                (write_ms / 2).max(1).min(idle_ms)
+                active_poll_ms
             } else {
+                is_idle_wait = true;
                 let last_ms = activity.last_activity_ms.load(Ordering::Acquire);
                 idle_ms
                     .saturating_sub(now_ms.saturating_sub(last_ms))
@@ -680,23 +698,54 @@ async fn serve_connection_bounded<I>(
             if let Some(h2_rem) = h2_next_wake_ms {
                 wait_ms = wait_ms.min(h2_rem);
             }
+
+            // When entering a long idle sleep (> active_poll_ms), arm `wake_notify` before
+            // polling `conn.as_mut()` so any new request starting via `begin_request` on this
+            // connection task immediately re-arms the shorter `write_timeout` watchdog.
+            let arm_idle_wake = is_idle_wait && wait_ms > active_poll_ms;
+            let idle_woken = activity.wake_notify.notified();
+            tokio::pin!(idle_woken);
+            if arm_idle_wake {
+                idle_woken.as_mut().enable();
+                activity.idle_sleeping.store(true, Ordering::Relaxed);
+                if activity.in_flight.load(Ordering::Acquire) > 0
+                    || activity.h1_pending_write_since_ms.load(Ordering::Acquire) != 0
+                    || ws_tracker.has_active_tunnels()
+                {
+                    activity.idle_sleeping.store(false, Ordering::Relaxed);
+                    continue;
+                }
+            }
+
             let idle_sleep = tokio::time::sleep(Duration::from_millis(wait_ms));
 
             tokio::select! {
                 res = conn.as_mut() => {
+                    if arm_idle_wake {
+                        activity.idle_sleeping.store(false, Ordering::Relaxed);
+                    }
                     if let Err(err) = res {
                         debug!(peer = %peer_addr, tls = is_tls, error = %err, "connection closed with error");
                     }
                     break 'conn_loop;
                 }
                 _ = conn_shutdown.changed() => {
+                    if arm_idle_wake {
+                        activity.idle_sleeping.store(false, Ordering::Relaxed);
+                    }
                     conn.as_mut().graceful_shutdown();
                     if let Err(err) = conn.await {
                         debug!(peer = %peer_addr, tls = is_tls, error = %err, "connection error during drain");
                     }
                     break 'conn_loop;
                 }
+                _ = &mut idle_woken, if arm_idle_wake => {
+                    activity.idle_sleeping.store(false, Ordering::Relaxed);
+                }
                 _ = idle_sleep => {
+                    if arm_idle_wake {
+                        activity.idle_sleeping.store(false, Ordering::Relaxed);
+                    }
                     if activity.in_flight.load(Ordering::Acquire) == 0
                         && !ws_tracker.has_active_tunnels()
                     {
@@ -1067,13 +1116,6 @@ pub async fn run_server_with_tls_holder(
     };
 
     let max_connections = snapshot.config.server.max_connections;
-    let mtls_required = snapshot
-        .config
-        .server
-        .tls
-        .as_ref()
-        .and_then(|t| t.client_auth.as_ref())
-        .is_some_and(|ca| ca.mode == ClientAuthMode::Required);
 
     info!(
         gateway = %snapshot.config.name,
@@ -1141,15 +1183,12 @@ pub async fn run_server_with_tls_holder(
             let http_holder = Arc::clone(&state_holder);
             let no_tls = Arc::new(ArcSwap::from_pointee(None));
             let http_sem = Arc::clone(&shared_public_sem);
-            let http_serve_ops = serve_ops && !mtls_required;
             tokio::spawn(async move {
                 serve_listener_inner(
                     http_l,
                     http_holder,
                     no_tls,
-                    ListenerMode::Public {
-                        serve_ops: http_serve_ops,
-                    },
+                    ListenerMode::Public { serve_ops },
                     http_sem,
                     async move {
                         let _ = stop_rx_http.changed().await;
@@ -1428,13 +1467,6 @@ pub async fn run_server_thread_per_core(
         let tls_enabled = tls_holder.load().is_some();
         let http3_enabled = snapshot.config.server.is_http3_enabled();
         let max_connections = snapshot.config.server.max_connections;
-        let mtls_required = snapshot
-            .config
-            .server
-            .tls
-            .as_ref()
-            .and_then(|t| t.client_auth.as_ref())
-            .is_some_and(|ca| ca.mode == ClientAuthMode::Required);
 
         let bound_pub_addr = pub_listeners[0].local_addr()?;
         let (mut http3_udp_sockets, http3_initial_cfg) = if http3_enabled {
@@ -1497,7 +1529,7 @@ pub async fn run_server_thread_per_core(
         drop(snapshot);
 
         let serve_ops = admin_listener.is_none();
-        let http_serve_ops = serve_ops && !mtls_required;
+        let http_serve_ops = serve_ops;
         // Budget TCP workers + HTTP/3 workers within `max_connections` so total cap does not double.
         let (tcp_budget, h3_budget) = if http3_active {
             let h3_b = (max_connections / 2).max(1);
@@ -1947,6 +1979,9 @@ async fn serve_stream_with_optional_tls<S>(
     peer_addr: SocketAddr,
     local_addr: SocketAddr,
     acceptor: Arc<Option<TlsAcceptor>>,
+    #[cfg(feature = "pangolin")] passthrough_routes: Option<
+        Arc<Vec<crate::proxy::l4::tcp::TcpRoute>>,
+    >,
     tls_handshake_timeout: Duration,
     allow_l7_proxy_trust: bool,
     mode: ListenerMode,
@@ -1962,14 +1997,6 @@ async fn serve_stream_with_optional_tls<S>(
 
     #[cfg(feature = "pangolin")]
     if acceptor.is_some() && matches!(mode, ListenerMode::Public { .. }) {
-        let passthrough_routes = {
-            let st = holder.load();
-            if st.https_tcp_passthrough.is_empty() {
-                None
-            } else {
-                Some(Arc::clone(&st.https_tcp_passthrough))
-            }
-        };
         if let Some(routes) = passthrough_routes {
             let mut stream = stream;
             let peek_timeout =
@@ -2080,7 +2107,8 @@ async fn serve_stream_with_tls_inner<S>(
         };
 
         #[cfg(feature = "pangolin")]
-        let mut handshake_mtls_policy: u64 = crate::tls::DEFAULT_MTLS_POLICY_HASH;
+        let mut handshake_mtls_policy: u64 =
+            crate::tls::default_mtls_policy_hash_for_config(tls.config());
         let handshake_listener_mtls_policy: u64 =
             crate::tls::listener_mtls_policy_hash_for_config(tls.config());
 
@@ -2118,7 +2146,7 @@ async fn serve_stream_with_tls_inner<S>(
                     let (cfg, policy_hash) = if let Some(ph) = per_host_tls {
                         ph.resolve_server_config_with_policy(sni_owned.as_deref())
                     } else {
-                        (fallback_cfg, crate::tls::DEFAULT_MTLS_POLICY_HASH)
+                        (fallback_cfg, handshake_mtls_policy)
                     };
                     let mut tls_s = start.into_stream(cfg).await?;
                     // Defense in depth: never route HTTP traffic if acme-tls/1 was ever negotiated.
@@ -2326,11 +2354,33 @@ async fn serve_listener_inner(
                 if tcp_nodelay {
                     let _ = stream.set_nodelay(true);
                 }
-                let conn_local_addr = stream.local_addr().unwrap_or(listener_local_addr);
 
                 let holder = Arc::clone(&state_holder);
                 let conn_shutdown = shutdown_rx.clone();
                 let acceptor = tls_holder.load_full();
+                // Snapshot `https_tcp_passthrough` and `conn_local_addr` atomically together so
+                // normal L7 listeners avoid a per-accept `getsockname()` syscall (`stream.local_addr()`)
+                // while wildcard-bound Pangolin HTTPS TCP passthrough routes always receive the
+                // real destination socket IP (no live-reload TOCTOU on outbound PROXY headers).
+                #[cfg(feature = "pangolin")]
+                let (passthrough_routes, conn_local_addr) =
+                    if acceptor.is_some() && matches!(mode, ListenerMode::Public { .. }) {
+                        let st = holder.load();
+                        if st.https_tcp_passthrough.is_empty() {
+                            (None, listener_local_addr)
+                        } else {
+                            let local = if listener_local_addr.ip().is_unspecified() {
+                                stream.local_addr().unwrap_or(listener_local_addr)
+                            } else {
+                                listener_local_addr
+                            };
+                            (Some(Arc::clone(&st.https_tcp_passthrough)), local)
+                        }
+                    } else {
+                        (None, listener_local_addr)
+                    };
+                #[cfg(not(feature = "pangolin"))]
+                let conn_local_addr = listener_local_addr;
                 let conn_metric_guard = if matches!(mode, ListenerMode::Public { .. }) {
                     let m = Arc::clone(&holder.load().metrics);
                     m.inc_active_connection();
@@ -2399,6 +2449,8 @@ async fn serve_listener_inner(
                             effective_peer,
                             conn_local_addr,
                             acceptor,
+                            #[cfg(feature = "pangolin")]
+                            passthrough_routes,
                             tls_handshake_timeout,
                             allow_l7_proxy_trust,
                             mode,
@@ -2413,6 +2465,8 @@ async fn serve_listener_inner(
                             peer_addr,
                             conn_local_addr,
                             acceptor,
+                            #[cfg(feature = "pangolin")]
+                            passthrough_routes,
                             tls_handshake_timeout,
                             true,
                             mode,

@@ -576,15 +576,16 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
     }
     if let Some(ep) = &cfg.tracing.otlp_endpoint {
         let trimmed = ep.trim();
+        let safe_ep = crate::config::redact_url_userinfo(trimmed);
         if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
             errors.push(format!(
-                "tracing.otlp_endpoint '{ep}' must start with http:// or https://"
+                "tracing.otlp_endpoint '{safe_ep}' must start with http:// or https://"
             ));
         } else {
             match trimmed.parse::<http::Uri>() {
                 Ok(uri) if uri.authority().is_some() => {}
                 _ => errors.push(format!(
-                    "tracing.otlp_endpoint '{ep}' is not a valid HTTP/HTTPS URI"
+                    "tracing.otlp_endpoint '{safe_ep}' is not a valid HTTP/HTTPS URI"
                 )),
             }
         }
@@ -1345,20 +1346,21 @@ fn validate_backend(
 
     for (h_idx, entry) in backend.hosts.iter().enumerate() {
         let host = entry.url();
+        let safe_host = crate::config::redact_url_userinfo(host);
         if !host.starts_with("http://") && !host.starts_with("https://") {
             errors.push(format!(
-                "{b_prefix}: host '{host}' must start with http:// or https://"
+                "{b_prefix}: host '{safe_host}' must start with http:// or https://"
             ));
         } else {
             match host.parse::<Uri>() {
                 Ok(uri) if uri.query().is_some() => {
                     errors.push(format!(
-                        "{b_prefix}: host '{host}' must not include a query string"
+                        "{b_prefix}: host '{safe_host}' must not include a query string"
                     ));
                 }
                 Ok(_) => {}
                 Err(_) => {
-                    errors.push(format!("{b_prefix}: host '{host}' is not a valid URI"));
+                    errors.push(format!("{b_prefix}: host '{safe_host}' is not a valid URI"));
                 }
             }
         }

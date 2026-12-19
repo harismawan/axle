@@ -613,23 +613,41 @@ pub fn spawn_pangolin_reconciler(
             let tcp_count = translated.l4_state.tcp_ports.len();
             let udp_count = translated.l4_state.udp_ports.len();
 
-            // Compile L7 GatewayState BEFORE mutating ACME/mTLS/L4 so failed compilation never
-            // leaves L4/TLS out of sync with L7.
-            let prev = worker_state.load();
-            match GatewayState::from_pangolin(
-                &translated.gateway_config,
-                translated.pangolin_extras,
-                translated.route_specs,
-                Some(&prev),
-                Some(Arc::clone(&worker_challenges)),
-                Some(Arc::clone(&per_host_tls_holder)),
-            ) {
+            // Compile L7 GatewayState off the Tokio worker via `spawn_blocking` BEFORE mutating
+            // ACME/mTLS/L4 so synchronous TLS/file I/O never blocks the single Linux control-plane
+            // worker and no `arc_swap::Guard` is ever held across `.await`.
+            let prev = worker_state.load_full();
+            let prev_https_passthrough = Arc::clone(&prev.https_tcp_passthrough);
+            let gateway_config = translated.gateway_config;
+            let pangolin_extras = translated.pangolin_extras;
+            let route_specs = translated.route_specs;
+            let challenges_bg = Arc::clone(&worker_challenges);
+            let per_host_bg = Arc::clone(&per_host_tls_holder);
+            let compile_res = tokio::task::spawn_blocking(move || {
+                GatewayState::from_pangolin(
+                    &gateway_config,
+                    pangolin_extras,
+                    route_specs,
+                    Some(&prev),
+                    Some(challenges_bg),
+                    Some(per_host_bg),
+                )
+            })
+            .await;
+            let compile_res = match compile_res {
+                Ok(r) => r,
+                Err(join_err) => {
+                    error!(error = %join_err, "Pangolin GatewayState compilation task panicked; keeping previous snapshot");
+                    continue;
+                }
+            };
+            match compile_res {
                 Ok(mut next_state) => {
                     next_state.config.startup_tls_enabled = tls_mode;
                     next_state.config.allow_encoded_slash = cfg.allow_encoded_slash;
                     next_state.https_tcp_passthrough =
-                        if *prev.https_tcp_passthrough == translated.https_tcp_passthrough {
-                            Arc::clone(&prev.https_tcp_passthrough)
+                        if *prev_https_passthrough == translated.https_tcp_passthrough {
+                            prev_https_passthrough
                         } else {
                             Arc::new(translated.https_tcp_passthrough)
                         };

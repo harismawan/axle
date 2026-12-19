@@ -61,6 +61,10 @@ pub async fn run_kube_controller(
     )
     .await;
 
+    // Signal stop BEFORE awaiting `leader_task` so an early server bind error (e.g. AddrInUse)
+    // triggers immediate Lease release instead of stalling 3s waiting for `_stop_guard` drop.
+    drop(_stop_guard);
+
     // Await best-effort Lease release so standbys can take over immediately without waiting 15s.
     if let Some(leader_task) = handles.leader_task.take() {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(3), leader_task).await;

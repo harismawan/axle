@@ -177,6 +177,8 @@ pub struct CrowdSecConfig {
 
 impl std::fmt::Debug for CrowdSecConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let safe_lapi = crate::config::redact_url_userinfo(&self.crowdsec_lapi_host);
+        let safe_appsec = crate::config::redact_url_userinfo(&self.crowdsec_appsec_host);
         f.debug_struct("CrowdSecConfig")
             .field("enabled", &self.enabled)
             .field("crowdsec_mode", &self.crowdsec_mode)
@@ -185,7 +187,7 @@ impl std::fmt::Debug for CrowdSecConfig {
             .field("http_timeout_seconds", &self.http_timeout_seconds)
             .field("update_max_failure", &self.update_max_failure)
             .field("crowdsec_lapi_scheme", &self.crowdsec_lapi_scheme)
-            .field("crowdsec_lapi_host", &self.crowdsec_lapi_host)
+            .field("crowdsec_lapi_host", &safe_lapi)
             .field(
                 "crowdsec_lapi_key",
                 &if self.crowdsec_lapi_key.is_empty() {
@@ -201,7 +203,7 @@ impl std::fmt::Debug for CrowdSecConfig {
             )
             .field("crowdsec_appsec_enabled", &self.crowdsec_appsec_enabled)
             .field("crowdsec_appsec_scheme", &self.crowdsec_appsec_scheme)
-            .field("crowdsec_appsec_host", &self.crowdsec_appsec_host)
+            .field("crowdsec_appsec_host", &safe_appsec)
             .field("captcha_provider", &self.captcha_provider)
             .field(
                 "captcha_secret_key",
@@ -1022,8 +1024,9 @@ impl StreamPollerState {
 }
 
 async fn run_stream_poller(state: Arc<StreamPollerState>, mut stop_rx: watch::Receiver<bool>) {
+    let redacted_lapi = crate::config::redact_url_userinfo(&state.lapi_base_url);
     info!(
-        lapi = %state.lapi_base_url,
+        lapi = %redacted_lapi,
         interval_secs = state.update_interval.as_secs(),
         "started CrowdSec stream mode decision poller"
     );
@@ -1033,14 +1036,14 @@ async fn run_stream_poller(state: Arc<StreamPollerState>, mut stop_rx: watch::Re
 
     loop {
         if *stop_rx.borrow() {
-            debug!(lapi = %state.lapi_base_url, "stopping CrowdSec stream mode poller");
+            debug!(lapi = %redacted_lapi, "stopping CrowdSec stream mode poller");
             break;
         }
 
         tokio::select! {
             res = stop_rx.changed() => {
                 if res.is_err() || *stop_rx.borrow() {
-                    debug!(lapi = %state.lapi_base_url, "stopping CrowdSec stream mode poller");
+                    debug!(lapi = %redacted_lapi, "stopping CrowdSec stream mode poller");
                     break;
                 }
             }
@@ -1050,7 +1053,7 @@ async fn run_stream_poller(state: Arc<StreamPollerState>, mut stop_rx: watch::Re
         tokio::select! {
             res = stop_rx.changed() => {
                 if res.is_err() || *stop_rx.borrow() {
-                    debug!(lapi = %state.lapi_base_url, "stopping CrowdSec stream mode poller");
+                    debug!(lapi = %redacted_lapi, "stopping CrowdSec stream mode poller");
                     break;
                 }
             }
@@ -1448,13 +1451,14 @@ impl CompiledCrowdSec {
 
         let lapi_base_url = if lapi_enabled {
             let url = normalize_host_url(&cfg.crowdsec_lapi_scheme, &cfg.crowdsec_lapi_host);
+            let safe_url = crate::config::redact_url_userinfo(&url);
             let test_uri = format!("{url}/v1/decisions");
             let parsed = test_uri
                 .parse::<http::Uri>()
-                .map_err(|e| format!("invalid crowdsecLapiHost URI '{url}': {e}"))?;
+                .map_err(|e| format!("invalid crowdsecLapiHost URI '{safe_url}': {e}"))?;
             if parsed.authority().is_none() {
                 return Err(format!(
-                    "invalid crowdsecLapiHost URI '{url}': missing host"
+                    "invalid crowdsecLapiHost URI '{safe_url}': missing host"
                 ));
             }
             url
@@ -1472,12 +1476,13 @@ impl CompiledCrowdSec {
                 "{}/",
                 normalize_host_url(&cfg.crowdsec_appsec_scheme, &cfg.crowdsec_appsec_host)
             );
+            let safe_url = crate::config::redact_url_userinfo(&url);
             let parsed = url
                 .parse::<http::Uri>()
-                .map_err(|e| format!("invalid crowdsecAppsecHost URI '{url}': {e}"))?;
+                .map_err(|e| format!("invalid crowdsecAppsecHost URI '{safe_url}': {e}"))?;
             if parsed.authority().is_none() {
                 return Err(format!(
-                    "invalid crowdsecAppsecHost URI '{url}': missing host"
+                    "invalid crowdsecAppsecHost URI '{safe_url}': missing host"
                 ));
             }
             url
@@ -1529,14 +1534,15 @@ impl CompiledCrowdSec {
                 provider.default_verify_url().to_string()
             } else {
                 let u = cfg.captcha_verify_url.trim().to_string();
+                let safe_u = crate::config::redact_url_userinfo(&u);
                 let parsed = u
                     .parse::<http::Uri>()
-                    .map_err(|e| format!("invalid captchaVerifyUrl '{u}': {e}"))?;
+                    .map_err(|e| format!("invalid captchaVerifyUrl '{safe_u}': {e}"))?;
                 if !matches!(parsed.scheme_str(), Some("http") | Some("https"))
                     || parsed.authority().is_none()
                 {
                     return Err(format!(
-                        "invalid captchaVerifyUrl '{u}': must be http(s) URI with host"
+                        "invalid captchaVerifyUrl '{safe_u}': must be http(s) URI with host"
                     ));
                 }
                 u
@@ -2152,7 +2158,9 @@ impl CompiledCrowdSec {
             );
 
             let Some(req_budget) = self.remaining_lapi_budget(deadline) else {
-                return self.handle_lapi_failure("CrowdSec LAPI request deadline exceeded");
+                // Local endpoint deadline already elapsed before contacting LAPI: do not poison
+                // the shared global LAPI outage backoff for all other uncached clients.
+                return self.unverified_failure_action();
             };
             let resp = match tokio::time::timeout(req_budget, client.request(req)).await {
                 Ok(Ok(r)) => r,
@@ -2162,6 +2170,10 @@ impl CompiledCrowdSec {
                 }
                 Err(_) => {
                     debug!(ip = %client_ip, "CrowdSec LAPI request timed out");
+                    if req_budget < self.http_timeout {
+                        // Truncated by caller's shorter route deadline rather than LAPI timeout.
+                        return self.unverified_failure_action();
+                    }
                     return self.handle_lapi_failure("CrowdSec LAPI timeout");
                 }
             };
@@ -2188,7 +2200,7 @@ impl CompiledCrowdSec {
         }
 
         let Some(body_budget) = self.remaining_lapi_budget(deadline) else {
-            return self.handle_lapi_failure("CrowdSec LAPI body deadline exceeded");
+            return self.unverified_failure_action();
         };
         let body_bytes = match tokio::time::timeout(
             body_budget,
@@ -2197,6 +2209,9 @@ impl CompiledCrowdSec {
         .await
         {
             Ok(Ok(b)) => b,
+            Err(_) if body_budget < self.http_timeout => {
+                return self.unverified_failure_action();
+            }
             _ => return self.handle_lapi_failure("failed to read CrowdSec LAPI body"),
         };
 
@@ -3305,6 +3320,32 @@ mod tests {
         assert_eq!(
             cs.resolve_client_ip(peer, &hdrs),
             "198.51.100.7".parse::<IpAddr>().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_local_deadline_does_not_poison_global_lapi_backoff() {
+        let cfg = CrowdSecConfig {
+            crowdsec_mode: "live".into(),
+            crowdsec_lapi_host: "127.0.0.1:9".into(),
+            crowdsec_lapi_key: "secret".into(),
+            update_max_failure: 0,
+            ..Default::default()
+        };
+        let cs = CompiledCrowdSec::compile(&cfg).unwrap().unwrap();
+        let client = crate::proxy::l7::client::build_upstream_client(
+            &crate::config::ServerConfig::default(),
+        );
+        let expired_deadline = tokio::time::Instant::now() - Duration::from_secs(1);
+        let action = cs
+            .check_lapi("203.0.113.50".parse().unwrap(), &client, expired_deadline)
+            .await;
+        // Fail-closed local action (Ban) without poisoning shared global outage backoff.
+        assert!(matches!(action, DecisionAction::Ban));
+        assert_eq!(cs.consecutive_lapi_failures.load(Ordering::Acquire), 0);
+        assert!(
+            cs.lapi_backoff_until.lock().is_none(),
+            "local request deadline expiry must not set global lapi_backoff_until"
         );
     }
 }

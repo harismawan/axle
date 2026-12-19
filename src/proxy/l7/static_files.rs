@@ -20,7 +20,7 @@ use crate::config::{ConfigError, PathType, StaticFilesConfig};
 use crate::middleware::compression::{ensure_vary_accept_encoding, CompiledCompression, Encoding};
 use crate::proxy::l7::fast_http1::ProxyBodyError;
 use crate::proxy::l7::{error_json, full_body, ProxyBody};
-use crate::sharded_map::ShardedMap;
+use crate::sharded_map::FastShardedMap;
 use bytes::{Bytes, BytesMut};
 use http::header::{
     HeaderMap, HeaderValue, ALLOW, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE,
@@ -111,8 +111,8 @@ struct CachedStaticFile {
     etag: HeaderValue,
     weak_etag: HeaderValue,
     last_modified: Option<HeaderValue>,
-    gzip: OnceCell<Option<Bytes>>,
-    brotli: OnceCell<Option<Bytes>>,
+    gzip: OnceCell<Option<(Bytes, HeaderValue)>>,
+    brotli: OnceCell<Option<(Bytes, HeaderValue)>>,
     /// Total bytes charged to `StaticMemoryCache::total_bytes` for this entry (raw + memoized
     /// gzip/brotli). Released atomically in `Drop` so no eviction, replacement, or concurrent race
     /// can ever leak or undercount the cache budget.
@@ -184,18 +184,22 @@ impl StaticCacheBudget {
 type SidecarEntry = (Encoding, PathBuf, FileFingerprint);
 type SidecarList = SmallVec<[SidecarEntry; 2]>;
 
-#[derive(Clone)]
 struct CachedRouteEntry {
     path: PathBuf,
     fp: FileFingerprint,
     is_spa_fallback: bool,
     sidecars: SidecarList,
+    content_type: HeaderValue,
+    is_immutable: bool,
+    orig_last_modified: Option<HeaderValue>,
     checked_at: std::time::Instant,
 }
 
 struct StaticMemoryCache {
-    entries: ShardedMap<PathBuf, Arc<CachedStaticFile>>,
-    routes: ShardedMap<String, CachedRouteEntry>,
+    /// Only verified existing files inside `canonical_root` (bounded by `MAX_MEM_CACHE_ENTRIES`)
+    /// are ever inserted into `entries` and `routes`, so `FastShardedMap` is safe from HashDoS.
+    entries: FastShardedMap<PathBuf, Arc<CachedStaticFile>>,
+    routes: FastShardedMap<String, Arc<CachedRouteEntry>>,
     budget: Arc<StaticCacheBudget>,
     entry_evict_cursor: AtomicUsize,
     route_evict_cursor: AtomicUsize,
@@ -205,8 +209,8 @@ struct StaticMemoryCache {
 impl StaticMemoryCache {
     fn new(max_bytes: usize) -> Self {
         Self {
-            entries: ShardedMap::with_capacity(64),
-            routes: ShardedMap::with_capacity(64),
+            entries: FastShardedMap::with_capacity(64),
+            routes: FastShardedMap::with_capacity(64),
             budget: Arc::new(StaticCacheBudget {
                 total_bytes: AtomicUsize::new(0),
                 max_bytes,
@@ -217,10 +221,11 @@ impl StaticMemoryCache {
         }
     }
 
-    fn get_fresh_route(&self, url_key: &str) -> Option<CachedRouteEntry> {
+    #[inline]
+    fn get_fresh_route(&self, url_key: &str) -> Option<Arc<CachedRouteEntry>> {
         let entry = self.routes.get(url_key)?;
         if entry.checked_at.elapsed() < STAT_REVALIDATE_TTL {
-            Some(entry.clone())
+            Some(Arc::clone(&entry))
         } else {
             None
         }
@@ -268,7 +273,7 @@ impl StaticMemoryCache {
                 return;
             }
         }
-        self.routes.insert(url_key, route);
+        self.routes.insert(url_key, Arc::new(route));
     }
 
     fn get_fresh(&self, path: &Path, fp: FileFingerprint) -> Option<Arc<CachedStaticFile>> {
@@ -591,6 +596,172 @@ impl CompiledStaticFiles {
         })
     }
 
+    /// Synchronous zero-allocation hot path for warm in-memory static file hits (precompressed
+    /// sidecars, uncompressed cached files, memoized gzip/brotli variants, `304 Not Modified`,
+    /// and `405 Method Not Allowed`). Returns `None` on cache misses, cold compression init, or
+    /// `> 4 MiB` streamed files so the caller falls back to `Box::pin(self.serve(...)).await`
+    /// without ever heap-allocating an async Future on warm hits.
+    #[inline]
+    pub fn try_serve_hot_hit(
+        &self,
+        method: &Method,
+        raw_path: &str,
+        req_headers: &HeaderMap,
+        compression: Option<&CompiledCompression>,
+    ) -> Option<Response<ProxyBody>> {
+        let is_head = *method == Method::HEAD;
+        if *method != Method::GET && !is_head {
+            let mut resp = error_json(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+            resp.headers_mut()
+                .insert(ALLOW, HeaderValue::from_static("GET, HEAD"));
+            return Some(resp);
+        }
+
+        let cache = self.mem_cache.as_ref()?;
+        let sub_path = strip_mount_prefix(raw_path, &self.mount_prefix);
+        let clean_url = fast_validate_clean_subpath(sub_path, self.allow_hidden)?;
+        let cached_route = cache.get_fresh_route(clean_url)?;
+
+        let sidecar = if self.precompressed && !cached_route.sidecars.is_empty() {
+            let sidecar_encs: SmallVec<[Encoding; 2]> = if let Some(comp) = compression {
+                comp.negotiate_ordered(req_headers)
+            } else {
+                negotiate_default_precompressed_ordered(req_headers)
+            };
+            sidecar_encs.iter().find_map(|&want| {
+                cached_route
+                    .sidecars
+                    .iter()
+                    .find(|(enc, _, _)| *enc == want)
+            })
+        } else {
+            None
+        };
+
+        let cache_control = if cached_route.is_immutable {
+            self.immutable_cache_control
+                .as_ref()
+                .or(self.cache_control.as_ref())
+        } else {
+            self.cache_control.as_ref()
+        };
+
+        if let Some((enc, sc_path, sc_fp)) = sidecar {
+            let cached = cache.get_fresh(sc_path, *sc_fp)?;
+            return Some(Self::build_sidecar_hit_response(
+                *enc,
+                &cached,
+                cached_route.fp.mtime_secs,
+                cached_route.orig_last_modified.as_ref(),
+                cached_route.content_type.clone(),
+                cache_control,
+                req_headers,
+                is_head,
+            ));
+        }
+
+        let cached = cache.get_fresh(&cached_route.path, cached_route.fp)?;
+        self.try_serve_buffered_hit_sync(
+            &cached,
+            &cached_route.content_type,
+            cache_control,
+            req_headers,
+            compression,
+            is_head,
+        )
+    }
+
+    /// Synchronous helper for warm buffered hits when no async compression work is needed
+    /// (uncompressed hit, `304 Not Modified`, or already-memoized `OnceCell` compressed variant).
+    #[inline]
+    fn try_serve_buffered_hit_sync(
+        &self,
+        cached: &CachedStaticFile,
+        content_type: &HeaderValue,
+        cache_control: Option<&HeaderValue>,
+        req_headers: &HeaderMap,
+        compression: Option<&CompiledCompression>,
+        is_head: bool,
+    ) -> Option<Response<ProxyBody>> {
+        let eligible_for_compression = compression.is_some_and(|c| {
+            c.should_compress_static(cached.bytes.len(), content_type, cache_control)
+        });
+        let vary_accept_encoding = self.precompressed || eligible_for_compression;
+        let chosen_enc = if eligible_for_compression {
+            compression.and_then(|c| c.negotiate(req_headers))
+        } else {
+            None
+        };
+
+        let expect_compressed = chosen_enc.is_some_and(|enc| {
+            let slot = match enc {
+                Encoding::Gzip => &cached.gzip,
+                Encoding::Brotli => &cached.brotli,
+            };
+            !matches!(slot.get(), Some(None))
+        });
+        let cond_etag = if expect_compressed {
+            &cached.weak_etag
+        } else {
+            &cached.etag
+        };
+        if is_not_modified(req_headers, cond_etag, cached.fp.mtime_secs) {
+            return Some(build_not_modified_response(
+                cond_etag,
+                cached.last_modified.as_ref(),
+                cache_control,
+                vary_accept_encoding,
+            ));
+        }
+
+        let (final_bytes, content_len_hdr, applied_enc) = match chosen_enc {
+            Some(enc) => {
+                let slot = match enc {
+                    Encoding::Gzip => &cached.gzip,
+                    Encoding::Brotli => &cached.brotli,
+                };
+                // Only handle already-initialized memoized variants synchronously; cold compression
+                // returns `None` so the async path coalesces work via `OnceCell::get_or_try_init`.
+                let existing = slot.get()?;
+                match existing {
+                    Some((comp_bytes, comp_cl)) => (comp_bytes.clone(), comp_cl.clone(), Some(enc)),
+                    None => (cached.bytes.clone(), cached.content_length.clone(), None),
+                }
+            }
+            None => (cached.bytes.clone(), cached.content_length.clone(), None),
+        };
+
+        let etag_hdr = if applied_enc.is_some() {
+            cached.weak_etag.clone()
+        } else {
+            cached.etag.clone()
+        };
+        let body = if is_head {
+            full_body(Bytes::new())
+        } else {
+            full_body(final_bytes)
+        };
+        let mut resp = Response::new(body);
+        let headers = resp.headers_mut();
+        headers.reserve(7);
+        headers.insert(CONTENT_TYPE, content_type.clone());
+        headers.insert(ETAG, etag_hdr);
+        headers.insert(CONTENT_LENGTH, content_len_hdr);
+        if let Some(lm) = &cached.last_modified {
+            headers.insert(LAST_MODIFIED, lm.clone());
+        }
+        if let Some(cc) = cache_control {
+            headers.insert(CACHE_CONTROL, cc.clone());
+        }
+        if let Some(enc) = applied_enc {
+            headers.insert(CONTENT_ENCODING, enc.header_value());
+        }
+        if vary_accept_encoding {
+            headers.insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+        }
+        Some(resp)
+    }
+
     /// Serve a static file or SPA fallback response for the incoming HTTP request.
     pub async fn serve(
         &self,
@@ -599,6 +770,9 @@ impl CompiledStaticFiles {
         req_headers: &HeaderMap,
         compression: Option<&CompiledCompression>,
     ) -> Response<ProxyBody> {
+        if let Some(resp) = self.try_serve_hot_hit(method, raw_path, req_headers, compression) {
+            return resp;
+        }
         let is_head = *method == Method::HEAD;
         if *method != Method::GET && !is_head {
             let mut resp = error_json(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
@@ -609,8 +783,8 @@ impl CompiledStaticFiles {
 
         let sub_path = strip_mount_prefix(raw_path, &self.mount_prefix);
 
-        // Compute ordered Accept-Encoding preference list up front so both the zero-alloc route
-        // fast path and the blocking resolution path select the best `.br`/`.gz` sidecar.
+        // Compute ordered Accept-Encoding preference list up front so both the route cache
+        // and the blocking resolution path select the best `.br`/`.gz` sidecar.
         let sidecar_encs: SmallVec<[Encoding; 2]> = if self.precompressed {
             if let Some(comp) = compression {
                 comp.negotiate_ordered(req_headers)
@@ -621,144 +795,121 @@ impl CompiledStaticFiles {
             SmallVec::new()
         };
 
-        // Zero-allocation hot path: for clean ASCII paths (no `%`, `//`, `\`, `.`, `..`), look up
-        // `mem_cache.routes` directly using `&str` and verify the file bytes are also hot in
-        // `mem_cache.entries` — avoiding `PathBuf`/`String`/`Vec` allocations completely.
-        let mut fast_url_hit: Option<(&str, ResolvedStaticTarget)> = None;
-        if let (Some(cache), Some(clean_url)) = (
-            self.mem_cache.as_ref(),
-            fast_validate_clean_subpath(sub_path, self.allow_hidden),
-        ) {
-            if let Some(cached_route) = cache.get_fresh_route(clean_url) {
+        let decoded = match decode_and_validate_subpath(sub_path, self.allow_hidden) {
+            Ok(d) => d,
+            Err(SubpathReject::BadRequest) => {
+                return static_error(StatusCode::BAD_REQUEST, "invalid request path", is_head);
+            }
+            Err(SubpathReject::Hidden) => {
+                return static_error(StatusCode::NOT_FOUND, "not found", is_head);
+            }
+        };
+        let under_immutable_prefix = self.matches_immutable_prefix(&decoded.normalized_url);
+
+        // Second chance route hit for percent-encoded / multi-slash paths (still requires
+        // an `entries` hit so disk opens never skip containment verification).
+        if let Some(cache) = &self.mem_cache {
+            if let Some(cached_route) = cache.get_fresh_route(&decoded.normalized_url) {
                 let sidecar = sidecar_encs.iter().find_map(|&want| {
                     cached_route
                         .sidecars
                         .iter()
                         .find(|(enc, _, _)| *enc == want)
-                        .cloned()
                 });
-                let hit_in_entries = match &sidecar {
-                    Some((_, sc_path, sc_fp)) => cache.get_fresh(sc_path, *sc_fp).is_some(),
-                    None => cache
-                        .get_fresh(&cached_route.path, cached_route.fp)
-                        .is_some(),
+                let cache_control = if cached_route.is_immutable {
+                    self.immutable_cache_control
+                        .as_ref()
+                        .or(self.cache_control.as_ref())
+                } else {
+                    self.cache_control.as_ref()
                 };
-                if hit_in_entries {
-                    fast_url_hit = Some((
-                        clean_url,
-                        ResolvedStaticTarget {
-                            path: cached_route.path,
-                            fp: cached_route.fp,
-                            is_spa_fallback: cached_route.is_spa_fallback,
-                            sidecar,
-                        },
-                    ));
+                if let Some((enc, sc_path, sc_fp)) = sidecar {
+                    if let Some(cached) = cache.get_fresh(sc_path, *sc_fp) {
+                        return Self::build_sidecar_hit_response(
+                            *enc,
+                            &cached,
+                            cached_route.fp.mtime_secs,
+                            cached_route.orig_last_modified.as_ref(),
+                            cached_route.content_type.clone(),
+                            cache_control,
+                            req_headers,
+                            is_head,
+                        );
+                    }
+                } else if let Some(cached) = cache.get_fresh(&cached_route.path, cached_route.fp) {
+                    return self
+                        .serve_buffered_hit(
+                            cached,
+                            cached_route.content_type.clone(),
+                            cache_control,
+                            req_headers,
+                            compression,
+                            is_head,
+                        )
+                        .await;
                 }
             }
         }
 
-        let owned_normalized_url: String;
-        let (url_key, under_immutable_prefix, resolved) = if let Some((clean_url, r)) = fast_url_hit
-        {
-            (clean_url, self.matches_immutable_prefix(clean_url), r)
+        let root = Arc::clone(&self.canonical_root);
+        let index = self.index.clone();
+        let spa_fallback = if under_immutable_prefix {
+            None
         } else {
-            let decoded = match decode_and_validate_subpath(sub_path, self.allow_hidden) {
-                Ok(d) => d,
-                Err(SubpathReject::BadRequest) => {
-                    return static_error(StatusCode::BAD_REQUEST, "invalid request path", is_head);
-                }
-                Err(SubpathReject::Hidden) => {
-                    return static_error(StatusCode::NOT_FOUND, "not found", is_head);
-                }
-            };
-            let under_imm = self.matches_immutable_prefix(&decoded.normalized_url);
+            self.spa_fallback.clone()
+        };
+        let allow_hidden = self.allow_hidden;
+        let rel_path = decoded.rel_path;
+        let trailing_slash = decoded.trailing_slash;
+        let probe_sidecars = self.precompressed;
 
-            // Second chance route hit for percent-encoded / multi-slash paths (still requires
-            // an `entries` hit so disk opens never skip containment verification).
-            let cached_fast_route = self.mem_cache.as_ref().and_then(|c| {
-                let cached_route = c.get_fresh_route(&decoded.normalized_url)?;
-                let sidecar = sidecar_encs.iter().find_map(|&want| {
-                    cached_route
-                        .sidecars
-                        .iter()
-                        .find(|(enc, _, _)| *enc == want)
-                        .cloned()
-                });
-                let hit_in_entries = match &sidecar {
-                    Some((_, sc_path, sc_fp)) => c.get_fresh(sc_path, *sc_fp).is_some(),
-                    None => c.get_fresh(&cached_route.path, cached_route.fp).is_some(),
-                };
-                hit_in_entries.then_some(ResolvedStaticTarget {
-                    path: cached_route.path,
-                    fp: cached_route.fp,
-                    is_spa_fallback: cached_route.is_spa_fallback,
-                    sidecar,
-                })
-            });
-
-            let r = if let Some(r) = cached_fast_route {
-                r
-            } else {
-                let root = Arc::clone(&self.canonical_root);
-                let index = self.index.clone();
-                let spa_fallback = if under_imm {
-                    None
-                } else {
-                    self.spa_fallback.clone()
-                };
-                let allow_hidden = self.allow_hidden;
-                let rel_path = decoded.rel_path;
-                let trailing_slash = decoded.trailing_slash;
-                let probe_sidecars = self.precompressed;
-
-                let (r, all_sidecars) = match tokio::task::spawn_blocking(move || {
-                    resolve_static_target_sync(
-                        &root,
-                        &rel_path,
-                        trailing_slash,
-                        index.as_deref().map(PathBuf::as_path),
-                        spa_fallback.as_deref().map(PathBuf::as_path),
-                        allow_hidden,
-                        probe_sidecars,
-                        &sidecar_encs,
-                    )
-                })
-                .await
-                {
-                    Ok(Some(res)) => res,
-                    Ok(None) => return static_error(StatusCode::NOT_FOUND, "not found", is_head),
-                    Err(_) => {
-                        return static_error(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "failed to resolve static file",
-                            is_head,
-                        );
-                    }
-                };
-                // Only cache non-SPA routes whose primary file fits inside `mem_cache.entries`.
-                if let Some(cache) = &self.mem_cache {
-                    if !r.is_spa_fallback && r.fp.len <= MAX_MEM_CACHE_ENTRY_BYTES as u64 {
-                        cache.insert_route(
-                            decoded.normalized_url.clone(),
-                            CachedRouteEntry {
-                                path: r.path.clone(),
-                                fp: r.fp,
-                                is_spa_fallback: false,
-                                sidecars: all_sidecars,
-                                checked_at: std::time::Instant::now(),
-                            },
-                        );
-                    }
-                }
-                r
-            };
-            owned_normalized_url = decoded.normalized_url;
-            (owned_normalized_url.as_str(), under_imm, r)
+        let (resolved, all_sidecars) = match tokio::task::spawn_blocking(move || {
+            resolve_static_target_sync(
+                &root,
+                &rel_path,
+                trailing_slash,
+                index.as_deref().map(PathBuf::as_path),
+                spa_fallback.as_deref().map(PathBuf::as_path),
+                allow_hidden,
+                probe_sidecars,
+                &sidecar_encs,
+            )
+        })
+        .await
+        {
+            Ok(Some(res)) => res,
+            Ok(None) => return static_error(StatusCode::NOT_FOUND, "not found", is_head),
+            Err(_) => {
+                return static_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "failed to resolve static file",
+                    is_head,
+                );
+            }
         };
 
         let content_type = mime_type_for_path(&resolved.path);
         let is_immutable = !resolved.is_spa_fallback
             && (under_immutable_prefix || self.matches_immutable_extension(&resolved.path));
+        // Only cache non-SPA routes whose primary file fits inside `mem_cache.entries`.
+        if let Some(cache) = &self.mem_cache {
+            if !resolved.is_spa_fallback && resolved.fp.len <= MAX_MEM_CACHE_ENTRY_BYTES as u64 {
+                cache.insert_route(
+                    decoded.normalized_url.clone(),
+                    CachedRouteEntry {
+                        path: resolved.path.clone(),
+                        fp: resolved.fp,
+                        is_spa_fallback: false,
+                        sidecars: all_sidecars,
+                        content_type: content_type.clone(),
+                        is_immutable,
+                        orig_last_modified: resolved.fp.last_modified_header(),
+                        checked_at: std::time::Instant::now(),
+                    },
+                );
+            }
+        }
+        let url_key = decoded.normalized_url.as_str();
         let cache_control = if is_immutable {
             self.immutable_cache_control
                 .as_ref()
@@ -818,6 +969,48 @@ impl CompiledStaticFiles {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn build_sidecar_hit_response(
+        enc: Encoding,
+        cached: &CachedStaticFile,
+        orig_mtime_secs: u64,
+        orig_last_modified: Option<&HeaderValue>,
+        content_type: HeaderValue,
+        cache_control: Option<&HeaderValue>,
+        req_headers: &HeaderMap,
+        is_head: bool,
+    ) -> Response<ProxyBody> {
+        if is_not_modified(req_headers, &cached.weak_etag, orig_mtime_secs) {
+            return build_not_modified_response(
+                &cached.weak_etag,
+                orig_last_modified,
+                cache_control,
+                true,
+            );
+        }
+        let body = if is_head {
+            full_body(Bytes::new())
+        } else {
+            full_body(cached.bytes.clone())
+        };
+        let mut resp = Response::new(body);
+        let headers = resp.headers_mut();
+        headers.reserve(7);
+        headers.insert(CONTENT_TYPE, content_type);
+        headers.insert(CONTENT_ENCODING, enc.header_value());
+        headers.insert(ETAG, cached.weak_etag.clone());
+        headers.insert(CONTENT_LENGTH, cached.content_length.clone());
+        if let Some(lm) = orig_last_modified {
+            headers.insert(LAST_MODIFIED, lm.clone());
+        }
+        if let Some(cc) = cache_control {
+            headers.insert(CACHE_CONTROL, cc.clone());
+        }
+        headers.insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+        resp
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn serve_precompressed_sidecar(
         &self,
         enc: Encoding,
@@ -830,17 +1023,7 @@ impl CompiledStaticFiles {
         req_headers: &HeaderMap,
         is_head: bool,
     ) -> Option<Response<ProxyBody>> {
-        let (_, weak_etag) = sidecar_fp.etag_headers();
         let last_modified = orig_fp.last_modified_header();
-
-        if is_not_modified(req_headers, &weak_etag, orig_fp.mtime_secs) {
-            return Some(build_not_modified_response(
-                &weak_etag,
-                last_modified.as_ref(),
-                cache_control,
-                true,
-            ));
-        }
 
         if sidecar_fp.len <= MAX_BUFFERED_STATIC_BYTES {
             let cached = match self
@@ -849,88 +1032,99 @@ impl CompiledStaticFiles {
                 .and_then(|c| c.get_fresh(&sidecar_path, sidecar_fp))
             {
                 Some(hit) => hit,
-                None => match read_bounded_file(
-                    Arc::clone(&self.canonical_root),
-                    self.allow_hidden,
-                    &sidecar_path,
-                )
-                .await
-                {
-                    Ok(BoundedRead::Bytes(raw, actual_fp)) => {
-                        if actual_fp != sidecar_fp {
-                            if let Some(cache) = &self.mem_cache {
-                                cache.remove_route(url_key);
-                            }
-                        }
-                        let (etag, weak) = actual_fp.etag_headers();
-                        let content_length = HeaderValue::from(raw.len());
-                        let entry = CachedStaticFile {
-                            fp: actual_fp,
-                            bytes: raw,
-                            content_length,
-                            etag,
-                            weak_etag: weak,
-                            last_modified: actual_fp.last_modified_header(),
-                            gzip: OnceCell::new(),
-                            brotli: OnceCell::new(),
-                            charged_bytes: AtomicUsize::new(0),
-                            budget: None,
-                        };
-                        if let Some(cache) = &self.mem_cache {
-                            cache.insert(sidecar_path, entry)
-                        } else {
-                            Arc::new(entry)
-                        }
-                    }
-                    Ok(BoundedRead::Stream(file, actual_fp)) => {
-                        return Some(build_streamed_response(
-                            file,
-                            actual_fp,
-                            last_modified,
-                            content_type,
-                            Some(enc),
+                None => {
+                    let (_, weak_etag) = sidecar_fp.etag_headers();
+                    if is_not_modified(req_headers, &weak_etag, orig_fp.mtime_secs) {
+                        return Some(build_not_modified_response(
+                            &weak_etag,
+                            last_modified.as_ref(),
                             cache_control,
                             true,
-                            is_head,
                         ));
                     }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                        if let Some(cache) = &self.mem_cache {
-                            cache.remove(&sidecar_path);
-                            cache.remove_route(url_key);
+                    match read_bounded_file(
+                        Arc::clone(&self.canonical_root),
+                        self.allow_hidden,
+                        &sidecar_path,
+                    )
+                    .await
+                    {
+                        Ok(BoundedRead::Bytes(raw, actual_fp)) => {
+                            if actual_fp != sidecar_fp {
+                                if let Some(cache) = &self.mem_cache {
+                                    cache.remove_route(url_key);
+                                }
+                            }
+                            let (etag, weak) = actual_fp.etag_headers();
+                            let content_length = HeaderValue::from(raw.len());
+                            let entry = CachedStaticFile {
+                                fp: actual_fp,
+                                bytes: raw,
+                                content_length,
+                                etag,
+                                weak_etag: weak,
+                                last_modified: actual_fp.last_modified_header(),
+                                gzip: OnceCell::new(),
+                                brotli: OnceCell::new(),
+                                charged_bytes: AtomicUsize::new(0),
+                                budget: None,
+                            };
+                            if let Some(cache) = &self.mem_cache {
+                                cache.insert(sidecar_path, entry)
+                            } else {
+                                Arc::new(entry)
+                            }
                         }
-                        return None;
+                        Ok(BoundedRead::Stream(file, actual_fp)) => {
+                            return Some(build_streamed_response(
+                                file,
+                                actual_fp,
+                                last_modified,
+                                content_type,
+                                Some(enc),
+                                cache_control,
+                                true,
+                                is_head,
+                            ));
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            if let Some(cache) = &self.mem_cache {
+                                cache.remove(&sidecar_path);
+                                cache.remove_route(url_key);
+                            }
+                            return None;
+                        }
+                        Err(_) => {
+                            return Some(static_error(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "failed to read static file",
+                                is_head,
+                            ));
+                        }
                     }
-                    Err(_) => {
-                        return Some(static_error(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "failed to read static file",
-                            is_head,
-                        ));
-                    }
-                },
+                }
             };
 
-            let body = if is_head {
-                full_body(Bytes::new())
-            } else {
-                full_body(cached.bytes.clone())
-            };
-            let mut resp = Response::new(body);
-            let headers = resp.headers_mut();
-            headers.reserve(7);
-            headers.insert(CONTENT_TYPE, content_type);
-            headers.insert(CONTENT_ENCODING, enc.header_value());
-            headers.insert(ETAG, cached.weak_etag.clone());
-            headers.insert(CONTENT_LENGTH, cached.content_length.clone());
-            if let Some(lm) = last_modified {
-                headers.insert(LAST_MODIFIED, lm);
-            }
-            if let Some(cc) = cache_control {
-                headers.insert(CACHE_CONTROL, cc.clone());
-            }
-            headers.insert(VARY, HeaderValue::from_static("Accept-Encoding"));
-            return Some(resp);
+            return Some(Self::build_sidecar_hit_response(
+                enc,
+                &cached,
+                orig_fp.mtime_secs,
+                last_modified.as_ref(),
+                content_type,
+                cache_control,
+                req_headers,
+                is_head,
+            ));
+        }
+
+        let (_, weak_etag) = sidecar_fp.etag_headers();
+        if is_not_modified(req_headers, &weak_etag, orig_fp.mtime_secs) {
+            return Some(build_not_modified_response(
+                &weak_etag,
+                last_modified.as_ref(),
+                cache_control,
+                true,
+            ));
         }
 
         // Large precompressed sidecar (`> 4 MiB`): open once, fstat, and stream.
@@ -1051,6 +1245,27 @@ impl CompiledStaticFiles {
             },
         };
 
+        self.serve_buffered_hit(
+            cached,
+            content_type,
+            cache_control,
+            req_headers,
+            compression,
+            is_head,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn serve_buffered_hit(
+        &self,
+        cached: Arc<CachedStaticFile>,
+        content_type: HeaderValue,
+        cache_control: Option<&HeaderValue>,
+        req_headers: &HeaderMap,
+        compression: Option<&CompiledCompression>,
+        is_head: bool,
+    ) -> Response<ProxyBody> {
         let eligible_for_compression = compression.is_some_and(|c| {
             c.should_compress_static(cached.bytes.len(), &content_type, cache_control)
         });
@@ -1088,63 +1303,73 @@ impl CompiledStaticFiles {
         // a single compression task, and stored compressed bytes are charged to `StaticCacheBudget`.
         // Uses `get_or_try_init` so temporary budget exhaustion serves the freshly compressed bytes
         // without permanently poisoning the `OnceCell` with `None`.
-        let (final_bytes, applied_enc): (Bytes, Option<Encoding>) = match chosen_enc {
-            Some(enc) => {
-                let slot = match enc {
-                    Encoding::Gzip => &cached.gzip,
-                    Encoding::Brotli => &cached.brotli,
-                };
-                if let Some(existing) = slot.get() {
-                    match existing {
-                        Some(comp_bytes) => (comp_bytes.clone(), Some(enc)),
-                        None => (cached.bytes.clone(), None),
-                    }
-                } else if let (Some(mem_cache), true) = (&self.mem_cache, cached.budget.is_some()) {
-                    let cached_ref = &cached;
-                    match slot
-                        .get_or_try_init(|| async {
-                            let Some(computed) = CompiledCompression::compress_bytes_async(
-                                enc,
-                                cached_ref.bytes.clone(),
-                            )
-                            .await
-                            else {
-                                return Ok::<Option<Bytes>, Bytes>(None);
-                            };
-                            if mem_cache.try_charge_variant(cached_ref, computed.len()) {
-                                Ok(Some(computed))
-                            } else {
-                                // Budget temporarily full: leave OnceCell uninitialized and serve
-                                // `computed` for this request via the Err branch.
-                                Err(computed)
+        let (final_bytes, content_len_hdr, applied_enc): (Bytes, HeaderValue, Option<Encoding>) =
+            match chosen_enc {
+                Some(enc) => {
+                    let slot = match enc {
+                        Encoding::Gzip => &cached.gzip,
+                        Encoding::Brotli => &cached.brotli,
+                    };
+                    if let Some(existing) = slot.get() {
+                        match existing {
+                            Some((comp_bytes, comp_cl)) => {
+                                (comp_bytes.clone(), comp_cl.clone(), Some(enc))
                             }
-                        })
-                        .await
+                            None => (cached.bytes.clone(), cached.content_length.clone(), None),
+                        }
+                    } else if let (Some(mem_cache), true) =
+                        (&self.mem_cache, cached.budget.is_some())
                     {
-                        Ok(Some(comp_bytes)) => (comp_bytes.clone(), Some(enc)),
-                        Ok(None) => (cached.bytes.clone(), None),
-                        Err(computed) => (computed, Some(enc)),
-                    }
-                } else {
-                    match CompiledCompression::compress_bytes_async(enc, cached.bytes.clone()).await
-                    {
-                        Some(comp_bytes) => (comp_bytes, Some(enc)),
-                        None => (cached.bytes.clone(), None),
+                        let cached_ref = &cached;
+                        match slot
+                            .get_or_try_init(|| async {
+                                let Some(computed) = CompiledCompression::compress_bytes_async(
+                                    enc,
+                                    cached_ref.bytes.clone(),
+                                )
+                                .await
+                                else {
+                                    return Ok::<Option<(Bytes, HeaderValue)>, Bytes>(None);
+                                };
+                                if mem_cache.try_charge_variant(cached_ref, computed.len()) {
+                                    let cl = HeaderValue::from(computed.len());
+                                    Ok(Some((computed, cl)))
+                                } else {
+                                    // Budget temporarily full: leave OnceCell uninitialized and serve
+                                    // `computed` for this request via the Err branch.
+                                    Err(computed)
+                                }
+                            })
+                            .await
+                        {
+                            Ok(Some((comp_bytes, comp_cl))) => {
+                                (comp_bytes.clone(), comp_cl.clone(), Some(enc))
+                            }
+                            Ok(None) => (cached.bytes.clone(), cached.content_length.clone(), None),
+                            Err(computed) => {
+                                let cl = HeaderValue::from(computed.len());
+                                (computed, cl, Some(enc))
+                            }
+                        }
+                    } else {
+                        match CompiledCompression::compress_bytes_async(enc, cached.bytes.clone())
+                            .await
+                        {
+                            Some(comp_bytes) => {
+                                let cl = HeaderValue::from(comp_bytes.len());
+                                (comp_bytes, cl, Some(enc))
+                            }
+                            None => (cached.bytes.clone(), cached.content_length.clone(), None),
+                        }
                     }
                 }
-            }
-            None => (cached.bytes.clone(), None),
-        };
+                None => (cached.bytes.clone(), cached.content_length.clone(), None),
+            };
 
         let etag_hdr = if applied_enc.is_some() {
             cached.weak_etag.clone()
         } else {
             cached.etag.clone()
-        };
-        let content_len_hdr = if applied_enc.is_some() {
-            HeaderValue::from(final_bytes.len())
-        } else {
-            cached.content_length.clone()
         };
 
         let body = if is_head {

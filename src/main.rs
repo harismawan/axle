@@ -18,21 +18,26 @@ static GLOBAL: MiMalloc = MiMalloc;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const TOP_USAGE: &str = "\
-High-performance stateless YAML-configured API Gateway, Kubernetes Controller & Pangolin Edge Proxy
-
-Usage: axle <COMMAND>
-
-Commands:
-  run       Start the API gateway server (supports SIGHUP zero-downtime config reload)
-  check     Validate configuration syntax, routes, and backend definitions (dry run)
-  kube      Run as an embedded Kubernetes Ingress & Gateway API controller
-  pangolin  Run as a full drop-in Traefik replacement for Pangolin DMZ
-  help      Print this message or the help of the given subcommand
-
-Options:
-  -h, --help     Print help
-  -V, --version  Print version";
+fn top_usage() -> String {
+    let mut s = String::from(
+        "High-performance stateless YAML-configured API Gateway\n\n\
+Usage: axle <COMMAND>\n\n\
+Commands:\n  \
+run       Start the API gateway server (supports SIGHUP zero-downtime config reload)\n  \
+check     Validate configuration syntax, routes, and backend definitions (dry run)\n",
+    );
+    #[cfg(feature = "k8s")]
+    s.push_str("  kube      Run as an embedded Kubernetes Ingress & Gateway API controller\n");
+    #[cfg(feature = "pangolin")]
+    s.push_str("  pangolin  Run as a full drop-in Traefik replacement for Pangolin DMZ\n");
+    s.push_str(
+        "  help      Print this message or the help of the given subcommand\n\n\
+Options:\n  \
+-h, --help     Print help\n  \
+-V, --version  Print version",
+    );
+    s
+}
 
 #[cfg(feature = "pangolin")]
 const PANGOLIN_USAGE: &str = "\
@@ -1541,11 +1546,11 @@ fn resolve_dns_provider(
 
 fn parse_cli_from(mut args: impl Iterator<Item = OsString>) -> Result<Commands, i32> {
     let Some(first) = args.next() else {
-        eprintln!("{TOP_USAGE}");
+        eprintln!("{}", top_usage());
         return Err(2);
     };
     if first == "-h" || first == "--help" {
-        println!("{TOP_USAGE}");
+        println!("{}", top_usage());
         return Err(0);
     }
     if first == "-V" || first == "--version" {
@@ -1555,7 +1560,7 @@ fn parse_cli_from(mut args: impl Iterator<Item = OsString>) -> Result<Commands, 
     if first == "help" {
         match args.next() {
             None => {
-                println!("{TOP_USAGE}");
+                println!("{}", top_usage());
                 return Err(0);
             }
             Some(sub) if sub == "run" => {
@@ -1642,7 +1647,7 @@ fn spawn_sighup_reloader(
     holder: Arc<ArcSwap<GatewayState>>,
     tls_holder: TlsAcceptorHolder,
     config_path: PathBuf,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let Ok(mut sighup) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
         else {
@@ -1680,7 +1685,7 @@ fn spawn_sighup_reloader(
                 }
             }
         }
-    });
+    })
 }
 
 #[cfg_attr(target_os = "linux", tokio::main(worker_threads = 1))]
@@ -1773,9 +1778,12 @@ async fn main() -> ExitCode {
             let tls_holder = Arc::new(ArcSwap::from_pointee(tls_acceptor));
 
             #[cfg(unix)]
-            spawn_sighup_reloader(Arc::clone(&holder), Arc::clone(&tls_holder), config);
+            let sighup_handle =
+                spawn_sighup_reloader(Arc::clone(&holder), Arc::clone(&tls_holder), config);
 
             let run_res = run_server_thread_per_core(holder, tls_holder, shutdown_signal()).await;
+            #[cfg(unix)]
+            sighup_handle.abort();
             let _ = tokio::task::spawn_blocking(move || telemetry_guard.shutdown()).await;
 
             if let Err(e) = run_res {

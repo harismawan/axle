@@ -12,8 +12,9 @@ use crate::acme::storage::{
 use crate::proxy::l7::client::UpstreamClient;
 use crate::server::TlsAcceptorHolder;
 use crate::tls::{
-    build_tls_acceptor_with_resolver_and_options, read_bounded_tls_file, PemCertEntry,
-    PerHostTlsConfig, PerHostTlsEntry, SniCertResolver, TlsServerOptions, MAX_TLS_FILE_BYTES,
+    build_tls_acceptor_with_resolver_and_options, read_bounded_private_key_file,
+    read_bounded_tls_file, PemCertEntry, PerHostTlsConfig, PerHostTlsEntry, SniCertResolver,
+    TlsServerOptions, MAX_TLS_FILE_BYTES,
 };
 use arc_swap::ArcSwap;
 use parking_lot::RwLock;
@@ -536,7 +537,7 @@ impl AcmeManager {
                     "tls.certificates.certFile",
                     MAX_TLS_FILE_BYTES,
                 ),
-                read_bounded_tls_file(
+                read_bounded_private_key_file(
                     &cert_ref.key_file,
                     "tls.certificates.keyFile",
                     MAX_TLS_FILE_BYTES,
@@ -763,19 +764,47 @@ impl AcmeManager {
             }
         };
 
-        let tls_opts = self.tls_options.read().clone();
+        let mut tls_opts = self.tls_options.read().clone();
+        // Build the new `TlsAcceptor` BEFORE committing `sni_resolver` / `live_tls_options`.
+        // If `tls_opts` contains incompatible TLS settings (e.g. TLS 1.2 max with TLS 1.3-only
+        // ciphers/curves), fail closed rather than retaining a permissive previous acceptor.
+        let acceptor = match build_tls_acceptor_with_resolver_and_options(
+            Arc::clone(&resolver),
+            None,
+            &tls_opts,
+        ) {
+            Ok(a) => a,
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "TLS options invalid while rebuilding acceptor; installing fail-closed TLS acceptor"
+                );
+                tls_opts.fail_closed = true;
+                match build_tls_acceptor_with_resolver_and_options(
+                    Arc::clone(&resolver),
+                    None,
+                    &tls_opts,
+                ) {
+                    Ok(a) => a,
+                    Err(e2) => {
+                        warn!(
+                            error = %e2,
+                            "failed to construct fail-closed TLS acceptor; keeping previous live TLS state"
+                        );
+                        return None;
+                    }
+                }
+            }
+        };
         self.sni_resolver.store(Arc::clone(&resolver));
         self.live_tls_options.store(Arc::new(tls_opts.clone()));
         self.tls_gen.fetch_add(1, Ordering::Release);
-        if let Ok(acceptor) =
-            build_tls_acceptor_with_resolver_and_options(Arc::clone(&resolver), None, &tls_opts)
-        {
-            self.tls_holder.store(Arc::new(Some(acceptor)));
-        }
+        self.tls_holder.store(Arc::new(Some(acceptor)));
 
         let per_host = if !host_tls_guard.is_empty()
             || tls_opts.default_client_auth.is_some()
             || tls_opts.fail_closed
+            || tls_opts.has_non_default_policy()
         {
             let ph =
                 PerHostTlsConfig::build_with_per_host_options(resolver, &host_tls_guard, &tls_opts);
@@ -858,14 +887,22 @@ impl AcmeManager {
                 if client.is_none()
                     && init_backoff.is_none_or(|(retry_at, _)| Instant::now() >= retry_at)
                 {
-                    match storage.load_or_create_account_key() {
-                        Ok(key) => {
+                    let storage_load = storage.clone();
+                    let load_res = tokio::task::spawn_blocking(move || {
+                        let key = storage_load.load_or_create_account_key()?;
+                        let meta = storage_load.load_account_meta();
+                        Ok::<_, String>((key, meta))
+                    })
+                    .await
+                    .map_err(|e| format!("ACME account storage worker failed: {e}"))
+                    .and_then(|r| r);
+                    match load_res {
+                        Ok((key, saved_meta)) => {
                             let thumbprint = key.jwk_thumbprint();
                             let existing_kid = if ignore_saved_kid {
                                 None
                             } else {
-                                storage
-                                    .load_account_meta()
+                                saved_meta
                                     .filter(|m| {
                                         m.directory_url == self.cfg.directory_url
                                             && (m.jwk_thumbprint.is_empty()
@@ -884,12 +921,17 @@ impl AcmeManager {
                             .await
                             {
                                 Ok(c) => {
-                                    let _ = storage.save_account_meta(&StoredAccountMeta {
+                                    let storage_save = storage.clone();
+                                    let meta_to_save = StoredAccountMeta {
                                         directory_url: c.directory_url().to_string(),
                                         email: self.cfg.email.clone(),
                                         kid: c.account_kid().to_string(),
                                         jwk_thumbprint: c.account_thumbprint(),
-                                    });
+                                    };
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        let _ = storage_save.save_account_meta(&meta_to_save);
+                                    })
+                                    .await;
                                     client = Some(c);
                                     ignore_saved_kid = false;
                                     init_backoff = None;

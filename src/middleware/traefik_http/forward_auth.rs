@@ -66,20 +66,21 @@ impl CompiledForwardAuth {
         if addr_raw.is_empty() {
             return Err("forwardAuth.address must not be empty".to_string());
         }
+        let safe_addr = crate::config::redact_url_userinfo(addr_raw);
         let uri: Uri = addr_raw
             .parse()
-            .map_err(|e| format!("invalid forwardAuth.address '{addr_raw}': {e}"))?;
+            .map_err(|e| format!("invalid forwardAuth.address '{safe_addr}': {e}"))?;
         let is_https = match uri.scheme_str() {
             Some(s) if s.eq_ignore_ascii_case("http") => false,
             Some(s) if s.eq_ignore_ascii_case("https") => true,
             _ => {
                 return Err(format!(
-                    "forwardAuth.address must use http:// or https:// scheme: '{addr_raw}'"
+                    "forwardAuth.address must use http:// or https:// scheme: '{safe_addr}'"
                 ));
             }
         };
         if uri.authority().is_none() {
-            return Err(format!("forwardAuth.address missing host: '{addr_raw}'"));
+            return Err(format!("forwardAuth.address missing host: '{safe_addr}'"));
         }
 
         let mut auth_response_headers = Vec::new();
@@ -158,6 +159,16 @@ impl CompiledForwardAuth {
             _ => None,
         };
 
+        if let Some(tls) = &cfg.tls {
+            if !tls.extra.is_empty() {
+                let keys: Vec<&str> = tls.extra.keys().map(String::as_str).collect();
+                return Err(format!(
+                    "unsupported forwardAuth.tls field(s) [{}] (fail-closed)",
+                    keys.join(", ")
+                ));
+            }
+        }
+
         let custom_client = if is_https
             && cfg
                 .tls
@@ -228,11 +239,17 @@ impl CompiledForwardAuth {
         effective_headers: &HeaderMap,
         forwarded_body: Option<Bytes>,
         client_ip: IpAddr,
+        is_l7_trusted: bool,
         host_str: &str,
         effective_scheme: &str,
         default_client: &UpstreamClient,
         endpoint_deadline: tokio::time::Instant,
     ) -> ForwardAuthOutcome {
+        // Only trust incoming forwarding headers when BOTH `trustForwardHeader: true` AND the
+        // direct peer belongs to configured `trusted_proxies` (fail closed against spoofed
+        // `X-Forwarded-*` / `X-Real-IP` / `Forwarded` headers from untrusted peers).
+        let effective_trust = self.trust_forward_header && is_l7_trusted;
+
         let method = if self.forward_body {
             parts.method.clone()
         } else {
@@ -250,9 +267,24 @@ impl CompiledForwardAuth {
         let conn_nominated = parse_connection_headers(effective_headers);
         let dst = auth_req.headers_mut();
 
+        let is_untrusted_fwd_hdr = |lower: &str| {
+            !effective_trust
+                && matches!(
+                    lower,
+                    "x-real-ip" | "forwarded" | "x-forwarded-port" | "x-forwarded-prefix"
+                )
+        };
+
         match &self.auth_request_headers {
             Some(allowed) => {
                 for hn in allowed {
+                    let lower = hn.as_str();
+                    if is_hop_by_hop_or_framing(lower)
+                        || conn_nominated.iter().any(|c| c == hn)
+                        || is_untrusted_fwd_hdr(lower)
+                    {
+                        continue;
+                    }
                     for val in effective_headers.get_all(hn) {
                         let _ = dst.try_append(hn.clone(), val.clone());
                     }
@@ -263,8 +295,7 @@ impl CompiledForwardAuth {
                     let lower = name.as_str();
                     if is_hop_by_hop_or_framing(lower)
                         || conn_nominated.iter().any(|c| c == name)
-                        || (!self.trust_forward_header
-                            && matches!(lower, "x-real-ip" | "forwarded"))
+                        || is_untrusted_fwd_hdr(lower)
                     {
                         continue;
                     }
@@ -273,7 +304,11 @@ impl CompiledForwardAuth {
             }
         }
 
-        // X-Forwarded-* headers with anti-spoofing unless trustForwardHeader=true
+        // X-Forwarded-* headers with anti-spoofing:
+        // - `X-Forwarded-Method` and `X-Forwarded-Uri` always reflect the actual incoming request
+        //   so clients behind CDNs/ALBs (which do not overwrite them) cannot spoof auth policies.
+        // - `X-Forwarded-Proto`, `X-Forwarded-Host`, and `X-Forwarded-For` are preserved only when
+        //   `effective_trust` (`trustForwardHeader: true` && peer in `trusted_proxies`) holds.
         const XF_METHOD: HeaderName = HeaderName::from_static("x-forwarded-method");
         const XF_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
         const XF_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
@@ -295,16 +330,11 @@ impl CompiledForwardAuth {
             }
         };
 
-        set_xf(
-            dst,
-            XF_METHOD,
-            parts.method.as_str(),
-            self.trust_forward_header,
-        );
-        set_xf(dst, XF_PROTO, effective_scheme, self.trust_forward_header);
+        set_xf(dst, XF_METHOD, parts.method.as_str(), false);
+        set_xf(dst, XF_PROTO, effective_scheme, effective_trust);
         if !host_str.is_empty() {
-            set_xf(dst, XF_HOST, host_str, self.trust_forward_header);
-        } else if !self.trust_forward_header {
+            set_xf(dst, XF_HOST, host_str, effective_trust);
+        } else if !effective_trust {
             dst.remove(&XF_HOST);
         }
         let pq = parts
@@ -312,10 +342,10 @@ impl CompiledForwardAuth {
             .path_and_query()
             .map(|pq| pq.as_str())
             .unwrap_or(parts.uri.path());
-        set_xf(dst, XF_URI, pq, self.trust_forward_header);
+        set_xf(dst, XF_URI, pq, false);
 
         let ip_str = client_ip.to_canonical().to_string();
-        if self.trust_forward_header && effective_headers.contains_key(&XF_FOR) {
+        if effective_trust && effective_headers.contains_key(&XF_FOR) {
             // Preserve incoming X-Forwarded-For and ensure it's present on auth request
             if !dst.contains_key(&XF_FOR) {
                 for v in effective_headers.get_all(&XF_FOR) {
