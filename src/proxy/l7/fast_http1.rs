@@ -1072,7 +1072,9 @@ async fn execute_fast_http1_inner(
     }
 
     #[cfg(feature = "pangolin")]
-    let compress_eligible = header_ctx.endpoint.pangolin.is_some()
+    let compress_eligible = head.status != StatusCode::PARTIAL_CONTENT
+        && head.status != StatusCode::RANGE_NOT_SATISFIABLE
+        && header_ctx.endpoint.pangolin.is_some()
         && header_ctx
             .endpoint
             .compression

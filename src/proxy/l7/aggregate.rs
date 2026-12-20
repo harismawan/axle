@@ -110,6 +110,7 @@ pub async fn execute_aggregate(
                     },
                     upstream_cache_policy:
                         crate::proxy::l7::evaluate_response_cache_policy_for_endpoint(
+                            status,
                             &upstream_hdrs,
                             endpoint,
                             req_id_header,
@@ -151,6 +152,7 @@ pub async fn execute_aggregate(
                     body,
                     upstream_cache_policy:
                         crate::proxy::l7::evaluate_response_cache_policy_for_endpoint(
+                            status,
                             &upstream_hdrs,
                             endpoint,
                             req_id_header,
@@ -351,9 +353,10 @@ fn merge_backend_results<'a>(
 
     for (backend, res) in items {
         match res {
-            Ok((_status, val, raw_len, upstream_hdrs)) => {
+            Ok((status, val, raw_len, upstream_hdrs)) => {
                 estimated_bytes = estimated_bytes.saturating_add(raw_len);
                 let p = crate::proxy::l7::evaluate_response_cache_policy_for_endpoint(
+                    status,
                     &upstream_hdrs,
                     endpoint,
                     req_id_header,

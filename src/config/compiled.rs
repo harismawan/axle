@@ -22,7 +22,7 @@ use crate::middleware::trusted_proxy::TrustedProxies;
 use crate::proxy::l7::client::{
     build_custom_upstream_client_with_mode, UpstreamClient, UpstreamProtocolMode,
 };
-use http::header::{HeaderName, HeaderValue};
+use http::header::{HeaderName, HeaderValue, ACCEPT_RANGES, IF_RANGE, RANGE};
 use http::{Method, StatusCode, Uri};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
@@ -2671,6 +2671,15 @@ pub struct CompiledEndpoint {
     pub cors: Option<Arc<CompiledCors>>,
     pub output_encoding: OutputEncoding,
     pub input_headers: HeaderFilter,
+    /// Precomputed flag: true when `input_headers` forwards `Range` or `If-Range` to upstream
+    /// (and `remove_request_headers` does not strip it), in which case range requests bypass
+    /// `ResponseCache` so the upstream handles ranges directly.
+    pub cache_forwards_range: bool,
+    /// Precomputed flag: true when `remove_response_headers` explicitly strips `Accept-Ranges`.
+    pub removes_accept_ranges: bool,
+    /// Precomputed flag: true when cached `200 OK` responses may advertise `Accept-Ranges: bytes`
+    /// and serve RFC 9110 byte ranges directly from memory (`!cache_forwards_range && !removes_accept_ranges`).
+    pub cache_serves_byte_ranges: bool,
     pub input_query_strings: QueryFilter,
     pub remove_request_headers: Vec<HeaderName>,
     pub response_headers: Vec<(HeaderName, HeaderValue)>,
@@ -4031,6 +4040,12 @@ impl CompiledEndpoint {
             PathType::Exact => validate_request_path(&cfg.path).is_err(),
         };
 
+        let cache_forwards_range = (input_headers.allows(&RANGE)
+            && !remove_request_headers.contains(&RANGE))
+            || (input_headers.allows(&IF_RANGE) && !remove_request_headers.contains(&IF_RANGE));
+        let removes_accept_ranges = remove_response_headers.contains(&ACCEPT_RANGES);
+        let cache_serves_byte_ranges = !cache_forwards_range && !removes_accept_ranges;
+
         Ok(Self {
             hosts,
             cache_varies_by_host,
@@ -4050,6 +4065,9 @@ impl CompiledEndpoint {
             cors,
             output_encoding: cfg.output_encoding,
             input_headers,
+            cache_forwards_range,
+            removes_accept_ranges,
+            cache_serves_byte_ranges,
             input_query_strings,
             remove_request_headers,
             response_headers,

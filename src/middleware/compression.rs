@@ -3,8 +3,8 @@ use bytes::Bytes;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use http::header::{
-    HeaderMap, HeaderValue, ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH,
-    CONTENT_RANGE, CONTENT_TYPE, ETAG, VARY,
+    HeaderMap, HeaderValue, ACCEPT_ENCODING, ACCEPT_RANGES, CACHE_CONTROL, CONTENT_ENCODING,
+    CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, VARY,
 };
 use std::io::Write;
 
@@ -549,10 +549,12 @@ impl CompiledCompression {
         self.negotiate(req_headers)
     }
 
-    /// Update response headers (`Content-Encoding`, drop `Content-Length`, weaken strong `ETag`)
-    /// after applying content-coding `enc`. Returns `false` if `Content-Encoding` could not be
-    /// inserted (e.g. `HeaderMap` at max capacity), leaving `resp_headers` unmodified so the
-    /// caller falls back to the uncompressed body.
+    /// Update response headers (`Content-Encoding`, drop `Content-Length`, strip non-`none`
+    /// `Accept-Ranges` values while normalizing any `none` directive to `Accept-Ranges: none`,
+    /// weaken strong `ETag`) after applying content-coding `enc`.
+    /// Returns `false` if `Content-Encoding` could not be inserted (e.g. `HeaderMap` at max
+    /// capacity), leaving `resp_headers` unmodified so the caller falls back to the uncompressed
+    /// body.
     #[inline]
     pub(crate) fn apply_compressed_headers(resp_headers: &mut HeaderMap, enc: Encoding) -> bool {
         let prev_cl = resp_headers.remove(CONTENT_LENGTH);
@@ -564,6 +566,33 @@ impl CompiledCompression {
                 let _ = resp_headers.try_insert(CONTENT_LENGTH, cl);
             }
             return false;
+        }
+        let mut ar_count = 0usize;
+        let mut saw_none = false;
+        let mut single_exact_none = false;
+        for v in resp_headers.get_all(ACCEPT_RANGES) {
+            ar_count += 1;
+            let bytes = v.as_bytes();
+            if ar_count == 1 && bytes.trim_ascii().eq_ignore_ascii_case(b"none") {
+                single_exact_none = true;
+            }
+            if bytes
+                .split(|&b| b == b',')
+                .any(|tok| tok.trim_ascii().eq_ignore_ascii_case(b"none"))
+            {
+                saw_none = true;
+            }
+        }
+        if ar_count > 0 {
+            if saw_none {
+                if !(ar_count == 1 && single_exact_none) {
+                    resp_headers.remove(ACCEPT_RANGES);
+                    let _ =
+                        resp_headers.try_insert(ACCEPT_RANGES, HeaderValue::from_static("none"));
+                }
+            } else {
+                resp_headers.remove(ACCEPT_RANGES);
+            }
         }
         weaken_strong_etag(resp_headers);
         true
@@ -801,5 +830,58 @@ mod tests {
         );
         assert!(!broad.should_compress(256, &h_grpc));
         assert!(!broad.could_compress_headers(&h_grpc));
+    }
+
+    #[test]
+    fn compression_strips_accept_ranges_bytes_but_preserves_none() {
+        let comp = CompiledCompression::compile(&CompressionConfig {
+            enabled: true,
+            min_bytes: 16,
+            gzip: true,
+            brotli: false,
+            excluded_content_types: Vec::new(),
+            included_content_types: Vec::new(),
+            default_encoding: None,
+        });
+        let payload = Bytes::from("compressible response body ".repeat(20));
+        let mut req = HeaderMap::new();
+        req.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+
+        let mut h_bytes = HeaderMap::new();
+        h_bytes.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        h_bytes.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        h_bytes.insert(ETAG, HeaderValue::from_static("\"v1\""));
+        let out = comp.compress_body(&req, &mut h_bytes, payload.clone());
+        assert!(out.len() < payload.len());
+        assert_eq!(h_bytes.get(CONTENT_ENCODING).unwrap(), "gzip");
+        assert!(
+            h_bytes.get(ACCEPT_RANGES).is_none(),
+            "compressed response must not advertise Accept-Ranges: bytes"
+        );
+        assert_eq!(h_bytes.get(ETAG).unwrap(), "W/\"v1\"");
+
+        let mut h_none = HeaderMap::new();
+        h_none.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        h_none.insert(ACCEPT_RANGES, HeaderValue::from_static("none"));
+        let out2 = comp.compress_body(&req, &mut h_none, payload.clone());
+        assert!(out2.len() < payload.len());
+        assert_eq!(h_none.get(CONTENT_ENCODING).unwrap(), "gzip");
+        assert_eq!(h_none.get(ACCEPT_RANGES).unwrap(), "none");
+
+        // Folded/conflicting `none, none`, `bytes, none`, and non-UTF-8 sibling + `none` normalize to `none`
+        for raw_val in [
+            b"none, none".as_slice(),
+            b"bytes, none".as_slice(),
+            b"\xff, none".as_slice(),
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+            h.insert(ACCEPT_RANGES, HeaderValue::from_bytes(raw_val).unwrap());
+            let out_n = comp.compress_body(&req, &mut h, payload.clone());
+            assert!(out_n.len() < payload.len());
+            assert_eq!(h.get(CONTENT_ENCODING).unwrap(), "gzip");
+            assert_eq!(h.get_all(ACCEPT_RANGES).iter().count(), 1);
+            assert_eq!(h.get(ACCEPT_RANGES).unwrap(), "none");
+        }
     }
 }

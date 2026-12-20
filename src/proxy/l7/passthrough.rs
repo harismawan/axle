@@ -778,6 +778,8 @@ pub async fn execute_passthrough_backend(
 
                         #[cfg(feature = "pangolin")]
                         let pangolin_compress = !is_ws
+                            && status != StatusCode::PARTIAL_CONTENT
+                            && status != StatusCode::RANGE_NOT_SATISFIABLE
                             && endpoint.pangolin.is_some()
                             && endpoint.compression.as_ref().is_some_and(|c| {
                                 c.enabled && c.could_compress_headers(&fresp.headers)
@@ -1315,6 +1317,8 @@ pub async fn execute_passthrough_backend(
         strip_hop_by_hop_in_place(&mut resp_parts.headers, false, preserve_content_length);
         #[cfg(feature = "pangolin")]
         let compress_buffer = !is_ws
+            && status != StatusCode::PARTIAL_CONTENT
+            && status != StatusCode::RANGE_NOT_SATISFIABLE
             && endpoint.pangolin.is_some()
             && endpoint.compression.as_ref().is_some_and(|c| {
                 c.enabled

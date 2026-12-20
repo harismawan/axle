@@ -3958,3 +3958,741 @@ fn checked_in_axle_yaml_and_k8s_configmap_are_valid() {
     GatewayState::from_config_for_check(&cm_cfg)
         .expect("embedded deploy/k8s/configmap.yaml axle.yaml must compile cleanly");
 }
+
+#[tokio::test]
+async fn response_cache_byte_ranges_and_compression_accept_ranges_hardening() {
+    use http::header::{
+        ACCEPT_ENCODING, ACCEPT_RANGES, AGE, AUTHORIZATION, CACHE_CONTROL, CONTENT_ENCODING,
+        CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, DATE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE,
+        VARY,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let payload = Bytes::from("0123456789".repeat(10)); // 100 compressible bytes
+    let lm_date = "Wed, 21 Oct 2015 07:28:00 GMT";
+    let strong_resp_date = "Wed, 21 Oct 2015 07:28:01 GMT";
+    let stale_date = "Wed, 21 Oct 2015 07:27:59 GMT";
+
+    let blob_hits = Arc::new(AtomicUsize::new(0));
+    let no_range_hits = Arc::new(AtomicUsize::new(0));
+    let fwd_range_hits = Arc::new(AtomicUsize::new(0));
+    let raw_206_hits = Arc::new(AtomicUsize::new(0));
+    let coalesce_hits = Arc::new(AtomicUsize::new(0));
+    let agg_206_hits = Arc::new(AtomicUsize::new(0));
+
+    let blob_hits_up = Arc::clone(&blob_hits);
+    let no_range_hits_up = Arc::clone(&no_range_hits);
+    let fwd_range_hits_up = Arc::clone(&fwd_range_hits);
+    let raw_206_hits_up = Arc::clone(&raw_206_hits);
+    let coalesce_hits_up = Arc::clone(&coalesce_hits);
+    let agg_206_hits_up = Arc::clone(&agg_206_hits);
+    let payload_up = payload.clone();
+
+    let upstream = spawn_mock_server(move |req| {
+        let blob_hits = Arc::clone(&blob_hits_up);
+        let no_range_hits = Arc::clone(&no_range_hits_up);
+        let fwd_range_hits = Arc::clone(&fwd_range_hits_up);
+        let raw_206_hits = Arc::clone(&raw_206_hits_up);
+        let coalesce_hits = Arc::clone(&coalesce_hits_up);
+        let agg_206_hits = Arc::clone(&agg_206_hits_up);
+        let payload = payload_up.clone();
+        async move {
+            match req.uri().path() {
+                "/blob" => {
+                    blob_hits.fetch_add(1, Ordering::SeqCst);
+                    assert!(
+                        !req.headers().contains_key(RANGE),
+                        "/blob must not forward Range when input_headers does not allow Range"
+                    );
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "text/plain")
+                        .header(ETAG, "\"blob-v1\"")
+                        .header(LAST_MODIFIED, lm_date)
+                        .header(DATE, strong_resp_date)
+                        .header(CACHE_CONTROL, "public, max-age=60")
+                        .body(Full::new(payload))
+                        .unwrap()
+                }
+                "/weak-lm" => Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "text/plain")
+                    .header(LAST_MODIFIED, lm_date)
+                    .header(DATE, lm_date) // Same second as Last-Modified -> weak validator
+                    .header(CACHE_CONTROL, "public, max-age=60")
+                    .body(Full::new(payload))
+                    .unwrap(),
+                "/no-ranges" => {
+                    no_range_hits.fetch_add(1, Ordering::SeqCst);
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "text/plain")
+                        .header(ACCEPT_RANGES, "none")
+                        .header(CACHE_CONTROL, "public, max-age=60")
+                        .body(Full::new(payload))
+                        .unwrap()
+                }
+                "/no-store-bytes" => Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "text/plain")
+                    .header(ACCEPT_RANGES, "bytes")
+                    .header(ETAG, "\"ns-v1\"")
+                    .header(CACHE_CONTROL, "no-store")
+                    .body(Full::new(payload))
+                    .unwrap(),
+                "/no-store-plain" => Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "text/plain")
+                    .header(CACHE_CONTROL, "no-store")
+                    .body(Full::new(payload))
+                    .unwrap(),
+                "/auth-bypass" => Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "text/plain")
+                    .body(Full::new(payload))
+                    .unwrap(),
+                "/rm-accept-ranges" => Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "text/plain")
+                    .header(ACCEPT_RANGES, "none")
+                    .header(CACHE_CONTROL, "public, max-age=60")
+                    .body(Full::new(payload))
+                    .unwrap(),
+                "/empty" => Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "text/plain")
+                    .header(CACHE_CONTROL, "public, max-age=60")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+                "/fwd-range" => {
+                    fwd_range_hits.fetch_add(1, Ordering::SeqCst);
+                    if req.headers().get(RANGE).and_then(|v| v.to_str().ok()) == Some("bytes=0-4") {
+                        Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(CONTENT_TYPE, "text/plain")
+                            .header(CONTENT_RANGE, "bytes 0-4/100")
+                            .header(ACCEPT_RANGES, "bytes")
+                            .body(Full::new(payload.slice(0..5)))
+                            .unwrap()
+                    } else {
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(CONTENT_TYPE, "text/plain")
+                            .header(CACHE_CONTROL, "public, max-age=60")
+                            .body(Full::new(payload))
+                            .unwrap()
+                    }
+                }
+                "/rm-req-range" => {
+                    assert!(
+                        !req.headers().contains_key(RANGE),
+                        "remove_request_headers: [Range] must strip Range before upstream"
+                    );
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "text/plain")
+                        .header(CACHE_CONTROL, "public, max-age=60")
+                        .body(Full::new(payload))
+                        .unwrap()
+                }
+                "/slow-coalesce" => {
+                    coalesce_hits.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "text/plain")
+                        .header(CACHE_CONTROL, "public, max-age=60")
+                        .body(Full::new(payload))
+                        .unwrap()
+                }
+                "/swr-blob" => Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "text/plain")
+                    .body(Full::new(payload))
+                    .unwrap(),
+                "/raw-206" => {
+                    raw_206_hits.fetch_add(1, Ordering::SeqCst);
+                    Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(CONTENT_TYPE, "text/plain")
+                        .header(CONTENT_RANGE, "bytes 0-9/100")
+                        .body(Full::new(payload.slice(0..10)))
+                        .unwrap()
+                }
+                "/agg-ok" => Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from_static(b"{\"a\":1}")))
+                    .unwrap(),
+                "/agg-bare-206" => {
+                    agg_206_hits.fetch_add(1, Ordering::SeqCst);
+                    Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Full::new(Bytes::from_static(b"{\"b\":2}")))
+                        .unwrap()
+                }
+                _ => Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            }
+        }
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+  compression:
+    enabled: true
+    min_bytes: 16
+    gzip: true
+    brotli: false
+endpoints:
+  - path: "/blob"
+    method: "GET"
+    output_encoding: "no-op"
+    cache_ttl: "30s"
+    set_response_headers:
+      X-Frame-Options: "DENY"
+      ETag: "\"blob-v1\""
+    backends:
+      - hosts: ["{upstream}"]
+  - path: "/weak-lm"
+    method: "GET"
+    output_encoding: "no-op"
+    cache_ttl: "30s"
+    backends:
+      - hosts: ["{upstream}"]
+  - path: "/no-ranges"
+    method: "GET"
+    output_encoding: "no-op"
+    cache_ttl: "30s"
+    backends:
+      - hosts: ["{upstream}"]
+  - path: "/no-store-bytes"
+    method: "GET"
+    output_encoding: "no-op"
+    cache_ttl: "30s"
+    backends:
+      - hosts: ["{upstream}"]
+  - path: "/no-store-plain"
+    method: "GET"
+    output_encoding: "no-op"
+    cache_ttl: "30s"
+    backends:
+      - hosts: ["{upstream}"]
+  - path: "/auth-bypass"
+    method: "GET"
+    output_encoding: "no-op"
+    cache_ttl: "30s"
+    backends:
+      - hosts: ["{upstream}"]
+  - path: "/rm-accept-ranges"
+    method: "GET"
+    output_encoding: "no-op"
+    cache_ttl: "30s"
+    remove_response_headers: ["Accept-Ranges"]
+    backends:
+      - hosts: ["{upstream}"]
+  - path: "/empty"
+    method: "GET"
+    output_encoding: "no-op"
+    cache_ttl: "30s"
+    backends:
+      - hosts: ["{upstream}"]
+  - path: "/fwd-range"
+    method: "GET"
+    output_encoding: "no-op"
+    cache_ttl: "30s"
+    input_headers: ["Range"]
+    backends:
+      - hosts: ["{upstream}"]
+  - path: "/rm-req-range"
+    method: "GET"
+    output_encoding: "no-op"
+    cache_ttl: "30s"
+    input_headers: ["Range"]
+    remove_request_headers: ["Range"]
+    backends:
+      - hosts: ["{upstream}"]
+  - path: "/slow-coalesce"
+    method: "GET"
+    output_encoding: "no-op"
+    cache_ttl: "30s"
+    backends:
+      - hosts: ["{upstream}"]
+  - path: "/swr-blob"
+    method: "GET"
+    output_encoding: "no-op"
+    cache_ttl: "100ms"
+    cache_stale_while_revalidate: "5s"
+    backends:
+      - hosts: ["{upstream}"]
+  - path: "/raw-206"
+    method: "GET"
+    output_encoding: "no-op"
+    cache_ttl: "30s"
+    backends:
+      - hosts: ["{upstream}"]
+  - path: "/agg-206"
+    method: "GET"
+    output_encoding: "json"
+    cache_ttl: "30s"
+    backends:
+      - hosts: ["{upstream}"]
+        url_pattern: "/agg-ok"
+      - hosts: ["{upstream}"]
+        url_pattern: "/agg-bare-206"
+"#
+    );
+
+    let (gw_url, shutdown) = start_gateway(&yaml).await;
+    let client = reqwest::Client::builder().no_gzip().build().unwrap();
+
+    // 1. Cold MISS with Range + Accept-Encoding: gzip serves uncompressed 206 immediately and
+    //    caches the full 200 representation in RAM.
+    let r1 = client
+        .get(format!("{gw_url}/blob"))
+        .header(RANGE, "bytes=0-9")
+        .header(ACCEPT_ENCODING, "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(r1.headers().get("x-axle-cache").unwrap(), "MISS");
+    assert_eq!(r1.headers().get(CONTENT_RANGE).unwrap(), "bytes 0-9/100");
+    assert_eq!(r1.headers().get(CONTENT_LENGTH).unwrap(), "10");
+    assert_eq!(r1.headers().get(ACCEPT_RANGES).unwrap(), "bytes");
+    assert_eq!(r1.headers().get(ETAG).unwrap(), "\"blob-v1\"");
+    assert!(r1.headers().get(CONTENT_ENCODING).is_none());
+    assert!(r1
+        .headers()
+        .get(VARY)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("accept-encoding")));
+    assert_eq!(&r1.bytes().await.unwrap()[..], b"0123456789");
+    assert_eq!(blob_hits.load(Ordering::SeqCst), 1);
+
+    // 2. Subsequent HITs: open-ended and suffix byte ranges served straight from cache (zero upstream hit)
+    let r2 = client
+        .get(format!("{gw_url}/blob"))
+        .header(RANGE, "bytes=95-")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(r2.headers().get("x-axle-cache").unwrap(), "HIT");
+    assert!(r2.headers().contains_key(AGE));
+    assert_eq!(r2.headers().get(CONTENT_RANGE).unwrap(), "bytes 95-99/100");
+    assert_eq!(r2.headers().get(CONTENT_LENGTH).unwrap(), "5");
+    assert_eq!(&r2.bytes().await.unwrap()[..], b"56789");
+
+    let r3 = client
+        .get(format!("{gw_url}/blob"))
+        .header(RANGE, "bytes=-4")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(r3.headers().get("x-axle-cache").unwrap(), "HIT");
+    assert_eq!(r3.headers().get(CONTENT_RANGE).unwrap(), "bytes 96-99/100");
+    assert_eq!(&r3.bytes().await.unwrap()[..], b"6789");
+
+    // 3. If-Range: strong ETag matches (206), weak ETag fails (200), exact Last-Modified matches (206),
+    //    stale Last-Modified + out-of-bounds range returns full 200 (NOT 416)
+    let r_if_ok = client
+        .get(format!("{gw_url}/blob"))
+        .header(RANGE, "bytes=2-5")
+        .header(IF_RANGE, "\"blob-v1\"")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_if_ok.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(&r_if_ok.bytes().await.unwrap()[..], b"2345");
+
+    let r_if_weak = client
+        .get(format!("{gw_url}/blob"))
+        .header(RANGE, "bytes=2-5")
+        .header(IF_RANGE, "W/\"blob-v1\"")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_if_weak.status(), StatusCode::OK);
+    assert_eq!(r_if_weak.headers().get(ACCEPT_RANGES).unwrap(), "bytes");
+    assert_eq!(r_if_weak.bytes().await.unwrap(), payload);
+
+    let r_if_date = client
+        .get(format!("{gw_url}/blob"))
+        .header(RANGE, "bytes=2-5")
+        .header(IF_RANGE, lm_date)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_if_date.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(&r_if_date.bytes().await.unwrap()[..], b"2345");
+
+    let r_if_stale = client
+        .get(format!("{gw_url}/blob"))
+        .header(RANGE, "bytes=500-600")
+        .header(IF_RANGE, stale_date)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_if_stale.status(), StatusCode::OK);
+    assert_eq!(r_if_stale.bytes().await.unwrap(), payload);
+
+    // 4. Unsatisfiable range -> 416 with Content-Range: bytes */100, Cache-Control: no-store,
+    //    preserves configured security headers (`X-Frame-Options`), and strips representation ETag
+    let r_416 = client
+        .get(format!("{gw_url}/blob"))
+        .header(RANGE, "bytes=100-110")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_416.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(r_416.headers().get("x-axle-cache").unwrap(), "HIT");
+    assert_eq!(r_416.headers().get(CONTENT_RANGE).unwrap(), "bytes */100");
+    assert_eq!(r_416.headers().get(ACCEPT_RANGES).unwrap(), "bytes");
+    assert_eq!(r_416.headers().get(CACHE_CONTROL).unwrap(), "no-store");
+    assert_eq!(r_416.headers().get("x-frame-options").unwrap(), "DENY");
+    assert!(
+        r_416.headers().get(ETAG).is_none(),
+        "416 must strip ETag even when set_response_headers configures ETag"
+    );
+
+    // 5. Multi-range falls back safely to full 200 OK
+    let r_multi = client
+        .get(format!("{gw_url}/blob"))
+        .header(RANGE, "bytes=0-2, 5-7")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_multi.status(), StatusCode::OK);
+    assert_eq!(r_multi.bytes().await.unwrap(), payload);
+
+    // 6. Full uncompressed HIT advertises Accept-Ranges: bytes; compressed HIT strips Accept-Ranges
+    //    and weakens strong ETag.
+    let r_full = client.get(format!("{gw_url}/blob")).send().await.unwrap();
+    assert_eq!(r_full.status(), StatusCode::OK);
+    assert_eq!(r_full.headers().get("x-axle-cache").unwrap(), "HIT");
+    assert_eq!(r_full.headers().get(ACCEPT_RANGES).unwrap(), "bytes");
+    assert_eq!(r_full.headers().get(ETAG).unwrap(), "\"blob-v1\"");
+    assert_eq!(r_full.bytes().await.unwrap(), payload);
+
+    let r_gz = client
+        .get(format!("{gw_url}/blob"))
+        .header(ACCEPT_ENCODING, "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_gz.status(), StatusCode::OK);
+    assert_eq!(r_gz.headers().get("x-axle-cache").unwrap(), "HIT");
+    assert_eq!(r_gz.headers().get(CONTENT_ENCODING).unwrap(), "gzip");
+    assert!(
+        r_gz.headers().get(ACCEPT_RANGES).is_none(),
+        "compressed cached 200 response must strip Accept-Ranges"
+    );
+    assert_eq!(r_gz.headers().get(ETAG).unwrap(), "W/\"blob-v1\"");
+    assert!(r_gz.bytes().await.unwrap().len() < payload.len());
+
+    // 7. HEAD with Range ignores Range and returns 200 with full Content-Length and empty body
+    let r_head = client
+        .head(format!("{gw_url}/blob"))
+        .header(RANGE, "bytes=0-9")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_head.status(), StatusCode::OK);
+    assert_eq!(r_head.headers().get(ACCEPT_RANGES).unwrap(), "bytes");
+    assert_eq!(r_head.headers().get(CONTENT_LENGTH).unwrap(), "100");
+    assert!(r_head.bytes().await.unwrap().is_empty());
+    assert_eq!(
+        blob_hits.load(Ordering::SeqCst),
+        1,
+        "all cached GET/HEAD/Range variants must share the single upstream fetch"
+    );
+
+    // 8. Origin `Accept-Ranges: none` disables cache byte-range slicing and survives gzip compression
+    let r_nr1 = client
+        .get(format!("{gw_url}/no-ranges"))
+        .header(RANGE, "bytes=0-9")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_nr1.status(), StatusCode::OK);
+    assert_eq!(r_nr1.headers().get("x-axle-cache").unwrap(), "MISS");
+    assert_eq!(r_nr1.headers().get(ACCEPT_RANGES).unwrap(), "none");
+    assert_eq!(r_nr1.bytes().await.unwrap(), payload);
+
+    let r_nr2 = client
+        .get(format!("{gw_url}/no-ranges"))
+        .header(ACCEPT_ENCODING, "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_nr2.status(), StatusCode::OK);
+    assert_eq!(r_nr2.headers().get("x-axle-cache").unwrap(), "HIT");
+    assert_eq!(r_nr2.headers().get(CONTENT_ENCODING).unwrap(), "gzip");
+    assert_eq!(r_nr2.headers().get(ACCEPT_RANGES).unwrap(), "none");
+    assert!(r_nr2.bytes().await.unwrap().len() < payload.len());
+    assert_eq!(no_range_hits.load(Ordering::SeqCst), 1);
+
+    // 9. On-the-fly compression on uncached `no-store` buffered upstream response strips Accept-Ranges: bytes
+    let r_ns = client
+        .get(format!("{gw_url}/no-store-bytes"))
+        .header(ACCEPT_ENCODING, "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ns.status(), StatusCode::OK);
+    assert_eq!(r_ns.headers().get(CONTENT_ENCODING).unwrap(), "gzip");
+    assert!(r_ns.headers().get(ACCEPT_RANGES).is_none());
+    assert_eq!(r_ns.headers().get(ETAG).unwrap(), "W/\"ns-v1\"");
+    assert!(r_ns.bytes().await.unwrap().len() < payload.len());
+
+    // 10. Cached endpoint with `input_headers: ["Range"]` bypasses cache on Range requests (never
+    //     caches upstream 206) and does not synthesize Accept-Ranges on non-Range 200 responses.
+    let r_fwd1 = client
+        .get(format!("{gw_url}/fwd-range"))
+        .header(RANGE, "bytes=0-4")
+        .header(ACCEPT_ENCODING, "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_fwd1.status(), StatusCode::PARTIAL_CONTENT);
+    assert!(r_fwd1.headers().get("x-axle-cache").is_none());
+    assert!(r_fwd1.headers().get(CONTENT_ENCODING).is_none());
+    assert_eq!(
+        r_fwd1.headers().get(CONTENT_RANGE).unwrap(),
+        "bytes 0-4/100"
+    );
+    assert_eq!(&r_fwd1.bytes().await.unwrap()[..], b"01234");
+    assert_eq!(fwd_range_hits.load(Ordering::SeqCst), 1);
+
+    let r_fwd2 = client
+        .get(format!("{gw_url}/fwd-range"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_fwd2.status(), StatusCode::OK);
+    assert_eq!(r_fwd2.headers().get("x-axle-cache").unwrap(), "MISS");
+    assert!(
+        r_fwd2.headers().get(ACCEPT_RANGES).is_none(),
+        "endpoint forwarding Range upstream must not synthesize Accept-Ranges"
+    );
+    assert_eq!(r_fwd2.bytes().await.unwrap(), payload);
+    assert_eq!(fwd_range_hits.load(Ordering::SeqCst), 2);
+
+    let r_fwd3 = client
+        .get(format!("{gw_url}/fwd-range"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_fwd3.status(), StatusCode::OK);
+    assert_eq!(r_fwd3.headers().get("x-axle-cache").unwrap(), "HIT");
+    assert_eq!(r_fwd3.bytes().await.unwrap(), payload);
+    assert_eq!(fwd_range_hits.load(Ordering::SeqCst), 2);
+
+    // 10b. HEAD fallback to GET on `input_headers: ["Range"]` strips Range/If-Range per RFC 9110 §14.2,
+    //      shares the GET cache entry, and returns 200 OK (never 206 Partial Content).
+    let r_fwd_head = client
+        .head(format!("{gw_url}/fwd-range"))
+        .header(RANGE, "bytes=0-4")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_fwd_head.status(), StatusCode::OK);
+    assert_eq!(r_fwd_head.headers().get("x-axle-cache").unwrap(), "HIT");
+    assert_eq!(r_fwd_head.headers().get(CONTENT_LENGTH).unwrap(), "100");
+    assert!(r_fwd_head.bytes().await.unwrap().is_empty());
+    assert_eq!(fwd_range_hits.load(Ordering::SeqCst), 2);
+
+    // 11. Upstream 206 Partial Content is never stored in ResponseCache (RFC 9111 §3.3)
+    let r_206_a = client
+        .get(format!("{gw_url}/raw-206"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_206_a.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(r_206_a.headers().get("x-axle-cache").unwrap(), "MISS");
+
+    let r_206_b = client
+        .get(format!("{gw_url}/raw-206"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_206_b.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(r_206_b.headers().get("x-axle-cache").unwrap(), "MISS");
+    assert_eq!(
+        raw_206_hits.load(Ordering::SeqCst),
+        2,
+        "206 Partial Content responses must never be stored in ResponseCache"
+    );
+
+    // 12. RFC 9110 §8.8.2.2: Last-Modified == Date is a weak validator -> If-Range fails to 200 OK
+    let r_wlm = client
+        .get(format!("{gw_url}/weak-lm"))
+        .header(RANGE, "bytes=0-4")
+        .header(IF_RANGE, lm_date)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_wlm.status(), StatusCode::OK);
+    assert_eq!(r_wlm.bytes().await.unwrap(), payload);
+
+    // 13. Uncacheable `no-store` and `Authorization` BYPASS responses are NOT sliced and do NOT
+    //     synthesize `Accept-Ranges: bytes`.
+    let r_nsp1 = client
+        .get(format!("{gw_url}/no-store-plain"))
+        .header(RANGE, "bytes=0-9")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_nsp1.status(), StatusCode::OK);
+    assert!(r_nsp1.headers().get(ACCEPT_RANGES).is_none());
+    assert_eq!(r_nsp1.bytes().await.unwrap(), payload);
+
+    let r_nsp2 = client
+        .get(format!("{gw_url}/no-store-plain"))
+        .header(RANGE, "bytes=999-1000")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_nsp2.status(), StatusCode::OK);
+    assert!(r_nsp2.headers().get(ACCEPT_RANGES).is_none());
+    assert_eq!(r_nsp2.bytes().await.unwrap(), payload);
+
+    let r_ab = client
+        .get(format!("{gw_url}/auth-bypass"))
+        .header(AUTHORIZATION, "Bearer secret")
+        .header(RANGE, "bytes=0-9")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ab.status(), StatusCode::OK);
+    assert_eq!(r_ab.headers().get("x-axle-cache").unwrap(), "BYPASS");
+    assert!(r_ab.headers().get(ACCEPT_RANGES).is_none());
+    assert_eq!(r_ab.bytes().await.unwrap(), payload);
+
+    // 14. `remove_response_headers: ["Accept-Ranges"]` disables synthetic range slicing and
+    //     never re-injects `Accept-Ranges: bytes` over an origin `Accept-Ranges: none`.
+    let r_rm = client
+        .get(format!("{gw_url}/rm-accept-ranges"))
+        .header(RANGE, "bytes=0-9")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_rm.status(), StatusCode::OK);
+    assert!(r_rm.headers().get(ACCEPT_RANGES).is_none());
+    assert_eq!(r_rm.bytes().await.unwrap(), payload);
+
+    // 15. Zero-byte cached 200 OK + `Range: bytes=0-0` -> 416 `bytes */0` (on both MISS and HIT)
+    let r_e1 = client
+        .get(format!("{gw_url}/empty"))
+        .header(RANGE, "bytes=0-0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_e1.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(r_e1.headers().get("x-axle-cache").unwrap(), "MISS");
+    assert_eq!(r_e1.headers().get(CONTENT_RANGE).unwrap(), "bytes */0");
+
+    let r_e2 = client
+        .get(format!("{gw_url}/empty"))
+        .header(RANGE, "bytes=0-0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_e2.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(r_e2.headers().get("x-axle-cache").unwrap(), "HIT");
+    assert_eq!(r_e2.headers().get(CONTENT_RANGE).unwrap(), "bytes */0");
+
+    // 16. `input_headers: ["Range"]` + `remove_request_headers: ["Range"]` keeps cache range serving active
+    let r_rm_req = client
+        .get(format!("{gw_url}/rm-req-range"))
+        .header(RANGE, "bytes=0-4")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_rm_req.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(r_rm_req.headers().get("x-axle-cache").unwrap(), "MISS");
+    assert_eq!(&r_rm_req.bytes().await.unwrap()[..], b"01234");
+
+    // 17. Concurrent singleflight coalescing serves distinct byte ranges from a single upstream fetch
+    let f_a = client
+        .get(format!("{gw_url}/slow-coalesce"))
+        .header(RANGE, "bytes=0-4")
+        .send();
+    let f_b = client
+        .get(format!("{gw_url}/slow-coalesce"))
+        .header(RANGE, "bytes=5-9")
+        .send();
+    let (res_a, res_b) = tokio::join!(f_a, f_b);
+    let res_a = res_a.unwrap();
+    let res_b = res_b.unwrap();
+    assert_eq!(res_a.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(res_b.status(), StatusCode::PARTIAL_CONTENT);
+    let mut statuses = vec![
+        res_a
+            .headers()
+            .get("x-axle-cache")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string(),
+        res_b
+            .headers()
+            .get("x-axle-cache")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string(),
+    ];
+    statuses.sort();
+    assert_eq!(statuses, vec!["COALESCED", "MISS"]);
+    assert_eq!(&res_a.bytes().await.unwrap()[..], b"01234");
+    assert_eq!(&res_b.bytes().await.unwrap()[..], b"56789");
+    assert_eq!(coalesce_hits.load(Ordering::SeqCst), 1);
+
+    // 18. SWR `STALE` entry serves byte range immediately with `x-axle-cache: STALE`
+    let r_swr0 = client
+        .get(format!("{gw_url}/swr-blob"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_swr0.status(), StatusCode::OK);
+    assert_eq!(r_swr0.headers().get("x-axle-cache").unwrap(), "MISS");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let r_swr1 = client
+        .get(format!("{gw_url}/swr-blob"))
+        .header(RANGE, "bytes=0-3")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_swr1.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(r_swr1.headers().get("x-axle-cache").unwrap(), "STALE");
+    assert_eq!(&r_swr1.bytes().await.unwrap()[..], b"0123");
+
+    // 19. Multi-backend JSON aggregation refuses to cache when a backend returns bare 206
+    let r_agg1 = client
+        .get(format!("{gw_url}/agg-206"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_agg1.status(), StatusCode::OK);
+    assert_eq!(r_agg1.headers().get("x-axle-cache").unwrap(), "MISS");
+    let r_agg2 = client
+        .get(format!("{gw_url}/agg-206"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_agg2.status(), StatusCode::OK);
+    assert_eq!(r_agg2.headers().get("x-axle-cache").unwrap(), "MISS");
+    assert_eq!(agg_206_hits.load(Ordering::SeqCst), 2);
+
+    let _ = shutdown.send(());
+}

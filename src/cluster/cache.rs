@@ -1,7 +1,7 @@
 use crate::cluster::{id_hash, ClusterHandle, RedisStore};
 use crate::middleware::cache::CachedResponse;
 use bytes::{BufMut, Bytes, BytesMut};
-use http::header::{HeaderMap, HeaderName, HeaderValue};
+use http::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_RANGE};
 use http::StatusCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -131,6 +131,10 @@ pub fn decode_entry(raw: &[u8], remaining_pttl: Duration) -> Option<L2Entry> {
     }
 
     let status = StatusCode::from_u16(read_u16(&mut cur)?).ok()?;
+    // RFC 9111 §3.3: L2 response cache only stores full 2xx representations, never 206 Partial Content.
+    if !status.is_success() || status == StatusCode::PARTIAL_CONTENT {
+        return None;
+    }
     let swr_ms = read_u64(&mut cur)?;
     let total_px_ms = read_u64(&mut cur)?;
     let age_at_write_secs = read_u64(&mut cur)?;
@@ -155,6 +159,9 @@ pub fn decode_entry(raw: &[u8], remaining_pttl: Duration) -> Option<L2Entry> {
         let val_bytes = read_bytes(&mut cur, val_len)?;
 
         let name = HeaderName::from_bytes(name_bytes).ok()?;
+        if name == CONTENT_RANGE {
+            return None;
+        }
         let val = HeaderValue::from_bytes(val_bytes).ok()?;
         headers.try_append(name, val).ok()?;
     }
@@ -400,5 +407,15 @@ mod tests {
         let mut extra = encoded.to_vec();
         extra.push(0x42);
         assert!(decode_entry(&extra, Duration::from_secs(21)).is_none());
+
+        // RFC 9111 §3.3: 206 Partial Content and Content-Range entries are always rejected on decode
+        let partial_status =
+            encode_entry(StatusCode::PARTIAL_CONTENT, &headers, &body, Duration::ZERO);
+        assert!(decode_entry(&partial_status, Duration::from_secs(21)).is_none());
+
+        let mut cr_headers = headers.clone();
+        cr_headers.insert(CONTENT_RANGE, HeaderValue::from_static("bytes 0-7/100"));
+        let partial_hdr = encode_entry(StatusCode::OK, &cr_headers, &body, Duration::ZERO);
+        assert!(decode_entry(&partial_hdr, Duration::from_secs(21)).is_none());
     }
 }

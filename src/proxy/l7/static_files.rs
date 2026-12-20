@@ -20,6 +20,10 @@
 use crate::config::compiled::normalize_k8s_prefix;
 use crate::config::{ConfigError, PathType, StaticFilesConfig};
 use crate::middleware::compression::{ensure_vary_accept_encoding, CompiledCompression, Encoding};
+use crate::proxy::l7::byte_range::{
+    build_range_not_satisfiable_response, format_content_range, if_range_matches_fp,
+    parse_single_byte_range, ByteRangeOutcome,
+};
 use crate::proxy::l7::fast_http1::ProxyBodyError;
 use crate::proxy::l7::{error_json, full_body, ProxyBody};
 use crate::sharded_map::FastShardedMap;
@@ -2235,25 +2239,6 @@ pub(crate) fn parse_safe_relative_path(raw: &str) -> Option<PathBuf> {
     (count > 0).then_some(clean)
 }
 
-/// Outcome of evaluating a single RFC 9110 §14.1.2 `Range: bytes=...` request header.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ByteRangeOutcome {
-    /// No applicable single byte range (absent, non-`GET`, `If-Range` mismatch, non-`bytes` unit,
-    /// multi-range, or syntactically invalid — serve full `200 OK`).
-    Ignore,
-    /// Satisfiable inclusive byte range `[start..=end]` (`start <= end < total`).
-    Satisfiable { start: u64, end: u64 },
-    /// Syntactically valid single byte range that cannot be satisfied on `total` bytes (`416`).
-    Unsatisfiable,
-}
-
-#[inline]
-fn format_content_range(start: u64, end: u64, total: u64) -> HeaderValue {
-    let mut s = String::with_capacity(48);
-    let _ = write!(s, "bytes {start}-{end}/{total}");
-    HeaderValue::from_str(&s).unwrap_or_else(|_| HeaderValue::from_static("bytes */0"))
-}
-
 #[inline]
 fn build_buffered_partial_response(
     cached: &CachedStaticFile,
@@ -2298,22 +2283,6 @@ fn build_buffered_partial_response(
     resp
 }
 
-/// Build an RFC 9110 §15.5.17 `416 Range Not Satisfiable` response without attaching the target
-/// file's `Cache-Control` (preventing CDN cache poisoning of `immutable` URLs), `ETag`,
-/// `Last-Modified`, or `Vary`.
-fn build_range_not_satisfiable_response(total: u64) -> Response<ProxyBody> {
-    let mut resp = error_json(StatusCode::RANGE_NOT_SATISFIABLE, "range not satisfiable");
-    let mut cr = String::with_capacity(28);
-    let _ = write!(cr, "bytes */{total}");
-    let headers = resp.headers_mut();
-    if let Ok(hv) = HeaderValue::from_str(&cr) {
-        headers.insert(CONTENT_RANGE, hv);
-    }
-    headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    resp
-}
-
 /// Evaluate `If-Range` + single `Range: bytes=...` when only `FileFingerprint` is available
 /// (only formats the strong ETag if an `If-Range` header starting with `"` is present).
 #[inline]
@@ -2327,7 +2296,7 @@ fn evaluate_byte_range_fp(
     }
     if req_headers.contains_key(IF_RANGE) {
         let (strong_etag, _) = fp.etag_headers();
-        if !if_range_matches(req_headers, &strong_etag, fp.mtime_secs) {
+        if !if_range_matches_fp(req_headers, &strong_etag, fp.mtime_secs) {
             return ByteRangeOutcome::Ignore;
         }
     }
@@ -2344,147 +2313,10 @@ fn evaluate_byte_range(
     if is_head || !req_headers.contains_key(RANGE) {
         return ByteRangeOutcome::Ignore;
     }
-    if !if_range_matches(req_headers, strong_etag, fp.mtime_secs) {
+    if !if_range_matches_fp(req_headers, strong_etag, fp.mtime_secs) {
         return ByteRangeOutcome::Ignore;
     }
     parse_single_byte_range(req_headers, fp.len)
-}
-
-/// RFC 9110 §13.1.5 `If-Range`: matches ONLY on exact strong ETag equality (weak `W/` tags
-/// MUST NOT match) OR exact `Last-Modified` HTTP-date equality. Missing `If-Range` matches.
-fn if_range_matches(req_headers: &HeaderMap, strong_etag: &HeaderValue, mtime_secs: u64) -> bool {
-    let mut vals = req_headers.get_all(IF_RANGE).iter();
-    let Some(hv) = vals.next() else {
-        return true;
-    };
-    if vals.next().is_some() {
-        // Multiple If-Range headers are malformed: fail closed to full 200 OK.
-        return false;
-    }
-    let Ok(raw) = hv.to_str() else {
-        return false;
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    if trimmed.starts_with('"') {
-        return strong_etag.to_str().ok() == Some(trimmed);
-    }
-    if trimmed.starts_with("W/") || trimmed.starts_with("w/") {
-        return false;
-    }
-    mtime_secs > 0 && parse_http_date(trimmed) == Some(mtime_secs)
-}
-
-/// Compare two non-empty ASCII digit strings numerically without overflowing `u64`.
-fn decimal_str_gt(a: &str, b: &str) -> bool {
-    let a = a.trim_start_matches('0');
-    let b = b.trim_start_matches('0');
-    a.len().cmp(&b.len()).then_with(|| a.cmp(b)).is_gt()
-}
-
-/// RFC 9110 §14.1.2 single byte-range parser (`bytes=start-end`, `bytes=start-`, `bytes=-suffix`).
-/// Multi-range specs, non-`bytes` units, and syntactically invalid specs return `Ignore` (serve 200).
-fn parse_single_byte_range(req_headers: &HeaderMap, total: u64) -> ByteRangeOutcome {
-    let mut vals = req_headers.get_all(RANGE).iter();
-    let Some(hv) = vals.next() else {
-        return ByteRangeOutcome::Ignore;
-    };
-    if vals.next().is_some() {
-        // Multiple Range headers combine with `,` (multi-range): ignore and serve 200 OK.
-        return ByteRangeOutcome::Ignore;
-    }
-    let Ok(raw) = hv.to_str() else {
-        return ByteRangeOutcome::Ignore;
-    };
-    let trimmed = raw.trim();
-    let Some((unit, spec)) = trimmed.split_once('=') else {
-        return ByteRangeOutcome::Ignore;
-    };
-    if !unit.eq_ignore_ascii_case("bytes") {
-        return ByteRangeOutcome::Ignore;
-    }
-    let spec = spec.trim();
-    if spec.is_empty() || spec.contains(',') {
-        return ByteRangeOutcome::Ignore;
-    }
-    let Some((first_str, last_str)) = spec.split_once('-') else {
-        return ByteRangeOutcome::Ignore;
-    };
-    if first_str.is_empty() && last_str.is_empty() {
-        return ByteRangeOutcome::Ignore;
-    }
-    if (!first_str.is_empty() && !first_str.bytes().all(|b| b.is_ascii_digit()))
-        || (!last_str.is_empty() && !last_str.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return ByteRangeOutcome::Ignore;
-    }
-
-    // Suffix-byte-range: `bytes=-N`
-    if first_str.is_empty() {
-        let suffix = last_str.parse::<u64>().unwrap_or(u64::MAX);
-        if suffix == 0 || total == 0 {
-            return ByteRangeOutcome::Unsatisfiable;
-        }
-        let len = suffix.min(total);
-        return ByteRangeOutcome::Satisfiable {
-            start: total - len,
-            end: total - 1,
-        };
-    }
-
-    // Open-ended int-range: `bytes=N-`
-    if last_str.is_empty() {
-        let Ok(start) = first_str.parse::<u64>() else {
-            return ByteRangeOutcome::Unsatisfiable;
-        };
-        if total == 0 || start >= total {
-            return ByteRangeOutcome::Unsatisfiable;
-        }
-        return ByteRangeOutcome::Satisfiable {
-            start,
-            end: total - 1,
-        };
-    }
-
-    // Closed int-range: `bytes=M-N`
-    match (first_str.parse::<u64>(), last_str.parse::<u64>()) {
-        (Ok(start), Ok(end)) => {
-            if start > end {
-                ByteRangeOutcome::Ignore
-            } else if total == 0 || start >= total {
-                ByteRangeOutcome::Unsatisfiable
-            } else {
-                ByteRangeOutcome::Satisfiable {
-                    start,
-                    end: end.min(total - 1),
-                }
-            }
-        }
-        (Ok(start), Err(_)) => {
-            // `end` > u64::MAX >= start
-            if total == 0 || start >= total {
-                ByteRangeOutcome::Unsatisfiable
-            } else {
-                ByteRangeOutcome::Satisfiable {
-                    start,
-                    end: total - 1,
-                }
-            }
-        }
-        (Err(_), Ok(_)) => {
-            // `start` > u64::MAX >= end => start > end => invalid
-            ByteRangeOutcome::Ignore
-        }
-        (Err(_), Err(_)) => {
-            if decimal_str_gt(first_str, last_str) {
-                ByteRangeOutcome::Ignore
-            } else {
-                ByteRangeOutcome::Unsatisfiable
-            }
-        }
-    }
 }
 
 /// RFC 9110 §13.1.2 / §13.1.3 conditional GET/HEAD evaluation with quote-aware entity-tag splitting.
@@ -2808,22 +2640,22 @@ mod tests {
         let stale_date = format_http_date(mtime - 1);
 
         let mut h = HeaderMap::new();
-        assert!(if_range_matches(&h, &strong, mtime));
+        assert!(if_range_matches_fp(&h, &strong, mtime));
 
         h.insert(IF_RANGE, strong.clone());
-        assert!(if_range_matches(&h, &strong, mtime));
+        assert!(if_range_matches_fp(&h, &strong, mtime));
 
         h.insert(IF_RANGE, HeaderValue::from_static("W/\"64-2ec10c31-0\""));
-        assert!(!if_range_matches(&h, &strong, mtime));
+        assert!(!if_range_matches_fp(&h, &strong, mtime));
 
         h.insert(IF_RANGE, HeaderValue::from_str(&date_str).unwrap());
-        assert!(if_range_matches(&h, &strong, mtime));
+        assert!(if_range_matches_fp(&h, &strong, mtime));
 
         h.insert(IF_RANGE, HeaderValue::from_str(&stale_date).unwrap());
-        assert!(!if_range_matches(&h, &strong, mtime));
+        assert!(!if_range_matches_fp(&h, &strong, mtime));
 
         // Duplicate If-Range fails closed
         h.append(IF_RANGE, strong.clone());
-        assert!(!if_range_matches(&h, &strong, mtime));
+        assert!(!if_range_matches_fp(&h, &strong, mtime));
     }
 }

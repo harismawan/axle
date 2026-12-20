@@ -1,4 +1,5 @@
 pub mod aggregate;
+pub(crate) mod byte_range;
 pub mod client;
 pub(crate) mod fast_http1;
 pub mod passthrough;
@@ -37,8 +38,9 @@ use crate::proxy::l7::upstream::UpstreamHeaderCtx;
 use crate::router::{RouteMatch, Router};
 use bytes::Bytes;
 use http::header::{
-    HeaderMap, HeaderName, HeaderValue, ACCESS_CONTROL_REQUEST_METHOD, AGE, ALLOW, ALT_SVC,
-    AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, EXPECT, HOST, LOCATION, ORIGIN,
+    HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, ACCESS_CONTROL_REQUEST_METHOD, AGE, ALLOW,
+    ALT_SVC, AUTHORIZATION, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE,
+    CONTENT_TYPE, ETAG, EXPECT, HOST, IF_RANGE, LAST_MODIFIED, LOCATION, ORIGIN, RANGE,
     RETRY_AFTER, SET_COOKIE, VARY, WWW_AUTHENTICATE,
 };
 use http::{Method, Request, Response, StatusCode};
@@ -349,7 +351,9 @@ fn parse_age_header(headers: &HeaderMap) -> Option<u64> {
 /// freshness remaining (after subtracting incoming `Age`), revalidation requirements, and
 /// `Authorization` opt-in directives. Fails closed on malformed headers/quotes/negative max-age.
 pub(crate) fn parse_response_cache_control(headers: &HeaderMap) -> UpstreamCachePolicy {
-    if headers.contains_key(SET_COOKIE) {
+    // RFC 9111 §3.3: partial content (`Content-Range`) and `Set-Cookie` responses must not be
+    // stored in the full-representation response cache.
+    if headers.contains_key(SET_COOKIE) || headers.contains_key(CONTENT_RANGE) {
         return UpstreamCachePolicy::uncacheable();
     }
     for val in headers.get_all(VARY) {
@@ -490,15 +494,20 @@ fn is_excluded_from_cache_key(
         || (!remove_request_headers.is_empty() && remove_request_headers.contains(name))
 }
 
-/// Endpoint-aware RFC 9111 cache policy evaluation: rejects responses carrying `Vary` header
-/// names (other than `Accept-Encoding`, which is handled by lazy variant memoization) that are
-/// not actually incorporated into `build_cache_key` for this endpoint.
+/// Endpoint-aware RFC 9111 cache policy evaluation: rejects non-2xx or `206 Partial Content`
+/// statuses and responses carrying `Vary` header names (other than `Accept-Encoding`, which is
+/// handled by lazy variant memoization) that are not actually incorporated into `build_cache_key`
+/// for this endpoint.
 pub(crate) fn evaluate_response_cache_policy_for_endpoint(
+    status: StatusCode,
     headers: &HeaderMap,
     endpoint: &CompiledEndpoint,
     req_id_header: &HeaderName,
     req_headers: &HeaderMap,
 ) -> UpstreamCachePolicy {
+    if !status.is_success() || status == StatusCode::PARTIAL_CONTENT {
+        return UpstreamCachePolicy::uncacheable();
+    }
     let policy = parse_response_cache_control(headers);
     if !policy.cacheable {
         return UpstreamCachePolicy::uncacheable();
@@ -2777,10 +2786,12 @@ fn build_forwarding_headers(
 
 /// Build a deterministic cache key including method, path, filtered query, and allowlisted
 /// forwarded request headers (always excluding `request_id_header`).
+#[allow(clippy::too_many_arguments)]
 fn build_cache_key(
     endpoint: &CompiledEndpoint,
     effective_method: &Method,
     parts: &http::request::Parts,
+    req_headers: &HeaderMap,
     filtered_query: Option<&str>,
     req_id_header: &HeaderName,
     is_trusted_proxy: bool,
@@ -2801,7 +2812,7 @@ fn build_cache_key(
     }
 
     if let HeaderFilter::AllowList { sorted, .. } = &endpoint.input_headers {
-        let conn_nominated = parse_connection_headers(&parts.headers);
+        let conn_nominated = parse_connection_headers(req_headers);
         let is_json = endpoint.output_encoding == OutputEncoding::Json;
         for name in sorted {
             if is_excluded_from_cache_key(
@@ -2814,7 +2825,7 @@ fn build_cache_key(
                 continue;
             }
             let lower = name.as_str();
-            for val in parts.headers.get_all(name) {
+            for val in req_headers.get_all(name) {
                 key.push('\n');
                 key.push_str(lower);
                 key.push(':');
@@ -2955,11 +2966,12 @@ fn try_store_cache_entry(
     req_headers: &HeaderMap,
     req_has_authorization: bool,
 ) -> Option<Arc<CachedResponse>> {
-    if !status.is_success() || !upstream_policy.cacheable {
+    if !status.is_success() || status == StatusCode::PARTIAL_CONTENT || !upstream_policy.cacheable {
         return None;
     }
     let final_headers = payload.headers();
     let final_policy = evaluate_response_cache_policy_for_endpoint(
+        status,
         final_headers,
         endpoint,
         req_id_header,
@@ -4340,12 +4352,29 @@ async fn dispatch_request<'a>(
     }
 
     #[cfg(feature = "pangolin")]
-    let effective_req_headers: &HeaderMap = pangolin_ov
+    let base_req_headers: &HeaderMap = pangolin_ov
         .as_deref()
         .and_then(|o| o.headers.as_ref())
         .unwrap_or(&parts.headers);
     #[cfg(not(feature = "pangolin"))]
-    let effective_req_headers: &HeaderMap = &parts.headers;
+    let base_req_headers: &HeaderMap = &parts.headers;
+
+    // RFC 9110 §14.2: `Range` is only defined for `GET`. When a `HEAD` request falls back to a
+    // `GET` route (`head_fallback_to_get`, sending `GET` upstream), strip `Range` and `If-Range`
+    // so neither the cache key nor the synthesized upstream `GET` can elicit `206 Partial Content`.
+    let head_range_stripped_headers: Option<Box<HeaderMap>> = if matched.head_fallback_to_get
+        && (base_req_headers.contains_key(RANGE) || base_req_headers.contains_key(IF_RANGE))
+    {
+        let mut h = base_req_headers.clone();
+        h.remove(RANGE);
+        h.remove(IF_RANGE);
+        Some(Box::new(h))
+    } else {
+        None
+    };
+    let effective_req_headers: &HeaderMap = head_range_stripped_headers
+        .as_deref()
+        .unwrap_or(base_req_headers);
 
     #[cfg(feature = "pangolin")]
     let effective_path: &str = pangolin_ov
@@ -4383,15 +4412,19 @@ async fn dispatch_request<'a>(
         && !has_pangolin_auth
         && client_cert.is_none()
         && !matches!(endpoint.input_headers, HeaderFilter::All)
+        && !(endpoint.cache_forwards_range
+            && (effective_req_headers.contains_key(RANGE)
+                || effective_req_headers.contains_key(IF_RANGE)))
         && client_upgrade.is_none()
         && (parts.method == Method::GET || parts.method == Method::HEAD);
-    let req_has_authorization = is_cacheable && parts.headers.contains_key(AUTHORIZATION);
+    let req_has_authorization = is_cacheable && effective_req_headers.contains_key(AUTHORIZATION);
 
     let cache_key = if is_cacheable {
         Some(build_cache_key(
             endpoint,
             upstream_method,
             parts,
+            effective_req_headers,
             filtered_query.as_deref(),
             req_id_header,
             is_l7_trusted,
@@ -4415,9 +4448,14 @@ async fn dispatch_request<'a>(
             if let CacheLookup::Fresh(cached) = cache.lookup(key) {
                 if cached.allow_shared_with_auth {
                     state.metrics.inc_cache_hit();
-                    let resp =
-                        build_cached_response(endpoint, &parts.headers, is_head, &cached, "HIT")
-                            .await;
+                    let resp = build_cached_response(
+                        endpoint,
+                        effective_req_headers,
+                        is_head,
+                        &cached,
+                        "HIT",
+                    )
+                    .await;
                     return (resp, matched_ep);
                 }
             }
@@ -4425,9 +4463,14 @@ async fn dispatch_request<'a>(
             match cache.lookup(key) {
                 CacheLookup::Fresh(cached) => {
                     state.metrics.inc_cache_hit();
-                    let resp =
-                        build_cached_response(endpoint, &parts.headers, is_head, &cached, "HIT")
-                            .await;
+                    let resp = build_cached_response(
+                        endpoint,
+                        effective_req_headers,
+                        is_head,
+                        &cached,
+                        "HIT",
+                    )
+                    .await;
                     return (resp, matched_ep);
                 }
                 initial_miss_or_stale => {
@@ -4444,6 +4487,7 @@ async fn dispatch_request<'a>(
                         key,
                         initial_miss_or_stale,
                         parts,
+                        effective_req_headers,
                         peer_ip,
                         peer_ip_header,
                         client_ip,
@@ -4870,10 +4914,11 @@ async fn dispatch_request<'a>(
                 match res.body {
                     PassthroughBody::Buffered(body) => {
                         let upstream_cache_policy = evaluate_response_cache_policy_for_endpoint(
+                            res.status,
                             &res.headers,
                             endpoint,
                             req_id_header,
-                            &parts.headers,
+                            effective_req_headers,
                         );
                         Ok::<_, aggregate::BackendCallError>(ExecOutput::Buffered {
                             status: res.status,
@@ -4899,7 +4944,7 @@ async fn dispatch_request<'a>(
                     endpoint,
                     upstream_method,
                     path,
-                    &parts.headers,
+                    effective_req_headers,
                     parts.uri.authority(),
                     &forwarding_headers,
                     &propagated_headers,
@@ -5062,7 +5107,7 @@ async fn dispatch_request<'a>(
                     CachePayload::Borrowed(&headers, &body),
                     upstream_cache_policy,
                     req_id_header,
-                    &parts.headers,
+                    effective_req_headers,
                     req_has_authorization,
                 ),
                 _ => None,
@@ -5072,8 +5117,8 @@ async fn dispatch_request<'a>(
                 complete_coalesce_leader(*leader, stored_entry);
             }
 
-            if is_cacheable {
-                let cache_status = if req_has_authorization && !stored_ok {
+            let cache_status = if is_cacheable {
+                let cs = if req_has_authorization && !stored_ok {
                     "BYPASS"
                 } else {
                     "MISS"
@@ -5081,9 +5126,12 @@ async fn dispatch_request<'a>(
                 headers.remove("x-axle-cache");
                 let _ = headers.try_insert(
                     HeaderName::from_static("x-axle-cache"),
-                    HeaderValue::from_static(cache_status),
+                    HeaderValue::from_static(cs),
                 );
-            }
+                Some(cs)
+            } else {
+                None
+            };
 
             #[cfg(feature = "pangolin")]
             if endpoint
@@ -5097,13 +5145,35 @@ async fn dispatch_request<'a>(
                 let _ = headers.try_insert(CONTENT_TYPE, HeaderValue::from_static(detected));
             }
 
+            // Only slice byte ranges and advertise `Accept-Ranges: bytes` on a cold MISS when the
+            // full `200 OK` representation was actually stored in `ResponseCache`; uncacheable
+            // (`no-store`/`private`/`Set-Cookie`/`BYPASS`/oversized) responses must not advertise
+            // synthetic range support that would amplify parallel client chunks into full fetches.
+            if stored_ok {
+                if let Some(range_resp) = try_build_buffered_byte_range_response(
+                    endpoint,
+                    effective_req_headers,
+                    &mut headers,
+                    status,
+                    &body,
+                    is_head,
+                    cache_status,
+                ) {
+                    return (range_resp, matched_ep);
+                }
+            }
+
             let out_bytes = maybe_compress_async(
                 endpoint.compression.as_ref(),
-                &parts.headers,
+                status,
+                effective_req_headers,
                 &mut headers,
                 body,
             )
             .await;
+            if stored_ok {
+                maybe_advertise_accept_ranges(endpoint, status, &mut headers);
+            }
             (
                 finalize_buffered_response(status, headers, out_bytes, is_head),
                 matched_ep,
@@ -5127,6 +5197,7 @@ async fn resolve_cache_miss_or_stale(
     key: &str,
     initial: CacheLookup,
     parts: &http::request::Parts,
+    req_headers: &HeaderMap,
     peer_ip: IpAddr,
     peer_ip_header: &HeaderValue,
     client_ip: IpAddr,
@@ -5147,7 +5218,7 @@ async fn resolve_cache_miss_or_stale(
             CacheLookup::Fresh(cached) => {
                 state.metrics.inc_cache_hit();
                 let resp =
-                    build_cached_response(endpoint, &parts.headers, is_head, &cached, "HIT").await;
+                    build_cached_response(endpoint, req_headers, is_head, &cached, "HIT").await;
                 return CacheMissResolution::Serve(resp);
             }
             CacheLookup::Stale(stale) => {
@@ -5171,7 +5242,7 @@ async fn resolve_cache_miss_or_stale(
                             leader,
                             upstream_method.clone(),
                             parts.uri.path().to_string(),
-                            parts.headers.clone(),
+                            req_headers.clone(),
                             parts.uri.authority().cloned(),
                             forwarding_headers,
                             propagated_headers.clone(),
@@ -5185,7 +5256,7 @@ async fn resolve_cache_miss_or_stale(
                     }
                 }
                 let resp =
-                    build_cached_response(endpoint, &parts.headers, is_head, &stale, "STALE").await;
+                    build_cached_response(endpoint, req_headers, is_head, &stale, "STALE").await;
                 return CacheMissResolution::Serve(resp);
             }
             CacheLookup::Miss => {}
@@ -5202,14 +5273,9 @@ async fn resolve_cache_miss_or_stale(
                     CacheLookup::Fresh(cached) => {
                         leader.complete_cached(Arc::clone(&cached));
                         state.metrics.inc_cache_hit();
-                        let resp = build_cached_response(
-                            endpoint,
-                            &parts.headers,
-                            is_head,
-                            &cached,
-                            "HIT",
-                        )
-                        .await;
+                        let resp =
+                            build_cached_response(endpoint, req_headers, is_head, &cached, "HIT")
+                                .await;
                         return CacheMissResolution::Serve(resp);
                     }
                     CacheLookup::Stale(stale) => {
@@ -5251,7 +5317,7 @@ async fn resolve_cache_miss_or_stale(
                                 leader.complete_cached(Arc::clone(&cached));
                                 build_cached_response(
                                     endpoint,
-                                    &parts.headers,
+                                    req_headers,
                                     is_head,
                                     &cached,
                                     "HIT",
@@ -5261,7 +5327,7 @@ async fn resolve_cache_miss_or_stale(
                                 leader.complete_uncacheable();
                                 build_l2_response(
                                     endpoint,
-                                    &parts.headers,
+                                    req_headers,
                                     is_head,
                                     l2.status,
                                     l2.headers,
@@ -5312,7 +5378,7 @@ async fn resolve_cache_miss_or_stale(
                         state.metrics.inc_cache_coalesced();
                         let resp = build_cached_response(
                             endpoint,
-                            &parts.headers,
+                            req_headers,
                             is_head,
                             &cached,
                             "COALESCED",
@@ -5422,6 +5488,7 @@ fn spawn_swr_background_refresh(
                     match res.body {
                         PassthroughBody::Buffered(body) => {
                             let upstream_cache_policy = evaluate_response_cache_policy_for_endpoint(
+                                res.status,
                                 &res.headers,
                                 &endpoint,
                                 &req_id_header,
@@ -5510,6 +5577,143 @@ fn spawn_swr_background_refresh(
 }
 
 #[inline]
+fn try_build_buffered_byte_range_response(
+    endpoint: &CompiledEndpoint,
+    req_headers: &HeaderMap,
+    resp_headers: &mut HeaderMap,
+    status: StatusCode,
+    body: &Bytes,
+    is_head: bool,
+    cache_status: Option<&'static str>,
+) -> Option<Response<ProxyBody>> {
+    if !endpoint.cache_serves_byte_ranges {
+        return None;
+    }
+    let make_416 = |total: u64| {
+        let mut resp = byte_range::build_range_not_satisfiable_response(total);
+        // Apply global/endpoint security response headers (e.g. HSTS, X-Content-Type-Options),
+        // then re-enforce RFC 9110 §15.5.17 invariants so `416` can never carry representation
+        // validators (`ETag`/`Last-Modified`/`Vary`) or cacheable `Cache-Control`.
+        endpoint.apply_response_headers(resp.headers_mut());
+        let h = resp.headers_mut();
+        h.remove(ETAG);
+        h.remove(LAST_MODIFIED);
+        h.remove(VARY);
+        h.remove(CONTENT_TYPE);
+        let _ = h.try_insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        h.remove(CACHE_CONTROL);
+        let _ = h.try_insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        h.remove(CONTENT_RANGE);
+        let _ = h.try_insert(
+            CONTENT_RANGE,
+            byte_range::format_unsatisfiable_content_range(total),
+        );
+        h.remove(ACCEPT_RANGES);
+        if !endpoint.removes_accept_ranges {
+            let _ = h.try_insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        }
+        if let Some(cs) = cache_status {
+            h.remove("x-axle-cache");
+            let _ = h.try_insert(
+                HeaderName::from_static("x-axle-cache"),
+                HeaderValue::from_static(cs),
+            );
+        }
+        resp
+    };
+    let total = body.len() as u64;
+    match byte_range::evaluate_response_byte_range(
+        req_headers,
+        resp_headers,
+        status,
+        total,
+        is_head,
+    ) {
+        byte_range::ByteRangeOutcome::Ignore => None,
+        byte_range::ByteRangeOutcome::Unsatisfiable => Some(make_416(total)),
+        byte_range::ByteRangeOutcome::Satisfiable { start, end } => {
+            let (Ok(s), Ok(e)) = (usize::try_from(start), usize::try_from(end)) else {
+                return Some(make_416(total));
+            };
+            let Some(end_excl) = e.checked_add(1) else {
+                return Some(make_416(total));
+            };
+            if s >= end_excl || end_excl > body.len() {
+                return Some(make_416(total));
+            }
+            let slice = body.slice(s..end_excl);
+            let cr = byte_range::format_content_range(start, end, total);
+
+            // Evaluate compression eligibility BEFORE inserting `Content-Range` so downstream
+            // caches still see `Vary: Accept-Encoding` when the full `200 OK` varies on it.
+            let add_vary = endpoint
+                .compression
+                .as_ref()
+                .is_some_and(|c| c.should_compress(body.len(), resp_headers));
+
+            // Insert `Content-Range` before committing `206`: if `HeaderMap` is at capacity,
+            // fall back cleanly to serving the full `200 OK` response.
+            let prev_cl = resp_headers.remove(CONTENT_LENGTH);
+            resp_headers.remove(CONTENT_RANGE);
+            if resp_headers.try_insert(CONTENT_RANGE, cr).is_err() {
+                if let Some(cl) = prev_cl {
+                    let _ = resp_headers.try_insert(CONTENT_LENGTH, cl);
+                }
+                return None;
+            }
+            let _ = resp_headers.try_insert(CONTENT_LENGTH, HeaderValue::from(slice.len()));
+            resp_headers.remove(ACCEPT_RANGES);
+            let _ = resp_headers.try_insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            if add_vary {
+                crate::middleware::compression::ensure_vary_accept_encoding(resp_headers);
+            }
+            let headers = std::mem::take(resp_headers);
+            Some(finalize_buffered_response(
+                StatusCode::PARTIAL_CONTENT,
+                headers,
+                slice,
+                false,
+            ))
+        }
+    }
+}
+
+#[inline]
+fn maybe_advertise_accept_ranges(
+    endpoint: &CompiledEndpoint,
+    status: StatusCode,
+    resp_headers: &mut HeaderMap,
+) {
+    if !endpoint.cache_serves_byte_ranges
+        || status != StatusCode::OK
+        || resp_headers.contains_key(CONTENT_ENCODING)
+    {
+        return;
+    }
+    let mut ar_count = 0usize;
+    let mut single_bytes = false;
+    for v in resp_headers.get_all(ACCEPT_RANGES) {
+        ar_count += 1;
+        let b = v.as_bytes();
+        if b.split(|&c| c == b',')
+            .any(|tok| tok.trim_ascii().eq_ignore_ascii_case(b"none"))
+        {
+            return;
+        }
+        if ar_count == 1 && b == b"bytes" {
+            single_bytes = true;
+        }
+    }
+    if ar_count == 1 && single_bytes {
+        return;
+    }
+    if ar_count > 0 {
+        resp_headers.remove(ACCEPT_RANGES);
+    }
+    let _ = resp_headers.try_insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+}
+
+#[inline]
 async fn build_cached_response(
     endpoint: &CompiledEndpoint,
     req_headers: &HeaderMap,
@@ -5526,13 +5730,31 @@ async fn build_cached_response(
     resp_headers.remove(AGE);
     let _ = resp_headers.try_insert(AGE, HeaderValue::from(cached.current_age_secs()));
 
-    let out_bytes = if let Some(comp) = endpoint.compression.as_ref() {
-        if let Some(enc) =
-            comp.prepare_compression(cached.body.len(), req_headers, &mut resp_headers)
-        {
-            if let Some(compressed) = cached.get_or_compress_async(comp, enc).await {
-                if CompiledCompression::apply_compressed_headers(&mut resp_headers, enc) {
-                    compressed
+    if let Some(range_resp) = try_build_buffered_byte_range_response(
+        endpoint,
+        req_headers,
+        &mut resp_headers,
+        cached.status,
+        &cached.body,
+        is_head,
+        Some(cache_status),
+    ) {
+        return range_resp;
+    }
+
+    let out_bytes = if cached.status != StatusCode::PARTIAL_CONTENT
+        && cached.status != StatusCode::RANGE_NOT_SATISFIABLE
+    {
+        if let Some(comp) = endpoint.compression.as_ref() {
+            if let Some(enc) =
+                comp.prepare_compression(cached.body.len(), req_headers, &mut resp_headers)
+            {
+                if let Some(compressed) = cached.get_or_compress_async(comp, enc).await {
+                    if CompiledCompression::apply_compressed_headers(&mut resp_headers, enc) {
+                        compressed
+                    } else {
+                        cached.body.clone()
+                    }
                 } else {
                     cached.body.clone()
                 }
@@ -5546,6 +5768,7 @@ async fn build_cached_response(
         cached.body.clone()
     };
 
+    maybe_advertise_accept_ranges(endpoint, cached.status, &mut resp_headers);
     finalize_buffered_response(cached.status, resp_headers, out_bytes, is_head)
 }
 
@@ -5567,23 +5790,40 @@ async fn build_l2_response(
     );
     resp_headers.remove(AGE);
     let _ = resp_headers.try_insert(AGE, HeaderValue::from(age_secs));
+    if let Some(range_resp) = try_build_buffered_byte_range_response(
+        endpoint,
+        req_headers,
+        &mut resp_headers,
+        status,
+        &body,
+        is_head,
+        Some(cache_status),
+    ) {
+        return range_resp;
+    }
     let out_bytes = maybe_compress_async(
         endpoint.compression.as_ref(),
+        status,
         req_headers,
         &mut resp_headers,
         body,
     )
     .await;
+    maybe_advertise_accept_ranges(endpoint, status, &mut resp_headers);
     finalize_buffered_response(status, resp_headers, out_bytes, is_head)
 }
 
 #[inline]
 async fn maybe_compress_async(
     compression: Option<&CompiledCompression>,
+    status: StatusCode,
     req_headers: &HeaderMap,
     resp_headers: &mut HeaderMap,
     body: Bytes,
 ) -> Bytes {
+    if status == StatusCode::PARTIAL_CONTENT || status == StatusCode::RANGE_NOT_SATISFIABLE {
+        return body;
+    }
     match compression {
         Some(comp) => {
             comp.compress_body_async(req_headers, resp_headers, body)
