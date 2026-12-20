@@ -1,0 +1,622 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/harismawan/axle/main/schema/axle.schema.json",
+  "title": "Axle gateway configuration (axle.yaml)",
+  "description": "Hand-maintained schema for the standalone `axle.yaml` file, describing the document after `${VAR}` interpolation. It covers structure, types, defaults, enums, and single-field ranges; cross-field rules (mutual exclusions, listener overlaps, duplicate routes) are only enforced by `axle check`. Property order is the canonical field order.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "version": { "type": "integer", "enum": [1], "default": 1, "description": "Config schema version. Only `1` is supported." },
+    "name": { "type": "string", "default": "axle", "description": "Gateway instance name, returned by `/__health` and written to startup logs." },
+    "server": { "$ref": "#/$defs/ServerConfig", "description": "Listeners, timeouts, upstream connection pool, trusted proxies, cache budgets, TLS, and compression." },
+    "logging": { "$ref": "#/$defs/LoggingConfig", "description": "Application log level and format. Changing it requires a restart." },
+    "metrics": { "$ref": "#/$defs/MetricsConfig", "description": "Prometheus latency histogram buckets." },
+    "tracing": { "$ref": "#/$defs/TracingConfig", "description": "OpenTelemetry OTLP distributed tracing. Disabled by default." },
+    "cluster": { "anyOf": [{ "$ref": "#/$defs/ClusterConfig" }, { "type": "null" }], "default": null, "description": "Optional Redis-backed cluster mode sharing rate limits, L2 caches, circuit breakers, and host health across replicas." },
+    "cors": { "anyOf": [{ "$ref": "#/$defs/CorsConfig" }, { "type": "null" }], "default": null, "description": "Global default CORS policy. Endpoints can override or disable it." },
+    "rate_limit": { "anyOf": [{ "$ref": "#/$defs/RateLimitConfig" }, { "type": "null" }], "default": null, "description": "Global default rate limiter. Endpoints can override or disable it; it also protects unmatched 404/405 routes." },
+    "auth": { "anyOf": [{ "$ref": "#/$defs/AuthConfig" }, { "type": "null" }], "default": null, "description": "Global default authentication. Endpoints can override or disable it." },
+    "input_headers": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Global allowlist of incoming request headers forwarded to backends. `[\"*\"]` forwards all non-hop-by-hop headers." },
+    "input_query_strings": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Global allowlist of incoming query parameters forwarded to backends. `[\"*\"]` forwards all." },
+    "request_headers": { "type": "object", "additionalProperties": { "type": "string" }, "default": {}, "description": "Static headers set on outbound upstream requests. Merged with endpoint `request_headers` and backend `extra_headers`." },
+    "remove_request_headers": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Incoming client headers stripped before forwarding upstream. Merged with the endpoint and backend lists." },
+    "response_headers": { "type": "object", "additionalProperties": { "type": "string" }, "default": {}, "description": "Static headers appended to every endpoint response. Merged with endpoint `response_headers`." },
+    "set_response_headers": { "type": "object", "additionalProperties": { "type": "string" }, "default": {}, "description": "Static headers set or overwritten on every endpoint response, replacing upstream values." },
+    "remove_response_headers": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Upstream response headers stripped before returning to clients." },
+    "default_backend": { "anyOf": [{ "$ref": "#/$defs/BackendConfig" }, { "type": "null" }], "default": null, "description": "Optional catch-all backend used only when no endpoint matches. Always streams as `no-op`." },
+    "endpoints": { "type": "array", "items": { "$ref": "#/$defs/EndpointConfig" }, "default": [], "description": "Endpoint (route) definitions. Required unless `default_backend` or `l4` is set." },
+    "l4": { "$ref": "#/$defs/L4Config", "description": "Optional standalone Layer 4 TCP/UDP proxy listeners." }
+  },
+  "$defs": {
+    "ServerConfig": {
+      "title": "Server",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "listen": { "type": "string", "default": "0.0.0.0:8080", "examples": ["0.0.0.0:8080", "0.0.0.0:443"], "description": "Public TCP listener address (`ip:port`). Restart required." },
+        "http_listen": { "type": ["string", "null"], "default": null, "examples": ["0.0.0.0:80"], "description": "Optional plain-HTTP listener bound alongside a TLS `listen`. Requires `tls`. Restart required." },
+        "admin_listen": { "type": ["string", "null"], "default": null, "examples": ["127.0.0.1:9090"], "description": "Optional dedicated listener for `/__health`, `/__ready`, and `/__metrics`. When set, they are not served on `listen`. Restart required." },
+        "timeout": { "type": "string", "format": "axle-duration", "default": "3s", "description": "Default request and backend timeout. Must be greater than 0." },
+        "connect_timeout": { "type": ["string", "null"], "format": "axle-duration", "default": null, "description": "Optional separate TCP connect timeout for upstream connections. Defaults to `timeout`." },
+        "upstream_tcp_keepalive": { "type": ["string", "null"], "format": "axle-duration", "default": "60s", "description": "TCP keepalive probe interval on upstream sockets. `0s` disables it." },
+        "upstream_http2_keep_alive_interval": { "type": ["string", "null"], "format": "axle-duration", "default": "30s", "description": "HTTP/2 PING keep-alive interval on upstream connections. `0s` disables it." },
+        "upstream_http2_keep_alive_timeout": { "type": "string", "format": "axle-duration", "default": "10s", "description": "Timeout waiting for an upstream HTTP/2 PING acknowledgement. Must be greater than 0." },
+        "max_body_bytes": { "type": "integer", "minimum": 1, "default": 4194304, "description": "Maximum request body size and buffered upstream response size in bytes (default 4 MiB)." },
+        "pool_max_idle_per_host": { "type": "integer", "minimum": 0, "default": 128, "description": "Maximum idle keep-alive connections per upstream host." },
+        "pool_idle_timeout": { "type": "string", "format": "axle-duration", "default": "90s", "description": "Idle duration before closing pooled upstream connections." },
+        "tcp_nodelay": { "type": "boolean", "default": true, "description": "Enable `TCP_NODELAY` on server and upstream sockets. Restart required." },
+        "metrics_enabled": { "type": "boolean", "default": true, "description": "Serve `GET /__metrics` in Prometheus text format." },
+        "health_enabled": { "type": "boolean", "default": true, "description": "Serve `/__health` (liveness) and `/__ready` (readiness)." },
+        "shutdown_timeout": { "type": "string", "format": "axle-duration", "default": "10s", "description": "Maximum time to drain active connections during graceful shutdown. Restart required." },
+        "trusted_proxies": { "type": "array", "items": { "type": "string" }, "default": [], "examples": [["127.0.0.1/32", "10.0.0.0/8"]], "description": "Proxy IPs or CIDRs trusted to supply `X-Forwarded-For` / `X-Real-IP`." },
+        "proxy_protocol": { "type": "boolean", "default": false, "description": "Require HAProxy PROXY protocol v1/v2 on public listeners. Needs a non-empty trusted proxy list. Restart required." },
+        "proxy_protocol_trusted_proxies": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Separate IP/CIDR allowlist for PROXY protocol peers. Falls back to `trusted_proxies` when empty." },
+        "tls": { "anyOf": [{ "$ref": "#/$defs/TlsConfig" }, { "type": "null" }], "default": null, "description": "TLS termination (HTTPS with HTTP/2 ALPN and optional HTTP/3). Enabling or disabling it requires a restart." },
+        "https_redirect": { "anyOf": [{ "$ref": "#/$defs/HttpsRedirectConfig" }, { "type": "null" }], "default": null, "description": "Automatic HTTP to HTTPS redirect on plain-HTTP requests. Requires `http_listen` and `tls`." },
+        "compression": { "anyOf": [{ "$ref": "#/$defs/CompressionConfig" }, { "type": "null" }], "default": null, "description": "Response compression (gzip / brotli) for buffered responses. Endpoints can override it." },
+        "access_log": { "type": "boolean", "default": false, "description": "Emit a structured access log line per request. Endpoints can override it." },
+        "request_id_header": { "type": "string", "default": "X-Request-Id", "description": "Header used to propagate or generate request correlation IDs." },
+        "header_read_timeout": { "type": "string", "format": "axle-duration", "default": "10s", "description": "Timeout for reading HTTP/1.1 request headers (Slowloris protection). Restart required." },
+        "tls_handshake_timeout": { "type": "string", "format": "axle-duration", "default": "10s", "description": "Timeout for completing incoming TLS handshakes. Restart required." },
+        "http2_keep_alive_interval": { "type": "string", "format": "axle-duration", "default": "30s", "description": "Interval for HTTP/2 PING keep-alive frames sent to clients. Restart required." },
+        "http2_keep_alive_timeout": { "type": "string", "format": "axle-duration", "default": "10s", "description": "Timeout waiting for a client HTTP/2 PING acknowledgement. Restart required." },
+        "idle_timeout": { "type": "string", "format": "axle-duration", "default": "60s", "description": "Idle timeout for keep-alive client connections with no active streams. Restart required." },
+        "write_timeout": { "type": "string", "format": "axle-duration", "default": "60s", "description": "Maximum time a response frame may wait for a stalled client before the connection or stream is reset. Restart required." },
+        "max_connections": { "type": "integer", "minimum": 1, "default": 10000, "description": "Maximum concurrent client TCP connections. Restart required." },
+        "cache_max_bytes": { "type": "integer", "minimum": 1, "default": 67108864, "description": "Default per-endpoint response cache budget in bytes (default 64 MiB). Must not exceed `cache_total_max_bytes`." },
+        "cache_total_max_bytes": { "type": "integer", "minimum": 1, "default": 268435456, "description": "Gateway-wide response cache budget in bytes shared by all endpoints (default 256 MiB)." },
+        "cache_stale_while_revalidate": { "type": ["string", "null"], "format": "axle-duration", "default": null, "description": "Default stale-while-revalidate window inherited by cached endpoints. Off when unset." },
+        "http3": { "type": "boolean", "default": false, "description": "Enable HTTP/3 (QUIC) on the UDP port of `listen`. Requires `tls`. Restart required." },
+        "http3_advertised_port": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535, "default": null, "description": "Port advertised in `Alt-Svc: h3`. Defaults to the listener port. Restart required." },
+        "http3_alt_svc_max_age": { "type": "integer", "minimum": 0, "default": 86400, "description": "`Alt-Svc` `ma=` lifetime in seconds. Restart required." },
+        "http3_max_concurrent_bidi_streams": { "type": "integer", "minimum": 0, "maximum": 4294967295, "default": 100, "description": "Maximum concurrent bidirectional streams per HTTP/3 connection. Restart required." },
+        "http3_max_concurrent_uni_streams": { "type": "integer", "minimum": 0, "maximum": 4294967295, "default": 16, "description": "Maximum concurrent unidirectional streams per HTTP/3 connection. Restart required." },
+        "http3_max_field_section_size": { "type": "integer", "minimum": 1024, "maximum": 196608, "default": 65536, "description": "Maximum decoded HTTP/3 header section size in bytes. Restart required." },
+        "http3_receive_window": { "type": "integer", "minimum": 0, "maximum": 4294967295, "default": 8388608, "description": "Connection-level QUIC receive window in bytes (default 8 MiB). Restart required." },
+        "http3_stream_receive_window": { "type": "integer", "minimum": 0, "maximum": 4294967295, "default": 1048576, "description": "Per-stream QUIC receive window in bytes (default 1 MiB). Restart required." },
+        "http3_keep_alive_interval": { "type": ["string", "null"], "format": "axle-duration", "default": null, "description": "Optional QUIC keep-alive PING interval. Off when unset. Restart required." }
+      }
+    },
+    "TlsConfig": {
+      "title": "TLS termination",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cert_path": { "type": "string", "default": "", "examples": ["/etc/axle/tls.crt"], "description": "Path to the default PEM certificate chain. Required unless `certificates` is non-empty; must be paired with `key_path`." },
+        "key_path": { "type": "string", "default": "", "examples": ["/etc/axle/tls.key"], "description": "Path to the default PEM private key. Must be paired with `cert_path`." },
+        "certificates": { "type": "array", "items": { "$ref": "#/$defs/TlsCertConfig" }, "default": [], "description": "Additional certificates selected by SNI hostname." },
+        "client_auth": { "anyOf": [{ "$ref": "#/$defs/ClientAuthConfig" }, { "type": "null" }], "default": null, "description": "Client certificate verification (mTLS) on the public TLS listener." },
+        "http3": { "type": "boolean", "default": false, "description": "Alias for `server.http3`." },
+        "http3_advertised_port": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535, "default": null, "description": "Alias for `server.http3_advertised_port`." },
+        "min_version": { "type": ["string", "null"], "default": null, "examples": ["VersionTLS12", "VersionTLS13"], "description": "Minimum TLS protocol version. Defaults to TLS 1.2." },
+        "curve_preferences": { "type": "array", "items": { "type": "string" }, "default": [], "examples": [["X25519MLKEM768", "X25519"]], "description": "Ordered key-exchange group preferences, including post-quantum hybrids." }
+      }
+    },
+    "TlsCertConfig": {
+      "title": "SNI certificate",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cert_path", "key_path"],
+      "properties": {
+        "hosts": { "type": "array", "items": { "type": "string" }, "default": [], "examples": [["api.example.com", "*.tenant.example.com"]], "description": "SNI hostnames this certificate serves: exact names or `*.domain` wildcards." },
+        "cert_path": { "type": "string", "examples": ["/etc/axle/api-fullchain.pem"], "description": "Path to the PEM certificate chain." },
+        "key_path": { "type": "string", "examples": ["/etc/axle/api-privkey.pem"], "description": "Path to the PEM private key." },
+        "default": { "type": "boolean", "default": false, "description": "Use this certificate when SNI matches no configured host. At most one default is allowed." }
+      }
+    },
+    "ClientAuthConfig": {
+      "title": "Listener client certificates (mTLS)",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": { "type": "string", "enum": ["none", "optional", "required"], "default": "none", "description": "`none` disables client auth, `optional` verifies presented certificates, `required` rejects handshakes without a valid one." },
+        "ca_file": { "type": "string", "default": "", "examples": ["/etc/axle/client-ca.pem"], "description": "Path to a PEM file with trusted client CA certificates. Required unless `mode` is `none`." },
+        "crl_file": { "type": ["string", "null"], "default": null, "description": "Optional path to a PEM file with Certificate Revocation Lists." }
+      }
+    },
+    "HttpsRedirectConfig": {
+      "title": "HTTP to HTTPS redirect",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": true, "description": "Redirect plain-HTTP requests to HTTPS." },
+        "status_code": { "type": "integer", "enum": [301, 302, 307, 308], "default": 308, "description": "Redirect status code." },
+        "port": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535, "default": null, "description": "HTTPS port included in `Location`. Omitted when 443 or unset." },
+        "exclude_paths": { "type": "array", "items": { "type": "string" }, "default": ["/.well-known/acme-challenge/"], "description": "Path prefixes exempt from the redirect." }
+      }
+    },
+    "CompressionConfig": {
+      "title": "Response compression",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": true, "description": "Enable compression. Set `false` on an endpoint to disable the global setting." },
+        "min_bytes": { "type": "integer", "minimum": 0, "default": 1024, "description": "Minimum body size in bytes eligible for compression." },
+        "gzip": { "type": "boolean", "default": true, "description": "Enable `gzip` encoding." },
+        "brotli": { "type": "boolean", "default": true, "description": "Enable `br` encoding, preferred over gzip when the client accepts both." },
+        "excluded_content_types": { "type": "array", "items": { "type": "string" }, "default": [], "examples": [["text/*"]], "description": "Media types (exact or trailing-`*` wildcards) never compressed." },
+        "included_content_types": { "type": "array", "items": { "type": "string" }, "default": [], "description": "When non-empty, only these media types are compressed." },
+        "default_encoding": { "type": ["string", "null"], "default": null, "examples": ["gzip", "br", "brotli", "identity", "none"], "description": "Encoding used when the request has no `Accept-Encoding`." }
+      }
+    },
+    "LoggingConfig": {
+      "title": "Logging",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "level": { "type": "string", "default": "info", "examples": ["trace", "debug", "info", "warn", "error"], "description": "Log filter level, or a `tracing` filter directive such as `axle=debug,info`. Overridable with `RUST_LOG`." },
+        "format": { "type": "string", "enum": ["pretty", "json"], "default": "pretty", "description": "`pretty` for terminals or `json` for log aggregators." }
+      }
+    },
+    "MetricsConfig": {
+      "title": "Metrics",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "latency_buckets": { "type": "array", "items": { "type": "number", "minimum": 0.000001 }, "maxItems": 64, "default": [], "examples": [[0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5]], "description": "Latency histogram upper bounds in seconds, strictly increasing. Empty uses the built-in 1ms..1s buckets. Restart required." }
+      }
+    },
+    "TracingConfig": {
+      "title": "Tracing (OpenTelemetry)",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false, "description": "Enable span creation, W3C trace propagation, and OTLP export." },
+        "otlp_endpoint": { "type": ["string", "null"], "default": null, "examples": ["http://127.0.0.1:4317"], "description": "OTLP collector URL. Falls back to the `OTEL_EXPORTER_OTLP_*` environment variables." },
+        "protocol": { "type": ["string", "null"], "enum": ["grpc", "http", null], "default": null, "description": "OTLP transport. Falls back to the `OTEL_EXPORTER_OTLP_*PROTOCOL` environment variables, then `grpc`." },
+        "service_name": { "type": ["string", "null"], "default": null, "description": "`service.name` resource attribute. Falls back to `OTEL_SERVICE_NAME`, then the gateway `name`." },
+        "sample_ratio": { "type": "number", "minimum": 0, "maximum": 1, "default": 1.0, "description": "Head-based sampling ratio between 0.0 and 1.0." },
+        "headers": { "type": "object", "additionalProperties": { "type": "string", "writeOnly": true }, "default": {}, "description": "Extra HTTP headers or gRPC metadata sent with OTLP exports." },
+        "trust_incoming_trace": { "type": "boolean", "default": false, "description": "Use incoming `traceparent` / `tracestate` headers as the parent context. Leave off for untrusted clients." }
+      }
+    },
+    "ClusterConfig": {
+      "title": "Cluster mode (Redis)",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false, "description": "Enable cluster mode. When `false` no Redis connection is made." },
+        "redis": { "$ref": "#/$defs/ClusterRedisConfig", "description": "Redis connection and pooling settings." },
+        "rate_limit": { "$ref": "#/$defs/ClusterRateLimitConfig", "description": "Distributed rate limiting." },
+        "cache": { "$ref": "#/$defs/ClusterCacheConfig", "description": "Shared L2 response cache." },
+        "introspection": { "$ref": "#/$defs/ClusterToggle", "description": "Shared L2 OAuth2 token introspection cache." },
+        "circuit_breaker": { "$ref": "#/$defs/ClusterToggle", "description": "Circuit breaker state propagation across replicas." },
+        "health": { "$ref": "#/$defs/ClusterHealthConfig", "description": "Host health and outlier ejection propagation across replicas." }
+      }
+    },
+    "ClusterRedisConfig": {
+      "title": "Redis connection",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "url": { "type": "string", "default": "", "examples": ["redis://127.0.0.1:6379", "rediss://redis.internal:6380"], "description": "Redis URI starting with `redis://` or `rediss://`. Required when cluster mode is enabled." },
+        "username": { "type": ["string", "null"], "default": null, "description": "Optional Redis ACL username. An empty string counts as unset." },
+        "password": { "type": ["string", "null"], "default": null, "writeOnly": true, "description": "Optional Redis password. An empty string counts as unset." },
+        "key_prefix": { "type": "string", "default": "axle:", "description": "Prefix for all Redis keys and the pub/sub channel, so several gateways can share one Redis." },
+        "timeout": { "type": "string", "format": "axle-duration", "default": "50ms", "description": "Per-command Redis timeout. Must be greater than 0." },
+        "pool_size": { "type": "integer", "minimum": 1, "default": 8, "description": "Number of multiplexed Redis connections." }
+      }
+    },
+    "ClusterRateLimitConfig": {
+      "title": "Cluster rate limiting",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": true, "description": "Share rate limits across replicas." },
+        "mode": { "type": "string", "enum": ["exact", "batched"], "default": "exact", "description": "`exact` checks Redis on every request; `batched` admits locally and settles asynchronously." },
+        "max_batch": { "type": "integer", "minimum": 1, "maximum": 4294967295, "default": 16, "description": "Unreported local admissions per key that trigger an immediate settle in `batched` mode." },
+        "settle_interval": { "type": "string", "format": "axle-duration", "default": "50ms", "description": "Background flush interval in `batched` mode. Must be greater than 0." }
+      }
+    },
+    "ClusterCacheConfig": {
+      "title": "Cluster response cache",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": true, "description": "Share the L2 response cache across replicas." },
+        "max_entry_bytes": { "type": "integer", "minimum": 1, "default": 1048576, "description": "Largest response body in bytes stored in the L2 cache (default 1 MiB)." }
+      }
+    },
+    "ClusterToggle": {
+      "title": "Cluster component",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": true, "description": "Share this component across replicas." }
+      }
+    },
+    "ClusterHealthConfig": {
+      "title": "Cluster host health",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": true, "description": "Share host health signals across replicas." },
+        "max_remote_ejection_percent": { "type": "integer", "minimum": 0, "maximum": 100, "default": 50, "description": "Maximum percentage of a backend's hosts that remote signals may keep ejected." }
+      }
+    },
+    "CorsConfig": {
+      "title": "CORS",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "disabled": { "type": "boolean", "default": false, "description": "Set `true` on an endpoint to disable the global CORS policy." },
+        "allow_origins": { "type": "array", "items": { "type": "string" }, "default": ["*"], "examples": [["https://app.example.com"]], "description": "Allowed origins. `*` allows any origin and cannot be combined with `allow_credentials`." },
+        "allow_origin_regexes": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Regex patterns matched against the `Origin` header." },
+        "allow_methods": { "type": "array", "items": { "type": "string" }, "default": ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"], "description": "Methods returned in `Access-Control-Allow-Methods`." },
+        "allow_headers": { "type": "array", "items": { "type": "string" }, "default": ["Authorization", "Content-Type", "X-API-Key"], "description": "Headers returned in `Access-Control-Allow-Headers`." },
+        "expose_headers": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Headers returned in `Access-Control-Expose-Headers`." },
+        "allow_credentials": { "type": "boolean", "default": false, "description": "Send `Access-Control-Allow-Credentials: true`." },
+        "max_age": { "type": "string", "format": "axle-duration", "default": "12h", "description": "Preflight cache duration (`Access-Control-Max-Age`)." },
+        "add_vary_header": { "type": "boolean", "default": false, "description": "Always append `Vary: Origin`, even with wildcard origins." }
+      }
+    },
+    "RateLimitConfig": {
+      "title": "Rate limit",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "disabled": { "type": "boolean", "default": false, "description": "Set `true` on an endpoint to disable the global rate limit." },
+        "per_second": { "type": "number", "minimum": 0, "default": 0, "description": "Sustained requests per second. Must be greater than 0 unless `disabled`." },
+        "burst": { "type": ["integer", "null"], "minimum": 1, "maximum": 4294967295, "default": null, "description": "Burst capacity. Defaults to `max(1, ceil(per_second))`." },
+        "strategy": { "type": "string", "enum": ["global", "ip", "header", "api_key", "jwt_claim"], "default": "global", "description": "How requests are partitioned into buckets." },
+        "header": { "type": ["string", "null"], "default": null, "examples": ["X-Tenant-Id"], "description": "Header to partition by. Required when `strategy` is `header`." },
+        "claim": { "type": ["string", "null"], "default": null, "examples": ["sub", "tenant.id"], "description": "Dot-separated token claim to partition by. Required when `strategy` is `jwt_claim`." },
+        "overflow_multiplier": { "type": "integer", "minimum": 1, "maximum": 4294967295, "default": 10, "description": "Scales the shared overflow bucket used when the bucket table is full." },
+        "cluster_mode": { "type": ["string", "null"], "enum": ["exact", "batched", null], "default": null, "description": "Overrides `cluster.rate_limit.mode` for this limiter." }
+      }
+    },
+    "AuthConfig": {
+      "title": "Authentication",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "disabled": { "type": "boolean", "default": false, "description": "Set `true` on an endpoint to disable global authentication." },
+        "api_key": { "anyOf": [{ "$ref": "#/$defs/ApiKeyAuthConfig" }, { "type": "null" }], "default": null, "description": "Static API key header validation." },
+        "jwt": { "anyOf": [{ "$ref": "#/$defs/JwtAuthConfig" }, { "type": "null" }], "default": null, "description": "Stateless JWT validation. Mutually exclusive with `introspection`." },
+        "introspection": { "anyOf": [{ "$ref": "#/$defs/IntrospectionAuthConfig" }, { "type": "null" }], "default": null, "description": "OAuth2 RFC 7662 token introspection. Mutually exclusive with `jwt`." },
+        "mtls": { "anyOf": [{ "$ref": "#/$defs/MtlsAuthConfig" }, { "type": "null" }], "default": null, "description": "Client certificate policy. Requires `server.tls.client_auth` in `optional` or `required` mode." }
+      }
+    },
+    "ApiKeyAuthConfig": {
+      "title": "API key",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["keys"],
+      "properties": {
+        "header": { "type": "string", "default": "X-API-Key", "description": "Incoming header carrying the API key." },
+        "keys": { "type": "array", "items": { "type": "string", "writeOnly": true }, "minItems": 1, "examples": [["${INTERNAL_API_KEY}"]], "description": "Accepted API keys. Prefer `${ENV}` placeholders over literal keys." }
+      }
+    },
+    "JwtAuthConfig": {
+      "title": "JWT",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "secret": { "type": ["string", "null"], "format": "multiline", "writeOnly": true, "default": null, "examples": ["${JWT_SECRET}"], "description": "HMAC secret (at least 32 bytes for HS*) or PEM public key (RS*/ES*). Mutually exclusive with `jwks_url`." },
+        "jwks_url": { "type": ["string", "null"], "default": null, "examples": ["https://auth.example.com/.well-known/jwks.json"], "description": "JWKS endpoint for automatic key discovery and rotation. Mutually exclusive with `secret`." },
+        "jwks_refresh_interval": { "type": "string", "format": "axle-duration", "default": "5m", "description": "JWKS cache refresh interval. Must be greater than 0." },
+        "algorithm": { "type": "string", "default": "HS256", "examples": ["HS256", "HS384", "HS512", "RS256", "RS384", "RS512", "ES256", "ES384"], "description": "Allowed JWT signing algorithm." },
+        "header": { "type": "string", "default": "Authorization", "description": "Header carrying the token. A `Bearer ` prefix is stripped." },
+        "issuer": { "type": ["string", "null"], "default": null, "description": "When set, the `iss` claim must match." },
+        "audience": { "type": ["array", "null"], "items": { "type": "string" }, "default": null, "description": "When set, the `aud` claim must match one of these values." },
+        "propagate_claims": { "type": "object", "additionalProperties": { "type": "string" }, "default": {}, "examples": [{ "sub": "X-User-Id" }], "description": "Map of claim name to the upstream header that receives its value." }
+      }
+    },
+    "IntrospectionAuthConfig": {
+      "title": "OAuth2 token introspection",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["url", "client_id", "client_secret"],
+      "properties": {
+        "url": { "type": "string", "examples": ["https://idp.example.com/oauth2/introspect"], "description": "RFC 7662 introspection endpoint URL." },
+        "client_id": { "type": "string", "examples": ["${INTROSPECT_CLIENT_ID}"], "description": "OAuth2 client identifier." },
+        "client_secret": { "type": "string", "writeOnly": true, "examples": ["${INTROSPECT_CLIENT_SECRET}"], "description": "OAuth2 client secret. Prefer an `${ENV}` placeholder." },
+        "client_auth": { "type": "string", "enum": ["basic", "post"], "default": "basic", "description": "Send credentials as HTTP Basic (`basic`) or form fields (`post`)." },
+        "token_type_hint": { "type": ["string", "null"], "default": null, "examples": ["access_token"], "description": "Optional RFC 7662 `token_type_hint`." },
+        "timeout": { "type": "string", "format": "axle-duration", "default": "3s", "description": "Timeout per introspection call. Must be greater than 0." },
+        "cache_ttl": { "type": "string", "format": "axle-duration", "default": "60s", "description": "Maximum cache time for active tokens, never beyond the token's `exp`. Must be greater than 0." },
+        "cache_max_entries": { "type": "integer", "minimum": 1, "default": 10000, "description": "Maximum number of cached introspection results." },
+        "negative_cache_ttl": { "type": "string", "format": "axle-duration", "default": "5s", "description": "Cache time for inactive tokens. `0s` disables negative caching." },
+        "header": { "type": "string", "default": "Authorization", "description": "Header carrying the token. A `Bearer ` prefix is stripped." },
+        "propagate_claims": { "type": "object", "additionalProperties": { "type": "string" }, "default": {}, "description": "Map of introspected claim name to the upstream header that receives its value." },
+        "circuit_breaker": { "anyOf": [{ "$ref": "#/$defs/CircuitBreakerConfig" }, { "type": "null" }], "default": null, "description": "Circuit breaker guarding the identity provider. Defaults to 5 errors / 30s." }
+      }
+    },
+    "MtlsAuthConfig": {
+      "title": "Client certificate (mTLS)",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "required": { "type": "boolean", "default": false, "description": "Require a verified client certificate on this route." },
+        "allowed_subjects": { "type": "array", "items": { "type": "string" }, "default": [], "examples": [["CN=billing-svc"]], "description": "Allowlist of exact certificate Subject DNs." },
+        "allowed_sans": { "type": "array", "items": { "type": "string" }, "default": [], "examples": [["billing.internal"]], "description": "Allowlist of Subject Alternative Names (DNS, URI, email, or IP)." }
+      }
+    },
+    "AuthorizationConfig": {
+      "title": "Authorization (scopes and roles)",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "scopes_all": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Every listed scope must be present." },
+        "scopes_any": { "type": "array", "items": { "type": "string" }, "default": [], "description": "At least one listed scope must be present." },
+        "roles_all": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Every listed role must be present." },
+        "roles_any": { "type": "array", "items": { "type": "string" }, "default": [], "description": "At least one listed role must be present." },
+        "roles_claim": { "type": "string", "default": "roles", "examples": ["realm_access.roles"], "description": "Dot-separated claim path holding roles." },
+        "scope_claim": { "type": "string", "default": "scope", "description": "Dot-separated claim path holding scopes. The default also checks `scp`." }
+      }
+    },
+    "EndpointConfig": {
+      "title": "Endpoint",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path"],
+      "properties": {
+        "path": { "type": "string", "examples": ["/v1/users/{id}", "/v1/files/{*rest}"], "description": "Route path starting with `/`. Supports `{param}` and catch-all `{*rest}` in `template` mode." },
+        "path_type": { "type": "string", "enum": ["template", "exact", "prefix"], "default": "template", "description": "`template` uses named params, `exact` matches literally, `prefix` matches on segment boundaries." },
+        "method": { "type": "string", "default": "GET", "examples": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "ANY"], "description": "HTTP method, or `ANY`." },
+        "hosts": { "type": "array", "items": { "type": "string" }, "default": [], "examples": [["api.example.com", "*.tenant.example.com"]], "description": "Host or `*.domain` matchers for virtual-host routing. Empty matches any host." },
+        "listener_protocol": { "type": ["string", "null"], "enum": ["http", "https", null], "default": null, "description": "Restrict this route to the plain-HTTP or TLS listener. Unset matches both." },
+        "match_headers": { "type": "array", "items": { "$ref": "#/$defs/HeaderMatch" }, "default": [], "description": "Exact request header matchers required for this route to match." },
+        "match_query_params": { "type": "array", "items": { "$ref": "#/$defs/QueryParamMatch" }, "default": [], "description": "Exact query parameter matchers required for this route to match." },
+        "timeout": { "type": ["string", "null"], "format": "axle-duration", "default": null, "description": "End-to-end timeout for this endpoint. Inherits `server.timeout`." },
+        "max_body_bytes": { "type": ["integer", "null"], "minimum": 1, "default": null, "description": "Body size limit in bytes for this endpoint. Inherits `server.max_body_bytes`." },
+        "access_log": { "type": ["boolean", "null"], "default": null, "description": "Access logging for this endpoint. Inherits `server.access_log`." },
+        "output_encoding": { "type": "string", "enum": ["json", "no-op"], "default": "json", "description": "`json` aggregates and transforms backend JSON; `no-op` streams a single backend untouched." },
+        "input_headers": { "type": ["array", "null"], "items": { "type": "string" }, "default": null, "description": "Request header allowlist forwarded to backends. Inherits the global list; `[]` forwards none." },
+        "input_query_strings": { "type": ["array", "null"], "items": { "type": "string" }, "default": null, "description": "Query parameter allowlist forwarded to backends. Inherits the global list; `[]` forwards none." },
+        "request_headers": { "type": "object", "additionalProperties": { "type": "string" }, "default": {}, "description": "Static headers set on upstream requests. Merged over the global map." },
+        "add_request_headers": { "type": "object", "additionalProperties": { "type": "string" }, "default": {}, "description": "Static headers appended to upstream requests without replacing existing values." },
+        "remove_request_headers": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Client headers stripped before forwarding upstream. Merged with the global list." },
+        "response_headers": { "type": "object", "additionalProperties": { "type": "string" }, "default": {}, "description": "Static headers appended to responses. Merged over the global map." },
+        "set_response_headers": { "type": "object", "additionalProperties": { "type": "string" }, "default": {}, "description": "Static headers set or overwritten on responses. Merged over the global map." },
+        "remove_response_headers": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Upstream response headers stripped before returning to clients. Merged with the global list." },
+        "cache_ttl": { "type": ["string", "null"], "format": "axle-duration", "default": null, "description": "In-memory response cache TTL for GET/HEAD. Off when unset; bypassed when auth is active." },
+        "cache_max_bytes": { "type": ["integer", "null"], "minimum": 1, "default": null, "description": "Response cache budget in bytes for this endpoint. Inherits `server.cache_max_bytes`." },
+        "cache_stale_while_revalidate": { "type": ["string", "null"], "format": "axle-duration", "default": null, "description": "Window after `cache_ttl` in which stale entries are served while refreshing. `0s` disables a server default." },
+        "compression": { "anyOf": [{ "$ref": "#/$defs/CompressionConfig" }, { "type": "null" }], "default": null, "description": "Compression override. Inherits `server.compression`." },
+        "cors": { "anyOf": [{ "$ref": "#/$defs/CorsConfig" }, { "type": "null" }], "default": null, "description": "CORS override. Inherits the global policy." },
+        "rate_limit": { "anyOf": [{ "$ref": "#/$defs/RateLimitConfig" }, { "type": "null" }], "default": null, "description": "Rate limit override. Inherits the global limiter." },
+        "auth": { "anyOf": [{ "$ref": "#/$defs/AuthConfig" }, { "type": "null" }], "default": null, "description": "Authentication override. Inherits global auth." },
+        "authorization": { "anyOf": [{ "$ref": "#/$defs/AuthorizationConfig" }, { "type": "null" }], "default": null, "description": "Scope and role checks on top of the effective JWT or introspection auth." },
+        "redirect": { "anyOf": [{ "$ref": "#/$defs/RedirectConfig" }, { "type": "null" }], "default": null, "description": "Respond with a redirect instead of calling backends." },
+        "static_status": { "type": ["integer", "null"], "minimum": 400, "maximum": 599, "default": null, "description": "Respond with this fixed error status instead of calling backends." },
+        "static_files": { "anyOf": [{ "$ref": "#/$defs/StaticFilesConfig" }, { "type": "null" }], "default": null, "description": "Serve static files or a single-page app instead of calling backends." },
+        "mirror": { "anyOf": [{ "$ref": "#/$defs/MirrorConfig" }, { "type": "null" }], "default": null, "description": "Fire-and-forget traffic mirroring to a shadow backend." },
+        "backends": { "type": "array", "items": { "$ref": "#/$defs/BackendConfig" }, "default": [], "description": "Upstream backends called concurrently. Required unless `redirect`, `static_status`, or `static_files` is set; `no-op` needs exactly one." }
+      }
+    },
+    "HeaderMatch": {
+      "title": "Header match",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "value"],
+      "properties": {
+        "name": { "type": "string", "examples": ["X-Canary"], "description": "Request header name." },
+        "value": { "type": "string", "examples": ["true"], "description": "Exact value the header must have." }
+      }
+    },
+    "QueryParamMatch": {
+      "title": "Query parameter match",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "value"],
+      "properties": {
+        "name": { "type": "string", "examples": ["version"], "description": "Query parameter name." },
+        "value": { "type": "string", "examples": ["2"], "description": "Exact value the parameter must have." }
+      }
+    },
+    "RedirectConfig": {
+      "title": "Redirect",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "status_code": { "type": "integer", "enum": [301, 302, 307, 308], "default": 301, "description": "Redirect status code." },
+        "scheme": { "type": ["string", "null"], "enum": ["http", "https", null], "default": null, "description": "Target scheme. Unset keeps the request scheme." },
+        "hostname": { "type": ["string", "null"], "default": null, "description": "Target hostname. Unset keeps the request host." },
+        "port": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535, "default": null, "description": "Target port. Omitted from `Location` when it is the scheme default." },
+        "path": { "type": ["string", "null"], "default": null, "description": "Full path replacement. Mutually exclusive with `replace_prefix`." },
+        "replace_prefix": { "type": ["string", "null"], "default": null, "description": "Replacement for the matched prefix. Requires `path_type: prefix`; mutually exclusive with `path`." }
+      }
+    },
+    "StaticFilesConfig": {
+      "title": "Static files / SPA",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["root"],
+      "properties": {
+        "root": { "type": "string", "examples": ["/var/www/dist"], "description": "Directory on disk to serve files from." },
+        "index": { "type": "string", "default": "index.html", "description": "File served for directory requests. Empty disables directory indexes." },
+        "spa_fallback": { "type": ["string", "null"], "default": null, "examples": ["index.html"], "description": "File served when the requested path does not exist (single-page app routing)." },
+        "cache_control": { "type": ["string", "null"], "default": null, "examples": ["no-cache"], "description": "`Cache-Control` for regular, HTML, and fallback responses." },
+        "immutable_cache_control": { "type": ["string", "null"], "default": null, "examples": ["public, max-age=31536000, immutable"], "description": "`Cache-Control` for assets matching the immutable prefixes or extensions." },
+        "immutable_prefixes": { "type": "array", "items": { "type": "string" }, "default": [], "examples": [["/assets/"]], "description": "URL path prefixes treated as immutable assets; misses return 404 instead of the SPA fallback." },
+        "immutable_extensions": { "type": "array", "items": { "type": "string" }, "default": [], "examples": [["js", "css", "woff2"]], "description": "File extensions (without the dot) treated as immutable assets." },
+        "precompressed": { "type": "boolean", "default": false, "description": "Serve `.br` / `.gz` sidecar files when present and accepted by the client." },
+        "allow_hidden": { "type": "boolean", "default": false, "description": "Allow serving dot-files and dot-directories such as `/.well-known/`." },
+        "max_memory_cache_bytes": { "type": "integer", "minimum": 0, "default": 16777216, "description": "In-memory cache budget in bytes for small files (default 16 MiB). `0` disables it." }
+      }
+    },
+    "MirrorConfig": {
+      "title": "Traffic mirror",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["backend"],
+      "properties": {
+        "backend": { "$ref": "#/$defs/BackendConfig", "description": "Backend receiving the mirrored requests." },
+        "percentage": { "type": "number", "minimum": 0, "maximum": 100, "default": 100.0, "description": "Percentage of requests to mirror, 0.0 to 100.0." },
+        "max_body_size": { "type": ["integer", "null"], "minimum": 0, "default": null, "description": "Maximum buffered request body in bytes for the mirror. Always capped at 1 MiB." }
+      }
+    },
+    "BackendConfig": {
+      "title": "Backend",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "hosts": { "type": "array", "items": { "$ref": "#/$defs/HostEntry" }, "default": [], "description": "Upstream base URLs, as plain strings or `{ url, weight }` objects. Mutually exclusive with `discovery`." },
+        "lb_strategy": { "type": "string", "enum": ["round_robin", "least_connections"], "default": "round_robin", "description": "Load balancing algorithm across hosts." },
+        "discovery": { "anyOf": [{ "$ref": "#/$defs/DiscoveryConfig" }, { "type": "null" }], "default": null, "description": "DNS-based host discovery. Mutually exclusive with `hosts`." },
+        "url_pattern": { "type": ["string", "null"], "default": null, "examples": ["/users/{id}"], "description": "Upstream path and query template with `{param}` substitution. Unset forwards the request path as is." },
+        "strip_prefix": { "type": ["string", "null"], "default": null, "examples": ["/api/v1"], "description": "Leading path prefix removed from the upstream path." },
+        "add_prefix": { "type": ["string", "null"], "default": null, "examples": ["/internal/v2"], "description": "Path prefix prepended to the upstream path after `strip_prefix`." },
+        "method": { "type": ["string", "null"], "default": null, "examples": ["GET", "POST", "PUT", "PATCH", "DELETE"], "description": "Method sent to this backend. Unset keeps the request method." },
+        "timeout": { "type": ["string", "null"], "format": "axle-duration", "default": null, "description": "Timeout per attempt for this backend. Inherits the endpoint timeout." },
+        "connect_timeout": { "type": ["string", "null"], "format": "axle-duration", "default": null, "description": "TCP connect timeout for this backend. Inherits `server.connect_timeout`." },
+        "host_header": { "type": ["string", "null"], "default": null, "description": "Fixed `Host` header sent upstream. Mutually exclusive with `preserve_host`." },
+        "preserve_host": { "type": "boolean", "default": false, "description": "Forward the client's `Host` header upstream. Mutually exclusive with `host_header`." },
+        "group": { "type": ["string", "null"], "default": null, "examples": ["profile"], "description": "Nest this backend's JSON under this key in the merged response." },
+        "target": { "type": ["string", "null"], "default": null, "examples": ["data.user"], "description": "Dot-separated key extracted from the backend JSON before other transforms." },
+        "is_collection": { "type": "boolean", "default": false, "description": "Wrap a JSON array response as `{\"collection\": [...]}`." },
+        "allow": { "type": "array", "items": { "type": "string" }, "default": [], "description": "JSON fields to keep (dot-notation). Mutually exclusive with `deny`." },
+        "deny": { "type": "array", "items": { "type": "string" }, "default": [], "description": "JSON fields to remove (dot-notation). Mutually exclusive with `allow`." },
+        "mapping": { "type": "object", "additionalProperties": { "type": "string" }, "default": {}, "examples": [{ "email": "contact.email" }], "description": "Rename or move JSON fields: source path to target path." },
+        "extra_headers": { "type": "object", "additionalProperties": { "type": "string" }, "default": {}, "description": "Static headers always set on requests to this backend." },
+        "remove_request_headers": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Client headers stripped before forwarding to this backend." },
+        "on_error": { "type": "string", "enum": ["fail", "ignore"], "default": "fail", "description": "`fail` fails the endpoint when this backend fails; `ignore` omits it from the merged response." },
+        "fallback": { "default": null, "examples": [{ "collection": [], "degraded": true }], "description": "Static JSON value returned when this backend fails (`json` mode only)." },
+        "retries": { "type": "integer", "minimum": 0, "maximum": 4294967295, "default": 0, "description": "Retry attempts across hosts on connect error, timeout, or retryable status." },
+        "retry_backoff": { "type": "string", "format": "axle-duration", "default": "50ms", "description": "Base delay between retries, grown exponentially with jitter." },
+        "retry_non_idempotent": { "type": "boolean", "default": false, "description": "Also retry POST and PATCH requests." },
+        "retry_on_status": { "type": "array", "items": { "type": "integer", "minimum": 100, "maximum": 599 }, "default": [], "examples": [[429, 502, 503, 504]], "description": "Status codes eligible for retry. Empty retries all 5xx except 501 and 505." },
+        "retry_budget": { "anyOf": [{ "$ref": "#/$defs/RetryBudgetConfig" }, { "type": "null" }], "default": null, "description": "Caps retry amplification during partial outages." },
+        "circuit_breaker": { "anyOf": [{ "$ref": "#/$defs/CircuitBreakerConfig" }, { "type": "null" }], "default": null, "description": "Circuit breaker for this backend." },
+        "http2_only": { "type": "boolean", "default": false, "description": "Use prior-knowledge HTTP/2 (h2c for `http://`), as needed for gRPC. Mutually exclusive with `http1_only`." },
+        "http1_only": { "type": "boolean", "default": false, "description": "Force HTTP/1.1 to this backend. Mutually exclusive with `http2_only`." },
+        "pool_max_idle_per_host": { "type": ["integer", "null"], "minimum": 0, "default": null, "description": "Idle connections kept per host for this backend. Inherits the server setting." },
+        "pool_idle_timeout": { "type": ["string", "null"], "format": "axle-duration", "default": null, "description": "Idle pool timeout for this backend. Inherits the server setting." },
+        "http2_keep_alive_interval": { "type": ["string", "null"], "format": "axle-duration", "default": null, "description": "HTTP/2 PING interval for this backend. Inherits the server setting; `0s` disables it." },
+        "http2_keep_alive_timeout": { "type": ["string", "null"], "format": "axle-duration", "default": null, "description": "HTTP/2 PING acknowledgement timeout for this backend. Inherits the server setting." },
+        "tls": { "anyOf": [{ "$ref": "#/$defs/BackendTlsConfig" }, { "type": "null" }], "default": null, "description": "Upstream TLS and mTLS settings for this backend." },
+        "health_check": { "anyOf": [{ "$ref": "#/$defs/HealthCheckConfig" }, { "type": "null" }], "default": null, "description": "Active background HTTP health probes per host." },
+        "outlier_detection": { "anyOf": [{ "$ref": "#/$defs/OutlierDetectionConfig" }, { "type": "null" }], "default": null, "description": "Passive ejection of hosts after consecutive failures." }
+      }
+    },
+    "HostEntry": {
+      "title": "Upstream host",
+      "anyOf": [
+        { "title": "URL", "type": "string", "examples": ["http://127.0.0.1:9001"], "description": "Upstream base URL (`http://` or `https://`) with weight 1." },
+        {
+          "title": "Weighted host",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["url"],
+          "properties": {
+            "url": { "type": "string", "examples": ["http://canary:8080"], "description": "Upstream base URL (`http://` or `https://`)." },
+            "weight": { "type": "integer", "minimum": 1, "maximum": 4294967295, "default": 1, "description": "Relative share of traffic sent to this host." }
+          }
+        }
+      ]
+    },
+    "DiscoveryConfig": {
+      "title": "DNS discovery",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dns", "port"],
+      "properties": {
+        "dns": { "type": "string", "examples": ["users.internal"], "description": "DNS hostname resolved via A/AAAA records." },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535, "examples": [8080], "description": "Upstream TCP port." },
+        "scheme": { "type": "string", "default": "http", "examples": ["http", "https"], "description": "Upstream URL scheme." },
+        "refresh_interval": { "type": "string", "format": "axle-duration", "default": "30s", "description": "Interval between DNS refreshes. Must be greater than 0." }
+      }
+    },
+    "RetryBudgetConfig": {
+      "title": "Retry budget",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "ratio": { "type": "number", "exclusiveMinimum": 0, "maximum": 1, "default": 0.2, "description": "Maximum fraction of requests that may trigger retries, above 0.0 up to 1.0." },
+        "min_retries_per_sec": { "type": "integer", "minimum": 0, "maximum": 4294967295, "default": 10, "description": "Retries per second always allowed, even at low traffic." }
+      }
+    },
+    "CircuitBreakerConfig": {
+      "title": "Circuit breaker",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_errors": { "type": "integer", "minimum": 1, "maximum": 4294967295, "default": 5, "description": "Consecutive failures before the breaker opens." },
+        "timeout": { "type": "string", "format": "axle-duration", "default": "30s", "description": "How long the breaker stays open before a half-open probe. Must be greater than 0." },
+        "response_code": { "type": ["integer", "null"], "minimum": 200, "maximum": 599, "default": null, "description": "Status returned while the breaker is open. Defaults to 503." }
+      }
+    },
+    "BackendTlsConfig": {
+      "title": "Upstream TLS",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "ca_file": { "type": ["string", "null"], "default": null, "description": "Path to a PEM CA bundle trusted for this upstream. Unset uses the built-in WebPKI roots." },
+        "ca_files": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Additional PEM CA bundle paths." },
+        "ca_pems": { "type": "array", "items": { "type": "string", "format": "multiline" }, "default": [], "description": "Inline PEM-encoded CA certificates." },
+        "client_cert_file": { "type": ["string", "null"], "default": null, "description": "Path to a PEM client certificate chain for upstream mTLS. Requires `client_key_file`." },
+        "client_key_file": { "type": ["string", "null"], "default": null, "description": "Path to a PEM client private key for upstream mTLS. Requires `client_cert_file`." },
+        "server_name": { "type": ["string", "null"], "default": null, "description": "Overrides the TLS SNI and certificate verification hostname." },
+        "insecure_skip_verify": { "type": "boolean", "default": false, "description": "Skip upstream certificate verification. Insecure; logs a startup warning." }
+      }
+    },
+    "HealthCheckConfig": {
+      "title": "Health check",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path"],
+      "properties": {
+        "path": { "type": "string", "examples": ["/healthz"], "description": "Upstream path probed with GET. Must start with `/`." },
+        "interval": { "type": "string", "format": "axle-duration", "default": "10s", "description": "Interval between probes. Must be greater than 0." },
+        "timeout": { "type": "string", "format": "axle-duration", "default": "2s", "description": "Timeout per probe. Must be greater than 0." },
+        "healthy_threshold": { "type": "integer", "minimum": 1, "maximum": 4294967295, "default": 2, "description": "Consecutive successes needed to mark a host healthy again." },
+        "unhealthy_threshold": { "type": "integer", "minimum": 1, "maximum": 4294967295, "default": 3, "description": "Consecutive failures needed to mark a host unhealthy." },
+        "expected_status": { "type": "integer", "minimum": 100, "maximum": 599, "default": 200, "description": "Status code that counts as healthy. Ignored when `accept_2xx_3xx` is on." },
+        "accept_2xx_3xx": { "type": "boolean", "default": false, "description": "Treat any 2xx or 3xx response as healthy." },
+        "follow_redirects": { "type": "boolean", "default": false, "description": "Follow up to 5 same-origin redirects during probes." },
+        "scheme": { "type": ["string", "null"], "default": null, "examples": ["http", "https"], "description": "Scheme override for probes. Defaults to the host's scheme." },
+        "port": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535, "default": null, "description": "Port override for probes. Defaults to the host's port." },
+        "hostname": { "type": ["string", "null"], "default": null, "description": "`Host` header override for probes." },
+        "headers": { "type": "object", "additionalProperties": { "type": "string" }, "default": {}, "description": "Extra headers sent on probe requests." }
+      }
+    },
+    "OutlierDetectionConfig": {
+      "title": "Outlier detection",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "consecutive_failures": { "type": "integer", "minimum": 1, "maximum": 4294967295, "default": 5, "description": "Consecutive connect, timeout, or 5xx failures before a host is ejected." },
+        "base_ejection_time": { "type": "string", "format": "axle-duration", "default": "30s", "description": "Initial ejection duration, doubled on repeated ejections. Must be greater than 0." },
+        "max_ejection_time": { "type": "string", "format": "axle-duration", "default": "300s", "description": "Upper cap on the ejection duration. Must be at least `base_ejection_time`." },
+        "ejection_decay": { "type": ["string", "null"], "format": "axle-duration", "default": null, "description": "Healthy time needed to reduce the ejection backoff by one step. Defaults to `base_ejection_time`." }
+      }
+    },
+    "L4Config": {
+      "title": "Layer 4 proxy (TCP/UDP)",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_tcp_connections": { "type": "integer", "minimum": 1, "maximum": 1000000, "default": 4096, "description": "Maximum concurrent TCP connections across all L4 listeners. Restart required." },
+        "max_udp_sessions": { "type": "integer", "minimum": 1, "maximum": 1000000, "default": 1024, "description": "Maximum concurrent UDP sessions across all L4 listeners. Restart required." },
+        "max_udp_sessions_per_port": { "type": "integer", "minimum": 1, "maximum": 1000000, "default": 512, "description": "Maximum concurrent UDP sessions per listening port." },
+        "tcp_drain_timeout": { "type": "string", "format": "axle-duration", "default": "5s", "description": "Grace period for active TCP tunnels on shutdown or listener removal, at most 300s." },
+        "tcp": { "type": "array", "items": { "$ref": "#/$defs/L4TcpProxyConfig" }, "default": [], "description": "Raw TCP proxy listeners." },
+        "udp": { "type": "array", "items": { "$ref": "#/$defs/L4UdpProxyConfig" }, "default": [], "description": "Raw UDP proxy listeners." }
+      }
+    },
+    "L4TcpProxyConfig": {
+      "title": "TCP listener",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["listen", "backends"],
+      "properties": {
+        "listen": { "type": "string", "examples": ["0.0.0.0:5432"], "description": "Local `ip:port` to listen on." },
+        "backends": { "type": "array", "items": { "type": "string" }, "minItems": 1, "examples": [["10.0.0.10:5432"]], "description": "Upstream `host:port` targets, tried in order on connect failure." },
+        "proxy_protocol": { "type": ["string", "null"], "enum": ["v1", "v2", null], "default": null, "description": "Send a PROXY protocol header to the upstream." },
+        "sticky_ip": { "type": "boolean", "default": false, "description": "Pin each client IP to the same backend." }
+      }
+    },
+    "L4UdpProxyConfig": {
+      "title": "UDP listener",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["listen", "backends"],
+      "properties": {
+        "listen": { "type": "string", "examples": ["0.0.0.0:51820"], "description": "Local `ip:port` to listen on." },
+        "backends": { "type": "array", "items": { "type": "string" }, "minItems": 1, "examples": [["10.0.0.20:51820"]], "description": "Upstream `host:port` targets." },
+        "sticky_ip": { "type": "boolean", "default": false, "description": "Pin each client IP to the same backend." }
+      }
+    }
+  }
+}

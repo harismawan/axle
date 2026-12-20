@@ -11,6 +11,7 @@ mod common;
 
 mod audit_regression_test;
 mod cluster_test;
+mod config_schema_test;
 mod http3_test;
 mod integration_test;
 #[cfg(feature = "k8s")]

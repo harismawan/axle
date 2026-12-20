@@ -8,6 +8,7 @@ Complete guide for running **Axle API Gateway**, covering every YAML configurati
 
 1. [CLI Commands & Signal Handling](#1-cli-commands--signal-handling)
 2. [Environment Variable Interpolation](#2-environment-variable-interpolation)
+   - [JSON Schema (`schema/axle.schema.json`)](#json-schema-schemaaxleschemajson)
 3. [Global Config Structure (Root)](#3-global-config-structure-root)
 4. [`server`](#4-server)
    - [`server.tls`](#41-servertls)
@@ -130,6 +131,15 @@ endpoints:
 
 All `duration` fields use human-readable `humantime` syntax (capped at `365d`):
 - Valid examples: `"50ms"`, `"500ms"`, `"2s"`, `"5m"`, `"12h"`, `"1h30m"`.
+
+### JSON Schema (`schema/axle.schema.json`)
+
+[`schema/axle.schema.json`](./schema/axle.schema.json) is a JSON Schema (draft 2020-12) for the standalone `axle.yaml` file, intended for editors and config tooling (form generation, completion, inline docs). It is written by hand and kept in sync with the config structs by `tests/suite/config_schema_test.rs`, which fails when a field, default, enum variant, or `required` flag differs from what Axle actually deserializes.
+
+- **Covers**: every field's type, default, description, `enum` values, and single-field ranges. Property order is the canonical field order.
+- **Does not cover**: cross-field rules (mutual exclusions such as `jwt` vs `introspection`, listener overlaps, duplicate routes, `cache_max_bytes <= cache_total_max_bytes`), file existence, or URL/host syntax. `axle check -c axle.yaml` remains the only complete validation.
+- **Interpolation**: the schema describes the document *after* `${VAR}` interpolation. A raw file that uses `${VAR}` in a numeric or boolean field (e.g. `per_second: ${RATE}`) is valid for Axle but is reported as a type error by a plain JSON Schema validator.
+- **Custom annotations**: `format: "axle-duration"` marks [duration](#duration-format) strings, `format: "multiline"` marks values that are usually multi-line (PEM), and `writeOnly: true` marks secrets.
 
 ---
 
