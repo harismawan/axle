@@ -30,7 +30,7 @@ Guidelines for human and AI contributors working in `/home/homebrew/code/axle`.
 Whenever you add or change CLI flags, defaults, config fields, validation rules, metrics, manifests, scripts, or CI/release behavior, **update the relevant docs in the same PR**:
 - `README.md` — Keep **compact** (essential overview, short bullet Design Principles, install/quick-start, doc links); put deep details in dedicated `.md` files.
 - `USAGE.md` & `axle.yaml` — Full YAML schema, defaults, validation rules, `SIGHUP` behavior, and Prometheus metrics (verify with `axle check -c axle.yaml`).
-- `schema/axle.schema.json` — Hand-written JSON Schema for `axle.yaml` (no generator). Update it whenever a config struct field, default, enum variant, or single-field range changes; `cargo test --locked --test suite config_schema` fails on drift.
+- `schema/axle.schema.json` — Hand-written JSON Schema for `axle.yaml` (no generator). Update it whenever a config field or one of its single-field rules changes. `cargo test --locked --test suite config_schema` fails on drift in fields, defaults, nullability, `required`, enum values, numeric ranges, and item counts, and when a duration description disagrees with the zero-duration rule. Still maintained by hand (no test): other description text, string-format rules (address/URL/host/path syntax), and duration upper bounds.
 - `deploy/k8s/README.md` — `axle kube` CLI flags and Kubernetes manifests.
 - `deploy/pangolin/README.md` & `deploy/pangolin/docker-compose.yml` — `axle pangolin` flags, parity table, and security defaults.
 - `PERFORMANCE.md` — Benchmark commands and tool requirements.

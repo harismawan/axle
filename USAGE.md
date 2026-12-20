@@ -8,8 +8,8 @@ Complete guide for running **Axle API Gateway**, covering every YAML configurati
 
 1. [CLI Commands & Signal Handling](#1-cli-commands--signal-handling)
 2. [Environment Variable Interpolation](#2-environment-variable-interpolation)
-   - [JSON Schema (`schema/axle.schema.json`)](#json-schema-schemaaxleschemajson)
 3. [Global Config Structure (Root)](#3-global-config-structure-root)
+   - [JSON Schema (`schema/axle.schema.json`)](#json-schema-schemaaxleschemajson)
 4. [`server`](#4-server)
    - [`server.tls`](#41-servertls)
    - [`server.compression`](#42-servercompression)
@@ -132,15 +132,6 @@ endpoints:
 All `duration` fields use human-readable `humantime` syntax (capped at `365d`):
 - Valid examples: `"50ms"`, `"500ms"`, `"2s"`, `"5m"`, `"12h"`, `"1h30m"`.
 
-### JSON Schema (`schema/axle.schema.json`)
-
-[`schema/axle.schema.json`](./schema/axle.schema.json) is a JSON Schema (draft 2020-12) for the standalone `axle.yaml` file, intended for editors and config tooling (form generation, completion, inline docs). It is written by hand and kept in sync with the config structs by `tests/suite/config_schema_test.rs`, which fails when a field, default, enum variant, or `required` flag differs from what Axle actually deserializes.
-
-- **Covers**: every field's type, default, description, `enum` values, and single-field ranges. Property order is the canonical field order.
-- **Does not cover**: cross-field rules (mutual exclusions such as `jwt` vs `introspection`, listener overlaps, duplicate routes, `cache_max_bytes <= cache_total_max_bytes`), file existence, or URL/host syntax. `axle check -c axle.yaml` remains the only complete validation.
-- **Interpolation**: the schema describes the document *after* `${VAR}` interpolation. A raw file that uses `${VAR}` in a numeric or boolean field (e.g. `per_second: ${RATE}`) is valid for Axle but is reported as a type error by a plain JSON Schema validator.
-- **Custom annotations**: `format: "axle-duration"` marks [duration](#duration-format) strings, `format: "multiline"` marks values that are usually multi-line (PEM), and `writeOnly: true` marks secrets.
-
 ---
 
 ## 3. Global Config Structure (Root)
@@ -167,6 +158,15 @@ All `duration` fields use human-readable `humantime` syntax (capped at `365d`):
 | `endpoints` | `EndpointConfig[]` | Yes, unless `default_backend` or `l4` is set | `[]` | List of endpoint definitions. |
 | `default_backend` | `BackendConfig` | No | `null` | Optional catch-all fallback backend (Kubernetes Ingress `defaultBackend` semantics) matched only when no configured endpoint matches `(host, method, path)`. Uses `output_encoding: no-op` and is recorded under the `"DEFAULT"` endpoint metric label. |
 | `l4` | `L4Config` | No | empty (`tcp: [], udp: []`) | Optional standalone Layer 4 TCP/UDP proxy listeners (see [Section 15](#15-l4-standalone-tcpudp-proxy)). |
+
+### JSON Schema (`schema/axle.schema.json`)
+
+[`schema/axle.schema.json`](./schema/axle.schema.json) is a JSON Schema (draft 2020-12) for the standalone `axle.yaml` file, intended for editors and config tooling (form generation, completion, inline docs). It is written by hand and kept in sync with the config structs by `tests/suite/config_schema_test.rs`, which fails when a field, default, nullability, `required` flag, `enum` value, numeric range, or item count differs from what Axle actually loads and validates.
+
+- **Covers**: every field's type, default, description, `enum` values, numeric ranges, and item counts. Property order is the canonical field order.
+- **Does not cover**: cross-field rules (mutual exclusions such as `jwt` vs `introspection`, listener overlaps, duplicate routes, `cache_max_bytes <= cache_total_max_bytes`), file existence, or the syntax of addresses, URLs, hosts, and paths. Duration lower and upper bounds (greater than 0 where required, at most `365d`) are described in text only. `axle check -c axle.yaml` remains the only complete validation.
+- **Interpolation**: the schema describes the document *after* `${VAR}` interpolation. A raw file that uses `${VAR}` in a numeric or boolean field (e.g. `per_second: ${RATE}`) or in a string `enum` field (e.g. `logging.format: "${LOG_FORMAT:-json}"`) is valid for Axle but is reported by a plain JSON Schema validator. Axle also reads an unquoted number or boolean in a text field as text (e.g. `name: 123`, or a header value `2`), which a plain validator reports as a type error; quote such values to satisfy both.
+- **Custom annotations**: `format: "axle-duration"` marks [duration](#duration-format) strings, `format: "multiline"` marks values that are usually multi-line (PEM), and `writeOnly: true` marks secrets.
 
 ---
 

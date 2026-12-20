@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/harismawan/axle/main/schema/axle.schema.json",
   "title": "Axle gateway configuration (axle.yaml)",
-  "description": "Hand-maintained schema for the standalone `axle.yaml` file, describing the document after `${VAR}` interpolation. It covers structure, types, defaults, enums, and single-field ranges; cross-field rules (mutual exclusions, listener overlaps, duplicate routes) are only enforced by `axle check`. Property order is the canonical field order.",
+  "description": "Hand-maintained schema for the standalone `axle.yaml` file, describing the document after `${VAR}` interpolation. It covers structure, types, defaults, enums, and single-field ranges; cross-field rules (mutual exclusions, listener overlaps, duplicate routes) are only enforced by `axle check`. Durations are capped at 365 days. Property order is the canonical field order.",
   "type": "object",
   "additionalProperties": false,
   "properties": {
@@ -37,17 +37,17 @@
         "http_listen": { "type": ["string", "null"], "default": null, "examples": ["0.0.0.0:80"], "description": "Optional plain-HTTP listener bound alongside a TLS `listen`. Requires `tls`. Restart required." },
         "admin_listen": { "type": ["string", "null"], "default": null, "examples": ["127.0.0.1:9090"], "description": "Optional dedicated listener for `/__health`, `/__ready`, and `/__metrics`. When set, they are not served on `listen`. Restart required." },
         "timeout": { "type": "string", "format": "axle-duration", "default": "3s", "description": "Default request and backend timeout. Must be greater than 0." },
-        "connect_timeout": { "type": ["string", "null"], "format": "axle-duration", "default": null, "description": "Optional separate TCP connect timeout for upstream connections. Defaults to `timeout`." },
+        "connect_timeout": { "type": ["string", "null"], "format": "axle-duration", "default": null, "description": "Optional separate TCP connect timeout for upstream connections. Defaults to `timeout`. Must be greater than 0." },
         "upstream_tcp_keepalive": { "type": ["string", "null"], "format": "axle-duration", "default": "60s", "description": "TCP keepalive probe interval on upstream sockets. `0s` disables it." },
         "upstream_http2_keep_alive_interval": { "type": ["string", "null"], "format": "axle-duration", "default": "30s", "description": "HTTP/2 PING keep-alive interval on upstream connections. `0s` disables it." },
         "upstream_http2_keep_alive_timeout": { "type": "string", "format": "axle-duration", "default": "10s", "description": "Timeout waiting for an upstream HTTP/2 PING acknowledgement. Must be greater than 0." },
         "max_body_bytes": { "type": "integer", "minimum": 1, "default": 4194304, "description": "Maximum request body size and buffered upstream response size in bytes (default 4 MiB)." },
         "pool_max_idle_per_host": { "type": "integer", "minimum": 0, "default": 128, "description": "Maximum idle keep-alive connections per upstream host." },
-        "pool_idle_timeout": { "type": "string", "format": "axle-duration", "default": "90s", "description": "Idle duration before closing pooled upstream connections." },
+        "pool_idle_timeout": { "type": "string", "format": "axle-duration", "default": "90s", "description": "Idle duration before closing pooled upstream connections. Must be greater than 0." },
         "tcp_nodelay": { "type": "boolean", "default": true, "description": "Enable `TCP_NODELAY` on server and upstream sockets. Restart required." },
         "metrics_enabled": { "type": "boolean", "default": true, "description": "Serve `GET /__metrics` in Prometheus text format." },
         "health_enabled": { "type": "boolean", "default": true, "description": "Serve `/__health` (liveness) and `/__ready` (readiness)." },
-        "shutdown_timeout": { "type": "string", "format": "axle-duration", "default": "10s", "description": "Maximum time to drain active connections during graceful shutdown. Restart required." },
+        "shutdown_timeout": { "type": "string", "format": "axle-duration", "default": "10s", "description": "Maximum time to drain active connections during graceful shutdown. Must be greater than 0. Restart required." },
         "trusted_proxies": { "type": "array", "items": { "type": "string" }, "default": [], "examples": [["127.0.0.1/32", "10.0.0.0/8"]], "description": "Proxy IPs or CIDRs trusted to supply `X-Forwarded-For` / `X-Real-IP`." },
         "proxy_protocol": { "type": "boolean", "default": false, "description": "Require HAProxy PROXY protocol v1/v2 on public listeners. Needs a non-empty trusted proxy list. Restart required." },
         "proxy_protocol_trusted_proxies": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Separate IP/CIDR allowlist for PROXY protocol peers. Falls back to `trusted_proxies` when empty." },
@@ -56,17 +56,17 @@
         "compression": { "anyOf": [{ "$ref": "#/$defs/CompressionConfig" }, { "type": "null" }], "default": null, "description": "Response compression (gzip / brotli) for buffered responses. Endpoints can override it." },
         "access_log": { "type": "boolean", "default": false, "description": "Emit a structured access log line per request. Endpoints can override it." },
         "request_id_header": { "type": "string", "default": "X-Request-Id", "description": "Header used to propagate or generate request correlation IDs." },
-        "header_read_timeout": { "type": "string", "format": "axle-duration", "default": "10s", "description": "Timeout for reading HTTP/1.1 request headers (Slowloris protection). Restart required." },
-        "tls_handshake_timeout": { "type": "string", "format": "axle-duration", "default": "10s", "description": "Timeout for completing incoming TLS handshakes. Restart required." },
-        "http2_keep_alive_interval": { "type": "string", "format": "axle-duration", "default": "30s", "description": "Interval for HTTP/2 PING keep-alive frames sent to clients. Restart required." },
-        "http2_keep_alive_timeout": { "type": "string", "format": "axle-duration", "default": "10s", "description": "Timeout waiting for a client HTTP/2 PING acknowledgement. Restart required." },
-        "idle_timeout": { "type": "string", "format": "axle-duration", "default": "60s", "description": "Idle timeout for keep-alive client connections with no active streams. Restart required." },
-        "write_timeout": { "type": "string", "format": "axle-duration", "default": "60s", "description": "Maximum time a response frame may wait for a stalled client before the connection or stream is reset. Restart required." },
+        "header_read_timeout": { "type": "string", "format": "axle-duration", "default": "10s", "description": "Timeout for reading HTTP/1.1 request headers (Slowloris protection). Must be greater than 0. Restart required." },
+        "tls_handshake_timeout": { "type": "string", "format": "axle-duration", "default": "10s", "description": "Timeout for completing incoming TLS handshakes. Must be greater than 0. Restart required." },
+        "http2_keep_alive_interval": { "type": "string", "format": "axle-duration", "default": "30s", "description": "Interval for HTTP/2 PING keep-alive frames sent to clients. Must be greater than 0. Restart required." },
+        "http2_keep_alive_timeout": { "type": "string", "format": "axle-duration", "default": "10s", "description": "Timeout waiting for a client HTTP/2 PING acknowledgement. Must be greater than 0. Restart required." },
+        "idle_timeout": { "type": "string", "format": "axle-duration", "default": "60s", "description": "Idle timeout for keep-alive client connections with no active streams. Must be greater than 0. Restart required." },
+        "write_timeout": { "type": "string", "format": "axle-duration", "default": "60s", "description": "Maximum time a response frame may wait for a stalled client before the connection or stream is reset. Must be greater than 0. Restart required." },
         "max_connections": { "type": "integer", "minimum": 1, "default": 10000, "description": "Maximum concurrent client TCP connections. Restart required." },
         "cache_max_bytes": { "type": "integer", "minimum": 1, "default": 67108864, "description": "Default per-endpoint response cache budget in bytes (default 64 MiB). Must not exceed `cache_total_max_bytes`." },
         "cache_total_max_bytes": { "type": "integer", "minimum": 1, "default": 268435456, "description": "Gateway-wide response cache budget in bytes shared by all endpoints (default 256 MiB)." },
         "cache_stale_while_revalidate": { "type": ["string", "null"], "format": "axle-duration", "default": null, "description": "Default stale-while-revalidate window inherited by cached endpoints. Off when unset." },
-        "http3": { "type": "boolean", "default": false, "description": "Enable HTTP/3 (QUIC) on the UDP port of `listen`. Requires `tls`. Restart required." },
+        "http3": { "type": "boolean", "default": false, "description": "Enable HTTP/3 (QUIC) on the UDP port of `listen`. Has no effect without `tls`. Restart required." },
         "http3_advertised_port": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535, "default": null, "description": "Port advertised in `Alt-Svc: h3`. Defaults to the listener port. Restart required." },
         "http3_alt_svc_max_age": { "type": "integer", "minimum": 0, "default": 86400, "description": "`Alt-Svc` `ma=` lifetime in seconds. Restart required." },
         "http3_max_concurrent_bidi_streams": { "type": "integer", "minimum": 0, "maximum": 4294967295, "default": 100, "description": "Maximum concurrent bidirectional streams per HTTP/3 connection. Restart required." },
@@ -74,7 +74,7 @@
         "http3_max_field_section_size": { "type": "integer", "minimum": 1024, "maximum": 196608, "default": 65536, "description": "Maximum decoded HTTP/3 header section size in bytes. Restart required." },
         "http3_receive_window": { "type": "integer", "minimum": 0, "maximum": 4294967295, "default": 8388608, "description": "Connection-level QUIC receive window in bytes (default 8 MiB). Restart required." },
         "http3_stream_receive_window": { "type": "integer", "minimum": 0, "maximum": 4294967295, "default": 1048576, "description": "Per-stream QUIC receive window in bytes (default 1 MiB). Restart required." },
-        "http3_keep_alive_interval": { "type": ["string", "null"], "format": "axle-duration", "default": null, "description": "Optional QUIC keep-alive PING interval. Off when unset. Restart required." }
+        "http3_keep_alive_interval": { "type": ["string", "null"], "format": "axle-duration", "default": null, "description": "Optional QUIC keep-alive PING interval. Off when unset. Must be greater than 0. Restart required." }
       }
     },
     "TlsConfig": {
@@ -358,7 +358,7 @@
         "listener_protocol": { "type": ["string", "null"], "enum": ["http", "https", null], "default": null, "description": "Restrict this route to the plain-HTTP or TLS listener. Unset matches both." },
         "match_headers": { "type": "array", "items": { "$ref": "#/$defs/HeaderMatch" }, "default": [], "description": "Exact request header matchers required for this route to match." },
         "match_query_params": { "type": "array", "items": { "$ref": "#/$defs/QueryParamMatch" }, "default": [], "description": "Exact query parameter matchers required for this route to match." },
-        "timeout": { "type": ["string", "null"], "format": "axle-duration", "default": null, "description": "End-to-end timeout for this endpoint. Inherits `server.timeout`." },
+        "timeout": { "type": ["string", "null"], "format": "axle-duration", "default": null, "description": "End-to-end timeout for this endpoint. Inherits `server.timeout`. Must be greater than 0." },
         "max_body_bytes": { "type": ["integer", "null"], "minimum": 1, "default": null, "description": "Body size limit in bytes for this endpoint. Inherits `server.max_body_bytes`." },
         "access_log": { "type": ["boolean", "null"], "default": null, "description": "Access logging for this endpoint. Inherits `server.access_log`." },
         "output_encoding": { "type": "string", "enum": ["json", "no-op"], "default": "json", "description": "`json` aggregates and transforms backend JSON; `no-op` streams a single backend untouched." },
@@ -370,7 +370,7 @@
         "response_headers": { "type": "object", "additionalProperties": { "type": "string" }, "default": {}, "description": "Static headers appended to responses. Merged over the global map." },
         "set_response_headers": { "type": "object", "additionalProperties": { "type": "string" }, "default": {}, "description": "Static headers set or overwritten on responses. Merged over the global map." },
         "remove_response_headers": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Upstream response headers stripped before returning to clients. Merged with the global list." },
-        "cache_ttl": { "type": ["string", "null"], "format": "axle-duration", "default": null, "description": "In-memory response cache TTL for GET/HEAD. Off when unset; bypassed when auth is active." },
+        "cache_ttl": { "type": ["string", "null"], "format": "axle-duration", "default": null, "description": "In-memory response cache TTL for GET/HEAD. Off when unset; bypassed when auth is active. Must be greater than 0." },
         "cache_max_bytes": { "type": ["integer", "null"], "minimum": 1, "default": null, "description": "Response cache budget in bytes for this endpoint. Inherits `server.cache_max_bytes`." },
         "cache_stale_while_revalidate": { "type": ["string", "null"], "format": "axle-duration", "default": null, "description": "Window after `cache_ttl` in which stale entries are served while refreshing. `0s` disables a server default." },
         "compression": { "anyOf": [{ "$ref": "#/$defs/CompressionConfig" }, { "type": "null" }], "default": null, "description": "Compression override. Inherits `server.compression`." },
@@ -459,8 +459,8 @@
         "strip_prefix": { "type": ["string", "null"], "default": null, "examples": ["/api/v1"], "description": "Leading path prefix removed from the upstream path." },
         "add_prefix": { "type": ["string", "null"], "default": null, "examples": ["/internal/v2"], "description": "Path prefix prepended to the upstream path after `strip_prefix`." },
         "method": { "type": ["string", "null"], "default": null, "examples": ["GET", "POST", "PUT", "PATCH", "DELETE"], "description": "Method sent to this backend. Unset keeps the request method." },
-        "timeout": { "type": ["string", "null"], "format": "axle-duration", "default": null, "description": "Timeout per attempt for this backend. Inherits the endpoint timeout." },
-        "connect_timeout": { "type": ["string", "null"], "format": "axle-duration", "default": null, "description": "TCP connect timeout for this backend. Inherits `server.connect_timeout`." },
+        "timeout": { "type": ["string", "null"], "format": "axle-duration", "default": null, "description": "Timeout per attempt for this backend. Inherits the endpoint timeout. Must be greater than 0." },
+        "connect_timeout": { "type": ["string", "null"], "format": "axle-duration", "default": null, "description": "TCP connect timeout for this backend. Inherits `server.connect_timeout`. Must be greater than 0." },
         "host_header": { "type": ["string", "null"], "default": null, "description": "Fixed `Host` header sent upstream. Mutually exclusive with `preserve_host`." },
         "preserve_host": { "type": "boolean", "default": false, "description": "Forward the client's `Host` header upstream. Mutually exclusive with `host_header`." },
         "group": { "type": ["string", "null"], "default": null, "examples": ["profile"], "description": "Nest this backend's JSON under this key in the merged response." },
@@ -484,7 +484,7 @@
         "pool_max_idle_per_host": { "type": ["integer", "null"], "minimum": 0, "default": null, "description": "Idle connections kept per host for this backend. Inherits the server setting." },
         "pool_idle_timeout": { "type": ["string", "null"], "format": "axle-duration", "default": null, "description": "Idle pool timeout for this backend. Inherits the server setting." },
         "http2_keep_alive_interval": { "type": ["string", "null"], "format": "axle-duration", "default": null, "description": "HTTP/2 PING interval for this backend. Inherits the server setting; `0s` disables it." },
-        "http2_keep_alive_timeout": { "type": ["string", "null"], "format": "axle-duration", "default": null, "description": "HTTP/2 PING acknowledgement timeout for this backend. Inherits the server setting." },
+        "http2_keep_alive_timeout": { "type": ["string", "null"], "format": "axle-duration", "default": null, "description": "HTTP/2 PING acknowledgement timeout for this backend. Inherits the server setting. Must be greater than 0." },
         "tls": { "anyOf": [{ "$ref": "#/$defs/BackendTlsConfig" }, { "type": "null" }], "default": null, "description": "Upstream TLS and mTLS settings for this backend." },
         "health_check": { "anyOf": [{ "$ref": "#/$defs/HealthCheckConfig" }, { "type": "null" }], "default": null, "description": "Active background HTTP health probes per host." },
         "outlier_detection": { "anyOf": [{ "$ref": "#/$defs/OutlierDetectionConfig" }, { "type": "null" }], "default": null, "description": "Passive ejection of hosts after consecutive failures." }
@@ -578,8 +578,8 @@
       "properties": {
         "consecutive_failures": { "type": "integer", "minimum": 1, "maximum": 4294967295, "default": 5, "description": "Consecutive connect, timeout, or 5xx failures before a host is ejected." },
         "base_ejection_time": { "type": "string", "format": "axle-duration", "default": "30s", "description": "Initial ejection duration, doubled on repeated ejections. Must be greater than 0." },
-        "max_ejection_time": { "type": "string", "format": "axle-duration", "default": "300s", "description": "Upper cap on the ejection duration. Must be at least `base_ejection_time`." },
-        "ejection_decay": { "type": ["string", "null"], "format": "axle-duration", "default": null, "description": "Healthy time needed to reduce the ejection backoff by one step. Defaults to `base_ejection_time`." }
+        "max_ejection_time": { "type": "string", "format": "axle-duration", "default": "300s", "description": "Upper cap on the ejection duration. Must be at least `base_ejection_time`. Must be greater than 0." },
+        "ejection_decay": { "type": ["string", "null"], "format": "axle-duration", "default": null, "description": "Healthy time needed to reduce the ejection backoff by one step. Defaults to `base_ejection_time`. Must be greater than 0." }
       }
     },
     "L4Config": {
@@ -602,7 +602,7 @@
       "required": ["listen", "backends"],
       "properties": {
         "listen": { "type": "string", "examples": ["0.0.0.0:5432"], "description": "Local `ip:port` to listen on." },
-        "backends": { "type": "array", "items": { "type": "string" }, "minItems": 1, "examples": [["10.0.0.10:5432"]], "description": "Upstream `host:port` targets, tried in order on connect failure." },
+        "backends": { "type": "array", "items": { "type": "string" }, "minItems": 1, "examples": [["10.0.0.10:5432"]], "description": "Upstream `host:port` targets. The first backend is picked by round-robin, or by client-IP hash with `sticky_ip`; on connect failure up to 4 backends in total are tried." },
         "proxy_protocol": { "type": ["string", "null"], "enum": ["v1", "v2", null], "default": null, "description": "Send a PROXY protocol header to the upstream." },
         "sticky_ip": { "type": "boolean", "default": false, "description": "Pin each client IP to the same backend." }
       }
