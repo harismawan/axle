@@ -3922,3 +3922,39 @@ l4:
         );
     }
 }
+
+#[test]
+fn checked_in_axle_yaml_and_k8s_configmap_are_valid() {
+    use std::path::Path;
+
+    let env_fn = |k: &str| match k {
+        "JWT_SECRET" => Some("0123456789abcdef0123456789abcdef".to_string()),
+        "INTERNAL_API_KEY" => Some("test-internal-api-key".to_string()),
+        _ => None,
+    };
+
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+
+    // 1. Validate checked-in root `axle.yaml`
+    let root_yaml =
+        std::fs::read_to_string(manifest_dir.join("axle.yaml")).expect("read checked-in axle.yaml");
+    let root_cfg = GatewayConfig::from_yaml_str_with_env(&root_yaml, &env_fn)
+        .expect("checked-in axle.yaml must parse and validate");
+    GatewayState::from_config_for_check(&root_cfg)
+        .expect("checked-in axle.yaml must compile cleanly");
+
+    // 2. Validate embedded `axle.yaml` inside `deploy/k8s/configmap.yaml`
+    let cm_raw = std::fs::read_to_string(manifest_dir.join("deploy/k8s/configmap.yaml"))
+        .expect("read deploy/k8s/configmap.yaml");
+    let mut lines = cm_raw.lines();
+    let found_key = lines.any(|l| l.trim() == "axle.yaml: |");
+    assert!(found_key, "configmap.yaml must contain `axle.yaml: |`");
+    let embedded: String = lines
+        .map(|l| l.strip_prefix("    ").unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let cm_cfg = GatewayConfig::from_yaml_str_with_env(&embedded, &env_fn)
+        .expect("embedded deploy/k8s/configmap.yaml axle.yaml must parse and validate");
+    GatewayState::from_config_for_check(&cm_cfg)
+        .expect("embedded deploy/k8s/configmap.yaml axle.yaml must compile cleanly");
+}

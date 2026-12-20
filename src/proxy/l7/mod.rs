@@ -797,26 +797,32 @@ impl GatewayState {
                 .all_endpoints()
                 .map(|ep| ep.metrics_key.clone())
                 .collect();
-            let active_backends: std::collections::HashSet<(String, usize)> = compiled
-                .all_endpoints()
-                .flat_map(|ep| {
-                    let key = ep.metrics_key.clone();
-                    let fb_keys = (0..ep.fallback_backends.len()).map({
-                        let key = key.clone();
-                        move |idx| (key.clone(), 1_000_000usize.saturating_add(idx))
-                    });
-                    let mirror_key = ep.mirror.as_ref().map(|_| (key.clone(), usize::MAX));
-                    let extra_mirror_keys = (0..ep.extra_mirrors.len()).map({
-                        let key = key.clone();
-                        move |idx| (key.clone(), usize::MAX - 1 - idx)
-                    });
-                    (0..ep.backends.len())
-                        .map(move |idx| (key.clone(), idx))
-                        .chain(fb_keys)
-                        .chain(mirror_key)
-                        .chain(extra_mirror_keys)
-                })
-                .collect();
+            let active_backends: std::collections::HashSet<(String, crate::metrics::BackendSlot)> =
+                compiled
+                    .all_endpoints()
+                    .flat_map(|ep| {
+                        let key = ep.metrics_key.clone();
+                        let fb_keys = (0..ep.fallback_backends.len()).map({
+                            let key = key.clone();
+                            move |idx| (key.clone(), crate::metrics::BackendSlot::Fallback(idx))
+                        });
+                        let mirror_key = ep
+                            .mirror
+                            .as_ref()
+                            .map(|_| (key.clone(), crate::metrics::BackendSlot::Mirror));
+                        let extra_mirror_keys = (0..ep.extra_mirrors.len()).map({
+                            let key = key.clone();
+                            move |idx| (key.clone(), crate::metrics::BackendSlot::ExtraMirror(idx))
+                        });
+                        (0..ep.backends.len())
+                            .map(move |idx| {
+                                (key.clone(), crate::metrics::BackendSlot::Primary(idx))
+                            })
+                            .chain(fb_keys)
+                            .chain(mirror_key)
+                            .chain(extra_mirror_keys)
+                    })
+                    .collect();
             metrics.prune_unused(&active_endpoints, &active_backends);
 
             if resets.is_empty() {
@@ -1322,24 +1328,25 @@ fn append_operational_metrics(
             .backends
             .iter()
             .enumerate()
-            .map(|(i, b)| (i.to_string(), b))
+            .map(|(i, b)| (crate::metrics::BackendSlot::Primary(i).prom_label(), b))
             .chain(
                 ep.fallback_backends
                     .iter()
                     .enumerate()
-                    .map(|(i, b)| (format!("fallback-{i}"), b)),
+                    .map(|(i, b)| (crate::metrics::BackendSlot::Fallback(i).prom_label(), b)),
             )
-            .chain(
-                ep.mirror
-                    .as_ref()
-                    .map(|m| ("mirror".to_string(), m.backend.as_ref())),
-            )
-            .chain(
-                ep.extra_mirrors
-                    .iter()
-                    .enumerate()
-                    .map(|(i, m)| (format!("mirror-{}", i + 1), m.backend.as_ref())),
-            );
+            .chain(ep.mirror.as_ref().map(|m| {
+                (
+                    crate::metrics::BackendSlot::Mirror.prom_label(),
+                    m.backend.as_ref(),
+                )
+            }))
+            .chain(ep.extra_mirrors.iter().enumerate().map(|(i, m)| {
+                (
+                    crate::metrics::BackendSlot::ExtraMirror(i).prom_label(),
+                    m.backend.as_ref(),
+                )
+            }));
 
         for (b_label, backend) in indexed_backends {
             if let Some(pool) = &backend.health_pool {

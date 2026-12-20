@@ -1143,7 +1143,7 @@ impl CompiledBackend {
         server_cfg: &ServerConfig,
         ep_id: &EndpointId,
         ep_metrics_key: &str,
-        backend_idx: usize,
+        backend_slot: crate::metrics::BackendSlot,
         merged_ep_req_headers: &HashMap<HeaderName, HeaderValue>,
         ep_add_req_headers: &[(HeaderName, HeaderValue)],
         ep_remove_req_headers: &[HeaderName],
@@ -1153,6 +1153,7 @@ impl CompiledBackend {
         resets: &mut Vec<String>,
         cluster: Option<&Arc<ClusterHandle>>,
     ) -> Result<Self, ConfigError> {
+        let backend_idx = backend_slot.stable_index();
         let hosts: Vec<String> = cfg
             .hosts
             .iter()
@@ -1530,7 +1531,7 @@ impl CompiledBackend {
             discovery: cfg.discovery.clone(),
             cluster_health_pool_id,
             cluster_cb_id,
-            metrics: registry.register_backend_key(ep_metrics_key, backend_idx),
+            metrics: registry.register_backend_slot(ep_metrics_key, backend_slot),
         })
     }
 
@@ -3856,7 +3857,7 @@ impl CompiledEndpoint {
                 defaults.server,
                 &ep_id,
                 &metrics_key,
-                b_idx,
+                crate::metrics::BackendSlot::Primary(b_idx),
                 &merged_req_hdrs,
                 &add_request_headers,
                 &remove_request_headers,
@@ -3876,7 +3877,7 @@ impl CompiledEndpoint {
                 defaults.server,
                 &ep_id,
                 &metrics_key,
-                1_000_000usize.saturating_add(idx),
+                crate::metrics::BackendSlot::Fallback(idx),
                 &merged_req_hdrs,
                 &add_request_headers,
                 &remove_request_headers,
@@ -3889,7 +3890,7 @@ impl CompiledEndpoint {
         }
 
         let mut compile_mirror = |m: &super::MirrorConfig,
-                                  slot_idx: usize|
+                                  slot: crate::metrics::BackendSlot|
          -> Result<Arc<CompiledMirror>, ConfigError> {
             if !m.percentage.is_finite() || !(0.0..=100.0).contains(&m.percentage) {
                 return Err(ConfigError::Compile(format!(
@@ -3904,7 +3905,7 @@ impl CompiledEndpoint {
                 defaults.server,
                 &ep_id,
                 &metrics_key,
-                slot_idx,
+                slot,
                 &merged_req_hdrs,
                 &add_request_headers,
                 &remove_request_headers,
@@ -3923,12 +3924,15 @@ impl CompiledEndpoint {
         };
 
         let mirror = match &cfg.mirror {
-            Some(m) => Some(compile_mirror(m, usize::MAX)?),
+            Some(m) => Some(compile_mirror(m, crate::metrics::BackendSlot::Mirror)?),
             None => None,
         };
         let mut extra_mirrors = Vec::with_capacity(cfg.extra_mirrors.len());
         for (idx, m) in cfg.extra_mirrors.iter().enumerate() {
-            extra_mirrors.push(compile_mirror(m, usize::MAX - 1 - idx)?);
+            extra_mirrors.push(compile_mirror(
+                m,
+                crate::metrics::BackendSlot::ExtraMirror(idx),
+            )?);
         }
 
         let (cache, cluster_cache) = match cfg.cache_ttl {

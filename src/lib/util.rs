@@ -5,6 +5,10 @@ use sha2::{Digest, Sha256};
 use std::io::{self, Read as _};
 use std::path::Path;
 
+/// 64-byte cache-line-aligned wrapper preventing false sharing across hot atomics and sharded locks.
+#[repr(align(64))]
+pub(crate) struct CachePadded<T>(pub(crate) T);
+
 /// Open and read a regular file up to `max_bytes` using `O_NONBLOCK` on Unix (preventing hangs
 /// on FIFOs or device nodes like `/dev/zero`). When `follow_symlinks` is `false`, `O_NOFOLLOW`
 /// is also set on Unix so symlink targets are rejected immediately.
@@ -364,5 +368,89 @@ mod tests {
         let t0 = LogThrottle::new(0);
         assert_eq!(t0.should_log(), Some(0));
         assert_eq!(t0.should_log(), Some(0));
+    }
+
+    #[test]
+    fn hex_percent_encode_and_ip_net_canonicalization() {
+        assert_eq!(hex_nibble(b'0'), Some(0));
+        assert_eq!(hex_nibble(b'a'), Some(10));
+        assert_eq!(hex_nibble(b'F'), Some(15));
+        assert_eq!(hex_nibble(b'g'), None);
+
+        assert_eq!(
+            percent_encode_unreserved("a-Z_0.9~ /?&=%"),
+            "a-Z_0.9~%20%2F%3F%26%3D%25"
+        );
+
+        let mapped: IpNet = "::ffff:10.20.30.40/120".parse().unwrap();
+        assert_eq!(canonicalize_ip_net(mapped).to_string(), "10.20.30.0/24");
+
+        let host_v4: IpNet = "192.168.1.99/24".parse().unwrap();
+        assert_eq!(canonicalize_ip_net(host_v4).to_string(), "192.168.1.0/24");
+
+        let v6: IpNet = "2001:db8::1234/64".parse().unwrap();
+        assert_eq!(canonicalize_ip_net(v6).to_string(), "2001:db8::/64");
+    }
+
+    #[test]
+    fn date_math_leap_years_and_imf_fixdate_validation() {
+        // Leap day 2024-02-29 round-trips; non-leap 2025-02-29 is rejected
+        let leap = civil_utc_to_unix(2024, 2, 29, 12, 34, 56).expect("2024 is leap");
+        assert_eq!(unix_to_utc_ymdhms(leap), (2024, 2, 29, 12, 34, 56));
+        assert_eq!(civil_utc_to_unix(2025, 2, 29, 0, 0, 0), None);
+        assert!(civil_utc_to_unix(2000, 2, 29, 0, 0, 0).is_some());
+        assert_eq!(civil_utc_to_unix(2100, 2, 29, 0, 0, 0), None);
+
+        let ts = parse_imf_fixdate_unix("Fri, 18 Dec 2026 07:12:08 GMT").unwrap();
+        assert_eq!(unix_to_utc_ymdhms(ts), (2026, 12, 18, 7, 12, 8));
+        assert_eq!(
+            parse_imf_fixdate_unix("Fri, 18 Dec 2026 07:12:08 UTC"),
+            None
+        );
+        assert_eq!(
+            parse_imf_fixdate_unix("Fri, 32 Dec 2026 07:12:08 GMT"),
+            None
+        );
+    }
+
+    #[test]
+    fn read_bounded_regular_file_enforces_limit_regular_type_and_symlink_policy() {
+        let dir = std::env::temp_dir().join(format!(
+            "axle-util-read-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.txt");
+        std::fs::write(&file, b"0123456789").unwrap();
+
+        assert_eq!(
+            read_bounded_regular_file(&file, "sample", 10, false).unwrap(),
+            b"0123456789"
+        );
+        // Exceeding max_bytes fails closed with InvalidData
+        let err = read_bounded_regular_file(&file, "sample", 9, false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        // Directory is rejected as non-regular file
+        assert!(read_bounded_regular_file(&dir, "dir", 1024, false).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.txt");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert!(
+                read_bounded_regular_file(&link, "link", 64, false).is_err(),
+                "symlink must be rejected when follow_symlinks=false"
+            );
+            assert_eq!(
+                read_bounded_regular_file(&link, "link", 64, true).unwrap(),
+                b"0123456789"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

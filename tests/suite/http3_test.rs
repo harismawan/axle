@@ -635,3 +635,199 @@ endpoints:
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), server_task).await;
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_http3_disabled_with_proxy_protocol_and_empty_data_frame_flood_rejected() {
+    // 1. Combining UDP-based HTTP/3 with TCP-only inbound PROXY protocol must suppress `Alt-Svc`
+    //    and skip binding the UDP QUIC listener at runtime (so raw UDP peers cannot skew ClientIP).
+    let tmp = std::env::temp_dir().join(format!(
+        "axle-h3-empty-frames-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let (cert_pem, key_pem, cert_der) = make_self_signed_cert("h3empty.example.com");
+    let cert_path = tmp.join("c.crt");
+    let key_path = tmp.join("c.key");
+    std::fs::write(&cert_path, &cert_pem).unwrap();
+    std::fs::write(&key_path, &key_pem).unwrap();
+
+    let pp_addr: SocketAddr = {
+        let mut chosen = None;
+        for _ in 0..16 {
+            let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let addr = udp.local_addr().unwrap();
+            if TcpListener::bind(addr).await.is_ok() {
+                drop(udp);
+                chosen = Some(addr);
+                break;
+            }
+        }
+        chosen.expect("find free TCP+UDP port for proxy_protocol test")
+    };
+    let pp_yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "{pp_addr}"
+  http3: true
+  proxy_protocol: true
+  trusted_proxies: ["127.0.0.1/32"]
+  tls:
+    cert_path: "{}"
+    key_path: "{}"
+endpoints:
+  - path: "/ok"
+    method: "GET"
+    static_status: 503
+"#,
+        cert_path.display(),
+        key_path.display()
+    );
+    let pp_cfg = GatewayConfig::from_yaml_str(&pp_yaml).expect("valid config with http3+pp");
+    let pp_state = GatewayState::from_config(&pp_cfg).expect("compile http3+pp state");
+    assert!(
+        pp_state.config.alt_svc_header.is_none(),
+        "Alt-Svc header must be suppressed when server.proxy_protocol is enabled"
+    );
+    let pp_tls = build_tls_acceptor(pp_cfg.server.tls.as_ref().unwrap()).unwrap();
+    let (pp_stop_tx, pp_stop_rx) = oneshot::channel::<()>();
+    let pp_task = tokio::spawn(async move {
+        let _ = run_server_with_tls_holder(
+            Arc::new(ArcSwap::from_pointee(pp_state)),
+            Arc::new(ArcSwap::from_pointee(Some(pp_tls))),
+            async move {
+                let _ = pp_stop_rx.await;
+            },
+        )
+        .await;
+    });
+    // Wait until TCP listener is listening on pp_addr, then prove UDP port was NOT bound by HTTP/3.
+    let mut tcp_ready = false;
+    for _ in 0..40 {
+        if tokio::net::TcpStream::connect(pp_addr).await.is_ok() {
+            tcp_ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(tcp_ready, "TCP listener with proxy_protocol became ready");
+    assert!(
+        std::net::UdpSocket::bind(pp_addr).is_ok(),
+        "HTTP/3 UDP socket must NOT be bound when server.proxy_protocol is enabled"
+    );
+    let _ = pp_stop_tx.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), pp_task).await;
+
+    // 2. Empty DATA frame DoS cap on streaming HTTP/3 request body (no Content-Length)
+    let (up_addr, _up_stop) = start_echo_upstream().await;
+
+    let listen_addr: SocketAddr = {
+        let mut chosen = None;
+        for _ in 0..16 {
+            let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let addr = udp.local_addr().unwrap();
+            if TcpListener::bind(addr).await.is_ok() {
+                drop(udp);
+                chosen = Some(addr);
+                break;
+            }
+        }
+        chosen.expect("find free TCP+UDP port")
+    };
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "{listen_addr}"
+  timeout: "5s"
+  tls:
+    cert_path: "{}"
+    key_path: "{}"
+    http3: true
+endpoints:
+  - path: "/stream"
+    method: "POST"
+    output_encoding: "no-op"
+    backends:
+      - hosts: ["http://{up_addr}"]
+"#,
+        cert_path.display(),
+        key_path.display()
+    );
+    let cfg = GatewayConfig::from_yaml_str(&yaml).unwrap();
+    let initial_tls = build_tls_acceptor(cfg.server.tls.as_ref().unwrap()).unwrap();
+    let tls_holder: TlsAcceptorHolder = Arc::new(ArcSwap::from_pointee(Some(initial_tls)));
+    let state_holder = Arc::new(ArcSwap::from_pointee(
+        GatewayState::from_config(&cfg).unwrap(),
+    ));
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let srv_state = Arc::clone(&state_holder);
+    let srv_tls = Arc::clone(&tls_holder);
+    let server_task = tokio::spawn(async move {
+        let _ = run_server_with_tls_holder(srv_state, srv_tls, async move {
+            let _ = stop_rx.await;
+        })
+        .await;
+    });
+
+    let ep = build_h3_client_endpoint(cert_der);
+    let mut conn_opt = None;
+    for _ in 0..40 {
+        if let Ok(connecting) = ep.connect(listen_addr, "h3empty.example.com") {
+            if let Ok(c) = connecting.await {
+                conn_opt = Some(c);
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let conn = conn_opt.expect("QUIC connection established");
+    let (mut driver, mut send_req) = h3::client::new(h3_quinn::Connection::new(conn))
+        .await
+        .unwrap();
+    let driver_task = tokio::spawn(async move {
+        let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+
+    // Send consecutive empty DATA frames (exceeding `MAX_CONSECUTIVE_EMPTY_DATA_FRAMES = 4`
+    // in `src/lib/http3.rs`): server must reject/abort rather than spinning forever.
+    let req = Request::builder()
+        .method("POST")
+        .uri("https://h3empty.example.com/stream")
+        .body(())
+        .unwrap();
+    let mut stream = send_req.send_request(req).await.unwrap();
+    let mut rejected = false;
+    for _ in 0..40 {
+        if stream.send_data(Bytes::new()).await.is_err() {
+            rejected = true;
+            break;
+        }
+    }
+    if !rejected {
+        let _ = stream.finish().await;
+        match stream.recv_response().await {
+            Ok(resp) => {
+                assert!(
+                    resp.status().is_client_error() || resp.status().is_server_error(),
+                    "excessive empty H3 DATA frames must not succeed, got {}",
+                    resp.status()
+                );
+            }
+            Err(_) => {
+                // Stream reset / H3 error is expected rejection
+            }
+        }
+    }
+
+    drop(send_req);
+    driver_task.abort();
+    let _ = stop_tx.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), server_task).await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}

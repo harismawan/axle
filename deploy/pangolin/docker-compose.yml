@@ -62,3 +62,5 @@ services:
       # Reuses existing Traefik acme.json automatically on first boot (zero LE rate-limit hits)
       # and stores Axle's renewed ACME account/certs here.
       - ./config/letsencrypt:/letsencrypt
+      # Required if uncommenting `--access-log-file=/var/log/axle/access.log` above (`read_only: true`):
+      # - ./logs/axle:/var/log/axle

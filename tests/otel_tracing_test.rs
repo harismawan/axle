@@ -104,7 +104,7 @@ endpoints:
       - hosts: ["{upstream_url}"]
         url_pattern: "/flaky/{{id}}"
         retries: 1
-        retry_backoff: "1ms"
+        retry_backoff: "200ms"
   - path: "/v1/fanout/{{id}}"
     method: "GET"
     output_encoding: "json"
@@ -193,6 +193,22 @@ endpoints:
     assert_eq!(
         attr_i64(client_spans[0], "http.response.status_code"),
         Some(500)
+    );
+    let attempt0_dur = client_spans[0]
+        .end_time
+        .duration_since(client_spans[0].start_time)
+        .unwrap_or_default();
+    assert!(
+        attempt0_dur < std::time::Duration::from_millis(80),
+        "attempt 0 span duration ({attempt0_dur:?}) must exclude 200ms (100-200ms jittered) retry backoff sleep"
+    );
+    let inter_attempt_gap = client_spans[1]
+        .start_time
+        .duration_since(client_spans[0].end_time)
+        .unwrap_or_default();
+    assert!(
+        inter_attempt_gap >= std::time::Duration::from_millis(80),
+        "expected backoff gap >= 80ms between attempt 0 end and attempt 1 start, got {inter_attempt_gap:?}"
     );
     assert_eq!(attr_str(client_spans[1], "outcome"), Some("ok"));
     assert_eq!(
@@ -394,5 +410,50 @@ async fn test_otel_otlp_http_exporter_delivers_batch_with_headers_on_shutdown() 
     assert!(
         batches[0].body_len > 0,
         "protobuf payload must be non-empty"
+    );
+}
+
+#[tokio::test]
+async fn test_otel_sample_ratio_zero_exports_no_spans() {
+    let received = Arc::new(AtomicUsize::new(0));
+    let rec_c = Arc::clone(&received);
+
+    let collector_url = spawn_mock_server(move |_req| {
+        let rec_c = Arc::clone(&rec_c);
+        async move {
+            rec_c.fetch_add(1, Ordering::SeqCst);
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(Full::new(Bytes::new()))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let cfg = TracingConfig {
+        enabled: true,
+        otlp_endpoint: Some(format!("{collector_url}/v1/traces")),
+        protocol: Some(OtlpProtocol::Http),
+        service_name: Some("axle-zero-sample".to_string()),
+        sample_ratio: 0.0,
+        headers: HashMap::new(),
+        trust_incoming_trace: false,
+    };
+
+    let provider = build_tracer_provider(&cfg, "axle").unwrap();
+    let tracer = provider.tracer("axle-zero-sample");
+    for _ in 0..5 {
+        tracer.in_span("unsampled_span", |_cx| {});
+    }
+
+    let guard = TelemetryGuard::enabled(provider);
+    tokio::task::spawn_blocking(move || guard.shutdown())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        received.load(Ordering::SeqCst),
+        0,
+        "sample_ratio=0.0 must export zero span batches"
     );
 }

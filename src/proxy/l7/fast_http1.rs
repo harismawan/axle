@@ -322,12 +322,6 @@ fn is_thread_per_core() -> bool {
     THREAD_PER_CORE.with(Cell::get)
 }
 
-/// Clear all thread-local pooled connections (useful in tests or shutdown).
-#[allow(dead_code)]
-pub(crate) fn clear_thread_pool() {
-    FAST_H1_POOL.with(|p| p.borrow_mut().hosts.clear());
-}
-
 fn resolve_connect_target(target_uri: &Uri) -> Result<(&str, u16), (StatusCode, String)> {
     let host_raw = target_uri.host().ok_or_else(|| {
         (

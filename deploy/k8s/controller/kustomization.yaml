@@ -7,3 +7,8 @@ resources:
   - deployment.yaml
   - networkpolicy.yaml
   - pdb.yaml
+
+# Pin the released image tag (or digest) here when deploying:
+images:
+  - name: ghcr.io/harismawan/axle
+    newTag: "0.2.0"

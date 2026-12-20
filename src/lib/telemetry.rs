@@ -33,6 +33,7 @@ const MAX_OTLP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 pub struct TelemetryGuard {
     provider: Option<SdkTracerProvider>,
     shutdown_done: AtomicBool,
+    fmt_error_enabled: bool,
 }
 
 impl TelemetryGuard {
@@ -40,6 +41,7 @@ impl TelemetryGuard {
         Self {
             provider: None,
             shutdown_done: AtomicBool::new(true),
+            fmt_error_enabled: true,
         }
     }
 
@@ -47,7 +49,20 @@ impl TelemetryGuard {
         Self {
             provider: Some(provider),
             shutdown_done: AtomicBool::new(false),
+            fmt_error_enabled: true,
         }
+    }
+
+    fn with_fmt_error_enabled(mut self, enabled: bool) -> Self {
+        self.fmt_error_enabled = enabled;
+        self
+    }
+
+    /// Returns `true` when the installed `fmt` log layer will emit `ERROR` events from the `axle`
+    /// binary target (independent of the OpenTelemetry span layer filter).
+    #[inline]
+    pub fn fmt_error_enabled(&self) -> bool {
+        self.fmt_error_enabled
     }
 
     pub fn force_flush(&self) {
@@ -294,6 +309,31 @@ pub fn build_tracer_provider(
     Ok(provider)
 }
 
+fn fmt_filter_enables_axle_error(filter: &EnvFilter) -> bool {
+    struct AxleErrorCallsite;
+    static AXLE_ERROR_CALLSITE: AxleErrorCallsite = AxleErrorCallsite;
+    static META: tracing::Metadata<'static> = tracing::Metadata::new(
+        "axle_fatal",
+        "axle",
+        tracing::Level::ERROR,
+        None,
+        None,
+        None,
+        tracing::field::FieldSet::new(&[], tracing::callsite::Identifier(&AXLE_ERROR_CALLSITE)),
+        tracing::metadata::Kind::EVENT,
+    );
+    impl tracing::Callsite for AxleErrorCallsite {
+        fn set_interest(&self, _: tracing::subscriber::Interest) {}
+        fn metadata(&self) -> &tracing::Metadata<'static> {
+            &META
+        }
+    }
+    tracing_subscriber::layer::Filter::<tracing_subscriber::Registry>::callsite_enabled(
+        filter, &META,
+    )
+    .is_always()
+}
+
 /// Initialize the global `tracing` subscriber for logging and optional OpenTelemetry OTLP export.
 /// When `tracing_cfg.enabled` is `false`, no OpenTelemetry layer or exporter is installed.
 pub fn init_logging_and_tracing(
@@ -307,6 +347,7 @@ pub fn init_logging_and_tracing(
             ConfigError::Compile(format!("invalid logging.level '{}': {e}", logging.level))
         })?,
     };
+    let fmt_error_enabled = fmt_filter_enables_axle_error(&filter);
 
     if !tracing_cfg.enabled {
         match logging.format {
@@ -329,14 +370,14 @@ pub fn init_logging_and_tracing(
                     })?;
             }
         }
-        return Ok(TelemetryGuard::disabled());
+        return Ok(TelemetryGuard::disabled().with_fmt_error_enabled(fmt_error_enabled));
     }
 
     let provider = build_tracer_provider(tracing_cfg, default_service_name)?;
     let tracer = provider.tracer("axle");
     // Construct guard BEFORE `try_init()` so its `Drop` shuts down the batch exporter thread
     // cleanly if installing the global subscriber fails.
-    let guard = TelemetryGuard::enabled(provider);
+    let guard = TelemetryGuard::enabled(provider).with_fmt_error_enabled(fmt_error_enabled);
     // Apply per-layer filtering: `EnvFilter` controls log output only, while OpenTelemetry
     // always receives Axle `INFO` spans (even when `logging.level: warn`/`error`) and never
     // exports noisy internal hyper/h2/tonic debug spans when `logging.level: debug`.
@@ -443,4 +484,28 @@ pub fn extract_span_trace_headers(span: &tracing::Span) -> TraceHeaders {
     let cx = span.context();
     TraceContextPropagator::new().inject_context(&cx, &mut out);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fmt_filter_enables_axle_error_detects_suppressed_filters() {
+        assert!(fmt_filter_enables_axle_error(
+            &EnvFilter::try_new("info").unwrap()
+        ));
+        assert!(fmt_filter_enables_axle_error(
+            &EnvFilter::try_new("error").unwrap()
+        ));
+        assert!(fmt_filter_enables_axle_error(
+            &EnvFilter::try_new("axle=error").unwrap()
+        ));
+        assert!(!fmt_filter_enables_axle_error(
+            &EnvFilter::try_new("off").unwrap()
+        ));
+        assert!(!fmt_filter_enables_axle_error(
+            &EnvFilter::try_new("axle::proxy=debug").unwrap()
+        ));
+    }
 }

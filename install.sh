@@ -8,8 +8,9 @@
 #
 # Environment variables:
 #   AXLE_VERSION      Version tag to install (default: latest; accepts 0.1.0 or v0.1.0)
-#   AXLE_FLAVOR       Binary flavor: 'full' (default, includes `axle kube`) or 'standalone' (opt-out K8s)
+#   AXLE_FLAVOR       Binary flavor: 'full' (default, includes `axle kube` & `axle pangolin`) or 'standalone' (YAML-only)
 #   AXLE_NO_K8S       Set to '1' or 'true' to install the standalone binary (shorthand for AXLE_FLAVOR=standalone)
+#   AXLE_VERIFY_SIG   Set to '1' or 'true' to verify checksums.txt keyless Cosign signature bundle (requires cosign)
 #   AXLE_INSTALL_DIR  Target directory (default: /usr/local/bin for root, else $XDG_BIN_HOME or $HOME/.local/bin)
 #   AXLE_REPO         GitHub repository (default: harismawan/axle)
 #   AXLE_BASE_URL     Override release base URL (default: https://github.com/$AXLE_REPO)
@@ -21,6 +22,7 @@ VERSION="${AXLE_VERSION:-latest}"
 FLAVOR="${AXLE_FLAVOR:-}"
 FLAVOR_CLI="0"
 NO_K8S="${AXLE_NO_K8S:-}"
+VERIFY_SIG="${AXLE_VERIFY_SIG:-0}"
 INSTALL_DIR="${AXLE_INSTALL_DIR:-}"
 BASE_URL="${AXLE_BASE_URL:-}"
 TMP_DIR=""
@@ -39,11 +41,12 @@ Options:
       --standalone         Install standalone YAML-only binary (omits both K8s & Pangolin control planes; `--no-default-features`)
       --no-k8s             Alias for --standalone (omits both K8s & Pangolin control planes)
       --flavor <FLAVOR>    Binary flavor: 'full' (default) or 'standalone'
+      --verify-sig         Verify checksums.txt with keyless Cosign Sigstore bundle (requires `cosign`)
       --repo <OWNER/REPO>  GitHub repository (default: harismawan/axle)
   -h, --help               Print this help message
 
 Environment variables:
-  AXLE_VERSION, AXLE_FLAVOR, AXLE_NO_K8S, AXLE_INSTALL_DIR, AXLE_REPO, AXLE_BASE_URL
+  AXLE_VERSION, AXLE_FLAVOR, AXLE_NO_K8S, AXLE_VERIFY_SIG, AXLE_INSTALL_DIR, AXLE_REPO, AXLE_BASE_URL
 EOF
 }
 
@@ -132,11 +135,27 @@ while [ "$#" -gt 0 ]; do
             FLAVOR_CLI="1"
             shift
             ;;
+        --verify-sig)
+            VERIFY_SIG="1"
+            shift
+            ;;
         *)
             err "unknown option: $1 (try --help)"
             ;;
     esac
 done
+
+case "$VERIFY_SIG" in
+    1|true|TRUE|yes|YES)
+        VERIFY_SIG="1"
+        ;;
+    0|false|FALSE|no|NO|"")
+        VERIFY_SIG="0"
+        ;;
+    *)
+        err "invalid AXLE_VERIFY_SIG value: '$VERIFY_SIG' (expected 1/0 or true/false)"
+        ;;
+esac
 
 # Resolve and validate binary flavor (`full` default, or `standalone` opt-out without K8s)
 if [ "$FLAVOR_CLI" = "0" ] && [ -n "$NO_K8S" ]; then
@@ -412,6 +431,11 @@ is_sha256_hex() {
     esac
 }
 
+# Fail fast if Cosign verification was requested but `cosign` is unavailable
+if [ "$VERIFY_SIG" = "1" ]; then
+    need_cmd cosign
+fi
+
 # Resolve and validate version tag
 if [ "$VERSION" = "latest" ]; then
     say "==> Resolving latest Axle release from ${BASE_URL}..."
@@ -444,7 +468,7 @@ fi
 TARGET="$(detect_target)"
 if [ "$FLAVOR" = "standalone" ]; then
     ARCHIVE="axle-${TAG}-${TARGET}-standalone.tar.gz"
-    FLAVOR_DESC="standalone, no-k8s"
+    FLAVOR_DESC="standalone, no k8s/pangolin"
 else
     ARCHIVE="axle-${TAG}-${TARGET}.tar.gz"
     FLAVOR_DESC="full"
@@ -452,6 +476,7 @@ fi
 DOWNLOAD_BASE="${BASE_URL}/releases/download/${TAG}"
 ARCHIVE_URL="${DOWNLOAD_BASE}/${ARCHIVE}"
 CHECKSUMS_URL="${DOWNLOAD_BASE}/checksums.txt"
+CHECKSUMS_BUNDLE_URL="${DOWNLOAD_BASE}/checksums.txt.sigstore.json"
 
 tmp_base="${TMPDIR:-/tmp}"
 TMP_DIR="$(mktemp -d "${tmp_base%/}/axle.XXXXXXXXXX")"
@@ -463,6 +488,19 @@ download_file "$ARCHIVE_URL" "${TMP_DIR}/${ARCHIVE}" \
 say "==> Downloading and verifying SHA-256 checksum..."
 download_file "$CHECKSUMS_URL" "${TMP_DIR}/checksums.txt" \
     || err "failed to download ${CHECKSUMS_URL}"
+
+if [ "$VERIFY_SIG" = "1" ]; then
+    say "==> Downloading and verifying Cosign signature bundle..."
+    download_file "$CHECKSUMS_BUNDLE_URL" "${TMP_DIR}/checksums.txt.sigstore.json" \
+        || err "failed to download ${CHECKSUMS_BUNDLE_URL}"
+    cosign verify-blob \
+        --bundle "${TMP_DIR}/checksums.txt.sigstore.json" \
+        --certificate-identity "https://github.com/${REPO}/.github/workflows/release.yml@refs/tags/${TAG}" \
+        --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+        "${TMP_DIR}/checksums.txt" \
+        || err "Cosign signature verification failed for checksums.txt"
+    say "    Cosign signature verified"
+fi
 
 CHECKSUM_RES="$(awk -v file="$ARCHIVE" '
     {

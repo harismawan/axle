@@ -115,8 +115,7 @@ impl BuildHasher for SeededFastBuildHasher {
     }
 }
 
-#[repr(align(64))]
-struct CachePadded<T>(T);
+use crate::util::CachePadded;
 
 type Shard<K, V, S> = CachePadded<RwLock<HashMap<K, V, S>>>;
 

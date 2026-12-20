@@ -1804,6 +1804,20 @@ fn spawn_sighup_reloader(
     })
 }
 
+/// Emit a post-init fatal error through structured `tracing::error!` and fall back to stderr
+/// when the `fmt` log layer suppresses `axle` `ERROR` events (e.g. `logging.level: "off"` or
+/// narrow `RUST_LOG`, even when OpenTelemetry tracing is enabled) so fatal CLI exits are never silent.
+fn log_fatal_error(
+    telemetry_guard: &axle::telemetry::TelemetryGuard,
+    context: &str,
+    err: &dyn std::fmt::Display,
+) {
+    error!(error = %err, "{context}");
+    if !telemetry_guard.fmt_error_enabled() {
+        eprintln!("ERROR ({context}): {err}");
+    }
+}
+
 #[cfg_attr(target_os = "linux", tokio::main(worker_threads = 1))]
 #[cfg_attr(not(target_os = "linux"), tokio::main)]
 async fn main() -> ExitCode {
@@ -1866,7 +1880,7 @@ async fn main() -> ExitCode {
                 Some(tls_cfg) => match build_tls_acceptor(tls_cfg) {
                     Ok(a) => Some(a),
                     Err(e) => {
-                        eprintln!("TLS ERROR: {e}");
+                        log_fatal_error(&telemetry_guard, "TLS configuration error", &e);
                         let _ =
                             tokio::task::spawn_blocking(move || telemetry_guard.shutdown()).await;
                         return ExitCode::FAILURE;
@@ -1884,7 +1898,7 @@ async fn main() -> ExitCode {
             ) {
                 Ok(s) => s,
                 Err(e) => {
-                    eprintln!("ERROR: {e}");
+                    log_fatal_error(&telemetry_guard, "gateway state initialization failed", &e);
                     let _ = tokio::task::spawn_blocking(move || telemetry_guard.shutdown()).await;
                     return ExitCode::FAILURE;
                 }
@@ -1900,10 +1914,12 @@ async fn main() -> ExitCode {
             let run_res = run_server_thread_per_core(holder, tls_holder, shutdown_signal()).await;
             #[cfg(unix)]
             sighup_handle.abort();
+            if let Err(ref e) = run_res {
+                log_fatal_error(&telemetry_guard, "gateway server exited with error", e);
+            }
             let _ = tokio::task::spawn_blocking(move || telemetry_guard.shutdown()).await;
 
-            if let Err(e) = run_res {
-                eprintln!("SERVER ERROR: {e}");
+            if run_res.is_err() {
                 return ExitCode::FAILURE;
             }
 
@@ -1979,7 +1995,7 @@ async fn main() -> ExitCode {
                 match axle::k8s::client::KubeClient::discover(ctrl_cfg.kubeconfig.as_deref()) {
                     Ok(c) => c,
                     Err(e) => {
-                        eprintln!("K8S CONFIG ERROR: {e}");
+                        log_fatal_error(&telemetry_guard, "Kubernetes client discovery failed", &e);
                         let _ =
                             tokio::task::spawn_blocking(move || telemetry_guard.shutdown()).await;
                         return ExitCode::FAILURE;
@@ -2007,10 +2023,16 @@ async fn main() -> ExitCode {
                 shutdown_signal(),
             )
             .await;
+            if let Err(ref e) = res {
+                log_fatal_error(
+                    &telemetry_guard,
+                    "Kubernetes controller exited with error",
+                    e,
+                );
+            }
             let _ = tokio::task::spawn_blocking(move || telemetry_guard.shutdown()).await;
 
-            if let Err(e) = res {
-                eprintln!("K8S CONTROLLER ERROR: {e}");
+            if res.is_err() {
                 return ExitCode::FAILURE;
             }
 
@@ -2128,10 +2150,12 @@ async fn main() -> ExitCode {
             let res =
                 axle::pangolin::controller::run_pangolin_controller(ctrl_cfg, shutdown_signal())
                     .await;
+            if let Err(ref e) = res {
+                log_fatal_error(&telemetry_guard, "Pangolin controller exited with error", e);
+            }
             let _ = tokio::task::spawn_blocking(move || telemetry_guard.shutdown()).await;
 
-            if let Err(e) = res {
-                eprintln!("PANGOLIN CONTROLLER ERROR: {e}");
+            if res.is_err() {
                 return ExitCode::FAILURE;
             }
 

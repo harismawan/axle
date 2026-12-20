@@ -83,16 +83,7 @@ TMP_DIR="$(mktemp -d)"
 PGO_DIR="$TMP_DIR/pgo"
 mkdir -p "$PGO_DIR"
 
-UP1_PID=""
-UP2_PID=""
-AXLE_PID=""
 cleanup() {
-  for pid in "$AXLE_PID" "$UP1_PID" "$UP2_PID"; do
-    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
-      kill "$pid" 2>/dev/null || true
-      wait "$pid" 2>/dev/null || true
-    fi
-  done
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT

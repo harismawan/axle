@@ -45,6 +45,7 @@ spec:
         runAsNonRoot: true
         runAsUser: 65532
         runAsGroup: 65532
+        fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -95,7 +96,6 @@ spec:
             httpGet:
               path: /__health
               port: admin
-            initialDelaySeconds: 2
             periodSeconds: 10
             timeoutSeconds: 2
             failureThreshold: 3
@@ -103,7 +103,6 @@ spec:
             httpGet:
               path: /__ready
               port: admin
-            initialDelaySeconds: 2
             periodSeconds: 5
             timeoutSeconds: 2
             failureThreshold: 3
@@ -125,6 +124,8 @@ kind: Service
 metadata:
   name: axle-controller
   namespace: axle-system
+  labels:
+    app.kubernetes.io/name: axle-controller
 spec:
   type: LoadBalancer
   selector:

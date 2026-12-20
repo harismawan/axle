@@ -778,7 +778,8 @@ async fn cf_create_txt_record(
         "content": txt_value,
         "ttl": 60
     });
-    let bytes = serde_json::to_vec(&payload).unwrap();
+    let bytes = serde_json::to_vec(&payload)
+        .map_err(|e| format!("failed to serialize Cloudflare DNS record payload: {e}"))?;
     let req = Request::builder()
         .method(Method::POST)
         .uri(&url)
@@ -846,7 +847,8 @@ async fn do_create_txt_record(
         "data": txt_value,
         "ttl": 60
     });
-    let bytes = serde_json::to_vec(&payload).unwrap();
+    let bytes = serde_json::to_vec(&payload)
+        .map_err(|e| format!("failed to serialize DigitalOcean DNS record payload: {e}"))?;
     let req = Request::builder()
         .method(Method::POST)
         .uri(&url)
@@ -889,7 +891,7 @@ async fn porkbun_find_zone(
         "apikey": api_key,
         "secretapikey": secret_api_key,
     }))
-    .unwrap();
+    .map_err(|e| format!("failed to serialize Porkbun auth payload: {e}"))?;
     for candidate in candidate_zones(domain) {
         let url = format!("{base}/dns/retrieve/{candidate}");
         let req = Request::builder()
@@ -931,7 +933,8 @@ async fn porkbun_create_txt_record(
         "content": txt_value,
         "ttl": "600"
     });
-    let bytes = serde_json::to_vec(&payload).unwrap();
+    let bytes = serde_json::to_vec(&payload)
+        .map_err(|e| format!("failed to serialize Porkbun DNS create payload: {e}"))?;
     let req = Request::builder()
         .method(Method::POST)
         .uri(&url)
@@ -1032,7 +1035,8 @@ async fn hetzner_create_txt_record(
         "value": txt_value,
         "ttl": 60
     });
-    let bytes = serde_json::to_vec(&payload).unwrap();
+    let bytes = serde_json::to_vec(&payload)
+        .map_err(|e| format!("failed to serialize Hetzner DNS create payload: {e}"))?;
     let req = Request::builder()
         .method(Method::POST)
         .uri(&url)
@@ -1156,7 +1160,8 @@ async fn desec_create_txt_rrset(
         "ttl": 3600,
         "records": [quoted],
     });
-    let put_bytes = serde_json::to_vec(&put_payload).unwrap();
+    let put_bytes = serde_json::to_vec(&put_payload)
+        .map_err(|e| format!("failed to serialize deSEC RRset PUT payload: {e}"))?;
     let put_req = Request::builder()
         .method(Method::PUT)
         .uri(&put_url)
@@ -1183,7 +1188,8 @@ async fn desec_create_txt_rrset(
         "ttl": 3600,
         "records": [quoted],
     });
-    let post_bytes = serde_json::to_vec(&post_payload).unwrap();
+    let post_bytes = serde_json::to_vec(&post_payload)
+        .map_err(|e| format!("failed to serialize deSEC RRset POST payload: {e}"))?;
     let post_req = Request::builder()
         .method(Method::POST)
         .uri(&post_url)
@@ -1511,7 +1517,8 @@ async fn webhook_call(
         "fqdn": fqdn,
         "value": value,
     });
-    let bytes = serde_json::to_vec(&payload).unwrap();
+    let bytes = serde_json::to_vec(&payload)
+        .map_err(|e| format!("failed to serialize DNS-01 webhook payload: {e}"))?;
     let mut builder = Request::builder()
         .method(Method::POST)
         .uri(url)

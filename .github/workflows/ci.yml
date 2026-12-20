@@ -41,13 +41,32 @@ jobs:
           AXLE_TEST_REDIS_URL: redis://127.0.0.1:6379
         run: |
           cargo test --locked
-          cargo test --locked --no-default-features --lib --bin axle
+          cargo test --locked --no-default-features --features k8s --lib --bin axle
+          cargo test --locked --no-default-features --features pangolin --lib --bin axle
+          cargo test --locked --no-default-features --lib --bin axle --test suite
       - name: Release build (full & standalone opt-out, ci-release profile)
         run: |
           cargo build --profile ci-release --bin axle --locked
           cp target/ci-release/axle "$RUNNER_TEMP/axle-full"
           cargo build --profile ci-release --bin axle --locked --no-default-features
           cp target/ci-release/axle "$RUNNER_TEMP/axle-standalone"
+      - name: Validate checked-in configs and shell scripts
+        run: |
+          set -euo pipefail
+          JWT_SECRET="0123456789abcdef0123456789abcdef" INTERNAL_API_KEY="ci-check-key" \
+            "$RUNNER_TEMP/axle-full" check -c axle.yaml
+          TMP_CFG="$(mktemp)"
+          trap 'rm -f "$TMP_CFG"' EXIT
+          python3 - deploy/k8s/configmap.yaml "$TMP_CFG" <<'PY'
+          import sys
+          lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+          start = next(i for i, l in enumerate(lines) if l.strip() == "axle.yaml: |") + 1
+          body = [l[4:] if l.startswith("    ") else "" for l in lines[start:]]
+          open(sys.argv[2], "w", encoding="utf-8").write("\n".join(body) + "\n")
+          PY
+          JWT_SECRET="0123456789abcdef0123456789abcdef" INTERNAL_API_KEY="ci-check-key" \
+            "$RUNNER_TEMP/axle-full" check -c "$TMP_CFG"
+          bash -n scripts/build_pgo.sh scripts/cpu_per_request.sh scripts/bench_compare.sh scripts/perf_test.sh
       - name: Validate install.sh syntax and end-to-end install
         run: |
           set -euo pipefail
@@ -132,6 +151,7 @@ jobs:
           AXLE_ALLOW_INSECURE_HTTP=1 AXLE_BASE_URL="http://127.0.0.1:${PORT}" ./install.sh --dir "$TMP_TEST/bin-curl"
           "$TMP_TEST/bin-curl/axle" --version
           "$TMP_TEST/bin-curl/axle" help kube >/dev/null
+          "$TMP_TEST/bin-curl/axle" help pangolin >/dev/null
           # 2. Test standalone opt-out path (--no-k8s and AXLE_NO_K8S=1)
           AXLE_ALLOW_INSECURE_HTTP=1 AXLE_BASE_URL="http://127.0.0.1:${PORT}" ./install.sh --no-k8s --dir "$TMP_TEST/bin-standalone"
           "$TMP_TEST/bin-standalone/axle" --version
@@ -139,8 +159,12 @@ jobs:
             echo "ERROR: standalone binary unexpectedly exposed 'kube' subcommand"
             exit 1
           fi
+          if "$TMP_TEST/bin-standalone/axle" help pangolin >/dev/null 2>&1; then
+            echo "ERROR: standalone binary unexpectedly exposed 'pangolin' subcommand"
+            exit 1
+          fi
           AXLE_ALLOW_INSECURE_HTTP=1 AXLE_NO_K8S=1 AXLE_BASE_URL="http://127.0.0.1:${PORT}" ./install.sh --version v0.1.0 --dir "$TMP_TEST/bin-standalone"
-          # 3. Test wget fallback path (hide curl from PATH)
+          # 3. Test wget fallback path (hide curl from PATH) & verify --verify-sig fails closed without cosign
           NO_CURL_BIN="$TMP_TEST/no-curl-bin"
           mkdir -p "$NO_CURL_BIN"
           for tool in sh awk tr tar gzip mktemp uname id mkdir cp cat chmod mv rm grep wget sha256sum; do
@@ -149,6 +173,10 @@ jobs:
           done
           PATH="$NO_CURL_BIN" AXLE_ALLOW_INSECURE_HTTP=1 AXLE_BASE_URL="http://127.0.0.1:${PORT}" ./install.sh --dir "$TMP_TEST/bin-wget"
           "$TMP_TEST/bin-wget/axle" --version
+          if PATH="$NO_CURL_BIN" AXLE_ALLOW_INSECURE_HTTP=1 AXLE_BASE_URL="http://127.0.0.1:${PORT}" ./install.sh --verify-sig --version v0.1.0 --dir "$TMP_TEST/bin-wget" 2>&1; then
+            echo "ERROR: install.sh --verify-sig succeeded without cosign installed"
+            exit 1
+          fi
           # 4. Verify corrupted checksum is rejected
           echo "0000000000000000000000000000000000000000000000000000000000000000  $ARCHIVE" > "$TMP_TEST/srv/releases/download/v0.1.0/checksums.txt"
           if AXLE_ALLOW_INSECURE_HTTP=1 AXLE_BASE_URL="http://127.0.0.1:${PORT}" ./install.sh --version v0.1.0 --dir "$TMP_TEST/bin-curl" 2>&1; then

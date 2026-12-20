@@ -62,8 +62,41 @@ fn resolve_bucket_bounds(custom_secs: &[f64]) -> (Arc<[f64]>, Arc<[u64]>) {
     (Arc::from(secs), Arc::from(us))
 }
 
-#[repr(align(64))]
-struct CachePadded<T>(T);
+use crate::util::CachePadded;
+
+/// Typed backend slot identifier shared across Prometheus latency histograms, operational gauges
+/// (`axle_backend_host_healthy`, `axle_circuit_breaker_state`), and `SIGHUP` series pruning,
+/// guaranteeing consistent `backend="..."` labels without duplicated sentinel `usize` arithmetic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BackendSlot {
+    Primary(usize),
+    Fallback(usize),
+    Mirror,
+    ExtraMirror(usize),
+}
+
+impl BackendSlot {
+    /// Canonical Prometheus `backend="..."` label value.
+    pub fn prom_label(self) -> std::borrow::Cow<'static, str> {
+        match self {
+            Self::Primary(i) => std::borrow::Cow::Owned(i.to_string()),
+            Self::Fallback(i) => std::borrow::Cow::Owned(format!("fallback-{i}")),
+            Self::Mirror => std::borrow::Cow::Borrowed("mirror"),
+            Self::ExtraMirror(i) => std::borrow::Cow::Owned(format!("mirror-{}", i + 1)),
+        }
+    }
+
+    /// Stable numeric index preserved for fingerprinted reload carryover and cluster key hashing.
+    #[inline]
+    pub fn stable_index(self) -> usize {
+        match self {
+            Self::Primary(i) => i,
+            Self::Fallback(i) => 1_000_000usize.saturating_add(i),
+            Self::Mirror => usize::MAX,
+            Self::ExtraMirror(i) => usize::MAX - 1 - i,
+        }
+    }
+}
 
 #[repr(align(64))]
 struct BucketLine([AtomicU64; 8]);
@@ -406,7 +439,7 @@ pub struct Metrics {
     draining: AtomicBool,
     ready: AtomicBool,
     per_endpoint: FastShardedMap<String, Arc<EndpointMetrics>>,
-    per_backend: FastShardedMap<(String, usize), Arc<BackendMetrics>>,
+    per_backend: FastShardedMap<(String, BackendSlot), Arc<BackendMetrics>>,
     cluster_redis_up: AtomicBool,
     cluster_redis_errors: FastShardedMap<&'static str, AtomicU64>,
     cluster_redis_latency: BackendMetrics,
@@ -646,11 +679,11 @@ impl Metrics {
         backend_idx: usize,
     ) -> Arc<BackendMetrics> {
         let key = format!("{method} {path}");
-        self.register_backend_key(&key, backend_idx)
+        self.register_backend_slot(&key, BackendSlot::Primary(backend_idx))
     }
 
-    pub fn register_backend_key(&self, ep_key: &str, backend_idx: usize) -> Arc<BackendMetrics> {
-        let key = (ep_key.to_string(), backend_idx);
+    pub fn register_backend_slot(&self, ep_key: &str, slot: BackendSlot) -> Arc<BackendMetrics> {
+        let key = (ep_key.to_string(), slot);
         let bounds_us = Arc::clone(&self.bounds_us);
         self.per_backend.or_insert_with_and(
             key,
@@ -723,7 +756,7 @@ impl Metrics {
     pub fn prune_unused(
         &self,
         active_endpoints: &HashSet<String>,
-        active_backends: &HashSet<(String, usize)>,
+        active_backends: &HashSet<(String, BackendSlot)>,
     ) {
         self.per_endpoint
             .retain(|k, _| active_endpoints.contains(k));
@@ -1186,23 +1219,15 @@ impl Metrics {
                 "# HELP axle_backend_request_duration_seconds Per-endpoint and per-backend upstream call latency histogram.\n",
             );
             out.push_str("# TYPE axle_backend_request_duration_seconds histogram\n");
-            let mut entries: Vec<((String, usize), Arc<BackendMetrics>)> =
+            let mut entries: Vec<((String, BackendSlot), Arc<BackendMetrics>)> =
                 Vec::with_capacity(self.per_backend.len());
             self.per_backend
                 .for_each(|k, v| entries.push((k.clone(), Arc::clone(v))));
             entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-            for ((ep_key, b_idx), bm) in &entries {
+            for ((ep_key, slot), bm) in &entries {
                 let escaped = escape_prom_label(ep_key);
-                let b_label = if *b_idx == usize::MAX {
-                    std::borrow::Cow::Borrowed("mirror")
-                } else if *b_idx >= usize::MAX - 1024 {
-                    std::borrow::Cow::Owned(format!("mirror-{}", usize::MAX - *b_idx))
-                } else if (1_000_000..1_001_024).contains(b_idx) {
-                    std::borrow::Cow::Owned(format!("fallback-{}", *b_idx - 1_000_000))
-                } else {
-                    std::borrow::Cow::Owned(b_idx.to_string())
-                };
+                let b_label = slot.prom_label();
                 let (sum_us, b_buckets) = bm.snapshot();
                 let sec = sum_us as f64 / 1_000_000.0;
                 let lbl = format!("endpoint=\"{escaped}\",backend=\"{b_label}\"");
@@ -1874,5 +1899,27 @@ mod tests {
             out.contains("axle_traefik_metrics_overflow_total 3\n"),
             "expected 3 overflow drops (2 pre-inserted + 65 attempts > 64 cap), got:\n{out}"
         );
+    }
+
+    #[test]
+    fn backend_slot_labels_and_stable_indices_are_consistent() {
+        assert_eq!(BackendSlot::Primary(0).prom_label(), "0");
+        assert_eq!(BackendSlot::Primary(2).prom_label(), "2");
+        assert_eq!(BackendSlot::Fallback(0).prom_label(), "fallback-0");
+        assert_eq!(BackendSlot::Mirror.prom_label(), "mirror");
+        assert_eq!(BackendSlot::ExtraMirror(0).prom_label(), "mirror-1");
+        assert_eq!(BackendSlot::ExtraMirror(1).prom_label(), "mirror-2");
+
+        let m = Metrics::new();
+        m.register_backend_slot("GET /x", BackendSlot::Mirror)
+            .record(100);
+        m.register_backend_slot("GET /x", BackendSlot::ExtraMirror(0))
+            .record(200);
+        m.register_backend_slot("GET /x", BackendSlot::Fallback(0))
+            .record(300);
+        let prom = m.render_prometheus();
+        assert!(prom.contains("endpoint=\"GET /x\",backend=\"mirror\""));
+        assert!(prom.contains("endpoint=\"GET /x\",backend=\"mirror-1\""));
+        assert!(prom.contains("endpoint=\"GET /x\",backend=\"fallback-0\""));
     }
 }

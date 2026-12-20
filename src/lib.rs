@@ -14,7 +14,7 @@ pub mod pangolin;
 pub mod proxy;
 #[path = "lib/proxy_protocol.rs"]
 pub mod proxy_protocol;
-#[path = "pangolin/regex.rs"]
+#[path = "lib/regex_engine.rs"]
 pub mod regex_engine;
 #[path = "lib/router.rs"]
 pub mod router;

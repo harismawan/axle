@@ -21,7 +21,7 @@ jobs:
       created: ${{ steps.meta.outputs.created }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Verify tag matches Cargo.toml version and CHANGELOG.md
+      - name: Verify tag matches Cargo.toml, CHANGELOG.md, Dockerfile, and deployment manifests
         id: meta
         run: |
           python3 - <<'PY'
@@ -45,13 +45,37 @@ jobs:
                   f"ERROR: CHANGELOG.md is missing a '## [{tag_version}]' section"
               )
 
-          is_prerelease = "true" if "-" in tag_version else "false"
+          dockerfile = open("Dockerfile", encoding="utf-8").read()
+          m_df = re.search(r"^ARG VERSION=(\S+)$", dockerfile, re.M)
+          if not m_df or m_df.group(1) != tag_version:
+              got = m_df.group(1) if m_df else "<missing>"
+              sys.exit(
+                  f"ERROR: Dockerfile ARG VERSION='{got}' does not match tag version '{tag_version}'"
+              )
+
+          is_prerelease = "-" in tag_version
+          if not is_prerelease:
+              manifest_checks = [
+                  ("deploy/k8s/deployment.yaml", rf"ghcr\.io/harismawan/axle:{re.escape(tag_version)}(?=\s|$|[\"']|@)"),
+                  ("deploy/k8s/kustomization.yaml", rf'newTag:\s*"{re.escape(tag_version)}"'),
+                  ("deploy/k8s/controller/deployment.yaml", rf"ghcr\.io/harismawan/axle:{re.escape(tag_version)}(?=\s|$|[\"']|@)"),
+                  ("deploy/k8s/controller/kustomization.yaml", rf'newTag:\s*"{re.escape(tag_version)}"'),
+                  ("deploy/pangolin/docker-compose.yml", rf"ghcr\.io/harismawan/axle:{re.escape(tag_version)}(?=\s|$|[\"']|@)"),
+              ]
+              for path, pattern in manifest_checks:
+                  content = open(path, encoding="utf-8").read()
+                  if not re.search(pattern, content):
+                      sys.exit(
+                          f"ERROR: {path} is not pinned to release version '{tag_version}'"
+                      )
+
+          is_prerelease_str = "true" if is_prerelease else "false"
           created = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"version={tag_version}\n")
-              out.write(f"is_prerelease={is_prerelease}\n")
+              out.write(f"is_prerelease={is_prerelease_str}\n")
               out.write(f"created={created}\n")
-          print(f"Verified tag {tag} == Cargo.toml {cargo_version} (prerelease={is_prerelease})")
+          print(f"Verified tag {tag} == Cargo.toml {cargo_version} (prerelease={is_prerelease_str})")
           PY
 
   ci:
@@ -176,8 +200,8 @@ jobs:
             latest=false
           tags: |
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ needs.verify-tag.outputs.is_prerelease == 'false' }}
+            type=semver,pattern={{major}},enable=${{ needs.verify-tag.outputs.is_prerelease == 'false' }}
             type=sha,prefix=sha-
             type=raw,value=latest,enable=${{ needs.verify-tag.outputs.is_prerelease == 'false' }}
       - name: Generate OCI tags (standalone, no-k8s)
@@ -189,8 +213,8 @@ jobs:
             latest=false
           tags: |
             type=semver,pattern={{version}}-standalone
-            type=semver,pattern={{major}}.{{minor}}-standalone
-            type=semver,pattern={{major}}-standalone
+            type=semver,pattern={{major}}.{{minor}}-standalone,enable=${{ needs.verify-tag.outputs.is_prerelease == 'false' }}
+            type=semver,pattern={{major}}-standalone,enable=${{ needs.verify-tag.outputs.is_prerelease == 'false' }}
             type=sha,prefix=sha-,suffix=-standalone
             type=raw,value=latest-standalone,enable=${{ needs.verify-tag.outputs.is_prerelease == 'false' }}
       - name: Create and push multi-arch manifest list (full)
@@ -344,9 +368,14 @@ jobs:
           if [ "$CAN_RUN" = "true" ]; then
             ./dist/axle --version
             ./dist/axle help kube >/dev/null
+            ./dist/axle help pangolin >/dev/null
             ./dist/axle-standalone --version
             if ./dist/axle-standalone help kube >/dev/null 2>&1; then
               echo "ERROR: standalone binary unexpectedly exposed 'kube' subcommand"
+              exit 1
+            fi
+            if ./dist/axle-standalone help pangolin >/dev/null 2>&1; then
+              echo "ERROR: standalone binary unexpectedly exposed 'pangolin' subcommand"
               exit 1
             fi
           fi
