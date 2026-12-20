@@ -1383,11 +1383,11 @@ mod tests {
 
     #[tokio::test]
     async fn tcp_proxy_fails_over_from_dead_backend_and_drains_gracefully() {
-        // Reserve a dead port (bind and drop immediately) + live echo backend
-        let dead_addr = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap()
-        };
+        // Hold a bound-but-unlistening TCP socket on an ephemeral loopback port so the OS cannot
+        // reallocate it to a concurrent test, while `connect()` still gets immediate ECONNREFUSED.
+        let dead_guard = tokio::net::TcpSocket::new_v4().unwrap();
+        dead_guard.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let dead_addr = dead_guard.local_addr().unwrap();
         let live_up = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let live_addr = live_up.local_addr().unwrap();
         let up_task = tokio::spawn(async move {
@@ -1451,5 +1451,6 @@ mod tests {
             .unwrap()
             .unwrap();
         up_task.abort();
+        drop(dead_guard);
     }
 }
