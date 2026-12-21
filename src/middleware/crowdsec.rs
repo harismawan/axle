@@ -36,8 +36,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use bytes::Bytes;
 use http::header::{
-    HeaderName, HeaderValue, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HOST, LOCATION,
-    SET_COOKIE, USER_AGENT,
+    HeaderName, HeaderValue, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HOST,
+    LOCATION, SET_COOKIE, USER_AGENT,
 };
 use http::{Method, Request, Response, StatusCode, Version};
 use http_body_util::BodyExt;
@@ -47,6 +47,7 @@ use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::future::Future as _;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1292,6 +1293,87 @@ fn bad_request_response(reason: &'static str) -> Response<ProxyBody> {
         .unwrap()
 }
 
+fn client_closed_request_response(version: Version) -> Response<ProxyBody> {
+    let mut b = Response::builder()
+        .status(StatusCode::from_u16(499).unwrap())
+        .header(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+    if version <= Version::HTTP_11 {
+        b = b.header(CONNECTION, HeaderValue::from_static("close"));
+    }
+    b.body(full_body(Bytes::from_static(b"client closed request")))
+        .unwrap()
+}
+
+fn request_timeout_response(version: Version, reason: &'static str) -> Response<ProxyBody> {
+    let mut b = Response::builder()
+        .status(StatusCode::REQUEST_TIMEOUT)
+        .header(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+    if version <= Version::HTTP_11 {
+        b = b.header(CONNECTION, HeaderValue::from_static("close"));
+    }
+    b.body(full_body(Bytes::from_static(reason.as_bytes())))
+        .unwrap()
+}
+
+/// Returns `true` when `err` represents a peer transport disconnect/cancellation (TCP FIN/RST,
+/// HTTP/1 premature EOF, or HTTP/2 `RST_STREAM`) rather than malformed framing or protocol syntax.
+fn is_hyper_client_disconnect(err: &hyper::Error) -> bool {
+    if err.is_incomplete_message() || err.is_canceled() || err.is_closed() {
+        return true;
+    }
+    if err.is_parse() || err.is_parse_too_large() || err.is_parse_status() {
+        return false;
+    }
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
+    while let Some(src) = cur {
+        if let Some(io_err) = src.downcast_ref::<std::io::Error>() {
+            return matches!(
+                io_err.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::NotConnected
+            );
+        }
+        // Hyper H1 `dispatch.rs` emits `Error::new_body("connection error")` (leaf StringError)
+        // when the socket closes mid-body, and `h2` emits `"stream error received: ..."` on peer
+        // `RST_STREAM`. Restrict to leaf non-io/non-hyper sources so nested `hyper::Error(Kind::Io)`
+        // continues walking to the underlying `io::Error`.
+        if !src.is::<hyper::Error>() && src.source().is_none() {
+            let msg = src.to_string();
+            if msg == "connection error" || msg.starts_with("stream error received:") {
+                return true;
+            }
+        }
+        cur = src.source();
+    }
+    false
+}
+
+fn classify_channel_stream_error(msg: &str) -> AppSecReadResult {
+    if msg.contains("timed out") {
+        return AppSecReadResult::Timeout;
+    }
+    if msg.contains("Content-Length")
+        || msg.contains("empty DATA")
+        || msg.contains("trailer")
+        || msg.contains("H3_MESSAGE_ERROR")
+        || msg.contains("H3_FRAME_UNEXPECTED")
+    {
+        return AppSecReadResult::ReadError("stream error");
+    }
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("reset")
+        || lower.contains("closed")
+        || lower.contains("connection lost")
+        || lower.contains("aborted")
+    {
+        return AppSecReadResult::ClientAborted;
+    }
+    AppSecReadResult::ReadError("stream error")
+}
+
 fn http_version_code(ver: Version) -> &'static str {
     match ver {
         Version::HTTP_10 => "10",
@@ -1767,6 +1849,7 @@ impl CompiledCrowdSec {
         client: &UpstreamClient,
         max_body_bytes: usize,
         body_read_deadline: tokio::time::Instant,
+        read_idle_timeout: Duration,
     ) -> CrowdSecOutcome {
         let client_ip = self.resolve_client_ip(peer_ip, &parts.headers);
 
@@ -1827,6 +1910,7 @@ impl CompiledCrowdSec {
                                     lapi_client,
                                     max_body_bytes,
                                     body_read_deadline,
+                                    read_idle_timeout,
                                 )
                                 .await;
                         }
@@ -1851,6 +1935,7 @@ impl CompiledCrowdSec {
             lapi_client,
             max_body_bytes,
             body_read_deadline,
+            read_idle_timeout,
         )
         .await
     }
@@ -2325,6 +2410,7 @@ impl CompiledCrowdSec {
         client: &UpstreamClient,
         max_body_bytes: usize,
         body_read_deadline: tokio::time::Instant,
+        read_idle_timeout: Duration,
     ) -> CrowdSecOutcome {
         let declared_cl = parts
             .headers
@@ -2352,6 +2438,7 @@ impl CompiledCrowdSec {
                 effective_limit,
                 max_body_bytes,
                 body_read_deadline,
+                read_idle_timeout,
             )
             .await
             {
@@ -2377,6 +2464,23 @@ impl CompiledCrowdSec {
                         return CrowdSecOutcome::Block(self.ban_response());
                     }
                     (inspect_prefix, rest)
+                }
+                AppSecReadResult::ClientAborted => {
+                    debug!(
+                        ip = %client_ip,
+                        "client disconnected while reading request body for CrowdSec AppSec"
+                    );
+                    return CrowdSecOutcome::Block(client_closed_request_response(parts.version));
+                }
+                AppSecReadResult::Timeout => {
+                    debug!(
+                        ip = %client_ip,
+                        "request body read timed out for CrowdSec AppSec"
+                    );
+                    return CrowdSecOutcome::Block(request_timeout_response(
+                        parts.version,
+                        "request body read timed out",
+                    ));
                 }
                 AppSecReadResult::ReadError(reason) => {
                     debug!(ip = %client_ip, reason, "failed reading request body for CrowdSec AppSec");
@@ -2567,6 +2671,8 @@ enum AppSecReadResult {
         inspect_prefix: Bytes,
         rest: IncomingReqBody,
     },
+    ClientAborted,
+    Timeout,
     ReadError(&'static str),
 }
 
@@ -2809,6 +2915,7 @@ async fn read_incoming_for_appsec(
     effective_limit: usize,
     max_body_bytes: usize,
     deadline: tokio::time::Instant,
+    read_idle_timeout: Duration,
 ) -> AppSecReadResult {
     match body {
         IncomingReqBody::Buffered(b) => {
@@ -2824,7 +2931,15 @@ async fn read_incoming_for_appsec(
             }
         }
         IncomingReqBody::Incoming(inc) => {
-            read_stream_for_appsec(Vec::new(), inc, effective_limit, max_body_bytes, deadline).await
+            read_stream_for_appsec(
+                Vec::new(),
+                inc,
+                effective_limit,
+                max_body_bytes,
+                deadline,
+                read_idle_timeout,
+            )
+            .await
         }
         IncomingReqBody::PrefixedStream(boxed) => {
             let (prefix, inc) = *boxed;
@@ -2844,11 +2959,20 @@ async fn read_incoming_for_appsec(
                 effective_limit,
                 max_body_bytes,
                 deadline,
+                read_idle_timeout,
             )
             .await
         }
         IncomingReqBody::Channel(rx) => {
-            read_channel_for_appsec(Vec::new(), rx, effective_limit, max_body_bytes, deadline).await
+            read_channel_for_appsec(
+                Vec::new(),
+                rx,
+                effective_limit,
+                max_body_bytes,
+                deadline,
+                read_idle_timeout,
+            )
+            .await
         }
         IncomingReqBody::PrefixedChannel(boxed) => {
             let (prefix, rx) = *boxed;
@@ -2868,10 +2992,27 @@ async fn read_incoming_for_appsec(
                 effective_limit,
                 max_body_bytes,
                 deadline,
+                read_idle_timeout,
             )
             .await
         }
     }
+}
+
+#[inline]
+fn next_appsec_wait_deadline(
+    idle_deadline: &mut Option<tokio::time::Instant>,
+    now: tokio::time::Instant,
+    deadline: tokio::time::Instant,
+    read_idle_timeout: Duration,
+) -> tokio::time::Instant {
+    *idle_deadline.get_or_insert_with(|| {
+        if read_idle_timeout.is_zero() {
+            deadline
+        } else {
+            crate::proxy::l7::upstream::deadline_after(now, read_idle_timeout).min(deadline)
+        }
+    })
 }
 
 async fn read_stream_for_appsec(
@@ -2880,33 +3021,75 @@ async fn read_stream_for_appsec(
     effective_limit: usize,
     max_body_bytes: usize,
     deadline: tokio::time::Instant,
+    read_idle_timeout: Duration,
 ) -> AppSecReadResult {
-    let fut = async move {
-        while let Some(frame_res) = inc.frame().await {
-            let Ok(frame) = frame_res else {
-                return AppSecReadResult::ReadError("stream error");
-            };
-            if let Ok(data) = frame.into_data() {
-                let next_len = out.len().saturating_add(data.len());
-                if next_len > max_body_bytes {
-                    return AppSecReadResult::ExceedsEndpointMax;
-                }
-                out.extend_from_slice(&data);
-                if out.len() > effective_limit {
-                    let full_prefix = Bytes::from(out);
-                    let inspect_prefix = full_prefix.slice(..effective_limit);
-                    return AppSecReadResult::ExceedsAppSecLimit {
-                        inspect_prefix,
-                        rest: IncomingReqBody::PrefixedStream(Box::new((full_prefix, inc))),
-                    };
+    let mut idle_deadline: Option<tokio::time::Instant> = None;
+    loop {
+        let next_frame = {
+            let frame_fut = inc.frame();
+            tokio::pin!(frame_fut);
+            let immediate = std::future::poll_fn(|cx| match frame_fut.as_mut().poll(cx) {
+                std::task::Poll::Ready(v) => std::task::Poll::Ready(Some(v)),
+                std::task::Poll::Pending => std::task::Poll::Ready(None),
+            })
+            .await;
+            match immediate {
+                Some(v) => v,
+                None => {
+                    let now = tokio::time::Instant::now();
+                    if deadline <= now {
+                        return AppSecReadResult::Timeout;
+                    }
+                    let wait_until = next_appsec_wait_deadline(
+                        &mut idle_deadline,
+                        now,
+                        deadline,
+                        read_idle_timeout,
+                    );
+                    if wait_until <= now {
+                        return AppSecReadResult::Timeout;
+                    }
+                    match tokio::time::timeout_at(wait_until, frame_fut).await {
+                        Ok(v) => v,
+                        Err(_) => return AppSecReadResult::Timeout,
+                    }
                 }
             }
+        };
+        let Some(frame_res) = next_frame else {
+            return AppSecReadResult::Complete(Bytes::from(out));
+        };
+        let frame = match frame_res {
+            Ok(f) => f,
+            Err(e) => {
+                if is_hyper_client_disconnect(&e) {
+                    return AppSecReadResult::ClientAborted;
+                }
+                return AppSecReadResult::ReadError("stream error");
+            }
+        };
+        if let Ok(data) = frame.into_data() {
+            if data.is_empty() {
+                let now = tokio::time::Instant::now();
+                let _ =
+                    next_appsec_wait_deadline(&mut idle_deadline, now, deadline, read_idle_timeout);
+                continue;
+            }
+            idle_deadline = None;
+            let next_len = out.len().saturating_add(data.len());
+            if next_len > max_body_bytes {
+                return AppSecReadResult::ExceedsEndpointMax;
+            }
+            out.extend_from_slice(&data);
+            if out.len() > effective_limit {
+                let full_prefix = Bytes::from(out);
+                let inspect_prefix = full_prefix.slice(..effective_limit);
+                return AppSecReadResult::ExceedsAppSecLimit {
+                    inspect_prefix,
+                    rest: IncomingReqBody::PrefixedStream(Box::new((full_prefix, inc))),
+                };
+            }
         }
-        AppSecReadResult::Complete(Bytes::from(out))
-    };
-    match tokio::time::timeout_at(deadline, fut).await {
-        Ok(res) => res,
-        Err(_) => AppSecReadResult::ReadError("timeout"),
     }
 }
 
@@ -2916,33 +3099,70 @@ async fn read_channel_for_appsec(
     effective_limit: usize,
     max_body_bytes: usize,
     deadline: tokio::time::Instant,
+    read_idle_timeout: Duration,
 ) -> AppSecReadResult {
-    let fut = async move {
-        while let Some(frame_res) = rx.recv().await {
-            let Ok(frame) = frame_res else {
-                return AppSecReadResult::ReadError("stream error");
-            };
-            if let Ok(data) = frame.into_data() {
-                let next_len = out.len().saturating_add(data.len());
-                if next_len > max_body_bytes {
-                    return AppSecReadResult::ExceedsEndpointMax;
-                }
-                out.extend_from_slice(&data);
-                if out.len() > effective_limit {
-                    let full_prefix = Bytes::from(out);
-                    let inspect_prefix = full_prefix.slice(..effective_limit);
-                    return AppSecReadResult::ExceedsAppSecLimit {
-                        inspect_prefix,
-                        rest: IncomingReqBody::PrefixedChannel(Box::new((full_prefix, rx))),
-                    };
+    let mut idle_deadline: Option<tokio::time::Instant> = None;
+    loop {
+        let next_frame = {
+            let recv_fut = rx.recv();
+            tokio::pin!(recv_fut);
+            let immediate = std::future::poll_fn(|cx| match recv_fut.as_mut().poll(cx) {
+                std::task::Poll::Ready(v) => std::task::Poll::Ready(Some(v)),
+                std::task::Poll::Pending => std::task::Poll::Ready(None),
+            })
+            .await;
+            match immediate {
+                Some(v) => v,
+                None => {
+                    let now = tokio::time::Instant::now();
+                    if deadline <= now {
+                        return AppSecReadResult::Timeout;
+                    }
+                    let wait_until = next_appsec_wait_deadline(
+                        &mut idle_deadline,
+                        now,
+                        deadline,
+                        read_idle_timeout,
+                    );
+                    if wait_until <= now {
+                        return AppSecReadResult::Timeout;
+                    }
+                    match tokio::time::timeout_at(wait_until, recv_fut).await {
+                        Ok(v) => v,
+                        Err(_) => return AppSecReadResult::Timeout,
+                    }
                 }
             }
+        };
+        let Some(frame_res) = next_frame else {
+            return AppSecReadResult::Complete(Bytes::from(out));
+        };
+        let frame = match frame_res {
+            Ok(f) => f,
+            Err(msg) => return classify_channel_stream_error(&msg),
+        };
+        if let Ok(data) = frame.into_data() {
+            if data.is_empty() {
+                let now = tokio::time::Instant::now();
+                let _ =
+                    next_appsec_wait_deadline(&mut idle_deadline, now, deadline, read_idle_timeout);
+                continue;
+            }
+            idle_deadline = None;
+            let next_len = out.len().saturating_add(data.len());
+            if next_len > max_body_bytes {
+                return AppSecReadResult::ExceedsEndpointMax;
+            }
+            out.extend_from_slice(&data);
+            if out.len() > effective_limit {
+                let full_prefix = Bytes::from(out);
+                let inspect_prefix = full_prefix.slice(..effective_limit);
+                return AppSecReadResult::ExceedsAppSecLimit {
+                    inspect_prefix,
+                    rest: IncomingReqBody::PrefixedChannel(Box::new((full_prefix, rx))),
+                };
+            }
         }
-        AppSecReadResult::Complete(Bytes::from(out))
-    };
-    match tokio::time::timeout_at(deadline, fut).await {
-        Ok(res) => res,
-        Err(_) => AppSecReadResult::ReadError("timeout"),
     }
 }
 
@@ -3370,5 +3590,179 @@ mod tests {
             cs.lapi_backoff_until.lock().is_none(),
             "local request deadline expiry must not set global lapi_backoff_until"
         );
+    }
+
+    #[test]
+    fn classify_channel_stream_error_distinguishes_timeout_abort_and_framing() {
+        assert!(matches!(
+            classify_channel_stream_error("HTTP/3 request body read timed out"),
+            AppSecReadResult::Timeout
+        ));
+        assert!(matches!(
+            classify_channel_stream_error("HTTP/3 request trailers read timed out"),
+            AppSecReadResult::Timeout
+        ));
+        assert!(matches!(
+            classify_channel_stream_error("stream reset by peer"),
+            AppSecReadResult::ClientAborted
+        ));
+        assert!(matches!(
+            classify_channel_stream_error("QUIC connection lost"),
+            AppSecReadResult::ClientAborted
+        ));
+        assert!(matches!(
+            classify_channel_stream_error("HTTP/3 request body shorter than Content-Length"),
+            AppSecReadResult::ReadError(_)
+        ));
+        assert!(matches!(
+            classify_channel_stream_error("H3_MESSAGE_ERROR"),
+            AppSecReadResult::ReadError(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn appsec_channel_client_abort_and_read_idle_timeout_do_not_ban() {
+        let cfg = CrowdSecConfig {
+            crowdsec_mode: "appsec".into(),
+            crowdsec_lapi_key: "secret".into(),
+            crowdsec_appsec_enabled: true,
+            crowdsec_appsec_host: "127.0.0.1:9".into(),
+            crowdsec_appsec_body_limit: 1024 * 1024,
+            crowdsec_appsec_unreadable_body_block: true,
+            ..Default::default()
+        };
+        let cs = CompiledCrowdSec::compile(&cfg).unwrap().unwrap();
+        let client = crate::proxy::l7::client::build_upstream_client(
+            &crate::config::ServerConfig::default(),
+        );
+        let peer: IpAddr = "203.0.113.20".parse().unwrap();
+        let (parts, ()) = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/messages")
+            .header(HOST, "api.example.com")
+            .body(())
+            .unwrap()
+            .into_parts();
+        let long_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+
+        // 1. Client stream abort -> 499 (never 403 ban, even with unreadableBodyBlock: true)
+        let (tx_abort, rx_abort) = tokio::sync::mpsc::channel(4);
+        tx_abort
+            .send(Err("stream reset by peer".to_string()))
+            .await
+            .unwrap();
+        let out_abort = cs
+            .execute(
+                &parts,
+                IncomingReqBody::Channel(rx_abort),
+                peer,
+                "api.example.com",
+                true,
+                &client,
+                1024 * 1024,
+                long_deadline,
+                Duration::from_secs(5),
+            )
+            .await;
+        match out_abort {
+            CrowdSecOutcome::Block(resp) => assert_eq!(resp.status().as_u16(), 499),
+            CrowdSecOutcome::Allow(_) => panic!("expected 499 block on client abort"),
+        }
+
+        // 2. Stalled upload -> 408 Request Timeout after read_idle_timeout (~150ms), not 30s or 403
+        let (tx_stall, rx_stall) = tokio::sync::mpsc::channel(4);
+        tx_stall
+            .send(Ok(hyper::body::Frame::data(Bytes::from_static(b"partial"))))
+            .await
+            .unwrap();
+        let started = Instant::now();
+        let out_stall = cs
+            .execute(
+                &parts,
+                IncomingReqBody::Channel(rx_stall),
+                peer,
+                "api.example.com",
+                true,
+                &client,
+                1024 * 1024,
+                long_deadline,
+                Duration::from_millis(150),
+            )
+            .await;
+        drop(tx_stall);
+        match out_stall {
+            CrowdSecOutcome::Block(resp) => assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT),
+            CrowdSecOutcome::Allow(_) => panic!("expected 408 timeout on stalled body"),
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "expected read_idle_timeout (~150ms), elapsed={:?}",
+            started.elapsed()
+        );
+
+        // 3. Empty DATA frame spam must NOT reset read_idle_timeout
+        let (tx_empty, rx_empty) = tokio::sync::mpsc::channel(4);
+        let spammer = tokio::spawn(async move {
+            for _ in 0..30 {
+                if tx_empty
+                    .send(Ok(hyper::body::Frame::data(Bytes::new())))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        });
+        let started_empty = Instant::now();
+        let out_empty = cs
+            .execute(
+                &parts,
+                IncomingReqBody::Channel(rx_empty),
+                peer,
+                "api.example.com",
+                true,
+                &client,
+                1024 * 1024,
+                long_deadline,
+                Duration::from_millis(180),
+            )
+            .await;
+        spammer.abort();
+        match out_empty {
+            CrowdSecOutcome::Block(resp) => assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT),
+            CrowdSecOutcome::Allow(_) => panic!("expected 408 timeout on empty-frame spam"),
+        }
+        assert!(
+            started_empty.elapsed() < Duration::from_secs(2),
+            "empty frames must not extend read_idle_timeout, elapsed={:?}",
+            started_empty.elapsed()
+        );
+
+        // 4. Malformed framing error still honors crowdsecAppsecUnreadableBodyBlock: true -> 403 ban
+        let (tx_bad, rx_bad) = tokio::sync::mpsc::channel(4);
+        tx_bad
+            .send(Err(
+                "HTTP/3 request body shorter than Content-Length".to_string()
+            ))
+            .await
+            .unwrap();
+        let out_bad = cs
+            .execute(
+                &parts,
+                IncomingReqBody::Channel(rx_bad),
+                peer,
+                "api.example.com",
+                true,
+                &client,
+                1024 * 1024,
+                long_deadline,
+                Duration::from_secs(5),
+            )
+            .await;
+        match out_bad {
+            CrowdSecOutcome::Block(resp) => assert_eq!(resp.status(), StatusCode::FORBIDDEN),
+            CrowdSecOutcome::Allow(_) => panic!("expected 403 ban on malformed framing"),
+        }
     }
 }

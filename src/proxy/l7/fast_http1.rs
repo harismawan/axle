@@ -34,11 +34,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio::net::TcpStream;
 
 const MAX_RESP_HEADER_BYTES: usize = 64 * 1024;
 const INLINE_BODY_MAX_BYTES: usize = 256 * 1024;
+/// Request bodies up to 16 KiB are appended inline into `conn.write_buf` for single-syscall
+/// writes; larger bodies are written directly alongside `conn.write_buf` via `writev` without
+/// copying multi-MiB payloads into the pooled write buffer.
+const INLINE_REQ_BODY_COPY_MAX: usize = 16 * 1024;
 const INITIAL_WRITE_CAP: usize = 4096;
 const INITIAL_READ_CAP: usize = 8192;
 const MAX_RETAINED_BUF_CAP: usize = 64 * 1024;
@@ -88,6 +92,7 @@ pub struct FastPoolConfig {
     pub max_idle_per_host: usize,
     pub idle_timeout: Duration,
     pub connect_timeout: Duration,
+    pub write_timeout: Duration,
     pub tcp_nodelay: bool,
     pub tcp_keepalive: Option<Duration>,
 }
@@ -406,18 +411,20 @@ fn write_usize_ascii(buf: &mut BytesMut, mut n: usize) {
     buf.put_slice(&tmp[i..]);
 }
 
-/// Serialize HTTP/1.1 request line, headers, and optional buffered body into `buf`.
+/// Serialize HTTP/1.1 request line, headers, and optional small buffered body (`<= 16 KiB`)
+/// into `buf`. Larger request bodies are returned as a zero-copy slice to be written via
+/// vectored I/O without inflating `conn.write_buf`.
 #[allow(clippy::too_many_arguments)]
-fn serialize_request(
+fn serialize_request<'a>(
     buf: &mut BytesMut,
     method: &Method,
     target_uri: &Uri,
     authority: &str,
     ctx: &UpstreamHeaderCtx<'_>,
-    body: Option<&Bytes>,
+    body: Option<&'a Bytes>,
     strip_accept_encoding: bool,
     trace_headers: Option<&crate::telemetry::TraceHeaders>,
-) {
+) -> &'a [u8] {
     buf.clear();
 
     // Request line: `METHOD /path?query HTTP/1.1\r\n`
@@ -540,9 +547,99 @@ fn serialize_request(
 
     if let Some(b) = body {
         if !b.is_empty() {
-            buf.put_slice(b);
+            if b.len() <= INLINE_REQ_BODY_COPY_MAX {
+                buf.put_slice(b);
+            } else {
+                return b.as_ref();
+            }
         }
     }
+    &[]
+}
+
+enum WriteReqError {
+    Io(io::Error),
+    TimedOut,
+}
+
+/// Write serialized HTTP/1.1 request headers plus an optional separate large body slice.
+/// Uses a non-blocking `try_write`/`try_write_vectored` fast path with zero timer-wheel overhead
+/// when the kernel send buffer is ready, and lazily arms a per-stall `write_timeout` watchdog
+/// (reset on every forward progress `n > 0` and clamped to `deadline`) only on `WouldBlock`.
+async fn write_request_with_timeout(
+    stream: &mut TcpStream,
+    mut head: &[u8],
+    mut body: &[u8],
+    write_timeout: Duration,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<(), WriteReqError> {
+    let mut stall_deadline: Option<tokio::time::Instant> = None;
+    while !head.is_empty() || !body.is_empty() {
+        let write_res = if !head.is_empty() && !body.is_empty() {
+            let bufs = [io::IoSlice::new(head), io::IoSlice::new(body)];
+            stream.try_write_vectored(&bufs)
+        } else if !head.is_empty() {
+            stream.try_write(head)
+        } else {
+            stream.try_write(body)
+        };
+
+        match write_res {
+            Ok(0) => {
+                return Err(WriteReqError::Io(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole request to upstream",
+                )));
+            }
+            Ok(n) => {
+                stall_deadline = None;
+                if n < head.len() {
+                    head = &head[n..];
+                } else {
+                    let body_adv = (n - head.len()).min(body.len());
+                    head = &[];
+                    body = &body[body_adv..];
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let wait_until_opt = if !write_timeout.is_zero() || deadline.is_some() {
+                    let now = tokio::time::Instant::now();
+                    let wait_until = *stall_deadline.get_or_insert_with(|| {
+                        let stall = if write_timeout.is_zero() {
+                            deadline.unwrap()
+                        } else {
+                            crate::proxy::l7::upstream::deadline_after(now, write_timeout)
+                        };
+                        match deadline {
+                            Some(dl) => stall.min(dl),
+                            None => stall,
+                        }
+                    });
+                    if wait_until <= now {
+                        return Err(WriteReqError::TimedOut);
+                    }
+                    Some(wait_until)
+                } else {
+                    None
+                };
+                let res = match wait_until_opt {
+                    Some(wait_until) => {
+                        match tokio::time::timeout_at(wait_until, stream.writable()).await {
+                            Ok(r) => r,
+                            Err(_) => return Err(WriteReqError::TimedOut),
+                        }
+                    }
+                    None => stream.writable().await,
+                };
+                if let Err(e) = res {
+                    return Err(WriteReqError::Io(e));
+                }
+            }
+            Err(e) => return Err(WriteReqError::Io(e)),
+        }
+    }
+    Ok(())
 }
 
 /// Parsed HTTP/1.1 response header metadata.
@@ -925,7 +1022,7 @@ async fn execute_fast_http1_inner(
             ),
         };
 
-        serialize_request(
+        let separate_body = serialize_request(
             &mut conn.write_buf,
             method,
             target_uri,
@@ -936,17 +1033,35 @@ async fn execute_fast_http1_inner(
             trace_headers,
         );
 
-        if let Err(e) = conn.stream.write_all(&conn.write_buf).await {
-            if reused && allow_stale_retry {
-                allow_stale_retry = false;
-                is_retry = true;
-                continue;
+        match write_request_with_timeout(
+            &mut conn.stream,
+            &conn.write_buf,
+            separate_body,
+            pool.cfg.write_timeout,
+            deadline,
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(WriteReqError::TimedOut) => {
+                return Err((
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "upstream request write timed out".into(),
+                    true,
+                ));
             }
-            return Err((
-                StatusCode::BAD_GATEWAY,
-                format!("upstream write failed: {e}"),
-                true,
-            ));
+            Err(WriteReqError::Io(e)) => {
+                if reused && allow_stale_retry {
+                    allow_stale_retry = false;
+                    is_retry = true;
+                    continue;
+                }
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    format!("upstream write failed: {e}"),
+                    true,
+                ));
+            }
         }
 
         // Read response headers (skipping up to 8 1xx interim responses)
@@ -1999,6 +2114,7 @@ endpoints:
         let pool = FastPoolHandle::new(FastPoolConfig {
             connect_timeout: Duration::from_secs(2),
             idle_timeout: Duration::from_secs(30),
+            write_timeout: Duration::from_secs(30),
             max_idle_per_host: 4,
             tcp_nodelay: true,
             tcp_keepalive: None,
@@ -2155,5 +2271,270 @@ endpoints:
         assert!(pool.pop("10.99.0.4:80", long_ttl).is_some());
 
         accept_task.abort();
+    }
+
+    #[tokio::test]
+    async fn large_request_body_uses_vectored_write_without_inflating_write_buf() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let large_payload: Vec<u8> = (0..(256 * 1024)).map(|i| b'a' + (i % 26) as u8).collect();
+        let small_payload: Vec<u8> = (0..4096).map(|i| b'A' + (i % 26) as u8).collect();
+        let expected_large = large_payload.clone();
+        let expected_small = small_payload.clone();
+
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut acc = Vec::new();
+            let mut tmp = [0u8; 16384];
+            for expected in [&expected_large, &expected_small] {
+                let header_end = loop {
+                    if let Some(pos) = acc.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                    let n = s.read(&mut tmp).await.unwrap();
+                    assert!(n > 0, "unexpected EOF reading headers");
+                    acc.extend_from_slice(&tmp[..n]);
+                };
+                let head_str = std::str::from_utf8(&acc[..header_end]).unwrap();
+                let cl: usize = head_str
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().unwrap())
+                    })
+                    .expect("content-length header");
+                assert_eq!(cl, expected.len());
+                while acc.len() < header_end + cl {
+                    let n = s.read(&mut tmp).await.unwrap();
+                    assert!(n > 0, "unexpected EOF reading body");
+                    acc.extend_from_slice(&tmp[..n]);
+                }
+                assert_eq!(&acc[header_end..header_end + cl], expected.as_slice());
+                acc.drain(..header_end + cl);
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let yaml = format!(
+            r#"
+name: test-fast-h1-large-body
+endpoints:
+  - path: /upload
+    method: ANY
+    output_encoding: no-op
+    backends:
+      - hosts: ["http://{addr}"]
+        url_pattern: "/upload"
+"#
+        );
+        let cfg: GatewayConfig = serde_saphyr::from_str(&yaml).unwrap();
+        let metrics = Metrics::new();
+        let compiled = CompiledGateway::compile(&cfg, &metrics).unwrap();
+        let ep = &compiled.endpoints[0];
+        let be = &ep.backends[0];
+
+        let pool = FastPoolHandle::new(FastPoolConfig {
+            connect_timeout: Duration::from_secs(2),
+            idle_timeout: Duration::from_secs(30),
+            write_timeout: Duration::from_secs(5),
+            max_idle_per_host: 1,
+            tcp_nodelay: true,
+            tcp_keepalive: None,
+        });
+        let authority = addr.to_string();
+        let uri: Uri = format!("http://{addr}/upload").parse().unwrap();
+        let empty_hdrs = HeaderMap::new();
+        let ctx = UpstreamHeaderCtx {
+            req_headers: &empty_hdrs,
+            req_authority: None,
+            endpoint: ep,
+            backend: be,
+            forwarding_headers: &[],
+            propagated_headers: &[],
+            claim_headers: &[],
+            conn_nominated: &[],
+            has_body: true,
+            forward_ws_headers: false,
+            emit_h1_upgrade: false,
+        };
+        let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+
+        let large_bytes = Bytes::from(large_payload);
+        let resp1 = execute_fast_http1_attempt(
+            &authority,
+            &Method::POST,
+            &uri,
+            &ctx,
+            Some(&large_bytes),
+            None,
+            &pool,
+            false,
+            false,
+            false,
+            1024 * 1024,
+            None,
+            true,
+            dl,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp1.status, StatusCode::OK);
+
+        // Verify the recycled pooled connection's `write_buf` stayed at initial capacity
+        // (the 256 KiB payload was written directly via vectored I/O, never copied into `write_buf`).
+        {
+            let guard = pool.shared.lock();
+            let bucket = guard
+                .hosts
+                .get(authority.as_str())
+                .expect("connection recycled into pool");
+            assert_eq!(bucket.len(), 1);
+            assert!(
+                bucket[0].write_buf.capacity() <= INITIAL_WRITE_CAP,
+                "large body should not inflate write_buf (got capacity {})",
+                bucket[0].write_buf.capacity()
+            );
+        }
+
+        // Small body (<= 16 KiB) still succeeds cleanly on the reused keep-alive socket.
+        let small_bytes = Bytes::from(small_payload);
+        let resp2 = execute_fast_http1_attempt(
+            &authority,
+            &Method::POST,
+            &uri,
+            &ctx,
+            Some(&small_bytes),
+            None,
+            &pool,
+            false,
+            false,
+            false,
+            1024 * 1024,
+            None,
+            true,
+            dl,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp2.status, StatusCode::OK);
+
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stalled_upstream_write_times_out_within_write_timeout_before_endpoint_deadline() {
+        // Bind a listening socket with a tiny SO_RCVBUF before listen() so SYN-ACK advertises
+        // a small TCP receive window and the peer never drains it, deterministically filling
+        // the client's send buffer to trigger WouldBlock.
+        let raw_sock = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .unwrap();
+        raw_sock.set_reuse_address(true).unwrap();
+        raw_sock.set_recv_buffer_size(4096).unwrap();
+        raw_sock
+            .bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into())
+            .unwrap();
+        raw_sock.listen(16).unwrap();
+        raw_sock.set_nonblocking(true).unwrap();
+        let std_listener: std::net::TcpListener = raw_sock.into();
+        let listener = TcpListener::from_std(std_listener).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            // Intentionally never read so TCP flow control stalls the writer.
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            drop(sock);
+        });
+
+        let yaml = format!(
+            r#"
+name: test-fast-h1-write-stall
+endpoints:
+  - path: /stall
+    method: ANY
+    output_encoding: no-op
+    backends:
+      - hosts: ["http://{addr}"]
+        url_pattern: "/stall"
+"#
+        );
+        let cfg: GatewayConfig = serde_saphyr::from_str(&yaml).unwrap();
+        let metrics = Metrics::new();
+        let compiled = CompiledGateway::compile(&cfg, &metrics).unwrap();
+        let ep = &compiled.endpoints[0];
+        let be = &ep.backends[0];
+
+        let pool = FastPoolHandle::new(FastPoolConfig {
+            connect_timeout: Duration::from_secs(2),
+            idle_timeout: Duration::from_secs(30),
+            write_timeout: Duration::from_millis(200),
+            max_idle_per_host: 1,
+            tcp_nodelay: true,
+            tcp_keepalive: None,
+        });
+        let authority = addr.to_string();
+        let uri: Uri = format!("http://{addr}/stall").parse().unwrap();
+        let empty_hdrs = HeaderMap::new();
+        let ctx = UpstreamHeaderCtx {
+            req_headers: &empty_hdrs,
+            req_authority: None,
+            endpoint: ep,
+            backend: be,
+            forwarding_headers: &[],
+            propagated_headers: &[],
+            claim_headers: &[],
+            conn_nominated: &[],
+            has_body: true,
+            forward_ws_headers: false,
+            emit_h1_upgrade: false,
+        };
+        // Long overall endpoint deadline (30s) proves the 200ms per-write stall timer fires first.
+        let dl = tokio::time::Instant::now() + Duration::from_secs(30);
+        let huge_body = Bytes::from(vec![b'x'; 8 * 1024 * 1024]);
+        let started = Instant::now();
+        let err = execute_fast_http1_attempt(
+            &authority,
+            &Method::POST,
+            &uri,
+            &ctx,
+            Some(&huge_body),
+            None,
+            &pool,
+            false,
+            false,
+            false,
+            1024 * 1024,
+            None,
+            true,
+            dl,
+        )
+        .await
+        .err()
+        .expect("stalled upstream write must time out");
+
+        assert_eq!(err.0, StatusCode::GATEWAY_TIMEOUT);
+        assert!(
+            err.1.contains("write timed out"),
+            "unexpected timeout message: {}",
+            err.1
+        );
+        assert!(
+            err.2,
+            "upstream write stall must be counted as backend fault"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "expected write_timeout (~200ms) instead of 30s endpoint deadline, elapsed={:?}",
+            started.elapsed()
+        );
+        srv.abort();
     }
 }
