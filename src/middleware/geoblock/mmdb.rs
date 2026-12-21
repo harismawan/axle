@@ -1,4 +1,6 @@
+#[cfg(test)]
 use ipnet::IpNet;
+#[cfg(test)]
 use std::collections::HashMap;
 use std::net::IpAddr;
 
@@ -544,12 +546,13 @@ fn extract_iso_code_map(
     Ok((found, p))
 }
 
-// Synthetic MaxMind DB v2 Builder (used by unit & integration tests)
+// Synthetic MaxMind DB v2 Builder (unit tests only; never compiled into release binaries)
 
 /// Build a valid MaxMind DB v2 binary containing the given `(CIDR, iso_code)` entries.
 /// Supports `ip_version` 4 or 6 and `record_size` 24, 28, or 32, and exercises real MMDB
 /// data-section pointers so tests validate the full parser end-to-end without binary fixtures.
-pub fn build_synthetic_mmdb(
+#[cfg(test)]
+pub(super) fn build_synthetic_mmdb(
     ip_version: u16,
     record_size: u16,
     entries: &[(IpNet, &str)],
@@ -559,7 +562,8 @@ pub fn build_synthetic_mmdb(
 
 /// Same as `build_synthetic_mmdb`, allowing a custom top-level field (`"country"` or
 /// `"registered_country"`) to test fallback behavior.
-pub fn build_synthetic_mmdb_with_field(
+#[cfg(test)]
+pub(super) fn build_synthetic_mmdb_with_field(
     ip_version: u16,
     record_size: u16,
     entries: &[(IpNet, &str)],
@@ -700,6 +704,7 @@ pub fn build_synthetic_mmdb_with_field(
     out
 }
 
+#[cfg(test)]
 pub(super) fn write_mmdb_control(buf: &mut Vec<u8>, type_id: u8, size: usize) {
     assert!((1..=7).contains(&type_id));
     if size < 29 {
@@ -714,6 +719,7 @@ pub(super) fn write_mmdb_control(buf: &mut Vec<u8>, type_id: u8, size: usize) {
     }
 }
 
+#[cfg(test)]
 pub(super) fn write_mmdb_pointer(buf: &mut Vec<u8>, offset: usize) {
     assert!(offset < 2048);
     let hi = ((offset >> 8) & 0x07) as u8;
@@ -722,11 +728,13 @@ pub(super) fn write_mmdb_pointer(buf: &mut Vec<u8>, offset: usize) {
     buf.push(lo);
 }
 
+#[cfg(test)]
 pub(super) fn write_mmdb_string(buf: &mut Vec<u8>, s: &str) {
     write_mmdb_control(buf, 2, s.len());
     buf.extend_from_slice(s.as_bytes());
 }
 
+#[cfg(test)]
 pub(super) fn write_mmdb_u16(buf: &mut Vec<u8>, v: u16) {
     let bytes = v.to_be_bytes();
     let trimmed = if v == 0 {
@@ -740,6 +748,7 @@ pub(super) fn write_mmdb_u16(buf: &mut Vec<u8>, v: u16) {
     buf.extend_from_slice(trimmed);
 }
 
+#[cfg(test)]
 pub(super) fn write_mmdb_u32(buf: &mut Vec<u8>, v: u32) {
     let bytes = v.to_be_bytes();
     let first_nz = bytes.iter().position(|&b| b != 0).unwrap_or(4);

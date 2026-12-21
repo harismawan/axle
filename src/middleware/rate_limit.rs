@@ -386,19 +386,31 @@ struct BoundedKeyTable<K: Eq + std::hash::Hash + Send + Sync + 'static> {
     overflow: AtomicGcraBucket,
 }
 
+struct BoundedKeyTableSpec {
+    rate: f64,
+    burst: u64,
+    overflow_multiplier: u32,
+    max_buckets: usize,
+    sweep_interval_ms: u64,
+    stale_after: Duration,
+    overflow_warn_interval_ms: u64,
+    overflow_events: Arc<AtomicU64>,
+    now: Instant,
+}
+
 impl<K: Eq + std::hash::Hash + Copy + Send + Sync + 'static> BoundedKeyTable<K> {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        rate: f64,
-        burst: u64,
-        overflow_multiplier: u32,
-        max_buckets: usize,
-        sweep_interval_ms: u64,
-        stale_after: Duration,
-        overflow_warn_interval_ms: u64,
-        overflow_events: Arc<AtomicU64>,
-        now: Instant,
-    ) -> Self {
+    fn new(spec: BoundedKeyTableSpec) -> Self {
+        let BoundedKeyTableSpec {
+            rate,
+            burst,
+            overflow_multiplier,
+            max_buckets,
+            sweep_interval_ms,
+            stale_after,
+            overflow_warn_interval_ms,
+            overflow_events,
+            now,
+        } = spec;
         let interval_ns = (1_000_000_000.0 / rate).round().clamp(1.0, u64::MAX as f64) as u64;
         let burst_window_ns = interval_ns.saturating_mul(burst);
         let limit_u32 = burst.min(u32::MAX as u64) as u32;
@@ -868,17 +880,19 @@ impl RateLimiter {
             RateLimitStrategy::Global => {
                 RateLimiterInner::Global(AtomicGcraBucket::new(rate, burst, now))
             }
-            RateLimitStrategy::Ip => RateLimiterInner::PerIp(BoundedKeyTable::new(
-                rate,
-                burst,
-                overflow_multiplier,
-                max_buckets,
-                sweep_interval_ms,
-                stale_after,
-                overflow_warn_interval_ms,
-                overflow_events,
-                now,
-            )),
+            RateLimitStrategy::Ip => {
+                RateLimiterInner::PerIp(BoundedKeyTable::new(BoundedKeyTableSpec {
+                    rate,
+                    burst,
+                    overflow_multiplier,
+                    max_buckets,
+                    sweep_interval_ms,
+                    stale_after,
+                    overflow_warn_interval_ms,
+                    overflow_events,
+                    now,
+                }))
+            }
             strategy @ (RateLimitStrategy::Header
             | RateLimitStrategy::ApiKey
             | RateLimitStrategy::JwtClaim) => {
@@ -900,7 +914,7 @@ impl RateLimiter {
                     strategy,
                     header,
                     claim_path,
-                    table: BoundedKeyTable::new(
+                    table: BoundedKeyTable::new(BoundedKeyTableSpec {
                         rate,
                         burst,
                         overflow_multiplier,
@@ -910,7 +924,7 @@ impl RateLimiter {
                         overflow_warn_interval_ms,
                         overflow_events,
                         now,
-                    ),
+                    }),
                 }))
             }
         };

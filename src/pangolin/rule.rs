@@ -65,7 +65,6 @@ impl TraefikRule {
         &self.raw
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn matches(
         &self,
         host: Option<&str>,
@@ -94,7 +93,6 @@ impl TraefikRule {
     /// Evaluate against pre-normalized request inputs (used by `Router::find_traefik_route` so
     /// `%2F` decoding, host-port stripping, and IP canonicalization happen once per request).
     #[inline]
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn matches_prepared(
         &self,
         clean_host: Option<&str>,

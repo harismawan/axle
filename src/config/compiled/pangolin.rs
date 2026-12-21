@@ -36,18 +36,18 @@ pub struct CompiledStickyCookie {
     pub host_hashes: Vec<(String, String)>,
 }
 
+pub struct StickyCookieSpec {
+    pub name: String,
+    pub secure: bool,
+    pub http_only: bool,
+    pub same_site: Option<CookieSameSite>,
+    pub max_age: Option<i64>,
+    pub path: String,
+    pub domain: Option<String>,
+}
+
 impl CompiledStickyCookie {
-    #[allow(clippy::too_many_arguments)]
-    pub fn compile(
-        name: String,
-        secure: bool,
-        http_only: bool,
-        same_site: Option<CookieSameSite>,
-        max_age: Option<i64>,
-        path: String,
-        domain: Option<String>,
-        hosts: &[String],
-    ) -> Self {
+    pub fn compile(spec: StickyCookieSpec, hosts: &[String]) -> Self {
         use sha2::{Digest, Sha256};
         use std::fmt::Write as _;
 
@@ -63,13 +63,13 @@ impl CompiledStickyCookie {
             })
             .collect();
         Self {
-            name,
-            secure,
-            http_only,
-            same_site,
-            max_age,
-            path,
-            domain,
+            name: spec.name,
+            secure: spec.secure,
+            http_only: spec.http_only,
+            same_site: spec.same_site,
+            max_age: spec.max_age,
+            path: spec.path,
+            domain: spec.domain,
             host_hashes,
         }
     }

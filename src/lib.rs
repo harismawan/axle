@@ -2,29 +2,15 @@
 pub mod acme;
 pub mod cluster;
 pub mod config;
-#[path = "lib/http3.rs"]
-pub mod http3;
+pub mod core;
 #[cfg(feature = "k8s")]
 pub mod k8s;
-#[path = "lib/metrics.rs"]
-pub mod metrics;
 pub mod middleware;
+pub mod net;
 #[cfg(feature = "pangolin")]
 pub mod pangolin;
 pub mod proxy;
-#[path = "lib/proxy_protocol.rs"]
-pub mod proxy_protocol;
-#[path = "lib/regex_engine.rs"]
-pub mod regex_engine;
-#[path = "lib/router.rs"]
-pub mod router;
-#[path = "lib/server.rs"]
-pub mod server;
-#[path = "lib/sharded_map.rs"]
-pub(crate) mod sharded_map;
-#[path = "lib/telemetry.rs"]
-pub mod telemetry;
-#[path = "lib/tls.rs"]
-pub mod tls;
-#[path = "lib/util.rs"]
-pub(crate) mod util;
+
+pub use crate::core::{metrics, regex_engine, router, telemetry};
+pub(crate) use crate::core::{sharded_map, util};
+pub use crate::net::{http3, proxy_protocol, server, tls};

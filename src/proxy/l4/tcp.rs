@@ -361,32 +361,34 @@ impl std::fmt::Debug for TcpRoute {
 }
 
 #[cfg(feature = "pangolin")]
+pub struct TcpRouteSpec {
+    pub router_name: String,
+    pub entrypoint: String,
+    pub rule: crate::pangolin::tcp_rule::TraefikTcpRule,
+    pub priority: i64,
+    pub servers: Vec<String>,
+    pub proxy_protocol: Option<ProxyProtocolOutVersion>,
+    pub sticky_ip: bool,
+    pub tls_mode: TcpTlsMode,
+    pub tls_auth: crate::tls::TcpRouteTlsAuth,
+    pub middlewares: Vec<CompiledTcpMiddleware>,
+}
+
+#[cfg(feature = "pangolin")]
 impl TcpRoute {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        router_name: String,
-        entrypoint: String,
-        rule: crate::pangolin::tcp_rule::TraefikTcpRule,
-        priority: i64,
-        servers: Vec<String>,
-        proxy_protocol: Option<ProxyProtocolOutVersion>,
-        sticky_ip: bool,
-        tls_mode: TcpTlsMode,
-        tls_auth: crate::tls::TcpRouteTlsAuth,
-        middlewares: Vec<CompiledTcpMiddleware>,
-    ) -> Self {
+    pub fn new(spec: TcpRouteSpec) -> Self {
         Self {
-            router_name,
-            entrypoint,
-            rule,
-            priority,
-            servers,
-            proxy_protocol,
-            sticky_ip,
-            tls_mode,
-            tls_auth,
+            router_name: spec.router_name,
+            entrypoint: spec.entrypoint,
+            rule: spec.rule,
+            priority: spec.priority,
+            servers: spec.servers,
+            proxy_protocol: spec.proxy_protocol,
+            sticky_ip: spec.sticky_ip,
+            tls_mode: spec.tls_mode,
+            tls_auth: spec.tls_auth,
             tls_options: None,
-            middlewares,
+            middlewares: spec.middlewares,
             rr: Arc::new(AtomicUsize::new(0)),
             health: Arc::new(TcpPassiveHealth::default()),
             tls_acceptor_cache: Arc::new(Mutex::new(None)),
@@ -821,25 +823,38 @@ where
     }
 }
 
+/// Borrowed connection metadata for `serve_matched_passthrough_stream`.
+#[cfg(feature = "pangolin")]
+pub struct MatchedPassthroughCtx<'a> {
+    pub peer_addr: SocketAddr,
+    pub local_addr: SocketAddr,
+    pub route: &'a TcpRoute,
+    pub sni: Option<&'a str>,
+    pub access_log: Option<&'a crate::pangolin::access_log::PangolinAccessLog>,
+    pub metrics: Option<Arc<crate::metrics::Metrics>>,
+}
+
 /// Forward a connection already matched on the HTTPS (`websecure`) listener to a TCP TLS
 /// passthrough backend, enforcing its TCP middlewares, optional outbound PROXY protocol header,
 /// verbatim ClientHello replay, and non-blocking L4 access log emission.
 #[cfg(feature = "pangolin")]
-#[allow(clippy::too_many_arguments)]
 pub async fn serve_matched_passthrough_stream<S>(
     inbound: S,
     peeked_bytes: Vec<u8>,
-    peer_addr: SocketAddr,
-    local_addr: SocketAddr,
-    route: &TcpRoute,
-    sni: Option<&str>,
-    access_log: Option<&crate::pangolin::access_log::PangolinAccessLog>,
-    metrics: Option<Arc<crate::metrics::Metrics>>,
+    ctx: MatchedPassthroughCtx<'_>,
     resolve_drain_timeout: impl FnOnce() -> Duration,
     mut conn_shutdown: watch::Receiver<bool>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let MatchedPassthroughCtx {
+        peer_addr,
+        local_addr,
+        route,
+        sni,
+        access_log,
+        metrics,
+    } = ctx;
     let _metric_guard = L4TcpConnMetricGuard::new(metrics.clone());
     let Some(_mw_guards) = enforce_tcp_middlewares(&route.middlewares, peer_addr.ip()) else {
         debug!(

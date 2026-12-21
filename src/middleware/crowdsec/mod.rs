@@ -112,6 +112,17 @@ fn default_captcha_grace_seconds() -> u64 {
     1800
 }
 
+/// Borrowed per-request metadata passed to `CompiledCrowdSec::execute` and AppSec inspection.
+#[derive(Clone, Copy)]
+pub struct CrowdSecRequestCtx<'a> {
+    pub parts: &'a http::request::Parts,
+    pub req_host: &'a str,
+    pub is_tls: bool,
+    pub max_body_bytes: usize,
+    pub body_read_deadline: tokio::time::Instant,
+    pub read_idle_timeout: Duration,
+}
+
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CrowdSecConfig {
@@ -968,19 +979,21 @@ impl CompiledCrowdSec {
     }
 
     /// Execute client IP whitelist, LAPI/stream decision (ban + captcha), and AppSec WAF inspection.
-    #[allow(clippy::too_many_arguments)]
     pub async fn execute(
         &self,
-        parts: &http::request::Parts,
+        ctx: &CrowdSecRequestCtx<'_>,
         incoming_body: IncomingReqBody,
         peer_ip: IpAddr,
-        req_host: &str,
-        is_tls: bool,
         client: &UpstreamClient,
-        max_body_bytes: usize,
-        body_read_deadline: tokio::time::Instant,
-        read_idle_timeout: Duration,
     ) -> CrowdSecOutcome {
+        let CrowdSecRequestCtx {
+            parts,
+            req_host: _,
+            is_tls,
+            max_body_bytes: _,
+            body_read_deadline,
+            read_idle_timeout: _,
+        } = *ctx;
         let client_ip = self.resolve_client_ip(peer_ip, &parts.headers);
 
         if self.client_trusted_ips.is_trusted(client_ip) {
@@ -1028,18 +1041,7 @@ impl CompiledCrowdSec {
                             if !self.appsec_enabled {
                                 return CrowdSecOutcome::Allow(body);
                             }
-                            return self
-                                .check_appsec(
-                                    parts,
-                                    body,
-                                    client_ip,
-                                    req_host,
-                                    lapi_client,
-                                    max_body_bytes,
-                                    body_read_deadline,
-                                    read_idle_timeout,
-                                )
-                                .await;
+                            return self.check_appsec(ctx, body, client_ip, lapi_client).await;
                         }
                         CaptchaOutcome::Respond(resp) => {
                             return CrowdSecOutcome::Block(resp);
@@ -1053,17 +1055,8 @@ impl CompiledCrowdSec {
             return CrowdSecOutcome::Allow(incoming_body);
         }
 
-        self.check_appsec(
-            parts,
-            incoming_body,
-            client_ip,
-            req_host,
-            lapi_client,
-            max_body_bytes,
-            body_read_deadline,
-            read_idle_timeout,
-        )
-        .await
+        self.check_appsec(ctx, incoming_body, client_ip, lapi_client)
+            .await
     }
 
     #[inline]
@@ -1881,18 +1874,16 @@ mod tests {
             .send(Err("stream reset by peer".to_string()))
             .await
             .unwrap();
+        let base_ctx = CrowdSecRequestCtx {
+            parts: &parts,
+            req_host: "api.example.com",
+            is_tls: true,
+            max_body_bytes: 1024 * 1024,
+            body_read_deadline: long_deadline,
+            read_idle_timeout: Duration::from_secs(5),
+        };
         let out_abort = cs
-            .execute(
-                &parts,
-                IncomingReqBody::Channel(rx_abort),
-                peer,
-                "api.example.com",
-                true,
-                &client,
-                1024 * 1024,
-                long_deadline,
-                Duration::from_secs(5),
-            )
+            .execute(&base_ctx, IncomingReqBody::Channel(rx_abort), peer, &client)
             .await;
         match out_abort {
             CrowdSecOutcome::Block(resp) => assert_eq!(resp.status().as_u16(), 499),
@@ -1908,15 +1899,13 @@ mod tests {
         let started = Instant::now();
         let out_stall = cs
             .execute(
-                &parts,
+                &CrowdSecRequestCtx {
+                    read_idle_timeout: Duration::from_millis(150),
+                    ..base_ctx
+                },
                 IncomingReqBody::Channel(rx_stall),
                 peer,
-                "api.example.com",
-                true,
                 &client,
-                1024 * 1024,
-                long_deadline,
-                Duration::from_millis(150),
             )
             .await;
         drop(tx_stall);
@@ -1947,15 +1936,13 @@ mod tests {
         let started_empty = Instant::now();
         let out_empty = cs
             .execute(
-                &parts,
+                &CrowdSecRequestCtx {
+                    read_idle_timeout: Duration::from_millis(180),
+                    ..base_ctx
+                },
                 IncomingReqBody::Channel(rx_empty),
                 peer,
-                "api.example.com",
-                true,
                 &client,
-                1024 * 1024,
-                long_deadline,
-                Duration::from_millis(180),
             )
             .await;
         spammer.abort();
@@ -1978,17 +1965,7 @@ mod tests {
             .await
             .unwrap();
         let out_bad = cs
-            .execute(
-                &parts,
-                IncomingReqBody::Channel(rx_bad),
-                peer,
-                "api.example.com",
-                true,
-                &client,
-                1024 * 1024,
-                long_deadline,
-                Duration::from_secs(5),
-            )
+            .execute(&base_ctx, IncomingReqBody::Channel(rx_bad), peer, &client)
             .await;
         match out_bad {
             CrowdSecOutcome::Block(resp) => assert_eq!(resp.status(), StatusCode::FORBIDDEN),

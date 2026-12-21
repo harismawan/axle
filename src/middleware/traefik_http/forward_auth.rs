@@ -61,6 +61,17 @@ pub enum ForwardAuthOutcome {
     Respond(Response<ProxyBody>),
 }
 
+/// Request context passed to `CompiledForwardAuth::execute`.
+pub struct ForwardAuthRequest<'a> {
+    pub parts: &'a http::request::Parts,
+    pub effective_headers: &'a HeaderMap,
+    pub forwarded_body: Option<Bytes>,
+    pub client_ip: IpAddr,
+    pub is_l7_trusted: bool,
+    pub host_str: &'a str,
+    pub effective_scheme: &'a str,
+}
+
 impl CompiledForwardAuth {
     pub fn compile(cfg: &TraefikForwardAuth, server_cfg: &ServerConfig) -> Result<Self, String> {
         let addr_raw = cfg.address.trim();
@@ -234,19 +245,21 @@ impl CompiledForwardAuth {
         out
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn execute(
         &self,
-        parts: &http::request::Parts,
-        effective_headers: &HeaderMap,
-        forwarded_body: Option<Bytes>,
-        client_ip: IpAddr,
-        is_l7_trusted: bool,
-        host_str: &str,
-        effective_scheme: &str,
+        req: ForwardAuthRequest<'_>,
         default_client: &UpstreamClient,
         endpoint_deadline: tokio::time::Instant,
     ) -> ForwardAuthOutcome {
+        let ForwardAuthRequest {
+            parts,
+            effective_headers,
+            forwarded_body,
+            client_ip,
+            is_l7_trusted,
+            host_str,
+            effective_scheme,
+        } = req;
         // Only trust incoming forwarding headers when BOTH `trustForwardHeader: true` AND the
         // direct peer belongs to configured `trusted_proxies` (fail closed against spoofed
         // `X-Forwarded-*` / `X-Real-IP` / `Forwarded` headers from untrusted peers).

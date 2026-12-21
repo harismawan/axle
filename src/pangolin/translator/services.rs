@@ -159,13 +159,15 @@ pub(super) fn compile_sticky_cookie(
     };
 
     Some(CompiledStickyCookie::compile(
-        valid_name,
-        secure,
-        c.http_only.unwrap_or(true),
-        same_site,
-        c.max_age,
-        path,
-        domain,
+        crate::config::compiled::StickyCookieSpec {
+            name: valid_name,
+            secure,
+            http_only: c.http_only.unwrap_or(true),
+            same_site,
+            max_age: c.max_age,
+            path,
+            domain,
+        },
         plain_host_urls,
     ))
 }
@@ -320,6 +322,14 @@ pub(super) fn validate_transport_client_cert_pair(
 
 use crate::util::{gcd_u128, lcm_u128};
 
+#[derive(Clone, Copy)]
+struct ServiceResolveCtx<'a> {
+    reg: &'a ScopedRegistry<'a>,
+    opts: &'a TranslatorOptions,
+    host_override: Option<&'a str>,
+    clear_host: bool,
+}
+
 pub(super) fn build_backend_for_service(
     svc: &TraefikHttpService,
     svc_scope: ProviderScope,
@@ -328,27 +338,20 @@ pub(super) fn build_backend_for_service(
     host_override: Option<&str>,
     clear_host: bool,
 ) -> ServicePlan {
-    let mut visited = Vec::with_capacity(MAX_SERVICE_RESOLUTION_DEPTH + 1);
-    resolve_service_plan(
-        svc,
-        svc_scope,
+    let ctx = ServiceResolveCtx {
         reg,
         opts,
         host_override,
         clear_host,
-        0,
-        &mut visited,
-    )
+    };
+    let mut visited = Vec::with_capacity(MAX_SERVICE_RESOLUTION_DEPTH + 1);
+    resolve_service_plan(svc, svc_scope, &ctx, 0, &mut visited)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn resolve_service_plan(
+fn resolve_service_plan(
     svc: &TraefikHttpService,
     svc_scope: ProviderScope,
-    reg: &ScopedRegistry<'_>,
-    opts: &TranslatorOptions,
-    host_override: Option<&str>,
-    clear_host: bool,
+    ctx: &ServiceResolveCtx<'_>,
     depth: usize,
     visited: &mut Vec<*const TraefikHttpService>,
 ) -> ServicePlan {
@@ -378,40 +381,20 @@ pub(super) fn resolve_service_plan(
 
     visited.push(svc_ptr);
     let plan = if let Some(lb) = &svc.load_balancer {
-        build_load_balancer_plan(lb, svc_scope, reg, opts, host_override, clear_host)
+        build_load_balancer_plan(
+            lb,
+            svc_scope,
+            ctx.reg,
+            ctx.opts,
+            ctx.host_override,
+            ctx.clear_host,
+        )
     } else if let Some(weighted) = &svc.weighted {
-        build_weighted_plan(
-            weighted,
-            svc_scope,
-            reg,
-            opts,
-            host_override,
-            clear_host,
-            depth,
-            visited,
-        )
+        build_weighted_plan(weighted, svc_scope, ctx, depth, visited)
     } else if let Some(mirroring) = &svc.mirroring {
-        build_mirroring_plan(
-            mirroring,
-            svc_scope,
-            reg,
-            opts,
-            host_override,
-            clear_host,
-            depth,
-            visited,
-        )
+        build_mirroring_plan(mirroring, svc_scope, ctx, depth, visited)
     } else if let Some(failover) = &svc.failover {
-        build_failover_plan(
-            failover,
-            svc_scope,
-            reg,
-            opts,
-            host_override,
-            clear_host,
-            depth,
-            visited,
-        )
+        build_failover_plan(failover, svc_scope, ctx, depth, visited)
     } else {
         ServicePlan::status(503)
     };
@@ -805,14 +788,10 @@ pub(super) fn build_load_balancer_plan(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn build_weighted_plan(
+fn build_weighted_plan(
     weighted: &crate::pangolin::traefik_types::TraefikWeightedService,
     svc_scope: ProviderScope,
-    reg: &ScopedRegistry<'_>,
-    opts: &TranslatorOptions,
-    host_override: Option<&str>,
-    clear_host: bool,
+    ctx: &ServiceResolveCtx<'_>,
     depth: usize,
     visited: &mut Vec<*const TraefikHttpService>,
 ) -> ServicePlan {
@@ -822,7 +801,7 @@ pub(super) fn build_weighted_plan(
         if child_weight == 0 {
             continue;
         }
-        let Some((child_svc, child_scope)) = reg.resolve_service(&entry.name, svc_scope) else {
+        let Some((child_svc, child_scope)) = ctx.reg.resolve_service(&entry.name, svc_scope) else {
             warn!(
                 child = %entry.name,
                 provider = svc_scope.tag(),
@@ -830,16 +809,7 @@ pub(super) fn build_weighted_plan(
             );
             continue;
         };
-        let child_plan = resolve_service_plan(
-            child_svc,
-            child_scope,
-            reg,
-            opts,
-            host_override,
-            clear_host,
-            depth + 1,
-            visited,
-        );
+        let child_plan = resolve_service_plan(child_svc, child_scope, ctx, depth + 1, visited);
         if child_plan.cyclic {
             return ServicePlan::cyclic_error();
         }
@@ -994,18 +964,14 @@ pub(super) fn build_weighted_plan(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn build_mirroring_plan(
+fn build_mirroring_plan(
     mirroring: &crate::pangolin::traefik_types::TraefikMirroringService,
     svc_scope: ProviderScope,
-    reg: &ScopedRegistry<'_>,
-    opts: &TranslatorOptions,
-    host_override: Option<&str>,
-    clear_host: bool,
+    ctx: &ServiceResolveCtx<'_>,
     depth: usize,
     visited: &mut Vec<*const TraefikHttpService>,
 ) -> ServicePlan {
-    let Some((primary_svc, primary_scope)) = reg.resolve_service(&mirroring.service, svc_scope)
+    let Some((primary_svc, primary_scope)) = ctx.reg.resolve_service(&mirroring.service, svc_scope)
     else {
         warn!(
             service = %mirroring.service,
@@ -1014,16 +980,7 @@ pub(super) fn build_mirroring_plan(
         );
         return ServicePlan::status(503);
     };
-    let mut plan = resolve_service_plan(
-        primary_svc,
-        primary_scope,
-        reg,
-        opts,
-        host_override,
-        clear_host,
-        depth + 1,
-        visited,
-    );
+    let mut plan = resolve_service_plan(primary_svc, primary_scope, ctx, depth + 1, visited);
     if plan.cyclic || plan.backends.is_empty() {
         return if plan.cyclic {
             ServicePlan::cyclic_error()
@@ -1053,7 +1010,7 @@ pub(super) fn build_mirroring_plan(
         if m.percent == 0 {
             continue;
         }
-        let Some((mirror_svc, mirror_scope)) = reg.resolve_service(&m.name, svc_scope) else {
+        let Some((mirror_svc, mirror_scope)) = ctx.reg.resolve_service(&m.name, svc_scope) else {
             warn!(
                 mirror = %m.name,
                 provider = svc_scope.tag(),
@@ -1061,16 +1018,7 @@ pub(super) fn build_mirroring_plan(
             );
             continue;
         };
-        let mirror_plan = resolve_service_plan(
-            mirror_svc,
-            mirror_scope,
-            reg,
-            opts,
-            host_override,
-            clear_host,
-            depth + 1,
-            visited,
-        );
+        let mirror_plan = resolve_service_plan(mirror_svc, mirror_scope, ctx, depth + 1, visited);
         if mirror_plan.cyclic {
             return ServicePlan::cyclic_error();
         }
@@ -1091,49 +1039,25 @@ pub(super) fn build_mirroring_plan(
     plan
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn build_failover_plan(
+fn build_failover_plan(
     failover: &crate::pangolin::traefik_types::TraefikFailoverService,
     svc_scope: ProviderScope,
-    reg: &ScopedRegistry<'_>,
-    opts: &TranslatorOptions,
-    host_override: Option<&str>,
-    clear_host: bool,
+    ctx: &ServiceResolveCtx<'_>,
     depth: usize,
     visited: &mut Vec<*const TraefikHttpService>,
 ) -> ServicePlan {
-    let primary_plan = reg
+    let primary_plan = ctx
+        .reg
         .resolve_service(&failover.service, svc_scope)
-        .map(|(s, sc)| {
-            resolve_service_plan(
-                s,
-                sc,
-                reg,
-                opts,
-                host_override,
-                clear_host,
-                depth + 1,
-                visited,
-            )
-        });
+        .map(|(s, sc)| resolve_service_plan(s, sc, ctx, depth + 1, visited));
     if primary_plan.as_ref().is_some_and(|p| p.cyclic) {
         return ServicePlan::cyclic_error();
     }
 
-    let fallback_plan = reg
+    let fallback_plan = ctx
+        .reg
         .resolve_service(&failover.fallback, svc_scope)
-        .map(|(s, sc)| {
-            resolve_service_plan(
-                s,
-                sc,
-                reg,
-                opts,
-                host_override,
-                clear_host,
-                depth + 1,
-                visited,
-            )
-        });
+        .map(|(s, sc)| resolve_service_plan(s, sc, ctx, depth + 1, visited));
     if fallback_plan.as_ref().is_some_and(|p| p.cyclic) {
         return ServicePlan::cyclic_error();
     }

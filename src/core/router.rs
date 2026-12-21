@@ -8,6 +8,19 @@ use std::fmt::Write as _;
 use std::net::Ipv6Addr;
 use std::sync::Arc;
 
+/// Borrowed per-request inputs for [`Router::find_traefik_route`].
+#[cfg(feature = "pangolin")]
+#[derive(Clone, Copy)]
+pub struct TraefikRouteQuery<'a> {
+    pub is_tls: bool,
+    pub host: Option<&'a str>,
+    pub method: &'a Method,
+    pub path: &'a str,
+    pub headers: &'a HeaderMap,
+    pub query: Option<&'a str>,
+    pub client_ip: std::net::IpAddr,
+}
+
 /// Immutable operator-configured routing map using a per-instance randomly-seeded 64-bit
 /// fast hasher (entries come solely from trusted config, never untrusted request input).
 type FastMap<K, V> = HashMap<K, V, SeededFastBuildHasher>;
@@ -1490,31 +1503,21 @@ impl Router {
     /// Uses O(1) exact-host indexing merged in priority order with fallback rules, and decodes
     /// `%2F` / strips `:port` / canonicalizes `client_ip` once per request.
     #[cfg(feature = "pangolin")]
-    #[allow(clippy::too_many_arguments)]
-    pub fn find_traefik_route<'a>(
-        &'a self,
-        is_tls: bool,
-        host: Option<&str>,
-        method: &Method,
-        path: &'a str,
-        headers: &HeaderMap,
-        query: Option<&str>,
-        client_ip: std::net::IpAddr,
-    ) -> Option<RouteMatch<'a>> {
-        let index = if is_tls {
+    pub fn find_traefik_route<'a>(&'a self, q: &TraefikRouteQuery<'a>) -> Option<RouteMatch<'a>> {
+        let index = if q.is_tls {
             &self.traefik_https_idx
         } else {
             &self.traefik_http_idx
         };
-        let clean_host = host.map(crate::pangolin::rule::strip_host_port);
+        let clean_host = q.host.map(crate::pangolin::rule::strip_host_port);
         let host_bucket: &[usize] = clean_host.and_then(|h| index.lookup_host(h)).unwrap_or(&[]);
         let fallback: &[usize] = &index.fallback;
         if host_bucket.is_empty() && fallback.is_empty() {
             return None;
         }
-        let effective_path = crate::pangolin::rule::decode_encoded_slashes(path);
+        let effective_path = crate::pangolin::rule::decode_encoded_slashes(q.path);
         let eff_path_ref = effective_path.as_ref();
-        let canon_ip = client_ip.to_canonical();
+        let canon_ip = q.client_ip.to_canonical();
 
         // Fast path: when there are no hostless/HostRegexp fallback rules (common case), iterate
         // the exact-host bucket directly without merge logic.
@@ -1523,10 +1526,10 @@ impl Router {
                 let r = &self.traefik_routes[route_idx];
                 if r.rule.matches_prepared(
                     clean_host,
-                    method,
+                    q.method,
                     eff_path_ref,
-                    headers,
-                    query,
+                    q.headers,
+                    q.query,
                     canon_ip,
                 ) {
                     return Some(RouteMatch {
@@ -1566,9 +1569,14 @@ impl Router {
                 b
             };
             let r = &self.traefik_routes[route_idx];
-            if r.rule
-                .matches_prepared(clean_host, method, eff_path_ref, headers, query, canon_ip)
-            {
+            if r.rule.matches_prepared(
+                clean_host,
+                q.method,
+                eff_path_ref,
+                q.headers,
+                q.query,
+                canon_ip,
+            ) {
                 return Some(RouteMatch {
                     endpoint: &r.endpoint,
                     params: SmallVec::new(),

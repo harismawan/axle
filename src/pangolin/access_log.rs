@@ -123,6 +123,19 @@ pub struct PangolinAccessLog {
     https_entrypoint: String,
 }
 
+/// Borrowed per-request data for `PangolinAccessLog::record`.
+#[derive(Clone, Copy)]
+pub struct AccessLogRecord<'a> {
+    pub peer_addr: SocketAddr,
+    pub client_ip: std::net::IpAddr,
+    pub is_tls: bool,
+    pub parts: &'a http::request::Parts,
+    pub status: u16,
+    pub resp_headers: &'a http::HeaderMap,
+    pub duration_ns: u64,
+    pub router_name: Option<&'a str>,
+}
+
 impl PangolinAccessLog {
     /// Open (or create) `path` and spawn the dedicated background OS writer thread.
     pub fn spawn(
@@ -207,18 +220,17 @@ impl PangolinAccessLog {
     }
 
     /// Format and enqueue a Traefik-compatible JSON log line without blocking the caller.
-    #[allow(clippy::too_many_arguments)]
-    pub fn record(
-        &self,
-        peer_addr: SocketAddr,
-        client_ip: std::net::IpAddr,
-        is_tls: bool,
-        parts: &http::request::Parts,
-        status: u16,
-        resp_headers: &http::HeaderMap,
-        duration_ns: u64,
-        router_name: Option<&str>,
-    ) {
+    pub fn record(&self, rec: AccessLogRecord<'_>) {
+        let AccessLogRecord {
+            peer_addr,
+            client_ip,
+            is_tls,
+            parts,
+            status,
+            resp_headers,
+            duration_ns,
+            router_name,
+        } = rec;
         let host = parts
             .headers
             .get(http::header::HOST)
@@ -336,7 +348,6 @@ impl PangolinAccessLog {
 
     /// Format and enqueue a non-blocking structured L4 TCP/UDP access log line without blocking
     /// L4 hot paths. Emits standard CrowdSec-parseable `msg` alongside structured fields.
-    #[allow(clippy::too_many_arguments)]
     pub fn record_l4(
         &self,
         protocol: &'static str,
@@ -850,16 +861,16 @@ mod tests {
             .unwrap();
         let (parts, ()) = req.into_parts();
         let resp_headers = http::HeaderMap::new();
-        logger.record(
-            peer,
-            peer.ip(),
-            true,
-            &parts,
-            200,
-            &resp_headers,
-            1_000,
-            Some("v6-router@http"),
-        );
+        logger.record(AccessLogRecord {
+            peer_addr: peer,
+            client_ip: peer.ip(),
+            is_tls: true,
+            parts: &parts,
+            status: 200,
+            resp_headers: &resp_headers,
+            duration_ns: 1_000,
+            router_name: Some("v6-router@http"),
+        });
         logger.flush_and_shutdown();
         assert_eq!(logger.dropped_counter().load(Ordering::Relaxed), 0);
 

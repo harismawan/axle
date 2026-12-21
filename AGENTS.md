@@ -8,7 +8,7 @@ Guidelines for human and AI contributors working in `/home/homebrew/code/axle`.
 - **Do not add new external crates** to `Cargo.toml` unless explicitly approved.
 - Keep `k8s = []` and `pangolin = []` zero-extra-dependency Cargo features (`default = ["k8s", "pangolin"]`).
 - Use pure-Rust `rustls` + `aws-lc-rs` for all TLS/crypto — never re-introduce `ring` or OpenSSL.
-- Keep `hyper` pinned to `~1.13`: per-stream HTTP/2 `write_timeout` reset (`ConnExecutor` + `PENDING_H2_STREAM` in `src/lib/server.rs`) relies on `hyper 1.13` invoking `service.call()` synchronously before `exec.execute_h2stream()`.
+- Keep `hyper` pinned to `~1.13`: per-stream HTTP/2 `write_timeout` reset (`ConnExecutor` + `PENDING_H2_STREAM` in `src/net/server.rs`) relies on `hyper 1.13` invoking `service.call()` synchronously before `exec.execute_h2stream()`.
 - Keep `deny.toml` (`advisories`, `licenses`, `bans`, `sources`) green and use `--locked` in verification commands.
 
 ## 2. Performance Is Priority #1

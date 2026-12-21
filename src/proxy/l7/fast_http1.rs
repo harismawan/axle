@@ -440,20 +440,32 @@ fn write_usize_ascii(buf: &mut BytesMut, mut n: usize) {
     buf.put_slice(&tmp[i..]);
 }
 
+/// Borrowed request attempt metadata for direct thread-local HTTP/1.1 upstream transport.
+#[derive(Clone, Copy)]
+pub(crate) struct FastHttp1Attempt<'a> {
+    pub authority: &'a str,
+    pub method: &'a Method,
+    pub target_uri: &'a Uri,
+    pub header_ctx: &'a UpstreamHeaderCtx<'a>,
+    pub req_body: Option<&'a Bytes>,
+    pub trace_headers: Option<&'a crate::telemetry::TraceHeaders>,
+    pub buffer_for_cache: bool,
+    pub preserve_content_length: bool,
+    pub strip_accept_encoding: bool,
+    pub max_body_bytes: usize,
+}
+
 /// Serialize HTTP/1.1 request line, headers, and optional small buffered body (`<= 16 KiB`)
 /// into `buf`. Larger request bodies are returned as a zero-copy slice to be written via
 /// vectored I/O without inflating `conn.write_buf`.
-#[allow(clippy::too_many_arguments)]
-fn serialize_request<'a>(
-    buf: &mut BytesMut,
-    method: &Method,
-    target_uri: &Uri,
-    authority: &str,
-    ctx: &UpstreamHeaderCtx<'_>,
-    body: Option<&'a Bytes>,
-    strip_accept_encoding: bool,
-    trace_headers: Option<&crate::telemetry::TraceHeaders>,
-) -> &'a [u8] {
+fn serialize_request<'a>(buf: &mut BytesMut, attempt: &FastHttp1Attempt<'a>) -> &'a [u8] {
+    let method = attempt.method;
+    let target_uri = attempt.target_uri;
+    let authority = attempt.authority;
+    let ctx = attempt.header_ctx;
+    let body = attempt.req_body;
+    let strip_accept_encoding = attempt.strip_accept_encoding;
+    let trace_headers = attempt.trace_headers;
     buf.clear();
 
     // Request line: `METHOD /path?query HTTP/1.1\r\n`
@@ -914,45 +926,16 @@ fn status_has_no_body(method: &Method, status: StatusCode) -> bool {
 }
 
 /// Execute a single HTTP/1.1 upstream attempt directly on a pooled socket.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_fast_http1_attempt(
-    authority: &str,
-    method: &Method,
-    target_uri: &Uri,
-    header_ctx: &UpstreamHeaderCtx<'_>,
-    req_body: Option<&Bytes>,
-    trace_headers: Option<&crate::telemetry::TraceHeaders>,
+    attempt: &FastHttp1Attempt<'_>,
     pool: &FastPoolHandle,
-    buffer_for_cache: bool,
-    preserve_content_length: bool,
-    strip_accept_encoding: bool,
-    max_body_bytes: usize,
     host_in_flight: Option<HostInFlightGuard>,
-    need_inner_timeout: bool,
-    attempt_deadline: tokio::time::Instant,
+    inner_deadline: Option<tokio::time::Instant>,
 ) -> Result<FastH1Response, (StatusCode, String, bool)> {
     // Result Err third bool = `is_backend_fault` (false when local max_body_bytes exceeded)
-    let fut = execute_fast_http1_inner(
-        authority,
-        method,
-        target_uri,
-        header_ctx,
-        req_body,
-        trace_headers,
-        pool,
-        buffer_for_cache,
-        preserve_content_length,
-        strip_accept_encoding,
-        max_body_bytes,
-        host_in_flight,
-        if need_inner_timeout {
-            Some(attempt_deadline)
-        } else {
-            None
-        },
-    );
+    let fut = execute_fast_http1_inner(attempt, pool, host_in_flight, inner_deadline);
 
-    if need_inner_timeout {
+    if let Some(attempt_deadline) = inner_deadline {
         match tokio::time::timeout_at(attempt_deadline, fut).await {
             Ok(res) => res,
             Err(_) => Err((
@@ -966,26 +949,16 @@ pub(crate) async fn execute_fast_http1_attempt(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn execute_fast_http1_inner(
-    authority: &str,
-    method: &Method,
-    target_uri: &Uri,
-    header_ctx: &UpstreamHeaderCtx<'_>,
-    req_body: Option<&Bytes>,
-    trace_headers: Option<&crate::telemetry::TraceHeaders>,
+    attempt: &FastHttp1Attempt<'_>,
     pool: &FastPoolHandle,
-    buffer_for_cache: bool,
-    preserve_content_length: bool,
-    strip_accept_encoding: bool,
-    max_body_bytes: usize,
     host_in_flight: Option<HostInFlightGuard>,
     deadline: Option<tokio::time::Instant>,
 ) -> Result<FastH1Response, (StatusCode, String, bool)> {
     // Allow at most 1 transparent reconnect on stale keep-alive sockets for idempotent methods.
     // Non-idempotent methods (POST/PATCH) probe pooled sockets for EOF before writing and never
     // silently re-send after `write_all` succeeds.
-    let is_idempotent = method.is_idempotent();
+    let is_idempotent = attempt.method.is_idempotent();
     let mut allow_stale_retry = is_idempotent;
     let mut is_retry = false;
 
@@ -1002,7 +975,7 @@ async fn execute_fast_http1_inner(
             None
         } else {
             let mut healthy = None;
-            while let Some((candidate, idle)) = pool.pop(authority) {
+            while let Some((candidate, idle)) = pool.pop(attempt.authority) {
                 if is_idempotent && idle < IDEMPOTENT_IDLE_PROBE_THRESHOLD {
                     healthy = Some(candidate);
                     break;
@@ -1024,23 +997,14 @@ async fn execute_fast_http1_inner(
         let (mut conn, reused) = match popped {
             Some(c) => (c, true),
             None => (
-                connect_fresh(target_uri, &pool.cfg, deadline)
+                connect_fresh(attempt.target_uri, &pool.cfg, deadline)
                     .await
                     .map_err(|(s, m)| (s, m, true))?,
                 false,
             ),
         };
 
-        let separate_body = serialize_request(
-            &mut conn.write_buf,
-            method,
-            target_uri,
-            authority,
-            header_ctx,
-            req_body,
-            strip_accept_encoding,
-            trace_headers,
-        );
+        let separate_body = serialize_request(&mut conn.write_buf, attempt);
 
         match write_request_with_timeout(
             &mut conn.stream,
@@ -1080,7 +1044,7 @@ async fn execute_fast_http1_inner(
         let mut interim_1xx_count: u8 = 0;
         let head = loop {
             if !conn.read_buf.is_empty() {
-                match try_parse_head(&conn.read_buf, preserve_content_length) {
+                match try_parse_head(&conn.read_buf, attempt.preserve_content_length) {
                     Ok(Some((header_len, parsed))) => {
                         let _ = conn.read_buf.split_to(header_len);
                         if parsed.status.is_informational()
@@ -1183,9 +1147,9 @@ async fn execute_fast_http1_inner(
     }
 
     // Case 1: Responses with no body (HEAD, 204, 304, Content-Length: 0)
-    if status_has_no_body(method, head.status) || head.content_length == Some(0) {
+    if status_has_no_body(attempt.method, head.status) || head.content_length == Some(0) {
         if !head.conn_close && conn.read_buf.is_empty() {
-            pool.push(authority, conn);
+            pool.push(attempt.authority, conn);
         }
         drop(host_in_flight);
         return Ok(FastH1Response {
@@ -1198,8 +1162,9 @@ async fn execute_fast_http1_inner(
     #[cfg(feature = "pangolin")]
     let compress_eligible = head.status != StatusCode::PARTIAL_CONTENT
         && head.status != StatusCode::RANGE_NOT_SATISFIABLE
-        && header_ctx.endpoint.pangolin.is_some()
-        && header_ctx
+        && attempt.header_ctx.endpoint.pangolin.is_some()
+        && attempt
+            .header_ctx
             .endpoint
             .compression
             .as_ref()
@@ -1207,7 +1172,8 @@ async fn execute_fast_http1_inner(
     #[cfg(not(feature = "pangolin"))]
     let compress_eligible = false;
     #[cfg(feature = "pangolin")]
-    let auto_detect_eligible = header_ctx
+    let auto_detect_eligible = attempt
+        .header_ctx
         .endpoint
         .pangolin
         .as_ref()
@@ -1234,16 +1200,16 @@ async fn execute_fast_http1_inner(
 
     // Case 2: Known Content-Length fitting inline fast path (<= 256 KiB) or buffering for cache/compression/autoDetect
     if let Some(cl) = head.content_length {
-        if buffer_for_cache && cl > max_body_bytes {
+        if attempt.buffer_for_cache && cl > attempt.max_body_bytes {
             return Err((
                 StatusCode::BAD_GATEWAY,
                 "upstream response exceeded max_body_bytes".into(),
                 false,
             ));
         }
-        if buffer_for_cache
+        if attempt.buffer_for_cache
             || cl <= INLINE_BODY_MAX_BYTES
-            || (inspect_buffer_eligible && cl <= max_body_bytes)
+            || (inspect_buffer_eligible && cl <= attempt.max_body_bytes)
         {
             if conn.read_buf.len() < cl {
                 // Cap initial pre-allocation to 64 KiB so slow/malicious upstreams advertising huge
@@ -1276,7 +1242,7 @@ async fn execute_fast_http1_inner(
             }
             let body = conn.read_buf.split_to(cl).freeze();
             if !head.conn_close && conn.read_buf.is_empty() {
-                pool.push(authority, conn);
+                pool.push(attempt.authority, conn);
             }
             drop(host_in_flight);
             return Ok(FastH1Response {
@@ -1292,7 +1258,7 @@ async fn execute_fast_http1_inner(
             headers: head.headers,
             body: FastH1Body::Stream(Box::new(FastHttp1Stream {
                 conn: Some(conn),
-                authority: authority.into(),
+                authority: attempt.authority.into(),
                 pool: pool.clone(),
                 conn_close: head.conn_close,
                 mode: StreamMode::Fixed { remaining: cl },
@@ -1306,11 +1272,11 @@ async fn execute_fast_http1_inner(
 
     // Case 3: Chunked response
     if head.is_chunked {
-        if buffer_for_cache || inspect_buffer_eligible {
-            match read_chunked_buffered_or_spill(&mut conn, max_body_bytes).await? {
+        if attempt.buffer_for_cache || inspect_buffer_eligible {
+            match read_chunked_buffered_or_spill(&mut conn, attempt.max_body_bytes).await? {
                 ChunkedBufferOutcome::Buffered(body) => {
                     if !head.conn_close && conn.read_buf.is_empty() {
-                        pool.push(authority, conn);
+                        pool.push(attempt.authority, conn);
                     }
                     drop(host_in_flight);
                     return Ok(FastH1Response {
@@ -1324,7 +1290,7 @@ async fn execute_fast_http1_inner(
                     tail,
                     state,
                 } => {
-                    if buffer_for_cache {
+                    if attempt.buffer_for_cache {
                         return Err((
                             StatusCode::BAD_GATEWAY,
                             "upstream response exceeded max_body_bytes".into(),
@@ -1349,7 +1315,7 @@ async fn execute_fast_http1_inner(
                         headers: head.headers,
                         body: FastH1Body::Stream(Box::new(FastHttp1Stream {
                             conn: Some(conn),
-                            authority: authority.into(),
+                            authority: attempt.authority.into(),
                             pool: pool.clone(),
                             conn_close: head.conn_close,
                             mode: StreamMode::Chunked(state),
@@ -1371,7 +1337,7 @@ async fn execute_fast_http1_inner(
             headers: head.headers,
             body: FastH1Body::Stream(Box::new(FastHttp1Stream {
                 conn: Some(conn),
-                authority: authority.into(),
+                authority: attempt.authority.into(),
                 pool: pool.clone(),
                 conn_close: head.conn_close,
                 mode: StreamMode::Chunked(ChunkState::SizeLine),
@@ -1384,12 +1350,12 @@ async fn execute_fast_http1_inner(
     }
 
     // Case 4: Close-delimited response (no Content-Length and not chunked)
-    if buffer_for_cache || inspect_buffer_eligible {
+    if attempt.buffer_for_cache || inspect_buffer_eligible {
         let mut out = BytesMut::new();
         let mut spilled_tail: Option<Bytes> = None;
         if !conn.read_buf.is_empty() {
-            if conn.read_buf.len() > max_body_bytes {
-                if buffer_for_cache {
+            if conn.read_buf.len() > attempt.max_body_bytes {
+                if attempt.buffer_for_cache {
                     return Err((
                         StatusCode::BAD_GATEWAY,
                         "upstream response exceeded max_body_bytes".into(),
@@ -1410,8 +1376,8 @@ async fn execute_fast_http1_inner(
                 match conn.stream.read_buf(&mut conn.read_buf).await {
                     Ok(0) => break,
                     Ok(_) => {
-                        if out.len().saturating_add(conn.read_buf.len()) > max_body_bytes {
-                            if buffer_for_cache {
+                        if out.len().saturating_add(conn.read_buf.len()) > attempt.max_body_bytes {
+                            if attempt.buffer_for_cache {
                                 return Err((
                                     StatusCode::BAD_GATEWAY,
                                     "upstream response exceeded max_body_bytes".into(),
@@ -1454,7 +1420,7 @@ async fn execute_fast_http1_inner(
                 headers: head.headers,
                 body: FastH1Body::Stream(Box::new(FastHttp1Stream {
                     conn: Some(conn),
-                    authority: authority.into(),
+                    authority: attempt.authority.into(),
                     pool: pool.clone(),
                     conn_close: true,
                     mode: StreamMode::UntilEof,
@@ -1481,7 +1447,7 @@ async fn execute_fast_http1_inner(
         headers: head.headers,
         body: FastH1Body::Stream(Box::new(FastHttp1Stream {
             conn: Some(conn),
-            authority: authority.into(),
+            authority: attempt.authority.into(),
             pool: pool.clone(),
             conn_close: true,
             mode: StreamMode::UntilEof,
@@ -2138,20 +2104,21 @@ endpoints:
 
         // 1. Warm pool with GET
         let resp = execute_fast_http1_attempt(
-            &authority,
-            &Method::GET,
-            &uri,
-            &ctx,
-            None,
-            None,
+            &FastHttp1Attempt {
+                authority: &authority,
+                method: &Method::GET,
+                target_uri: &uri,
+                header_ctx: &ctx,
+                req_body: None,
+                trace_headers: None,
+                buffer_for_cache: false,
+                preserve_content_length: false,
+                strip_accept_encoding: false,
+                max_body_bytes: 1024 * 1024,
+            },
             &pool,
-            false,
-            false,
-            false,
-            1024 * 1024,
             None,
-            true,
-            dl,
+            Some(dl),
         )
         .await
         .unwrap();
@@ -2165,20 +2132,21 @@ endpoints:
             ..ctx
         };
         let err = execute_fast_http1_attempt(
-            &authority,
-            &Method::POST,
-            &uri,
-            &ctx_post,
-            Some(&body),
-            None,
+            &FastHttp1Attempt {
+                authority: &authority,
+                method: &Method::POST,
+                target_uri: &uri,
+                header_ctx: &ctx_post,
+                req_body: Some(&body),
+                trace_headers: None,
+                buffer_for_cache: false,
+                preserve_content_length: false,
+                strip_accept_encoding: false,
+                max_body_bytes: 1024 * 1024,
+            },
             &pool,
-            false,
-            false,
-            false,
-            1024 * 1024,
             None,
-            true,
-            dl,
+            Some(dl),
         )
         .await
         .err()
@@ -2364,20 +2332,21 @@ endpoints:
 
         let large_bytes = Bytes::from(large_payload);
         let resp1 = execute_fast_http1_attempt(
-            &authority,
-            &Method::POST,
-            &uri,
-            &ctx,
-            Some(&large_bytes),
-            None,
+            &FastHttp1Attempt {
+                authority: &authority,
+                method: &Method::POST,
+                target_uri: &uri,
+                header_ctx: &ctx,
+                req_body: Some(&large_bytes),
+                trace_headers: None,
+                buffer_for_cache: false,
+                preserve_content_length: false,
+                strip_accept_encoding: false,
+                max_body_bytes: 1024 * 1024,
+            },
             &pool,
-            false,
-            false,
-            false,
-            1024 * 1024,
             None,
-            true,
-            dl,
+            Some(dl),
         )
         .await
         .unwrap();
@@ -2402,20 +2371,21 @@ endpoints:
         // Small body (<= 16 KiB) still succeeds cleanly on the reused keep-alive socket.
         let small_bytes = Bytes::from(small_payload);
         let resp2 = execute_fast_http1_attempt(
-            &authority,
-            &Method::POST,
-            &uri,
-            &ctx,
-            Some(&small_bytes),
-            None,
+            &FastHttp1Attempt {
+                authority: &authority,
+                method: &Method::POST,
+                target_uri: &uri,
+                header_ctx: &ctx,
+                req_body: Some(&small_bytes),
+                trace_headers: None,
+                buffer_for_cache: false,
+                preserve_content_length: false,
+                strip_accept_encoding: false,
+                max_body_bytes: 1024 * 1024,
+            },
             &pool,
-            false,
-            false,
-            false,
-            1024 * 1024,
             None,
-            true,
-            dl,
+            Some(dl),
         )
         .await
         .unwrap();
@@ -2500,20 +2470,21 @@ endpoints:
         let huge_body = Bytes::from(vec![b'x'; 8 * 1024 * 1024]);
         let started = Instant::now();
         let err = execute_fast_http1_attempt(
-            &authority,
-            &Method::POST,
-            &uri,
-            &ctx,
-            Some(&huge_body),
-            None,
+            &FastHttp1Attempt {
+                authority: &authority,
+                method: &Method::POST,
+                target_uri: &uri,
+                header_ctx: &ctx,
+                req_body: Some(&huge_body),
+                trace_headers: None,
+                buffer_for_cache: false,
+                preserve_content_length: false,
+                strip_accept_encoding: false,
+                max_body_bytes: 1024 * 1024,
+            },
             &pool,
-            false,
-            false,
-            false,
-            1024 * 1024,
             None,
-            true,
-            dl,
+            Some(dl),
         )
         .await
         .err()

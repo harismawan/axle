@@ -38,6 +38,15 @@ const REDACTED: &str = "[REDACTED]";
 const DEFAULT_PER_PAGE: usize = 100;
 const MAX_PER_PAGE: usize = 1000;
 
+/// Borrowed translation error maps passed to `TraefikApiSnapshot::build_with_errors`.
+#[derive(Clone, Copy)]
+pub struct TraefikTranslationErrors<'a> {
+    pub routers: &'a HashMap<String, Vec<String>>,
+    pub middlewares: &'a HashMap<String, Vec<String>>,
+    pub tcp_routers: &'a HashMap<String, Vec<String>>,
+    pub udp_routers: &'a HashMap<String, Vec<String>>,
+}
+
 impl TraefikApiSnapshot {
     /// Build a secret-sanitized Traefik v3 API snapshot from the reconciled `@file` + `@http`
     /// configurations, translator options, active L4 state, and any router translation errors.
@@ -54,24 +63,28 @@ impl TraefikApiSnapshot {
             http_cfg,
             opts,
             l4_state,
-            router_errors,
-            &empty,
-            &empty,
-            &empty,
+            TraefikTranslationErrors {
+                routers: router_errors,
+                middlewares: &empty,
+                tcp_routers: &empty,
+                udp_routers: &empty,
+            },
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn build_with_errors(
         file_cfg: &TraefikDynamicConfig,
         http_cfg: &TraefikDynamicConfig,
         opts: &TranslatorOptions,
         l4_state: &L4DesiredState,
-        router_errors: &HashMap<String, Vec<String>>,
-        middleware_errors: &HashMap<String, Vec<String>>,
-        tcp_router_errors: &HashMap<String, Vec<String>>,
-        udp_router_errors: &HashMap<String, Vec<String>>,
+        errors: TraefikTranslationErrors<'_>,
     ) -> Self {
+        let TraefikTranslationErrors {
+            routers: router_errors,
+            middlewares: middleware_errors,
+            tcp_routers: tcp_router_errors,
+            udp_routers: udp_router_errors,
+        } = errors;
         let mut http_routers: BTreeMap<String, ApiHttpRouter> = BTreeMap::new();
         let mut http_services: BTreeMap<String, ApiHttpService> = BTreeMap::new();
         let mut http_middlewares: BTreeMap<String, ApiHttpMiddleware> = BTreeMap::new();
@@ -218,17 +231,17 @@ impl TraefikApiSnapshot {
 
                     http_routers.insert(
                         qname.clone(),
-                        build_api_http_router(
+                        build_api_http_router(ApiHttpRouterInput {
                             qname,
                             provider,
                             router,
-                            qsvc,
-                            effective_mws,
+                            service: qsvc,
+                            middlewares: effective_mws,
                             priority,
                             using,
                             status,
-                            errs,
-                        ),
+                            error: errs,
+                        }),
                     );
                 }
             }
@@ -447,14 +460,16 @@ impl TraefikApiSnapshot {
             .sum();
 
         let overview = build_overview(
-            &http_routers,
-            &http_services,
-            &http_middlewares,
-            &tcp_routers,
-            &tcp_services,
-            tcp_middleware_count,
-            &udp_routers,
-            &udp_services,
+            ApiOverviewInput {
+                http_routers: &http_routers,
+                http_services: &http_services,
+                http_middlewares: &http_middlewares,
+                tcp_routers: &tcp_routers,
+                tcp_services: &tcp_services,
+                tcp_middleware_count,
+                udp_routers: &udp_routers,
+                udp_services: &udp_services,
+            },
             &default_meta,
         );
 
@@ -739,18 +754,28 @@ fn count_statuses<'a>(statuses: impl Iterator<Item = &'a str>) -> ApiOverviewCou
     counts
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_overview(
-    http_routers: &BTreeMap<String, ApiHttpRouter>,
-    http_services: &BTreeMap<String, ApiHttpService>,
-    http_middlewares: &BTreeMap<String, ApiHttpMiddleware>,
-    tcp_routers: &BTreeMap<String, ApiTcpRouter>,
-    tcp_services: &BTreeMap<String, ApiTcpService>,
+struct ApiOverviewInput<'a> {
+    http_routers: &'a BTreeMap<String, ApiHttpRouter>,
+    http_services: &'a BTreeMap<String, ApiHttpService>,
+    http_middlewares: &'a BTreeMap<String, ApiHttpMiddleware>,
+    tcp_routers: &'a BTreeMap<String, ApiTcpRouter>,
+    tcp_services: &'a BTreeMap<String, ApiTcpService>,
     tcp_middleware_count: usize,
-    udp_routers: &BTreeMap<String, ApiUdpRouter>,
-    udp_services: &BTreeMap<String, ApiUdpService>,
-    meta: &TraefikApiRuntimeMeta,
-) -> ApiOverview {
+    udp_routers: &'a BTreeMap<String, ApiUdpRouter>,
+    udp_services: &'a BTreeMap<String, ApiUdpService>,
+}
+
+fn build_overview(input: ApiOverviewInput<'_>, meta: &TraefikApiRuntimeMeta) -> ApiOverview {
+    let ApiOverviewInput {
+        http_routers,
+        http_services,
+        http_middlewares,
+        tcp_routers,
+        tcp_services,
+        tcp_middleware_count,
+        udp_routers,
+        udp_services,
+    } = input;
     ApiOverview {
         http: ApiOverviewSection {
             routers: count_statuses(http_routers.values().map(|r| r.status.as_str())),
@@ -783,18 +808,30 @@ fn build_overview(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_api_http_router(
+struct ApiHttpRouterInput<'a> {
     qname: String,
-    provider: &str,
-    router: &TraefikHttpRouter,
+    provider: &'a str,
+    router: &'a TraefikHttpRouter,
     service: String,
     middlewares: Vec<String>,
     priority: i64,
     using: Vec<String>,
     status: String,
     error: Vec<String>,
-) -> ApiHttpRouter {
+}
+
+fn build_api_http_router(input: ApiHttpRouterInput<'_>) -> ApiHttpRouter {
+    let ApiHttpRouterInput {
+        qname,
+        provider,
+        router,
+        service,
+        middlewares,
+        priority,
+        using,
+        status,
+        error,
+    } = input;
     let tls = router.tls.as_ref().map(|t| ApiRouterTls {
         cert_resolver: t.cert_resolver.clone(),
         options: t.options.clone(),

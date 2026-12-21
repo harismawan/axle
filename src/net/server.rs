@@ -511,23 +511,42 @@ enum ListenerMode {
     TraefikApi,
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn serve_connection_bounded<I>(
-    stream: I,
+struct ServeConnParams {
     holder: Arc<ArcSwap<GatewayState>>,
     peer_addr: SocketAddr,
     is_tls: bool,
-    #[cfg(feature = "pangolin")] negotiated_sni: Option<Arc<str>>,
-    #[cfg(feature = "pangolin")] handshake_mtls_policy: u64,
+    #[cfg(feature = "pangolin")]
+    negotiated_sni: Option<Arc<str>>,
+    #[cfg(feature = "pangolin")]
+    handshake_mtls_policy: u64,
     handshake_listener_mtls_policy: u64,
     client_cert: Option<Arc<ClientCertIdentity>>,
     allow_l7_proxy_trust: bool,
     mode: ListenerMode,
     timeouts: ConnTimeouts,
+}
+
+async fn serve_connection_bounded<I>(
+    stream: I,
+    params: ServeConnParams,
     mut conn_shutdown: watch::Receiver<bool>,
 ) where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let ServeConnParams {
+        holder,
+        peer_addr,
+        is_tls,
+        #[cfg(feature = "pangolin")]
+        negotiated_sni,
+        #[cfg(feature = "pangolin")]
+        handshake_mtls_policy,
+        handshake_listener_mtls_policy,
+        client_cert,
+        allow_l7_proxy_trust,
+        mode,
+        timeouts,
+    } = params;
     let activity = Arc::new(ConnActivity::new());
     let _h2_cleanup = ConnH2Cleanup(Arc::clone(&activity));
     let svc_activity = Arc::clone(&activity);
@@ -568,40 +587,23 @@ async fn serve_connection_bounded<I>(
         async move {
             let resp = match mode {
                 ListenerMode::Public { serve_ops } => {
-                    let check_ws = ws_tracker.is_some();
-                    #[cfg(feature = "pangolin")]
-                    let req_res = crate::proxy::l7::handle_request_with_tls_sni(
-                        &st,
-                        req,
+                    let conn_ctx = crate::proxy::l7::RequestConnCtx {
                         peer_addr,
-                        &peer_ip_hdr,
+                        peer_ip_header: &peer_ip_hdr,
                         is_tls,
-                        negotiated_sni.as_deref(),
+                        is_h3: false,
+                        #[cfg(feature = "pangolin")]
+                        negotiated_sni: negotiated_sni.as_deref(),
+                        #[cfg(feature = "pangolin")]
                         handshake_mtls_policy,
                         handshake_listener_mtls_policy,
-                        client_cert.as_deref(),
+                        client_cert: client_cert.as_deref(),
                         serve_ops,
                         allow_l7_proxy_trust,
-                        ws_tracker.as_ref(),
-                        check_ws,
-                    )
-                    .await;
-                    #[cfg(not(feature = "pangolin"))]
-                    let req_res = crate::proxy::l7::handle_request_with_conn_ctx_and_policy(
-                        &st,
-                        req,
-                        peer_addr,
-                        &peer_ip_hdr,
-                        is_tls,
-                        handshake_listener_mtls_policy,
-                        client_cert.as_deref(),
-                        serve_ops,
-                        allow_l7_proxy_trust,
-                        ws_tracker.as_ref(),
-                        check_ws,
-                    )
-                    .await;
-                    match req_res {
+                        ws_tracker: ws_tracker.as_ref(),
+                        check_ws_upgrade: ws_tracker.is_some(),
+                    };
+                    match crate::proxy::l7::handle_request(&st, req, &conn_ctx).await {
                         Ok(r) => r,
                         Err(never) => match never {},
                     }
@@ -2044,20 +2046,22 @@ impl Drop for ActiveConnMetricGuard {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn serve_stream_with_optional_tls<S>(
-    stream: S,
+struct TlsStreamServeCtx {
     holder: Arc<ArcSwap<GatewayState>>,
     peer_addr: SocketAddr,
     local_addr: SocketAddr,
     acceptor: Arc<Option<TlsAcceptor>>,
-    #[cfg(feature = "pangolin")] passthrough_routes: Option<
-        Arc<Vec<crate::proxy::l4::tcp::TcpRoute>>,
-    >,
+    #[cfg(feature = "pangolin")]
+    passthrough_routes: Option<Arc<Vec<crate::proxy::l4::tcp::TcpRoute>>>,
     tls_handshake_timeout: Duration,
     allow_l7_proxy_trust: bool,
     mode: ListenerMode,
     conn_timeouts: ConnTimeouts,
+}
+
+async fn serve_stream_with_optional_tls<S>(
+    stream: S,
+    #[cfg_attr(not(feature = "pangolin"), allow(unused_mut))] mut ctx: TlsStreamServeCtx,
     #[cfg_attr(not(feature = "pangolin"), allow(unused_mut))] mut conn_shutdown: watch::Receiver<
         bool,
     >,
@@ -2065,14 +2069,15 @@ async fn serve_stream_with_optional_tls<S>(
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     #[cfg(not(feature = "pangolin"))]
-    let _ = local_addr;
+    let _ = ctx.local_addr;
 
     #[cfg(feature = "pangolin")]
-    if acceptor.is_some() && matches!(mode, ListenerMode::Public { .. }) {
-        if let Some(routes) = passthrough_routes {
+    if ctx.acceptor.is_some() && matches!(ctx.mode, ListenerMode::Public { .. }) {
+        if let Some(routes) = ctx.passthrough_routes.take() {
             let mut stream = stream;
-            let peek_timeout =
-                tls_handshake_timeout.min(crate::proxy::l4::sni::DEFAULT_SNI_PEEK_TIMEOUT);
+            let peek_timeout = ctx
+                .tls_handshake_timeout
+                .min(crate::proxy::l4::sni::DEFAULT_SNI_PEEK_TIMEOUT);
             let peek_started = Instant::now();
             let peek_res = tokio::select! {
                 _ = conn_shutdown.changed() => return,
@@ -2081,11 +2086,11 @@ async fn serve_stream_with_optional_tls<S>(
             let (sni, peeked) = match peek_res {
                 Ok(pair) => pair,
                 Err(err) => {
-                    let st = holder.load();
+                    let st = ctx.holder.load();
                     if st.config.server.metrics_enabled {
                         st.metrics.record_tls_handshake(false);
                     }
-                    debug!(peer = %peer_addr, error = %err, "HTTPS listener SNI peek failed");
+                    debug!(peer = %ctx.peer_addr, error = %err, "HTTPS listener SNI peek failed");
                     return;
                 }
             };
@@ -2095,10 +2100,10 @@ async fn serve_stream_with_optional_tls<S>(
             if let Some(sni_host) = sni.as_deref() {
                 if let Some(route) = routes
                     .iter()
-                    .find(|r| r.rule.matches(Some(sni_host), peer_addr.ip()))
+                    .find(|r| r.rule.matches(Some(sni_host), ctx.peer_addr.ip()))
                 {
                     let (access_log, passthrough_metrics) = {
-                        let st = holder.load();
+                        let st = ctx.holder.load();
                         let m = st
                             .config
                             .server
@@ -2109,54 +2114,35 @@ async fn serve_stream_with_optional_tls<S>(
                     crate::proxy::l4::tcp::serve_matched_passthrough_stream(
                         stream,
                         peeked,
-                        peer_addr,
-                        local_addr,
-                        route,
-                        Some(sni_host),
-                        access_log.as_deref(),
-                        passthrough_metrics,
-                        || holder.load().config.l4.tcp_drain_timeout,
+                        crate::proxy::l4::tcp::MatchedPassthroughCtx {
+                            peer_addr: ctx.peer_addr,
+                            local_addr: ctx.local_addr,
+                            route,
+                            sni: Some(sni_host),
+                            access_log: access_log.as_deref(),
+                            metrics: passthrough_metrics,
+                        },
+                        || ctx.holder.load().config.l4.tcp_drain_timeout,
                         conn_shutdown,
                     )
                     .await;
                     return;
                 }
             }
-            let remaining_tls_timeout = tls_handshake_timeout
+            ctx.tls_handshake_timeout = ctx
+                .tls_handshake_timeout
                 .saturating_sub(peek_started.elapsed())
                 .max(Duration::from_millis(100));
             let prefixed = crate::proxy_protocol::PrefixedStream::new(
                 bytes::BytesMut::from(peeked.as_slice()),
                 stream,
             );
-            serve_stream_with_tls_inner(
-                prefixed,
-                holder,
-                peer_addr,
-                acceptor,
-                remaining_tls_timeout,
-                allow_l7_proxy_trust,
-                mode,
-                conn_timeouts,
-                conn_shutdown,
-            )
-            .await;
+            serve_stream_with_tls_inner(prefixed, ctx, conn_shutdown).await;
             return;
         }
     }
 
-    serve_stream_with_tls_inner(
-        stream,
-        holder,
-        peer_addr,
-        acceptor,
-        tls_handshake_timeout,
-        allow_l7_proxy_trust,
-        mode,
-        conn_timeouts,
-        conn_shutdown,
-    )
-    .await;
+    serve_stream_with_tls_inner(stream, ctx, conn_shutdown).await;
 }
 
 async fn accept_plain_tls<S>(
@@ -2200,20 +2186,27 @@ where
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn serve_stream_with_tls_inner<S>(
     stream: S,
-    holder: Arc<ArcSwap<GatewayState>>,
-    peer_addr: SocketAddr,
-    acceptor: Arc<Option<TlsAcceptor>>,
-    tls_handshake_timeout: Duration,
-    allow_l7_proxy_trust: bool,
-    mode: ListenerMode,
-    conn_timeouts: ConnTimeouts,
+    ctx: TlsStreamServeCtx,
     mut conn_shutdown: watch::Receiver<bool>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let TlsStreamServeCtx {
+        holder,
+        peer_addr,
+        local_addr: _,
+        acceptor,
+        tls_handshake_timeout,
+        allow_l7_proxy_trust,
+        mode,
+        conn_timeouts,
+        #[cfg(feature = "pangolin")]
+        passthrough_routes,
+    } = ctx;
+    #[cfg(feature = "pangolin")]
+    drop(passthrough_routes);
     if let Some(tls) = acceptor.as_ref() {
         #[cfg(feature = "pangolin")]
         let (per_host_tls, acme_challenges) = {
@@ -2365,36 +2358,40 @@ async fn serve_stream_with_tls_inner<S>(
             .map(Arc::new);
         serve_connection_bounded(
             tls_stream,
-            holder,
-            peer_addr,
-            true,
-            #[cfg(feature = "pangolin")]
-            negotiated_sni,
-            #[cfg(feature = "pangolin")]
-            handshake_mtls_policy,
-            handshake_listener_mtls_policy,
-            client_cert,
-            allow_l7_proxy_trust,
-            mode,
-            conn_timeouts,
+            ServeConnParams {
+                holder,
+                peer_addr,
+                is_tls: true,
+                #[cfg(feature = "pangolin")]
+                negotiated_sni,
+                #[cfg(feature = "pangolin")]
+                handshake_mtls_policy,
+                handshake_listener_mtls_policy,
+                client_cert,
+                allow_l7_proxy_trust,
+                mode,
+                timeouts: conn_timeouts,
+            },
             conn_shutdown,
         )
         .await;
     } else {
         serve_connection_bounded(
             stream,
-            holder,
-            peer_addr,
-            false,
-            #[cfg(feature = "pangolin")]
-            None,
-            #[cfg(feature = "pangolin")]
-            crate::tls::DEFAULT_MTLS_POLICY_HASH,
-            0,
-            None,
-            allow_l7_proxy_trust,
-            mode,
-            conn_timeouts,
+            ServeConnParams {
+                holder,
+                peer_addr,
+                is_tls: false,
+                #[cfg(feature = "pangolin")]
+                negotiated_sni: None,
+                #[cfg(feature = "pangolin")]
+                handshake_mtls_policy: crate::tls::DEFAULT_MTLS_POLICY_HASH,
+                handshake_listener_mtls_policy: 0,
+                client_cert: None,
+                allow_l7_proxy_trust,
+                mode,
+                timeouts: conn_timeouts,
+            },
             conn_shutdown,
         )
         .await;
@@ -2594,32 +2591,36 @@ async fn serve_listener_inner(
                 };
                 serve_stream_with_optional_tls(
                     prefixed,
-                    holder,
-                    effective_peer,
-                    conn_local_addr,
-                    acceptor,
-                    #[cfg(feature = "pangolin")]
-                    passthrough_routes,
-                    tls_handshake_timeout,
-                    allow_l7_proxy_trust,
-                    mode,
-                    conn_timeouts,
+                    TlsStreamServeCtx {
+                        holder,
+                        peer_addr: effective_peer,
+                        local_addr: conn_local_addr,
+                        acceptor,
+                        #[cfg(feature = "pangolin")]
+                        passthrough_routes,
+                        tls_handshake_timeout,
+                        allow_l7_proxy_trust,
+                        mode,
+                        conn_timeouts,
+                    },
                     conn_shutdown,
                 )
                 .await;
             } else {
                 serve_stream_with_optional_tls(
                     stream,
-                    holder,
-                    peer_addr,
-                    conn_local_addr,
-                    acceptor,
-                    #[cfg(feature = "pangolin")]
-                    passthrough_routes,
-                    tls_handshake_timeout,
-                    true,
-                    mode,
-                    conn_timeouts,
+                    TlsStreamServeCtx {
+                        holder,
+                        peer_addr,
+                        local_addr: conn_local_addr,
+                        acceptor,
+                        #[cfg(feature = "pangolin")]
+                        passthrough_routes,
+                        tls_handshake_timeout,
+                        allow_l7_proxy_trust: true,
+                        mode,
+                        conn_timeouts,
+                    },
                     conn_shutdown,
                 )
                 .await;
