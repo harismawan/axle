@@ -12622,3 +12622,312 @@ async fn test_pangolin_traefik_prometheus_metrics_certs_and_reload_pruning() {
     let _ = tokio::join!(web_task, admin_task, api_task);
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn test_client_abort_499_logging_and_crowdsec_appsec_body_io_hardening() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "axle-pangolin-abort-499-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let dyn_path = tmp_dir.join("dynamic_config.yml");
+    let access_log_path = tmp_dir.join("access.log");
+
+    let slow_entered = Arc::new(tokio::sync::Notify::new());
+    let slow_entered_srv = Arc::clone(&slow_entered);
+    let (up_addr, _up_stop) = spawn_http_mock(move |req| {
+        let entered = Arc::clone(&slow_entered_srv);
+        async move {
+            if req.uri().path() == "/slow" {
+                entered.notify_one();
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(Full::new(Bytes::from_static(b"ok")))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let (appsec_addr, _appsec_stop) = spawn_http_mock(|req| async move {
+        let _ = req.into_body().collect().await;
+        Response::builder()
+            .status(StatusCode::OK)
+            .body(Full::new(Bytes::new()))
+            .unwrap()
+    })
+    .await;
+
+    let dyn_yaml = format!(
+        r#"
+http:
+  middlewares:
+    crowdsec:
+      plugin:
+        crowdsec:
+          enabled: true
+          crowdsecMode: appsec
+          crowdsecLapiKey: "test-appsec-key"
+          crowdsecAppsecEnabled: true
+          crowdsecAppsecHost: "{appsec_addr}"
+          crowdsecAppsecBodyLimit: 1048576
+          crowdsecAppsecUnreadableBodyBlock: true
+"#
+    );
+    std::fs::write(&dyn_path, dyn_yaml).unwrap();
+
+    let api_json = serde_json::json!({
+        "http": {
+            "routers": {
+                "abort-app": {
+                    "rule": "Host(`abort.example.com`)",
+                    "service": "abort-svc",
+                    "entryPoints": ["web"]
+                }
+            },
+            "services": {
+                "abort-svc": {
+                    "loadBalancer": {
+                        "servers": [{"url": format!("http://{up_addr}")}]
+                    }
+                }
+            }
+        }
+    });
+    let (api_addr, _api_stop) = spawn_http_mock(move |_req| {
+        let payload = api_json.to_string();
+        async move {
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(payload)))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let ctrl_cfg = PangolinControllerConfig {
+        endpoint: format!("http://{api_addr}/api/v1/traefik-config"),
+        poll_interval: Duration::from_secs(60),
+        config_token: None,
+        api_base_url: format!("http://{api_addr}"),
+        dynamic_config_path: Some(dyn_path),
+        dashboard_domain: None,
+        dashboard_next_url: "http://127.0.0.1:3002".into(),
+        dashboard_api_url: "http://127.0.0.1:3000".into(),
+        http_entrypoint: "web".into(),
+        https_entrypoint: "websecure".into(),
+        web_middlewares: vec!["crowdsec@file".into()],
+        websecure_middlewares: Vec::new(),
+        allow_encoded_slash: false,
+        access_log_file: Some(access_log_path.clone()),
+        ping_on_web: false,
+        traefik_api: false,
+        traefik_api_listen: None,
+        traefik_metrics: true,
+        insecure_skip_verify: true,
+        trust_ips: vec![],
+        disable_default_cf_ips: false,
+        allow_raw_resources: false,
+        l4_bind_ip: "127.0.0.1".parse().unwrap(),
+        tcp_entrypoints: Default::default(),
+        udp_entrypoints: Default::default(),
+        server: ServerConfig {
+            timeout: Duration::from_secs(30),
+            write_timeout: Duration::from_millis(250),
+            metrics_enabled: true,
+            ..Default::default()
+        },
+        tls_enabled: false,
+        tracing: Default::default(),
+        acme: AcmeManagerConfig {
+            enabled: false,
+            tls_enabled: false,
+            email: String::new(),
+            directory_url: String::new(),
+            storage_dir: tmp_dir.join("acme"),
+            dns_provider: None,
+            static_cert_path: None,
+            static_key_path: None,
+            import_traefik_acme: None,
+            ..Default::default()
+        },
+    };
+
+    let handles = spawn_pangolin_reconciler(ctrl_cfg, stop_rx.clone()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), handles.reconciled.notified())
+        .await
+        .expect("reconciled");
+
+    let web_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let web_addr = web_l.local_addr().unwrap();
+    let admin_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_l.local_addr().unwrap();
+
+    let (srv_stop_tx, srv_stop_rx) = watch::channel(false);
+    let mut r1 = srv_stop_rx.clone();
+    let h1 = Arc::clone(&handles.state_holder);
+    let web_task = tokio::spawn(async move {
+        let _ = serve_with_listener(web_l, h1, None, async move {
+            let _ = r1.changed().await;
+        })
+        .await;
+    });
+    let mut r2 = srv_stop_rx;
+    let h2 = Arc::clone(&handles.state_holder);
+    let admin_task = tokio::spawn(async move {
+        let _ = axle::server::serve_admin_with_listener(admin_l, h2, async move {
+            let _ = r2.changed().await;
+        })
+        .await;
+    });
+
+    // Helper to poll access log JSON lines until predicate matches.
+    let wait_for_log = |path: &str, expected_status: u64| {
+        let log_path = access_log_path.clone();
+        let expected_path = path.to_string();
+        async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Ok(text) = std::fs::read_to_string(&log_path) {
+                    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                            if v["RequestPath"] == expected_path
+                                && v["DownstreamStatus"] == expected_status
+                            {
+                                return v;
+                            }
+                        }
+                    }
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for access log entry path={expected_path} status={expected_status}; log:\n{}",
+                    std::fs::read_to_string(&log_path).unwrap_or_default()
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+    };
+
+    // 1. Client disconnects while waiting on slow upstream -> 499 logged with matched RouterName
+    {
+        let mut stream = TcpStream::connect(web_addr).await.unwrap();
+        stream
+            .write_all(b"GET /slow HTTP/1.1\r\nHost: abort.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), slow_entered.notified())
+            .await
+            .expect("upstream received /slow");
+        drop(stream);
+    }
+    let slow_log = wait_for_log("/slow", 499).await;
+    assert_eq!(slow_log["RouterName"], "abort-app@http");
+    assert_eq!(slow_log["RequestMethod"], "GET");
+
+    // 2. Client disconnects mid-body during CrowdSec AppSec read (unreadableBodyBlock: true) ->
+    //    must log 499 (NEVER 403 ban)
+    {
+        let mut stream = TcpStream::connect(web_addr).await.unwrap();
+        stream
+            .write_all(
+                b"POST /abort-body HTTP/1.1\r\nHost: abort.example.com\r\nContent-Length: 100000\r\n\r\npartial-payload",
+            )
+            .await
+            .unwrap();
+        stream.shutdown().await.unwrap();
+        let mut resp_buf = Vec::new();
+        let _ =
+            tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut resp_buf)).await;
+        let resp_text = String::from_utf8_lossy(&resp_buf);
+        assert!(
+            !resp_text.starts_with("HTTP/1.1 403"),
+            "client disconnect must never trigger 403 AppSec ban, got: {resp_text}"
+        );
+    }
+    let abort_body_log = wait_for_log("/abort-body", 499).await;
+    assert_eq!(abort_body_log["RouterName"], "abort-app@http");
+
+    // 3. Client stalls mid-body during CrowdSec AppSec read -> 408 within write_timeout (250ms),
+    //    not hanging for 30s endpoint timeout and not returning 403 ban
+    {
+        let mut stream = TcpStream::connect(web_addr).await.unwrap();
+        let started = std::time::Instant::now();
+        stream
+            .write_all(
+                b"POST /stall-body HTTP/1.1\r\nHost: abort.example.com\r\nContent-Length: 100000\r\n\r\nhello",
+            )
+            .await
+            .unwrap();
+        let mut resp_buf = vec![0u8; 1024];
+        let n = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut resp_buf))
+            .await
+            .expect("stalled body must time out before 3s")
+            .unwrap();
+        let resp_text = String::from_utf8_lossy(&resp_buf[..n]);
+        assert!(
+            resp_text.starts_with("HTTP/1.1 408"),
+            "expected 408 Request Timeout on stalled body, got: {resp_text}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "expected ~250ms write_timeout, elapsed={:?}",
+            started.elapsed()
+        );
+    }
+    let stall_log = wait_for_log("/stall-body", 408).await;
+    assert_eq!(stall_log["RouterName"], "abort-app@http");
+
+    // 4. Malformed chunked body with crowdsecAppsecUnreadableBodyBlock: true -> still 403 ban
+    {
+        let mut stream = TcpStream::connect(web_addr).await.unwrap();
+        stream
+            .write_all(
+                b"POST /malformed-body HTTP/1.1\r\nHost: abort.example.com\r\nTransfer-Encoding: chunked\r\n\r\nZZZZ\r\n",
+            )
+            .await
+            .unwrap();
+        let mut resp_buf = vec![0u8; 1024];
+        let n = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut resp_buf))
+            .await
+            .expect("malformed body response")
+            .unwrap();
+        let resp_text = String::from_utf8_lossy(&resp_buf[..n]);
+        assert!(
+            resp_text.starts_with("HTTP/1.1 403"),
+            "expected 403 ban on malformed chunked body, got: {resp_text}"
+        );
+    }
+    let _ = wait_for_log("/malformed-body", 403).await;
+
+    // 5. Verify metrics recorded 499 on abort-app@http router and in_flight returned to 0
+    let metrics_body = reqwest::Client::new()
+        .get(format!("http://{admin_addr}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        metrics_body.contains(
+            "traefik_router_requests_total{code=\"499\",method=\"GET\",protocol=\"http\",router=\"abort-app@http\",service=\"abort-svc@http\"} 1\n"
+        ),
+        "missing 499 GET router metric:\n{metrics_body}"
+    );
+    assert!(
+        metrics_body.contains("axle_http_in_flight_requests 0\n"),
+        "in_flight gauge must return to 0 after client aborts:\n{metrics_body}"
+    );
+
+    let _ = srv_stop_tx.send(true);
+    let _ = stop_tx.send(true);
+    let _ = tokio::join!(web_task, admin_task);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

@@ -769,6 +769,7 @@ impl GatewayState {
                     .server
                     .connect_timeout
                     .unwrap_or(compiled.server.timeout),
+                write_timeout: compiled.server.write_timeout,
                 tcp_nodelay: compiled.server.tcp_nodelay,
                 tcp_keepalive: compiled.server.upstream_tcp_keepalive,
             })
@@ -1062,6 +1063,130 @@ impl Drop for InFlightGuard<'_> {
             m.dec_in_flight();
         }
     }
+}
+
+/// RAII guard ensuring client-aborted requests (when hyper drops the service future before a
+/// response is produced) still emit a `499` entry in access logs and metrics with the matched
+/// route metadata. Zero overhead when `start.is_none()` (all metrics and access logs disabled).
+struct RequestFinishGuard<'a> {
+    state: &'a GatewayState,
+    start: Option<Instant>,
+    endpoint: Option<Arc<CompiledEndpoint>>,
+    peer_addr: SocketAddr,
+    client_ip: IpAddr,
+    is_tls: bool,
+    parts: &'a http::request::Parts,
+    request_id: &'a HeaderValue,
+    finished: bool,
+}
+
+impl<'a> RequestFinishGuard<'a> {
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        state: &'a GatewayState,
+        start: Option<Instant>,
+        peer_addr: SocketAddr,
+        client_ip: IpAddr,
+        is_tls: bool,
+        parts: &'a http::request::Parts,
+        request_id: &'a HeaderValue,
+    ) -> Self {
+        Self {
+            state,
+            start,
+            endpoint: None,
+            peer_addr,
+            client_ip,
+            is_tls,
+            parts,
+            request_id,
+            finished: false,
+        }
+    }
+
+    #[inline]
+    fn abort_endpoint_slot(&mut self) -> Option<&mut Option<Arc<CompiledEndpoint>>> {
+        self.start.is_some().then_some(&mut self.endpoint)
+    }
+
+    #[inline]
+    fn finish_early(
+        &mut self,
+        mut resp: Response<ProxyBody>,
+        ep: Option<&CompiledEndpoint>,
+    ) -> Response<ProxyBody> {
+        self.finished = true;
+        let req_id_header = &self.state.config.request_id_header;
+        if !resp.headers().contains_key(req_id_header) {
+            let _ = resp
+                .headers_mut()
+                .try_insert(req_id_header.clone(), self.request_id.clone());
+        }
+        finish_request(
+            self.state,
+            resp.status().as_u16(),
+            resp.headers(),
+            self.start,
+            ep,
+            self.peer_addr,
+            self.client_ip,
+            self.is_tls,
+            self.parts,
+            self.request_id,
+        );
+        resp
+    }
+
+    #[inline]
+    fn finish(
+        mut self,
+        status: u16,
+        resp_headers: &HeaderMap,
+        endpoint: Option<&CompiledEndpoint>,
+    ) {
+        self.finished = true;
+        finish_request(
+            self.state,
+            status,
+            resp_headers,
+            self.start,
+            endpoint,
+            self.peer_addr,
+            self.client_ip,
+            self.is_tls,
+            self.parts,
+            self.request_id,
+        );
+    }
+}
+
+impl Drop for RequestFinishGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.finished && self.start.is_some() {
+            drop_finish_aborted(self);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn drop_finish_aborted(g: &RequestFinishGuard<'_>) {
+    static EMPTY_HEADERS: std::sync::OnceLock<HeaderMap> = std::sync::OnceLock::new();
+    let empty = EMPTY_HEADERS.get_or_init(HeaderMap::new);
+    finish_request(
+        g.state,
+        499,
+        empty,
+        g.start,
+        g.endpoint.as_deref(),
+        g.peer_addr,
+        g.client_ip,
+        g.is_tls,
+        g.parts,
+        g.request_id,
+    );
 }
 
 thread_local! {
@@ -1928,26 +2053,15 @@ async fn handle_request_parts(
         None
     };
 
-    let finish_early =
-        |mut resp: Response<ProxyBody>, ep: Option<&CompiledEndpoint>| -> Response<ProxyBody> {
-            if !resp.headers().contains_key(req_id_header) {
-                resp.headers_mut()
-                    .insert(req_id_header.clone(), request_id_val.clone());
-            }
-            finish_request(
-                state,
-                resp.status().as_u16(),
-                resp.headers(),
-                start,
-                ep,
-                peer_addr,
-                client_ip,
-                is_tls,
-                &parts,
-                &request_id_val,
-            );
-            resp
-        };
+    let mut finish_guard = RequestFinishGuard::new(
+        state,
+        start,
+        peer_addr,
+        client_ip,
+        is_tls,
+        &parts,
+        &request_id_val,
+    );
 
     #[cfg(feature = "pangolin")]
     let allow_encoded_slash = state.config.allow_encoded_slash;
@@ -1957,7 +2071,7 @@ async fn handle_request_parts(
     if (!is_tls && (https_redirect_cfg.is_some() || listener_mtls_required))
         && validate_request_path_with_options(path, allow_encoded_slash).is_err()
     {
-        return Ok(finish_early(
+        return Ok(finish_guard.finish_early(
             error_json(StatusCode::BAD_REQUEST, "invalid request path"),
             None,
         ));
@@ -1968,7 +2082,7 @@ async fn handle_request_parts(
     let validated_host = match extract_validated_request_host(&parts) {
         Ok(h) => h,
         Err(msg) => {
-            return Ok(finish_early(error_json(StatusCode::BAD_REQUEST, msg), None));
+            return Ok(finish_guard.finish_early(error_json(StatusCode::BAD_REQUEST, msg), None));
         }
     };
 
@@ -1987,7 +2101,7 @@ async fn handle_request_parts(
             resp.headers_mut()
                 .insert(http::header::CONNECTION, HeaderValue::from_static("close"));
         }
-        return Ok(finish_early(resp, None));
+        return Ok(finish_guard.finish_early(resp, None));
     }
 
     // Enforce per-host mTLS SNI/Host binding and live CA policy match: reject TLS connection
@@ -2009,7 +2123,7 @@ async fn handle_request_parts(
                         resp.headers_mut()
                             .insert(http::header::CONNECTION, HeaderValue::from_static("close"));
                     }
-                    return Ok(finish_early(resp, None));
+                    return Ok(finish_guard.finish_early(resp, None));
                 }
             }
         }
@@ -2046,7 +2160,7 @@ async fn handle_request_parts(
                             .header(CONTENT_LENGTH, HeaderValue::from(content_len))
                             .body(full_body(body))
                             .unwrap();
-                        return Ok(finish_early(resp, None));
+                        return Ok(finish_guard.finish_early(resp, None));
                     }
                 }
             }
@@ -2061,7 +2175,7 @@ async fn handle_request_parts(
     #[cfg(feature = "pangolin")]
     if state.router.has_traefik_routes() {
         if let Err(msg) = validate_request_path_with_options(path, allow_encoded_slash) {
-            return Ok(finish_early(error_json(StatusCode::BAD_REQUEST, msg), None));
+            return Ok(finish_guard.finish_early(error_json(StatusCode::BAD_REQUEST, msg), None));
         }
     }
 
@@ -2073,7 +2187,7 @@ async fn handle_request_parts(
                     enforce_pre_auth_rate_limit(rl, client_ip, &parts.headers, &state.metrics, None)
                         .await
                 {
-                    return Ok(finish_early(resp, None));
+                    return Ok(finish_guard.finish_early(resp, None));
                 }
             }
         }
@@ -2082,7 +2196,7 @@ async fn handle_request_parts(
         if state.router.has_host_routes() && !state.router.has_unscoped_routes() {
             let known_host = validated_host.is_some_and(|h| state.router.host_is_configured(h));
             if !known_host {
-                return Ok(finish_early(
+                return Ok(finish_guard.finish_early(
                     error_json(StatusCode::NOT_FOUND, "endpoint not found"),
                     None,
                 ));
@@ -2092,7 +2206,7 @@ async fn handle_request_parts(
         let Some(location) =
             validated_host.and_then(|h| hr.build_location(h, path, parts.uri.query()))
         else {
-            return Ok(finish_early(
+            return Ok(finish_guard.finish_early(
                 error_json(StatusCode::BAD_REQUEST, "missing or invalid Host header"),
                 None,
             ));
@@ -2102,14 +2216,14 @@ async fn handle_request_parts(
             .header(LOCATION, location)
             .body(full_body(Bytes::new()))
             .unwrap();
-        return Ok(finish_early(resp, None));
+        return Ok(finish_guard.finish_early(resp, None));
     }
 
     // Hard defense-in-depth guard: if listener mTLS is `required`, never allow non-redirected
     // plain-HTTP requests through except validated ACME HTTP-01 challenge paths.
     if !is_tls && listener_mtls_required && !path.starts_with("/.well-known/acme-challenge/") {
         state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
-        return Ok(finish_early(
+        return Ok(finish_guard.finish_early(
             error_json(StatusCode::FORBIDDEN, "client TLS certificate required"),
             None,
         ));
@@ -2201,7 +2315,7 @@ async fn handle_request_parts(
                     .await
                     {
                         cors.apply_headers(&parts.headers, resp.headers_mut(), false);
-                        return Ok(finish_early(resp, preflight_ep.map(Arc::as_ref)));
+                        return Ok(finish_guard.finish_early(resp, preflight_ep.map(Arc::as_ref)));
                     }
                 }
 
@@ -2210,7 +2324,7 @@ async fn handle_request_parts(
                     .body(full_body(Bytes::new()))
                     .unwrap();
                 cors.apply_headers(&parts.headers, resp.headers_mut(), true);
-                return Ok(finish_early(resp, preflight_ep.map(Arc::as_ref)));
+                return Ok(finish_guard.finish_early(resp, preflight_ep.map(Arc::as_ref)));
             }
         }
     }
@@ -2343,6 +2457,7 @@ async fn handle_request_parts(
             req_id_header,
             &request_id_val,
             start,
+            finish_guard.abort_endpoint_slot(),
         )
         .instrument(server_span.clone())
         .await;
@@ -2367,6 +2482,7 @@ async fn handle_request_parts(
             req_id_header,
             &request_id_val,
             start,
+            finish_guard.abort_endpoint_slot(),
         )
         .await
     };
@@ -2444,17 +2560,10 @@ async fn handle_request_parts(
         cors.apply_headers(&parts.headers, resp.headers_mut(), false);
     }
 
-    finish_request(
-        state,
+    finish_guard.finish(
         resp.status().as_u16(),
         resp.headers(),
-        start,
         matched_ep.as_deref(),
-        peer_addr,
-        client_ip,
-        is_tls,
-        &parts,
-        &request_id_val,
     );
     Ok(resp)
 }
@@ -3228,6 +3337,7 @@ async fn dispatch_request<'a>(
     req_id_header: &HeaderName,
     request_id_val: &HeaderValue,
     req_start: Option<Instant>,
+    abort_endpoint: Option<&mut Option<Arc<CompiledEndpoint>>>,
 ) -> (Response<ProxyBody>, Option<Arc<CompiledEndpoint>>) {
     // 1. Route matching (reuses pre-resolved match when tracing is enabled; zero extra state when disabled)
     let path = parts.uri.path();
@@ -3349,6 +3459,9 @@ async fn dispatch_request<'a>(
 
     let endpoint = matched.endpoint;
     let matched_ep = Some(Arc::clone(endpoint));
+    if let Some(slot) = abort_endpoint {
+        *slot = Some(Arc::clone(endpoint));
+    }
     if ws_mode == WsUpgradeMode::Http2Connect
         && endpoint.output_encoding != crate::config::OutputEncoding::NoOp
     {
@@ -3820,6 +3933,7 @@ async fn dispatch_request<'a>(
                     &state.client,
                     endpoint.max_body_bytes,
                     cs_deadline,
+                    state.config.server.write_timeout,
                 ))
                 .await
                 {

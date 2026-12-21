@@ -3335,6 +3335,7 @@ pub struct PoolConfigFingerprint {
     pub pool_idle_timeout: Duration,
     pub tcp_nodelay: bool,
     pub connect_timeout: Duration,
+    pub write_timeout: Duration,
     pub upstream_tcp_keepalive: Option<Duration>,
     pub upstream_http2_keep_alive_interval: Option<Duration>,
     pub upstream_http2_keep_alive_timeout: Duration,
@@ -3347,6 +3348,7 @@ impl PoolConfigFingerprint {
             pool_idle_timeout: cfg.pool_idle_timeout,
             tcp_nodelay: cfg.tcp_nodelay,
             connect_timeout: cfg.connect_timeout.unwrap_or(cfg.timeout),
+            write_timeout: cfg.write_timeout,
             upstream_tcp_keepalive: cfg.upstream_tcp_keepalive.filter(|d| !d.is_zero()),
             upstream_http2_keep_alive_interval: cfg
                 .upstream_http2_keep_alive_interval
