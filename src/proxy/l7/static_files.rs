@@ -405,15 +405,10 @@ impl Body for StaticFileStream {
             return Poll::Ready(None);
         }
         let chunk_cap = this.remaining.min(STREAM_CHUNK_BYTES as u64) as usize;
-        this.buf.clear();
-        if this.buf.capacity() < chunk_cap {
-            this.buf.reserve(chunk_cap);
+        if this.buf.len() < chunk_cap {
+            this.buf.resize(chunk_cap, 0);
         }
-        // SAFETY: `spare_capacity_mut()` is initialized exclusively through `ReadBuf::uninit` and
-        // `buf.set_len(n)` only exposes the `n` bytes initialized by `poll_read`.
-        let spare = this.buf.spare_capacity_mut();
-        let to_read = spare.len().min(chunk_cap);
-        let mut read_buf = ReadBuf::uninit(&mut spare[..to_read]);
+        let mut read_buf = ReadBuf::new(&mut this.buf[..chunk_cap]);
         match Pin::new(&mut this.file).poll_read(cx, &mut read_buf) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(e)) => Poll::Ready(Some(Err(ProxyBodyError::Io(e)))),
@@ -429,12 +424,8 @@ impl Body for StaticFileStream {
                         "static file truncated mid-stream",
                     )))));
                 }
-                // SAFETY: `poll_read` initialized `n` bytes in `spare[..to_read]`.
-                unsafe {
-                    this.buf.set_len(n);
-                }
                 this.remaining = this.remaining.saturating_sub(n as u64);
-                let chunk = this.buf.split().freeze();
+                let chunk = this.buf.split_to(n).freeze();
                 Poll::Ready(Some(Ok(Frame::data(chunk))))
             }
         }

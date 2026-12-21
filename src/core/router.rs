@@ -173,8 +173,7 @@ fn validate_request_host_bytes(bytes: &[u8]) -> Option<ValidatedHost<'_>> {
         return None;
     }
 
-    // SAFETY: Every byte in `&bytes[..end]` passed `HOST_BYTE_CLASS[b] in 1..=4` (strict ASCII).
-    let host = unsafe { std::str::from_utf8_unchecked(&bytes[..end]) };
+    let host = std::str::from_utf8(&bytes[..end]).ok()?;
     Some(ValidatedHost::Dns { host, has_upper })
 }
 
@@ -219,10 +218,7 @@ pub(crate) fn is_valid_request_host(raw: &str) -> bool {
 #[inline]
 pub(crate) fn validate_request_host_bytes_str(raw: &[u8]) -> Option<&str> {
     match validate_request_host_bytes(raw)? {
-        ValidatedHost::Dns { .. } => {
-            // SAFETY: Every byte in `raw` was verified pure ASCII (DNS/IPv4 labels + optional `:digits`).
-            Some(unsafe { std::str::from_utf8_unchecked(raw) })
-        }
+        ValidatedHost::Dns { .. } => std::str::from_utf8(raw).ok(),
         ValidatedHost::Ipv6 { raw, inner } => {
             inner.parse::<Ipv6Addr>().ok()?;
             Some(raw)

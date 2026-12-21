@@ -25,6 +25,7 @@ Guidelines for human and AI contributors working in `/home/homebrew/code/axle`.
 - **Secure defaults**: Upstream HTTPS certificate verification is enabled by default (including `axle pangolin`; opt out only via explicit `--insecure-skip-verify` or per-service `serversTransport`).
 - **No secret leakage**: Never emit credentials, tokens, private keys, or secrets in logs, `Debug` impls, error messages, Prometheus labels, or Traefik API responses. Use `redact_url_secrets`, `sanitize_router_rule`, and volatile drop zeroization for private keys and K8s `Secret` data.
 - **Bound all untrusted inputs**: Enforce size/count caps on config files (32 MiB), request/response bodies, `1xx` interim responses, HTTP/3 empty `DATA` frames, header sections, caches, and regular-file reads (`read_bounded_regular_file`, rejecting FIFOs/device nodes).
+- **Avoid `unsafe` code**: Do not introduce new `unsafe` blocks anywhere in `src/` or `tests/`. Prefer safe Rust stdlib/crate APIs (`File::lock`/`unlock`, `str::from_utf8`, `OsStrExt`, `ReadBuf::new`, etc.). Existing `unsafe` is strictly restricted to the audited volatile zeroization primitive (`src/core/util.rs::zeroize_bytes`) and Linux `recvmmsg` UDP batch FFI (`src/proxy/l4/udp.rs`); any exception requires explicit approval and a rigorous `// SAFETY:` invariant comment.
 
 ## 4. Always Sync Docs With Code Changes
 Whenever you add or change CLI flags, defaults, config fields, validation rules, metrics, manifests, scripts, or CI/release behavior, **update the relevant docs in the same PR**:

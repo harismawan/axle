@@ -1751,14 +1751,14 @@ impl FastHttp1Stream {
         let Some(conn) = self.conn.as_mut() else {
             return Poll::Ready(Ok(0));
         };
-        if conn.read_buf.capacity() - conn.read_buf.len() < 4096 {
-            conn.read_buf.reserve(8192);
-        }
-        let spare = conn.read_buf.spare_capacity_mut();
-        let max_len = spare.len().min(16384);
-        let mut rbuf = ReadBuf::uninit(&mut spare[..max_len]);
+        let old_len = conn.read_buf.len();
+        let read_cap = (conn.read_buf.capacity() - old_len).clamp(8192, 16384);
+        let target_len = old_len + read_cap;
+        conn.read_buf.resize(target_len, 0);
+        let mut rbuf = ReadBuf::new(&mut conn.read_buf[old_len..target_len]);
         match Pin::new(&mut conn.stream).poll_read(cx, &mut rbuf) {
             Poll::Pending => {
+                conn.read_buf.truncate(old_len);
                 // Lazily arm the upstream idle timer ONLY when the socket actually returns Pending
                 // (zero timer-wheel / `clock_gettime` cost on ready/buffered responses).
                 if let Some(dur) = self.idle_timeout {
@@ -1783,14 +1783,11 @@ impl FastHttp1Stream {
             Poll::Ready(Ok(())) => {
                 self.idle_sleep = None;
                 let n = rbuf.filled().len();
-                // SAFETY: `poll_read` initialized `n` bytes of `spare`.
-                unsafe {
-                    let new_len = conn.read_buf.len() + n;
-                    conn.read_buf.set_len(new_len);
-                }
+                conn.read_buf.truncate(old_len + n);
                 Poll::Ready(Ok(n))
             }
             Poll::Ready(Err(e)) => {
+                conn.read_buf.truncate(old_len);
                 self.idle_sleep = None;
                 Poll::Ready(Err(e))
             }

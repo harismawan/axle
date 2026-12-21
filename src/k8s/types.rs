@@ -195,9 +195,8 @@ pub struct Secret {
 impl Drop for Secret {
     fn drop(&mut self) {
         for v in self.data.values_mut() {
-            // SAFETY: Zeroizing the UTF-8 byte buffer with ASCII NULs preserves valid UTF-8.
-            let bytes = unsafe { v.as_bytes_mut() };
-            crate::util::zeroize_bytes(bytes);
+            let mut bytes = std::mem::take(v).into_bytes();
+            crate::util::zeroize_bytes(&mut bytes);
         }
     }
 }
