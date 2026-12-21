@@ -56,4 +56,5 @@ Additional project rules:
 - **Shell & K8s manifests**: When editing `install.sh`, run `sh -n install.sh` (and `shellcheck -s sh install.sh`). Keep K8s manifests compliant with `kubeconform -strict` and Pod Security Standards `restricted`.
 - **MSRV alignment**: Keep `rust-version` in `Cargo.toml`, `Dockerfile`, and `.github/workflows/release.yml` aligned (`1.100`).
 - **Atomic reloads**: Preserve `SIGHUP` / controller `ArcSwap` zero-downtime hot-swaps with fingerprinted state carryover, and warn clearly on restart-required listener/socket changes.
+- **No unnecessary comments**: Do not add narration/tautological comments that restate obvious code, ASCII banner dividers (`// ----`), or ephemeral PR/review/pass/blocker labels (`Finding #1`, `Pass-2`, `Review Fix`, `[BLOCKER]`). Only comment non-obvious invariants, security/RFC rationale, or subtle concurrency/ordering constraints.
 - **Commits**: Use terse Conventional Commits (`feat`, `fix`, `perf`, `refactor`, `docs`, `test`, `chore`, `ci`).
