@@ -9,7 +9,7 @@ use crate::proxy::l7::client::{
     UpstreamProtocolMode,
 };
 use crate::proxy::l7::{full_body, ProxyBody};
-use http::header::{HeaderMap, HeaderName, HeaderValue, CONNECTION, CONTENT_LENGTH, HOST};
+use http::header::{HeaderMap, HeaderName, HeaderValue, HOST};
 use http::{Method, Request, Response, StatusCode, Uri};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -219,8 +219,6 @@ impl CompiledErrors {
         let out_hdrs = out_resp.headers_mut();
         for (name, val) in resp_parts.headers.iter() {
             if is_hop_by_hop_or_framing(name.as_str())
-                || *name == CONNECTION
-                || *name == CONTENT_LENGTH
                 || resp_conn_nominated.iter().any(|c| c == name)
             {
                 continue;

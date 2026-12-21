@@ -34,10 +34,7 @@ impl DigestAlg {
     fn hash_hex(self, data: &[u8]) -> String {
         match self {
             Self::Md5 => bytes_to_lower_hex(&md5_digest(data)),
-            Self::Sha256 => {
-                let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data);
-                bytes_to_lower_hex(d.as_ref())
-            }
+            Self::Sha256 => crate::util::sha256_hex(data),
         }
     }
 }
@@ -142,6 +139,7 @@ pub struct CompiledDigestAuth {
     realm: String,
     escaped_realm: String,
     nonce_key: hmac::Key,
+    nonce_fallback_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
     nonce_replay: std::sync::Arc<parking_lot::Mutex<NonceReplayState>>,
     has_md5: bool,
     has_sha256: bool,
@@ -263,12 +261,14 @@ impl CompiledDigestAuth {
             .fill(&mut key_bytes)
             .map_err(|_| "CSPRNG failure initializing digestAuth nonce key".to_string())?;
         let nonce_key = hmac::Key::new(hmac::HMAC_SHA256, &key_bytes);
+        crate::util::zeroize_bytes(&mut key_bytes);
 
         Ok(Self {
             users,
             realm,
             escaped_realm,
             nonce_key,
+            nonce_fallback_seq: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
             nonce_replay: std::sync::Arc::new(parking_lot::Mutex::new(NonceReplayState::default())),
             has_md5,
             has_sha256,
@@ -285,7 +285,19 @@ impl CompiledDigestAuth {
     fn issue_nonce(&self) -> String {
         let now = unix_now_secs();
         let mut salt = [0u8; 16];
-        aws_lc_rs::rand::fill(&mut salt).expect("OS CSPRNG failure generating Digest nonce salt");
+        if aws_lc_rs::rand::fill(&mut salt).is_err() {
+            // Fall back to a keyed PRF derived from the startup CSPRNG `nonce_key` so a transient
+            // OS CSPRNG error never panics the worker or produces a predictable nonce.
+            let seq = self
+                .nonce_fallback_seq
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut input = [0u8; 24];
+            input[..8].copy_from_slice(b"dgstsalt");
+            input[8..16].copy_from_slice(&now.to_be_bytes());
+            input[16..24].copy_from_slice(&seq.to_be_bytes());
+            let derived = hmac::sign(&self.nonce_key, &input);
+            salt.copy_from_slice(&derived.as_ref()[..16]);
+        }
         let payload = format!("{now:016x}.{}", bytes_to_lower_hex(&salt));
         let tag = hmac::sign(&self.nonce_key, payload.as_bytes());
         let mac_hex = bytes_to_lower_hex(&tag.as_ref()[..16]);
@@ -540,7 +552,7 @@ fn parse_digest_params(input: &str) -> HashMap<String, String> {
         if i >= bytes.len() || bytes[i] != b'=' {
             continue;
         }
-        i += 1; // skip '='
+        i += 1;
         while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
             i += 1;
         }

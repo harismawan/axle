@@ -1,0 +1,563 @@
+use super::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProviderRef<'a> {
+    Unqualified(&'a str),
+    Scoped(&'a str, ProviderScope),
+    External(&'a str, &'a str),
+}
+
+/// Split `"name@provider"` preserving explicit `@file` / `@http` vs unknown external providers.
+pub(super) fn split_provider_ref(raw: &str) -> ProviderRef<'_> {
+    match raw.split_once('@') {
+        Some((name, "file")) => ProviderRef::Scoped(name, ProviderScope::File),
+        Some((name, "http")) => ProviderRef::Scoped(name, ProviderScope::Http),
+        Some((name, other)) => ProviderRef::External(name, other),
+        None => ProviderRef::Unqualified(raw),
+    }
+}
+
+pub(super) enum BadgerResolution {
+    NotBadger,
+    Compiled(Arc<CompiledBadger>),
+    Failed(String),
+}
+
+pub(super) enum PluginResolution<T> {
+    NotPlugin,
+    Disabled,
+    Compiled(Arc<T>),
+    Failed(String),
+}
+
+pub(super) struct ScopedRegistry<'a> {
+    file: &'a TraefikDynamicConfig,
+    http: &'a TraefikDynamicConfig,
+    file_badgers: HashMap<String, Result<Arc<CompiledBadger>, String>>,
+    http_badgers: HashMap<String, Result<Arc<CompiledBadger>, String>>,
+    default_http_badger: Result<Arc<CompiledBadger>, String>,
+    file_crowdsecs: HashMap<String, Result<Option<Arc<CompiledCrowdSec>>, String>>,
+    http_crowdsecs: HashMap<String, Result<Option<Arc<CompiledCrowdSec>>, String>>,
+    file_in_flights: HashMap<String, Result<Arc<CompiledInFlightReq>, String>>,
+    http_in_flights: HashMap<String, Result<Arc<CompiledInFlightReq>, String>>,
+    file_geoblocks: HashMap<String, Result<Option<Arc<CompiledGeoBlock>>, String>>,
+    http_geoblocks: HashMap<String, Result<Option<Arc<CompiledGeoBlock>>, String>>,
+}
+
+impl<'a> ScopedRegistry<'a> {
+    pub(super) fn new(
+        file: &'a TraefikDynamicConfig,
+        http: &'a TraefikDynamicConfig,
+        opts: &TranslatorOptions,
+        prev_crowdsecs: Option<&CrowdSecStateCache>,
+        prev_geoblocks: Option<&GeoBlockStateCache>,
+    ) -> Self {
+        let file_badgers = file
+            .http
+            .as_ref()
+            .map(|h| precompile_badgers(h, opts))
+            .unwrap_or_default();
+        let http_badgers = http
+            .http
+            .as_ref()
+            .map(|h| precompile_badgers(h, opts))
+            .unwrap_or_default();
+        let default_http_badger = compile_default_badger(opts).map(Arc::new);
+        if let Err(ref e) = default_http_badger {
+            warn!(error = %e, "failed to compile default Badger middleware; Badger-protected routes will fail closed");
+        }
+        let file_crowdsecs = file
+            .http
+            .as_ref()
+            .map(|h| precompile_crowdsecs(h, ProviderScope::File, &opts.server, prev_crowdsecs))
+            .unwrap_or_default();
+        let http_crowdsecs = http
+            .http
+            .as_ref()
+            .map(|h| precompile_crowdsecs(h, ProviderScope::Http, &opts.server, prev_crowdsecs))
+            .unwrap_or_default();
+        let file_in_flights = file
+            .http
+            .as_ref()
+            .map(precompile_in_flights)
+            .unwrap_or_default();
+        let http_in_flights = http
+            .http
+            .as_ref()
+            .map(precompile_in_flights)
+            .unwrap_or_default();
+        let file_geoblocks = file
+            .http
+            .as_ref()
+            .map(|h| precompile_geoblocks(h, ProviderScope::File, prev_geoblocks))
+            .unwrap_or_default();
+        let http_geoblocks = http
+            .http
+            .as_ref()
+            .map(|h| precompile_geoblocks(h, ProviderScope::Http, prev_geoblocks))
+            .unwrap_or_default();
+        Self {
+            file,
+            http,
+            file_badgers,
+            http_badgers,
+            default_http_badger,
+            file_crowdsecs,
+            http_crowdsecs,
+            file_in_flights,
+            http_in_flights,
+            file_geoblocks,
+            http_geoblocks,
+        }
+    }
+
+    pub(super) fn resolve_scoped<T>(
+        raw_ref: &str,
+        owner: ProviderScope,
+        allow_cross_fallback: impl Fn(&str, ProviderScope) -> bool,
+        lookup: impl Fn(ProviderScope, &str) -> Option<T>,
+    ) -> Option<(T, ProviderScope)> {
+        let name = match split_provider_ref(raw_ref) {
+            ProviderRef::External(_, _) => return None,
+            ProviderRef::Scoped(n, target) => return lookup(target, n).map(|v| (v, target)),
+            ProviderRef::Unqualified(n) => n,
+        };
+        if let Some(v) = lookup(owner, name) {
+            return Some((v, owner));
+        }
+        if !allow_cross_fallback(name, owner) {
+            return None;
+        }
+        let other = Self::other_scope(owner);
+        lookup(other, name).map(|v| (v, other))
+    }
+
+    pub(super) fn resolve_in_flight(
+        &self,
+        raw_ref: &str,
+        owner: ProviderScope,
+    ) -> Option<Result<Arc<CompiledInFlightReq>, String>> {
+        Self::resolve_scoped(
+            raw_ref,
+            owner,
+            |_, _| true,
+            |scope, name| match scope {
+                ProviderScope::File => self.file_in_flights.get(name).cloned(),
+                ProviderScope::Http => self.http_in_flights.get(name).cloned(),
+            },
+        )
+        .map(|(v, _)| v)
+    }
+
+    pub(super) fn export_crowdsec_cache(&self) -> CrowdSecStateCache {
+        let mut out = CrowdSecStateCache::new();
+        for (name, res) in &self.file_crowdsecs {
+            if let Ok(Some(cs)) = res {
+                out.insert(("file".to_string(), name.clone()), Arc::clone(cs));
+            }
+        }
+        for (name, res) in &self.http_crowdsecs {
+            if let Ok(Some(cs)) = res {
+                out.insert(("http".to_string(), name.clone()), Arc::clone(cs));
+            }
+        }
+        out
+    }
+
+    pub(super) fn export_geoblock_cache(&self) -> GeoBlockStateCache {
+        let mut out = GeoBlockStateCache::new();
+        for (name, res) in &self.file_geoblocks {
+            if let Ok(Some(gb)) = res {
+                out.insert(("file".to_string(), name.clone()), Arc::clone(gb));
+            }
+        }
+        for (name, res) in &self.http_geoblocks {
+            if let Ok(Some(gb)) = res {
+                out.insert(("http".to_string(), name.clone()), Arc::clone(gb));
+            }
+        }
+        out
+    }
+
+    pub(super) fn http_section(&self, scope: ProviderScope) -> Option<&'a TraefikHttpConfig> {
+        match scope {
+            ProviderScope::File => self.file.http.as_ref(),
+            ProviderScope::Http => self.http.http.as_ref(),
+        }
+    }
+
+    pub(super) fn other_scope(scope: ProviderScope) -> ProviderScope {
+        match scope {
+            ProviderScope::File => ProviderScope::Http,
+            ProviderScope::Http => ProviderScope::File,
+        }
+    }
+
+    /// Resolve a Badger middleware reference honoring exact provider scoping and fail-closed errors:
+    /// - `badger@file` (or unqualified `badger` from a `@file` router) resolves ONLY in `@file`.
+    /// - `badger@http` (or unqualified `badger` from an `@http` router) resolves in `@http`,
+    ///   falling back to the default forward-auth Badger (NEVER to `@file`'s `disableForwardAuth: true`!).
+    /// - Any Badger middleware that failed to compile returns `BadgerResolution::Failed` so callers
+    ///   fail closed (500) rather than exposing protected routes unauthenticated.
+    pub(super) fn resolve_badger(&self, raw_ref: &str, owner: ProviderScope) -> BadgerResolution {
+        let (name, target) = match split_provider_ref(raw_ref) {
+            ProviderRef::External(n, _) => {
+                if n.eq_ignore_ascii_case("badger") {
+                    return BadgerResolution::Failed(format!(
+                        "unresolved external Badger middleware '{raw_ref}'"
+                    ));
+                }
+                return BadgerResolution::NotBadger;
+            }
+            ProviderRef::Scoped(n, s) => (n, s),
+            ProviderRef::Unqualified(n) => (n, owner),
+        };
+        match target {
+            ProviderScope::File => match self.file_badgers.get(name) {
+                Some(Ok(cb)) => BadgerResolution::Compiled(Arc::clone(cb)),
+                Some(Err(e)) => BadgerResolution::Failed(e.clone()),
+                None if name.eq_ignore_ascii_case("badger") => BadgerResolution::Failed(format!(
+                    "Badger middleware '{raw_ref}' not defined in @file provider"
+                )),
+                None => BadgerResolution::NotBadger,
+            },
+            ProviderScope::Http => match self.http_badgers.get(name) {
+                Some(Ok(cb)) => BadgerResolution::Compiled(Arc::clone(cb)),
+                Some(Err(e)) => BadgerResolution::Failed(e.clone()),
+                None if name.eq_ignore_ascii_case("badger") => match &self.default_http_badger {
+                    Ok(cb) => BadgerResolution::Compiled(Arc::clone(cb)),
+                    Err(e) => BadgerResolution::Failed(e.clone()),
+                },
+                None => BadgerResolution::NotBadger,
+            },
+        }
+    }
+
+    pub(super) fn resolve_optional_plugin<T>(
+        raw_ref: &str,
+        owner: ProviderScope,
+        canonical_name: &str,
+        label: &str,
+        file_map: &HashMap<String, Result<Option<Arc<T>>, String>>,
+        http_map: &HashMap<String, Result<Option<Arc<T>>, String>>,
+    ) -> PluginResolution<T> {
+        let lookup = |scope: ProviderScope, name: &str| match scope {
+            ProviderScope::File => file_map.get(name),
+            ProviderScope::Http => http_map.get(name),
+        };
+        let to_res = |entry: &Result<Option<Arc<T>>, String>| match entry {
+            Ok(Some(v)) => PluginResolution::Compiled(Arc::clone(v)),
+            Ok(None) => PluginResolution::Disabled,
+            Err(e) => PluginResolution::Failed(e.clone()),
+        };
+        match split_provider_ref(raw_ref) {
+            ProviderRef::External(n, _) => {
+                if n.eq_ignore_ascii_case(canonical_name) {
+                    PluginResolution::Failed(format!(
+                        "unresolved external {label} middleware '{raw_ref}'"
+                    ))
+                } else {
+                    PluginResolution::NotPlugin
+                }
+            }
+            ProviderRef::Scoped(n, target) => match lookup(target, n) {
+                Some(entry) => to_res(entry),
+                None if n.eq_ignore_ascii_case(canonical_name) => {
+                    PluginResolution::Failed(format!(
+                        "{label} middleware '{raw_ref}' not defined in @{} provider",
+                        target.tag()
+                    ))
+                }
+                None => PluginResolution::NotPlugin,
+            },
+            ProviderRef::Unqualified(n) => {
+                if let Some(entry) = lookup(owner, n) {
+                    return to_res(entry);
+                }
+                if let Some(entry) = lookup(Self::other_scope(owner), n) {
+                    return to_res(entry);
+                }
+                if n.eq_ignore_ascii_case(canonical_name) {
+                    PluginResolution::Failed(format!(
+                        "{label} middleware '{raw_ref}' not defined in any provider"
+                    ))
+                } else {
+                    PluginResolution::NotPlugin
+                }
+            }
+        }
+    }
+
+    pub(super) fn resolve_crowdsec(
+        &self,
+        raw_ref: &str,
+        owner: ProviderScope,
+    ) -> PluginResolution<CompiledCrowdSec> {
+        Self::resolve_optional_plugin(
+            raw_ref,
+            owner,
+            "crowdsec",
+            "CrowdSec",
+            &self.file_crowdsecs,
+            &self.http_crowdsecs,
+        )
+    }
+
+    pub(super) fn resolve_geoblock(
+        &self,
+        raw_ref: &str,
+        owner: ProviderScope,
+    ) -> PluginResolution<CompiledGeoBlock> {
+        Self::resolve_optional_plugin(
+            raw_ref,
+            owner,
+            "geoblock",
+            "GeoBlock",
+            &self.file_geoblocks,
+            &self.http_geoblocks,
+        )
+    }
+
+    pub(super) fn export_middleware_errors(&self) -> HashMap<String, Vec<String>> {
+        fn collect_errors<T>(
+            errs: &mut HashMap<String, Vec<String>>,
+            scope: &str,
+            map: &HashMap<String, Result<T, String>>,
+        ) {
+            for (k, v) in map {
+                if let Err(e) = v {
+                    errs.entry(format!("{k}@{scope}"))
+                        .or_default()
+                        .push(e.clone());
+                }
+            }
+        }
+        let mut errs: HashMap<String, Vec<String>> = HashMap::new();
+        collect_errors(&mut errs, "file", &self.file_badgers);
+        collect_errors(&mut errs, "http", &self.http_badgers);
+        collect_errors(&mut errs, "file", &self.file_crowdsecs);
+        collect_errors(&mut errs, "http", &self.http_crowdsecs);
+        collect_errors(&mut errs, "file", &self.file_geoblocks);
+        collect_errors(&mut errs, "http", &self.http_geoblocks);
+        collect_errors(&mut errs, "file", &self.file_in_flights);
+        collect_errors(&mut errs, "http", &self.http_in_flights);
+        errs
+    }
+
+    pub(super) fn resolve_middleware(
+        &self,
+        raw_ref: &str,
+        owner: ProviderScope,
+    ) -> Option<(&'a TraefikHttpMiddleware, ProviderScope)> {
+        // Unqualified: owner provider first; fallback to other provider only for non-badger middlewares.
+        Self::resolve_scoped(
+            raw_ref,
+            owner,
+            |name, _| name != "badger",
+            |scope, name| {
+                self.http_section(scope)
+                    .and_then(|h| h.middlewares.get(name))
+            },
+        )
+    }
+
+    pub(super) fn resolve_service(
+        &self,
+        raw_ref: &str,
+        owner: ProviderScope,
+    ) -> Option<(&'a TraefikHttpService, ProviderScope)> {
+        Self::resolve_scoped(
+            raw_ref,
+            owner,
+            |_, _| true,
+            |scope, name| self.http_section(scope).and_then(|h| h.services.get(name)),
+        )
+    }
+
+    pub(super) fn resolve_http_transport(
+        &self,
+        raw_ref: &str,
+        owner: ProviderScope,
+    ) -> Option<(&'a TraefikHttpServersTransport, ProviderScope)> {
+        Self::resolve_scoped(
+            raw_ref,
+            owner,
+            |_, _| true,
+            |scope, name| {
+                self.http_section(scope)
+                    .and_then(|h| h.servers_transports.get(name))
+            },
+        )
+    }
+
+    pub(super) fn resolve_tls_option(
+        &self,
+        raw_ref: &str,
+        owner: ProviderScope,
+    ) -> Option<(&'a TraefikTlsOption, ProviderScope)> {
+        // Never allow untrusted remote `@http` to backfill an unqualified `@file` TLS option.
+        Self::resolve_scoped(
+            raw_ref,
+            owner,
+            |_, o| o == ProviderScope::Http,
+            |scope, name| {
+                let map = match scope {
+                    ProviderScope::File => self.file.tls.as_ref().map(|t| &t.options),
+                    ProviderScope::Http => self.http.tls.as_ref().map(|t| &t.options),
+                }?;
+                map.get(name)
+            },
+        )
+    }
+
+    pub(super) fn resolve_default_tls_option_with_client_auth(
+        &self,
+        owner: ProviderScope,
+    ) -> Option<(&'a TraefikTlsOption, ProviderScope)> {
+        let lookup_default = |scope: ProviderScope| {
+            let map = match scope {
+                ProviderScope::File => self.file.tls.as_ref().map(|t| &t.options),
+                ProviderScope::Http => self.http.tls.as_ref().map(|t| &t.options),
+            }?;
+            map.get("default")
+                .or_else(|| {
+                    map.iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("default"))
+                        .map(|(_, v)| v)
+                })
+                .filter(|o| {
+                    o.client_auth.as_ref().is_some_and(|ca| {
+                        let t = ca.client_auth_type.trim();
+                        !t.is_empty() && !t.eq_ignore_ascii_case("NoClientCert")
+                    })
+                })
+                .map(|o| (o, scope))
+        };
+        // `@file` operator-configured default.clientAuth takes precedence over `@http` so
+        // remote `@http` configs cannot clear or downgrade operator global mTLS defaults.
+        lookup_default(ProviderScope::File)
+            .or_else(|| lookup_default(owner))
+            .or_else(|| lookup_default(Self::other_scope(owner)))
+    }
+
+    pub(super) fn resolve_tcp_middleware(
+        &self,
+        raw_ref: &str,
+        owner: ProviderScope,
+    ) -> Option<(&'a TraefikTcpMiddleware, ProviderScope, String)> {
+        let lookup = |scope: ProviderScope, n: &str| {
+            let map = match scope {
+                ProviderScope::File => self.file.tcp.as_ref().map(|t| &t.middlewares),
+                ProviderScope::Http => self.http.tcp.as_ref().map(|t| &t.middlewares),
+            }?;
+            map.get(n).map(|m| (m, scope, n.to_string()))
+        };
+        let name = match split_provider_ref(raw_ref) {
+            ProviderRef::External(_, _) => return None,
+            ProviderRef::Scoped(n, target) => return lookup(target, n),
+            ProviderRef::Unqualified(n) => n,
+        };
+        // Never allow untrusted remote `@http` to backfill an unqualified `@file` TCP middleware.
+        match owner {
+            ProviderScope::File => lookup(ProviderScope::File, name),
+            ProviderScope::Http => {
+                lookup(ProviderScope::Http, name).or_else(|| lookup(ProviderScope::File, name))
+            }
+        }
+    }
+
+    pub(super) fn resolve_tcp_transport(
+        &self,
+        raw_ref: &str,
+        owner: ProviderScope,
+    ) -> Option<&'a TraefikTcpServersTransport> {
+        let lookup = |scope: ProviderScope, n: &str| match scope {
+            ProviderScope::File => self
+                .file
+                .tcp
+                .as_ref()
+                .and_then(|t| t.servers_transports.get(n)),
+            ProviderScope::Http => self
+                .http
+                .tcp
+                .as_ref()
+                .and_then(|t| t.servers_transports.get(n)),
+        };
+        let name = match split_provider_ref(raw_ref) {
+            ProviderRef::External(_, _) => return None,
+            ProviderRef::Scoped(n, target) => return lookup(target, n),
+            ProviderRef::Unqualified(n) => n,
+        };
+        // Never allow untrusted remote `@http` to backfill an unqualified `@file` TCP transport.
+        match owner {
+            ProviderScope::File => lookup(ProviderScope::File, name),
+            ProviderScope::Http => {
+                lookup(ProviderScope::Http, name).or_else(|| lookup(ProviderScope::File, name))
+            }
+        }
+    }
+
+    pub(super) fn flatten_middlewares(
+        &self,
+        names: &[String],
+        owner: ProviderScope,
+        depth: usize,
+    ) -> (Vec<(String, ProviderScope)>, bool) {
+        if depth > 8 {
+            return (Vec::new(), true);
+        }
+        let mut out = Vec::with_capacity(names.len());
+        let mut broken_chain = false;
+        for raw in names {
+            if let Some((mw, mw_scope)) = self.resolve_middleware(raw, owner) {
+                if let Some(chain) = &mw.chain {
+                    let has_sibling = mw.has_any_non_chain_field();
+                    if chain.middlewares.is_empty() || !mw.extra.is_empty() || has_sibling {
+                        broken_chain = true;
+                        continue;
+                    }
+                    let (sub, sub_broken) =
+                        self.flatten_middlewares(&chain.middlewares, mw_scope, depth + 1);
+                    if sub_broken {
+                        broken_chain = true;
+                    }
+                    out.extend(sub);
+                    continue;
+                }
+            }
+            out.push((raw.clone(), owner));
+        }
+        (out, broken_chain)
+    }
+
+    pub(super) fn refers_to_same_middleware(
+        &self,
+        router_ref: &str,
+        router_scope: ProviderScope,
+        cli_ref: &str,
+    ) -> bool {
+        match (
+            self.resolve_middleware(router_ref, router_scope),
+            self.resolve_middleware(cli_ref, ProviderScope::File),
+        ) {
+            (Some((mw_r, _)), Some((mw_c, _))) => std::ptr::eq(mw_r, mw_c),
+            (None, None) => {
+                fn norm(raw: &str, owner: ProviderScope) -> Option<(&str, ProviderScope)> {
+                    match split_provider_ref(raw) {
+                        ProviderRef::Scoped(n, s) => Some((n, s)),
+                        ProviderRef::Unqualified(n) => Some((n, owner)),
+                        ProviderRef::External(_, _) => None,
+                    }
+                }
+                match (
+                    norm(router_ref, router_scope),
+                    norm(cli_ref, ProviderScope::File),
+                ) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => router_ref == cli_ref,
+                }
+            }
+            _ => false,
+        }
+    }
+}

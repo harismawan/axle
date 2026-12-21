@@ -459,7 +459,7 @@ endpoints:
         "oversized HTTP/3 HEADERS must be rejected with error or 431, got {oversized_res:?}"
     );
 
-    // 3. M2 + Pass-2 H1: Graceful shutdown drains in-flight H3 request AND exits promptly once
+    // 3. Graceful shutdown drains in-flight H3 request AND exits promptly once
     //    the in-flight stream finishes (must NOT hang for the 10s shutdown_timeout!).
     let ep_slow = build_h3_client_endpoint(cert_der);
     let slow_task = tokio::spawn(async move {

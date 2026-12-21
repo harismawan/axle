@@ -92,7 +92,7 @@ impl Drop for TelemetryGuard {
     }
 }
 
-/// Pure-Rust `hyper` + `hyper-rustls` (`ring`) HTTP client for OTLP/HTTP span export.
+/// Pure-Rust `hyper` + `hyper-rustls` (`aws-lc-rs`) HTTP client for OTLP/HTTP span export.
 /// Runs requests on the captured Tokio runtime handle so it works cleanly from the SDK's
 /// background `BatchSpanProcessor` thread.
 #[derive(Debug)]

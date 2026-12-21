@@ -1,5 +1,5 @@
-use crate::middleware::badger::canonicalize_ip_net;
 use crate::pangolin::regex::SimpleRegex;
+pub(crate) use crate::util::strip_host_port;
 use http::{HeaderMap, Method};
 use ipnet::IpNet;
 use std::net::IpAddr;
@@ -34,25 +34,22 @@ enum RuleExpr {
 pub(crate) const MAX_RULE_DEPTH: usize = 64;
 pub(crate) const MAX_RULE_NODES: usize = 1024;
 
+impl BoolRuleAst for RuleExpr {
+    fn and(items: Vec<Self>) -> Self {
+        Self::And(items)
+    }
+    fn or(items: Vec<Self>) -> Self {
+        Self::Or(items)
+    }
+    fn not(inner: Self) -> Self {
+        Self::Not(Box::new(inner))
+    }
+}
+
 impl TraefikRule {
     /// Parse and compile a Traefik v3 router rule string.
     pub fn parse(raw: &str) -> Result<Self, String> {
-        let tokens = tokenize(raw)?;
-        if tokens.is_empty() {
-            return Err("empty Traefik rule".to_string());
-        }
-        let mut parser = Parser {
-            tokens: &tokens,
-            pos: 0,
-            nodes: 0,
-        };
-        let expr = parser.parse_or(0)?;
-        if parser.pos < parser.tokens.len() {
-            return Err(format!(
-                "unexpected trailing token {:?} in Traefik rule '{raw}'",
-                parser.tokens[parser.pos]
-            ));
-        }
+        let expr = parse_bool_rule(raw, "Traefik rule", compile_matcher)?;
         Ok(Self {
             raw: raw.to_string(),
             expr,
@@ -386,22 +383,6 @@ fn collect_domains(expr: &RuleExpr, out: &mut Vec<String>) {
     }
 }
 
-/// Strip optional `:port` FIRST, then trailing FQDN dot (`app.example.com.:443` -> `app.example.com`).
-pub(crate) fn strip_host_port(host: &str) -> &str {
-    let trimmed = host.trim();
-    if trimmed.starts_with('[') {
-        if let Some(end) = trimmed.find(']') {
-            return &trimmed[..=end];
-        }
-        return trimmed;
-    }
-    let without_port = match trimmed.rsplit_once(':') {
-        Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
-        _ => trimmed,
-    };
-    without_port.strip_suffix('.').unwrap_or(without_port)
-}
-
 /// Decode `%2F` / `%2f` sequences to `/` with zero allocation when no encoded slash is present.
 pub(crate) fn decode_encoded_slashes(path: &str) -> std::borrow::Cow<'_, str> {
     let bytes = path.as_bytes();
@@ -672,17 +653,87 @@ pub(crate) fn tokenize(input: &str) -> Result<Vec<Token>, String> {
     Ok(tokens)
 }
 
-struct Parser<'a> {
+pub(crate) trait BoolRuleAst: Sized {
+    fn and(items: Vec<Self>) -> Self;
+    fn or(items: Vec<Self>) -> Self;
+    fn not(inner: Self) -> Self;
+}
+
+pub(crate) fn parse_bool_rule<E, F>(
+    raw: &str,
+    rule_label: &str,
+    mut compile_matcher_fn: F,
+) -> Result<E, String>
+where
+    E: BoolRuleAst,
+    F: FnMut(&str, Vec<String>) -> Result<E, String>,
+{
+    let tokens = tokenize(raw)?;
+    if tokens.is_empty() {
+        return Err(format!("empty {rule_label}"));
+    }
+    let mut parser = Parser {
+        tokens: &tokens,
+        pos: 0,
+        nodes: 0,
+        rule_label,
+        compile_matcher: &mut compile_matcher_fn,
+    };
+    let expr = parser.parse_or(0)?;
+    if parser.pos < parser.tokens.len() {
+        return Err(format!(
+            "unexpected trailing token {:?} in {rule_label} '{raw}'",
+            parser.tokens[parser.pos]
+        ));
+    }
+    Ok(expr)
+}
+
+pub(crate) fn compile_ci_host_regexes(
+    args: Vec<String>,
+    matcher_name: &str,
+) -> Result<Vec<SimpleRegex>, String> {
+    let mut compiled = Vec::with_capacity(args.len());
+    for raw in args {
+        let inner = raw.strip_prefix("(?i)").unwrap_or(&raw);
+        let pattern = format!("(?i){inner}");
+        let re = SimpleRegex::new(&pattern)
+            .map_err(|e| format!("invalid {matcher_name} '{raw}': {e}"))?;
+        compiled.push(re);
+    }
+    Ok(compiled)
+}
+
+pub(crate) fn compile_client_ip_nets(args: Vec<String>) -> Result<Vec<IpNet>, String> {
+    let mut nets = Vec::with_capacity(args.len());
+    for raw in args {
+        let net = crate::util::parse_canonical_ip_net(&raw)
+            .ok_or_else(|| format!("invalid ClientIP '{raw}'"))?;
+        nets.push(net);
+    }
+    Ok(nets)
+}
+
+struct Parser<'a, F> {
     tokens: &'a [Token],
     pos: usize,
     nodes: usize,
+    rule_label: &'a str,
+    compile_matcher: &'a mut F,
 }
 
-impl<'a> Parser<'a> {
+impl<'a, E, F> Parser<'a, F>
+where
+    E: BoolRuleAst,
+    F: FnMut(&str, Vec<String>) -> Result<E, String>,
+{
     fn bump_node(&mut self) -> Result<(), String> {
         self.nodes += 1;
         if self.nodes > MAX_RULE_NODES {
-            return Err("Traefik rule complexity exceeded node limit".to_string());
+            return Err(format!(
+                "{} complexity exceeded node limit",
+                self.rule_label
+            ));
         }
         Ok(())
     }
@@ -697,9 +748,9 @@ impl<'a> Parser<'a> {
         Some(tok)
     }
 
-    fn parse_or(&mut self, depth: usize) -> Result<RuleExpr, String> {
+    fn parse_or(&mut self, depth: usize) -> Result<E, String> {
         if depth > MAX_RULE_DEPTH {
-            return Err("Traefik rule nesting depth exceeded limit".to_string());
+            return Err(format!("{} nesting depth exceeded limit", self.rule_label));
         }
         let first = self.parse_and(depth)?;
         if !matches!(self.peek(), Some(Token::Or)) {
@@ -711,10 +762,10 @@ impl<'a> Parser<'a> {
             self.bump_node()?;
             items.push(self.parse_and(depth)?);
         }
-        Ok(RuleExpr::Or(items))
+        Ok(E::or(items))
     }
 
-    fn parse_and(&mut self, depth: usize) -> Result<RuleExpr, String> {
+    fn parse_and(&mut self, depth: usize) -> Result<E, String> {
         let first = self.parse_unary(depth)?;
         if !matches!(self.peek(), Some(Token::And)) {
             return Ok(first);
@@ -725,30 +776,33 @@ impl<'a> Parser<'a> {
             self.bump_node()?;
             items.push(self.parse_unary(depth)?);
         }
-        Ok(RuleExpr::And(items))
+        Ok(E::and(items))
     }
 
-    fn parse_unary(&mut self, depth: usize) -> Result<RuleExpr, String> {
+    fn parse_unary(&mut self, depth: usize) -> Result<E, String> {
         if depth > MAX_RULE_DEPTH {
-            return Err("Traefik rule nesting depth exceeded limit".to_string());
+            return Err(format!("{} nesting depth exceeded limit", self.rule_label));
         }
         if matches!(self.peek(), Some(Token::Not)) {
             self.next();
             self.bump_node()?;
             let inner = self.parse_unary(depth + 1)?;
-            return Ok(RuleExpr::Not(Box::new(inner)));
+            return Ok(E::not(inner));
         }
         self.parse_primary(depth)
     }
 
-    fn parse_primary(&mut self, depth: usize) -> Result<RuleExpr, String> {
+    fn parse_primary(&mut self, depth: usize) -> Result<E, String> {
         self.bump_node()?;
         match self.next() {
             Some(Token::LParen) => {
                 let expr = self.parse_or(depth + 1)?;
                 match self.next() {
                     Some(Token::RParen) => Ok(expr),
-                    other => Err(format!("expected ')' in Traefik rule, got {other:?}")),
+                    other => Err(format!(
+                        "expected ')' in {}, got {other:?}",
+                        self.rule_label
+                    )),
                 }
             }
             Some(Token::Ident(name)) => {
@@ -780,9 +834,9 @@ impl<'a> Parser<'a> {
                     }
                 }
                 self.next();
-                compile_matcher(name, args)
+                (self.compile_matcher)(name, args)
             }
-            other => Err(format!("unexpected token {other:?} in Traefik rule")),
+            other => Err(format!("unexpected token {other:?} in {}", self.rule_label)),
         }
     }
 }
@@ -797,17 +851,10 @@ fn compile_matcher(name: &str, args: Vec<String>) -> Result<RuleExpr, String> {
                 .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
                 .collect(),
         )),
-        "HostRegexp" => {
-            let mut compiled = Vec::with_capacity(args.len());
-            for raw in args {
-                let inner = raw.strip_prefix("(?i)").unwrap_or(&raw);
-                let pattern = format!("(?i){inner}");
-                let re = SimpleRegex::new(&pattern)
-                    .map_err(|e| format!("invalid HostRegexp '{raw}': {e}"))?;
-                compiled.push(re);
-            }
-            Ok(RuleExpr::HostRegexp(compiled))
-        }
+        "HostRegexp" => Ok(RuleExpr::HostRegexp(compile_ci_host_regexes(
+            args,
+            "HostRegexp",
+        )?)),
         "Path" => {
             if args.iter().any(|p| p.is_empty()) {
                 return Err("Path matcher argument must not be empty".to_string());
@@ -829,21 +876,7 @@ fn compile_matcher(name: &str, args: Vec<String>) -> Result<RuleExpr, String> {
             }
             Ok(RuleExpr::PathRegexp(compiled))
         }
-        "ClientIP" => {
-            let mut nets = Vec::with_capacity(args.len());
-            for raw in args {
-                let trimmed = raw.trim();
-                let net = if let Ok(n) = trimmed.parse::<IpNet>() {
-                    canonicalize_ip_net(n)
-                } else if let Ok(ip) = trimmed.parse::<IpAddr>() {
-                    IpNet::from(ip.to_canonical())
-                } else {
-                    return Err(format!("invalid ClientIP '{raw}'"));
-                };
-                nets.push(net);
-            }
-            Ok(RuleExpr::ClientIp(nets))
-        }
+        "ClientIP" => Ok(RuleExpr::ClientIp(compile_client_ip_nets(args)?)),
         "Method" => {
             let mut methods = Vec::with_capacity(args.len());
             for raw in args {

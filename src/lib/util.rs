@@ -2,12 +2,67 @@
 
 use ipnet::IpNet;
 use sha2::{Digest, Sha256};
+use std::fmt;
 use std::io::{self, Read as _};
+use std::net::IpAddr;
+#[cfg(target_os = "linux")]
+use std::net::SocketAddr;
 use std::path::Path;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// 64-byte cache-line-aligned wrapper preventing false sharing across hot atomics and sharded locks.
 #[repr(align(64))]
 pub(crate) struct CachePadded<T>(pub(crate) T);
+
+/// Scrub secret bytes in memory using volatile writes followed by a compiler fence.
+#[inline]
+pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid mutable reference to an initialized `u8`.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+/// Drop guard that scrubs secret bytes in memory using volatile writes.
+pub(crate) struct ZeroizingBytes(Vec<u8>);
+
+impl ZeroizingBytes {
+    pub(crate) fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+}
+
+impl std::ops::Deref for ZeroizingBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl AsRef<[u8]> for ZeroizingBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for ZeroizingBytes {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
+
+/// Return safe `serde_saphyr` YAML options (no secret-leaking source snippets, YAML 1.2 booleans).
+pub(crate) fn safe_yaml_options() -> serde_saphyr::Options {
+    let mut opts = serde_saphyr::Options::default();
+    opts.with_snippet = false;
+    opts.strict_booleans = true;
+    opts
+}
 
 /// Open and read a regular file up to `max_bytes` using `O_NONBLOCK` on Unix (preventing hangs
 /// on FIFOs or device nodes like `/dev/zero`). When `follow_symlinks` is `false`, `O_NOFOLLOW`
@@ -29,6 +84,21 @@ pub(crate) fn read_bounded_regular_file(
             libc::O_NOFOLLOW | libc::O_NONBLOCK
         };
         opts.custom_flags(flags);
+    }
+    #[cfg(not(unix))]
+    if !follow_symlinks {
+        let sym_meta = std::fs::symlink_metadata(path).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("failed to stat {label} '{}': {e}", path.display()),
+            )
+        })?;
+        if sym_meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{label} '{}' must not be a symbolic link", path.display()),
+            ));
+        }
     }
     let file = opts.open(path).map_err(|e| {
         io::Error::new(
@@ -81,9 +151,331 @@ pub(crate) fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+/// Encode raw bytes as lowercase hexadecimal characters.
+#[inline]
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
+    const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX_LOWER[(b >> 4) as usize] as char);
+        out.push(HEX_LOWER[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 /// Compute lowercase hexadecimal SHA-256 digest of `data`.
 pub(crate) fn sha256_hex(data: &[u8]) -> String {
-    crate::cluster::ids::hex_encode(&Sha256::digest(data))
+    hex_encode(&Sha256::digest(data))
+}
+
+/// Stack-allocated fixed-capacity `fmt::Write` buffer for zero-allocation formatting on hot paths.
+pub(crate) struct StackBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackBuf<N> {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            buf: [0u8; N],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl<const N: usize> fmt::Write for StackBuf<N> {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let bytes = s.as_bytes();
+        let Some(end) = self.len.checked_add(bytes.len()) else {
+            return Err(fmt::Error);
+        };
+        if end > N {
+            return Err(fmt::Error);
+        }
+        self.buf[self.len..end].copy_from_slice(bytes);
+        self.len = end;
+        Ok(())
+    }
+}
+
+/// Lock-free bounded atomic addition (`counter + amount <= max`).
+#[inline]
+pub(crate) fn atomic_try_add_bounded(counter: &AtomicUsize, amount: usize, max: usize) -> bool {
+    if amount == 0 {
+        return counter.load(Ordering::Relaxed) <= max;
+    }
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = cur.checked_add(amount) else {
+            return false;
+        };
+        if next > max {
+            return false;
+        }
+        match counter.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Lock-free saturating atomic subtraction.
+#[inline]
+pub(crate) fn atomic_sub_saturating(counter: &AtomicUsize, amount: usize) {
+    if amount == 0 {
+        return;
+    }
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        let next = cur.saturating_sub(amount);
+        match counter.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Return `true` if `host` is `localhost` or a loopback IP (supporting paired `[::1]` brackets).
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let stripped = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    stripped.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Strip optional `:port` (requiring numeric ASCII port digits) and trailing FQDN dot
+/// (`app.example.com.:443` -> `app.example.com`; `[::1]:443` -> `[::1]`).
+/// Bare IPv6 literals (containing multiple `:`) and malformed suffixes after `]` are returned
+/// untouched.
+#[inline]
+pub(crate) fn strip_host_port(host: &str) -> &str {
+    let trimmed = host.trim();
+    if trimmed.starts_with('[') {
+        if let Some(end) = trimmed.find(']') {
+            let rest = &trimmed[end + 1..];
+            if rest.is_empty()
+                || rest
+                    .strip_prefix(':')
+                    .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            {
+                return &trimmed[..=end];
+            }
+        }
+        return trimmed;
+    }
+    let without_port = match trimmed.rsplit_once(':') {
+        Some((h, port))
+            if !h.contains(':') && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            h
+        }
+        _ => trimmed,
+    };
+    without_port.strip_suffix('.').unwrap_or(without_port)
+}
+
+/// Stack-allocated ASCII-lowercasing helper (zero heap allocation).
+/// Borrows `s` directly for any length when already ASCII-lowercase; returns `None` only when `s`
+/// contains ASCII uppercase bytes and `s.len() > 253`.
+#[inline]
+pub(crate) fn with_ascii_lowercased_253<R>(s: &str, f: impl FnOnce(&str) -> R) -> Option<R> {
+    if !s.bytes().any(|b| b.is_ascii_uppercase()) {
+        return Some(f(s));
+    }
+    if s.len() > 253 {
+        return None;
+    }
+    let mut buf = [0u8; 253];
+    for (dst, &src) in buf.iter_mut().zip(s.as_bytes()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let lower = std::str::from_utf8(&buf[..s.len()]).unwrap_or(s);
+    Some(f(lower))
+}
+
+/// Find the byte index of the first `\r\n` sequence in `buf`.
+#[inline]
+pub(crate) fn find_crlf(buf: &[u8]) -> Option<usize> {
+    buf.windows(2).position(|w| w == b"\r\n")
+}
+
+/// Returns `true` for hop-by-hop or framing headers that must not be copied across hops.
+#[inline]
+pub(crate) fn is_hop_by_hop_or_framing(lower: &str) -> bool {
+    matches!(
+        lower,
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "proxy-connection"
+            | "te"
+            | "trailer"
+            | "trailers"
+            | "transfer-encoding"
+            | "upgrade"
+            | "content-length"
+            | "host"
+    )
+}
+
+/// Parse an IP address or CIDR string into a canonicalized `IpNet` (collapsing IPv4-mapped IPv6
+/// addresses/CIDRs into native IPv4).
+pub(crate) fn parse_canonical_ip_net(raw: &str) -> Option<IpNet> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(net) = trimmed.parse::<IpNet>() {
+        Some(canonicalize_ip_net(net))
+    } else if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        Some(IpNet::from(ip.to_canonical()))
+    } else {
+        None
+    }
+}
+
+/// Activity notification hook for [`ActivityTrackedIo`].
+pub(crate) trait ActivityHook: Unpin {
+    fn touch(&self);
+}
+
+/// Zero-overhead `AsyncRead`/`AsyncWrite` wrapper that invokes `hook.touch()` whenever bytes flow.
+pub(crate) struct ActivityTrackedIo<T, H> {
+    inner: T,
+    hook: H,
+}
+
+impl<T, H> ActivityTrackedIo<T, H> {
+    #[inline]
+    pub(crate) fn new(inner: T, hook: H) -> Self {
+        Self { inner, hook }
+    }
+}
+
+impl<T: AsyncRead + Unpin, H: ActivityHook> AsyncRead for ActivityTrackedIo<T, H> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(res, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.hook.touch();
+        }
+        res
+    }
+}
+
+impl<T: AsyncWrite + Unpin, H: ActivityHook> AsyncWrite for ActivityTrackedIo<T, H> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if matches!(res, Poll::Ready(Ok(n)) if n > 0) {
+            self.hook.touch();
+        }
+        res
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Bind a non-blocking Linux `SO_REUSEPORT` TCP listener socket.
+#[cfg(target_os = "linux")]
+pub(crate) fn bind_reuseport_tcp_socket(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let domain = Domain::for_address(addr);
+    let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    sock.set_reuse_address(true)?;
+    sock.set_reuse_port(true)?;
+    sock.set_nonblocking(true)?;
+    sock.bind(&addr.into())?;
+    sock.listen(4096)?;
+    Ok(sock.into())
+}
+
+/// Bind a non-blocking Linux `SO_REUSEPORT` UDP socket with 2 MiB send/receive buffers.
+#[cfg(target_os = "linux")]
+pub(crate) fn bind_reuseport_udp_socket(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let domain = Domain::for_address(addr);
+    let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_reuse_address(true)?;
+    sock.set_reuse_port(true)?;
+    let _ = sock.set_recv_buffer_size(2 * 1024 * 1024);
+    let _ = sock.set_send_buffer_size(2 * 1024 * 1024);
+    sock.set_nonblocking(true)?;
+    sock.bind(&addr.into())?;
+    Ok(sock.into())
+}
+
+/// Retry a socket bind on transient `AddrInUse` (up to 10 attempts with `50ms * attempt` backoff),
+/// aborting early and returning `Ok(None)` if `shutdown` fires.
+pub(crate) async fn bind_with_addr_in_use_retry<T, F, Fut>(
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
+    mut bind_fn: F,
+) -> io::Result<Option<T>>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = io::Result<T>>,
+{
+    let mut attempts = 0u32;
+    loop {
+        match bind_fn().await {
+            Ok(val) => return Ok(Some(val)),
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse && attempts < 10 => {
+                attempts += 1;
+                let delay = Duration::from_millis(50 * u64::from(attempts));
+                tokio::select! {
+                    _ = shutdown.changed() => return Ok(None),
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[cfg(any(feature = "k8s", feature = "pangolin"))]
+#[inline]
+pub(crate) fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a.max(1)
+}
+
+#[cfg(feature = "pangolin")]
+#[inline]
+pub(crate) fn lcm_u128(a: u128, b: u128) -> Option<u128> {
+    if a == 0 || b == 0 {
+        return Some(1);
+    }
+    let g = gcd_u128(a, b);
+    (a / g).checked_mul(b)
 }
 
 static LOG_THROTTLE_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -161,14 +553,14 @@ pub(crate) fn html_escape(input: &str) -> String {
     out
 }
 
-/// RFC 3986 percent-encode a URL path segment or query/form component (leaving only unreserved
-/// `ALPHA / DIGIT / "-" / "." / "_" / "~"` characters unencoded).
-pub(crate) fn percent_encode_unreserved(input: &str) -> String {
+fn percent_encode_inner(input: &str, space_as_plus: bool) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(input.len());
     for &b in input.as_bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
             out.push(b as char);
+        } else if space_as_plus && b == b' ' {
+            out.push('+');
         } else {
             out.push('%');
             out.push(HEX[(b >> 4) as usize] as char);
@@ -176,6 +568,18 @@ pub(crate) fn percent_encode_unreserved(input: &str) -> String {
         }
     }
     out
+}
+
+/// RFC 3986 percent-encode a URL path segment or query/form component (leaving only unreserved
+/// `ALPHA / DIGIT / "-" / "." / "_" / "~"` characters unencoded).
+pub(crate) fn percent_encode_unreserved(input: &str) -> String {
+    percent_encode_inner(input, false)
+}
+
+/// HTML `application/x-www-form-urlencoded` encoder (`' '` -> `'+'`).
+#[cfg(feature = "pangolin")]
+pub(crate) fn form_urlencode(input: &str) -> String {
+    percent_encode_inner(input, true)
 }
 
 /// Canonicalize IPv4-mapped IPv6 CIDRs (`::ffff:a.b.c.d/96..=128`) into truncated native IPv4
@@ -222,18 +626,13 @@ pub(crate) fn unix_to_utc_ymdhms(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
     (year, month, day, hour, minute, second)
 }
 
-pub(crate) fn parse_ascii_digits_u32(s: &str) -> Option<u32> {
+/// Parse a non-empty string consisting solely of ASCII digits (`0-9`) into `T`.
+#[inline]
+pub(crate) fn parse_ascii_digits<T: std::str::FromStr>(s: &str) -> Option<T> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    s.parse::<u32>().ok()
-}
-
-pub(crate) fn parse_ascii_digits_i64(s: &str) -> Option<i64> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    s.parse::<i64>().ok()
+    s.parse::<T>().ok()
 }
 
 /// Howard Hinnant's civil-to-days algorithm (inverse of [`civil_from_days`]), validating calendar
@@ -285,7 +684,7 @@ pub(crate) fn civil_utc_to_unix(
 pub(crate) fn parse_imf_fixdate_unix(raw: &str) -> Option<u64> {
     let (_, rest) = raw.trim().split_once(',')?;
     let mut parts = rest.split_whitespace();
-    let day = parse_ascii_digits_u32(parts.next()?)?;
+    let day = parse_ascii_digits::<u32>(parts.next()?)?;
     let month: u32 = match parts.next()? {
         "Jan" => 1,
         "Feb" => 2,
@@ -301,16 +700,16 @@ pub(crate) fn parse_imf_fixdate_unix(raw: &str) -> Option<u64> {
         "Dec" => 12,
         _ => return None,
     };
-    let year = parse_ascii_digits_i64(parts.next()?)?;
+    let year = parse_ascii_digits::<i64>(parts.next()?)?;
     let time_str = parts.next()?;
     let tz = parts.next()?;
     if !tz.eq_ignore_ascii_case("GMT") || parts.next().is_some() {
         return None;
     }
     let mut hms = time_str.split(':');
-    let hour = parse_ascii_digits_u32(hms.next()?)?;
-    let min = parse_ascii_digits_u32(hms.next()?)?;
-    let sec = parse_ascii_digits_u32(hms.next()?)?;
+    let hour = parse_ascii_digits::<u32>(hms.next()?)?;
+    let min = parse_ascii_digits::<u32>(hms.next()?)?;
+    let sec = parse_ascii_digits::<u32>(hms.next()?)?;
     if hms.next().is_some() {
         return None;
     }
@@ -390,6 +789,23 @@ mod tests {
 
         let v6: IpNet = "2001:db8::1234/64".parse().unwrap();
         assert_eq!(canonicalize_ip_net(v6).to_string(), "2001:db8::/64");
+
+        // strip_host_port: DNS, trailing dot, bracketed IPv6, bare IPv6, and malformed bracket suffix
+        assert_eq!(strip_host_port("Example.COM.:443"), "Example.COM");
+        assert_eq!(strip_host_port("[::1]:8443"), "[::1]");
+        assert_eq!(strip_host_port("[::1]"), "[::1]");
+        assert_eq!(strip_host_port("::1"), "::1");
+        assert_eq!(strip_host_port("2001:db8::8080"), "2001:db8::8080");
+        assert_eq!(strip_host_port("[::1]evil.com"), "[::1]evil.com");
+        assert_eq!(strip_host_port("[::1]:notaport"), "[::1]:notaport");
+        assert_eq!(strip_host_port("[::1]:"), "[::1]:");
+
+        // atomic_try_add_bounded / atomic_sub_saturating zero-delta behavior
+        let ctr = AtomicUsize::new(10);
+        assert!(atomic_try_add_bounded(&ctr, 0, 10));
+        assert!(!atomic_try_add_bounded(&ctr, 0, 5));
+        atomic_sub_saturating(&ctr, 0);
+        assert_eq!(ctr.load(Ordering::Relaxed), 10);
     }
 
     #[test]

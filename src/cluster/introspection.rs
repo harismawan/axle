@@ -1,5 +1,5 @@
-use crate::cluster::ids::hex_encode;
 use crate::cluster::{id_hash, ClusterHandle, RedisStore};
+use crate::util::hex_encode;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

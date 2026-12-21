@@ -951,10 +951,6 @@ pub struct TraefikChainMiddleware {
     pub middlewares: Vec<String>,
 }
 
-// ---------------------------------------------------------------------------
-// TCP / UDP Raw Resources
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TraefikTcpConfig {
@@ -1099,10 +1095,6 @@ pub struct TraefikL4Server {
     #[serde(default)]
     pub address: String,
 }
-
-// ---------------------------------------------------------------------------
-// TLS Options, Certificates, & Stores (mTLS, TLS policy, & static certs)
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -156,6 +156,25 @@ pub fn build_insecure_tls_connector() -> TlsConnector {
     TlsConnector::from(client_cfg)
 }
 
+/// Build a test-only `tokio_rustls::TlsConnector` that accepts any server certificate with
+/// explicit TLS protocol versions and ALPN protocols.
+pub fn build_insecure_tls_connector_with(
+    versions: &[&'static rustls::SupportedProtocolVersion],
+    alpn: Vec<Vec<u8>>,
+) -> TlsConnector {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(versions)
+    .unwrap()
+    .dangerous()
+    .with_custom_certificate_verifier(Arc::new(NoVerifyCertVerifier))
+    .with_no_client_auth();
+    cfg.alpn_protocols = alpn;
+    TlsConnector::from(Arc::new(cfg))
+}
+
 /// Self-signed test CA helper for generating CA + signed server/client certificates with `rcgen`.
 pub struct TestCa {
     pub cert: Certificate,

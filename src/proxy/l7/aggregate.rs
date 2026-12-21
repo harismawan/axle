@@ -1,7 +1,9 @@
 use crate::config::compiled::{CompiledBackend, CompiledEndpoint, CompiledMapping, FieldTree};
 use crate::config::ErrorStrategy;
 use crate::metrics::Metrics;
-use crate::proxy::l7::client::{parse_connection_headers, UpstreamBody, UpstreamClient};
+use crate::proxy::l7::client::{
+    parse_connection_headers, ShardedUpstreamClient, UpstreamBody, UpstreamClient,
+};
 use crate::proxy::l7::fast_http1::{execute_fast_http1_attempt, FastH1Body, FastPoolHandle};
 use crate::proxy::l7::upstream::{self, UpstreamHeaderCtx};
 use bytes::Bytes;
@@ -52,7 +54,7 @@ type TransformedBackendResult = Result<(StatusCode, Value, usize, HeaderMap), Ba
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_aggregate(
     client: &UpstreamClient,
-    h2_client: &UpstreamClient,
+    h2_client: &ShardedUpstreamClient,
     fast_pool: Option<&FastPoolHandle>,
     metrics: &Metrics,
     metrics_enabled: bool,

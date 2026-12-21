@@ -24,6 +24,14 @@
 //! - **AppSec WAF inspection** (`POST <scheme>://<crowdsecAppsecHost>/`) with anti-spoofing and
 //!   bounded streaming body inspection.
 
+mod appsec;
+mod captcha;
+mod stream;
+
+use appsec::*;
+use captcha::*;
+use stream::*;
+
 use crate::config::ServerConfig;
 use crate::middleware::trusted_proxy::TrustedProxies;
 use crate::proxy::l7::client::{
@@ -296,181 +304,6 @@ struct LapiDecision {
     decision_type: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct StreamDecision {
-    #[serde(default)]
-    id: i64,
-    #[serde(default, rename = "type")]
-    decision_type: String,
-    #[serde(default)]
-    scope: String,
-    #[serde(default)]
-    value: String,
-    #[serde(default)]
-    duration: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct StreamResponse {
-    #[serde(default)]
-    deleted: Option<Vec<StreamDecision>>,
-    #[serde(default)]
-    new: Option<Vec<StreamDecision>>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CaptchaProvider {
-    Turnstile,
-    HCaptcha,
-    ReCaptcha,
-}
-
-impl CaptchaProvider {
-    fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "turnstile" => Ok(Self::Turnstile),
-            "hcaptcha" => Ok(Self::HCaptcha),
-            "recaptcha" => Ok(Self::ReCaptcha),
-            other => Err(format!(
-                "unsupported captchaProvider '{other}'; expected 'turnstile', 'hcaptcha', or 'recaptcha'"
-            )),
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Turnstile => "turnstile",
-            Self::HCaptcha => "hcaptcha",
-            Self::ReCaptcha => "recaptcha",
-        }
-    }
-
-    fn form_field(self) -> &'static str {
-        match self {
-            Self::Turnstile => "cf-turnstile-response",
-            Self::HCaptcha => "h-captcha-response",
-            Self::ReCaptcha => "g-recaptcha-response",
-        }
-    }
-
-    fn default_verify_url(self) -> &'static str {
-        match self {
-            Self::Turnstile => "https://challenges.cloudflare.com/turnstile/v0/siteverify",
-            Self::HCaptcha => "https://api.hcaptcha.com/siteverify",
-            Self::ReCaptcha => "https://www.google.com/recaptcha/api/siteverify",
-        }
-    }
-
-    fn script_url(self) -> &'static str {
-        match self {
-            Self::Turnstile => "https://challenges.cloudflare.com/turnstile/v0/api.js",
-            Self::HCaptcha => "https://js.hcaptcha.com/1/api.js",
-            Self::ReCaptcha => "https://www.google.com/recaptcha/api.js",
-        }
-    }
-
-    fn widget_class(self) -> &'static str {
-        match self {
-            Self::Turnstile => "cf-turnstile",
-            Self::HCaptcha => "h-captcha",
-            Self::ReCaptcha => "g-recaptcha",
-        }
-    }
-}
-
-struct CompiledCaptcha {
-    provider: CaptchaProvider,
-    site_key: String,
-    secret_key: String,
-    grace_period_secs: u64,
-    verify_url: String,
-    custom_html: Option<String>,
-    hmac_key: hmac::Key,
-}
-
-impl CompiledCaptcha {
-    fn sign_cookie_value(&self, client_ip: IpAddr, expires_unix: u64) -> String {
-        let payload = format!("{}|{expires_unix}", client_ip.to_canonical());
-        let tag = hmac::sign(&self.hmac_key, payload.as_bytes());
-        format!("{expires_unix}.{}", URL_SAFE_NO_PAD.encode(tag.as_ref()))
-    }
-
-    fn verify_cookie(&self, client_ip: IpAddr, headers: &http::HeaderMap) -> bool {
-        let now_unix = current_unix_secs();
-        let canonical = client_ip.to_canonical();
-        for hdr in headers.get_all(COOKIE) {
-            let Ok(raw) = hdr.to_str() else {
-                continue;
-            };
-            for pair in raw.split(';') {
-                let Some((k, v)) = pair.trim().split_once('=') else {
-                    continue;
-                };
-                if k.trim() != CAPTCHA_COOKIE_NAME {
-                    continue;
-                }
-                let val = v.trim();
-                let Some((exp_str, sig_b64)) = val.split_once('.') else {
-                    continue;
-                };
-                let Ok(expires_unix) = exp_str.parse::<u64>() else {
-                    continue;
-                };
-                if now_unix >= expires_unix {
-                    continue;
-                }
-                let Ok(sig_bytes) = URL_SAFE_NO_PAD.decode(sig_b64.as_bytes()) else {
-                    continue;
-                };
-                let payload = format!("{canonical}|{expires_unix}");
-                if hmac::verify(&self.hmac_key, payload.as_bytes(), &sig_bytes).is_ok() {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    fn render_html(&self, redirect_path: &str) -> String {
-        let escaped_key = html_escape(&self.site_key);
-        let escaped_provider = html_escape(self.provider.name());
-        let escaped_redirect = html_escape(redirect_path);
-        if let Some(ref tpl) = self.custom_html {
-            tpl.replace("{{ .SiteKey }}", &escaped_key)
-                .replace("{{.SiteKey}}", &escaped_key)
-                .replace("{{ .Provider }}", &escaped_provider)
-                .replace("{{.Provider}}", &escaped_provider)
-                .replace("{{ .Redirect }}", &escaped_redirect)
-                .replace("{{.Redirect}}", &escaped_redirect)
-        } else {
-            format!(
-                r#"<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Verification Required</title>
-<script src="{script}" async defer></script>
-</head>
-<body>
-<main>
-<h1>Please complete the security check</h1>
-<form method="POST" action="{redirect}">
-<div class="{widget}" data-sitekey="{site_key}"></div>
-<button type="submit">Continue</button>
-</form>
-</main>
-</body>
-</html>"#,
-                script = self.provider.script_url(),
-                redirect = escaped_redirect,
-                widget = self.provider.widget_class(),
-                site_key = escaped_key,
-            )
-        }
-    }
-}
-
 pub enum CrowdSecOutcome {
     /// Request allowed by LAPI and AppSec; returns the (possibly buffered/prefixed) body intact.
     Allow(IncomingReqBody),
@@ -479,20 +312,15 @@ pub enum CrowdSecOutcome {
     Block(Response<ProxyBody>),
 }
 
-/// Safely read a bounded regular file from disk: opens with `O_NONBLOCK` on Unix so named pipes
-/// (FIFOs) never hang `open(2)`, verifies it is a regular file (rejecting device nodes like
-/// `/dev/zero` or FIFOs), and caps reads at `max_bytes`.
-pub(crate) fn read_bounded_regular_file(
-    path: &Path,
-    label: &str,
-    max_bytes: u64,
-) -> Result<Vec<u8>, String> {
-    crate::util::read_bounded_regular_file(path, label, max_bytes, true).map_err(|e| e.to_string())
-}
-
 /// Safely read a CrowdSec API key file from disk (capped at `MAX_KEY_FILE_BYTES`).
 pub(crate) fn read_bounded_key_file(path: &Path) -> Result<String, String> {
-    let buf = read_bounded_regular_file(path, "crowdsecLapiKeyFile", MAX_KEY_FILE_BYTES)?;
+    let buf = crate::util::read_bounded_regular_file(
+        path,
+        "crowdsecLapiKeyFile",
+        MAX_KEY_FILE_BYTES,
+        true,
+    )
+    .map_err(|e| e.to_string())?;
     String::from_utf8(buf).map_err(|_| {
         format!(
             "crowdsecLapiKeyFile '{}' is not valid UTF-8",
@@ -607,84 +435,6 @@ impl LapiDecisionCache {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Stream Mode Decision Store & Background Poller
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy)]
-struct StreamEntry {
-    id: i64,
-    action: DecisionAction,
-    expires_at: Instant,
-}
-
-const STREAM_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
-
-#[derive(Default)]
-struct StreamDecisionStore {
-    exact_ips: HashMap<IpAddr, SmallVec<[StreamEntry; 1]>>,
-    v4_ranges: BTreeMap<u8, HashMap<u32, SmallVec<[StreamEntry; 1]>>>,
-    v6_ranges: BTreeMap<u8, HashMap<u128, SmallVec<[StreamEntry; 1]>>>,
-    total_entries: usize,
-    last_prune: Option<Instant>,
-}
-
-enum StreamTarget {
-    Ip(IpAddr),
-    V4Net(u8, u32),
-    V6Net(u8, u128),
-}
-
-fn canonicalize_stream_target(scope: &str, value: &str) -> Option<StreamTarget> {
-    let v = value.trim();
-    if v.is_empty() {
-        return None;
-    }
-    if v.contains('/') || scope.eq_ignore_ascii_case("range") {
-        let net = v.parse::<IpNet>().ok()?;
-        let canonical_net = crate::util::canonicalize_ip_net(net);
-        match canonical_net {
-            IpNet::V4(v4) => {
-                let p = v4.prefix_len();
-                let mask = ipv4_prefix_mask(p);
-                Some(StreamTarget::V4Net(p, u32::from(v4.network()) & mask))
-            }
-            IpNet::V6(v6) => {
-                let p = v6.prefix_len();
-                let mask = ipv6_prefix_mask(p);
-                Some(StreamTarget::V6Net(p, u128::from(v6.network()) & mask))
-            }
-        }
-    } else if scope.is_empty() || scope.eq_ignore_ascii_case("ip") {
-        let ip = v.parse::<IpAddr>().ok()?;
-        Some(StreamTarget::Ip(ip.to_canonical()))
-    } else {
-        None
-    }
-}
-
-#[inline]
-fn ipv4_prefix_mask(prefix_len: u8) -> u32 {
-    if prefix_len == 0 {
-        0
-    } else if prefix_len >= 32 {
-        !0u32
-    } else {
-        !0u32 << (32 - prefix_len)
-    }
-}
-
-#[inline]
-fn ipv6_prefix_mask(prefix_len: u8) -> u128 {
-    if prefix_len == 0 {
-        0
-    } else if prefix_len >= 128 {
-        !0u128
-    } else {
-        !0u128 << (128 - prefix_len)
-    }
-}
-
 fn parse_decision_action(raw: &str) -> Option<DecisionAction> {
     if raw.eq_ignore_ascii_case("ban") {
         Some(DecisionAction::Ban)
@@ -694,522 +444,6 @@ fn parse_decision_action(raw: &str) -> Option<DecisionAction> {
         None
     }
 }
-
-struct ParsedStreamDelta {
-    deleted: Vec<(StreamTarget, i64, Option<DecisionAction>)>,
-    added: Vec<(StreamTarget, StreamEntry)>,
-}
-
-fn parse_stream_delta(
-    resp: StreamResponse,
-    now: Instant,
-    default_ttl: Duration,
-) -> ParsedStreamDelta {
-    let mut deleted = Vec::new();
-    if let Some(del) = resp.deleted {
-        deleted.reserve(del.len());
-        for d in del {
-            let Some(target) = canonicalize_stream_target(&d.scope, &d.value) else {
-                continue;
-            };
-            let action_opt = parse_decision_action(&d.decision_type);
-            deleted.push((target, d.id, action_opt));
-        }
-    }
-    let mut added = Vec::new();
-    if let Some(new_items) = resp.new {
-        added.reserve(new_items.len());
-        for d in new_items {
-            let Some(action) = parse_decision_action(&d.decision_type) else {
-                continue;
-            };
-            let Some(target) = canonicalize_stream_target(&d.scope, &d.value) else {
-                continue;
-            };
-            let dur = if d.duration.trim().is_empty() {
-                default_ttl
-            } else {
-                match parse_go_duration(&d.duration) {
-                    Some(dur) if !dur.is_zero() => {
-                        dur.min(Duration::from_secs(MAX_DECISION_SECONDS))
-                    }
-                    _ => continue,
-                }
-            };
-            let Some(expires_at) = now.checked_add(dur) else {
-                continue;
-            };
-            added.push((
-                target,
-                StreamEntry {
-                    id: d.id,
-                    action,
-                    expires_at,
-                },
-            ));
-        }
-    }
-    ParsedStreamDelta { deleted, added }
-}
-
-impl StreamDecisionStore {
-    fn apply_parsed_delta(&mut self, delta: ParsedStreamDelta, is_startup: bool, now: Instant) {
-        if is_startup {
-            self.exact_ips.clear();
-            self.v4_ranges.clear();
-            self.v6_ranges.clear();
-            self.total_entries = 0;
-            self.last_prune = Some(now);
-        } else if self.total_entries > 0
-            && self
-                .last_prune
-                .is_none_or(|t| now.saturating_duration_since(t) >= STREAM_PRUNE_INTERVAL)
-        {
-            self.prune_expired(now);
-            self.last_prune = Some(now);
-        }
-
-        for (target, id, action_opt) in delta.deleted {
-            self.remove_entry(target, id, action_opt);
-        }
-
-        let mut pruned_once = false;
-        for (target, entry) in delta.added {
-            if self.total_entries >= MAX_STREAM_ENTRIES && !pruned_once {
-                self.prune_expired(now);
-                self.last_prune = Some(now);
-                pruned_once = true;
-            }
-            self.insert_entry(target, entry);
-        }
-    }
-
-    #[cfg(test)]
-    fn apply_delta(
-        &mut self,
-        resp: StreamResponse,
-        is_startup: bool,
-        now: Instant,
-        default_ttl: Duration,
-    ) {
-        let delta = parse_stream_delta(resp, now, default_ttl);
-        self.apply_parsed_delta(delta, is_startup, now);
-    }
-
-    fn insert_entry(&mut self, target: StreamTarget, entry: StreamEntry) {
-        let upsert = |list: &mut SmallVec<[StreamEntry; 1]>, total: &mut usize| {
-            if entry.id != 0 {
-                if let Some(existing) = list.iter_mut().find(|e| e.id == entry.id) {
-                    *existing = entry;
-                    return;
-                }
-            } else if let Some(existing) = list
-                .iter_mut()
-                .find(|e| e.id == 0 && e.action == entry.action)
-            {
-                *existing = entry;
-                return;
-            }
-            if *total >= MAX_STREAM_ENTRIES {
-                return;
-            }
-            list.push(entry);
-            *total += 1;
-        };
-
-        match target {
-            StreamTarget::Ip(ip) => {
-                if self.total_entries >= MAX_STREAM_ENTRIES && !self.exact_ips.contains_key(&ip) {
-                    return;
-                }
-                let list = self.exact_ips.entry(ip).or_default();
-                upsert(list, &mut self.total_entries);
-            }
-            StreamTarget::V4Net(prefix, net) => {
-                let bucket = self.v4_ranges.entry(prefix).or_default();
-                if self.total_entries >= MAX_STREAM_ENTRIES && !bucket.contains_key(&net) {
-                    return;
-                }
-                let list = bucket.entry(net).or_default();
-                upsert(list, &mut self.total_entries);
-            }
-            StreamTarget::V6Net(prefix, net) => {
-                let bucket = self.v6_ranges.entry(prefix).or_default();
-                if self.total_entries >= MAX_STREAM_ENTRIES && !bucket.contains_key(&net) {
-                    return;
-                }
-                let list = bucket.entry(net).or_default();
-                upsert(list, &mut self.total_entries);
-            }
-        }
-    }
-
-    fn remove_entry(&mut self, target: StreamTarget, id: i64, action: Option<DecisionAction>) {
-        let remove_from = |list: &mut SmallVec<[StreamEntry; 1]>, total: &mut usize| {
-            let before = list.len();
-            if id != 0 {
-                list.retain(|e| e.id != id);
-            } else if let Some(act) = action {
-                list.retain(|e| e.action != act);
-            } else {
-                list.clear();
-            }
-            let removed = before.saturating_sub(list.len());
-            *total = total.saturating_sub(removed);
-        };
-
-        match target {
-            StreamTarget::Ip(ip) => {
-                let mut empty = false;
-                if let Some(list) = self.exact_ips.get_mut(&ip) {
-                    remove_from(list, &mut self.total_entries);
-                    empty = list.is_empty();
-                }
-                if empty {
-                    self.exact_ips.remove(&ip);
-                }
-            }
-            StreamTarget::V4Net(prefix, net) => {
-                remove_from_range_map(
-                    &mut self.v4_ranges,
-                    prefix,
-                    net,
-                    &mut self.total_entries,
-                    remove_from,
-                );
-            }
-            StreamTarget::V6Net(prefix, net) => {
-                remove_from_range_map(
-                    &mut self.v6_ranges,
-                    prefix,
-                    net,
-                    &mut self.total_entries,
-                    remove_from,
-                );
-            }
-        }
-    }
-
-    fn prune_expired(&mut self, now: Instant) {
-        let mut removed = 0usize;
-        self.exact_ips.retain(|_, list| {
-            let before = list.len();
-            list.retain(|e| now < e.expires_at);
-            removed += before - list.len();
-            !list.is_empty()
-        });
-        self.v4_ranges.retain(|_, bucket| {
-            bucket.retain(|_, list| {
-                let before = list.len();
-                list.retain(|e| now < e.expires_at);
-                removed += before - list.len();
-                !list.is_empty()
-            });
-            !bucket.is_empty()
-        });
-        self.v6_ranges.retain(|_, bucket| {
-            bucket.retain(|_, list| {
-                let before = list.len();
-                list.retain(|e| now < e.expires_at);
-                removed += before - list.len();
-                !list.is_empty()
-            });
-            !bucket.is_empty()
-        });
-        self.total_entries = self.total_entries.saturating_sub(removed);
-    }
-
-    fn lookup(&self, ip: IpAddr, now: Instant) -> DecisionAction {
-        let canonical = ip.to_canonical();
-        let mut best = DecisionAction::Allow;
-
-        if let Some(list) = self.exact_ips.get(&canonical) {
-            for e in list {
-                if now < e.expires_at {
-                    best = best.merge(e.action);
-                    if best == DecisionAction::Ban {
-                        return DecisionAction::Ban;
-                    }
-                }
-            }
-        }
-
-        match canonical {
-            IpAddr::V4(v4) => {
-                let bits = u32::from(v4);
-                for (&prefix, bucket) in &self.v4_ranges {
-                    let net = bits & ipv4_prefix_mask(prefix);
-                    if let Some(list) = bucket.get(&net) {
-                        for e in list {
-                            if now < e.expires_at {
-                                best = best.merge(e.action);
-                                if best == DecisionAction::Ban {
-                                    return DecisionAction::Ban;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            IpAddr::V6(v6) => {
-                let bits = u128::from(v6);
-                for (&prefix, bucket) in &self.v6_ranges {
-                    let net = bits & ipv6_prefix_mask(prefix);
-                    if let Some(list) = bucket.get(&net) {
-                        for e in list {
-                            if now < e.expires_at {
-                                best = best.merge(e.action);
-                                if best == DecisionAction::Ban {
-                                    return DecisionAction::Ban;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        best
-    }
-}
-
-struct StreamPollerState {
-    lapi_base_url: String,
-    api_key: Arc<RwLock<HeaderValue>>,
-    key_file: Option<PathBuf>,
-    http_timeout: Duration,
-    update_interval: Duration,
-    default_ttl: Duration,
-    update_max_failure: i64,
-    client: UpstreamClient,
-    store: RwLock<StreamDecisionStore>,
-    startup_done: AtomicBool,
-    first_poll_tx: watch::Sender<bool>,
-    first_poll_rx: watch::Receiver<bool>,
-    consecutive_failures: AtomicU64,
-    started: AtomicBool,
-    pending_stop_rx: Mutex<Option<watch::Receiver<bool>>>,
-}
-
-impl StreamPollerState {
-    fn ensure_started(self: &Arc<Self>) {
-        if self
-            .started
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            if let Some(stop_rx) = self.pending_stop_rx.lock().take() {
-                let state = Arc::clone(self);
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(run_stream_poller(state, stop_rx));
-                } else {
-                    // Restore so an async caller can start it later.
-                    *self.pending_stop_rx.lock() = Some(stop_rx);
-                    self.started.store(false, Ordering::Release);
-                }
-            }
-        }
-    }
-
-    async fn try_reload_key_file(&self) -> bool {
-        try_reload_key_file_shared(&self.key_file, &self.api_key).await
-    }
-
-    fn failure_policy_blocks(&self) -> bool {
-        if self.update_max_failure < 0 {
-            return false;
-        }
-        let fails = self.consecutive_failures.load(Ordering::Acquire);
-        (fails as i64) > self.update_max_failure
-    }
-}
-
-async fn run_stream_poller(state: Arc<StreamPollerState>, mut stop_rx: watch::Receiver<bool>) {
-    let redacted_lapi = crate::config::redact_url_userinfo(&state.lapi_base_url);
-    info!(
-        lapi = %redacted_lapi,
-        interval_secs = state.update_interval.as_secs(),
-        "started CrowdSec stream mode decision poller"
-    );
-
-    let mut interval = tokio::time::interval(state.update_interval);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-    loop {
-        if *stop_rx.borrow() {
-            debug!(lapi = %redacted_lapi, "stopping CrowdSec stream mode poller");
-            break;
-        }
-
-        tokio::select! {
-            res = stop_rx.changed() => {
-                if res.is_err() || *stop_rx.borrow() {
-                    debug!(lapi = %redacted_lapi, "stopping CrowdSec stream mode poller");
-                    break;
-                }
-            }
-            _ = interval.tick() => {}
-        }
-
-        tokio::select! {
-            res = stop_rx.changed() => {
-                if res.is_err() || *stop_rx.borrow() {
-                    debug!(lapi = %redacted_lapi, "stopping CrowdSec stream mode poller");
-                    break;
-                }
-            }
-            _ = poll_stream_once(&state) => {
-                let _ = state.first_poll_tx.send(true);
-            }
-        }
-    }
-}
-
-async fn poll_stream_once(state: &StreamPollerState) {
-    let is_startup = !state.startup_done.load(Ordering::Acquire);
-    let uri_str = if is_startup {
-        format!("{}/v1/decisions/stream?startup=true", state.lapi_base_url)
-    } else {
-        format!("{}/v1/decisions/stream", state.lapi_base_url)
-    };
-    let Ok(uri) = uri_str.parse::<http::Uri>() else {
-        record_stream_failure(state, "invalid CrowdSec stream URI");
-        return;
-    };
-
-    let deadline = tokio::time::Instant::now() + state.http_timeout;
-    let mut retried_key = false;
-    let resp = loop {
-        let api_key = state.api_key.read().clone();
-        let mut req = Request::new(UpstreamBody::empty());
-        *req.method_mut() = Method::GET;
-        *req.uri_mut() = uri.clone();
-        req.headers_mut()
-            .insert(HeaderName::from_static("x-api-key"), api_key);
-        req.headers_mut().insert(
-            USER_AGENT,
-            HeaderValue::from_static("axle-crowdsec-bouncer/1.0"),
-        );
-
-        let resp = match tokio::time::timeout_at(deadline, state.client.request(req)).await {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => {
-                debug!(error = %e, "CrowdSec stream poll transport error");
-                record_stream_failure(state, "CrowdSec stream transport error");
-                return;
-            }
-            Err(_) => {
-                debug!("CrowdSec stream poll timed out");
-                record_stream_failure(state, "CrowdSec stream timeout");
-                return;
-            }
-        };
-
-        if matches!(
-            resp.status(),
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
-        ) && !retried_key
-            && state.try_reload_key_file().await
-        {
-            retried_key = true;
-            continue;
-        }
-        break resp;
-    };
-
-    if resp.status() != StatusCode::OK {
-        debug!(
-            status = resp.status().as_u16(),
-            "CrowdSec stream poll returned non-200 status"
-        );
-        record_stream_failure(state, "CrowdSec stream non-200 status");
-        return;
-    }
-
-    let body_bytes = match tokio::time::timeout_at(
-        deadline,
-        read_limited_resp_body(resp.into_body(), MAX_STREAM_RESP_BYTES),
-    )
-    .await
-    {
-        Ok(Ok(b)) => b,
-        _ => {
-            record_stream_failure(state, "failed to read CrowdSec stream body");
-            return;
-        }
-    };
-
-    // Offload up-to-32 MiB JSON deserialization + CIDR/duration parsing (and full startup store
-    // construction) to `spawn_blocking` so Tokio async workers are never stalled.
-    enum PreparedStreamUpdate {
-        StartupStore(StreamDecisionStore),
-        Delta(ParsedStreamDelta),
-    }
-    let default_ttl = state.default_ttl;
-    let now = Instant::now();
-    let prepared =
-        match tokio::task::spawn_blocking(move || -> Result<PreparedStreamUpdate, String> {
-            let trimmed = body_bytes.trim_ascii();
-            let parsed: StreamResponse = if trimmed.is_empty() || trimmed == b"null" {
-                StreamResponse {
-                    deleted: None,
-                    new: None,
-                }
-            } else {
-                serde_json::from_slice(trimmed).map_err(|e| e.to_string())?
-            };
-            let delta = parse_stream_delta(parsed, now, default_ttl);
-            if is_startup {
-                let mut fresh = StreamDecisionStore::default();
-                fresh.apply_parsed_delta(delta, true, now);
-                Ok(PreparedStreamUpdate::StartupStore(fresh))
-            } else {
-                Ok(PreparedStreamUpdate::Delta(delta))
-            }
-        })
-        .await
-        {
-            Ok(Ok(u)) => u,
-            Ok(Err(e)) => {
-                debug!(error = %e, "failed to parse CrowdSec stream JSON");
-                record_stream_failure(state, "invalid CrowdSec stream JSON");
-                return;
-            }
-            Err(e) => {
-                debug!(error = %e, "CrowdSec stream parse task failed");
-                record_stream_failure(state, "CrowdSec stream parse task failed");
-                return;
-            }
-        };
-
-    {
-        let mut store = state.store.write();
-        match prepared {
-            PreparedStreamUpdate::StartupStore(fresh) => {
-                *store = fresh;
-            }
-            PreparedStreamUpdate::Delta(delta) => {
-                store.apply_parsed_delta(delta, false, now);
-            }
-        }
-    }
-    state.consecutive_failures.store(0, Ordering::Release);
-    state.startup_done.store(true, Ordering::Release);
-}
-
-fn record_stream_failure(state: &StreamPollerState, reason: &str) {
-    let fails = state.consecutive_failures.fetch_add(1, Ordering::AcqRel) + 1;
-    warn!(
-        reason,
-        consecutive_failures = fails,
-        update_max_failure = state.update_max_failure,
-        "CrowdSec stream poll failed"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Compiled CrowdSec Middleware
-// ---------------------------------------------------------------------------
 
 pub struct CompiledCrowdSec {
     source_config: CrowdSecConfig,
@@ -1272,115 +506,6 @@ fn normalize_host_url(scheme: &str, host: &str) -> String {
             "http"
         };
         format!("{sch}://{trimmed}")
-    }
-}
-
-fn payload_too_large_response() -> Response<ProxyBody> {
-    Response::builder()
-        .status(StatusCode::PAYLOAD_TOO_LARGE)
-        .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
-        .body(full_body(Bytes::from_static(
-            br#"{"error":"request body too large or unreadable"}"#,
-        )))
-        .unwrap()
-}
-
-fn bad_request_response(reason: &'static str) -> Response<ProxyBody> {
-    Response::builder()
-        .status(StatusCode::BAD_REQUEST)
-        .header(CONTENT_TYPE, HeaderValue::from_static("text/plain"))
-        .body(full_body(Bytes::from_static(reason.as_bytes())))
-        .unwrap()
-}
-
-fn client_closed_request_response(version: Version) -> Response<ProxyBody> {
-    let mut b = Response::builder()
-        .status(StatusCode::from_u16(499).unwrap())
-        .header(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
-    if version <= Version::HTTP_11 {
-        b = b.header(CONNECTION, HeaderValue::from_static("close"));
-    }
-    b.body(full_body(Bytes::from_static(b"client closed request")))
-        .unwrap()
-}
-
-fn request_timeout_response(version: Version, reason: &'static str) -> Response<ProxyBody> {
-    let mut b = Response::builder()
-        .status(StatusCode::REQUEST_TIMEOUT)
-        .header(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
-    if version <= Version::HTTP_11 {
-        b = b.header(CONNECTION, HeaderValue::from_static("close"));
-    }
-    b.body(full_body(Bytes::from_static(reason.as_bytes())))
-        .unwrap()
-}
-
-/// Returns `true` when `err` represents a peer transport disconnect/cancellation (TCP FIN/RST,
-/// HTTP/1 premature EOF, or HTTP/2 `RST_STREAM`) rather than malformed framing or protocol syntax.
-fn is_hyper_client_disconnect(err: &hyper::Error) -> bool {
-    if err.is_incomplete_message() || err.is_canceled() || err.is_closed() {
-        return true;
-    }
-    if err.is_parse() || err.is_parse_too_large() || err.is_parse_status() {
-        return false;
-    }
-    let mut cur: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
-    while let Some(src) = cur {
-        if let Some(io_err) = src.downcast_ref::<std::io::Error>() {
-            return matches!(
-                io_err.kind(),
-                std::io::ErrorKind::UnexpectedEof
-                    | std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::ConnectionAborted
-                    | std::io::ErrorKind::BrokenPipe
-                    | std::io::ErrorKind::NotConnected
-            );
-        }
-        // Hyper H1 `dispatch.rs` emits `Error::new_body("connection error")` (leaf StringError)
-        // when the socket closes mid-body, and `h2` emits `"stream error received: ..."` on peer
-        // `RST_STREAM`. Restrict to leaf non-io/non-hyper sources so nested `hyper::Error(Kind::Io)`
-        // continues walking to the underlying `io::Error`.
-        if !src.is::<hyper::Error>() && src.source().is_none() {
-            let msg = src.to_string();
-            if msg == "connection error" || msg.starts_with("stream error received:") {
-                return true;
-            }
-        }
-        cur = src.source();
-    }
-    false
-}
-
-fn classify_channel_stream_error(msg: &str) -> AppSecReadResult {
-    if msg.contains("timed out") {
-        return AppSecReadResult::Timeout;
-    }
-    if msg.contains("Content-Length")
-        || msg.contains("empty DATA")
-        || msg.contains("trailer")
-        || msg.contains("H3_MESSAGE_ERROR")
-        || msg.contains("H3_FRAME_UNEXPECTED")
-    {
-        return AppSecReadResult::ReadError("stream error");
-    }
-    let lower = msg.to_ascii_lowercase();
-    if lower.contains("reset")
-        || lower.contains("closed")
-        || lower.contains("connection lost")
-        || lower.contains("aborted")
-    {
-        return AppSecReadResult::ClientAborted;
-    }
-    AppSecReadResult::ReadError("stream error")
-}
-
-fn http_version_code(ver: Version) -> &'static str {
-    match ver {
-        Version::HTTP_10 => "10",
-        Version::HTTP_11 => "11",
-        Version::HTTP_2 => "20",
-        Version::HTTP_3 => "30",
-        _ => "11",
     }
 }
 
@@ -1573,7 +698,6 @@ impl CompiledCrowdSec {
             String::new()
         };
 
-        // Custom Ban Status & Template
         let ban_code = cfg.ban_status_code.or(cfg.http_code).unwrap_or(403);
         if !(400..=599).contains(&ban_code) {
             return Err(format!(
@@ -1585,7 +709,13 @@ impl CompiledCrowdSec {
 
         let (ban_body, ban_is_html) = if !cfg.ban_html_file_path.trim().is_empty() {
             let p = PathBuf::from(cfg.ban_html_file_path.trim());
-            let raw = read_bounded_regular_file(&p, "banHTMLFilePath", MAX_TEMPLATE_FILE_BYTES)?;
+            let raw = crate::util::read_bounded_regular_file(
+                &p,
+                "banHTMLFilePath",
+                MAX_TEMPLATE_FILE_BYTES,
+                true,
+            )
+            .map_err(|e| e.to_string())?;
             let hash: [u8; 32] = Sha256::digest(&raw).into();
             watched_file_hashes.push((p, MAX_TEMPLATE_FILE_BYTES, hash));
             let s = String::from_utf8(raw)
@@ -1602,7 +732,6 @@ impl CompiledCrowdSec {
             (Bytes::from_static(b"Forbidden"), false)
         };
 
-        // Optional Captcha Configuration
         let captcha = if !cfg.captcha_provider.trim().is_empty() {
             let provider = CaptchaProvider::parse(&cfg.captcha_provider)?;
             let site_key = cfg.captcha_site_key.trim().to_string();
@@ -1632,8 +761,13 @@ impl CompiledCrowdSec {
             };
             let custom_html = if !cfg.captcha_html_file_path.trim().is_empty() {
                 let p = PathBuf::from(cfg.captcha_html_file_path.trim());
-                let raw =
-                    read_bounded_regular_file(&p, "captchaHTMLFilePath", MAX_TEMPLATE_FILE_BYTES)?;
+                let raw = crate::util::read_bounded_regular_file(
+                    &p,
+                    "captchaHTMLFilePath",
+                    MAX_TEMPLATE_FILE_BYTES,
+                    true,
+                )
+                .map_err(|e| e.to_string())?;
                 let hash: [u8; 32] = Sha256::digest(&raw).into();
                 watched_file_hashes.push((p, MAX_TEMPLATE_FILE_BYTES, hash));
                 let html = String::from_utf8(raw)
@@ -1646,6 +780,7 @@ impl CompiledCrowdSec {
             aws_lc_rs::rand::fill(&mut key_bytes)
                 .map_err(|_| "failed to generate CrowdSec captcha HMAC key".to_string())?;
             let hmac_key = hmac::Key::new(hmac::HMAC_SHA256, &key_bytes);
+            crate::util::zeroize_bytes(&mut key_bytes);
             Some(CompiledCaptcha {
                 provider,
                 site_key,
@@ -1659,7 +794,6 @@ impl CompiledCrowdSec {
             None
         };
 
-        // Optional custom TLS client for LAPI / AppSec
         let has_ca_inline = !cfg
             .crowdsec_lapi_tls_certificate_authority
             .trim()
@@ -1678,11 +812,13 @@ impl CompiledCrowdSec {
             }
             if has_ca_file {
                 let p = PathBuf::from(cfg.crowdsec_lapi_tls_certificate_authority_file.trim());
-                let raw = read_bounded_regular_file(
+                let raw = crate::util::read_bounded_regular_file(
                     &p,
                     "crowdsecLapiTLSCertificateAuthorityFile",
                     MAX_CA_FILE_BYTES,
-                )?;
+                    true,
+                )
+                .map_err(|e| e.to_string())?;
                 let hash: [u8; 32] = Sha256::digest(&raw).into();
                 watched_file_hashes.push((p, MAX_CA_FILE_BYTES, hash));
                 pem_buf.extend_from_slice(&raw);
@@ -1792,7 +928,8 @@ impl CompiledCrowdSec {
             }
         }
         for (path, max_bytes, expected_hash) in &self.watched_file_hashes {
-            let Ok(disk_bytes) = read_bounded_regular_file(path, "crowdsec file", *max_bytes)
+            let Ok(disk_bytes) =
+                crate::util::read_bounded_regular_file(path, "crowdsec file", *max_bytes, true)
             else {
                 return false;
             };
@@ -1827,14 +964,7 @@ impl CompiledCrowdSec {
     /// When `forwardedHeadersTrustedIPs` is empty (edge mode), ALWAYS returns `peer_ip.to_canonical()`
     /// so clients can never spoof `X-Forwarded-For` to bypass IP bans or AppSec rules.
     pub fn resolve_client_ip(&self, peer_ip: IpAddr, headers: &http::HeaderMap) -> IpAddr {
-        let canonical_peer = peer_ip.to_canonical();
-        if self.trusted_proxies.is_trusted(canonical_peer) {
-            self.trusted_proxies
-                .resolve_client_ip(canonical_peer, headers)
-                .to_canonical()
-        } else {
-            canonical_peer
-        }
+        self.trusted_proxies.resolve_client_ip(peer_ip, headers)
     }
 
     /// Execute client IP whitelist, LAPI/stream decision (ban + captcha), and AppSec WAF inspection.
@@ -1853,14 +983,12 @@ impl CompiledCrowdSec {
     ) -> CrowdSecOutcome {
         let client_ip = self.resolve_client_ip(peer_ip, &parts.headers);
 
-        // 0. Client IP whitelist bypasses LAPI ban, captcha, and AppSec.
         if self.client_trusted_ips.is_trusted(client_ip) {
             return CrowdSecOutcome::Allow(incoming_body);
         }
 
         let lapi_client = self.custom_client.as_ref().unwrap_or(client);
 
-        // 1. LAPI / Stream decision check
         if self.lapi_enabled {
             let action = if self.mode == CrowdSecMode::Stream {
                 self.check_stream(client_ip, body_read_deadline).await
@@ -1897,7 +1025,6 @@ impl CompiledCrowdSec {
                         .await
                     {
                         CaptchaOutcome::Verified(body) => {
-                            // Proceed to AppSec if enabled!
                             if !self.appsec_enabled {
                                 return CrowdSecOutcome::Allow(body);
                             }
@@ -1922,7 +1049,6 @@ impl CompiledCrowdSec {
             }
         }
 
-        // 2. AppSec WAF inspection
         if !self.appsec_enabled {
             return CrowdSecOutcome::Allow(incoming_body);
         }
@@ -1947,182 +1073,6 @@ impl CompiledCrowdSec {
             return None;
         }
         Some(rem.min(self.http_timeout))
-    }
-
-    async fn check_stream(
-        &self,
-        client_ip: IpAddr,
-        deadline: tokio::time::Instant,
-    ) -> DecisionAction {
-        let Some(ref st) = self.stream_state else {
-            return DecisionAction::Ban;
-        };
-        st.ensure_started();
-
-        // Wait once for the initial `startup=true` poll if it is still in-flight at boot.
-        if !*st.first_poll_rx.borrow() {
-            let mut rx = st.first_poll_rx.clone();
-            if let Some(budget) = self.remaining_lapi_budget(deadline) {
-                let _ = tokio::time::timeout(budget, rx.wait_for(|&done| done)).await;
-            }
-            if !*st.first_poll_rx.borrow() && self.update_max_failure == 0 {
-                return DecisionAction::Ban;
-            }
-        }
-
-        if st.failure_policy_blocks() {
-            return DecisionAction::Ban;
-        }
-
-        let store = st.store.read();
-        store.lookup(client_ip, Instant::now())
-    }
-
-    async fn handle_captcha(
-        &self,
-        parts: &http::request::Parts,
-        incoming_body: IncomingReqBody,
-        client_ip: IpAddr,
-        is_tls: bool,
-        client: &UpstreamClient,
-        deadline: tokio::time::Instant,
-    ) -> CaptchaOutcome {
-        let Some(ref captcha) = self.captcha else {
-            // Fail closed when LAPI returns a captcha decision without captcha configured.
-            return CaptchaOutcome::Respond(self.ban_response());
-        };
-
-        if captcha.verify_cookie(client_ip, &parts.headers) {
-            return CaptchaOutcome::Verified(incoming_body);
-        }
-
-        let redirect_path = sanitize_captcha_redirect(&parts.uri);
-
-        if parts.method == Method::POST && is_form_urlencoded(&parts.headers) {
-            if let Ok(form_bytes) =
-                read_bounded_incoming_form(incoming_body, MAX_CAPTCHA_FORM_BYTES, deadline).await
-            {
-                let params = parse_form_urlencoded(&form_bytes);
-                let field = captcha.provider.form_field();
-                if let Some((_, token)) = params
-                    .iter()
-                    .find(|(k, v)| k == field && !v.trim().is_empty())
-                {
-                    if self
-                        .verify_captcha_token(captcha, token.trim(), client_ip, client, deadline)
-                        .await
-                    {
-                        let expires_unix =
-                            current_unix_secs().saturating_add(captcha.grace_period_secs);
-                        let cookie_val = captcha.sign_cookie_value(client_ip, expires_unix);
-                        let secure_attr = if is_tls { "; Secure" } else { "" };
-                        let set_cookie = format!(
-                            "{CAPTCHA_COOKIE_NAME}={cookie_val}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax{secure_attr}",
-                            captcha.grace_period_secs
-                        );
-                        let mut builder = Response::builder()
-                            .status(StatusCode::FOUND)
-                            .header(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-                        if let Ok(loc) = HeaderValue::from_str(&redirect_path) {
-                            builder = builder.header(LOCATION, loc);
-                        } else {
-                            builder = builder.header(LOCATION, HeaderValue::from_static("/"));
-                        }
-                        if let Ok(sc) = HeaderValue::from_str(&set_cookie) {
-                            builder = builder.header(SET_COOKIE, sc);
-                        }
-                        let resp = builder.body(full_body(Bytes::new())).unwrap();
-                        return CaptchaOutcome::Respond(resp);
-                    }
-                }
-            }
-        }
-
-        let html = captcha.render_html(&redirect_path);
-        let resp = Response::builder()
-            .status(StatusCode::OK)
-            .header(
-                CONTENT_TYPE,
-                HeaderValue::from_static("text/html; charset=utf-8"),
-            )
-            .header(CACHE_CONTROL, HeaderValue::from_static("no-store"))
-            .body(full_body(Bytes::from(html)))
-            .unwrap();
-        CaptchaOutcome::Respond(resp)
-    }
-
-    async fn verify_captcha_token(
-        &self,
-        captcha: &CompiledCaptcha,
-        token: &str,
-        client_ip: IpAddr,
-        client: &UpstreamClient,
-        deadline: tokio::time::Instant,
-    ) -> bool {
-        let Ok(uri) = captcha.verify_url.parse::<http::Uri>() else {
-            return false;
-        };
-        let payload = format!(
-            "secret={}&response={}&remoteip={}",
-            form_urlencode(&captcha.secret_key),
-            form_urlencode(token),
-            form_urlencode(&client_ip.to_canonical().to_string()),
-        );
-        let body_bytes = Bytes::from(payload);
-        let body_len = body_bytes.len();
-        let mut req = Request::new(UpstreamBody::full(body_bytes));
-        *req.method_mut() = Method::POST;
-        *req.uri_mut() = uri;
-        req.headers_mut().insert(
-            CONTENT_TYPE,
-            HeaderValue::from_static("application/x-www-form-urlencoded"),
-        );
-        req.headers_mut()
-            .insert(CONTENT_LENGTH, HeaderValue::from(body_len));
-        req.headers_mut().insert(
-            USER_AGENT,
-            HeaderValue::from_static("axle-crowdsec-bouncer/1.0"),
-        );
-
-        let Some(budget) = self.remaining_lapi_budget(deadline) else {
-            return false;
-        };
-        let resp = match tokio::time::timeout(budget, client.request(req)).await {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => {
-                warn!(error = %e, provider = captcha.provider.name(), "CrowdSec captcha verification request failed");
-                return false;
-            }
-            Err(_) => {
-                warn!(
-                    provider = captcha.provider.name(),
-                    "CrowdSec captcha verification timed out"
-                );
-                return false;
-            }
-        };
-
-        if !resp.status().is_success() {
-            return false;
-        }
-        let Some(body_budget) = self.remaining_lapi_budget(deadline) else {
-            return false;
-        };
-        let Ok(Ok(raw)) = tokio::time::timeout(
-            body_budget,
-            read_limited_resp_body(resp.into_body(), MAX_CAPTCHA_VERIFY_RESP_BYTES),
-        )
-        .await
-        else {
-            return false;
-        };
-
-        #[derive(Deserialize)]
-        struct VerifyResp {
-            #[serde(default)]
-            success: bool,
-        }
-        serde_json::from_slice::<VerifyResp>(&raw).is_ok_and(|v| v.success)
     }
 
     /// Query LAPI `/v1/decisions?ip=<ip>` (used in `live` and `none` modes).
@@ -2231,6 +1181,16 @@ impl CompiledCrowdSec {
             return self.handle_lapi_failure("invalid CrowdSec LAPI URI");
         };
 
+        let now = tokio::time::Instant::now();
+        if deadline <= now {
+            // Local endpoint deadline already elapsed before contacting LAPI: do not poison
+            // the shared global LAPI outage backoff for all other uncached clients.
+            return self.unverified_failure_action();
+        }
+        let lapi_deadline = crate::proxy::l7::upstream::deadline_after(now, self.http_timeout);
+        let bounded_by_caller = deadline < lapi_deadline;
+        let req_deadline = lapi_deadline.min(deadline);
+
         let mut retried_key = false;
         let resp = loop {
             let api_key = self.api_key.read().clone();
@@ -2244,12 +1204,14 @@ impl CompiledCrowdSec {
                 HeaderValue::from_static("axle-crowdsec-bouncer/1.0"),
             );
 
-            let Some(req_budget) = self.remaining_lapi_budget(deadline) else {
-                // Local endpoint deadline already elapsed before contacting LAPI: do not poison
-                // the shared global LAPI outage backoff for all other uncached clients.
-                return self.unverified_failure_action();
-            };
-            let resp = match tokio::time::timeout(req_budget, client.request(req)).await {
+            if req_deadline <= tokio::time::Instant::now() {
+                return if bounded_by_caller {
+                    self.unverified_failure_action()
+                } else {
+                    self.handle_lapi_failure("CrowdSec LAPI timeout")
+                };
+            }
+            let resp = match tokio::time::timeout_at(req_deadline, client.request(req)).await {
                 Ok(Ok(r)) => r,
                 Ok(Err(e)) => {
                     debug!(ip = %client_ip, error = %e, "CrowdSec LAPI request error");
@@ -2257,7 +1219,7 @@ impl CompiledCrowdSec {
                 }
                 Err(_) => {
                     debug!(ip = %client_ip, "CrowdSec LAPI request timed out");
-                    if req_budget < self.http_timeout {
+                    if bounded_by_caller {
                         // Truncated by caller's shorter route deadline rather than LAPI timeout.
                         return self.unverified_failure_action();
                     }
@@ -2286,17 +1248,14 @@ impl CompiledCrowdSec {
             return self.handle_lapi_failure("CrowdSec LAPI non-200 status");
         }
 
-        let Some(body_budget) = self.remaining_lapi_budget(deadline) else {
-            return self.unverified_failure_action();
-        };
-        let body_bytes = match tokio::time::timeout(
-            body_budget,
-            read_limited_resp_body(resp.into_body(), MAX_LAPI_RESP_BYTES),
+        let body_bytes = match tokio::time::timeout_at(
+            req_deadline,
+            crate::proxy::l7::aggregate::read_limited_body(resp.into_body(), MAX_LAPI_RESP_BYTES),
         )
         .await
         {
             Ok(Ok(b)) => b,
-            Err(_) if body_budget < self.http_timeout => {
+            Err(_) if bounded_by_caller => {
                 return self.unverified_failure_action();
             }
             _ => return self.handle_lapi_failure("failed to read CrowdSec LAPI body"),
@@ -2399,281 +1358,6 @@ impl CompiledCrowdSec {
             DecisionAction::Allow
         }
     }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn check_appsec(
-        &self,
-        parts: &http::request::Parts,
-        incoming_body: IncomingReqBody,
-        client_ip: IpAddr,
-        req_host: &str,
-        client: &UpstreamClient,
-        max_body_bytes: usize,
-        body_read_deadline: tokio::time::Instant,
-        read_idle_timeout: Duration,
-    ) -> CrowdSecOutcome {
-        let declared_cl = parts
-            .headers
-            .get(CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<u64>().ok());
-
-        // Enforce endpoint max_body_bytes pre-flight before buffering anything for AppSec.
-        if let Some(cl) = declared_cl {
-            if cl > max_body_bytes as u64 {
-                return CrowdSecOutcome::Block(payload_too_large_response());
-            }
-        }
-
-        let effective_limit = self.appsec_body_limit.min(max_body_bytes);
-
-        let (inspect_bytes, returned_body): (Bytes, IncomingReqBody) = if incoming_body
-            .is_end_stream()
-            || (declared_cl == Some(0) && matches!(incoming_body, IncomingReqBody::Buffered(_)))
-        {
-            (Bytes::new(), incoming_body)
-        } else {
-            match read_incoming_for_appsec(
-                incoming_body,
-                effective_limit,
-                max_body_bytes,
-                body_read_deadline,
-                read_idle_timeout,
-            )
-            .await
-            {
-                AppSecReadResult::Complete(buf) => {
-                    // Reject requests whose actual body length mismatches a declared Content-Length.
-                    if let Some(cl) = declared_cl {
-                        if buf.len() as u64 != cl {
-                            return CrowdSecOutcome::Block(bad_request_response(
-                                "request body length does not match Content-Length",
-                            ));
-                        }
-                    }
-                    (buf.clone(), IncomingReqBody::Buffered(buf))
-                }
-                AppSecReadResult::ExceedsEndpointMax => {
-                    return CrowdSecOutcome::Block(payload_too_large_response());
-                }
-                AppSecReadResult::ExceedsAppSecLimit {
-                    inspect_prefix,
-                    rest,
-                } => {
-                    if self.appsec_unreadable_body_block {
-                        return CrowdSecOutcome::Block(self.ban_response());
-                    }
-                    (inspect_prefix, rest)
-                }
-                AppSecReadResult::ClientAborted => {
-                    debug!(
-                        ip = %client_ip,
-                        "client disconnected while reading request body for CrowdSec AppSec"
-                    );
-                    return CrowdSecOutcome::Block(client_closed_request_response(parts.version));
-                }
-                AppSecReadResult::Timeout => {
-                    debug!(
-                        ip = %client_ip,
-                        "request body read timed out for CrowdSec AppSec"
-                    );
-                    return CrowdSecOutcome::Block(request_timeout_response(
-                        parts.version,
-                        "request body read timed out",
-                    ));
-                }
-                AppSecReadResult::ReadError(reason) => {
-                    debug!(ip = %client_ip, reason, "failed reading request body for CrowdSec AppSec");
-                    if self.appsec_unreadable_body_block {
-                        return CrowdSecOutcome::Block(self.ban_response());
-                    }
-                    return CrowdSecOutcome::Block(bad_request_response("unreadable request body"));
-                }
-            }
-        };
-
-        let Ok(appsec_uri) = self.appsec_url.parse::<http::Uri>() else {
-            return if self.appsec_failure_block {
-                CrowdSecOutcome::Block(self.ban_response())
-            } else {
-                CrowdSecOutcome::Allow(returned_body)
-            };
-        };
-
-        let orig_uri = parts
-            .uri
-            .path_and_query()
-            .map(|pq| pq.as_str())
-            .unwrap_or_else(|| parts.uri.path());
-
-        let mut retried_key = false;
-        let resp_res = loop {
-            let api_key = self.api_key.read().clone();
-            let body_len = inspect_bytes.len();
-            let req_body = if body_len > 0 {
-                UpstreamBody::full(inspect_bytes.clone())
-            } else {
-                UpstreamBody::empty()
-            };
-
-            let mut req = Request::new(req_body);
-            *req.method_mut() = Method::POST;
-            *req.uri_mut() = appsec_uri.clone();
-
-            // Inject authoritative CrowdSec AppSec control headers FIRST via `try_insert` so
-            // they are never displaced or panic even if the client sent thousands of headers.
-            let hdrs = req.headers_mut();
-            let _ = hdrs.try_insert(
-                HeaderName::from_static("x-crowdsec-appsec-api-key"),
-                api_key,
-            );
-            if let Ok(v) = HeaderValue::from_str(&client_ip.to_string()) {
-                let _ = hdrs.try_insert(HeaderName::from_static("x-crowdsec-appsec-ip"), v);
-            }
-            if let Ok(v) = HeaderValue::from_str(orig_uri) {
-                let _ = hdrs.try_insert(HeaderName::from_static("x-crowdsec-appsec-uri"), v);
-            }
-            if !req_host.is_empty() {
-                if let Ok(v) = HeaderValue::from_str(req_host) {
-                    let _ = hdrs.try_insert(HeaderName::from_static("x-crowdsec-appsec-host"), v);
-                }
-            }
-            if let Ok(v) = HeaderValue::from_str(parts.method.as_str()) {
-                let _ = hdrs.try_insert(HeaderName::from_static("x-crowdsec-appsec-verb"), v);
-            }
-            if let Some(ua) = parts.headers.get(USER_AGENT) {
-                let _ = hdrs.try_insert(
-                    HeaderName::from_static("x-crowdsec-appsec-user-agent"),
-                    ua.clone(),
-                );
-            }
-            let _ = hdrs.try_insert(
-                HeaderName::from_static("x-crowdsec-appsec-http-version"),
-                HeaderValue::from_static(http_version_code(parts.version)),
-            );
-            if body_len > 0 {
-                let _ = hdrs.try_insert(CONTENT_LENGTH, HeaderValue::from(body_len));
-            }
-
-            // Forward original request headers, excluding hop-by-hop, Host, Content-Length, and
-            // any client-supplied `X-Crowdsec-Appsec-*` headers (anti-spoofing).
-            for (name, val) in &parts.headers {
-                let s = name.as_str();
-                if *name == HOST
-                    || *name == CONTENT_LENGTH
-                    || is_hop_by_hop_header(s)
-                    || s.starts_with("x-crowdsec-appsec-")
-                {
-                    continue;
-                }
-                if hdrs.try_append(name.clone(), val.clone()).is_err() {
-                    break;
-                }
-            }
-
-            let Some(appsec_budget) = self.remaining_lapi_budget(body_read_deadline) else {
-                if let Some(suppressed) = self.warn_throttle.should_log() {
-                    warn!(
-                        ip = %client_ip,
-                        unreachable_block = self.appsec_unreachable_block,
-                        suppressed,
-                        "CrowdSec AppSec skipped: request deadline exceeded"
-                    );
-                }
-                return if self.appsec_unreachable_block {
-                    CrowdSecOutcome::Block(self.ban_response())
-                } else {
-                    CrowdSecOutcome::Allow(returned_body)
-                };
-            };
-            let res = tokio::time::timeout(appsec_budget, client.request(req)).await;
-            if let Ok(Ok(ref r)) = res {
-                if r.status() == StatusCode::UNAUTHORIZED
-                    && !retried_key
-                    && self.try_reload_key_file().await
-                {
-                    retried_key = true;
-                    continue;
-                }
-            }
-            break res;
-        };
-
-        match resp_res {
-            Ok(Ok(resp)) => {
-                let status = resp.status();
-                if status == StatusCode::OK {
-                    CrowdSecOutcome::Allow(returned_body)
-                } else if status == StatusCode::FORBIDDEN {
-                    debug!(ip = %client_ip, host = req_host, uri = orig_uri, "CrowdSec AppSec blocked request");
-                    CrowdSecOutcome::Block(self.ban_response())
-                } else {
-                    if let Some(suppressed) = self.warn_throttle.should_log() {
-                        warn!(
-                            ip = %client_ip,
-                            status = status.as_u16(),
-                            failure_block = self.appsec_failure_block,
-                            suppressed,
-                            "CrowdSec AppSec returned unexpected status"
-                        );
-                    }
-                    if self.appsec_failure_block {
-                        CrowdSecOutcome::Block(self.ban_response())
-                    } else {
-                        CrowdSecOutcome::Allow(returned_body)
-                    }
-                }
-            }
-            Ok(Err(e)) => {
-                if let Some(suppressed) = self.warn_throttle.should_log() {
-                    warn!(
-                        ip = %client_ip,
-                        error = %e,
-                        unreachable_block = self.appsec_unreachable_block,
-                        suppressed,
-                        "CrowdSec AppSec unreachable"
-                    );
-                }
-                if self.appsec_unreachable_block {
-                    CrowdSecOutcome::Block(self.ban_response())
-                } else {
-                    CrowdSecOutcome::Allow(returned_body)
-                }
-            }
-            Err(_) => {
-                if let Some(suppressed) = self.warn_throttle.should_log() {
-                    warn!(
-                        ip = %client_ip,
-                        unreachable_block = self.appsec_unreachable_block,
-                        suppressed,
-                        "CrowdSec AppSec request timed out"
-                    );
-                }
-                if self.appsec_unreachable_block {
-                    CrowdSecOutcome::Block(self.ban_response())
-                } else {
-                    CrowdSecOutcome::Allow(returned_body)
-                }
-            }
-        }
-    }
-}
-
-enum CaptchaOutcome {
-    Verified(IncomingReqBody),
-    Respond(Response<ProxyBody>),
-}
-
-enum AppSecReadResult {
-    Complete(Bytes),
-    ExceedsEndpointMax,
-    ExceedsAppSecLimit {
-        inspect_prefix: Bytes,
-        rest: IncomingReqBody,
-    },
-    ClientAborted,
-    Timeout,
-    ReadError(&'static str),
 }
 
 fn parse_lapi_decisions(bytes: &[u8]) -> Result<DecisionAction, serde_json::Error> {
@@ -2710,460 +1394,6 @@ fn current_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::ZERO)
         .as_secs()
-}
-
-fn html_escape(s: &str) -> String {
-    crate::util::html_escape(s)
-}
-
-fn sanitize_captcha_redirect(uri: &http::Uri) -> String {
-    let raw = uri
-        .path_and_query()
-        .map(|pq| pq.as_str())
-        .unwrap_or_else(|| uri.path());
-    if !raw.starts_with('/')
-        || raw.starts_with("//")
-        || raw.starts_with("/\\")
-        || raw.len() > 2048
-        || raw.bytes().any(|b| b < 0x20 || b == 0x7f)
-    {
-        "/".to_string()
-    } else {
-        raw.to_string()
-    }
-}
-
-fn is_form_urlencoded(headers: &http::HeaderMap) -> bool {
-    headers
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| {
-            ct.split(';')
-                .next()
-                .map(str::trim)
-                .is_some_and(|mime| mime.eq_ignore_ascii_case("application/x-www-form-urlencoded"))
-        })
-}
-
-fn form_urlencode(s: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(s.len());
-    for &b in s.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else if b == b' ' {
-            out.push('+');
-        } else {
-            out.push('%');
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
-        }
-    }
-    out
-}
-
-fn form_urldecode(raw: &[u8]) -> String {
-    crate::util::form_urldecode(raw)
-}
-
-fn remove_from_range_map<K: Eq + std::hash::Hash, V>(
-    ranges: &mut BTreeMap<u8, HashMap<K, SmallVec<[V; 1]>>>,
-    prefix: u8,
-    net: K,
-    total_entries: &mut usize,
-    remove_from: impl FnOnce(&mut SmallVec<[V; 1]>, &mut usize),
-) {
-    let mut remove_bucket = false;
-    if let Some(bucket) = ranges.get_mut(&prefix) {
-        let mut empty = false;
-        if let Some(list) = bucket.get_mut(&net) {
-            remove_from(list, total_entries);
-            empty = list.is_empty();
-        }
-        if empty {
-            bucket.remove(&net);
-        }
-        remove_bucket = bucket.is_empty();
-    }
-    if remove_bucket {
-        ranges.remove(&prefix);
-    }
-}
-
-fn parse_form_urlencoded(body: &[u8]) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for pair in body.split(|&b| b == b'&').take(128) {
-        if pair.is_empty() {
-            continue;
-        }
-        if let Some(eq) = pair.iter().position(|&b| b == b'=') {
-            out.push((form_urldecode(&pair[..eq]), form_urldecode(&pair[eq + 1..])));
-        } else {
-            out.push((form_urldecode(pair), String::new()));
-        }
-    }
-    out
-}
-
-fn append_bounded_frame(
-    out: &mut Vec<u8>,
-    frame: hyper::body::Frame<Bytes>,
-    max_bytes: usize,
-) -> Result<(), &'static str> {
-    if let Ok(data) = frame.into_data() {
-        if out.len().saturating_add(data.len()) > max_bytes {
-            return Err("form body too large");
-        }
-        out.extend_from_slice(&data);
-    }
-    Ok(())
-}
-
-async fn read_incoming_with_prefix(
-    prefix: &[u8],
-    mut inc: hyper::body::Incoming,
-    max_bytes: usize,
-    deadline: tokio::time::Instant,
-) -> Result<Vec<u8>, &'static str> {
-    if prefix.len() > max_bytes {
-        return Err("form body too large");
-    }
-    let mut out = prefix.to_vec();
-    let fut = async move {
-        while let Some(frame_res) = inc.frame().await {
-            let frame = frame_res.map_err(|_| "stream error")?;
-            append_bounded_frame(&mut out, frame, max_bytes)?;
-        }
-        Ok(out)
-    };
-    tokio::time::timeout_at(deadline, fut)
-        .await
-        .map_err(|_| "timeout")?
-}
-
-async fn read_channel_with_prefix(
-    prefix: &[u8],
-    mut rx: crate::proxy::l7::passthrough::BodyFrameRx,
-    max_bytes: usize,
-    deadline: tokio::time::Instant,
-) -> Result<Vec<u8>, &'static str> {
-    if prefix.len() > max_bytes {
-        return Err("form body too large");
-    }
-    let mut out = prefix.to_vec();
-    let fut = async move {
-        while let Some(frame_res) = rx.recv().await {
-            let frame = frame_res.map_err(|_| "stream error")?;
-            append_bounded_frame(&mut out, frame, max_bytes)?;
-        }
-        Ok(out)
-    };
-    tokio::time::timeout_at(deadline, fut)
-        .await
-        .map_err(|_| "timeout")?
-}
-
-async fn read_bounded_incoming_form(
-    body: IncomingReqBody,
-    max_bytes: usize,
-    deadline: tokio::time::Instant,
-) -> Result<Vec<u8>, &'static str> {
-    match body {
-        IncomingReqBody::Buffered(b) => {
-            if b.len() > max_bytes {
-                Err("form body too large")
-            } else {
-                Ok(b.to_vec())
-            }
-        }
-        IncomingReqBody::Incoming(inc) => {
-            read_incoming_with_prefix(&[], inc, max_bytes, deadline).await
-        }
-        IncomingReqBody::PrefixedStream(boxed) => {
-            let (prefix, inc) = *boxed;
-            read_incoming_with_prefix(&prefix, inc, max_bytes, deadline).await
-        }
-        IncomingReqBody::Channel(rx) => {
-            read_channel_with_prefix(&[], rx, max_bytes, deadline).await
-        }
-        IncomingReqBody::PrefixedChannel(boxed) => {
-            let (prefix, rx) = *boxed;
-            read_channel_with_prefix(&prefix, rx, max_bytes, deadline).await
-        }
-    }
-}
-
-async fn read_limited_resp_body(
-    mut body: hyper::body::Incoming,
-    max_bytes: usize,
-) -> Result<Vec<u8>, &'static str> {
-    let mut out = Vec::new();
-    while let Some(frame_res) = body.frame().await {
-        let frame = frame_res.map_err(|_| "stream error")?;
-        if let Ok(data) = frame.into_data() {
-            if out.len().saturating_add(data.len()) > max_bytes {
-                return Err("response too large");
-            }
-            out.extend_from_slice(&data);
-        }
-    }
-    Ok(out)
-}
-
-async fn read_incoming_for_appsec(
-    body: IncomingReqBody,
-    effective_limit: usize,
-    max_body_bytes: usize,
-    deadline: tokio::time::Instant,
-    read_idle_timeout: Duration,
-) -> AppSecReadResult {
-    match body {
-        IncomingReqBody::Buffered(b) => {
-            if b.len() > max_body_bytes {
-                AppSecReadResult::ExceedsEndpointMax
-            } else if b.len() > effective_limit {
-                AppSecReadResult::ExceedsAppSecLimit {
-                    inspect_prefix: b.slice(..effective_limit),
-                    rest: IncomingReqBody::Buffered(b),
-                }
-            } else {
-                AppSecReadResult::Complete(b)
-            }
-        }
-        IncomingReqBody::Incoming(inc) => {
-            read_stream_for_appsec(
-                Vec::new(),
-                inc,
-                effective_limit,
-                max_body_bytes,
-                deadline,
-                read_idle_timeout,
-            )
-            .await
-        }
-        IncomingReqBody::PrefixedStream(boxed) => {
-            let (prefix, inc) = *boxed;
-            if prefix.len() > max_body_bytes {
-                return AppSecReadResult::ExceedsEndpointMax;
-            }
-            if prefix.len() > effective_limit {
-                let inspect_prefix = prefix.slice(..effective_limit);
-                return AppSecReadResult::ExceedsAppSecLimit {
-                    inspect_prefix,
-                    rest: IncomingReqBody::PrefixedStream(Box::new((prefix, inc))),
-                };
-            }
-            read_stream_for_appsec(
-                prefix.to_vec(),
-                inc,
-                effective_limit,
-                max_body_bytes,
-                deadline,
-                read_idle_timeout,
-            )
-            .await
-        }
-        IncomingReqBody::Channel(rx) => {
-            read_channel_for_appsec(
-                Vec::new(),
-                rx,
-                effective_limit,
-                max_body_bytes,
-                deadline,
-                read_idle_timeout,
-            )
-            .await
-        }
-        IncomingReqBody::PrefixedChannel(boxed) => {
-            let (prefix, rx) = *boxed;
-            if prefix.len() > max_body_bytes {
-                return AppSecReadResult::ExceedsEndpointMax;
-            }
-            if prefix.len() > effective_limit {
-                let inspect_prefix = prefix.slice(..effective_limit);
-                return AppSecReadResult::ExceedsAppSecLimit {
-                    inspect_prefix,
-                    rest: IncomingReqBody::PrefixedChannel(Box::new((prefix, rx))),
-                };
-            }
-            read_channel_for_appsec(
-                prefix.to_vec(),
-                rx,
-                effective_limit,
-                max_body_bytes,
-                deadline,
-                read_idle_timeout,
-            )
-            .await
-        }
-    }
-}
-
-#[inline]
-fn next_appsec_wait_deadline(
-    idle_deadline: &mut Option<tokio::time::Instant>,
-    now: tokio::time::Instant,
-    deadline: tokio::time::Instant,
-    read_idle_timeout: Duration,
-) -> tokio::time::Instant {
-    *idle_deadline.get_or_insert_with(|| {
-        if read_idle_timeout.is_zero() {
-            deadline
-        } else {
-            crate::proxy::l7::upstream::deadline_after(now, read_idle_timeout).min(deadline)
-        }
-    })
-}
-
-async fn read_stream_for_appsec(
-    mut out: Vec<u8>,
-    mut inc: hyper::body::Incoming,
-    effective_limit: usize,
-    max_body_bytes: usize,
-    deadline: tokio::time::Instant,
-    read_idle_timeout: Duration,
-) -> AppSecReadResult {
-    let mut idle_deadline: Option<tokio::time::Instant> = None;
-    loop {
-        let next_frame = {
-            let frame_fut = inc.frame();
-            tokio::pin!(frame_fut);
-            let immediate = std::future::poll_fn(|cx| match frame_fut.as_mut().poll(cx) {
-                std::task::Poll::Ready(v) => std::task::Poll::Ready(Some(v)),
-                std::task::Poll::Pending => std::task::Poll::Ready(None),
-            })
-            .await;
-            match immediate {
-                Some(v) => v,
-                None => {
-                    let now = tokio::time::Instant::now();
-                    if deadline <= now {
-                        return AppSecReadResult::Timeout;
-                    }
-                    let wait_until = next_appsec_wait_deadline(
-                        &mut idle_deadline,
-                        now,
-                        deadline,
-                        read_idle_timeout,
-                    );
-                    if wait_until <= now {
-                        return AppSecReadResult::Timeout;
-                    }
-                    match tokio::time::timeout_at(wait_until, frame_fut).await {
-                        Ok(v) => v,
-                        Err(_) => return AppSecReadResult::Timeout,
-                    }
-                }
-            }
-        };
-        let Some(frame_res) = next_frame else {
-            return AppSecReadResult::Complete(Bytes::from(out));
-        };
-        let frame = match frame_res {
-            Ok(f) => f,
-            Err(e) => {
-                if is_hyper_client_disconnect(&e) {
-                    return AppSecReadResult::ClientAborted;
-                }
-                return AppSecReadResult::ReadError("stream error");
-            }
-        };
-        if let Ok(data) = frame.into_data() {
-            if data.is_empty() {
-                let now = tokio::time::Instant::now();
-                let _ =
-                    next_appsec_wait_deadline(&mut idle_deadline, now, deadline, read_idle_timeout);
-                continue;
-            }
-            idle_deadline = None;
-            let next_len = out.len().saturating_add(data.len());
-            if next_len > max_body_bytes {
-                return AppSecReadResult::ExceedsEndpointMax;
-            }
-            out.extend_from_slice(&data);
-            if out.len() > effective_limit {
-                let full_prefix = Bytes::from(out);
-                let inspect_prefix = full_prefix.slice(..effective_limit);
-                return AppSecReadResult::ExceedsAppSecLimit {
-                    inspect_prefix,
-                    rest: IncomingReqBody::PrefixedStream(Box::new((full_prefix, inc))),
-                };
-            }
-        }
-    }
-}
-
-async fn read_channel_for_appsec(
-    mut out: Vec<u8>,
-    mut rx: tokio::sync::mpsc::Receiver<Result<hyper::body::Frame<Bytes>, String>>,
-    effective_limit: usize,
-    max_body_bytes: usize,
-    deadline: tokio::time::Instant,
-    read_idle_timeout: Duration,
-) -> AppSecReadResult {
-    let mut idle_deadline: Option<tokio::time::Instant> = None;
-    loop {
-        let next_frame = {
-            let recv_fut = rx.recv();
-            tokio::pin!(recv_fut);
-            let immediate = std::future::poll_fn(|cx| match recv_fut.as_mut().poll(cx) {
-                std::task::Poll::Ready(v) => std::task::Poll::Ready(Some(v)),
-                std::task::Poll::Pending => std::task::Poll::Ready(None),
-            })
-            .await;
-            match immediate {
-                Some(v) => v,
-                None => {
-                    let now = tokio::time::Instant::now();
-                    if deadline <= now {
-                        return AppSecReadResult::Timeout;
-                    }
-                    let wait_until = next_appsec_wait_deadline(
-                        &mut idle_deadline,
-                        now,
-                        deadline,
-                        read_idle_timeout,
-                    );
-                    if wait_until <= now {
-                        return AppSecReadResult::Timeout;
-                    }
-                    match tokio::time::timeout_at(wait_until, recv_fut).await {
-                        Ok(v) => v,
-                        Err(_) => return AppSecReadResult::Timeout,
-                    }
-                }
-            }
-        };
-        let Some(frame_res) = next_frame else {
-            return AppSecReadResult::Complete(Bytes::from(out));
-        };
-        let frame = match frame_res {
-            Ok(f) => f,
-            Err(msg) => return classify_channel_stream_error(&msg),
-        };
-        if let Ok(data) = frame.into_data() {
-            if data.is_empty() {
-                let now = tokio::time::Instant::now();
-                let _ =
-                    next_appsec_wait_deadline(&mut idle_deadline, now, deadline, read_idle_timeout);
-                continue;
-            }
-            idle_deadline = None;
-            let next_len = out.len().saturating_add(data.len());
-            if next_len > max_body_bytes {
-                return AppSecReadResult::ExceedsEndpointMax;
-            }
-            out.extend_from_slice(&data);
-            if out.len() > effective_limit {
-                let full_prefix = Bytes::from(out);
-                let inspect_prefix = full_prefix.slice(..effective_limit);
-                return AppSecReadResult::ExceedsAppSecLimit {
-                    inspect_prefix,
-                    rest: IncomingReqBody::PrefixedChannel(Box::new((full_prefix, rx))),
-                };
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -3764,5 +1994,60 @@ mod tests {
             CrowdSecOutcome::Block(resp) => assert_eq!(resp.status(), StatusCode::FORBIDDEN),
             CrowdSecOutcome::Allow(_) => panic!("expected 403 ban on malformed framing"),
         }
+    }
+
+    #[tokio::test]
+    async fn lapi_enforces_single_combined_http_timeout_across_headers_and_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Server waits 150ms before sending headers, then stalls body for 5s.
+        // With http_timeout = 350ms, combined header + body must abort in ~350ms (NOT 2x = 700ms).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n[")
+                    .await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        let cfg = CrowdSecConfig {
+            enabled: true,
+            crowdsec_mode: "live".to_string(),
+            crowdsec_lapi_scheme: "http".to_string(),
+            crowdsec_lapi_host: addr.to_string(),
+            crowdsec_lapi_key: "test-key".to_string(),
+            http_timeout_seconds: 1,
+            update_max_failure: 0, // fail-closed on timeout
+            ..Default::default()
+        };
+        let mut cs = CompiledCrowdSec::compile(&cfg)
+            .expect("compile")
+            .expect("enabled");
+        cs.http_timeout = Duration::from_millis(350);
+
+        let client = build_upstream_client(&ServerConfig::default());
+        let started = Instant::now();
+        let action = cs
+            .check_lapi(
+                "203.0.113.77".parse().unwrap(),
+                &client,
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            )
+            .await;
+        let elapsed = started.elapsed();
+        srv.abort();
+
+        assert_eq!(action, DecisionAction::Ban, "fail-closed on LAPI timeout");
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "headers + body must share single 350ms http_timeout budget (not 2x 700ms), elapsed={elapsed:?}"
+        );
     }
 }

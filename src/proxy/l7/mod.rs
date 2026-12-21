@@ -1,50 +1,62 @@
 pub mod aggregate;
 pub(crate) mod byte_range;
+mod cache_flow;
 pub mod client;
 pub(crate) mod fast_http1;
+pub(crate) mod fast_http2;
+mod mirror;
+mod ops;
+#[cfg(feature = "pangolin")]
+mod pangolin_chain;
 pub mod passthrough;
 pub mod static_files;
 pub(crate) mod upstream;
+mod ws;
+
+pub use self::cache_flow::is_response_cacheable;
+use self::cache_flow::*;
+use self::mirror::spawn_mirror_request;
+pub use self::ops::handle_admin_request;
+#[cfg(feature = "pangolin")]
+pub use self::ops::handle_traefik_api_request;
+#[cfg(feature = "pangolin")]
+use self::ops::ping_response;
+use self::ops::try_serve_operational;
+#[cfg(feature = "pangolin")]
+pub(crate) use self::pangolin_chain::detect_basic_content_type;
 
 use crate::cluster::ClusterHandle;
 use crate::config::compiled::{
     validate_request_path_with_options, validate_route_param, CompiledEndpoint, CompiledGateway,
-    CompiledMirror, HeaderFilter, HostOverride, PoolConfigFingerprint,
+    HeaderFilter, HostOverride, PoolConfigFingerprint,
 };
 use crate::config::{ConfigError, GatewayConfig, OutputEncoding};
-use crate::metrics::{escape_prom_label, Metrics};
+use crate::metrics::Metrics;
 use crate::middleware::auth::{AuthError, ClientCertIdentity};
-use crate::middleware::cache::{
-    CacheLookup, CachedResponse, CoalesceOutcome, CoalesceRole, InFlightLeader, ResponseCache,
-};
-use crate::middleware::compression::CompiledCompression;
+use crate::middleware::cache::{CacheLookup, InFlightLeader};
 use crate::middleware::health::{
     spawn_dns_discovery_task, spawn_health_check_task, BackgroundTaskGuard, HostInFlightGuard,
 };
 use crate::middleware::rate_limit::{EffectiveRateLimiter, IdentityBucketKey, RateLimitDecision};
 use crate::proxy::l7::aggregate::execute_aggregate;
-use crate::proxy::l7::client::{
-    is_forwarding_header, is_hop_by_hop_header, parse_connection_headers, UpstreamBody,
-    UpstreamClient,
-};
+use crate::proxy::l7::client::{ShardedUpstreamClient, UpstreamClient};
 use crate::proxy::l7::fast_http1::{
     FastHttp1Stream, FastPoolConfig, FastPoolHandle, ProxyBodyError,
 };
+use crate::proxy::l7::fast_http2::{FastHttp2Config, FastHttp2PoolHandle};
 use crate::proxy::l7::passthrough::{
     execute_passthrough, execute_passthrough_backend, is_h2_websocket_connect,
     is_websocket_upgrade, PassthroughBody, PassthroughReqBody, WsTunnelTracker, WsUpgradeMode,
 };
-use crate::proxy::l7::upstream::UpstreamHeaderCtx;
 use crate::router::{RouteMatch, Router};
 use bytes::Bytes;
 use http::header::{
-    HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, ACCESS_CONTROL_REQUEST_METHOD, AGE, ALLOW,
-    ALT_SVC, AUTHORIZATION, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE,
-    CONTENT_TYPE, ETAG, EXPECT, HOST, IF_RANGE, LAST_MODIFIED, LOCATION, ORIGIN, RANGE,
-    RETRY_AFTER, SET_COOKIE, VARY, WWW_AUTHENTICATE,
+    HeaderMap, HeaderName, HeaderValue, ACCESS_CONTROL_REQUEST_METHOD, ALLOW, ALT_SVC,
+    AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, EXPECT, HOST, IF_RANGE, LOCATION, ORIGIN, RANGE,
+    RETRY_AFTER, WWW_AUTHENTICATE,
 };
 use http::{Method, Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full};
+use http_body_util::Full;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::upgrade::OnUpgrade;
 use smallvec::SmallVec;
@@ -266,292 +278,6 @@ impl UpstreamCachePolicy {
     }
 }
 
-/// Quote-aware RFC 9111 `Cache-Control` directive iterator (yields `(name, optional_value)`
-/// without splitting commas inside quoted-strings like `no-cache="Set-Cookie, Authorization"`).
-/// Returns `false` if a quoted string is unterminated so callers fail closed.
-fn for_each_cache_control_directive<'a>(
-    s: &'a str,
-    mut f: impl FnMut(&'a str, Option<&'a str>),
-) -> bool {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b',') {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let start = i;
-        let mut eq_pos: Option<usize> = None;
-        let mut in_quotes = false;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'\\' if in_quotes => {
-                    if i + 1 >= bytes.len() {
-                        return false;
-                    }
-                    i += 2;
-                }
-                b'"' => {
-                    in_quotes = !in_quotes;
-                    i += 1;
-                }
-                b'=' if !in_quotes && eq_pos.is_none() => {
-                    eq_pos = Some(i);
-                    i += 1;
-                }
-                b',' if !in_quotes => break,
-                _ => i += 1,
-            }
-        }
-        if in_quotes {
-            return false;
-        }
-        let (name, val) = match eq_pos {
-            Some(eq) => {
-                let k = s[start..eq].trim();
-                let mut v = s[eq + 1..i].trim();
-                if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
-                    v = &v[1..v.len() - 1];
-                }
-                (k, Some(v))
-            }
-            None => (s[start..i].trim(), None),
-        };
-        if !name.is_empty() {
-            f(name, val);
-        }
-    }
-    true
-}
-
-/// Parse RFC 9111 §5.1 `Age` header value(s) in whole seconds, splitting proxy-folded commas and
-/// taking the conservative maximum. Returns `None` on malformed/non-UTF8 `Age` (fail closed).
-fn parse_age_header(headers: &HeaderMap) -> Option<u64> {
-    let mut max_age = 0u64;
-    for hv in headers.get_all(AGE) {
-        let s = hv.to_str().ok()?;
-        for part in s.split(',') {
-            let t = part.trim();
-            if t.is_empty() {
-                continue;
-            }
-            if !t.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            let secs = t.parse::<u64>().unwrap_or(u64::MAX);
-            max_age = max_age.max(secs);
-        }
-    }
-    Some(max_age)
-}
-
-/// Parse RFC 9111 §3 / §4.2 / §5.2.2 shared response cacheability, effective `s-maxage`/`max-age`
-/// freshness remaining (after subtracting incoming `Age`), revalidation requirements, and
-/// `Authorization` opt-in directives. Fails closed on malformed headers/quotes/negative max-age.
-pub(crate) fn parse_response_cache_control(headers: &HeaderMap) -> UpstreamCachePolicy {
-    // RFC 9111 §3.3: partial content (`Content-Range`) and `Set-Cookie` responses must not be
-    // stored in the full-representation response cache.
-    if headers.contains_key(SET_COOKIE) || headers.contains_key(CONTENT_RANGE) {
-        return UpstreamCachePolicy::uncacheable();
-    }
-    for val in headers.get_all(VARY) {
-        let Ok(s) = val.to_str() else {
-            return UpstreamCachePolicy::uncacheable();
-        };
-        if s.split(',').any(|t| t.trim() == "*") {
-            return UpstreamCachePolicy::uncacheable();
-        }
-    }
-
-    let Some(initial_age_secs) = parse_age_header(headers) else {
-        return UpstreamCachePolicy::uncacheable();
-    };
-
-    let mut s_maxage: Option<u64> = None;
-    let mut max_age: Option<u64> = None;
-    let mut has_public = false;
-    let mut has_must_revalidate = false;
-    let mut has_proxy_revalidate = false;
-    let mut forbidden = false;
-
-    for val in headers.get_all(CACHE_CONTROL) {
-        let Ok(s) = val.to_str() else {
-            return UpstreamCachePolicy::uncacheable();
-        };
-        let well_formed = for_each_cache_control_directive(s, |name, opt_val| {
-            if forbidden {
-                return;
-            }
-            if name.eq_ignore_ascii_case("no-store")
-                || name.eq_ignore_ascii_case("private")
-                || name.eq_ignore_ascii_case("no-cache")
-            {
-                forbidden = true;
-                return;
-            }
-            if name.eq_ignore_ascii_case("public") {
-                has_public = true;
-                return;
-            }
-            if name.eq_ignore_ascii_case("must-revalidate") {
-                has_must_revalidate = true;
-                return;
-            }
-            if name.eq_ignore_ascii_case("proxy-revalidate") {
-                has_proxy_revalidate = true;
-                return;
-            }
-            if name.eq_ignore_ascii_case("s-maxage") {
-                // Fail closed: missing, negative, or non-digit `s-maxage` is treated as 0 (expired).
-                let secs = opt_val
-                    .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
-                    .map_or(0, |v| v.parse::<u64>().unwrap_or(u64::MAX));
-                s_maxage = Some(s_maxage.map_or(secs, |prev| prev.min(secs)));
-                return;
-            }
-            if name.eq_ignore_ascii_case("max-age") {
-                // Fail closed: missing, negative (`max-age=-1`), or non-digit `max-age` is 0.
-                let secs = opt_val
-                    .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
-                    .map_or(0, |v| v.parse::<u64>().unwrap_or(u64::MAX));
-                max_age = Some(max_age.map_or(secs, |prev| prev.min(secs)));
-            }
-        });
-        if !well_formed || forbidden {
-            return UpstreamCachePolicy::uncacheable();
-        }
-    }
-
-    // RFC 9111 §5.2.2.10: `s-maxage` takes precedence over `max-age` for shared caches and
-    // incorporates the semantics of `proxy-revalidate`.
-    let effective_max_age = if let Some(secs) = s_maxage.or(max_age) {
-        let remaining = secs.saturating_sub(initial_age_secs);
-        if remaining == 0 {
-            return UpstreamCachePolicy::uncacheable();
-        }
-        Some(Duration::from_secs(remaining))
-    } else {
-        None
-    };
-
-    let must_revalidate = has_must_revalidate || has_proxy_revalidate || s_maxage.is_some();
-    // RFC 9111 §3.5: shared caching of `Authorization` requests is permitted only on explicit
-    // `public`, positive `s-maxage`, or `must-revalidate` paired with explicit origin freshness.
-    let allow_shared_with_auth =
-        has_public || s_maxage.is_some() || (has_must_revalidate && effective_max_age.is_some());
-
-    UpstreamCachePolicy {
-        cacheable: true,
-        max_age: effective_max_age,
-        initial_age_secs,
-        allow_shared_with_auth,
-        must_revalidate,
-    }
-}
-
-/// Returns `false` if response headers forbid shared caching:
-/// `Set-Cookie`, `Vary: *`, or `Cache-Control` `no-store`, `private`, `no-cache`,
-/// `max-age=0`, or `s-maxage=0` (RFC 9111 §4.1 & §5.2.2).
-pub fn is_response_cacheable(headers: &HeaderMap) -> bool {
-    parse_response_cache_control(headers).cacheable
-}
-
-/// Normalize HTTP method names per OpenTelemetry HTTP semantic conventions so attacker-supplied
-/// custom HTTP methods cannot cause unbounded span-name cardinality.
-#[inline]
-pub(crate) fn otel_normalized_method(method: &Method) -> &'static str {
-    match *method {
-        Method::GET => "GET",
-        Method::HEAD => "HEAD",
-        Method::POST => "POST",
-        Method::PUT => "PUT",
-        Method::DELETE => "DELETE",
-        Method::CONNECT => "CONNECT",
-        Method::OPTIONS => "OPTIONS",
-        Method::TRACE => "TRACE",
-        Method::PATCH => "PATCH",
-        _ => "_OTHER",
-    }
-}
-
-/// Returns `true` if `name` is excluded from cache keys (and therefore unsafe to `Vary` on).
-#[inline]
-fn is_excluded_from_cache_key(
-    name: &HeaderName,
-    req_id_header: &HeaderName,
-    is_json: bool,
-    conn_nominated: &[HeaderName],
-    remove_request_headers: &[HeaderName],
-) -> bool {
-    let lower = name.as_str();
-    name == req_id_header
-        || is_hop_by_hop_header(lower)
-        || is_forwarding_header(lower)
-        || (is_json && lower == "accept-encoding")
-        || conn_nominated.contains(name)
-        || (!remove_request_headers.is_empty() && remove_request_headers.contains(name))
-}
-
-/// Endpoint-aware RFC 9111 cache policy evaluation: rejects non-2xx or `206 Partial Content`
-/// statuses and responses carrying `Vary` header names (other than `Accept-Encoding`, which is
-/// handled by lazy variant memoization) that are not actually incorporated into `build_cache_key`
-/// for this endpoint.
-pub(crate) fn evaluate_response_cache_policy_for_endpoint(
-    status: StatusCode,
-    headers: &HeaderMap,
-    endpoint: &CompiledEndpoint,
-    req_id_header: &HeaderName,
-    req_headers: &HeaderMap,
-) -> UpstreamCachePolicy {
-    if !status.is_success() || status == StatusCode::PARTIAL_CONTENT {
-        return UpstreamCachePolicy::uncacheable();
-    }
-    let policy = parse_response_cache_control(headers);
-    if !policy.cacheable {
-        return UpstreamCachePolicy::uncacheable();
-    }
-    let mut conn_nominated: Option<SmallVec<[HeaderName; 4]>> = None;
-    let is_json = endpoint.output_encoding == OutputEncoding::Json;
-    for val in headers.get_all(VARY) {
-        let Ok(s) = val.to_str() else {
-            return UpstreamCachePolicy::uncacheable();
-        };
-        for token in s.split(',') {
-            let name = token.trim();
-            if name.is_empty() || name.eq_ignore_ascii_case("accept-encoding") {
-                continue;
-            }
-            let Ok(hn) = HeaderName::from_bytes(name.as_bytes()) else {
-                return UpstreamCachePolicy::uncacheable();
-            };
-            if hn == HOST && (endpoint.has_preserve_host || endpoint.cache_varies_by_host) {
-                continue;
-            }
-            // Only explicit AllowList headers are serialized into `build_cache_key`; `HeaderFilter::All`
-            // does not enumerate arbitrary request headers into the key, so fail closed on `Vary`.
-            if !matches!(endpoint.input_headers, HeaderFilter::AllowList { .. })
-                || !endpoint.input_headers.allows(&hn)
-            {
-                return UpstreamCachePolicy::uncacheable();
-            }
-            let nominated =
-                conn_nominated.get_or_insert_with(|| parse_connection_headers(req_headers));
-            if is_excluded_from_cache_key(
-                &hn,
-                req_id_header,
-                is_json,
-                nominated,
-                &endpoint.remove_request_headers,
-            ) {
-                return UpstreamCachePolicy::uncacheable();
-            }
-        }
-    }
-    policy
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct PoolBgTaskKey {
     pool_ptr: usize,
@@ -597,8 +323,9 @@ pub struct GatewayState {
     pub router: Router,
     pub client: UpstreamClient,
     pub h1_client: UpstreamClient,
-    pub h2_client: UpstreamClient,
+    pub h2_client: ShardedUpstreamClient,
     pub(crate) fast_pool: FastPoolHandle,
+    pub(crate) fast_http2_pool: FastHttp2PoolHandle,
     pub metrics: Arc<Metrics>,
     pub cluster: Option<Arc<ClusterHandle>>,
     mirror_semaphore: Arc<tokio::sync::Semaphore>,
@@ -774,33 +501,51 @@ impl GatewayState {
                 tcp_keepalive: compiled.server.upstream_tcp_keepalive,
             })
         };
+        let build_fast_http2_pool = || {
+            FastHttp2PoolHandle::new(FastHttp2Config {
+                max_idle_per_host: compiled.server.pool_max_idle_per_host,
+                connect_timeout: compiled
+                    .server
+                    .connect_timeout
+                    .unwrap_or(compiled.server.timeout),
+                idle_timeout: compiled.server.pool_idle_timeout,
+                tcp_nodelay: compiled.server.tcp_nodelay,
+                tcp_keepalive: compiled.server.upstream_tcp_keepalive,
+                http2_keep_alive_interval: compiled.server.upstream_http2_keep_alive_interval,
+                http2_keep_alive_timeout: compiled.server.upstream_http2_keep_alive_timeout,
+            })
+        };
         let pool_fingerprint = PoolConfigFingerprint::from_server(&compiled.server);
-        let (client, h1_client, h2_client, fast_pool, default_pools_reused) = match prev {
-            Some(p) if p.pool_fingerprint == pool_fingerprint => (
-                p.client.clone(),
-                p.h1_client.clone(),
-                p.h2_client.clone(),
-                p.fast_pool.clone(),
-                true,
-            ),
-            Some(_) => {
-                resets.push("upstream_connection_pools".to_string());
-                (
+        let (client, h1_client, h2_client, fast_pool, fast_http2_pool, default_pools_reused) =
+            match prev {
+                Some(p) if p.pool_fingerprint == pool_fingerprint => (
+                    p.client.clone(),
+                    p.h1_client.clone(),
+                    p.h2_client.clone(),
+                    p.fast_pool.clone(),
+                    p.fast_http2_pool.clone(),
+                    true,
+                ),
+                Some(_) => {
+                    resets.push("upstream_connection_pools".to_string());
+                    (
+                        client::build_upstream_client(&compiled.server),
+                        client::build_upstream_client_http1_only(&compiled.server),
+                        client::build_sharded_upstream_client_h2c(&compiled.server),
+                        build_fast_pool(),
+                        build_fast_http2_pool(),
+                        false,
+                    )
+                }
+                None => (
                     client::build_upstream_client(&compiled.server),
                     client::build_upstream_client_http1_only(&compiled.server),
-                    client::build_upstream_client_h2c(&compiled.server),
+                    client::build_sharded_upstream_client_h2c(&compiled.server),
                     build_fast_pool(),
+                    build_fast_http2_pool(),
                     false,
-                )
-            }
-            None => (
-                client::build_upstream_client(&compiled.server),
-                client::build_upstream_client_http1_only(&compiled.server),
-                client::build_upstream_client_h2c(&compiled.server),
-                build_fast_pool(),
-                false,
-            ),
-        };
+                ),
+            };
 
         if prev.is_some() {
             let active_endpoints: std::collections::HashSet<String> = compiled
@@ -900,15 +645,11 @@ impl GatewayState {
                             ));
                         }
                         if let Some(hc) = &pool.health_check {
-                            let probe_client = backend
-                                .client
-                                .as_deref()
-                                .unwrap_or(if backend.http2_only {
-                                    &h2_client
-                                } else {
-                                    &client
-                                })
-                                .clone();
+                            let probe_client = match &backend.client {
+                                Some(c) => c.first().clone(),
+                                None if backend.http2_only => h2_client.first().clone(),
+                                None => client.clone(),
+                            };
                             pool_guard.push(spawn_health_check_task(
                                 Arc::clone(pool),
                                 hc.clone(),
@@ -931,6 +672,7 @@ impl GatewayState {
             h1_client,
             h2_client,
             fast_pool,
+            fast_http2_pool,
             metrics,
             cluster,
             mirror_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_MIRROR_REQUESTS)),
@@ -986,7 +728,7 @@ impl GatewayState {
         // Drop the temporary radix-tree router built inside `build_state` first so each
         // `Arc<CompiledEndpoint>` has strong_count == 1 and `attach_pangolin_extras` mutates in-place.
         state.router = Router::build_traefik(Vec::new());
-        state.config.attach_pangolin_extras(pangolin_extras);
+        state.config.attach_pangolin_extras(pangolin_extras)?;
         let mut traefik_routes = Vec::with_capacity(route_specs.len());
         for ((name, rule, priority, proto), ep) in
             route_specs.into_iter().zip(state.config.endpoints.iter())
@@ -1071,7 +813,7 @@ impl Drop for InFlightGuard<'_> {
 struct RequestFinishGuard<'a> {
     state: &'a GatewayState,
     start: Option<Instant>,
-    endpoint: Option<Arc<CompiledEndpoint>>,
+    endpoint: Option<&'a CompiledEndpoint>,
     peer_addr: SocketAddr,
     client_ip: IpAddr,
     is_tls: bool,
@@ -1106,7 +848,7 @@ impl<'a> RequestFinishGuard<'a> {
     }
 
     #[inline]
-    fn abort_endpoint_slot(&mut self) -> Option<&mut Option<Arc<CompiledEndpoint>>> {
+    fn abort_endpoint_slot(&mut self) -> Option<&mut Option<&'a CompiledEndpoint>> {
         self.start.is_some().then_some(&mut self.endpoint)
     }
 
@@ -1180,7 +922,7 @@ fn drop_finish_aborted(g: &RequestFinishGuard<'_>) {
         499,
         empty,
         g.start,
-        g.endpoint.as_deref(),
+        g.endpoint,
         g.peer_addr,
         g.client_ip,
         g.is_tls,
@@ -1246,487 +988,6 @@ pub(crate) fn retry_delay_within_deadline(
             Some(delay)
         }
     }
-}
-
-#[inline]
-fn json_or_head_response(status: StatusCode, body: Vec<u8>, is_head: bool) -> Response<ProxyBody> {
-    if is_head {
-        let len = body.len();
-        Response::builder()
-            .status(status)
-            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
-            .header(CONTENT_LENGTH, HeaderValue::from(len))
-            .body(full_body(Bytes::new()))
-            .unwrap()
-    } else {
-        json_response(status, Bytes::from(body))
-    }
-}
-
-#[inline]
-fn try_serve_operational(
-    state: &GatewayState,
-    method: &Method,
-    path: &str,
-) -> Option<Response<ProxyBody>> {
-    let is_head = *method == Method::HEAD;
-    if *method != Method::GET && !is_head {
-        return None;
-    }
-    if state.config.server.health_enabled && path == "/__health" {
-        let payload = serde_json::json!({
-            "status": "ok",
-            "gateway": state.config.name,
-            "uptime_seconds": state.metrics.uptime_secs(),
-            "in_flight": state.metrics.in_flight_count(),
-        });
-        let body = serde_json::to_vec(&payload).unwrap_or_else(|_| br#"{"status":"ok"}"#.to_vec());
-        return Some(json_or_head_response(StatusCode::OK, body, is_head));
-    }
-    if state.config.server.health_enabled && path == "/__ready" {
-        if state.metrics.is_draining() {
-            let payload = serde_json::json!({
-                "status": "draining",
-                "gateway": state.config.name,
-                "in_flight": state.metrics.in_flight_count(),
-            });
-            let body = serde_json::to_vec(&payload)
-                .unwrap_or_else(|_| br#"{"status":"draining"}"#.to_vec());
-            return Some(json_or_head_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                body,
-                is_head,
-            ));
-        }
-        if !state.metrics.is_ready() {
-            let payload = serde_json::json!({
-                "status": "not_ready",
-                "reason": "initializing",
-                "gateway": state.config.name,
-            });
-            let body = serde_json::to_vec(&payload)
-                .unwrap_or_else(|_| br#"{"status":"not_ready"}"#.to_vec());
-            return Some(json_or_head_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                body,
-                is_head,
-            ));
-        }
-        let missing_discovery = state.config.all_endpoints().any(|ep| {
-            ep.backends.iter().any(|b| {
-                b.discovery.is_some()
-                    && b.health_pool
-                        .as_ref()
-                        .is_some_and(|pool| pool.hosts.load().is_empty())
-            })
-        });
-        if missing_discovery {
-            let payload = serde_json::json!({
-                "status": "not_ready",
-                "reason": "no discovered upstream hosts",
-                "gateway": state.config.name,
-            });
-            let body = serde_json::to_vec(&payload)
-                .unwrap_or_else(|_| br#"{"status":"not_ready"}"#.to_vec());
-            return Some(json_or_head_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                body,
-                is_head,
-            ));
-        }
-        let payload = serde_json::json!({
-            "status": "ready",
-            "gateway": state.config.name,
-            "uptime_seconds": state.metrics.uptime_secs(),
-            "in_flight": state.metrics.in_flight_count(),
-        });
-        let body =
-            serde_json::to_vec(&payload).unwrap_or_else(|_| br#"{"status":"ready"}"#.to_vec());
-        return Some(json_or_head_response(StatusCode::OK, body, is_head));
-    }
-    if !is_head && state.config.server.metrics_enabled && path == "/__metrics" {
-        return Some(render_prometheus_response(state));
-    }
-    None
-}
-
-fn render_prometheus_response(state: &GatewayState) -> Response<ProxyBody> {
-    let mut text = state.metrics.render_prometheus();
-    #[cfg(feature = "pangolin")]
-    let acme_certs = state
-        .acme_manager
-        .as_ref()
-        .map(|mgr| mgr.active_certs_metadata());
-    append_operational_metrics(
-        state,
-        &mut text,
-        #[cfg(feature = "pangolin")]
-        acme_certs.as_deref(),
-    );
-    if state.cluster.is_some() {
-        state.metrics.append_cluster_prometheus(&mut text);
-    }
-    #[cfg(feature = "pangolin")]
-    if state.metrics.has_traefik_metrics() {
-        state
-            .metrics
-            .append_traefik_prometheus(&mut text, acme_certs.as_deref().unwrap_or(&[]));
-    }
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(
-            CONTENT_TYPE,
-            HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
-        )
-        .body(full_body(Bytes::from(text)))
-        .unwrap()
-}
-
-/// Traefik-compatible `/ping` response: `200 OK` ("OK") normally, `503 Service Unavailable`
-/// while draining for graceful shutdown.
-fn ping_response(state: &GatewayState, is_head: bool) -> Response<ProxyBody> {
-    let (status, text): (StatusCode, &'static [u8]) = if state.metrics.is_draining() {
-        (StatusCode::SERVICE_UNAVAILABLE, b"Service Unavailable")
-    } else {
-        (StatusCode::OK, b"OK")
-    };
-    let len = text.len();
-    let body = if is_head {
-        Bytes::new()
-    } else {
-        Bytes::from_static(text)
-    };
-    let mut builder = Response::builder().status(status).header(
-        CONTENT_TYPE,
-        HeaderValue::from_static("text/plain; charset=utf-8"),
-    );
-    if is_head {
-        builder = builder.header(CONTENT_LENGTH, HeaderValue::from(len));
-    }
-    builder.body(full_body(body)).unwrap()
-}
-
-fn try_serve_ping(
-    state: &GatewayState,
-    method: &Method,
-    path: &str,
-) -> Option<Response<ProxyBody>> {
-    if path != "/ping" {
-        return None;
-    }
-    if *method == Method::GET || *method == Method::HEAD {
-        return Some(ping_response(state, *method == Method::HEAD));
-    }
-    Some(
-        Response::builder()
-            .status(StatusCode::METHOD_NOT_ALLOWED)
-            .header(http::header::ALLOW, HeaderValue::from_static("GET, HEAD"))
-            .header(
-                CONTENT_TYPE,
-                HeaderValue::from_static("text/plain; charset=utf-8"),
-            )
-            .body(full_body(Bytes::from_static(b"Method Not Allowed")))
-            .unwrap(),
-    )
-}
-
-fn append_operational_metrics(
-    state: &GatewayState,
-    out: &mut String,
-    #[cfg(feature = "pangolin")] acme_certs: Option<&[(String, Vec<String>, u64)]>,
-) {
-    out.push_str(
-        "# HELP axle_max_connections Configured maximum concurrent client TCP connections.\n",
-    );
-    out.push_str("# TYPE axle_max_connections gauge\n");
-    let _ = writeln!(
-        out,
-        "axle_max_connections {}",
-        state.config.server.max_connections
-    );
-
-    let mut host_header_written = false;
-    let mut cb_lines = Vec::new();
-    let mut cache_bytes_lines = Vec::new();
-    let mut cache_entries_lines = Vec::new();
-
-    for ep in state.config.all_endpoints() {
-        let ep_label = escape_prom_label(&ep.metrics_key);
-
-        if let Some(cache) = &ep.cache {
-            cache_bytes_lines.push((ep_label.clone(), cache.current_bytes()));
-            cache_entries_lines.push((ep_label.clone(), cache.len()));
-        }
-
-        let indexed_backends = ep
-            .backends
-            .iter()
-            .enumerate()
-            .map(|(i, b)| (crate::metrics::BackendSlot::Primary(i).prom_label(), b))
-            .chain(
-                ep.fallback_backends
-                    .iter()
-                    .enumerate()
-                    .map(|(i, b)| (crate::metrics::BackendSlot::Fallback(i).prom_label(), b)),
-            )
-            .chain(ep.mirror.as_ref().map(|m| {
-                (
-                    crate::metrics::BackendSlot::Mirror.prom_label(),
-                    m.backend.as_ref(),
-                )
-            }))
-            .chain(ep.extra_mirrors.iter().enumerate().map(|(i, m)| {
-                (
-                    crate::metrics::BackendSlot::ExtraMirror(i).prom_label(),
-                    m.backend.as_ref(),
-                )
-            }));
-
-        for (b_label, backend) in indexed_backends {
-            if let Some(pool) = &backend.health_pool {
-                let snap = pool.metrics_snapshot();
-                if !snap.is_empty() {
-                    if !host_header_written {
-                        out.push_str("# HELP axle_backend_host_healthy Whether a backend upstream host is currently healthy and not ejected (1=healthy, 0=unhealthy/ejected).\n");
-                        out.push_str("# TYPE axle_backend_host_healthy gauge\n");
-                        host_header_written = true;
-                    }
-                    for (host, healthy) in snap {
-                        let redacted_host = crate::config::redact_url_userinfo(&host);
-                        let h_label = escape_prom_label(&redacted_host);
-                        let val = if healthy { 1 } else { 0 };
-                        let _ = writeln!(
-                            out,
-                            "axle_backend_host_healthy{{endpoint=\"{ep_label}\",backend=\"{b_label}\",host=\"{h_label}\"}} {val}"
-                        );
-                    }
-                }
-            }
-            if let Some(cb) = &backend.circuit_breaker {
-                cb_lines.push((ep_label.clone(), b_label, cb.state_code()));
-            }
-        }
-    }
-
-    if !cb_lines.is_empty() {
-        out.push_str("# HELP axle_circuit_breaker_state Current backend circuit breaker state (0=closed, 1=open, 2=half_open).\n");
-        out.push_str("# TYPE axle_circuit_breaker_state gauge\n");
-        for (ep_label, b_label, code) in cb_lines {
-            let _ = writeln!(
-                out,
-                "axle_circuit_breaker_state{{endpoint=\"{ep_label}\",backend=\"{b_label}\"}} {code}"
-            );
-        }
-    }
-
-    if !cache_bytes_lines.is_empty() {
-        out.push_str(
-            "# HELP axle_cache_bytes Current in-memory response cache bytes per endpoint.\n",
-        );
-        out.push_str("# TYPE axle_cache_bytes gauge\n");
-        for (ep_label, bytes) in cache_bytes_lines {
-            let _ = writeln!(out, "axle_cache_bytes{{endpoint=\"{ep_label}\"}} {bytes}");
-        }
-    }
-
-    if !cache_entries_lines.is_empty() {
-        out.push_str("# HELP axle_cache_entries Current in-memory response cache entry count per endpoint.\n");
-        out.push_str("# TYPE axle_cache_entries gauge\n");
-        for (ep_label, count) in cache_entries_lines {
-            let _ = writeln!(out, "axle_cache_entries{{endpoint=\"{ep_label}\"}} {count}");
-        }
-    }
-
-    out.push_str(
-        "# HELP axle_cache_total_bytes Current gateway-wide in-memory response cache bytes.\n",
-    );
-    out.push_str("# TYPE axle_cache_total_bytes gauge\n");
-    let _ = writeln!(
-        out,
-        "axle_cache_total_bytes {}",
-        state.config.global_cache_budget.current_bytes()
-    );
-
-    out.push_str(
-        "# HELP axle_cache_total_max_bytes Configured gateway-wide response cache byte budget.\n",
-    );
-    out.push_str("# TYPE axle_cache_total_max_bytes gauge\n");
-    let _ = writeln!(
-        out,
-        "axle_cache_total_max_bytes {}",
-        state.config.global_cache_budget.max_bytes()
-    );
-
-    #[cfg(feature = "pangolin")]
-    if let Some(mgr) = &state.acme_manager {
-        let (ok, err) = mgr.order_stats();
-        let certs = acme_certs.unwrap_or(&[]);
-        out.push_str("# HELP axle_acme_orders_total ACME certificate order outcomes.\n");
-        out.push_str("# TYPE axle_acme_orders_total counter\n");
-        let _ = writeln!(out, "axle_acme_orders_total{{result=\"ok\"}} {ok}");
-        let _ = writeln!(out, "axle_acme_orders_total{{result=\"error\"}} {err}");
-        out.push_str(
-            "# HELP axle_acme_certs_loaded Number of currently active non-expired TLS certificates.\n",
-        );
-        out.push_str("# TYPE axle_acme_certs_loaded gauge\n");
-        let _ = writeln!(out, "axle_acme_certs_loaded {}", certs.len());
-        if !certs.is_empty() {
-            let now_secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            let min_ttl = certs
-                .iter()
-                .map(|(_, _, not_after)| not_after.saturating_sub(now_secs))
-                .min()
-                .unwrap_or(0);
-            out.push_str("# HELP axle_acme_cert_expiry_min_seconds Minimum remaining TTL in seconds across active loaded TLS certificates.\n");
-            out.push_str("# TYPE axle_acme_cert_expiry_min_seconds gauge\n");
-            let _ = writeln!(out, "axle_acme_cert_expiry_min_seconds {min_ttl}");
-        }
-    }
-}
-
-/// Request handler for the dedicated admin listener (`server.admin_listen`).
-/// Serves built-in operational endpoints (`/__health`, `/__ready`, `/__metrics`, `/ping`),
-/// plus optional Pangolin Traefik v3 REST API (`/api/*`) and `/metrics` alias when enabled.
-pub async fn handle_admin_request(
-    state: &GatewayState,
-    req: Request<Incoming>,
-) -> Result<Response<ProxyBody>, std::convert::Infallible> {
-    let path = req.uri().path();
-    if let Some(resp) = try_serve_operational(state, req.method(), path) {
-        return Ok(resp);
-    }
-    if let Some(resp) = try_serve_ping(state, req.method(), path) {
-        return Ok(resp);
-    }
-    #[cfg(feature = "pangolin")]
-    {
-        if state.metrics.has_traefik_metrics() && *req.method() == Method::GET && path == "/metrics"
-        {
-            return Ok(render_prometheus_response(state));
-        }
-        if state.traefik_api_enabled && (path == "/api" || path.starts_with("/api/")) {
-            return Ok(crate::pangolin::traefik_api::handle_traefik_api(
-                state,
-                req.method(),
-                req.uri(),
-            ));
-        }
-    }
-    Ok(json_response(
-        StatusCode::NOT_FOUND,
-        Bytes::from_static(br#"{"error":"not found"}"#),
-    ))
-}
-
-/// Request handler for the dedicated Traefik v3 read-only API listener (`--traefik-api-listen`).
-/// Serves `/ping`, `/api/*`, and (when `--traefik-metrics` is enabled) `/metrics` and `/__metrics`.
-#[cfg(feature = "pangolin")]
-pub async fn handle_traefik_api_request(
-    state: &GatewayState,
-    req: Request<Incoming>,
-) -> Result<Response<ProxyBody>, std::convert::Infallible> {
-    let path = req.uri().path();
-    if let Some(resp) = try_serve_ping(state, req.method(), path) {
-        return Ok(resp);
-    }
-    if state.metrics.has_traefik_metrics()
-        && *req.method() == Method::GET
-        && (path == "/metrics" || path == "/__metrics")
-    {
-        return Ok(render_prometheus_response(state));
-    }
-    if path == "/api" || path.starts_with("/api/") {
-        return Ok(crate::pangolin::traefik_api::handle_traefik_api(
-            state,
-            req.method(),
-            req.uri(),
-        ));
-    }
-    Ok(json_response(
-        StatusCode::NOT_FOUND,
-        Bytes::from_static(br#"{"error":"not found"}"#),
-    ))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn handle_request(
-    state: &GatewayState,
-    req: Request<Incoming>,
-    peer_addr: SocketAddr,
-    peer_ip_header: &HeaderValue,
-    is_tls: bool,
-    client_cert: Option<&ClientCertIdentity>,
-    serve_ops: bool,
-) -> Result<Response<ProxyBody>, std::convert::Infallible> {
-    handle_request_with_proxy_trust(
-        state,
-        req,
-        peer_addr,
-        peer_ip_header,
-        is_tls,
-        client_cert,
-        serve_ops,
-        true,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn handle_request_with_proxy_trust(
-    state: &GatewayState,
-    req: Request<Incoming>,
-    peer_addr: SocketAddr,
-    peer_ip_header: &HeaderValue,
-    is_tls: bool,
-    client_cert: Option<&ClientCertIdentity>,
-    serve_ops: bool,
-    allow_l7_proxy_trust: bool,
-) -> Result<Response<ProxyBody>, std::convert::Infallible> {
-    handle_request_with_conn_ctx(
-        state,
-        req,
-        peer_addr,
-        peer_ip_header,
-        is_tls,
-        client_cert,
-        serve_ops,
-        allow_l7_proxy_trust,
-        None,
-        true,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn handle_request_with_conn_ctx(
-    state: &GatewayState,
-    req: Request<Incoming>,
-    peer_addr: SocketAddr,
-    peer_ip_header: &HeaderValue,
-    is_tls: bool,
-    client_cert: Option<&ClientCertIdentity>,
-    serve_ops: bool,
-    allow_l7_proxy_trust: bool,
-    ws_tracker: Option<&WsTunnelTracker>,
-    check_ws_upgrade: bool,
-) -> Result<Response<ProxyBody>, std::convert::Infallible> {
-    handle_request_with_conn_ctx_and_policy(
-        state,
-        req,
-        peer_addr,
-        peer_ip_header,
-        is_tls,
-        state.config.listener_mtls_policy_hash,
-        client_cert,
-        serve_ops,
-        allow_l7_proxy_trust,
-        ws_tracker,
-        check_ws_upgrade,
-    )
-    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2182,13 +1443,11 @@ async fn handle_request_parts(
     if let Some(hr) = https_redirect {
         // Apply global pre-auth rate limit to HTTP->HTTPS redirects to prevent unthrottled floods
         if let Some(rl) = &state.config.global_rate_limit {
-            if !rl.local().is_post_auth() {
-                if let Some(resp) =
-                    enforce_pre_auth_rate_limit(rl, client_ip, &parts.headers, &state.metrics, None)
-                        .await
-                {
-                    return Ok(finish_guard.finish_early(resp, None));
-                }
+            if let Some(resp) =
+                enforce_pre_auth_rate_limit(rl, client_ip, &parts.headers, &state.metrics, None)
+                    .await
+            {
+                return Ok(finish_guard.finish_early(resp, None));
             }
         }
 
@@ -2560,11 +1819,7 @@ async fn handle_request_parts(
         cors.apply_headers(&parts.headers, resp.headers_mut(), false);
     }
 
-    finish_guard.finish(
-        resp.status().as_u16(),
-        resp.headers(),
-        matched_ep.as_deref(),
-    );
+    finish_guard.finish(resp.status().as_u16(), resp.headers(), matched_ep);
     Ok(resp)
 }
 
@@ -2697,43 +1952,9 @@ fn finish_request(
     let _ = (resp_headers, peer_addr, is_tls);
 }
 
-/// Stack-allocated fixed buffer implementing `fmt::Write` to avoid heap `String` formatting.
-struct StackBuf<const N: usize> {
-    buf: [u8; N],
-    len: usize,
-}
-
-impl<const N: usize> StackBuf<N> {
-    #[inline]
-    fn new() -> Self {
-        Self {
-            buf: [0u8; N],
-            len: 0,
-        }
-    }
-
-    #[inline]
-    fn as_bytes(&self) -> &[u8] {
-        &self.buf[..self.len]
-    }
-}
-
-impl<const N: usize> std::fmt::Write for StackBuf<N> {
-    #[inline]
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        let bytes = s.as_bytes();
-        if self.len + bytes.len() > N {
-            return Err(std::fmt::Error);
-        }
-        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
-        self.len += bytes.len();
-        Ok(())
-    }
-}
-
 #[inline]
 pub fn ip_to_header_value(ip: IpAddr) -> HeaderValue {
-    let mut buf = StackBuf::<48>::new();
+    let mut buf = crate::util::StackBuf::<48>::new();
     let _ = write!(&mut buf, "{ip}");
     HeaderValue::from_bytes(buf.as_bytes()).unwrap()
 }
@@ -2800,7 +2021,7 @@ fn build_forwarding_headers(
             (None, _) => Some(peer_ip_header.clone()),
             (Some(only), None) => match only.to_str().ok().map(str::trim) {
                 Some(existing) if !existing.is_empty() => {
-                    let mut stack = StackBuf::<256>::new();
+                    let mut stack = crate::util::StackBuf::<256>::new();
                     if write!(&mut stack, "{existing}, {peer_ip}").is_ok() {
                         HeaderValue::from_bytes(stack.as_bytes()).ok()
                     } else {
@@ -2893,94 +2114,18 @@ fn build_forwarding_headers(
     hdrs
 }
 
-/// Build a deterministic cache key including method, path, filtered query, and allowlisted
-/// forwarded request headers (always excluding `request_id_header`).
-#[allow(clippy::too_many_arguments)]
-fn build_cache_key(
-    endpoint: &CompiledEndpoint,
-    effective_method: &Method,
-    parts: &http::request::Parts,
-    req_headers: &HeaderMap,
-    filtered_query: Option<&str>,
-    req_id_header: &HeaderName,
-    is_trusted_proxy: bool,
-    is_tls: bool,
-) -> String {
-    let path = parts.uri.path();
-    let mut key = String::with_capacity(path.len() + 64);
-    key.push_str(effective_method.as_str());
-    key.push(':');
-    key.push_str(path);
-    if let Some(q) = filtered_query {
-        key.push('?');
-        key.push_str(q);
-    }
-    if endpoint.listener_protocol.is_none() {
-        key.push_str("\nproto:");
-        key.push_str(resolve_effective_scheme(parts, is_tls, is_trusted_proxy));
-    }
-
-    if let HeaderFilter::AllowList { sorted, .. } = &endpoint.input_headers {
-        let conn_nominated = parse_connection_headers(req_headers);
-        let is_json = endpoint.output_encoding == OutputEncoding::Json;
-        for name in sorted {
-            if is_excluded_from_cache_key(
-                name,
-                req_id_header,
-                is_json,
-                &conn_nominated,
-                &endpoint.remove_request_headers,
-            ) {
-                continue;
-            }
-            let lower = name.as_str();
-            for val in req_headers.get_all(name) {
-                key.push('\n');
-                key.push_str(lower);
-                key.push(':');
-                key.push_str(&String::from_utf8_lossy(val.as_bytes()));
-            }
-        }
-    }
-
-    if endpoint.has_preserve_host {
-        if let Some(hv) = parts.headers.get(HOST) {
-            key.push_str("\nhost:");
-            for ch in String::from_utf8_lossy(hv.as_bytes()).chars() {
-                key.push(ch.to_ascii_lowercase());
-            }
-        } else if let Some(auth) = parts.uri.authority() {
-            key.push_str("\nhost:");
-            for ch in auth.as_str().chars() {
-                key.push(ch.to_ascii_lowercase());
-            }
-        }
-    } else if endpoint.cache_varies_by_host {
-        if let Some(raw_host) = extract_request_host(parts) {
-            let appended = crate::router::with_normalized_host(raw_host, |norm| {
-                key.push_str("\nhost:");
-                key.push_str(norm);
-                Some(())
-            });
-            if appended.is_none() {
-                key.push_str("\nhost:");
-                for ch in raw_host.chars() {
-                    key.push(ch.to_ascii_lowercase());
-                }
-            }
-        }
-    }
-
-    if is_trusted_proxy {
-        if let Some(xfh) = extract_trusted_xf_host(&parts.headers) {
-            key.push_str("\nxfh:");
-            for ch in xfh.chars() {
-                key.push(ch.to_ascii_lowercase());
-            }
-        }
-    }
-
-    key
+#[inline]
+fn ensure_endpoint_deadline(
+    slot: &mut Option<tokio::time::Instant>,
+    req_start: Option<Instant>,
+    timeout: Duration,
+) -> tokio::time::Instant {
+    *slot.get_or_insert_with(|| {
+        let base = req_start
+            .map(tokio::time::Instant::from_std)
+            .unwrap_or_else(tokio::time::Instant::now);
+        upstream::deadline_after(base, timeout)
+    })
 }
 
 /// Enforce a pre-auth rate limiter (`global`, `ip`, `header`) keeping cluster `Exact` Redis I/O
@@ -2991,17 +2136,15 @@ async fn enforce_pre_auth_rate_limit(
     client_ip: IpAddr,
     headers: &HeaderMap,
     metrics: &Metrics,
-    deadline_slot: Option<(&mut Option<tokio::time::Instant>, Duration)>,
+    deadline_slot: Option<(&mut Option<tokio::time::Instant>, Option<Instant>, Duration)>,
 ) -> Option<Response<ProxyBody>> {
     let decision = match rl {
         EffectiveRateLimiter::Local(l) => l.check_pre_auth(client_ip, headers),
         EffectiveRateLimiter::Cluster(c) => match c.try_check_pre_auth_sync(client_ip, headers) {
             Some(d) => d,
             None => {
-                if let Some((slot, timeout)) = deadline_slot {
-                    slot.get_or_insert_with(|| {
-                        upstream::deadline_after(tokio::time::Instant::now(), timeout)
-                    });
+                if let Some((slot, req_start, timeout)) = deadline_slot {
+                    ensure_endpoint_deadline(slot, req_start, timeout);
                 }
                 Box::pin(c.check_exact_pre_auth(client_ip, headers)).await
             }
@@ -3033,119 +2176,6 @@ fn auth_error_response(metrics: &Metrics, err: AuthError) -> Response<ProxyBody>
         AuthError::ServiceUnavailable(reason) => {
             error_json(StatusCode::SERVICE_UNAVAILABLE, reason)
         }
-    }
-}
-
-enum CachePayload<'a> {
-    Owned(HeaderMap, Bytes),
-    Borrowed(&'a HeaderMap, &'a Bytes),
-}
-
-impl CachePayload<'_> {
-    #[inline]
-    fn headers(&self) -> &HeaderMap {
-        match self {
-            Self::Owned(h, _) => h,
-            Self::Borrowed(h, _) => h,
-        }
-    }
-
-    #[inline]
-    fn into_owned(self) -> (HeaderMap, Bytes) {
-        match self {
-            Self::Owned(h, b) => (h, b),
-            Self::Borrowed(h, b) => (h.clone(), b.clone()),
-        }
-    }
-}
-
-/// Insert a cacheable buffered response into L1 (and L2 cluster cache when enabled), honoring
-/// RFC 9111 `s-maxage`/`max-age` TTL clamping, incoming `Age`, and RFC 9111 §3.5 `Authorization`
-/// restrictions. Defers cloning borrowed payloads until all cacheability checks pass.
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn try_store_cache_entry(
-    endpoint: &CompiledEndpoint,
-    cache: &ResponseCache,
-    key: String,
-    status: StatusCode,
-    payload: CachePayload<'_>,
-    upstream_policy: UpstreamCachePolicy,
-    req_id_header: &HeaderName,
-    req_headers: &HeaderMap,
-    req_has_authorization: bool,
-) -> Option<Arc<CachedResponse>> {
-    if !status.is_success() || status == StatusCode::PARTIAL_CONTENT || !upstream_policy.cacheable {
-        return None;
-    }
-    let final_headers = payload.headers();
-    let final_policy = evaluate_response_cache_policy_for_endpoint(
-        status,
-        final_headers,
-        endpoint,
-        req_id_header,
-        req_headers,
-    );
-    let effective = upstream_policy
-        .combine_with_final_headers(final_policy, final_headers.contains_key(CACHE_CONTROL));
-    if !effective.cacheable {
-        return None;
-    }
-    // RFC 9111 §3.5: shared caches MUST NOT store responses to requests carrying `Authorization`
-    // unless the response explicitly opts in via `public`, `s-maxage`, or `must-revalidate` with
-    // explicit freshness.
-    if req_has_authorization && !effective.allow_shared_with_auth {
-        return None;
-    }
-    let fresh_for = effective
-        .max_age
-        .map_or_else(|| cache.ttl(), |m| cache.ttl().min(m));
-    if fresh_for.is_zero() {
-        return None;
-    }
-    let stale_for = if effective.must_revalidate {
-        Duration::ZERO
-    } else {
-        cache.stale_while_revalidate()
-    };
-    let (headers, body) = payload.into_owned();
-    if let Some(cluster_cache) = &endpoint.cluster_cache {
-        let entry = cache.insert_with_metadata(
-            key.clone(),
-            status,
-            headers,
-            body,
-            fresh_for,
-            stale_for,
-            effective.initial_age_secs,
-            effective.allow_shared_with_auth,
-            effective.must_revalidate,
-        );
-        if let Some(e) = &entry {
-            cluster_cache.put_detached(&key, e);
-        }
-        entry
-    } else {
-        cache.insert_with_metadata(
-            key,
-            status,
-            headers,
-            body,
-            fresh_for,
-            stale_for,
-            effective.initial_age_secs,
-            effective.allow_shared_with_auth,
-            effective.must_revalidate,
-        )
-    }
-}
-
-#[inline]
-fn complete_coalesce_leader(leader: InFlightLeader, stored_entry: Option<Arc<CachedResponse>>) {
-    if let Some(entry) = stored_entry {
-        leader.complete_cached(entry);
-    } else {
-        leader.complete_uncacheable();
     }
 }
 
@@ -3337,8 +2367,8 @@ async fn dispatch_request<'a>(
     req_id_header: &HeaderName,
     request_id_val: &HeaderValue,
     req_start: Option<Instant>,
-    abort_endpoint: Option<&mut Option<Arc<CompiledEndpoint>>>,
-) -> (Response<ProxyBody>, Option<Arc<CompiledEndpoint>>) {
+    abort_endpoint: Option<&mut Option<&'a CompiledEndpoint>>,
+) -> (Response<ProxyBody>, Option<&'a CompiledEndpoint>) {
     // 1. Route matching (reuses pre-resolved match when tracing is enabled; zero extra state when disabled)
     let path = parts.uri.path();
     let routing_method = if ws_mode == WsUpgradeMode::Http2Connect {
@@ -3458,9 +2488,9 @@ async fn dispatch_request<'a>(
     };
 
     let endpoint = matched.endpoint;
-    let matched_ep = Some(Arc::clone(endpoint));
+    let matched_ep = Some(endpoint.as_ref());
     if let Some(slot) = abort_endpoint {
-        *slot = Some(Arc::clone(endpoint));
+        *slot = matched_ep;
     }
     if ws_mode == WsUpgradeMode::Http2Connect
         && endpoint.output_encoding != crate::config::OutputEncoding::NoOp
@@ -3526,23 +2556,23 @@ async fn dispatch_request<'a>(
             let rl_host_override = false;
 
             let rl_resp = if rl_host_override {
-                let host_norm = validated_host
-                    .or_else(|| extract_request_host(parts))
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_lowercase();
-                let key = IdentityBucketKey::from_identity_bytes(host_norm.as_bytes());
+                let key = validated_host
+                    .and_then(|h| {
+                        crate::router::with_normalized_host(h, |norm| {
+                            Some(IdentityBucketKey::from_identity_bytes(norm.as_bytes()))
+                        })
+                    })
+                    .unwrap_or_else(|| IdentityBucketKey::from_identity_bytes(b""));
                 let decision = match rl {
                     EffectiveRateLimiter::Local(l) => l.check_with_identity(key),
                     EffectiveRateLimiter::Cluster(c) => match c.try_check_identity_sync(key) {
                         Some(d) => d,
                         None => {
-                            endpoint_deadline.get_or_insert_with(|| {
-                                upstream::deadline_after(
-                                    tokio::time::Instant::now(),
-                                    endpoint.timeout,
-                                )
-                            });
+                            ensure_endpoint_deadline(
+                                &mut endpoint_deadline,
+                                req_start,
+                                endpoint.timeout,
+                            );
                             Box::pin(c.check_exact_identity(key)).await
                         }
                     },
@@ -3559,7 +2589,7 @@ async fn dispatch_request<'a>(
                     rl_client_ip,
                     &parts.headers,
                     &state.metrics,
-                    Some((&mut endpoint_deadline, endpoint.timeout)),
+                    Some((&mut endpoint_deadline, req_start, endpoint.timeout)),
                 )
                 .await
             };
@@ -3583,12 +2613,7 @@ async fn dispatch_request<'a>(
                 .and_then(|rl| rl.local().claim_path());
             let (hdrs, rl_claim_identity) = if auth.has_async_io() || rl_claim_path.is_some() {
                 let dl = auth.has_async_io().then(|| {
-                    *endpoint_deadline.get_or_insert_with(|| {
-                        let base = req_start
-                            .map(tokio::time::Instant::from_std)
-                            .unwrap_or_else(tokio::time::Instant::now);
-                        upstream::deadline_after(base, endpoint.timeout)
-                    })
+                    ensure_endpoint_deadline(&mut endpoint_deadline, req_start, endpoint.timeout)
                 });
                 match Box::pin(authenticate_out_of_line(
                     auth,
@@ -3643,12 +2668,11 @@ async fn dispatch_request<'a>(
                         EffectiveRateLimiter::Cluster(c) => match c.try_check_identity_sync(key) {
                             Some(d) => d,
                             None => {
-                                endpoint_deadline.get_or_insert_with(|| {
-                                    upstream::deadline_after(
-                                        tokio::time::Instant::now(),
-                                        endpoint.timeout,
-                                    )
-                                });
+                                ensure_endpoint_deadline(
+                                    &mut endpoint_deadline,
+                                    req_start,
+                                    endpoint.timeout,
+                                );
                                 Box::pin(c.check_exact_identity(key)).await
                             }
                         },
@@ -3678,7 +2702,6 @@ async fn dispatch_request<'a>(
         }
     }
 
-    // Always propagate correlation Request ID to backends
     propagated_headers.push((req_id_header.clone(), request_id_val.clone()));
 
     // 4c. Synthetic static error response (e.g. Gateway API RefNotPermitted / BackendNotFound / 0 ready pods)
@@ -3726,11 +2749,7 @@ async fn dispatch_request<'a>(
     // 4e. Per-endpoint built-in HTTP redirect (Gateway API `RequestRedirect` / Traefik `redirectScheme`)
     if let Some(redirect) = &endpoint.redirect {
         let incoming_scheme = resolve_effective_scheme(parts, is_tls, is_l7_trusted);
-        let check_host = match validated_host {
-            Some(h) => Some(h),
-            None => extract_validated_request_host(parts).ok().flatten(),
-        };
-        if redirect.is_scheme_only_self_redirect(incoming_scheme, check_host) {
+        if redirect.is_scheme_only_self_redirect(incoming_scheme, validated_host) {
             if endpoint.backends.is_empty() {
                 return (
                     error_json(
@@ -3750,21 +2769,13 @@ async fn dispatch_request<'a>(
             let req_host = if need_incoming_host {
                 if let Some(h) = validated_host {
                     Some(h)
+                } else if redirect.hostname.is_none() {
+                    return (
+                        error_json(StatusCode::BAD_REQUEST, "missing Host header for redirect"),
+                        matched_ep,
+                    );
                 } else {
-                    match extract_validated_request_host(parts) {
-                        Ok(Some(h)) => Some(h),
-                        Ok(None) if redirect.hostname.is_none() => {
-                            return (
-                                error_json(
-                                    StatusCode::BAD_REQUEST,
-                                    "missing Host header for redirect",
-                                ),
-                                matched_ep,
-                            );
-                        }
-                        Ok(None) => None,
-                        Err(msg) => return (error_json(StatusCode::BAD_REQUEST, msg), matched_ep),
-                    }
+                    None
                 }
             } else {
                 None
@@ -3787,689 +2798,48 @@ async fn dispatch_request<'a>(
         }
     }
 
-    // 4e. Optional Pangolin middleware chain:
-    //     inFlightReq -> CrowdSec -> ipAllowList -> mTLS guard + passTLSClientCert ->
-    //     basicAuth -> digestAuth -> forwardAuth -> Badger -> redirectRegex -> noop@internal -> path ops.
-    //     Boxed out-of-line so non-Pangolin endpoints pay only 8 bytes in `dispatch_request`'s Future frame.
+    // 4f. Optional Pangolin middleware chain boxed out-of-line so non-Pangolin endpoints pay zero
+    //     Future-frame overhead.
     #[cfg(feature = "pangolin")]
-    struct PangolinOverrides {
-        headers: Option<HeaderMap>,
-        query: Option<Option<String>>,
-        path: Option<String>,
-        resp_headers: Vec<(HeaderName, HeaderValue)>,
-    }
-
-    #[cfg(feature = "pangolin")]
-    fn current_pangolin_headers<'a>(
-        ov: &'a Option<Box<PangolinOverrides>>,
-        orig: &'a HeaderMap,
-    ) -> &'a HeaderMap {
-        ov.as_deref()
-            .and_then(|o| o.headers.as_ref())
-            .unwrap_or(orig)
-    }
-
-    #[cfg(feature = "pangolin")]
-    fn ensure_pangolin_override_headers<'a>(
-        ov: &'a mut Option<Box<PangolinOverrides>>,
-        orig: &HeaderMap,
-    ) -> &'a mut HeaderMap {
-        let b = ov.get_or_insert_with(|| {
-            Box::new(PangolinOverrides {
-                headers: None,
-                query: None,
-                path: None,
-                resp_headers: Vec::new(),
-            })
-        });
-        b.headers.get_or_insert_with(|| orig.clone())
-    }
-
-    #[cfg(feature = "pangolin")]
-    fn strip_spoofed_auth_header(
-        header_field: Option<&HeaderName>,
-        ov: &mut Option<Box<PangolinOverrides>>,
-        orig: &HeaderMap,
-        propagated_headers: &mut SmallVec<[(HeaderName, HeaderValue); 4]>,
-    ) {
-        if let Some(hf) = header_field {
-            propagated_headers.retain(|(k, _)| k != hf);
-            if current_pangolin_headers(ov, orig).contains_key(hf) {
-                ensure_pangolin_override_headers(ov, orig).remove(hf);
-            }
-        }
-    }
-
-    #[cfg(feature = "pangolin")]
-    fn apply_authenticated_user_headers(
-        username: &str,
-        remove_authorization: bool,
-        header_field: Option<HeaderName>,
-        ov: &mut Option<Box<PangolinOverrides>>,
-        orig: &HeaderMap,
-        propagated_headers: &mut SmallVec<[(HeaderName, HeaderValue); 4]>,
-    ) {
-        if remove_authorization || header_field.is_some() {
-            let hdrs = ensure_pangolin_override_headers(ov, orig);
-            if remove_authorization {
-                hdrs.remove(http::header::AUTHORIZATION);
-                propagated_headers.retain(|(k, _)| *k != http::header::AUTHORIZATION);
-            }
-            if let Some(hf) = header_field {
-                hdrs.remove(&hf);
-                propagated_headers.retain(|(k, _)| k != &hf);
-                if let Ok(hv) = HeaderValue::from_str(username) {
-                    let _ = hdrs.try_insert(hf.clone(), hv.clone());
-                    propagated_headers.push((hf, hv));
-                }
-            }
-        }
-    }
-
-    #[cfg(feature = "pangolin")]
-    let mut pangolin_ov: Option<Box<PangolinOverrides>> = None;
-    #[cfg(feature = "pangolin")]
-    let mut _in_flight_guards: SmallVec<
-        [crate::middleware::traefik_http::in_flight::InFlightGuard; 2],
-    > = SmallVec::new();
-
-    #[cfg(feature = "pangolin")]
-    if let Some(pg) = &endpoint.pangolin {
-        // Acquire inFlightReq RAII guards first so limits cover downstream middleware & upstream I/O
-        // and release automatically on any early return, cancel, or panic.
-        if !pg.in_flight_reqs.is_empty() {
-            let host_opt = validated_host.or_else(|| extract_request_host(parts));
-            for ifr in &pg.in_flight_reqs {
-                match ifr.try_acquire(peer_ip, client_ip, is_l7_trusted, &parts.headers, host_opt) {
-                    Some(guard) => _in_flight_guards.push(guard),
-                    None => {
-                        state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
-                        let mut resp = error_json(
-                            StatusCode::TOO_MANY_REQUESTS,
-                            "too many in-flight requests",
-                        );
-                        endpoint.apply_response_headers(resp.headers_mut());
-                        return (resp, matched_ep);
-                    }
-                }
-            }
-        }
-
-        // CrowdSec LAPI + AppSec WAF runs FIRST (matching Traefik entrypoint middleware order).
-        // Enforce fast pre-flight Content-Length 413 BEFORE CrowdSec buffers any request body.
-        if !pg.crowdsecs.is_empty() {
-            if let Some(cl) = parts
-                .headers
-                .get(CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<u64>().ok())
-            {
-                if cl > endpoint.max_body_bytes as u64 {
-                    return (
-                        error_json(
-                            StatusCode::PAYLOAD_TOO_LARGE,
-                            "request body too large or unreadable",
-                        ),
-                        matched_ep,
-                    );
-                }
-            }
-            let host_str = validated_host
-                .or_else(|| extract_request_host(parts))
-                .unwrap_or("");
-            let cs_deadline = *endpoint_deadline.get_or_insert_with(|| {
-                let base = req_start
-                    .map(tokio::time::Instant::from_std)
-                    .unwrap_or_else(tokio::time::Instant::now);
-                upstream::deadline_after(base, endpoint.timeout)
-            });
-            for cs in &pg.crowdsecs {
-                match Box::pin(cs.execute(
-                    parts,
-                    incoming_body,
-                    peer_ip,
-                    host_str,
-                    is_tls,
-                    &state.client,
-                    endpoint.max_body_bytes,
-                    cs_deadline,
-                    state.config.server.write_timeout,
-                ))
-                .await
-                {
-                    crate::middleware::crowdsec::CrowdSecOutcome::Allow(returned_body) => {
-                        incoming_body = returned_body;
-                    }
-                    crate::middleware::crowdsec::CrowdSecOutcome::Block(mut resp) => {
-                        endpoint.apply_response_headers(resp.headers_mut());
-                        return (resp, matched_ep);
-                    }
-                }
-            }
-        }
-
-        // Native GeoBlock middleware(s) run alongside CrowdSec, before ipAllowList/mTLS/Badger/upstream.
-        // Always strip client-supplied `X-IPCountry` and `X-Geoblock-Decision` headers to prevent spoofing.
-        if !pg.geoblocks.is_empty() {
-            use crate::middleware::geoblock::{
-                GeoBlockOutcome, HEADER_GEOBLOCK_DECISION, HEADER_IP_COUNTRY,
-            };
-            let has_spoofed_geo_hdr = parts.headers.contains_key(&HEADER_IP_COUNTRY)
-                || parts.headers.contains_key(&HEADER_GEOBLOCK_DECISION);
-            let mut geo_country_hv: Option<HeaderValue> = None;
-            let mut geo_decision_hv: Option<HeaderValue> = None;
-            for gb in &pg.geoblocks {
-                match gb.evaluate(peer_ip, &parts.headers, &state.config.trusted_proxies) {
-                    GeoBlockOutcome::Allow {
-                        country_header,
-                        decision_header,
-                    } => {
-                        if let Some(c) = country_header {
-                            geo_country_hv = Some(c);
-                        }
-                        if let Some(d) = decision_header {
-                            geo_decision_hv = Some(d);
-                        }
-                    }
-                    GeoBlockOutcome::Block(mut resp) => {
-                        endpoint.apply_response_headers(resp.headers_mut());
-                        return (resp, matched_ep);
-                    }
-                }
-            }
-            if has_spoofed_geo_hdr || geo_country_hv.is_some() || geo_decision_hv.is_some() {
-                let hdrs = ensure_pangolin_override_headers(&mut pangolin_ov, &parts.headers);
-                hdrs.remove(&HEADER_IP_COUNTRY);
-                hdrs.remove(&HEADER_GEOBLOCK_DECISION);
-                if let Some(c) = geo_country_hv {
-                    let _ = hdrs.try_insert(HEADER_IP_COUNTRY, c.clone());
-                    propagated_headers.retain(|(k, _)| k != &HEADER_IP_COUNTRY);
-                    propagated_headers.push((HEADER_IP_COUNTRY, c));
-                }
-                if let Some(d) = geo_decision_hv {
-                    let _ = hdrs.try_insert(HEADER_GEOBLOCK_DECISION, d.clone());
-                    propagated_headers.retain(|(k, _)| k != &HEADER_GEOBLOCK_DECISION);
-                    propagated_headers.push((HEADER_GEOBLOCK_DECISION, d));
-                }
-            }
-        }
-
-        // Native Traefik `ipAllowList` / `ipWhiteList` check.
-        if !pg.ip_allow_lists.is_empty() {
-            for ip_mw in &pg.ip_allow_lists {
-                if let Err(reject_status) =
-                    ip_mw.check(peer_ip, client_ip, is_l7_trusted, &parts.headers)
-                {
-                    let mut resp = error_json(
-                        reject_status,
-                        reject_status.canonical_reason().unwrap_or("forbidden"),
-                    );
-                    endpoint.apply_response_headers(resp.headers_mut());
-                    return (resp, matched_ep);
-                }
-            }
-        }
-
-        // Defense-in-depth: reject requests to mTLS-required routes when no verified client cert is present.
-        if pg.require_client_cert && client_cert.is_none() {
-            state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
-            return (
-                error_json(StatusCode::FORBIDDEN, "client TLS certificate required"),
-                matched_ep,
-            );
-        }
-
-        // Always strip client-supplied gateway identity headers before auth/Badger executes
-        // so clients cannot spoof TLS client cert or claim headers to auth middlewares or upstreams.
-        const XF_TLS_CERT: HeaderName = HeaderName::from_static("x-forwarded-tls-client-cert");
-        const XF_TLS_CERT_INFO: HeaderName =
-            HeaderName::from_static("x-forwarded-tls-client-cert-info");
-        const X_CLIENT_CERT_SUBJECT: HeaderName = HeaderName::from_static("x-client-cert-subject");
-        const X_CLIENT_CERT_SAN: HeaderName = HeaderName::from_static("x-client-cert-san");
-        const X_AXLE_ERROR_PAGE: HeaderName = HeaderName::from_static("x-axle-error-page");
-
-        let claim_hdrs = endpoint.claim_header_names();
-        // Fast single-pass scan over incoming header names (typically 2-6 entries) avoids 6
-        // separate HeaderMap hash lookups per Pangolin request. Every built-in gateway identity
-        // header starts with "x-" and is at least 17 bytes long, so normal headers reject in 2
-        // byte comparisons without hashing.
-        let has_spoofable_identity_hdr = if parts.headers.len() <= 32 {
-            parts.headers.keys().any(|k| {
-                let b = k.as_str().as_bytes();
-                (b.len() >= 17
-                    && b[0] == b'x'
-                    && b[1] == b'-'
-                    && (*k == XF_TLS_CERT
-                        || *k == XF_TLS_CERT_INFO
-                        || *k == X_CLIENT_CERT_SUBJECT
-                        || *k == X_CLIENT_CERT_SAN
-                        || (*k == X_AXLE_ERROR_PAGE
-                            && !crate::middleware::traefik_http::errors::CompiledErrors::has_recursion_guard(
-                                &parts.headers,
-                            ))))
-                    || (!claim_hdrs.is_empty() && claim_hdrs.iter().any(|ch| ch == k))
-            })
-        } else {
-            parts.headers.contains_key(&XF_TLS_CERT)
-                || parts.headers.contains_key(&XF_TLS_CERT_INFO)
-                || parts.headers.contains_key(&X_CLIENT_CERT_SUBJECT)
-                || parts.headers.contains_key(&X_CLIENT_CERT_SAN)
-                || (parts.headers.contains_key(&X_AXLE_ERROR_PAGE)
-                    && !crate::middleware::traefik_http::errors::CompiledErrors::has_recursion_guard(
-                        &parts.headers,
-                    ))
-                || claim_hdrs.iter().any(|h| parts.headers.contains_key(h))
-        };
-        let (verified_cert_pem, verified_cert_info) = match (&pg.pass_tls_client_cert, client_cert)
+    let (pangolin_ov, _in_flight_guards) = if let Some(pg) = &endpoint.pangolin {
+        match Box::pin(pangolin_chain::execute_pangolin_chain(
+            pangolin_chain::PangolinChainCtx {
+                state,
+                endpoint,
+                parts,
+                path,
+                validated_host,
+                peer_ip,
+                client_ip,
+                is_l7_trusted,
+                is_tls,
+                client_cert,
+                req_start,
+            },
+            pg,
+            incoming_body,
+            &mut endpoint_deadline,
+            &mut propagated_headers,
+        ))
+        .await
         {
-            (Some(ptc), Some(cert)) => cert.format_traefik_cert_headers(ptc),
-            _ => (None, None),
-        };
-        if has_spoofable_identity_hdr || verified_cert_pem.is_some() || verified_cert_info.is_some()
-        {
-            let hdrs = ensure_pangolin_override_headers(&mut pangolin_ov, &parts.headers);
-            hdrs.remove(&XF_TLS_CERT);
-            hdrs.remove(&XF_TLS_CERT_INFO);
-            hdrs.remove(&X_CLIENT_CERT_SUBJECT);
-            hdrs.remove(&X_CLIENT_CERT_SAN);
-            if !crate::middleware::traefik_http::errors::CompiledErrors::has_recursion_guard(
-                &parts.headers,
-            ) {
-                hdrs.remove(&X_AXLE_ERROR_PAGE);
+            pangolin_chain::PangolinChainOutcome::Continue {
+                incoming_body: next_body,
+                overrides,
+                in_flight_guards,
+            } => {
+                incoming_body = next_body;
+                (overrides, in_flight_guards)
             }
-            for ch in claim_hdrs {
-                hdrs.remove(ch);
-            }
-            if let Some(pem_hv) = verified_cert_pem {
-                let _ = hdrs.try_insert(XF_TLS_CERT, pem_hv.clone());
-                propagated_headers.push((XF_TLS_CERT, pem_hv));
-            }
-            if let Some(info_hv) = verified_cert_info {
-                let _ = hdrs.try_insert(XF_TLS_CERT_INFO, info_hv.clone());
-                propagated_headers.push((XF_TLS_CERT_INFO, info_hv));
-            }
+            pangolin_chain::PangolinChainOutcome::Respond(resp) => return (resp, matched_ep),
         }
-
-        // Native Traefik `basicAuth` middleware(s).
-        for ba in &pg.basic_auths {
-            strip_spoofed_auth_header(
-                ba.header_field(),
-                &mut pangolin_ov,
-                &parts.headers,
-                &mut propagated_headers,
-            );
-            let cur_hdrs = current_pangolin_headers(&pangolin_ov, &parts.headers);
-            match Box::pin(ba.authenticate(cur_hdrs)).await {
-                crate::middleware::traefik_http::basic_auth::BasicAuthResult::Authenticated(ok) => {
-                    apply_authenticated_user_headers(
-                        &ok.username,
-                        ok.remove_authorization,
-                        ok.header_field,
-                        &mut pangolin_ov,
-                        &parts.headers,
-                        &mut propagated_headers,
-                    )
-                }
-                crate::middleware::traefik_http::basic_auth::BasicAuthResult::Unauthorized => {
-                    state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
-                    let mut resp = error_json(StatusCode::UNAUTHORIZED, "unauthorized");
-                    let _ = resp
-                        .headers_mut()
-                        .try_insert(WWW_AUTHENTICATE, ba.www_authenticate().clone());
-                    endpoint.apply_response_headers(resp.headers_mut());
-                    return (resp, matched_ep);
-                }
-                crate::middleware::traefik_http::basic_auth::BasicAuthResult::Overloaded => {
-                    let mut resp = error_json(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "authentication service busy; retry later",
-                    );
-                    let _ = resp
-                        .headers_mut()
-                        .try_insert(RETRY_AFTER, HeaderValue::from_static("1"));
-                    endpoint.apply_response_headers(resp.headers_mut());
-                    return (resp, matched_ep);
-                }
-            }
-        }
-
-        // Native Traefik `digestAuth` middleware(s).
-        for da in &pg.digest_auths {
-            strip_spoofed_auth_header(
-                da.header_field(),
-                &mut pangolin_ov,
-                &parts.headers,
-                &mut propagated_headers,
-            );
-            let cur_hdrs = current_pangolin_headers(&pangolin_ov, &parts.headers);
-            let req_pq = parts
-                .uri
-                .path_and_query()
-                .map(|pq| pq.as_str())
-                .unwrap_or(path);
-            match da.authenticate(parts.method.as_str(), req_pq, cur_hdrs) {
-                crate::middleware::traefik_http::digest_auth::DigestAuthResult::Authenticated {
-                    username,
-                    remove_authorization,
-                    header_field,
-                } => apply_authenticated_user_headers(
-                    &username,
-                    remove_authorization,
-                    header_field,
-                    &mut pangolin_ov,
-                    &parts.headers,
-                    &mut propagated_headers,
-                ),
-                crate::middleware::traefik_http::digest_auth::DigestAuthResult::Challenge {
-                    www_authenticate,
-                } => {
-                    state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
-                    let mut resp = error_json(StatusCode::UNAUTHORIZED, "unauthorized");
-                    for ch in www_authenticate {
-                        let _ = resp.headers_mut().try_append(WWW_AUTHENTICATE, ch);
-                    }
-                    endpoint.apply_response_headers(resp.headers_mut());
-                    return (resp, matched_ep);
-                }
-            }
-        }
-
-        // Native Traefik `forwardAuth` middleware(s).
-        if !pg.forward_auths.is_empty() {
-            let host_str = validated_host
-                .or_else(|| extract_request_host(parts))
-                .unwrap_or("");
-            let effective_scheme = resolve_effective_scheme(parts, is_tls, is_l7_trusted);
-            let fa_deadline = *endpoint_deadline.get_or_insert_with(|| {
-                let base = req_start
-                    .map(tokio::time::Instant::from_std)
-                    .unwrap_or_else(tokio::time::Instant::now);
-                upstream::deadline_after(base, endpoint.timeout)
-            });
-
-            for fa in &pg.forward_auths {
-                let forwarded_body = if fa.forward_body() {
-                    let fa_max = fa
-                        .max_body_size()
-                        .map_or(endpoint.max_body_bytes, |m| m.min(endpoint.max_body_bytes));
-                    if let Some(cl) = parts
-                        .headers
-                        .get(CONTENT_LENGTH)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.trim().parse::<u64>().ok())
-                    {
-                        if cl > fa_max as u64 {
-                            return (
-                                error_json(
-                                    StatusCode::PAYLOAD_TOO_LARGE,
-                                    "request body too large for forwardAuth",
-                                ),
-                                matched_ep,
-                            );
-                        }
-                    }
-                    let body_bytes = if incoming_body.is_end_stream() {
-                        Bytes::new()
-                    } else {
-                        match read_incoming_body_bounded(incoming_body, fa_max, fa_deadline).await {
-                            Ok(b) => b,
-                            Err(resp) => return (resp, matched_ep),
-                        }
-                    };
-                    incoming_body = IncomingReqBody::Buffered(body_bytes.clone());
-                    Some(body_bytes)
-                } else {
-                    None
-                };
-
-                let cur_hdrs = pangolin_ov
-                    .as_deref()
-                    .and_then(|o| o.headers.as_ref())
-                    .unwrap_or(&parts.headers);
-                match Box::pin(fa.execute(
-                    parts,
-                    cur_hdrs,
-                    forwarded_body,
-                    client_ip,
-                    is_l7_trusted,
-                    host_str,
-                    effective_scheme,
-                    &state.client,
-                    fa_deadline,
-                ))
-                .await
-                {
-                    crate::middleware::traefik_http::forward_auth::ForwardAuthOutcome::Allow(
-                        mut mut_data,
-                    ) => {
-                        let ov = pangolin_ov.get_or_insert_with(|| {
-                            Box::new(PangolinOverrides {
-                                headers: None,
-                                query: None,
-                                path: None,
-                                resp_headers: Vec::new(),
-                            })
-                        });
-                        let hdrs = ov.headers.get_or_insert_with(|| parts.headers.clone());
-                        for rm in &mut_data.remove_request_headers {
-                            hdrs.remove(rm);
-                            propagated_headers.retain(|(k, _)| k != rm);
-                        }
-                        // Remove each distinct auth response header name once before appending
-                        // all values so multi-value headers from the auth server are preserved.
-                        for (k, _) in &mut_data.set_request_headers {
-                            hdrs.remove(k);
-                            propagated_headers.retain(|(existing, _)| existing != k);
-                        }
-                        for (k, v) in mut_data.set_request_headers {
-                            let _ = hdrs.try_append(k.clone(), v.clone());
-                            propagated_headers.push((k, v));
-                        }
-                        ov.resp_headers
-                            .append(&mut mut_data.append_response_headers);
-                    }
-                    crate::middleware::traefik_http::forward_auth::ForwardAuthOutcome::Respond(
-                        mut resp,
-                    ) => {
-                        endpoint.apply_response_headers(resp.headers_mut());
-                        return (resp, matched_ep);
-                    }
-                }
-            }
-        }
-
-        for (badger_idx, badger) in pg.badgers.iter().enumerate() {
-            let badger_deadline = *endpoint_deadline.get_or_insert_with(|| {
-                let base = req_start
-                    .map(tokio::time::Instant::from_std)
-                    .unwrap_or_else(tokio::time::Instant::now);
-                upstream::deadline_after(base, endpoint.timeout)
-            });
-            let host_str = validated_host
-                .or_else(|| extract_request_host(parts))
-                .unwrap_or("");
-            let custom_hdrs_ref = pangolin_ov.as_deref().and_then(|o| o.headers.as_ref());
-            let custom_query_ref = pangolin_ov.as_deref().and_then(|o| o.query.as_ref());
-            // Keep `parts_copy` inside the boxed future so `http::request::Parts` never inflates
-            // `dispatch_request`'s Future frame across `.await`.
-            let outcome = Box::pin(async move {
-                if custom_hdrs_ref.is_some() || custom_query_ref.is_some() {
-                    let mut parts_copy = parts.clone();
-                    if let Some(custom_hdrs) = custom_hdrs_ref {
-                        parts_copy.headers = custom_hdrs.clone();
-                    }
-                    if let Some(custom_q) = custom_query_ref {
-                        let p = parts_copy.uri.path();
-                        let pq = match custom_q.as_deref() {
-                            Some(q) if !q.is_empty() => format!("{p}?{q}"),
-                            _ => p.to_string(),
-                        };
-                        let mut uri_parts = parts_copy.uri.clone().into_parts();
-                        if let Ok(new_pq) = pq.parse::<http::uri::PathAndQuery>() {
-                            uri_parts.path_and_query = Some(new_pq);
-                            if let Ok(new_uri) = http::Uri::from_parts(uri_parts) {
-                                parts_copy.uri = new_uri;
-                            }
-                        }
-                    }
-                    badger
-                        .execute(
-                            &parts_copy,
-                            peer_ip,
-                            host_str,
-                            is_tls,
-                            &state.client,
-                            badger_deadline,
-                        )
-                        .await
-                } else {
-                    badger
-                        .execute(
-                            parts,
-                            peer_ip,
-                            host_str,
-                            is_tls,
-                            &state.client,
-                            badger_deadline,
-                        )
-                        .await
-                }
-            })
-            .await;
-
-            match outcome {
-                crate::middleware::badger::BadgerOutcome::Respond(mut resp) => {
-                    endpoint.apply_response_headers(resp.headers_mut());
-                    return (resp, matched_ep);
-                }
-                crate::middleware::badger::BadgerOutcome::Forward(mut mut_data) => {
-                    let has_more_badgers = badger_idx + 1 < pg.badgers.len();
-                    let needs_hdr_override = !mut_data.remove_request_headers.is_empty()
-                        || mut_data
-                            .set_request_headers
-                            .iter()
-                            .any(|(k, _)| k == http::header::COOKIE)
-                        || (has_more_badgers && !mut_data.set_request_headers.is_empty());
-                    if !mut_data.remove_request_headers.is_empty() {
-                        propagated_headers.retain(|(k, _)| {
-                            !mut_data.remove_request_headers.iter().any(|rm| rm == k)
-                        });
-                    }
-                    if needs_hdr_override
-                        || mut_data.rewritten_query.is_some()
-                        || !mut_data.append_response_headers.is_empty()
-                    {
-                        let ov = pangolin_ov.get_or_insert_with(|| {
-                            Box::new(PangolinOverrides {
-                                headers: None,
-                                query: None,
-                                path: None,
-                                resp_headers: Vec::new(),
-                            })
-                        });
-                        if needs_hdr_override {
-                            let hdrs = ov.headers.get_or_insert_with(|| parts.headers.clone());
-                            for rm in &mut_data.remove_request_headers {
-                                hdrs.remove(rm);
-                            }
-                            for (k, v) in &mut_data.set_request_headers {
-                                if k == http::header::COOKIE || has_more_badgers {
-                                    // Remove before `try_insert` so capacity errors fail closed
-                                    // instead of leaving an unsanitized client header intact.
-                                    hdrs.remove(k);
-                                    let _ = hdrs.try_insert(k.clone(), v.clone());
-                                }
-                            }
-                        }
-                        if let Some(q) = mut_data.rewritten_query {
-                            ov.query = Some(q);
-                        }
-                        ov.resp_headers
-                            .append(&mut mut_data.append_response_headers);
-                    }
-                    for (k, v) in mut_data.set_request_headers {
-                        if k != http::header::COOKIE {
-                            propagated_headers.retain(|(existing, _)| existing != &k);
-                            propagated_headers.push((k, v));
-                        }
-                    }
-                }
-            }
-        }
-
-        // Traefik `redirectRegex` middleware(s): match full `scheme://host[:port]/path[?query]`.
-        // Uses Badger-sanitized query string when present so stripped auth tokens are never leaked.
-        if !pg.redirect_regexes.is_empty() {
-            let req_host_opt =
-                validated_host.or_else(|| extract_validated_request_host(parts).ok().flatten());
-            if let Some(req_host) = req_host_opt {
-                let incoming_scheme = resolve_effective_scheme(parts, is_tls, is_l7_trusted);
-                let effective_q: Option<&str> =
-                    match pangolin_ov.as_deref().and_then(|o| o.query.as_ref()) {
-                        Some(q) => q.as_deref(),
-                        None => parts.uri.query(),
-                    };
-                let pq = match effective_q {
-                    Some(q) if !q.is_empty() => std::borrow::Cow::Owned(format!("{path}?{q}")),
-                    _ => std::borrow::Cow::Borrowed(path),
-                };
-                let full_url = format!("{incoming_scheme}://{req_host}{pq}");
-                for rr in &pg.redirect_regexes {
-                    if let Some((status, location)) = rr.evaluate(&full_url, pq.as_ref()) {
-                        let mut resp = Response::builder()
-                            .status(status)
-                            .header(LOCATION, location)
-                            .body(full_body(Bytes::new()))
-                            .unwrap();
-                        if let Some(ov) = &pangolin_ov {
-                            for (k, v) in &ov.resp_headers {
-                                let _ = resp.headers_mut().try_append(k.clone(), v.clone());
-                            }
-                        }
-                        endpoint.apply_response_headers(resp.headers_mut());
-                        return (resp, matched_ep);
-                    }
-                }
-            }
-        }
-
-        // Traefik `noop@internal` service (used by Pangolin redirect routers): returns 418 if reached.
-        if pg.noop_service {
-            let mut resp = Response::builder()
-                .status(StatusCode::IM_A_TEAPOT)
-                .body(full_body(Bytes::new()))
-                .unwrap();
-            if let Some(ov) = &pangolin_ov {
-                for (k, v) in &ov.resp_headers {
-                    let _ = resp.headers_mut().try_append(k.clone(), v.clone());
-                }
-            }
-            endpoint.apply_response_headers(resp.headers_mut());
-            return (resp, matched_ep);
-        }
-
-        // Apply ordered Traefik path rewrite operations (`stripPrefix`, `addPrefix`, `replacePathRegex`).
-        if let Some(rewritten) =
-            pg.apply_path_ops_with_options(path, state.config.allow_encoded_slash)
-        {
-            pangolin_ov
-                .get_or_insert_with(|| {
-                    Box::new(PangolinOverrides {
-                        headers: None,
-                        query: None,
-                        path: None,
-                        resp_headers: Vec::new(),
-                    })
-                })
-                .path = Some(rewritten);
-        }
-    }
+    } else {
+        (None, SmallVec::new())
+    };
 
     #[cfg(feature = "pangolin")]
-    let base_req_headers: &HeaderMap = pangolin_ov
-        .as_deref()
-        .and_then(|o| o.headers.as_ref())
-        .unwrap_or(&parts.headers);
+    let base_req_headers: &HeaderMap =
+        pangolin_chain::PangolinOverrides::current_headers(&pangolin_ov, &parts.headers);
     #[cfg(not(feature = "pangolin"))]
     let base_req_headers: &HeaderMap = &parts.headers;
 
@@ -4588,12 +2958,11 @@ async fn dispatch_request<'a>(
                     return (resp, matched_ep);
                 }
                 initial_miss_or_stale => {
-                    let dl = *endpoint_deadline.get_or_insert_with(|| {
-                        let base = req_start
-                            .map(tokio::time::Instant::from_std)
-                            .unwrap_or_else(tokio::time::Instant::now);
-                        upstream::deadline_after(base, endpoint.timeout)
-                    });
+                    let dl = ensure_endpoint_deadline(
+                        &mut endpoint_deadline,
+                        req_start,
+                        endpoint.timeout,
+                    );
                     match Box::pin(resolve_cache_miss_or_stale(
                         state,
                         endpoint,
@@ -4601,6 +2970,7 @@ async fn dispatch_request<'a>(
                         key,
                         initial_miss_or_stale,
                         parts,
+                        effective_path,
                         effective_req_headers,
                         peer_ip,
                         peer_ip_header,
@@ -4850,6 +3220,7 @@ async fn dispatch_request<'a>(
                     execute_passthrough(
                         upstream_client,
                         Some(&state.fast_pool),
+                        Some(&state.fast_http2_pool),
                         &state.metrics,
                         state.config.server.metrics_enabled,
                         endpoint,
@@ -4940,6 +3311,7 @@ async fn dispatch_request<'a>(
                         let res = execute_passthrough_backend(
                             upstream_client,
                             Some(&state.fast_pool),
+                            Some(&state.fast_http2_pool),
                             &state.metrics,
                             state.config.server.metrics_enabled,
                             endpoint,
@@ -5057,7 +3429,7 @@ async fn dispatch_request<'a>(
                     state.config.server.metrics_enabled,
                     endpoint,
                     upstream_method,
-                    path,
+                    effective_path,
                     effective_req_headers,
                     parts.uri.authority(),
                     &forwarding_headers,
@@ -5113,7 +3485,7 @@ async fn dispatch_request<'a>(
                     );
                     if let Some(mut custom_resp) = Box::pin(err_mw.fetch_error_page(
                         orig_status,
-                        validated_host.or_else(|| extract_request_host(parts)),
+                        validated_host,
                         &forwarding_headers,
                         &state.client,
                         err_deadline,
@@ -5296,657 +3668,6 @@ async fn dispatch_request<'a>(
     }
 }
 
-enum CacheMissResolution {
-    Serve(Response<ProxyBody>),
-    FetchAsLeader(InFlightLeader),
-    FetchUncoalesced,
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline(never)]
-async fn resolve_cache_miss_or_stale(
-    state: &GatewayState,
-    endpoint: &Arc<CompiledEndpoint>,
-    cache: &Arc<ResponseCache>,
-    key: &str,
-    initial: CacheLookup,
-    parts: &http::request::Parts,
-    req_headers: &HeaderMap,
-    peer_ip: IpAddr,
-    peer_ip_header: &HeaderValue,
-    client_ip: IpAddr,
-    is_l7_trusted: bool,
-    is_tls: bool,
-    upstream_method: &Method,
-    propagated_headers: &SmallVec<[(HeaderName, HeaderValue); 4]>,
-    params: &[(&str, &str)],
-    filtered_query: Option<&str>,
-    is_head: bool,
-    endpoint_deadline: tokio::time::Instant,
-) -> CacheMissResolution {
-    let mut lookup = initial;
-    let mut counted_miss = false;
-
-    loop {
-        match lookup {
-            CacheLookup::Fresh(cached) => {
-                state.metrics.inc_cache_hit();
-                let resp =
-                    build_cached_response(endpoint, req_headers, is_head, &cached, "HIT").await;
-                return CacheMissResolution::Serve(resp);
-            }
-            CacheLookup::Stale(stale) => {
-                state.metrics.inc_cache_stale();
-                if tokio::runtime::Handle::try_current().is_ok() {
-                    if let Some(leader) = cache.try_begin_background_refresh(key) {
-                        let forwarding_headers = build_forwarding_headers(
-                            parts,
-                            peer_ip,
-                            peer_ip_header,
-                            client_ip,
-                            is_l7_trusted,
-                            is_tls,
-                            !endpoint.has_preserve_host && !endpoint.hosts.is_empty(),
-                        );
-                        spawn_swr_background_refresh(
-                            state,
-                            Arc::clone(endpoint),
-                            Arc::clone(cache),
-                            key.to_string(),
-                            leader,
-                            upstream_method.clone(),
-                            parts.uri.path().to_string(),
-                            req_headers.clone(),
-                            parts.uri.authority().cloned(),
-                            forwarding_headers,
-                            propagated_headers.clone(),
-                            params
-                                .iter()
-                                .map(|&(k, v)| (k.to_string(), v.to_string()))
-                                .collect(),
-                            filtered_query.map(str::to_string),
-                            is_head,
-                        );
-                    }
-                }
-                let resp =
-                    build_cached_response(endpoint, req_headers, is_head, &stale, "STALE").await;
-                return CacheMissResolution::Serve(resp);
-            }
-            CacheLookup::Miss => {}
-        }
-
-        if !counted_miss {
-            state.metrics.inc_cache_miss();
-            counted_miss = true;
-        }
-
-        match cache.begin_coalesce(key) {
-            CoalesceRole::Leader(leader) => {
-                match cache.lookup(key) {
-                    CacheLookup::Fresh(cached) => {
-                        leader.complete_cached(Arc::clone(&cached));
-                        state.metrics.inc_cache_hit();
-                        let resp =
-                            build_cached_response(endpoint, req_headers, is_head, &cached, "HIT")
-                                .await;
-                        return CacheMissResolution::Serve(resp);
-                    }
-                    CacheLookup::Stale(stale) => {
-                        drop(leader);
-                        lookup = CacheLookup::Stale(stale);
-                        continue;
-                    }
-                    CacheLookup::Miss => {}
-                }
-                if let Some(cluster_cache) = &endpoint.cluster_cache {
-                    if let Some(l2) =
-                        tokio::time::timeout_at(endpoint_deadline, cluster_cache.get(key))
-                            .await
-                            .ok()
-                            .flatten()
-                    {
-                        let fresh_for = l2.fresh_for.min(cache.ttl());
-                        let stale_for = if l2.must_revalidate {
-                            Duration::ZERO
-                        } else {
-                            l2.stale_for.min(cache.stale_while_revalidate())
-                        };
-                        let initial_age = l2.age_secs;
-                        if !fresh_for.is_zero() {
-                            let inserted = cache.insert_with_metadata(
-                                key.to_string(),
-                                l2.status,
-                                l2.headers.clone(),
-                                l2.body.clone(),
-                                fresh_for,
-                                stale_for,
-                                initial_age,
-                                l2.allow_shared_with_auth,
-                                l2.must_revalidate,
-                            );
-                            state.metrics.inc_cache_hit_l2();
-                            state.metrics.inc_cache_hit();
-                            let resp = if let Some(cached) = inserted {
-                                leader.complete_cached(Arc::clone(&cached));
-                                build_cached_response(
-                                    endpoint,
-                                    req_headers,
-                                    is_head,
-                                    &cached,
-                                    "HIT",
-                                )
-                                .await
-                            } else {
-                                leader.complete_uncacheable();
-                                build_l2_response(
-                                    endpoint,
-                                    req_headers,
-                                    is_head,
-                                    l2.status,
-                                    l2.headers,
-                                    l2.body,
-                                    initial_age,
-                                    "HIT",
-                                )
-                                .await
-                            };
-                            return CacheMissResolution::Serve(resp);
-                        } else if !stale_for.is_zero()
-                            && cache
-                                .insert_with_metadata(
-                                    key.to_string(),
-                                    l2.status,
-                                    l2.headers,
-                                    l2.body,
-                                    Duration::ZERO,
-                                    stale_for,
-                                    initial_age,
-                                    l2.allow_shared_with_auth,
-                                    l2.must_revalidate,
-                                )
-                                .is_some()
-                        {
-                            drop(leader);
-                            lookup = cache.lookup(key);
-                            continue;
-                        }
-                    }
-                }
-                return CacheMissResolution::FetchAsLeader(leader);
-            }
-            CoalesceRole::Bypass => {
-                return CacheMissResolution::FetchUncoalesced;
-            }
-            CoalesceRole::Waiter(mut rx) => {
-                let wait_res =
-                    match tokio::time::timeout_at(endpoint_deadline, rx.wait_for(|v| v.is_some()))
-                        .await
-                    {
-                        Ok(Ok(guard)) => Ok(guard.clone()),
-                        Ok(Err(_)) => Ok(None),
-                        Err(_) => Err(()),
-                    };
-                match wait_res {
-                    Ok(Some(CoalesceOutcome::Cached(cached))) => {
-                        state.metrics.inc_cache_coalesced();
-                        let resp = build_cached_response(
-                            endpoint,
-                            req_headers,
-                            is_head,
-                            &cached,
-                            "COALESCED",
-                        )
-                        .await;
-                        return CacheMissResolution::Serve(resp);
-                    }
-                    Ok(Some(CoalesceOutcome::Uncacheable)) => {
-                        return CacheMissResolution::FetchUncoalesced;
-                    }
-                    Ok(None) => {
-                        lookup = cache.lookup(key);
-                        continue;
-                    }
-                    Err(()) => {
-                        return CacheMissResolution::Serve(error_json(
-                            StatusCode::GATEWAY_TIMEOUT,
-                            "endpoint timeout exceeded",
-                        ));
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_swr_background_refresh(
-    state: &GatewayState,
-    endpoint: Arc<CompiledEndpoint>,
-    cache: Arc<ResponseCache>,
-    cache_key: String,
-    leader: InFlightLeader,
-    upstream_method: Method,
-    req_path: String,
-    req_headers: HeaderMap,
-    req_authority: Option<http::uri::Authority>,
-    forwarding_headers: SmallVec<[(HeaderName, HeaderValue); 4]>,
-    propagated_headers: SmallVec<[(HeaderName, HeaderValue); 4]>,
-    params: Vec<(String, String)>,
-    filtered_query: Option<String>,
-    is_head: bool,
-) {
-    // Capture only owned/Arc handles (NEVER Arc<GatewayState>, so GatewayState drops cleanly on reload).
-    let client = state.client.clone();
-    let h2_client = state.h2_client.clone();
-    let fast_pool = state.fast_pool.clone();
-    let metrics_enabled = state.config.server.metrics_enabled;
-    let metrics = Arc::clone(&state.metrics);
-    let req_id_header = state.config.request_id_header.clone();
-    let tracing_enabled = state.config.tracing_enabled;
-    let parent_span = if tracing_enabled {
-        Some(tracing::Span::current())
-    } else {
-        None
-    };
-    let mut cancel_rx = state.swr_lifecycle.subscribe();
-
-    let task_fut = async move {
-        if *cancel_rx.borrow() {
-            drop(leader);
-            return;
-        }
-
-        let refresh_deadline =
-            upstream::deadline_after(tokio::time::Instant::now(), endpoint.timeout);
-        let outer_deadline = upstream::deadline_after(refresh_deadline, Duration::from_millis(50));
-        let max_body = endpoint.max_body_bytes;
-        let param_refs: SmallVec<[(&str, &str); 4]> = params
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-
-        let refresh_fut = tokio::time::timeout_at(outer_deadline, async {
-            match endpoint.output_encoding {
-                OutputEncoding::NoOp => {
-                    let upstream_client = endpoint
-                        .backends
-                        .first()?
-                        .select_client(&client, &h2_client);
-                    let res = execute_passthrough(
-                        upstream_client,
-                        Some(&fast_pool),
-                        &metrics,
-                        metrics_enabled,
-                        &endpoint,
-                        &upstream_method,
-                        &req_path,
-                        &req_headers,
-                        req_authority.as_ref(),
-                        &forwarding_headers,
-                        &propagated_headers,
-                        &param_refs,
-                        filtered_query.as_deref(),
-                        PassthroughReqBody::Empty,
-                        None,
-                        WsUpgradeMode::None,
-                        None,
-                        true,
-                        is_head && upstream_method == Method::HEAD,
-                        max_body,
-                        refresh_deadline,
-                        tracing_enabled,
-                    )
-                    .await
-                    .ok()?;
-                    match res.body {
-                        PassthroughBody::Buffered(body) => {
-                            let upstream_cache_policy = evaluate_response_cache_policy_for_endpoint(
-                                res.status,
-                                &res.headers,
-                                &endpoint,
-                                &req_id_header,
-                                &req_headers,
-                            );
-                            Some((res.status, res.headers, body, upstream_cache_policy))
-                        }
-                        PassthroughBody::Stream(_) => None,
-                    }
-                }
-                OutputEncoding::Json => {
-                    let empty_body = Bytes::new();
-                    let res = execute_aggregate(
-                        &client,
-                        &h2_client,
-                        Some(&fast_pool),
-                        &metrics,
-                        metrics_enabled,
-                        &endpoint,
-                        &upstream_method,
-                        &req_path,
-                        &req_headers,
-                        req_authority.as_ref(),
-                        &forwarding_headers,
-                        &propagated_headers,
-                        &param_refs,
-                        filtered_query.as_deref(),
-                        &empty_body,
-                        &req_id_header,
-                        max_body,
-                        refresh_deadline,
-                        tracing_enabled,
-                    )
-                    .await
-                    .ok()?;
-                    let cap = endpoint
-                        .response_headers
-                        .len()
-                        .saturating_add(endpoint.set_response_headers.len())
-                        .saturating_add(3)
-                        .min(1024);
-                    let mut headers = HeaderMap::with_capacity(cap);
-                    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-                    Some((res.status, headers, res.body, res.upstream_cache_policy))
-                }
-            }
-        });
-
-        let result = tokio::select! {
-            biased;
-            _ = cancel_rx.changed() => {
-                // GatewayState dropped on reload/shutdown: stop background refresh immediately
-                // and drop `leader` to release the singleflight slot cleanly.
-                drop(leader);
-                return;
-            }
-            res = refresh_fut => res,
-        };
-
-        if let Ok(Some((status, mut headers, body, upstream_cache_policy))) = result {
-            endpoint.apply_response_headers(&mut headers);
-            let stored = try_store_cache_entry(
-                &endpoint,
-                &cache,
-                cache_key,
-                status,
-                CachePayload::Owned(headers, body),
-                upstream_cache_policy,
-                &req_id_header,
-                &req_headers,
-                req_headers.contains_key(AUTHORIZATION),
-            );
-            // Non-cacheable response keeps any existing stale entry intact and releases singleflight slot.
-            complete_coalesce_leader(leader, stored);
-        } else {
-            // Upstream failure or timeout: keep existing stale entry intact until stale_until ends.
-            drop(leader);
-        }
-    };
-
-    if let Some(span) = parent_span {
-        tokio::spawn(task_fut.instrument(span));
-    } else {
-        tokio::spawn(task_fut);
-    }
-}
-
-#[inline]
-fn try_build_buffered_byte_range_response(
-    endpoint: &CompiledEndpoint,
-    req_headers: &HeaderMap,
-    resp_headers: &mut HeaderMap,
-    status: StatusCode,
-    body: &Bytes,
-    is_head: bool,
-    cache_status: Option<&'static str>,
-) -> Option<Response<ProxyBody>> {
-    if !endpoint.cache_serves_byte_ranges {
-        return None;
-    }
-    let make_416 = |total: u64| {
-        let mut resp = byte_range::build_range_not_satisfiable_response(total);
-        // Apply global/endpoint security response headers (e.g. HSTS, X-Content-Type-Options),
-        // then re-enforce RFC 9110 §15.5.17 invariants so `416` can never carry representation
-        // validators (`ETag`/`Last-Modified`/`Vary`) or cacheable `Cache-Control`.
-        endpoint.apply_response_headers(resp.headers_mut());
-        let h = resp.headers_mut();
-        h.remove(ETAG);
-        h.remove(LAST_MODIFIED);
-        h.remove(VARY);
-        h.remove(CONTENT_TYPE);
-        let _ = h.try_insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        h.remove(CACHE_CONTROL);
-        let _ = h.try_insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        h.remove(CONTENT_RANGE);
-        let _ = h.try_insert(
-            CONTENT_RANGE,
-            byte_range::format_unsatisfiable_content_range(total),
-        );
-        h.remove(ACCEPT_RANGES);
-        if !endpoint.removes_accept_ranges {
-            let _ = h.try_insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-        }
-        if let Some(cs) = cache_status {
-            h.remove("x-axle-cache");
-            let _ = h.try_insert(
-                HeaderName::from_static("x-axle-cache"),
-                HeaderValue::from_static(cs),
-            );
-        }
-        resp
-    };
-    let total = body.len() as u64;
-    match byte_range::evaluate_response_byte_range(
-        req_headers,
-        resp_headers,
-        status,
-        total,
-        is_head,
-    ) {
-        byte_range::ByteRangeOutcome::Ignore => None,
-        byte_range::ByteRangeOutcome::Unsatisfiable => Some(make_416(total)),
-        byte_range::ByteRangeOutcome::Satisfiable { start, end } => {
-            let (Ok(s), Ok(e)) = (usize::try_from(start), usize::try_from(end)) else {
-                return Some(make_416(total));
-            };
-            let Some(end_excl) = e.checked_add(1) else {
-                return Some(make_416(total));
-            };
-            if s >= end_excl || end_excl > body.len() {
-                return Some(make_416(total));
-            }
-            let slice = body.slice(s..end_excl);
-            let cr = byte_range::format_content_range(start, end, total);
-
-            // Evaluate compression eligibility BEFORE inserting `Content-Range` so downstream
-            // caches still see `Vary: Accept-Encoding` when the full `200 OK` varies on it.
-            let add_vary = endpoint
-                .compression
-                .as_ref()
-                .is_some_and(|c| c.should_compress(body.len(), resp_headers));
-
-            // Insert `Content-Range` before committing `206`: if `HeaderMap` is at capacity,
-            // fall back cleanly to serving the full `200 OK` response.
-            let prev_cl = resp_headers.remove(CONTENT_LENGTH);
-            resp_headers.remove(CONTENT_RANGE);
-            if resp_headers.try_insert(CONTENT_RANGE, cr).is_err() {
-                if let Some(cl) = prev_cl {
-                    let _ = resp_headers.try_insert(CONTENT_LENGTH, cl);
-                }
-                return None;
-            }
-            let _ = resp_headers.try_insert(CONTENT_LENGTH, HeaderValue::from(slice.len()));
-            resp_headers.remove(ACCEPT_RANGES);
-            let _ = resp_headers.try_insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-            if add_vary {
-                crate::middleware::compression::ensure_vary_accept_encoding(resp_headers);
-            }
-            let headers = std::mem::take(resp_headers);
-            Some(finalize_buffered_response(
-                StatusCode::PARTIAL_CONTENT,
-                headers,
-                slice,
-                false,
-            ))
-        }
-    }
-}
-
-#[inline]
-fn maybe_advertise_accept_ranges(
-    endpoint: &CompiledEndpoint,
-    status: StatusCode,
-    resp_headers: &mut HeaderMap,
-) {
-    if !endpoint.cache_serves_byte_ranges
-        || status != StatusCode::OK
-        || resp_headers.contains_key(CONTENT_ENCODING)
-    {
-        return;
-    }
-    let mut ar_count = 0usize;
-    let mut single_bytes = false;
-    for v in resp_headers.get_all(ACCEPT_RANGES) {
-        ar_count += 1;
-        let b = v.as_bytes();
-        if b.split(|&c| c == b',')
-            .any(|tok| tok.trim_ascii().eq_ignore_ascii_case(b"none"))
-        {
-            return;
-        }
-        if ar_count == 1 && b == b"bytes" {
-            single_bytes = true;
-        }
-    }
-    if ar_count == 1 && single_bytes {
-        return;
-    }
-    if ar_count > 0 {
-        resp_headers.remove(ACCEPT_RANGES);
-    }
-    let _ = resp_headers.try_insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-}
-
-#[inline]
-async fn build_cached_response(
-    endpoint: &CompiledEndpoint,
-    req_headers: &HeaderMap,
-    is_head: bool,
-    cached: &CachedResponse,
-    cache_status: &'static str,
-) -> Response<ProxyBody> {
-    let mut resp_headers = cached.headers.clone();
-    resp_headers.remove("x-axle-cache");
-    let _ = resp_headers.try_insert(
-        HeaderName::from_static("x-axle-cache"),
-        HeaderValue::from_static(cache_status),
-    );
-    resp_headers.remove(AGE);
-    let _ = resp_headers.try_insert(AGE, HeaderValue::from(cached.current_age_secs()));
-
-    if let Some(range_resp) = try_build_buffered_byte_range_response(
-        endpoint,
-        req_headers,
-        &mut resp_headers,
-        cached.status,
-        &cached.body,
-        is_head,
-        Some(cache_status),
-    ) {
-        return range_resp;
-    }
-
-    let out_bytes = if cached.status != StatusCode::PARTIAL_CONTENT
-        && cached.status != StatusCode::RANGE_NOT_SATISFIABLE
-    {
-        if let Some(comp) = endpoint.compression.as_ref() {
-            if let Some(enc) =
-                comp.prepare_compression(cached.body.len(), req_headers, &mut resp_headers)
-            {
-                if let Some(compressed) = cached.get_or_compress_async(comp, enc).await {
-                    if CompiledCompression::apply_compressed_headers(&mut resp_headers, enc) {
-                        compressed
-                    } else {
-                        cached.body.clone()
-                    }
-                } else {
-                    cached.body.clone()
-                }
-            } else {
-                cached.body.clone()
-            }
-        } else {
-            cached.body.clone()
-        }
-    } else {
-        cached.body.clone()
-    };
-
-    maybe_advertise_accept_ranges(endpoint, cached.status, &mut resp_headers);
-    finalize_buffered_response(cached.status, resp_headers, out_bytes, is_head)
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn build_l2_response(
-    endpoint: &CompiledEndpoint,
-    req_headers: &HeaderMap,
-    is_head: bool,
-    status: StatusCode,
-    mut resp_headers: HeaderMap,
-    body: Bytes,
-    age_secs: u64,
-    cache_status: &'static str,
-) -> Response<ProxyBody> {
-    resp_headers.remove("x-axle-cache");
-    let _ = resp_headers.try_insert(
-        HeaderName::from_static("x-axle-cache"),
-        HeaderValue::from_static(cache_status),
-    );
-    resp_headers.remove(AGE);
-    let _ = resp_headers.try_insert(AGE, HeaderValue::from(age_secs));
-    if let Some(range_resp) = try_build_buffered_byte_range_response(
-        endpoint,
-        req_headers,
-        &mut resp_headers,
-        status,
-        &body,
-        is_head,
-        Some(cache_status),
-    ) {
-        return range_resp;
-    }
-    let out_bytes = maybe_compress_async(
-        endpoint.compression.as_ref(),
-        status,
-        req_headers,
-        &mut resp_headers,
-        body,
-    )
-    .await;
-    maybe_advertise_accept_ranges(endpoint, status, &mut resp_headers);
-    finalize_buffered_response(status, resp_headers, out_bytes, is_head)
-}
-
-#[inline]
-async fn maybe_compress_async(
-    compression: Option<&CompiledCompression>,
-    status: StatusCode,
-    req_headers: &HeaderMap,
-    resp_headers: &mut HeaderMap,
-    body: Bytes,
-) -> Bytes {
-    if status == StatusCode::PARTIAL_CONTENT || status == StatusCode::RANGE_NOT_SATISFIABLE {
-        return body;
-    }
-    match compression {
-        Some(comp) => {
-            comp.compress_body_async(req_headers, resp_headers, body)
-                .await
-        }
-        None => body,
-    }
-}
-
 async fn read_incoming_body(body: Incoming, max_bytes: usize) -> Result<Bytes, StatusCode> {
     upstream::read_limited_body_mapped(
         body,
@@ -5964,24 +3685,6 @@ fn json_response(status: StatusCode, body: Bytes) -> Response<ProxyBody> {
         .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
         .body(full_body(body))
         .unwrap()
-}
-
-#[cfg(feature = "pangolin")]
-pub(crate) fn detect_basic_content_type(body: &[u8]) -> &'static str {
-    let trimmed = body.trim_ascii_start();
-    if trimmed.starts_with(b"<!DOCTYPE html")
-        || trimmed.starts_with(b"<!doctype html")
-        || trimmed.starts_with(b"<html")
-        || trimmed.starts_with(b"<HTML")
-    {
-        "text/html; charset=utf-8"
-    } else if trimmed.starts_with(b"{") || trimmed.starts_with(b"[") {
-        "application/json"
-    } else if std::str::from_utf8(body).is_ok() {
-        "text/plain; charset=utf-8"
-    } else {
-        "application/octet-stream"
-    }
 }
 
 #[inline]
@@ -6017,131 +3720,22 @@ fn rate_limit_response(decision: RateLimitDecision) -> Response<ProxyBody> {
     resp
 }
 
-/// Fire-and-forget bounded shadow request for traffic mirroring (Gateway API `RequestMirror`).
-/// Errors and responses are discarded; primary request latency and status are never affected.
-#[allow(clippy::too_many_arguments)]
-fn spawn_mirror_request(
-    state: &GatewayState,
-    endpoint: &CompiledEndpoint,
-    mirror: Arc<CompiledMirror>,
-    permit: tokio::sync::OwnedSemaphorePermit,
-    req_method: &Method,
-    req_path: &str,
-    req_headers: &HeaderMap,
-    req_authority: Option<&http::uri::Authority>,
-    forwarding_headers: &[(HeaderName, HeaderValue)],
-    propagated_headers: &[(HeaderName, HeaderValue)],
-    params: &[(&str, &str)],
-    filtered_query: Option<&str>,
-    req_body: Bytes,
-) {
-    let backend = &mirror.backend;
-    let start_idx = backend.next_host_index();
-    let Ok((target_uri, host_slot, host_in_flight)) =
-        backend.resolve_uri_with_slot(start_idx, 0, req_path, params, filtered_query, None)
-    else {
-        drop(permit);
-        return;
-    };
-
-    let has_body = !req_body.is_empty();
-    let method = backend
-        .method_override
-        .as_ref()
-        .unwrap_or(req_method)
-        .clone();
-    let out_body = if has_body {
-        UpstreamBody::full(req_body)
-    } else {
-        UpstreamBody::empty()
-    };
-    let mut upstream_req = Request::new(out_body);
-    *upstream_req.method_mut() = method;
-    *upstream_req.uri_mut() = target_uri;
-
-    let conn_nominated = if !endpoint.input_headers.is_none() {
-        parse_connection_headers(req_headers)
-    } else {
-        SmallVec::new()
-    };
-    let header_ctx = UpstreamHeaderCtx {
-        endpoint,
-        backend,
-        req_headers,
-        req_authority,
-        conn_nominated: &conn_nominated,
-        forwarding_headers,
-        propagated_headers,
-        claim_headers: endpoint.claim_header_names(),
-        forward_ws_headers: false,
-        emit_h1_upgrade: false,
-        has_body,
-    };
-    upstream::populate_upstream_headers::<false, false, true>(
-        upstream_req.headers_mut(),
-        &header_ctx,
-    );
-    if state.config.tracing_enabled && !state.config.trust_incoming_trace {
-        upstream_req.headers_mut().remove("traceparent");
-        upstream_req.headers_mut().remove("tracestate");
+/// Normalize HTTP method names per OpenTelemetry HTTP semantic conventions so attacker-supplied
+/// custom HTTP methods cannot cause unbounded span-name cardinality.
+#[inline]
+pub(crate) fn otel_normalized_method(method: &Method) -> &'static str {
+    match *method {
+        Method::GET => "GET",
+        Method::HEAD => "HEAD",
+        Method::POST => "POST",
+        Method::PUT => "PUT",
+        Method::DELETE => "DELETE",
+        Method::CONNECT => "CONNECT",
+        Method::OPTIONS => "OPTIONS",
+        Method::TRACE => "TRACE",
+        Method::PATCH => "PATCH",
+        _ => "_OTHER",
     }
-
-    let client = backend
-        .select_client(&state.client, &state.h2_client)
-        .clone();
-    let timeout = backend.timeout;
-    let mirror_backend = Arc::clone(&mirror.backend);
-    let metrics_enabled = state.config.server.metrics_enabled;
-
-    tokio::spawn(async move {
-        let _permit = permit;
-        let _in_flight = host_in_flight;
-        let cb_permit = if let Some(cb) = &mirror_backend.circuit_breaker {
-            match cb.acquire() {
-                Some(p) => Some(p),
-                None => return,
-            }
-        } else {
-            None
-        };
-        let mirror_start = metrics_enabled.then(Instant::now);
-        let res = tokio::time::timeout(timeout, async move {
-            let mut resp = client.request(upstream_req).await?;
-            let status = resp.status();
-            // Drain up to MAX_MIRROR_DRAIN_BYTES so HTTP/1.1 keep-alive connections are reused
-            let mut drained = 0usize;
-            while let Some(frame_res) = resp.body_mut().frame().await {
-                let Ok(frame) = frame_res else { break };
-                if let Some(data) = frame.data_ref() {
-                    drained = drained.saturating_add(data.len());
-                    if drained >= MAX_MIRROR_DRAIN_BYTES {
-                        break;
-                    }
-                }
-            }
-            Ok::<StatusCode, hyper_util::client::legacy::Error>(status)
-        })
-        .await;
-        if let Some(ms) = mirror_start {
-            mirror_backend
-                .metrics
-                .record(ms.elapsed().as_micros() as u64);
-        }
-
-        let ok = matches!(res, Ok(Ok(st)) if !st.is_server_error());
-        if let Some(slot) = host_slot.as_deref() {
-            if let Some(pool) = &mirror_backend.health_pool {
-                pool.record_passive_outcome(slot, !ok);
-            }
-        }
-        if let Some(p) = cb_permit {
-            if ok {
-                p.record_success();
-            } else {
-                p.record_failure();
-            }
-        }
-    });
 }
 
 #[inline]
@@ -6159,6 +3753,7 @@ pub(crate) fn is_grpc_content_type(headers: &HeaderMap) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http::header::{AGE, CACHE_CONTROL};
 
     #[test]
     fn is_grpc_content_type_handles_short_mixed_case_whitespace_and_non_ascii() {

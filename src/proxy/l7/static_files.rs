@@ -145,46 +145,11 @@ struct StaticCacheBudget {
 
 impl StaticCacheBudget {
     fn try_reserve(&self, delta: usize) -> bool {
-        if delta == 0 {
-            return true;
-        }
-        let mut cur = self.total_bytes.load(Ordering::Relaxed);
-        loop {
-            let Some(next) = cur.checked_add(delta) else {
-                return false;
-            };
-            if next > self.max_bytes {
-                return false;
-            }
-            match self.total_bytes.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return true,
-                Err(actual) => cur = actual,
-            }
-        }
+        crate::util::atomic_try_add_bounded(&self.total_bytes, delta, self.max_bytes)
     }
 
     fn release(&self, delta: usize) {
-        if delta == 0 {
-            return;
-        }
-        let mut cur = self.total_bytes.load(Ordering::Relaxed);
-        loop {
-            let next = cur.saturating_sub(delta);
-            match self.total_bytes.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return,
-                Err(actual) => cur = actual,
-            }
-        }
+        crate::util::atomic_sub_saturating(&self.total_bytes, delta);
     }
 }
 
@@ -688,11 +653,10 @@ impl CompiledStaticFiles {
         )
     }
 
-    /// Synchronous helper for warm buffered hits when no async compression work is needed
-    /// (uncompressed hit, `304 Not Modified`, `206 Partial Content`, `416 Range Not Satisfiable`,
-    /// or already-memoized `OnceCell` compressed variant).
-    #[inline]
-    fn try_serve_buffered_hit_sync(
+    /// Shared pre-compression handling for buffered static hits: evaluates byte ranges,
+    /// negotiates compression encoding, and checks `If-None-Match` / `If-Modified-Since`.
+    #[inline(always)]
+    fn prepare_buffered_hit(
         &self,
         cached: &CachedStaticFile,
         content_type: &HeaderValue,
@@ -700,39 +664,44 @@ impl CompiledStaticFiles {
         req_headers: &HeaderMap,
         compression: Option<&CompiledCompression>,
         is_head: bool,
-    ) -> Option<Response<ProxyBody>> {
+    ) -> Result<(Option<Encoding>, bool), Response<ProxyBody>> {
         let eligible_for_compression = compression.is_some_and(|c| {
             c.should_compress_static(cached.bytes.len(), content_type, cache_control)
         });
         let vary_accept_encoding = self.precompressed || eligible_for_compression;
 
         if !is_head && req_headers.contains_key(RANGE) {
-            let outcome = evaluate_byte_range(req_headers, cached.fp, &cached.etag, false);
-            if !matches!(outcome, ByteRangeOutcome::Ignore) {
-                if is_not_modified(req_headers, &cached.etag, cached.fp.mtime_secs) {
-                    return Some(build_not_modified_response(
-                        &cached.etag,
-                        cached.last_modified.as_ref(),
+            match evaluate_byte_range(req_headers, cached.fp, &cached.etag, false) {
+                ByteRangeOutcome::Ignore => {}
+                ByteRangeOutcome::Satisfiable { start, end } => {
+                    if is_not_modified(req_headers, &cached.etag, cached.fp.mtime_secs) {
+                        return Err(build_not_modified_response(
+                            &cached.etag,
+                            cached.last_modified.as_ref(),
+                            cache_control,
+                            vary_accept_encoding,
+                        ));
+                    }
+                    return Err(build_buffered_partial_response(
+                        cached,
+                        start,
+                        end,
+                        content_type.clone(),
                         cache_control,
                         vary_accept_encoding,
                     ));
                 }
-                return Some(match outcome {
-                    ByteRangeOutcome::Satisfiable { start, end } => {
-                        build_buffered_partial_response(
-                            cached,
-                            start,
-                            end,
-                            content_type.clone(),
+                ByteRangeOutcome::Unsatisfiable => {
+                    if is_not_modified(req_headers, &cached.etag, cached.fp.mtime_secs) {
+                        return Err(build_not_modified_response(
+                            &cached.etag,
+                            cached.last_modified.as_ref(),
                             cache_control,
                             vary_accept_encoding,
-                        )
+                        ));
                     }
-                    ByteRangeOutcome::Unsatisfiable => {
-                        build_range_not_satisfiable_response(cached.fp.len)
-                    }
-                    ByteRangeOutcome::Ignore => unreachable!(),
-                });
+                    return Err(build_range_not_satisfiable_response(cached.fp.len));
+                }
             }
         }
 
@@ -742,6 +711,8 @@ impl CompiledStaticFiles {
             None
         };
 
+        // Determine the effective ETag before checking conditional headers. If a compression slot
+        // already cached `None` (incompressible), keep the strong ETag consistent with 200 OK.
         let expect_compressed = chosen_enc.is_some_and(|enc| {
             let slot = match enc {
                 Encoding::Gzip => &cached.gzip,
@@ -755,13 +726,85 @@ impl CompiledStaticFiles {
             &cached.etag
         };
         if is_not_modified(req_headers, cond_etag, cached.fp.mtime_secs) {
-            return Some(build_not_modified_response(
+            return Err(build_not_modified_response(
                 cond_etag,
                 cached.last_modified.as_ref(),
                 cache_control,
                 vary_accept_encoding,
             ));
         }
+
+        Ok((chosen_enc, vary_accept_encoding))
+    }
+
+    #[inline(always)]
+    fn finalize_buffered_hit_response(
+        cached: &CachedStaticFile,
+        content_type: HeaderValue,
+        cache_control: Option<&HeaderValue>,
+        payload: (Bytes, HeaderValue, Option<Encoding>),
+        vary_accept_encoding: bool,
+        is_head: bool,
+    ) -> Response<ProxyBody> {
+        let (final_bytes, content_len_hdr, applied_enc) = payload;
+        let etag_hdr = if applied_enc.is_some() {
+            cached.weak_etag.clone()
+        } else {
+            cached.etag.clone()
+        };
+        let body = if is_head {
+            full_body(Bytes::new())
+        } else {
+            full_body(final_bytes)
+        };
+        let mut resp = Response::new(body);
+        let headers = resp.headers_mut();
+        headers.reserve(8);
+        headers.insert(CONTENT_TYPE, content_type);
+        headers.insert(ETAG, etag_hdr);
+        headers.insert(CONTENT_LENGTH, content_len_hdr);
+        if applied_enc.is_none() {
+            headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        }
+        if let Some(lm) = &cached.last_modified {
+            headers.insert(LAST_MODIFIED, lm.clone());
+        }
+        if let Some(cc) = cache_control {
+            headers.insert(CACHE_CONTROL, cc.clone());
+        }
+        if let Some(enc) = applied_enc {
+            headers.insert(CONTENT_ENCODING, enc.header_value());
+        }
+        if vary_accept_encoding {
+            headers.insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+        }
+        resp
+    }
+
+    /// Synchronous helper for warm buffered hits when no async compression work is needed
+    /// (uncompressed hit, `304 Not Modified`, `206 Partial Content`, `416 Range Not Satisfiable`,
+    /// or already-memoized `OnceCell` compressed variant).
+    #[inline]
+    fn try_serve_buffered_hit_sync(
+        &self,
+        cached: &CachedStaticFile,
+        content_type: &HeaderValue,
+        cache_control: Option<&HeaderValue>,
+        req_headers: &HeaderMap,
+        compression: Option<&CompiledCompression>,
+        is_head: bool,
+    ) -> Option<Response<ProxyBody>> {
+        let (chosen_enc, vary_accept_encoding) = match self.prepare_buffered_hit(
+            cached,
+            content_type,
+            cache_control,
+            req_headers,
+            compression,
+            is_head,
+        ) {
+            Ok(v) => v,
+            Err(resp) => return Some(resp),
+        };
 
         let (final_bytes, content_len_hdr, applied_enc) = match chosen_enc {
             Some(enc) => {
@@ -780,38 +823,14 @@ impl CompiledStaticFiles {
             None => (cached.bytes.clone(), cached.content_length.clone(), None),
         };
 
-        let etag_hdr = if applied_enc.is_some() {
-            cached.weak_etag.clone()
-        } else {
-            cached.etag.clone()
-        };
-        let body = if is_head {
-            full_body(Bytes::new())
-        } else {
-            full_body(final_bytes)
-        };
-        let mut resp = Response::new(body);
-        let headers = resp.headers_mut();
-        headers.reserve(8);
-        headers.insert(CONTENT_TYPE, content_type.clone());
-        headers.insert(ETAG, etag_hdr);
-        headers.insert(CONTENT_LENGTH, content_len_hdr);
-        if applied_enc.is_none() {
-            headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-        }
-        if let Some(lm) = &cached.last_modified {
-            headers.insert(LAST_MODIFIED, lm.clone());
-        }
-        if let Some(cc) = cache_control {
-            headers.insert(CACHE_CONTROL, cc.clone());
-        }
-        if let Some(enc) = applied_enc {
-            headers.insert(CONTENT_ENCODING, enc.header_value());
-        }
-        if vary_accept_encoding {
-            headers.insert(VARY, HeaderValue::from_static("Accept-Encoding"));
-        }
-        Some(resp)
+        Some(Self::finalize_buffered_hit_response(
+            cached,
+            content_type.clone(),
+            cache_control,
+            (final_bytes, content_len_hdr, applied_enc),
+            vary_accept_encoding,
+            is_head,
+        ))
     }
 
     /// Serve a static file or SPA fallback response for the incoming HTTP request.
@@ -826,12 +845,6 @@ impl CompiledStaticFiles {
             return resp;
         }
         let is_head = *method == Method::HEAD;
-        if *method != Method::GET && !is_head {
-            let mut resp = error_json(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
-            resp.headers_mut()
-                .insert(ALLOW, HeaderValue::from_static("GET, HEAD"));
-            return resp;
-        }
 
         let sub_path = strip_mount_prefix(raw_path, &self.mount_prefix);
 
@@ -1343,69 +1356,17 @@ impl CompiledStaticFiles {
         compression: Option<&CompiledCompression>,
         is_head: bool,
     ) -> Response<ProxyBody> {
-        let eligible_for_compression = compression.is_some_and(|c| {
-            c.should_compress_static(cached.bytes.len(), &content_type, cache_control)
-        });
-        let vary_accept_encoding = self.precompressed || eligible_for_compression;
-
-        if !is_head && req_headers.contains_key(RANGE) {
-            let outcome = evaluate_byte_range(req_headers, cached.fp, &cached.etag, false);
-            if !matches!(outcome, ByteRangeOutcome::Ignore) {
-                if is_not_modified(req_headers, &cached.etag, cached.fp.mtime_secs) {
-                    return build_not_modified_response(
-                        &cached.etag,
-                        cached.last_modified.as_ref(),
-                        cache_control,
-                        vary_accept_encoding,
-                    );
-                }
-                return match outcome {
-                    ByteRangeOutcome::Satisfiable { start, end } => {
-                        build_buffered_partial_response(
-                            &cached,
-                            start,
-                            end,
-                            content_type,
-                            cache_control,
-                            vary_accept_encoding,
-                        )
-                    }
-                    ByteRangeOutcome::Unsatisfiable => {
-                        build_range_not_satisfiable_response(cached.fp.len)
-                    }
-                    ByteRangeOutcome::Ignore => unreachable!(),
-                };
-            }
-        }
-
-        let chosen_enc = if eligible_for_compression {
-            compression.and_then(|c| c.negotiate(req_headers))
-        } else {
-            None
+        let (chosen_enc, vary_accept_encoding) = match self.prepare_buffered_hit(
+            &cached,
+            &content_type,
+            cache_control,
+            req_headers,
+            compression,
+            is_head,
+        ) {
+            Ok(v) => v,
+            Err(resp) => return resp,
         };
-
-        // Determine the effective ETag before checking conditional headers. If a compression slot
-        // already cached `None` (incompressible), keep the strong ETag consistent with 200 OK.
-        let expect_compressed = chosen_enc.is_some_and(|enc| {
-            let slot = match enc {
-                Encoding::Gzip => &cached.gzip,
-                Encoding::Brotli => &cached.brotli,
-            };
-            !matches!(slot.get(), Some(None))
-        });
-        let cond_etag = if expect_compressed {
-            &cached.weak_etag
-        } else {
-            &cached.etag
-        };
-        if is_not_modified(req_headers, cond_etag, cached.fp.mtime_secs) {
-            return build_not_modified_response(
-                cond_etag,
-                cached.last_modified.as_ref(),
-                cache_control,
-                vary_accept_encoding,
-            );
-        }
 
         // Coalesced memoized compression (`tokio::sync::OnceCell`): concurrent cold requests share
         // a single compression task, and stored compressed bytes are charged to `StaticCacheBudget`.
@@ -1474,39 +1435,14 @@ impl CompiledStaticFiles {
                 None => (cached.bytes.clone(), cached.content_length.clone(), None),
             };
 
-        let etag_hdr = if applied_enc.is_some() {
-            cached.weak_etag.clone()
-        } else {
-            cached.etag.clone()
-        };
-
-        let body = if is_head {
-            full_body(Bytes::new())
-        } else {
-            full_body(final_bytes)
-        };
-        let mut resp = Response::new(body);
-        let headers = resp.headers_mut();
-        headers.reserve(8);
-        headers.insert(CONTENT_TYPE, content_type);
-        headers.insert(ETAG, etag_hdr);
-        headers.insert(CONTENT_LENGTH, content_len_hdr);
-        if applied_enc.is_none() {
-            headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-        }
-        if let Some(lm) = &cached.last_modified {
-            headers.insert(LAST_MODIFIED, lm.clone());
-        }
-        if let Some(cc) = cache_control {
-            headers.insert(CACHE_CONTROL, cc.clone());
-        }
-        if let Some(enc) = applied_enc {
-            headers.insert(CONTENT_ENCODING, enc.header_value());
-        }
-        if vary_accept_encoding {
-            headers.insert(VARY, HeaderValue::from_static("Accept-Encoding"));
-        }
-        resp
+        Self::finalize_buffered_hit_response(
+            &cached,
+            content_type,
+            cache_control,
+            (final_bytes, content_len_hdr, applied_enc),
+            vary_accept_encoding,
+            is_head,
+        )
     }
 
     async fn serve_streamed(
@@ -1975,7 +1911,7 @@ fn build_streamed_response(
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, content_type)
         .header(ETAG, etag)
-        .header(CONTENT_LENGTH, fp.len.to_string());
+        .header(CONTENT_LENGTH, HeaderValue::from(fp.len));
     if content_encoding.is_none() {
         builder = builder.header(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     }
@@ -2078,10 +2014,6 @@ enum SubpathReject {
     Hidden,
 }
 
-fn hex_val(b: u8) -> Option<u8> {
-    crate::util::hex_nibble(b)
-}
-
 /// Zero-allocation check for clean ASCII subpaths (no `%`, `//`, `\`, `:`, control bytes, `.`,
 /// `..`, or dotfiles when `!allow_hidden`). Returns `Some(sub_path)` when `sub_path` is already
 /// identical to `decoded.normalized_url`, allowing a zero-alloc `routes` cache lookup.
@@ -2096,7 +2028,7 @@ fn fast_validate_clean_subpath(sub_path: &str, allow_hidden: bool) -> Option<&st
     for (i, &b) in bytes.iter().enumerate().skip(1) {
         if b == b'/' {
             if prev_slash {
-                return None; // double slash `//`
+                return None;
             }
             let seg = &bytes[seg_start..i];
             if seg == b"." || seg == b".." || (!allow_hidden && seg[0] == b'.') {
@@ -2188,7 +2120,10 @@ fn percent_decode_segment(raw: &str) -> Result<String, SubpathReject> {
             if i + 2 >= bytes.len() {
                 return Err(SubpathReject::BadRequest);
             }
-            let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) else {
+            let (Some(hi), Some(lo)) = (
+                crate::util::hex_nibble(bytes[i + 1]),
+                crate::util::hex_nibble(bytes[i + 2]),
+            ) else {
                 return Err(SubpathReject::BadRequest);
             };
             let decoded = (hi << 4) | lo;

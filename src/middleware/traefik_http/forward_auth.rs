@@ -11,7 +11,7 @@ use crate::proxy::l7::client::{
 use crate::proxy::l7::{full_body, ProxyBody};
 use crate::regex_engine::SimpleRegex;
 use bytes::Bytes;
-use http::header::{HeaderMap, HeaderName, HeaderValue, CONNECTION, CONTENT_LENGTH, SET_COOKIE};
+use http::header::{HeaderMap, HeaderName, HeaderValue, SET_COOKIE};
 use http::{Method, Request, Response, StatusCode, Uri};
 use std::net::IpAddr;
 use std::time::Duration;
@@ -395,7 +395,6 @@ impl CompiledForwardAuth {
         let (resp_parts, resp_body) = resp.into_parts();
 
         if status.is_success() {
-            // Drain/drop auth response body safely (bounded) or just drop.
             drop(resp_body);
 
             let mut mutation = ForwardAuthMutation {
@@ -473,8 +472,6 @@ impl CompiledForwardAuth {
         let out_hdrs = out_resp.headers_mut();
         for (name, val) in resp_parts.headers.iter() {
             if is_hop_by_hop_or_framing(name.as_str())
-                || *name == CONNECTION
-                || *name == CONTENT_LENGTH
                 || resp_conn_nominated.iter().any(|c| c == name)
             {
                 continue;

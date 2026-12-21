@@ -16,45 +16,16 @@ type FastMap<K, V> = HashMap<K, V, SeededFastBuildHasher>;
 #[inline(never)]
 fn with_canonical_ipv6<R>(inner: &str, f: impl FnOnce(&str) -> Option<R>) -> Option<R> {
     let addr = inner.parse::<Ipv6Addr>().ok()?;
-    let mut buf = [0u8; 48];
-    struct BufWriter<'a> {
-        buf: &'a mut [u8],
-        len: usize,
-    }
-    impl std::fmt::Write for BufWriter<'_> {
-        fn write_str(&mut self, s: &str) -> std::fmt::Result {
-            let b = s.as_bytes();
-            if self.len + b.len() > self.buf.len() {
-                return Err(std::fmt::Error);
-            }
-            self.buf[self.len..self.len + b.len()].copy_from_slice(b);
-            self.len += b.len();
-            Ok(())
-        }
-    }
-    let mut w = BufWriter {
-        buf: &mut buf,
-        len: 0,
-    };
+    let mut w = crate::util::StackBuf::<48>::new();
     write!(&mut w, "[{addr}]").ok()?;
-    let len = w.len;
-    let s = std::str::from_utf8(&buf[..len]).ok()?;
+    let s = std::str::from_utf8(w.as_bytes()).ok()?;
     f(s)
 }
 
 #[cold]
 #[inline(never)]
 fn with_lowercased_host<R>(host: &str, f: impl FnOnce(&str) -> Option<R>) -> Option<R> {
-    let bytes = host.as_bytes();
-    if bytes.len() > 253 {
-        return None;
-    }
-    let mut buf = [0u8; 253];
-    for (dst, &src) in buf.iter_mut().zip(bytes.iter()) {
-        *dst = src.to_ascii_lowercase();
-    }
-    let lowered = std::str::from_utf8(&buf[..bytes.len()]).ok()?;
-    f(lowered)
+    crate::util::with_ascii_lowercased_253(host, f)?
 }
 
 enum ValidatedHost<'a> {
@@ -253,11 +224,6 @@ pub(crate) fn is_valid_request_host_bytes(raw: &[u8]) -> bool {
     validate_request_host_bytes_str(raw).is_some()
 }
 
-#[inline]
-fn decode_hex_nibble(b: u8) -> Option<u8> {
-    crate::util::hex_nibble(b)
-}
-
 /// Zero-allocation comparison of a raw percent-encoded query key/value against an expected string.
 /// Fast-rejects by length before decoding and streams byte-by-byte without heap allocation.
 #[inline]
@@ -277,9 +243,10 @@ fn percent_decoded_eq(raw: &str, expected: &str) -> bool {
             return false;
         }
         let decoded = if rb[ri] == b'%' && ri + 2 < rb.len() {
-            if let (Some(hi), Some(lo)) =
-                (decode_hex_nibble(rb[ri + 1]), decode_hex_nibble(rb[ri + 2]))
-            {
+            if let (Some(hi), Some(lo)) = (
+                crate::util::hex_nibble(rb[ri + 1]),
+                crate::util::hex_nibble(rb[ri + 2]),
+            ) {
                 ri += 3;
                 (hi << 4) | lo
             } else {
@@ -723,12 +690,10 @@ impl<T> MethodMap<T> {
         T: Default,
     {
         if let Some(idx) = std_method_idx(&method) {
-            let slot = &mut self.std_slots[idx];
-            if slot.is_none() {
+            return self.std_slots[idx].get_or_insert_with(|| {
                 self.len += 1;
-                *slot = Some(T::default());
-            }
-            return slot.as_mut().unwrap();
+                T::default()
+            });
         }
         let map = self.other.get_or_insert_with(|| Box::new(HashMap::new()));
         match map.entry(method) {
@@ -1186,6 +1151,7 @@ impl MethodRouter {
 }
 
 /// Per-listener-protocol routing table partitioned by exact host, wildcard suffix, and unscoped default.
+#[derive(Default)]
 struct RouterTable {
     exact_hosts: FastMap<String, MethodRouter>,
     /// Keyed by lowercase suffix after `*.` (e.g. `"example.com"` for `"*.example.com"`).
@@ -1396,16 +1362,9 @@ impl TraefikProtocolIndex {
         if self.by_host.is_empty() || clean_host.is_empty() || clean_host.len() > 253 {
             return None;
         }
-        let has_upper = clean_host.bytes().any(|b| b.is_ascii_uppercase());
-        if !has_upper {
-            return self.by_host.get(clean_host).map(Vec::as_slice);
-        }
-        let mut stack_buf = [0u8; 253];
-        for (dst, src) in stack_buf.iter_mut().zip(clean_host.bytes()) {
-            *dst = src.to_ascii_lowercase();
-        }
-        let lower = std::str::from_utf8(&stack_buf[..clean_host.len()]).ok()?;
-        self.by_host.get(lower).map(Vec::as_slice)
+        crate::util::with_ascii_lowercased_253(clean_host, |lower| {
+            self.by_host.get(lower).map(Vec::as_slice)
+        })?
     }
 }
 
@@ -1509,7 +1468,7 @@ impl Router {
             }
         }
         Self {
-            http: RouterTable::build(std::iter::empty()).expect("empty RouterTable must build"),
+            http: RouterTable::default(),
             https: None,
             default_backend: None,
             traefik_routes: routes,

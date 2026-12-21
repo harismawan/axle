@@ -141,7 +141,7 @@ pub fn parse_go_duration(raw: &str) -> Option<Duration> {
         };
 
         let int_ns = int_val.checked_mul(mult)?;
-        total_nanos = total_nanos.saturating_add(int_ns);
+        total_nanos = total_nanos.checked_add(int_ns)?;
 
         if frac_end > frac_start {
             let mut frac_num: u128 = 0;
@@ -151,11 +151,11 @@ pub fn parse_go_duration(raw: &str) -> Option<Duration> {
                 frac_den *= 10;
             }
             let frac_ns = frac_num.saturating_mul(mult) / frac_den;
-            total_nanos = total_nanos.saturating_add(frac_ns);
+            total_nanos = total_nanos.checked_add(frac_ns)?;
         }
     }
 
-    let secs = (total_nanos / 1_000_000_000).min(u64::MAX as u128) as u64;
+    let secs = u64::try_from(total_nanos / 1_000_000_000).ok()?;
     let sub_nanos = (total_nanos % 1_000_000_000) as u32;
     Some(Duration::new(secs, sub_nanos))
 }
@@ -365,5 +365,7 @@ mod tests {
             parse_go_duration("15m30.5s"),
             Some(Duration::new(930, 500_000_000))
         );
+        // Seconds exceeding u64::MAX must return None instead of silently clamping
+        assert_eq!(parse_go_duration("18446744073709551616s"), None);
     }
 }

@@ -783,7 +783,74 @@ pub(crate) fn config_fingerprint(cfg: &crate::config::GatewayConfig) -> Option<V
     // Convert via `serde_json::Value` (BTreeMap keys) so HashMap fields serialize deterministically.
     let val = serde_json::to_value(cfg).ok()?;
     let bytes = serde_json::to_vec(&val).ok()?;
-    Some(Sha256::digest(&bytes).to_vec())
+    let mut hasher = Sha256::new();
+    hasher.update((bytes.len() as u64).to_be_bytes());
+    hasher.update(&bytes);
+    // Explicitly hash `#[serde(skip)]` fields populated by `k8s/translator.rs` so Gateway API
+    // `RequestHeaderModifier.add`, `ResponseHeaderModifier.add`, and `URLRewrite.ReplacePrefixMatch`
+    // changes always trigger live hot-reload.
+    let update_str = |h: &mut Sha256, s: &str| {
+        h.update((s.len() as u64).to_be_bytes());
+        h.update(s.as_bytes());
+    };
+    let update_pairs = |h: &mut Sha256, pairs: &[(String, String)]| {
+        h.update((pairs.len() as u64).to_be_bytes());
+        for (k, v) in pairs {
+            update_str(h, k);
+            update_str(h, v);
+        }
+    };
+    let update_json = |h: &mut Sha256, bytes: &[u8]| {
+        h.update((bytes.len() as u64).to_be_bytes());
+        h.update(bytes);
+    };
+    let update_replace_prefix = |h: &mut Sha256, rp: &Option<(String, String)>| match rp {
+        Some((from, to)) => {
+            h.update([1u8]);
+            update_str(h, from);
+            update_str(h, to);
+        }
+        None => h.update([0u8]),
+    };
+    let update_backends = |h: &mut Sha256, backends: &[crate::config::BackendConfig]| {
+        h.update((backends.len() as u64).to_be_bytes());
+        for b in backends {
+            update_replace_prefix(h, &b.replace_prefix);
+        }
+    };
+    hasher.update((cfg.endpoints.len() as u64).to_be_bytes());
+    for ep in &cfg.endpoints {
+        update_pairs(&mut hasher, &ep.extra_add_request_headers);
+        update_pairs(&mut hasher, &ep.extra_response_headers);
+        update_backends(&mut hasher, &ep.backends);
+        // `fallback_backends` and `extra_mirrors` are `#[serde(skip)]` on `EndpointConfig`, so
+        // hash both their full serialized contents and their `replace_prefix` fields.
+        let fb_val = serde_json::to_value(&ep.fallback_backends).ok()?;
+        let fb_bytes = serde_json::to_vec(&fb_val).ok()?;
+        update_json(&mut hasher, &fb_bytes);
+        update_backends(&mut hasher, &ep.fallback_backends);
+        match &ep.mirror {
+            Some(m) => {
+                hasher.update([1u8]);
+                update_replace_prefix(&mut hasher, &m.backend.replace_prefix);
+            }
+            None => hasher.update([0u8]),
+        }
+        let em_val = serde_json::to_value(&ep.extra_mirrors).ok()?;
+        let em_bytes = serde_json::to_vec(&em_val).ok()?;
+        update_json(&mut hasher, &em_bytes);
+        hasher.update((ep.extra_mirrors.len() as u64).to_be_bytes());
+        for m in &ep.extra_mirrors {
+            update_replace_prefix(&mut hasher, &m.backend.replace_prefix);
+        }
+    }
+    if let Some(def) = &cfg.default_backend {
+        hasher.update([1u8]);
+        update_backends(&mut hasher, std::slice::from_ref(def));
+    } else {
+        hasher.update([0u8]);
+    }
+    Some(hasher.finalize().to_vec())
 }
 
 fn cert_fingerprint(certs: &[crate::tls::PemCertEntry]) -> Vec<u8> {
@@ -872,6 +939,108 @@ endpoints:
             cache.len(),
             2,
             "distinct parentRef ports must not collide in transition_times cache"
+        );
+    }
+
+    #[test]
+    fn config_fingerprint_detects_serde_skip_fields() {
+        let yaml = r#"
+version: 1
+server:
+  listen: "127.0.0.1:8080"
+endpoints:
+  - path: "/api"
+    method: "GET"
+    backends:
+      - hosts: ["http://127.0.0.1:9001"]
+"#;
+        let base = GatewayConfig::from_yaml_str(yaml).expect("valid yaml");
+        let base_fp = config_fingerprint(&base).expect("base fp");
+
+        let mut with_req_add = base.clone();
+        with_req_add.endpoints[0]
+            .extra_add_request_headers
+            .push(("X-Added".into(), "v1".into()));
+        assert_ne!(
+            config_fingerprint(&with_req_add).expect("req add fp"),
+            base_fp,
+            "extra_add_request_headers must affect config_fingerprint"
+        );
+
+        let mut with_resp_add = base.clone();
+        with_resp_add.endpoints[0]
+            .extra_response_headers
+            .push(("X-Resp-Added".into(), "v1".into()));
+        assert_ne!(
+            config_fingerprint(&with_resp_add).expect("resp add fp"),
+            base_fp,
+            "extra_response_headers must affect config_fingerprint"
+        );
+
+        let mut with_replace = base.clone();
+        with_replace.endpoints[0].backends[0].replace_prefix = Some(("/api".into(), "/v2".into()));
+        assert_ne!(
+            config_fingerprint(&with_replace).expect("replace_prefix fp"),
+            base_fp,
+            "backend replace_prefix must affect config_fingerprint"
+        );
+
+        let mut with_mirror_rp = base.clone();
+        with_mirror_rp.endpoints[0].mirror = Some(crate::config::MirrorConfig {
+            backend: crate::config::BackendConfig {
+                hosts: vec![crate::config::HostEntry::Url(
+                    "http://127.0.0.1:9002".into(),
+                )],
+                ..Default::default()
+            },
+            percentage: 10.0,
+            max_body_size: None,
+        });
+        let mirror_base_fp = config_fingerprint(&with_mirror_rp).expect("mirror base fp");
+        with_mirror_rp.endpoints[0]
+            .mirror
+            .as_mut()
+            .unwrap()
+            .backend
+            .replace_prefix = Some(("/api".into(), "/shadow".into()));
+        assert_ne!(
+            config_fingerprint(&with_mirror_rp).expect("mirror replace_prefix fp"),
+            mirror_base_fp,
+            "mirror.backend.replace_prefix must affect config_fingerprint"
+        );
+
+        let mut with_fb = base.clone();
+        with_fb.endpoints[0]
+            .fallback_backends
+            .push(crate::config::BackendConfig {
+                hosts: vec![crate::config::HostEntry::Url(
+                    "http://127.0.0.1:9003".into(),
+                )],
+                ..Default::default()
+            });
+        assert_ne!(
+            config_fingerprint(&with_fb).expect("fallback_backends fp"),
+            base_fp,
+            "fallback_backends hosts must affect config_fingerprint"
+        );
+
+        let mut with_extra_mirror = base;
+        with_extra_mirror.endpoints[0]
+            .extra_mirrors
+            .push(crate::config::MirrorConfig {
+                backend: crate::config::BackendConfig {
+                    hosts: vec![crate::config::HostEntry::Url(
+                        "http://127.0.0.1:9004".into(),
+                    )],
+                    ..Default::default()
+                },
+                percentage: 5.0,
+                max_body_size: None,
+            });
+        assert_ne!(
+            config_fingerprint(&with_extra_mirror).expect("extra_mirrors fp"),
+            base_fp,
+            "extra_mirrors must affect config_fingerprint"
         );
     }
 }

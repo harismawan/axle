@@ -121,15 +121,8 @@ fn acme_http_err(context: &str, resp: &AcmeHttpResp) -> AcmeIssueError {
 }
 
 use crate::util::{
-    civil_utc_to_unix, parse_ascii_digits_i64, parse_ascii_digits_u32, parse_imf_fixdate_unix,
+    civil_utc_to_unix, is_loopback_host, parse_ascii_digits, parse_imf_fixdate_unix,
 };
-
-fn parse_ascii_digits_u64(s: &str) -> Option<u64> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    s.parse::<u64>().ok()
-}
 
 /// Extract a retry delay from an ACME 429/503 response (`Retry-After` header delta-seconds or
 /// IMF-fixdate, falling back to Let's Encrypt's `"retry after YYYY-MM-DD HH:MM:SS UTC"` detail).
@@ -142,7 +135,7 @@ pub(crate) fn parse_retry_after(
     let now_secs = now.duration_since(UNIX_EPOCH).ok()?.as_secs();
     if let Some(raw) = headers.get(RETRY_AFTER).and_then(|v| v.to_str().ok()) {
         let trimmed = raw.trim();
-        if let Some(secs) = parse_ascii_digits_u64(trimmed) {
+        if let Some(secs) = parse_ascii_digits::<u64>(trimmed) {
             return Some(Duration::from_secs(secs));
         }
         if let Some(target_secs) = parse_imf_fixdate_unix(trimmed) {
@@ -192,22 +185,22 @@ fn parse_le_retry_after_utc(text: &str) -> Option<u64> {
         {
             continue;
         }
-        let Some(year) = parse_ascii_digits_i64(&candidate[0..4]) else {
+        let Some(year) = parse_ascii_digits::<i64>(&candidate[0..4]) else {
             continue;
         };
-        let Some(month) = parse_ascii_digits_u32(&candidate[5..7]) else {
+        let Some(month) = parse_ascii_digits::<u32>(&candidate[5..7]) else {
             continue;
         };
-        let Some(day) = parse_ascii_digits_u32(&candidate[8..10]) else {
+        let Some(day) = parse_ascii_digits::<u32>(&candidate[8..10]) else {
             continue;
         };
-        let Some(hour) = parse_ascii_digits_u32(&candidate[11..13]) else {
+        let Some(hour) = parse_ascii_digits::<u32>(&candidate[11..13]) else {
             continue;
         };
-        let Some(min) = parse_ascii_digits_u32(&candidate[14..16]) else {
+        let Some(min) = parse_ascii_digits::<u32>(&candidate[14..16]) else {
             continue;
         };
-        let Some(sec) = parse_ascii_digits_u32(&candidate[17..19]) else {
+        let Some(sec) = parse_ascii_digits::<u32>(&candidate[17..19]) else {
             continue;
         };
         if let Some(secs) = civil_utc_to_unix(year, month, day, hour, min, sec) {
@@ -276,13 +269,6 @@ pub struct AcmeClient {
     account_key: P256Key,
     account_kid: String,
     cached_nonce: Mutex<Option<String>>,
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    let h = host.trim_start_matches('[').trim_end_matches(']');
-    h.eq_ignore_ascii_case("localhost")
-        || h.parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Validate that an ACME directory URL uses `https://` (or `http://` only for local loopback tests),
@@ -518,176 +504,18 @@ impl AcmeClient {
 
         let thumbprint = self.account_key.jwk_thumbprint();
 
-        // Fulfill each authorization challenge
         for authz_url in &order.authorizations {
-            let authz_resp = self.jws_post(authz_url, None, false).await?;
-            if !authz_resp.status.is_success() {
-                return Err(acme_http_err("ACME authz fetch failed", &authz_resp));
-            }
-            let authz: AuthzResponse = serde_json::from_slice(&authz_resp.body)
-                .map_err(|e| format!("failed to parse ACME authz JSON: {e}"))?;
-            if authz.status == "valid" {
-                continue;
-            }
-
-            let authz_domain = authz
-                .identifier
-                .value
-                .trim()
-                .trim_end_matches('.')
-                .to_ascii_lowercase();
-            let matches_requested = !authz_domain.is_empty()
-                && domains.iter().any(|d| {
-                    let norm = d.trim().trim_end_matches('.').to_ascii_lowercase();
-                    let bare = norm.strip_prefix("*.").unwrap_or(&norm);
-                    bare == authz_domain
-                });
-            if !matches_requested {
-                return Err(format!(
-                    "ACME server returned authorization identifier '{}' not in requested domains",
-                    authz.identifier.value
-                )
-                .into());
-            }
-
-            let is_wildcard = authz.wildcard
-                || domains.iter().any(|d| {
-                    let norm = d.trim().trim_end_matches('.').to_ascii_lowercase();
-                    norm.strip_prefix("*.") == Some(authz_domain.as_str())
-                });
-
-            let selected = if is_wildcard {
-                if matches!(
-                    opts.challenge_type,
-                    AcmeChallengeType::Http01 | AcmeChallengeType::TlsAlpn01
-                ) {
-                    return Err(format!(
-                        "wildcard domain '{}' requires dns-01 challenge (cannot use {})",
-                        authz.identifier.value,
-                        opts.challenge_type.as_str()
-                    )
-                    .into());
-                }
-                AcmeChallengeType::Dns01
-            } else {
-                match opts.challenge_type {
-                    AcmeChallengeType::Auto => {
-                        if dns_provider.is_some() {
-                            AcmeChallengeType::Dns01
-                        } else if opts.http_listener_enabled {
-                            AcmeChallengeType::Http01
-                        } else {
-                            AcmeChallengeType::TlsAlpn01
-                        }
-                    }
-                    explicit => explicit,
-                }
-            };
-
-            match selected {
-                AcmeChallengeType::Dns01 => {
-                    let dns = dns_provider.ok_or_else(|| {
-                        format!(
-                            "domain '{}' requires DNS-01 challenge, but no DNS-01 provider is configured (set --acme-dns-provider / provider env vars, --acme-dns-webhook-url, or --acme-dns-hook)",
-                            authz.identifier.value
-                        )
-                    })?;
-                    let chal = authz
-                        .challenges
-                        .iter()
-                        .find(|c| c.challenge_type == "dns-01")
-                        .ok_or_else(|| {
-                            format!(
-                                "ACME server offered no dns-01 challenge for '{}'",
-                                authz.identifier.value
-                            )
-                        })?;
-                    if !crate::acme::challenge::is_valid_acme_token(&chal.token) {
-                        return Err(format!(
-                            "ACME server returned invalid dns-01 challenge token for '{}'",
-                            authz.identifier.value
-                        )
-                        .into());
-                    }
-                    let key_auth = format!("{}.{thumbprint}", chal.token);
-                    let txt_value = BASE64_URL.encode(Sha256::digest(key_auth.as_bytes()));
-                    let handle = dns
-                        .present(&self.http, &authz.identifier.value, &txt_value)
-                        .await?;
-
-                    if !opts.dns_propagation_delay.is_zero() {
-                        tokio::time::sleep(opts.dns_propagation_delay).await;
-                    }
-                    let res = self.trigger_and_poll_authz(&chal.url, authz_url).await;
-                    dns.cleanup(&self.http, handle).await;
-                    res?;
-                }
-                AcmeChallengeType::TlsAlpn01 => {
-                    let chal = authz
-                        .challenges
-                        .iter()
-                        .find(|c| c.challenge_type == "tls-alpn-01")
-                        .ok_or_else(|| {
-                            format!(
-                                "ACME server offered no tls-alpn-01 challenge for '{}'",
-                                authz.identifier.value
-                            )
-                        })?;
-                    if !crate::acme::challenge::is_valid_acme_token(&chal.token) {
-                        return Err(format!(
-                            "ACME server returned invalid tls-alpn-01 challenge token for '{}'",
-                            authz.identifier.value
-                        )
-                        .into());
-                    }
-                    let key_auth = format!("{}.{thumbprint}", chal.token);
-                    let cert = generate_tls_alpn01_cert(&authz.identifier.value, &key_auth)?;
-                    let _alpn_guard =
-                        challenge_store.insert_tls_alpn_guarded(&authz.identifier.value, cert);
-                    self.trigger_and_poll_authz(&chal.url, authz_url).await?;
-                }
-                AcmeChallengeType::Http01 | AcmeChallengeType::Auto => {
-                    if !opts.http_listener_enabled {
-                        return Err(format!(
-                            "domain '{}' selected http-01 ACME challenge, but plain HTTP listener is disabled (--http-listen=none); configure --acme-challenge=tlsalpn01 or dns01",
-                            authz.identifier.value
-                        )
-                        .into());
-                    }
-                    let chal = authz
-                        .challenges
-                        .iter()
-                        .find(|c| c.challenge_type == "http-01")
-                        .ok_or_else(|| {
-                            format!(
-                                "ACME server offered no http-01 challenge for '{}'",
-                                authz.identifier.value
-                            )
-                        })?;
-                    if !crate::acme::challenge::is_valid_acme_token(&chal.token) {
-                        return Err(format!(
-                            "ACME server returned invalid http-01 challenge token for '{}'",
-                            authz.identifier.value
-                        )
-                        .into());
-                    }
-                    let key_auth = format!("{}.{thumbprint}", chal.token);
-                    challenge_store.insert_for_domain(
-                        &authz.identifier.value,
-                        chal.token.clone(),
-                        key_auth,
-                    );
-                    let _cleanup_guard = ChallengeCleanupGuard {
-                        store: challenge_store,
-                        domain: authz.identifier.value.clone(),
-                        token: chal.token.clone(),
-                    };
-                    self.trigger_and_poll_authz(&chal.url, authz_url).await?;
-                }
-            }
+            self.fulfill_authorization(
+                authz_url,
+                domains,
+                &thumbprint,
+                challenge_store,
+                dns_provider,
+                &opts,
+            )
+            .await?;
         }
 
-        // Generate fresh leaf ECDSA P-256 key & CSR
         let leaf_key = P256Key::generate()?;
         let csr_der = leaf_key.build_csr_der(domains)?;
         let finalize_payload = serde_json::json!({
@@ -705,37 +533,9 @@ impl AcmeClient {
             order = fin_order;
         }
 
-        // Poll order until status == "valid" and certificate URL is present
-        if !(order.status == "valid" && order.certificate.is_some()) {
-            for _ in 0..AUTHZ_POLL_ATTEMPTS {
-                let poll_resp = self.jws_post(&order_url, None, false).await?;
-                if poll_resp.status == StatusCode::TOO_MANY_REQUESTS
-                    || poll_resp.status == StatusCode::SERVICE_UNAVAILABLE
-                {
-                    return Err(acme_http_err("ACME order poll rate-limited", &poll_resp));
-                }
-                if poll_resp.status.is_client_error() {
-                    return Err(acme_http_err("ACME order poll failed", &poll_resp));
-                }
-                if poll_resp.status.is_success() {
-                    if let Ok(o) = serde_json::from_slice::<OrderResponse>(&poll_resp.body) {
-                        order = o;
-                        if order.status == "valid" && order.certificate.is_some() {
-                            break;
-                        }
-                        if order.status == "invalid" {
-                            return Err(format!(
-                                "ACME order became invalid for {:?}: {}",
-                                domains,
-                                String::from_utf8_lossy(&poll_resp.body)
-                            )
-                            .into());
-                        }
-                    }
-                }
-                tokio::time::sleep(AUTHZ_POLL_INTERVAL).await;
-            }
-        }
+        order = self
+            .poll_order_until_valid(&order_url, order, domains)
+            .await?;
 
         let cert_url = order
             .certificate
@@ -753,6 +553,193 @@ impl AcmeClient {
             cert_resp.body.to_vec(),
             leaf_key.to_pkcs8_pem().into_bytes(),
         ))
+    }
+
+    async fn fulfill_authorization(
+        &self,
+        authz_url: &str,
+        domains: &[String],
+        thumbprint: &str,
+        challenge_store: &AcmeChallengeStore,
+        dns_provider: Option<&Dns01Provider>,
+        opts: &AcmeIssueOptions,
+    ) -> Result<(), AcmeIssueError> {
+        let authz_resp = self.jws_post(authz_url, None, false).await?;
+        if !authz_resp.status.is_success() {
+            return Err(acme_http_err("ACME authz fetch failed", &authz_resp));
+        }
+        let authz: AuthzResponse = serde_json::from_slice(&authz_resp.body)
+            .map_err(|e| format!("failed to parse ACME authz JSON: {e}"))?;
+        if authz.status == "valid" {
+            return Ok(());
+        }
+
+        let authz_domain = authz
+            .identifier
+            .value
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        let matches_requested = !authz_domain.is_empty()
+            && domains.iter().any(|d| {
+                let norm = d.trim().trim_end_matches('.').to_ascii_lowercase();
+                let bare = norm.strip_prefix("*.").unwrap_or(&norm);
+                bare == authz_domain
+            });
+        if !matches_requested {
+            return Err(format!(
+                "ACME server returned authorization identifier '{}' not in requested domains",
+                authz.identifier.value
+            )
+            .into());
+        }
+
+        let is_wildcard = authz.wildcard
+            || domains.iter().any(|d| {
+                let norm = d.trim().trim_end_matches('.').to_ascii_lowercase();
+                norm.strip_prefix("*.") == Some(authz_domain.as_str())
+            });
+
+        let selected = if is_wildcard {
+            if matches!(
+                opts.challenge_type,
+                AcmeChallengeType::Http01 | AcmeChallengeType::TlsAlpn01
+            ) {
+                return Err(format!(
+                    "wildcard domain '{}' requires dns-01 challenge (cannot use {})",
+                    authz.identifier.value,
+                    opts.challenge_type.as_str()
+                )
+                .into());
+            }
+            AcmeChallengeType::Dns01
+        } else {
+            match opts.challenge_type {
+                AcmeChallengeType::Auto => {
+                    if dns_provider.is_some() {
+                        AcmeChallengeType::Dns01
+                    } else if opts.http_listener_enabled {
+                        AcmeChallengeType::Http01
+                    } else {
+                        AcmeChallengeType::TlsAlpn01
+                    }
+                }
+                explicit => explicit,
+            }
+        };
+
+        let find_challenge = |chal_type: &str| -> Result<(&Challenge, String), AcmeIssueError> {
+            let chal = authz
+                .challenges
+                .iter()
+                .find(|c| c.challenge_type == chal_type)
+                .ok_or_else(|| {
+                    format!(
+                        "ACME server offered no {chal_type} challenge for '{}'",
+                        authz.identifier.value
+                    )
+                })?;
+            if !crate::acme::challenge::is_valid_acme_token(&chal.token) {
+                return Err(format!(
+                    "ACME server returned invalid {chal_type} challenge token for '{}'",
+                    authz.identifier.value
+                )
+                .into());
+            }
+            let key_auth = format!("{}.{thumbprint}", chal.token);
+            Ok((chal, key_auth))
+        };
+
+        match selected {
+            AcmeChallengeType::Dns01 => {
+                let dns = dns_provider.ok_or_else(|| {
+                    format!(
+                        "domain '{}' requires DNS-01 challenge, but no DNS-01 provider is configured (set --acme-dns-provider / provider env vars, --acme-dns-webhook-url, or --acme-dns-hook)",
+                        authz.identifier.value
+                    )
+                })?;
+                let (chal, key_auth) = find_challenge("dns-01")?;
+                let txt_value = BASE64_URL.encode(Sha256::digest(key_auth.as_bytes()));
+                let handle = dns
+                    .present(&self.http, &authz.identifier.value, &txt_value)
+                    .await?;
+
+                if !opts.dns_propagation_delay.is_zero() {
+                    tokio::time::sleep(opts.dns_propagation_delay).await;
+                }
+                let res = self.trigger_and_poll_authz(&chal.url, authz_url).await;
+                dns.cleanup(&self.http, handle).await;
+                res
+            }
+            AcmeChallengeType::TlsAlpn01 => {
+                let (chal, key_auth) = find_challenge("tls-alpn-01")?;
+                let cert = generate_tls_alpn01_cert(&authz.identifier.value, &key_auth)?;
+                let _alpn_guard =
+                    challenge_store.insert_tls_alpn_guarded(&authz.identifier.value, cert);
+                self.trigger_and_poll_authz(&chal.url, authz_url).await
+            }
+            AcmeChallengeType::Http01 | AcmeChallengeType::Auto => {
+                if !opts.http_listener_enabled {
+                    return Err(format!(
+                        "domain '{}' selected http-01 ACME challenge, but plain HTTP listener is disabled (--http-listen=none); configure --acme-challenge=tlsalpn01 or dns01",
+                        authz.identifier.value
+                    )
+                    .into());
+                }
+                let (chal, key_auth) = find_challenge("http-01")?;
+                challenge_store.insert_for_domain(
+                    &authz.identifier.value,
+                    chal.token.clone(),
+                    key_auth,
+                );
+                let _cleanup_guard = ChallengeCleanupGuard {
+                    store: challenge_store,
+                    domain: authz.identifier.value.clone(),
+                    token: chal.token.clone(),
+                };
+                self.trigger_and_poll_authz(&chal.url, authz_url).await
+            }
+        }
+    }
+
+    async fn poll_order_until_valid(
+        &self,
+        order_url: &str,
+        mut order: OrderResponse,
+        domains: &[String],
+    ) -> Result<OrderResponse, AcmeIssueError> {
+        if order.status == "valid" && order.certificate.is_some() {
+            return Ok(order);
+        }
+        for _ in 0..AUTHZ_POLL_ATTEMPTS {
+            let poll_resp = self.jws_post(order_url, None, false).await?;
+            if poll_resp.status == StatusCode::TOO_MANY_REQUESTS
+                || poll_resp.status == StatusCode::SERVICE_UNAVAILABLE
+            {
+                return Err(acme_http_err("ACME order poll rate-limited", &poll_resp));
+            }
+            if poll_resp.status.is_client_error() {
+                return Err(acme_http_err("ACME order poll failed", &poll_resp));
+            }
+            if poll_resp.status.is_success() {
+                if let Ok(o) = serde_json::from_slice::<OrderResponse>(&poll_resp.body) {
+                    order = o;
+                    if order.status == "valid" && order.certificate.is_some() {
+                        return Ok(order);
+                    }
+                    if order.status == "invalid" {
+                        return Err(format!(
+                            "ACME order became invalid for {:?}: {}",
+                            domains,
+                            String::from_utf8_lossy(&poll_resp.body)
+                        )
+                        .into());
+                    }
+                }
+            }
+            tokio::time::sleep(AUTHZ_POLL_INTERVAL).await;
+        }
+        Ok(order)
     }
 
     async fn trigger_and_poll_authz(
@@ -855,7 +842,8 @@ impl AcmeClient {
         let (expected_scheme, expected_authority) =
             validate_acme_directory_url(&self.directory_url)?;
         validate_acme_endpoint_url(url, &expected_scheme, &expected_authority)?;
-        for attempt in 0..3 {
+        let mut attempt = 0u8;
+        loop {
             let nonce = self.take_or_fetch_nonce().await?;
             let protected_json = if use_jwk {
                 serde_json::json!({
@@ -892,7 +880,8 @@ impl AcmeClient {
                 "payload": payload_b64,
                 "signature": sig_b64,
             });
-            let body_bytes = serde_json::to_vec(&jws_body).unwrap();
+            let body_bytes = serde_json::to_vec(&jws_body)
+                .map_err(|e| format!("failed to serialize JWS body: {e}"))?;
 
             let req = Request::builder()
                 .method(Method::POST)
@@ -928,6 +917,7 @@ impl AcmeClient {
                 && String::from_utf8_lossy(&body).contains("badNonce")
             {
                 debug!(url = %url, "ACME server returned badNonce; retrying with fresh nonce");
+                attempt += 1;
                 continue;
             }
             return Ok(AcmeHttpResp {
@@ -936,7 +926,6 @@ impl AcmeClient {
                 body,
             });
         }
-        unreachable!()
     }
 }
 

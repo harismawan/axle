@@ -138,10 +138,17 @@ impl CompiledInFlightReq {
                 None => InFlightKey::from_bytes(b""),
             },
             KeyExtractor::Host => {
-                let h = host
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .unwrap_or_default();
-                InFlightKey::from_bytes(h.as_bytes())
+                let trimmed = host.unwrap_or("").trim();
+                crate::router::with_normalized_host(trimmed, |norm| {
+                    Some(InFlightKey::from_bytes(norm.as_bytes()))
+                })
+                .unwrap_or_else(|| {
+                    let raw = crate::util::strip_host_port(trimmed);
+                    crate::util::with_ascii_lowercased_253(raw, |lower| {
+                        InFlightKey::from_bytes(lower.as_bytes())
+                    })
+                    .unwrap_or_else(|| InFlightKey::from_bytes(raw.to_ascii_lowercase().as_bytes()))
+                })
             }
         }
     }
@@ -273,5 +280,37 @@ mod tests {
         drop(g1);
         drop(g2);
         assert!(lim.shards.iter().all(|s| s.lock().is_empty()));
+
+        // Per-host keying must normalize case, strip :port, and RFC 5952-canonicalize IPv6
+        let host_lim = Arc::new(
+            CompiledInFlightReq::compile(&TraefikInFlightReq {
+                amount: 1,
+                source_criterion: Some(TraefikSourceCriterion {
+                    request_host: Some(true),
+                    ..Default::default()
+                }),
+            })
+            .unwrap(),
+        );
+        let empty = HeaderMap::new();
+        let gh = host_lim
+            .try_acquire(ip, ip, false, &empty, Some("Example.COM.:443"))
+            .expect("dns host");
+        assert!(host_lim
+            .try_acquire(ip, ip, false, &empty, Some("example.com"))
+            .is_none());
+        drop(gh);
+
+        let gv6 = host_lim
+            .try_acquire(ip, ip, false, &empty, Some("[::1]:8443"))
+            .expect("ipv6 host");
+        assert!(
+            host_lim
+                .try_acquire(ip, ip, false, &empty, Some("[0:0:0:0:0:0:0:1]"))
+                .is_none(),
+            "IPv6 variants must map to the same inFlightReq host bucket"
+        );
+        drop(gv6);
+        assert!(host_lim.shards.iter().all(|s| s.lock().is_empty()));
     }
 }

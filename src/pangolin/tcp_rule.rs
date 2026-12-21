@@ -1,10 +1,10 @@
 //! Traefik v3 TCP routing rule compiler and evaluator (`HostSNI`, `HostSNIRegexp`, `ClientIP`,
 //! boolean operators `&&`, `||`, `!`, and parentheses).
 
-use crate::middleware::badger::canonicalize_ip_net;
 use crate::pangolin::regex::SimpleRegex;
 use crate::pangolin::rule::{
-    extract_domains_from_host_regex, tokenize, Token, MAX_RULE_DEPTH, MAX_RULE_NODES,
+    compile_ci_host_regexes, compile_client_ip_nets, extract_domains_from_host_regex,
+    parse_bool_rule, BoolRuleAst,
 };
 use ipnet::IpNet;
 use std::net::IpAddr;
@@ -34,25 +34,22 @@ enum TcpRuleExpr {
     ClientIp(Vec<IpNet>),
 }
 
+impl BoolRuleAst for TcpRuleExpr {
+    fn and(items: Vec<Self>) -> Self {
+        Self::And(items)
+    }
+    fn or(items: Vec<Self>) -> Self {
+        Self::Or(items)
+    }
+    fn not(inner: Self) -> Self {
+        Self::Not(Box::new(inner))
+    }
+}
+
 impl TraefikTcpRule {
     /// Parse and compile a Traefik v3 TCP router rule string.
     pub fn parse(raw: &str) -> Result<Self, String> {
-        let tokens = tokenize(raw)?;
-        if tokens.is_empty() {
-            return Err("empty Traefik TCP rule".to_string());
-        }
-        let mut parser = TcpParser {
-            tokens: &tokens,
-            pos: 0,
-            nodes: 0,
-        };
-        let expr = parser.parse_or(0)?;
-        if parser.pos < parser.tokens.len() {
-            return Err(format!(
-                "unexpected trailing token {:?} in Traefik TCP rule '{raw}'",
-                parser.tokens[parser.pos]
-            ));
-        }
+        let expr = parse_bool_rule(raw, "Traefik TCP rule", compile_tcp_matcher)?;
         Ok(Self {
             raw: raw.to_string(),
             expr,
@@ -110,11 +107,9 @@ fn eval_tcp_expr(expr: &TcpRuleExpr, sni: Option<&str>, client_ip: IpAddr) -> bo
                 _ => false,
             }
         }
+        // HostSNIRegexp patterns are compiled with leading `(?i)`, so no allocation is needed.
         TcpRuleExpr::HostSniRegexp(res) => match sni {
-            Some(s) if !s.is_empty() => {
-                let lower = s.to_ascii_lowercase();
-                res.iter().any(|re| re.is_match(&lower))
-            }
+            Some(s) if !s.is_empty() => res.iter().any(|re| re.is_match(s)),
             _ => false,
         },
         TcpRuleExpr::ClientIp(nets) => nets.iter().any(|net| net.contains(&client_ip)),
@@ -155,121 +150,6 @@ fn collect_tcp_domains(expr: &TcpRuleExpr, out: &mut Vec<String>) {
     }
 }
 
-struct TcpParser<'a> {
-    tokens: &'a [Token],
-    pos: usize,
-    nodes: usize,
-}
-
-impl<'a> TcpParser<'a> {
-    fn bump_node(&mut self) -> Result<(), String> {
-        self.nodes += 1;
-        if self.nodes > MAX_RULE_NODES {
-            return Err("Traefik TCP rule complexity exceeded node limit".to_string());
-        }
-        Ok(())
-    }
-
-    fn peek(&self) -> Option<&'a Token> {
-        self.tokens.get(self.pos)
-    }
-
-    fn next(&mut self) -> Option<&'a Token> {
-        let tok = self.tokens.get(self.pos)?;
-        self.pos += 1;
-        Some(tok)
-    }
-
-    fn parse_or(&mut self, depth: usize) -> Result<TcpRuleExpr, String> {
-        if depth > MAX_RULE_DEPTH {
-            return Err("Traefik TCP rule nesting depth exceeded limit".to_string());
-        }
-        let first = self.parse_and(depth)?;
-        if !matches!(self.peek(), Some(Token::Or)) {
-            return Ok(first);
-        }
-        let mut items = vec![first];
-        while matches!(self.peek(), Some(Token::Or)) {
-            self.next();
-            self.bump_node()?;
-            items.push(self.parse_and(depth)?);
-        }
-        Ok(TcpRuleExpr::Or(items))
-    }
-
-    fn parse_and(&mut self, depth: usize) -> Result<TcpRuleExpr, String> {
-        let first = self.parse_unary(depth)?;
-        if !matches!(self.peek(), Some(Token::And)) {
-            return Ok(first);
-        }
-        let mut items = vec![first];
-        while matches!(self.peek(), Some(Token::And)) {
-            self.next();
-            self.bump_node()?;
-            items.push(self.parse_unary(depth)?);
-        }
-        Ok(TcpRuleExpr::And(items))
-    }
-
-    fn parse_unary(&mut self, depth: usize) -> Result<TcpRuleExpr, String> {
-        if depth > MAX_RULE_DEPTH {
-            return Err("Traefik TCP rule nesting depth exceeded limit".to_string());
-        }
-        if matches!(self.peek(), Some(Token::Not)) {
-            self.next();
-            self.bump_node()?;
-            let inner = self.parse_unary(depth + 1)?;
-            return Ok(TcpRuleExpr::Not(Box::new(inner)));
-        }
-        self.parse_primary(depth)
-    }
-
-    fn parse_primary(&mut self, depth: usize) -> Result<TcpRuleExpr, String> {
-        self.bump_node()?;
-        match self.next() {
-            Some(Token::LParen) => {
-                let expr = self.parse_or(depth + 1)?;
-                match self.next() {
-                    Some(Token::RParen) => Ok(expr),
-                    other => Err(format!("expected ')' in Traefik TCP rule, got {other:?}")),
-                }
-            }
-            Some(Token::Ident(name)) => {
-                if !matches!(self.next(), Some(Token::LParen)) {
-                    return Err(format!("expected '(' after TCP matcher '{name}'"));
-                }
-                let mut args = Vec::new();
-                if !matches!(self.peek(), Some(Token::RParen)) {
-                    loop {
-                        match self.next() {
-                            Some(Token::Str(s)) => args.push(s.clone()),
-                            other => {
-                                return Err(format!(
-                                    "expected string argument in {name}(...), got {other:?}"
-                                ));
-                            }
-                        }
-                        match self.peek() {
-                            Some(Token::Comma) => {
-                                self.next();
-                            }
-                            Some(Token::RParen) => break,
-                            other => {
-                                return Err(format!(
-                                    "expected ',' or ')' in {name}(...), got {other:?}"
-                                ));
-                            }
-                        }
-                    }
-                }
-                self.next(); // consume ')'
-                compile_tcp_matcher(name, args)
-            }
-            other => Err(format!("unexpected token {other:?} in Traefik TCP rule")),
-        }
-    }
-}
-
 fn compile_tcp_matcher(name: &str, args: Vec<String>) -> Result<TcpRuleExpr, String> {
     if args.is_empty() {
         return Err(format!(
@@ -294,32 +174,11 @@ fn compile_tcp_matcher(name: &str, args: Vec<String>) -> Result<TcpRuleExpr, Str
             }
             Ok(TcpRuleExpr::HostSni { hosts, wildcard })
         }
-        "HostSNIRegexp" => {
-            let mut compiled = Vec::with_capacity(args.len());
-            for raw in args {
-                let inner = raw.strip_prefix("(?i)").unwrap_or(&raw);
-                let pattern = format!("(?i){inner}");
-                let re = SimpleRegex::new(&pattern)
-                    .map_err(|e| format!("invalid HostSNIRegexp '{raw}': {e}"))?;
-                compiled.push(re);
-            }
-            Ok(TcpRuleExpr::HostSniRegexp(compiled))
-        }
-        "ClientIP" => {
-            let mut nets = Vec::with_capacity(args.len());
-            for raw in args {
-                let trimmed = raw.trim();
-                let net = if let Ok(n) = trimmed.parse::<IpNet>() {
-                    canonicalize_ip_net(n)
-                } else if let Ok(ip) = trimmed.parse::<IpAddr>() {
-                    IpNet::from(ip.to_canonical())
-                } else {
-                    return Err(format!("invalid ClientIP '{raw}'"));
-                };
-                nets.push(net);
-            }
-            Ok(TcpRuleExpr::ClientIp(nets))
-        }
+        "HostSNIRegexp" => Ok(TcpRuleExpr::HostSniRegexp(compile_ci_host_regexes(
+            args,
+            "HostSNIRegexp",
+        )?)),
+        "ClientIP" => Ok(TcpRuleExpr::ClientIp(compile_client_ip_nets(args)?)),
         other => Err(format!("unsupported Traefik TCP rule matcher '{other}'")),
     }
 }

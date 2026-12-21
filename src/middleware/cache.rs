@@ -2,6 +2,7 @@ use crate::middleware::compression::{
     CompiledCompression, Encoding, BROTLI_OFFLOAD_THRESHOLD, COMPRESS_OFFLOAD_THRESHOLD,
 };
 use crate::sharded_map::ShardedMap;
+use crate::util::{atomic_sub_saturating, atomic_try_add_bounded};
 use bytes::Bytes;
 use http::header::HeaderMap;
 use http::StatusCode;
@@ -16,35 +17,6 @@ const MAX_CACHE_ENTRIES: usize = 10_000;
 const MAX_SINGLE_ENTRY_CAP_BYTES: usize = 2 * 1024 * 1024; // 2 MiB hard per-entry cap
 const FIXED_ENTRY_OVERHEAD_BYTES: usize = 128;
 const MAX_PEER_EVICT_STEPS: usize = 64;
-
-#[inline]
-fn atomic_try_add_bounded(counter: &AtomicUsize, amount: usize, max: usize) -> bool {
-    let mut cur = counter.load(Ordering::Relaxed);
-    loop {
-        let Some(next) = cur.checked_add(amount) else {
-            return false;
-        };
-        if next > max {
-            return false;
-        }
-        match counter.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => return true,
-            Err(actual) => cur = actual,
-        }
-    }
-}
-
-#[inline]
-fn atomic_sub_saturating(counter: &AtomicUsize, amount: usize) {
-    let mut cur = counter.load(Ordering::Relaxed);
-    loop {
-        let next = cur.saturating_sub(amount);
-        match counter.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => break,
-            Err(actual) => cur = actual,
-        }
-    }
-}
 
 /// Gateway-wide cache byte budget shared across all endpoint caches.
 pub struct GlobalCacheBudget {

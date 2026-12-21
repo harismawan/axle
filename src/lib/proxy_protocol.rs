@@ -6,7 +6,7 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 
 /// HAProxy PROXY protocol v2 binary signature (12 bytes).
-const V2_SIGNATURE: &[u8; 12] = b"\r\n\r\n\0\r\nQUIT\n";
+pub(crate) const V2_SIGNATURE: &[u8; 12] = b"\r\n\r\n\0\r\nQUIT\n";
 /// HAProxy PROXY protocol v1 ASCII prefix (6 bytes).
 const V1_PREFIX: &[u8; 6] = b"PROXY ";
 /// Maximum v1 header length per HAProxy spec (107 bytes including `\r\n`).
@@ -159,7 +159,7 @@ pub async fn read_proxy_header<S: AsyncRead + Unpin>(
         Ok((header, PrefixedStream::new(buf, stream)))
     } else if buf.starts_with(V1_PREFIX) {
         loop {
-            if let Some(crlf_pos) = find_crlf(&buf) {
+            if let Some(crlf_pos) = crate::util::find_crlf(&buf) {
                 if crlf_pos + 2 > V1_MAX_LEN {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -200,10 +200,6 @@ pub async fn read_proxy_header<S: AsyncRead + Unpin>(
             "invalid PROXY protocol signature",
         ))
     }
-}
-
-fn find_crlf(buf: &[u8]) -> Option<usize> {
-    buf.windows(2).position(|w| w == b"\r\n")
 }
 
 fn parse_v1(line: &str) -> io::Result<ProxyHeader> {

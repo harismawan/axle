@@ -1,3 +1,4 @@
+use crate::proxy_protocol::V2_SIGNATURE;
 use std::net::{IpAddr, SocketAddr};
 
 /// Outbound HAProxy PROXY protocol header version for L4 TCP upstream connections
@@ -7,10 +8,6 @@ pub enum ProxyProtocolOutVersion {
     V1,
     V2,
 }
-
-const V2_SIGNATURE: [u8; 12] = [
-    0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A,
-];
 
 /// Encode a HAProxy PROXY protocol v1 header line (`PROXY TCP4/TCP6 <src> <dst> <sport> <dport>\r\n`).
 /// Canonicalizes IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to native IPv4.
@@ -37,7 +34,7 @@ pub fn encode_proxy_v1(src: SocketAddr, dst: SocketAddr) -> Vec<u8> {
 /// Canonicalizes IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to native IPv4.
 pub fn encode_proxy_v2(src: SocketAddr, dst: SocketAddr) -> Vec<u8> {
     let mut out = Vec::with_capacity(52);
-    out.extend_from_slice(&V2_SIGNATURE);
+    out.extend_from_slice(V2_SIGNATURE);
     // Version 2 (0x20) | Command PROXY (0x01) = 0x21
     out.push(0x21);
 
@@ -100,7 +97,7 @@ mod tests {
 
         let v2 = encode_proxy_v2(src, dst);
         assert_eq!(v2.len(), 28);
-        assert_eq!(&v2[..12], &V2_SIGNATURE);
+        assert_eq!(&v2[..12], V2_SIGNATURE);
         assert_eq!(v2[12], 0x21);
         assert_eq!(v2[13], 0x11);
         assert_eq!(u16::from_be_bytes([v2[14], v2[15]]), 12);

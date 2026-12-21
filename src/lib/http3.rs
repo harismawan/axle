@@ -86,16 +86,7 @@ pub fn bind_http3_endpoint_from_socket(
 /// Bind a Linux `SO_REUSEPORT` UDP socket for thread-per-core HTTP/3 scaling.
 #[cfg(target_os = "linux")]
 pub fn bind_reuseport_udp_socket(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
-    use socket2::{Domain, Protocol, Socket, Type};
-    let domain = Domain::for_address(addr);
-    let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
-    sock.set_reuse_address(true)?;
-    sock.set_reuse_port(true)?;
-    let _ = sock.set_recv_buffer_size(2 * 1024 * 1024);
-    let _ = sock.set_send_buffer_size(2 * 1024 * 1024);
-    sock.set_nonblocking(true)?;
-    sock.bind(&addr.into())?;
-    Ok(sock.into())
+    crate::util::bind_reuseport_udp_socket(addr)
 }
 
 /// Bind the UDP QUIC endpoint on `addr` using the initial TLS config from `tls_holder`.
@@ -118,7 +109,7 @@ const H3_FORBIDDEN_RESPONSE_HEADERS: [HeaderName; 6] = [
     HeaderName::from_static("proxy-connection"),
 ];
 
-const H3_FORBIDDEN_TRAILER_HEADERS: [HeaderName; 9] = [
+const H3_FORBIDDEN_TRAILER_HEADERS: [HeaderName; 12] = [
     http::header::CONNECTION,
     http::header::TRANSFER_ENCODING,
     http::header::UPGRADE,
@@ -128,6 +119,9 @@ const H3_FORBIDDEN_TRAILER_HEADERS: [HeaderName; 9] = [
     http::header::HOST,
     http::header::CONTENT_LENGTH,
     http::header::TRAILER,
+    HeaderName::from_static("trailers"),
+    http::header::PROXY_AUTHENTICATE,
+    http::header::PROXY_AUTHORIZATION,
 ];
 
 fn validate_h3_request_trailers(trailers: &http::HeaderMap) -> Result<(), &'static str> {
@@ -265,6 +259,7 @@ pub async fn serve_http3_listener(
             _ = &mut shutdown => {
                 break;
             }
+            Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => continue,
             incoming_opt = endpoint.accept() => {
                 let Some(incoming) = incoming_opt else {
                     break;
@@ -302,24 +297,11 @@ pub async fn serve_http3_listener(
                         _ => {
                             let rotated = {
                                 let mut shared = shared_quic.current.lock();
-                                if let Some((s_tls, s_cfg)) = shared.as_ref() {
-                                    if Arc::ptr_eq(s_tls, rustls_cfg) {
+                                match shared.as_ref() {
+                                    Some((s_tls, s_cfg)) if Arc::ptr_eq(s_tls, rustls_cfg) => {
                                         Ok(Arc::clone(s_cfg))
-                                    } else {
-                                        build_quinn_server_config_with_token_key(
-                                            rustls_cfg,
-                                            transport_settings,
-                                            Some(Arc::clone(&shared_quic.token_key)),
-                                        )
-                                        .inspect(|new_cfg| {
-                                            *shared = Some((
-                                                Arc::clone(rustls_cfg),
-                                                Arc::clone(new_cfg),
-                                            ));
-                                        })
                                     }
-                                } else {
-                                    build_quinn_server_config_with_token_key(
+                                    _ => build_quinn_server_config_with_token_key(
                                         rustls_cfg,
                                         transport_settings,
                                         Some(Arc::clone(&shared_quic.token_key)),
@@ -327,7 +309,7 @@ pub async fn serve_http3_listener(
                                     .inspect(|new_cfg| {
                                         *shared =
                                             Some((Arc::clone(rustls_cfg), Arc::clone(new_cfg)));
-                                    })
+                                    }),
                                 }
                             };
                             match rotated {
@@ -508,9 +490,11 @@ async fn serve_h3_connection(
     const MAX_SAFE_H3_FIELD_SECTION_SIZE: usize = 192 * 1024;
     let safe_field_section_size =
         max_field_section_size.clamp(1024, MAX_SAFE_H3_FIELD_SECTION_SIZE) as u64;
+    let quic_conn = conn.clone();
     let mut h3_conn: h3::server::Connection<h3_quinn::Connection, Bytes> =
         match h3::server::builder()
             .max_field_section_size(safe_field_section_size)
+            .send_grease(false)
             .build(h3_quinn::Connection::new(conn))
             .await
         {
@@ -551,45 +535,64 @@ async fn serve_h3_connection(
     };
 
     let mut stream_tasks: JoinSet<()> = JoinSet::new();
-    let mut shutting_down = *conn_stop_rx.borrow();
-    if shutting_down {
-        let _ = h3_conn.shutdown(0).await;
+    // Drive the first in-flight stream directly on this connection task with zero `tokio::spawn`,
+    // zero `Arc::clone(&ctx)`, and zero `JoinSet` heap node; any additional concurrent streams on
+    // the same QUIC connection spawn into `stream_tasks` without head-of-line blocking.
+    let mut inline_slot = std::pin::pin!(None);
+    const H3_SHUTDOWN_SEND_TIMEOUT: Duration = Duration::from_millis(250);
+    if *conn_stop_rx.borrow() {
+        let _ = timeout_fast(H3_SHUTDOWN_SEND_TIMEOUT, h3_conn.shutdown(0)).await;
+        return;
     }
+    let mut shutting_down = false;
 
     let idle_timeout = idle_timeout.min(crate::config::duration::MAX_SAFE_DURATION);
+    let idle_tick = (idle_timeout / 2).max(Duration::from_millis(1));
     let mut fatal_conn_err = false;
-    let mut last_activity = tokio::time::Instant::now();
-    let idle_sleep = tokio::time::sleep(idle_timeout);
+    let mut peer_goaway = false;
+    let mut served_any_stream = false;
+    let mut drained_on_shutdown = false;
+    let mut active_since_tick = false;
+    let mut quiet_ticks: u8 = 0;
+    let idle_sleep = tokio::time::sleep(idle_tick);
     tokio::pin!(idle_sleep);
 
     loop {
-        // Reap finished stream tasks; record `Instant::now()` only when transitioning to empty so
-        // steady bursts incur zero `clock_gettime` calls and zero timer-wheel resets.
-        let mut reaped = false;
+        // Reap finished spawned stream tasks without touching `Instant::now()` on every request.
         while stream_tasks.try_join_next().is_some() {
-            reaped = true;
-        }
-        if reaped && stream_tasks.is_empty() {
-            last_activity = tokio::time::Instant::now();
+            active_since_tick = true;
+            if shutting_down {
+                drained_on_shutdown = true;
+            }
         }
 
         if shutting_down {
             // Once GOAWAY has been sent and all in-flight streams have finished, exit promptly
             // rather than blocking indefinitely on `h3_conn.accept()` (which in h3 0.0.8 only
             // yields `Ok(None)` when the *peer* sends GOAWAY).
-            if stream_tasks.is_empty() {
+            if inline_slot.is_none() && stream_tasks.is_empty() {
                 break;
             }
+            drained_on_shutdown = true;
             tokio::select! {
                 biased;
-                Some(_) = stream_tasks.join_next() => {}
+                _ = poll_inline_slot(inline_slot.as_mut()), if inline_slot.is_some() => {}
+                Some(_) = stream_tasks.join_next(), if !stream_tasks.is_empty() => {}
                 accept_res = h3_conn.accept() => {
                     match accept_res {
                         Ok(Some(resolver)) => {
-                            let c = Arc::clone(&ctx);
-                            stream_tasks.spawn(handle_h3_stream(resolver, c));
+                            served_any_stream = true;
+                            if inline_slot.is_none() {
+                                inline_slot.set(Some(handle_h3_stream_inner(resolver, &ctx)));
+                            } else {
+                                let c = Arc::clone(&ctx);
+                                stream_tasks.spawn(handle_h3_stream(resolver, c));
+                            }
                         }
-                        Ok(None) => break,
+                        Ok(None) => {
+                            peer_goaway = true;
+                            break;
+                        }
                         Err(_) => {
                             fatal_conn_err = true;
                             break;
@@ -604,15 +607,46 @@ async fn serve_h3_connection(
             biased;
             _ = conn_stop_rx.changed() => {
                 shutting_down = true;
-                let _ = h3_conn.shutdown(0).await;
+                if inline_slot.is_some()
+                    || !stream_tasks.is_empty()
+                    || active_since_tick
+                    || (served_any_stream && quiet_ticks == 0)
+                {
+                    drained_on_shutdown = true;
+                }
+                match timeout_fast(H3_SHUTDOWN_SEND_TIMEOUT, h3_conn.shutdown(0)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => {
+                        fatal_conn_err = true;
+                        break;
+                    }
+                    Err(()) => {
+                        // Peer stalled the HTTP/3 control stream: skip further `accept()` polls
+                        // and the extra post-drain wait while still finishing in-flight streams.
+                        drained_on_shutdown = false;
+                        break;
+                    }
+                }
+            }
+            _ = poll_inline_slot(inline_slot.as_mut()), if inline_slot.is_some() => {
+                active_since_tick = true;
             }
             accept_res = h3_conn.accept() => {
                 match accept_res {
                     Ok(Some(resolver)) => {
-                        let c = Arc::clone(&ctx);
-                        stream_tasks.spawn(handle_h3_stream(resolver, c));
+                        served_any_stream = true;
+                        active_since_tick = true;
+                        if inline_slot.is_none() {
+                            inline_slot.set(Some(handle_h3_stream_inner(resolver, &ctx)));
+                        } else {
+                            let c = Arc::clone(&ctx);
+                            stream_tasks.spawn(handle_h3_stream(resolver, c));
+                        }
                     }
-                    Ok(None) => break,
+                    Ok(None) => {
+                        peer_goaway = true;
+                        break;
+                    }
                     Err(e) => {
                         debug!(peer = %peer_addr, error = %e, "HTTP/3 connection closed");
                         fatal_conn_err = true;
@@ -621,29 +655,28 @@ async fn serve_h3_connection(
                 }
             }
             Some(_) = stream_tasks.join_next(), if !stream_tasks.is_empty() => {
-                if stream_tasks.is_empty() {
-                    last_activity = tokio::time::Instant::now();
-                }
+                active_since_tick = true;
             }
             _ = &mut idle_sleep => {
-                let mut reaped = false;
                 while stream_tasks.try_join_next().is_some() {
-                    reaped = true;
+                    active_since_tick = true;
                 }
-                let now = tokio::time::Instant::now();
-                if reaped {
-                    last_activity = now;
-                }
-                if stream_tasks.is_empty() {
-                    let deadline = last_activity + idle_timeout;
-                    if now >= deadline {
+                if inline_slot.is_some() || !stream_tasks.is_empty() || active_since_tick {
+                    active_since_tick = false;
+                    quiet_ticks = 0;
+                    idle_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + idle_tick);
+                } else {
+                    quiet_ticks = quiet_ticks.saturating_add(1);
+                    if quiet_ticks >= 2 {
                         debug!(peer = %peer_addr, "HTTP/3 connection idle timeout reached; closing");
-                        let _ = h3_conn.shutdown(0).await;
+                        let _ = timeout_fast(H3_SHUTDOWN_SEND_TIMEOUT, h3_conn.shutdown(0)).await;
                         break;
                     }
-                    idle_sleep.as_mut().reset(deadline);
-                } else {
-                    idle_sleep.as_mut().reset(now + idle_timeout);
+                    idle_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + idle_tick);
                 }
             }
         }
@@ -652,15 +685,103 @@ async fn serve_h3_connection(
     // On fatal QUIC connection errors, abort in-flight stream tasks immediately so `_conn_permit`
     // is released promptly; only drain in-flight streams on graceful GOAWAY/shutdown.
     if fatal_conn_err {
+        inline_slot.set(None);
         stream_tasks.abort_all();
     } else {
+        if inline_slot.is_some() {
+            poll_inline_slot(inline_slot.as_mut()).await;
+        }
         while stream_tasks.join_next().await.is_some() {}
+        // `h3_quinn::SendStream::poll_finish` queues QUIC FIN synchronously before Quinn's
+        // driver transmits the UDP datagrams, and dropping `h3_conn` immediately closes QUIC.
+        // Give the peer a brief window to receive the final response/FIN before close.
+        if (shutting_down && drained_on_shutdown) || (peer_goaway && served_any_stream) {
+            let _ = tokio::time::timeout(Duration::from_millis(250), quic_conn.closed()).await;
+        }
+    }
+}
+
+#[inline]
+async fn poll_inline_slot<F: Future<Output = ()>>(mut slot: std::pin::Pin<&mut Option<F>>) {
+    std::future::poll_fn(|cx| match slot.as_mut().as_pin_mut() {
+        Some(fut) => fut.poll(cx),
+        None => std::task::Poll::Pending,
+    })
+    .await;
+    slot.set(None);
+}
+
+async fn finish_h3_inline_trailers(
+    recv_stream: &mut h3::server::RequestStream<
+        <h3_quinn::BidiStream<Bytes> as h3::quic::BidiStream<Bytes>>::RecvStream,
+        Bytes,
+    >,
+    send_stream: &mut h3::server::RequestStream<
+        <h3_quinn::BidiStream<Bytes> as h3::quic::BidiStream<Bytes>>::SendStream,
+        Bytes,
+    >,
+    peer_addr: SocketAddr,
+    body_bytes: Bytes,
+    deadline: Option<tokio::time::Instant>,
+    body_idle_timeout: Duration,
+) -> Option<IncomingReqBody> {
+    let trailer_timeout = match deadline {
+        Some(dl) => match dl.checked_duration_since(tokio::time::Instant::now()) {
+            Some(rem) if !rem.is_zero() => rem,
+            _ => {
+                debug!(peer = %peer_addr, "HTTP/3 inline request trailers exceeded total deadline");
+                recv_stream.stop_sending(h3::error::Code::H3_REQUEST_INCOMPLETE);
+                send_stream.stop_stream(h3::error::Code::H3_REQUEST_INCOMPLETE);
+                return None;
+            }
+        },
+        None => body_idle_timeout,
+    };
+    match timeout_fast(trailer_timeout, recv_stream.recv_trailers()).await {
+        Ok(Ok(None)) => Some(IncomingReqBody::Buffered(body_bytes)),
+        Ok(Ok(Some(trailers))) => {
+            if let Err(reason) = validate_h3_request_trailers(&trailers) {
+                debug!(peer = %peer_addr, reason, "rejecting malformed HTTP/3 request trailers");
+                recv_stream.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
+                send_stream.stop_stream(h3::error::Code::H3_MESSAGE_ERROR);
+                return None;
+            }
+            if body_bytes.is_empty() {
+                let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, String>>(1);
+                let _ = tx.try_send(Ok(Frame::trailers(trailers)));
+                Some(IncomingReqBody::Channel(rx))
+            } else {
+                let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, String>>(2);
+                let _ = tx.try_send(Ok(Frame::data(body_bytes)));
+                let _ = tx.try_send(Ok(Frame::trailers(trailers)));
+                Some(IncomingReqBody::Channel(rx))
+            }
+        }
+        Ok(Err(e)) => {
+            debug!(peer = %peer_addr, error = %e, "HTTP/3 request trailers read failed");
+            recv_stream.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
+            send_stream.stop_stream(h3::error::Code::H3_MESSAGE_ERROR);
+            None
+        }
+        Err(()) => {
+            debug!(peer = %peer_addr, "HTTP/3 request trailers read timed out");
+            recv_stream.stop_sending(h3::error::Code::H3_REQUEST_INCOMPLETE);
+            send_stream.stop_stream(h3::error::Code::H3_REQUEST_INCOMPLETE);
+            None
+        }
     }
 }
 
 async fn handle_h3_stream(
     resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
     ctx: Arc<H3ConnCtx>,
+) {
+    handle_h3_stream_inner(resolver, &ctx).await;
+}
+
+async fn handle_h3_stream_inner(
+    resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
+    ctx: &H3ConnCtx,
 ) {
     let peer_addr = ctx.peer_addr;
     let (req, stream) =
@@ -894,44 +1015,19 @@ async fn handle_h3_stream(
             let rx = spawn_body_pump(recv_stream, first_bytes.len() as u64);
             IncomingReqBody::PrefixedChannel(Box::new((first_bytes, rx)))
         } else {
-            let trailer_timeout = match probe_deadline {
-                Some(dl) => match dl.checked_duration_since(tokio::time::Instant::now()) {
-                    Some(rem) if !rem.is_zero() => rem,
-                    _ => {
-                        debug!(peer = %peer_addr, "HTTP/3 request trailer probe exceeded total deadline");
-                        recv_stream.stop_sending(h3::error::Code::H3_REQUEST_INCOMPLETE);
-                        send_stream.stop_stream(h3::error::Code::H3_REQUEST_INCOMPLETE);
-                        return;
-                    }
-                },
-                None => body_idle_timeout,
+            let Some(body) = finish_h3_inline_trailers(
+                &mut recv_stream,
+                &mut send_stream,
+                peer_addr,
+                Bytes::new(),
+                probe_deadline,
+                body_idle_timeout,
+            )
+            .await
+            else {
+                return;
             };
-            match timeout_fast(trailer_timeout, recv_stream.recv_trailers()).await {
-                Ok(Ok(None)) => IncomingReqBody::Buffered(Bytes::new()),
-                Ok(Ok(Some(trailers))) => {
-                    if let Err(reason) = validate_h3_request_trailers(&trailers) {
-                        debug!(peer = %peer_addr, reason, "rejecting malformed HTTP/3 request trailers");
-                        recv_stream.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
-                        send_stream.stop_stream(h3::error::Code::H3_MESSAGE_ERROR);
-                        return;
-                    }
-                    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, String>>(1);
-                    let _ = tx.try_send(Ok(Frame::trailers(trailers)));
-                    IncomingReqBody::Channel(rx)
-                }
-                Ok(Err(e)) => {
-                    debug!(peer = %peer_addr, error = %e, "HTTP/3 request trailers read failed");
-                    recv_stream.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
-                    send_stream.stop_stream(h3::error::Code::H3_MESSAGE_ERROR);
-                    return;
-                }
-                Err(()) => {
-                    debug!(peer = %peer_addr, "HTTP/3 request trailers read timed out");
-                    recv_stream.stop_sending(h3::error::Code::H3_REQUEST_INCOMPLETE);
-                    send_stream.stop_stream(h3::error::Code::H3_REQUEST_INCOMPLETE);
-                    return;
-                }
-            }
+            body
         }
     } else if let Some(expected_cl) = declared_cl.filter(|&cl| {
         !is_grpc_stream_req
@@ -1054,45 +1150,19 @@ async fn handle_h3_stream(
             (None, Some(buf)) => buf.freeze(),
             (None, None) => Bytes::new(),
         };
-        let trailer_timeout = match inline_deadline {
-            Some(dl) => match dl.checked_duration_since(tokio::time::Instant::now()) {
-                Some(rem) if !rem.is_zero() => rem,
-                _ => {
-                    debug!(peer = %peer_addr, "HTTP/3 inline request trailers exceeded total deadline");
-                    recv_stream.stop_sending(h3::error::Code::H3_REQUEST_INCOMPLETE);
-                    send_stream.stop_stream(h3::error::Code::H3_REQUEST_INCOMPLETE);
-                    return;
-                }
-            },
-            None => body_idle_timeout,
+        let Some(body) = finish_h3_inline_trailers(
+            &mut recv_stream,
+            &mut send_stream,
+            peer_addr,
+            body_bytes,
+            inline_deadline,
+            body_idle_timeout,
+        )
+        .await
+        else {
+            return;
         };
-        match timeout_fast(trailer_timeout, recv_stream.recv_trailers()).await {
-            Ok(Ok(None)) => IncomingReqBody::Buffered(body_bytes),
-            Ok(Ok(Some(trailers))) => {
-                if let Err(reason) = validate_h3_request_trailers(&trailers) {
-                    debug!(peer = %peer_addr, reason, "rejecting malformed HTTP/3 request trailers");
-                    recv_stream.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
-                    send_stream.stop_stream(h3::error::Code::H3_MESSAGE_ERROR);
-                    return;
-                }
-                let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, String>>(2);
-                let _ = tx.try_send(Ok(Frame::data(body_bytes)));
-                let _ = tx.try_send(Ok(Frame::trailers(trailers)));
-                IncomingReqBody::Channel(rx)
-            }
-            Ok(Err(e)) => {
-                debug!(peer = %peer_addr, error = %e, "HTTP/3 request trailers read failed");
-                recv_stream.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
-                send_stream.stop_stream(h3::error::Code::H3_MESSAGE_ERROR);
-                return;
-            }
-            Err(()) => {
-                debug!(peer = %peer_addr, "HTTP/3 request trailers read timed out");
-                recv_stream.stop_sending(h3::error::Code::H3_REQUEST_INCOMPLETE);
-                send_stream.stop_stream(h3::error::Code::H3_REQUEST_INCOMPLETE);
-                return;
-            }
-        }
+        body
     } else {
         let rx = spawn_body_pump(recv_stream, 0);
         IncomingReqBody::Channel(rx)
@@ -1120,9 +1190,15 @@ async fn handle_h3_stream(
     drop(state);
 
     // Strip forbidden HTTP/1.1 hop-by-hop headers in-place to avoid allocating/cloning a HeaderMap.
-    let (mut resp_parts, mut resp_body) = resp.into_parts();
-    for forbidden in &H3_FORBIDDEN_RESPONSE_HEADERS {
-        resp_parts.headers.remove(forbidden);
+    let (mut resp_parts, resp_body) = resp.into_parts();
+    if resp_parts
+        .headers
+        .keys()
+        .any(|name| H3_FORBIDDEN_RESPONSE_HEADERS.iter().any(|f| f == name))
+    {
+        for forbidden in &H3_FORBIDDEN_RESPONSE_HEADERS {
+            resp_parts.headers.remove(forbidden);
+        }
     }
     let head = Response::from_parts(resp_parts, ());
 
@@ -1165,6 +1241,29 @@ async fn handle_h3_stream(
         return;
     }
 
+    Box::pin(stream_h3_response(
+        send_stream,
+        head,
+        resp_body,
+        peer_addr,
+        write_timeout,
+        idle_timeout,
+    ))
+    .await;
+}
+
+#[cold]
+async fn stream_h3_response(
+    mut send_stream: h3::server::RequestStream<
+        <h3_quinn::BidiStream<Bytes> as h3::quic::BidiStream<Bytes>>::SendStream,
+        Bytes,
+    >,
+    head: Response<()>,
+    mut resp_body: crate::proxy::l7::ProxyBody,
+    peer_addr: SocketAddr,
+    write_timeout: Duration,
+    idle_timeout: Duration,
+) {
     let is_long_lived_stream = crate::proxy::l7::is_grpc_content_type(head.headers())
         || head
             .headers()

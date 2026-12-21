@@ -17,11 +17,11 @@ pub mod forward_auth;
 pub mod in_flight;
 pub mod ip_allow_list;
 
-use crate::middleware::badger::canonicalize_ip_net;
 use crate::pangolin::traefik_types::{
     TraefikDistinguishedName, TraefikIpStrategy, TraefikPassTlsClientCert,
     TraefikPassTlsClientCertInfo,
 };
+pub(crate) use crate::util::is_hop_by_hop_or_framing;
 use http::header::{HeaderMap, HeaderName};
 use ipnet::IpNet;
 use std::net::IpAddr;
@@ -124,13 +124,8 @@ pub(crate) fn parse_canonical_ip_net(raw: &str) -> Result<IpNet, String> {
     if trimmed.is_empty() {
         return Err("empty IP/CIDR entry".to_string());
     }
-    if let Ok(net) = trimmed.parse::<IpNet>() {
-        return Ok(canonicalize_ip_net(net));
-    }
-    if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        return Ok(IpNet::from(ip.to_canonical()));
-    }
-    Err(format!("invalid IP/CIDR '{trimmed}'"))
+    crate::util::parse_canonical_ip_net(trimmed)
+        .ok_or_else(|| format!("invalid IP/CIDR '{trimmed}'"))
 }
 
 /// Compiled Traefik `ipStrategy` (`depth` or `excludedIPs`, or default peer/client IP).
@@ -224,26 +219,6 @@ impl CompiledIpStrategy {
             }
         }
     }
-}
-
-/// Returns `true` for hop-by-hop or framing headers that must not be copied across hops.
-#[inline]
-pub(crate) fn is_hop_by_hop_or_framing(lower: &str) -> bool {
-    matches!(
-        lower,
-        "connection"
-            | "keep-alive"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "proxy-connection"
-            | "te"
-            | "trailer"
-            | "trailers"
-            | "transfer-encoding"
-            | "upgrade"
-            | "content-length"
-            | "host"
-    )
 }
 
 /// Validate a header name is a valid HTTP header and not hop-by-hop/framing.
@@ -429,7 +404,7 @@ pub(crate) fn md5_digest(data: &[u8]) -> [u8; 16] {
 }
 
 pub(crate) fn bytes_to_lower_hex(bytes: &[u8]) -> String {
-    crate::cluster::ids::hex_encode(bytes)
+    crate::util::hex_encode(bytes)
 }
 
 #[cfg(test)]

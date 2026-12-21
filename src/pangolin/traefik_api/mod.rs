@@ -6,6 +6,14 @@
 //! and inline private keys) are redacted when building [`TraefikApiSnapshot`] so secrets can
 //! never be exposed via `/api/rawdata` or `/api/http/middlewares`.
 
+mod handlers;
+mod sanitize;
+mod types;
+
+pub use handlers::handle_traefik_api;
+use sanitize::*;
+pub use types::*;
+
 use crate::config::redact_url_userinfo;
 use crate::middleware::badger::BadgerConfig;
 use crate::middleware::crowdsec::CrowdSecConfig;
@@ -29,346 +37,6 @@ use std::time::SystemTime;
 const REDACTED: &str = "[REDACTED]";
 const DEFAULT_PER_PAGE: usize = 100;
 const MAX_PER_PAGE: usize = 1000;
-
-/// Metadata supplied at Pangolin startup / reconciliation to enrich `/api/version`,
-/// `/api/overview`, and `/api/entrypoints`.
-#[derive(Debug, Clone)]
-pub struct TraefikApiRuntimeMeta {
-    pub start_date: String,
-    pub tls_enabled: bool,
-    pub l4_bind_ip: IpAddr,
-    pub metrics_enabled: bool,
-    pub access_log_enabled: bool,
-    pub tracing_name: String,
-}
-
-impl Default for TraefikApiRuntimeMeta {
-    fn default() -> Self {
-        Self {
-            start_date: format_rfc3339_utc_nanos(SystemTime::now()),
-            tls_enabled: false,
-            l4_bind_ip: IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-            metrics_enabled: true,
-            access_log_enabled: false,
-            tracing_name: String::new(),
-        }
-    }
-}
-
-/// Atomic, secret-redacted snapshot of the live reconciled `@file` + `@http` Traefik dynamic config.
-#[derive(Debug, Clone)]
-pub struct TraefikApiSnapshot {
-    pub version: String,
-    pub codename: &'static str,
-    pub start_date: String,
-    pub overview: ApiOverview,
-    pub entrypoints: BTreeMap<String, ApiEntryPoint>,
-    pub http_routers: BTreeMap<String, ApiHttpRouter>,
-    pub http_services: BTreeMap<String, ApiHttpService>,
-    pub http_middlewares: BTreeMap<String, ApiHttpMiddleware>,
-    pub tcp_routers: BTreeMap<String, ApiTcpRouter>,
-    pub tcp_services: BTreeMap<String, ApiTcpService>,
-    pub udp_routers: BTreeMap<String, ApiUdpRouter>,
-    pub udp_services: BTreeMap<String, ApiUdpService>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ApiVersion<'a> {
-    #[serde(rename = "Version")]
-    pub version: &'a str,
-    #[serde(rename = "Codename")]
-    pub codename: &'a str,
-    #[serde(rename = "startDate")]
-    pub start_date: &'a str,
-}
-
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApiOverview {
-    pub http: ApiOverviewSection,
-    pub tcp: ApiOverviewSection,
-    pub udp: ApiOverviewUdpSection,
-    pub features: ApiFeatures,
-    pub providers: Vec<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApiOverviewSection {
-    pub routers: ApiOverviewCounts,
-    pub services: ApiOverviewCounts,
-    pub middlewares: ApiOverviewCounts,
-}
-
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApiOverviewUdpSection {
-    pub routers: ApiOverviewCounts,
-    pub services: ApiOverviewCounts,
-}
-
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApiOverviewCounts {
-    pub total: usize,
-    pub warnings: usize,
-    pub errors: usize,
-}
-
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApiFeatures {
-    pub tracing: String,
-    pub metrics: String,
-    pub access_log: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApiEntryPoint {
-    pub name: String,
-    pub address: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub http: Option<ApiEntryPointHttp>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub http3: Option<ApiEntryPointHttp3>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub transport: Option<serde_json::Value>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApiEntryPointHttp {
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub middlewares: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tls: Option<serde_json::Value>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApiEntryPointHttp3 {
-    pub advertised_port: u16,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApiHttpRouter {
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub entry_points: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub middlewares: Vec<String>,
-    pub service: String,
-    pub rule: String,
-    pub priority: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tls: Option<ApiRouterTls>,
-    pub status: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub using: Vec<String>,
-    pub name: String,
-    pub provider: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub error: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApiRouterTls {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cert_resolver: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub options: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub domains: Vec<ApiTlsDomain>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApiTlsDomain {
-    pub main: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub sans: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApiHttpService {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub load_balancer: Option<ApiHttpLoadBalancer>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub weighted: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mirroring: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub failover: Option<serde_json::Value>,
-    pub status: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub used_by: Vec<String>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub server_status: BTreeMap<String, String>,
-    pub name: String,
-    pub provider: String,
-    #[serde(rename = "type")]
-    pub kind: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub error: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApiHttpLoadBalancer {
-    pub servers: Vec<ApiHttpServer>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub strategy: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pass_host_header: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub servers_transport: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sticky: Option<ApiHttpSticky>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApiHttpServer {
-    pub url: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub weight: Option<u32>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApiHttpSticky {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cookie: Option<ApiStickyCookie>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApiStickyCookie {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub secure: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub http_only: Option<bool>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApiHttpMiddleware {
-    #[serde(flatten)]
-    pub config: serde_json::Map<String, serde_json::Value>,
-    pub status: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub used_by: Vec<String>,
-    pub name: String,
-    pub provider: String,
-    #[serde(rename = "type")]
-    pub kind: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub error: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApiTcpRouter {
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub entry_points: Vec<String>,
-    pub service: String,
-    pub rule: String,
-    pub status: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub using: Vec<String>,
-    pub name: String,
-    pub provider: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub error: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApiTcpService {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub load_balancer: Option<ApiTcpLoadBalancer>,
-    pub status: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub used_by: Vec<String>,
-    pub name: String,
-    pub provider: String,
-    #[serde(rename = "type")]
-    pub kind: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub error: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApiTcpLoadBalancer {
-    pub servers: Vec<ApiL4Server>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub servers_transport: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sticky: Option<serde_json::Value>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApiUdpRouter {
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub entry_points: Vec<String>,
-    pub service: String,
-    pub status: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub using: Vec<String>,
-    pub name: String,
-    pub provider: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub error: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApiUdpService {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub load_balancer: Option<ApiUdpLoadBalancer>,
-    pub status: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub used_by: Vec<String>,
-    pub name: String,
-    pub provider: String,
-    #[serde(rename = "type")]
-    pub kind: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub error: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApiL4Server {
-    pub address: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApiUdpLoadBalancer {
-    pub servers: Vec<ApiL4Server>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sticky: Option<serde_json::Value>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ApiRawData<'a> {
-    routers: &'a BTreeMap<String, ApiHttpRouter>,
-    services: BTreeMap<String, ApiHttpService>,
-    middlewares: &'a BTreeMap<String, ApiHttpMiddleware>,
-    tcp_routers: &'a BTreeMap<String, ApiTcpRouter>,
-    tcp_services: &'a BTreeMap<String, ApiTcpService>,
-    udp_routers: &'a BTreeMap<String, ApiUdpRouter>,
-    udp_services: &'a BTreeMap<String, ApiUdpService>,
-}
 
 impl TraefikApiSnapshot {
     /// Build a secret-sanitized Traefik v3 API snapshot from the reconciled `@file` + `@http`
@@ -426,65 +94,18 @@ impl TraefikApiSnapshot {
 
         let qualify_http_service = |raw: &str, owner: &str| -> String {
             let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return String::new();
-            }
             if trimmed.eq_ignore_ascii_case("noop@internal")
                 || strip_provider_suffix(trimmed) == "noop"
             {
                 return "noop@internal".to_string();
             }
-            if trimmed.contains('@') {
-                return trimmed.to_string();
-            }
-            let in_owner = if owner == "file" {
-                file_svcs.is_some_and(|m| m.contains_key(trimmed))
-            } else {
-                http_svcs.is_some_and(|m| m.contains_key(trimmed))
-            };
-            if in_owner {
-                return format!("{trimmed}@{owner}");
-            }
-            let other = if owner == "file" { "http" } else { "file" };
-            let in_other = if other == "file" {
-                file_svcs.is_some_and(|m| m.contains_key(trimmed))
-            } else {
-                http_svcs.is_some_and(|m| m.contains_key(trimmed))
-            };
-            if in_other {
-                format!("{trimmed}@{other}")
-            } else {
-                format!("{trimmed}@{owner}")
-            }
+            qualify_scoped_ref(trimmed, owner, file_svcs, http_svcs, true)
         };
 
         let qualify_http_mw = |raw: &str, owner: &str| -> String {
             let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return String::new();
-            }
-            if trimmed.contains('@') {
-                return trimmed.to_string();
-            }
-            let in_owner = if owner == "file" {
-                file_mws.is_some_and(|m| m.contains_key(trimmed))
-            } else {
-                http_mws.is_some_and(|m| m.contains_key(trimmed))
-            };
-            if in_owner {
-                return format!("{trimmed}@{owner}");
-            }
-            let other = if owner == "file" { "http" } else { "file" };
-            let in_other = if other == "file" {
-                file_mws.is_some_and(|m| m.contains_key(trimmed))
-            } else {
-                http_mws.is_some_and(|m| m.contains_key(trimmed))
-            };
-            if in_other {
-                format!("{trimmed}@{other}")
-            } else {
-                format!("{trimmed}@{owner}")
-            }
+            // Match translator.rs provider isolation: `badger` never falls back across providers.
+            qualify_scoped_ref(trimmed, owner, file_mws, http_mws, trimmed != "badger")
         };
 
         // Helper to record a router's usage of a middleware and any nested `chain.middlewares`.
@@ -651,38 +272,19 @@ impl TraefikApiSnapshot {
         // 4. Build TCP routers & services.
         let file_tcp_svcs = file_cfg.tcp.as_ref().map(|t| &t.services);
         let http_tcp_svcs = http_cfg.tcp.as_ref().map(|t| &t.services);
-        let qualify_tcp_svc = |raw: &str, owner: &str| -> String {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() || trimmed.contains('@') {
-                return trimmed.to_string();
-            }
-            let in_owner = if owner == "file" {
-                file_tcp_svcs.is_some_and(|m| m.contains_key(trimmed))
-            } else {
-                http_tcp_svcs.is_some_and(|m| m.contains_key(trimmed))
-            };
-            if in_owner {
-                return format!("{trimmed}@{owner}");
-            }
-            let other = if owner == "file" { "http" } else { "file" };
-            let in_other = if other == "file" {
-                file_tcp_svcs.is_some_and(|m| m.contains_key(trimmed))
-            } else {
-                http_tcp_svcs.is_some_and(|m| m.contains_key(trimmed))
-            };
-            if in_other {
-                format!("{trimmed}@{other}")
-            } else {
-                format!("{trimmed}@{owner}")
-            }
-        };
 
         let mut active_tcp_ep_names: BTreeMap<String, u16> = BTreeMap::new();
         for (provider, cfg) in [("file", file_cfg), ("http", http_cfg)] {
             if let Some(tcp) = &cfg.tcp {
                 for (name, router) in &tcp.routers {
                     let qname = format!("{name}@{provider}");
-                    let qsvc = qualify_tcp_svc(&router.service, provider);
+                    let qsvc = qualify_scoped_ref(
+                        &router.service,
+                        provider,
+                        file_tcp_svcs,
+                        http_tcp_svcs,
+                        true,
+                    );
                     if !qsvc.is_empty() {
                         tcp_svc_used_by
                             .entry(qsvc.clone())
@@ -699,7 +301,11 @@ impl TraefikApiSnapshot {
                         errs.push(format!("the service \"{}\" does not exist", router.service));
                     }
                     for ep in &router.entry_points {
-                        if let Some(port) = resolve_l4_ep_port(ep, "tcp-", &opts.tcp_entrypoints) {
+                        if let Some(port) = crate::pangolin::translator::resolve_l4_entrypoint_port(
+                            ep,
+                            "tcp-",
+                            &opts.tcp_entrypoints,
+                        ) {
                             if l4_state.tcp_ports.contains_key(&port) {
                                 active_tcp_ep_names.insert(ep.clone(), port);
                             }
@@ -743,38 +349,19 @@ impl TraefikApiSnapshot {
         // 5. Build UDP routers & services.
         let file_udp_svcs = file_cfg.udp.as_ref().map(|u| &u.services);
         let http_udp_svcs = http_cfg.udp.as_ref().map(|u| &u.services);
-        let qualify_udp_svc = |raw: &str, owner: &str| -> String {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() || trimmed.contains('@') {
-                return trimmed.to_string();
-            }
-            let in_owner = if owner == "file" {
-                file_udp_svcs.is_some_and(|m| m.contains_key(trimmed))
-            } else {
-                http_udp_svcs.is_some_and(|m| m.contains_key(trimmed))
-            };
-            if in_owner {
-                return format!("{trimmed}@{owner}");
-            }
-            let other = if owner == "file" { "http" } else { "file" };
-            let in_other = if other == "file" {
-                file_udp_svcs.is_some_and(|m| m.contains_key(trimmed))
-            } else {
-                http_udp_svcs.is_some_and(|m| m.contains_key(trimmed))
-            };
-            if in_other {
-                format!("{trimmed}@{other}")
-            } else {
-                format!("{trimmed}@{owner}")
-            }
-        };
 
         let mut active_udp_ep_names: BTreeMap<String, u16> = BTreeMap::new();
         for (provider, cfg) in [("file", file_cfg), ("http", http_cfg)] {
             if let Some(udp) = &cfg.udp {
                 for (name, router) in &udp.routers {
                     let qname = format!("{name}@{provider}");
-                    let qsvc = qualify_udp_svc(&router.service, provider);
+                    let qsvc = qualify_scoped_ref(
+                        &router.service,
+                        provider,
+                        file_udp_svcs,
+                        http_udp_svcs,
+                        true,
+                    );
                     if !qsvc.is_empty() {
                         udp_svc_used_by
                             .entry(qsvc.clone())
@@ -791,7 +378,11 @@ impl TraefikApiSnapshot {
                         errs.push(format!("the service \"{}\" does not exist", router.service));
                     }
                     for ep in &router.entry_points {
-                        if let Some(port) = resolve_l4_ep_port(ep, "udp-", &opts.udp_entrypoints) {
+                        if let Some(port) = crate::pangolin::translator::resolve_l4_entrypoint_port(
+                            ep,
+                            "udp-",
+                            &opts.udp_entrypoints,
+                        ) {
                             if l4_state.udp_ports.contains_key(&port) {
                                 active_udp_ep_names.insert(ep.clone(), port);
                             }
@@ -904,7 +495,11 @@ impl TraefikApiSnapshot {
         let mut active_tcp_eps = BTreeMap::new();
         for r in self.tcp_routers.values() {
             for ep in &r.entry_points {
-                if let Some(port) = resolve_l4_ep_port(ep, "tcp-", &opts.tcp_entrypoints) {
+                if let Some(port) = crate::pangolin::translator::resolve_l4_entrypoint_port(
+                    ep,
+                    "tcp-",
+                    &opts.tcp_entrypoints,
+                ) {
                     if l4_state.tcp_ports.contains_key(&port) {
                         active_tcp_eps.insert(ep.clone(), port);
                     }
@@ -914,7 +509,11 @@ impl TraefikApiSnapshot {
         let mut active_udp_eps = BTreeMap::new();
         for r in self.udp_routers.values() {
             for ep in &r.entry_points {
-                if let Some(port) = resolve_l4_ep_port(ep, "udp-", &opts.udp_entrypoints) {
+                if let Some(port) = crate::pangolin::translator::resolve_l4_entrypoint_port(
+                    ep,
+                    "udp-",
+                    &opts.udp_entrypoints,
+                ) {
                     if l4_state.udp_ports.contains_key(&port) {
                         active_udp_eps.insert(ep.clone(), port);
                     }
@@ -939,18 +538,44 @@ impl TraefikApiSnapshot {
         std::collections::HashSet<String>,
         std::collections::HashSet<String>,
     ) {
-        let mut routers: std::collections::HashSet<String> =
+        let routers: std::collections::HashSet<String> =
             self.http_routers.keys().cloned().collect();
         let mut services: std::collections::HashSet<String> =
             self.http_services.keys().cloned().collect();
         for r in self.http_routers.values() {
-            routers.insert(r.name.clone());
             if !r.service.is_empty() {
                 services.insert(r.service.clone());
             }
         }
         (routers, services)
     }
+}
+
+fn qualify_scoped_ref<V>(
+    raw: &str,
+    owner: &str,
+    file_map: Option<&HashMap<String, V>>,
+    http_map: Option<&HashMap<String, V>>,
+    allow_cross_fallback: bool,
+) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('@') {
+        return trimmed.to_string();
+    }
+    let contains = |prov: &str| match prov {
+        "file" => file_map.is_some_and(|m| m.contains_key(trimmed)),
+        _ => http_map.is_some_and(|m| m.contains_key(trimmed)),
+    };
+    if contains(owner) {
+        return format!("{trimmed}@{owner}");
+    }
+    if allow_cross_fallback {
+        let other = if owner == "file" { "http" } else { "file" };
+        if contains(other) {
+            return format!("{trimmed}@{other}");
+        }
+    }
+    format!("{trimmed}@{owner}")
 }
 
 fn populate_entrypoints(
@@ -1099,13 +724,6 @@ fn populate_entrypoints(
             );
         }
     }
-}
-
-fn resolve_l4_ep_port(ep: &str, prefix: &str, custom: &BTreeMap<String, u16>) -> Option<u16> {
-    custom
-        .get(ep)
-        .copied()
-        .or_else(|| parse_l4_ep_port(ep, prefix))
 }
 
 fn count_statuses<'a>(statuses: impl Iterator<Item = &'a str>) -> ApiOverviewCounts {
@@ -1707,1256 +1325,9 @@ fn build_api_udp_service(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Secret Sanitization Helpers
-// ---------------------------------------------------------------------------
-
-fn sanitize_badger(badger: &BadgerConfig) -> serde_json::Value {
-    let mut map = serde_json::Map::new();
-    if !badger.api_base_url.is_empty() {
-        map.insert(
-            "apiBaseUrl".to_string(),
-            serde_json::Value::String(
-                crate::pangolin::access_log::redact_url_secrets(&badger.api_base_url).into_owned(),
-            ),
-        );
-    }
-    if !badger.user_session_cookie_name.is_empty() {
-        map.insert(
-            "userSessionCookieName".to_string(),
-            serde_json::Value::String(badger.user_session_cookie_name.clone()),
-        );
-    }
-    if !badger.resource_session_request_param.is_empty() {
-        map.insert(
-            "resourceSessionRequestParam".to_string(),
-            serde_json::Value::String(badger.resource_session_request_param.clone()),
-        );
-    }
-    map.insert(
-        "disableForwardAuth".to_string(),
-        serde_json::Value::Bool(badger.disable_forward_auth),
-    );
-    if !badger.trust_ip.is_empty() {
-        map.insert(
-            "trustip".to_string(),
-            serde_json::Value::Array(
-                badger
-                    .trust_ip
-                    .iter()
-                    .map(|s| serde_json::Value::String(s.clone()))
-                    .collect(),
-            ),
-        );
-    }
-    if badger.disable_default_cf_ips {
-        map.insert(
-            "disableDefaultCFIPs".to_string(),
-            serde_json::Value::Bool(true),
-        );
-    }
-    if let Some(ref h) = badger.custom_ip_header {
-        map.insert(
-            "customIPHeader".to_string(),
-            serde_json::Value::String(h.clone()),
-        );
-    }
-    if let Some(ref h) = badger.real_ip_header {
-        map.insert(
-            "realIpHeader".to_string(),
-            serde_json::Value::String(h.clone()),
-        );
-    }
-    serde_json::Value::Object(map)
-}
-
-fn sanitize_crowdsec(cs: &CrowdSecConfig) -> serde_json::Value {
-    let mut map = serde_json::Map::new();
-    map.insert("enabled".to_string(), serde_json::Value::Bool(cs.enabled));
-    map.insert(
-        "crowdsecMode".to_string(),
-        serde_json::Value::String(cs.crowdsec_mode.clone()),
-    );
-    map.insert(
-        "defaultDecisionSeconds".to_string(),
-        serde_json::Value::Number(cs.default_decision_seconds.into()),
-    );
-    map.insert(
-        "httpTimeoutSeconds".to_string(),
-        serde_json::Value::Number(cs.http_timeout_seconds.into()),
-    );
-    map.insert(
-        "updateMaxFailure".to_string(),
-        serde_json::Value::Number(cs.update_max_failure.into()),
-    );
-    map.insert(
-        "crowdsecLapiScheme".to_string(),
-        serde_json::Value::String(cs.crowdsec_lapi_scheme.clone()),
-    );
-    if !cs.crowdsec_lapi_host.is_empty() {
-        map.insert(
-            "crowdsecLapiHost".to_string(),
-            serde_json::Value::String(
-                crate::pangolin::access_log::redact_url_secrets(&cs.crowdsec_lapi_host)
-                    .into_owned(),
-            ),
-        );
-    }
-    if !cs.crowdsec_lapi_key.is_empty() {
-        map.insert(
-            "crowdsecLapiKey".to_string(),
-            serde_json::Value::String(REDACTED.to_string()),
-        );
-    }
-    if !cs.crowdsec_lapi_key_file.is_empty() {
-        // Never expose local filesystem key paths or file contents over the REST API.
-        map.insert(
-            "crowdsecLapiKeyFile".to_string(),
-            serde_json::Value::String(REDACTED.to_string()),
-        );
-    }
-    map.insert(
-        "crowdsecAppsecEnabled".to_string(),
-        serde_json::Value::Bool(cs.crowdsec_appsec_enabled),
-    );
-    if !cs.crowdsec_appsec_host.is_empty() {
-        map.insert(
-            "crowdsecAppsecHost".to_string(),
-            serde_json::Value::String(
-                crate::pangolin::access_log::redact_url_secrets(&cs.crowdsec_appsec_host)
-                    .into_owned(),
-            ),
-        );
-    }
-    map.insert(
-        "crowdsecAppsecFailureBlock".to_string(),
-        serde_json::Value::Bool(cs.crowdsec_appsec_failure_block),
-    );
-    map.insert(
-        "crowdsecAppsecUnreachableBlock".to_string(),
-        serde_json::Value::Bool(cs.crowdsec_appsec_unreachable_block),
-    );
-    map.insert(
-        "crowdsecAppsecBodyLimit".to_string(),
-        serde_json::Value::Number((cs.crowdsec_appsec_body_limit as u64).into()),
-    );
-    map.insert(
-        "crowdsecAppsecUnreadableBodyBlock".to_string(),
-        serde_json::Value::Bool(cs.crowdsec_appsec_unreadable_body_block),
-    );
-    if !cs.forwarded_headers_trusted_ips.is_empty() {
-        map.insert(
-            "forwardedHeadersTrustedIPs".to_string(),
-            serde_json::Value::Array(
-                cs.forwarded_headers_trusted_ips
-                    .iter()
-                    .map(|s| serde_json::Value::String(s.clone()))
-                    .collect(),
-            ),
-        );
-    }
-    if !cs.client_trusted_ips.is_empty() {
-        map.insert(
-            "clientTrustedIPs".to_string(),
-            serde_json::Value::Array(
-                cs.client_trusted_ips
-                    .iter()
-                    .map(|s| serde_json::Value::String(s.clone()))
-                    .collect(),
-            ),
-        );
-    }
-    if cs.crowdsec_lapi_tls_insecure_verify {
-        map.insert(
-            "crowdsecLapiTlsInsecureVerify".to_string(),
-            serde_json::Value::Bool(true),
-        );
-    }
-    if !cs.crowdsec_lapi_tls_certificate_authority.is_empty() {
-        map.insert(
-            "crowdsecLapiTlsCertificateAuthority".to_string(),
-            serde_json::Value::String(REDACTED.to_string()),
-        );
-    }
-    if !cs.crowdsec_lapi_tls_certificate_authority_file.is_empty() {
-        map.insert(
-            "crowdsecLapiTlsCertificateAuthorityFile".to_string(),
-            serde_json::Value::String(REDACTED.to_string()),
-        );
-    }
-    if !cs.ban_html_file_path.is_empty() {
-        map.insert(
-            "banHtmlFilePath".to_string(),
-            serde_json::Value::String(REDACTED.to_string()),
-        );
-    }
-    if let Some(code) = cs.ban_status_code {
-        map.insert(
-            "banStatusCode".to_string(),
-            serde_json::Value::Number(code.into()),
-        );
-    }
-    if let Some(code) = cs.http_code {
-        map.insert(
-            "httpCode".to_string(),
-            serde_json::Value::Number(code.into()),
-        );
-    }
-    if !cs.captcha_provider.is_empty() {
-        map.insert(
-            "captchaProvider".to_string(),
-            serde_json::Value::String(cs.captcha_provider.clone()),
-        );
-    }
-    if !cs.captcha_site_key.is_empty() {
-        map.insert(
-            "captchaSiteKey".to_string(),
-            serde_json::Value::String(cs.captcha_site_key.clone()),
-        );
-    }
-    if !cs.captcha_secret_key.is_empty() {
-        map.insert(
-            "captchaSecretKey".to_string(),
-            serde_json::Value::String(REDACTED.to_string()),
-        );
-    }
-    if !cs.captcha_html_file_path.is_empty() {
-        map.insert(
-            "captchaHtmlFilePath".to_string(),
-            serde_json::Value::String(REDACTED.to_string()),
-        );
-    }
-    if !cs.captcha_verify_url.is_empty() {
-        map.insert(
-            "captchaVerifyUrl".to_string(),
-            serde_json::Value::String(
-                crate::pangolin::access_log::redact_url_secrets(&cs.captcha_verify_url)
-                    .into_owned(),
-            ),
-        );
-    }
-    let mut extra_keys: Vec<&String> = cs.extra.keys().collect();
-    extra_keys.sort();
-    for k in extra_keys {
-        map.insert(k.clone(), sanitize_json_value(Some(k), &cs.extra[k]));
-    }
-    serde_json::Value::Object(map)
-}
-
-fn is_sensitive_header_name(name: &str) -> bool {
-    let lower = name.trim().to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "authorization"
-            | "proxy-authorization"
-            | "cookie"
-            | "set-cookie"
-            | "www-authenticate"
-            | "proxy-authenticate"
-    ) || lower.contains("api-key")
-        || lower.contains("apikey")
-        || lower.contains("api_key")
-        || lower.contains("secret")
-        || lower.contains("token")
-        || lower.contains("password")
-        || lower.contains("passwd")
-        || lower.contains("credential")
-        || lower.contains("bearer")
-        || lower.contains("private-key")
-        || lower.contains("private_key")
-        || lower.contains("auth")
-        || lower.starts_with("x-key")
-        || lower.ends_with("-key")
-}
-
-fn sanitize_header_map(headers: &HashMap<String, String>) -> serde_json::Value {
-    let mut out = serde_json::Map::new();
-    let mut keys: Vec<&String> = headers.keys().collect();
-    keys.sort();
-    for k in keys {
-        let v = &headers[k];
-        let safe_val = sanitize_string_value(v, is_sensitive_header_name(k));
-        out.insert(k.clone(), serde_json::Value::String(safe_val));
-    }
-    serde_json::Value::Object(out)
-}
-
-fn is_sensitive_json_key(key: &str) -> bool {
-    let lower = key.trim().to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "users"
-            | "usersfile"
-            | "key"
-            | "keyfile"
-            | "cert"
-            | "certfile"
-            | "ca"
-            | "cafile"
-            | "privatekey"
-            | "private_key"
-            | "secret"
-            | "token"
-            | "password"
-            | "passwd"
-            | "passphrase"
-            | "authorization"
-            | "cookie"
-            | "cookies"
-            | "apikey"
-            | "api_key"
-            | "api-key"
-    ) || lower.contains("secret")
-        || lower.contains("token")
-        || lower.contains("password")
-        || lower.contains("passwd")
-        || lower.contains("passphrase")
-        || lower.contains("apikey")
-        || lower.contains("api_key")
-        || lower.contains("api-key")
-        || lower.contains("lapikey")
-        || lower.contains("privatekey")
-        || lower.contains("private_key")
-        || lower.contains("keyfile")
-        || lower.contains("key_file")
-        || lower.contains("key-file")
-        || lower.contains("users_file")
-        || lower.contains("users-file")
-        || lower.contains("certificateauthority")
-        || lower.contains("filepath")
-        || lower.contains("file_path")
-        || lower.contains("file-path")
-        || lower.contains("set-cookie")
-        || lower.contains("set_cookie")
-        || lower.contains("credential")
-        || lower.contains("bearer")
-        || lower.contains("authorization")
-        || lower.ends_with("key")
-        || lower.ends_with("_key")
-        || lower.ends_with("-key")
-}
-
-fn is_header_map_key(key: &str) -> bool {
-    let lower = key.trim().to_ascii_lowercase();
-    lower.contains("headers") && !lower.contains("trusted")
-}
-
-fn looks_like_secret_value(val: &str) -> bool {
-    let trimmed = val.trim();
-    let upper = trimmed.to_ascii_uppercase();
-    if upper.contains("-----BEGIN ") && upper.contains("PRIVATE KEY") {
-        return true;
-    }
-    for prefix in ["BEARER ", "BASIC ", "DIGEST "] {
-        if let Some(rest) = upper.strip_prefix(prefix) {
-            if rest.chars().any(|c| !c.is_whitespace()) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn sanitize_string_value(val: &str, force_redact: bool) -> String {
-    if val.is_empty() {
-        return String::new();
-    }
-    if force_redact || looks_like_secret_value(val) {
-        return REDACTED.to_string();
-    }
-    if val.contains("://") && (val.contains('@') || val.contains('?')) {
-        return crate::pangolin::access_log::redact_url_secrets(val).into_owned();
-    }
-    val.to_string()
-}
-
-/// Find the first top-level `,` outside backtick/quoted literals.
-fn split_first_unquoted_comma(s: &str) -> Option<(&str, &str)> {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        match quote {
-            Some(q) => {
-                if q != b'`' && b == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                }
-                if b == q {
-                    quote = None;
-                }
-            }
-            None => match b {
-                b'`' | b'"' | b'\'' => quote = Some(b),
-                b',' => return Some((&s[..i], &s[i + 1..])),
-                _ => {}
-            },
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Redact credential literals inside Traefik `Headers(...)` / `HeadersRegexp(...)` / `Query(...)` /
-/// `QueryRegexp(...)` router rules so `/api/http/routers` and `/api/rawdata` never leak static
-/// API keys, bearer tokens, or query secrets.
-///
-/// Uses a single quote-aware scanner so matcher-like substrings inside earlier literals, whitespace
-/// between the matcher name and `(`, and commas inside quoted 1-arg `Query(...)` values are all
-/// handled accurately.
-fn sanitize_router_rule(rule: &str) -> String {
-    if !rule.contains("Headers") && !rule.contains("Query") {
-        return rule.to_string();
-    }
-    let bytes = rule.as_bytes();
-    let mut out = String::with_capacity(rule.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        // Copy closed outer string literals verbatim without scanning their contents for matcher
-        // names; if a malformed/disabled rule leaves an outer quote unclosed, fail closed so any
-        // trailing `Headers(...)`/`Query(...)` credentials are never leaked.
-        if b == b'`' || b == b'"' || b == b'\'' {
-            let start = i;
-            let q = b;
-            let mut closed = false;
-            i += 1;
-            while i < bytes.len() {
-                if q != b'`' && bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == q {
-                    i += 1;
-                    closed = true;
-                    break;
-                }
-                i += 1;
-            }
-            if !closed {
-                out.push(q as char);
-                out.push_str(REDACTED);
-                break;
-            }
-            out.push_str(&rule[start..i]);
-            continue;
-        }
-        // Scan whole-word identifiers to recognize Headers/HeadersRegexp/Query/QueryRegexp.
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let ident_start = i;
-            i += 1;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            let ident = &rule[ident_start..i];
-            let is_headers = ident == "Headers" || ident == "HeadersRegexp";
-            let is_query = ident == "Query" || ident == "QueryRegexp";
-            if is_headers || is_query {
-                let ws_start = i;
-                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                if i < bytes.len() && bytes[i] == b'(' {
-                    let open_idx = i;
-                    let inner_start = open_idx + 1;
-                    let mut j = inner_start;
-                    let mut quote: Option<u8> = None;
-                    let mut close_idx: Option<usize> = None;
-                    while j < bytes.len() {
-                        let c = bytes[j];
-                        match quote {
-                            Some(q) => {
-                                if q != b'`' && c == b'\\' && j + 1 < bytes.len() {
-                                    j += 2;
-                                    continue;
-                                }
-                                if c == q {
-                                    quote = None;
-                                }
-                            }
-                            None => match c {
-                                b'`' | b'"' | b'\'' => quote = Some(c),
-                                b')' => {
-                                    close_idx = Some(j);
-                                    break;
-                                }
-                                _ => {}
-                            },
-                        }
-                        j += 1;
-                    }
-                    if let Some(c_idx) = close_idx {
-                        let args = &rule[inner_start..c_idx];
-                        out.push_str(&rule[ident_start..=open_idx]);
-                        if is_headers {
-                            if let Some((k_raw, v_raw)) = split_first_unquoted_comma(args) {
-                                let k_clean = k_raw
-                                    .trim()
-                                    .trim_matches(|c| c == '`' || c == '"' || c == '\'');
-                                let v_clean = v_raw
-                                    .trim()
-                                    .trim_matches(|c| c == '`' || c == '"' || c == '\'');
-                                if is_sensitive_header_name(k_clean)
-                                    || looks_like_secret_value(v_clean)
-                                {
-                                    out.push_str(k_raw);
-                                    out.push_str(", `");
-                                    out.push_str(REDACTED);
-                                    out.push('`');
-                                } else {
-                                    out.push_str(args);
-                                }
-                            } else {
-                                out.push_str(args);
-                            }
-                        } else if let Some((k_raw, v_raw)) = split_first_unquoted_comma(args) {
-                            let k_clean = k_raw
-                                .trim()
-                                .trim_matches(|c| c == '`' || c == '"' || c == '\'');
-                            let v_clean = v_raw
-                                .trim()
-                                .trim_matches(|c| c == '`' || c == '"' || c == '\'');
-                            if crate::pangolin::access_log::is_sensitive_query_param(k_clean)
-                                || looks_like_secret_value(v_clean)
-                            {
-                                out.push_str(k_raw);
-                                out.push_str(", `");
-                                out.push_str(REDACTED);
-                                out.push('`');
-                            } else {
-                                out.push_str(args);
-                            }
-                        } else {
-                            let trimmed = args.trim();
-                            let unquoted =
-                                trimmed.trim_matches(|c| c == '`' || c == '"' || c == '\'');
-                            if let Some((k, v)) = unquoted.split_once('=') {
-                                if crate::pangolin::access_log::is_sensitive_query_param(k.trim())
-                                    || looks_like_secret_value(v)
-                                {
-                                    out.push('`');
-                                    out.push_str(k.trim());
-                                    out.push('=');
-                                    out.push_str(REDACTED);
-                                    out.push('`');
-                                } else {
-                                    out.push_str(args);
-                                }
-                            } else {
-                                out.push_str(args);
-                            }
-                        }
-                        out.push(')');
-                        i = c_idx + 1;
-                        continue;
-                    } else {
-                        // Malformed/unclosed `Headers(...)`/`Query(...)` rule: fail closed so
-                        // unclosed quotes or typos in disabled routers never leak credentials.
-                        out.push_str(&rule[ident_start..=open_idx]);
-                        out.push_str(REDACTED);
-                        break;
-                    }
-                }
-                // Not followed by balanced `(...)`: emit identifier + skipped whitespace verbatim.
-                out.push_str(&rule[ident_start..ws_start]);
-                i = ws_start;
-                continue;
-            }
-            out.push_str(ident);
-            continue;
-        }
-        // Copy non-ASCII UTF-8 character or single ASCII punctuation byte verbatim.
-        let ch_len = rule[i..].chars().next().map_or(1, char::len_utf8);
-        out.push_str(&rule[i..i + ch_len]);
-        i += ch_len;
-    }
-    out
-}
-
-/// Recursively redact secrets in arbitrary JSON config maps (unrecognized middlewares/plugins).
-pub(crate) fn sanitize_json_value(
-    key_hint: Option<&str>,
-    val: &serde_json::Value,
-) -> serde_json::Value {
-    sanitize_json_value_inner(key_hint, val, false)
-}
-
-fn sanitize_json_value_inner(
-    key_hint: Option<&str>,
-    val: &serde_json::Value,
-    force_redact: bool,
-) -> serde_json::Value {
-    let redact = force_redact || key_hint.is_some_and(is_sensitive_json_key);
-    let header_map_key = key_hint.is_some_and(is_header_map_key);
-
-    match val {
-        serde_json::Value::String(s) => serde_json::Value::String(sanitize_string_value(s, redact)),
-        serde_json::Value::Array(arr) => serde_json::Value::Array(
-            arr.iter()
-                .map(|elem| sanitize_json_value_inner(None, elem, redact))
-                .collect(),
-        ),
-        serde_json::Value::Object(obj) => {
-            let mut out = serde_json::Map::with_capacity(obj.len());
-            let mut keys: Vec<&String> = obj.keys().collect();
-            keys.sort();
-            for k in keys {
-                let child = &obj[k];
-                let child_redact = redact || (header_map_key && is_sensitive_header_name(k));
-                out.insert(
-                    k.clone(),
-                    sanitize_json_value_inner(Some(k), child, child_redact),
-                );
-            }
-            serde_json::Value::Object(out)
-        }
-        other => other.clone(),
-    }
-}
-
-fn parse_l4_ep_port(ep: &str, prefix: &str) -> Option<u16> {
-    let parsed = if let Some(rest) = ep.strip_prefix(prefix) {
-        rest.parse::<u16>().ok()
-    } else {
-        ep.rsplit_once('-').and_then(|(_, p)| p.parse::<u16>().ok())
-    };
-    parsed.filter(|&p| p > 0)
-}
-
-// ---------------------------------------------------------------------------
-// Live Host Health Overlay for `serverStatus`
-// ---------------------------------------------------------------------------
-
-struct LiveHostHealth {
-    by_service_and_host: HashMap<(String, String), bool>,
-    by_host: HashMap<String, bool>,
-}
-
-fn normalize_server_health_key(raw_url: &str) -> String {
-    let clean = redact_url_userinfo(raw_url.trim());
-    let trimmed = clean.trim_end_matches('/');
-    if let Some((scheme, rest)) = trimmed.split_once("://") {
-        format!("{}://{rest}", scheme.to_ascii_lowercase())
-    } else {
-        trimmed.to_string()
-    }
-}
-
-fn collect_live_host_health(state: &GatewayState) -> LiveHostHealth {
-    let mut by_service_and_host: HashMap<(String, String), bool> = HashMap::new();
-    let mut by_host: HashMap<String, bool> = HashMap::new();
-
-    for ep in state.config.all_endpoints() {
-        let svc_name = ep
-            .pangolin
-            .as_deref()
-            .map(|p| p.service_name.as_str())
-            .filter(|s| !s.is_empty());
-
-        for backend in &ep.backends {
-            if let Some(pool) = &backend.health_pool {
-                for (host, healthy) in pool.metrics_snapshot() {
-                    let norm_host = normalize_server_health_key(&host);
-                    if let Some(svc) = svc_name {
-                        by_service_and_host
-                            .entry((svc.to_string(), norm_host.clone()))
-                            .and_modify(|h| *h = *h && healthy)
-                            .or_insert(healthy);
-                    }
-                    by_host
-                        .entry(norm_host)
-                        .and_modify(|h| *h = *h && healthy)
-                        .or_insert(healthy);
-                }
-            }
-        }
-    }
-
-    LiveHostHealth {
-        by_service_and_host,
-        by_host,
-    }
-}
-
-fn apply_live_server_status(svc: &ApiHttpService, health: &LiveHostHealth) -> ApiHttpService {
-    let mut out = svc.clone();
-    if let Some(lb) = &out.load_balancer {
-        let mut status_map = BTreeMap::new();
-        for server in &lb.servers {
-            if server.url.is_empty() {
-                continue;
-            }
-            let norm_url = normalize_server_health_key(&server.url);
-            let healthy = health
-                .by_service_and_host
-                .get(&(out.name.clone(), norm_url.clone()))
-                .or_else(|| health.by_host.get(&norm_url))
-                .copied()
-                .unwrap_or(true);
-            status_map.insert(
-                server.url.clone(),
-                if healthy { "UP" } else { "DOWN" }.to_string(),
-            );
-        }
-        out.server_status = status_map;
-    }
-    out
-}
-
-// ---------------------------------------------------------------------------
-// HTTP Request Router, Percent-Decoding, Query Filtering & Pagination
-// ---------------------------------------------------------------------------
-
-#[derive(Default)]
-struct QueryFilters {
-    search: Option<String>,
-    status: Option<String>,
-    provider: Option<String>,
-    service_name: Option<String>,
-    middleware_name: Option<String>,
-    page: usize,
-    per_page: usize,
-}
-
-fn parse_query_filters(query: Option<&str>) -> QueryFilters {
-    let mut f = QueryFilters {
-        page: 1,
-        per_page: DEFAULT_PER_PAGE,
-        ..Default::default()
-    };
-    let Some(q) = query else {
-        return f;
-    };
-    for pair in q.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
-        let Ok(k) = percent_decode_form(raw_k) else {
-            continue;
-        };
-        let Ok(v) = percent_decode_form(raw_v) else {
-            continue;
-        };
-        match k.as_str() {
-            "search" if !v.is_empty() => f.search = Some(v.to_ascii_lowercase()),
-            "status" if !v.is_empty() => f.status = Some(v.to_ascii_lowercase()),
-            "provider" if !v.is_empty() => f.provider = Some(v.to_ascii_lowercase()),
-            "serviceName" if !v.is_empty() => f.service_name = Some(v),
-            "middlewareName" if !v.is_empty() => f.middleware_name = Some(v),
-            "page" => {
-                if let Ok(p) = v.parse::<usize>() {
-                    f.page = p.max(1);
-                }
-            }
-            "per_page" => {
-                if let Ok(pp) = v.parse::<usize>() {
-                    f.per_page = pp.clamp(1, MAX_PER_PAGE);
-                }
-            }
-            _ => {}
-        }
-    }
-    f
-}
-
-/// Percent-decode an RFC 3986 path segment (`%XX` -> UTF-8 bytes; rejects invalid escapes).
-pub(crate) fn percent_decode_path_segment(input: &str) -> Result<String, ()> {
-    percent_decode_inner(input, false)
-}
-
-fn percent_decode_form(input: &str) -> Result<String, ()> {
-    percent_decode_inner(input, true)
-}
-
-fn percent_decode_inner(input: &str, plus_as_space: bool) -> Result<String, ()> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' => {
-                if i + 2 >= bytes.len() {
-                    return Err(());
-                }
-                let hi = crate::util::hex_nibble(bytes[i + 1]).ok_or(())?;
-                let lo = crate::util::hex_nibble(bytes[i + 2]).ok_or(())?;
-                out.push((hi << 4) | lo);
-                i += 3;
-            }
-            b'+' if plus_as_space => {
-                out.push(b' ');
-                i += 1;
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8(out).map_err(|_| ())
-}
-
-fn matches_name_filter(candidate: &str, filter: &str) -> bool {
-    if filter.contains('@') {
-        candidate.eq_ignore_ascii_case(filter)
-    } else {
-        candidate.eq_ignore_ascii_case(filter)
-            || strip_provider_suffix(candidate).eq_ignore_ascii_case(filter)
-    }
-}
-
-fn paginate<T>(items: &[T], page: usize, per_page: usize) -> (&[T], Option<usize>) {
-    let page = page.max(1);
-    let per_page = per_page.clamp(1, MAX_PER_PAGE);
-    let start = (page - 1).saturating_mul(per_page);
-    if start >= items.len() {
-        return (&[], None);
-    }
-    let end = start.saturating_add(per_page).min(items.len());
-    let next = if end < items.len() {
-        Some(page.saturating_add(1))
-    } else {
-        None
-    };
-    (&items[start..end], next)
-}
-
-fn json_api_response<T: Serialize>(
-    status: StatusCode,
-    payload: &T,
-    is_head: bool,
-    next_page: Option<usize>,
-) -> Response<ProxyBody> {
-    let body = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
-    let len = body.len();
-    let mut builder = Response::builder()
-        .status(status)
-        .header(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    if let Some(np) = next_page {
-        if let Ok(hv) = HeaderValue::from_str(&np.to_string()) {
-            builder = builder.header(HeaderName::from_static("x-next-page"), hv);
-        }
-    }
-    if is_head {
-        builder
-            .header(CONTENT_LENGTH, HeaderValue::from(len))
-            .body(full_body(Bytes::new()))
-            .unwrap()
-    } else {
-        builder.body(full_body(Bytes::from(body))).unwrap()
-    }
-}
-
-fn api_error(status: StatusCode, msg: &str, is_head: bool) -> Response<ProxyBody> {
-    let payload = serde_json::json!({ "error": msg });
-    let mut resp = json_api_response(status, &payload, is_head, None);
-    if status == StatusCode::METHOD_NOT_ALLOWED {
-        resp.headers_mut()
-            .insert(ALLOW, HeaderValue::from_static("GET, HEAD"));
-    }
-    resp
-}
-
-/// Handle a Traefik v3 read-only REST API request (`/api/*`).
-pub fn handle_traefik_api(state: &GatewayState, method: &Method, uri: &Uri) -> Response<ProxyBody> {
-    let is_head = *method == Method::HEAD;
-    if *method != Method::GET && !is_head {
-        return api_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed", false);
-    }
-
-    let Some(snap_holder) = &state.traefik_api_snapshot else {
-        return api_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Traefik API snapshot not initialized",
-            is_head,
-        );
-    };
-    let snap = snap_holder.load();
-    let path = uri.path();
-    let filters = parse_query_filters(uri.query());
-
-    if path == "/api/version" {
-        let payload = ApiVersion {
-            version: &snap.version,
-            codename: snap.codename,
-            start_date: &snap.start_date,
-        };
-        return json_api_response(StatusCode::OK, &payload, is_head, None);
-    }
-
-    if path == "/api/overview" {
-        return json_api_response(StatusCode::OK, &snap.overview, is_head, None);
-    }
-
-    if path == "/api/rawdata" {
-        let health = collect_live_host_health(state);
-        let services: BTreeMap<String, ApiHttpService> = snap
-            .http_services
-            .iter()
-            .map(|(k, v)| (k.clone(), apply_live_server_status(v, &health)))
-            .collect();
-        let payload = ApiRawData {
-            routers: &snap.http_routers,
-            services,
-            middlewares: &snap.http_middlewares,
-            tcp_routers: &snap.tcp_routers,
-            tcp_services: &snap.tcp_services,
-            udp_routers: &snap.udp_routers,
-            udp_services: &snap.udp_services,
-        };
-        return json_api_response(StatusCode::OK, &payload, is_head, None);
-    }
-
-    // /api/entrypoints and /api/entrypoints/{name}
-    if path == "/api/entrypoints" || path == "/api/entrypoints/" {
-        let all: Vec<&ApiEntryPoint> = snap.entrypoints.values().collect();
-        let (page_items, next) = paginate(&all, filters.page, filters.per_page);
-        return json_api_response(StatusCode::OK, &page_items, is_head, next);
-    }
-    if let Some(raw_name) = path.strip_prefix("/api/entrypoints/") {
-        if !raw_name.contains('/') {
-            let Ok(name) = percent_decode_path_segment(raw_name) else {
-                return api_error(StatusCode::BAD_REQUEST, "invalid URL encoding", is_head);
-            };
-            return match snap.entrypoints.get(&name) {
-                Some(ep) => json_api_response(StatusCode::OK, ep, is_head, None),
-                None => api_error(StatusCode::NOT_FOUND, "not found", is_head),
-            };
-        }
-    }
-
-    // /api/http/routers and /api/http/routers/{name}
-    if path == "/api/http/routers" || path == "/api/http/routers/" {
-        let filtered: Vec<&ApiHttpRouter> = snap
-            .http_routers
-            .values()
-            .filter(|r| {
-                if let Some(ref st) = filters.status {
-                    if !r.status.eq_ignore_ascii_case(st) {
-                        return false;
-                    }
-                }
-                if let Some(ref prov) = filters.provider {
-                    if !r.provider.eq_ignore_ascii_case(prov) {
-                        return false;
-                    }
-                }
-                if let Some(ref svc) = filters.service_name {
-                    if !matches_name_filter(&r.service, svc) {
-                        return false;
-                    }
-                }
-                if let Some(ref mw) = filters.middleware_name {
-                    if !r.middlewares.iter().any(|m| matches_name_filter(m, mw)) {
-                        return false;
-                    }
-                }
-                if let Some(ref q) = filters.search {
-                    let hay = r.name.to_ascii_lowercase().contains(q)
-                        || r.rule.to_ascii_lowercase().contains(q)
-                        || r.service.to_ascii_lowercase().contains(q)
-                        || r.provider.to_ascii_lowercase().contains(q)
-                        || r.status.to_ascii_lowercase().contains(q);
-                    if !hay {
-                        return false;
-                    }
-                }
-                true
-            })
-            .collect();
-        let (page_items, next) = paginate(&filtered, filters.page, filters.per_page);
-        return json_api_response(StatusCode::OK, &page_items, is_head, next);
-    }
-    if let Some(raw_name) = path.strip_prefix("/api/http/routers/") {
-        if !raw_name.contains('/') {
-            let Ok(name) = percent_decode_path_segment(raw_name) else {
-                return api_error(StatusCode::BAD_REQUEST, "invalid URL encoding", is_head);
-            };
-            return match snap.http_routers.get(&name) {
-                Some(r) => json_api_response(StatusCode::OK, r, is_head, None),
-                None => api_error(StatusCode::NOT_FOUND, "not found", is_head),
-            };
-        }
-    }
-
-    // /api/http/services and /api/http/services/{name}
-    if path == "/api/http/services" || path == "/api/http/services/" {
-        let health = collect_live_host_health(state);
-        let filtered: Vec<ApiHttpService> = snap
-            .http_services
-            .values()
-            .filter(|s| {
-                if let Some(ref st) = filters.status {
-                    if !s.status.eq_ignore_ascii_case(st) {
-                        return false;
-                    }
-                }
-                if let Some(ref prov) = filters.provider {
-                    if !s.provider.eq_ignore_ascii_case(prov) {
-                        return false;
-                    }
-                }
-                if let Some(ref q) = filters.search {
-                    let hay = s.name.to_ascii_lowercase().contains(q)
-                        || s.provider.to_ascii_lowercase().contains(q)
-                        || s.status.to_ascii_lowercase().contains(q)
-                        || s.kind.to_ascii_lowercase().contains(q);
-                    if !hay {
-                        return false;
-                    }
-                }
-                true
-            })
-            .map(|s| apply_live_server_status(s, &health))
-            .collect();
-        let (page_items, next) = paginate(&filtered, filters.page, filters.per_page);
-        return json_api_response(StatusCode::OK, &page_items, is_head, next);
-    }
-    if let Some(raw_name) = path.strip_prefix("/api/http/services/") {
-        if !raw_name.contains('/') {
-            let Ok(name) = percent_decode_path_segment(raw_name) else {
-                return api_error(StatusCode::BAD_REQUEST, "invalid URL encoding", is_head);
-            };
-            return match snap.http_services.get(&name) {
-                Some(s) => {
-                    let health = collect_live_host_health(state);
-                    let with_health = apply_live_server_status(s, &health);
-                    json_api_response(StatusCode::OK, &with_health, is_head, None)
-                }
-                None => api_error(StatusCode::NOT_FOUND, "not found", is_head),
-            };
-        }
-    }
-
-    // /api/http/middlewares and /api/http/middlewares/{name}
-    if path == "/api/http/middlewares" || path == "/api/http/middlewares/" {
-        let filtered: Vec<&ApiHttpMiddleware> = snap
-            .http_middlewares
-            .values()
-            .filter(|m| {
-                if let Some(ref st) = filters.status {
-                    if !m.status.eq_ignore_ascii_case(st) {
-                        return false;
-                    }
-                }
-                if let Some(ref prov) = filters.provider {
-                    if !m.provider.eq_ignore_ascii_case(prov) {
-                        return false;
-                    }
-                }
-                if let Some(ref q) = filters.search {
-                    let hay = m.name.to_ascii_lowercase().contains(q)
-                        || m.provider.to_ascii_lowercase().contains(q)
-                        || m.status.to_ascii_lowercase().contains(q)
-                        || m.kind.to_ascii_lowercase().contains(q);
-                    if !hay {
-                        return false;
-                    }
-                }
-                true
-            })
-            .collect();
-        let (page_items, next) = paginate(&filtered, filters.page, filters.per_page);
-        return json_api_response(StatusCode::OK, &page_items, is_head, next);
-    }
-    if let Some(raw_name) = path.strip_prefix("/api/http/middlewares/") {
-        if !raw_name.contains('/') {
-            let Ok(name) = percent_decode_path_segment(raw_name) else {
-                return api_error(StatusCode::BAD_REQUEST, "invalid URL encoding", is_head);
-            };
-            return match snap.http_middlewares.get(&name) {
-                Some(m) => json_api_response(StatusCode::OK, m, is_head, None),
-                None => api_error(StatusCode::NOT_FOUND, "not found", is_head),
-            };
-        }
-    }
-
-    // /api/tcp/routers and /api/tcp/routers/{name}
-    if path == "/api/tcp/routers" || path == "/api/tcp/routers/" {
-        let filtered: Vec<&ApiTcpRouter> = snap
-            .tcp_routers
-            .values()
-            .filter(|r| {
-                if let Some(ref st) = filters.status {
-                    if !r.status.eq_ignore_ascii_case(st) {
-                        return false;
-                    }
-                }
-                if let Some(ref prov) = filters.provider {
-                    if !r.provider.eq_ignore_ascii_case(prov) {
-                        return false;
-                    }
-                }
-                if let Some(ref svc) = filters.service_name {
-                    if !matches_name_filter(&r.service, svc) {
-                        return false;
-                    }
-                }
-                if let Some(ref q) = filters.search {
-                    let hay = r.name.to_ascii_lowercase().contains(q)
-                        || r.rule.to_ascii_lowercase().contains(q)
-                        || r.service.to_ascii_lowercase().contains(q)
-                        || r.provider.to_ascii_lowercase().contains(q);
-                    if !hay {
-                        return false;
-                    }
-                }
-                true
-            })
-            .collect();
-        let (page_items, next) = paginate(&filtered, filters.page, filters.per_page);
-        return json_api_response(StatusCode::OK, &page_items, is_head, next);
-    }
-    if let Some(raw_name) = path.strip_prefix("/api/tcp/routers/") {
-        if !raw_name.contains('/') {
-            let Ok(name) = percent_decode_path_segment(raw_name) else {
-                return api_error(StatusCode::BAD_REQUEST, "invalid URL encoding", is_head);
-            };
-            return match snap.tcp_routers.get(&name) {
-                Some(r) => json_api_response(StatusCode::OK, r, is_head, None),
-                None => api_error(StatusCode::NOT_FOUND, "not found", is_head),
-            };
-        }
-    }
-
-    // /api/tcp/services and /api/tcp/services/{name}
-    if path == "/api/tcp/services" || path == "/api/tcp/services/" {
-        let filtered: Vec<&ApiTcpService> = snap
-            .tcp_services
-            .values()
-            .filter(|s| {
-                if let Some(ref st) = filters.status {
-                    if !s.status.eq_ignore_ascii_case(st) {
-                        return false;
-                    }
-                }
-                if let Some(ref prov) = filters.provider {
-                    if !s.provider.eq_ignore_ascii_case(prov) {
-                        return false;
-                    }
-                }
-                if let Some(ref q) = filters.search {
-                    let hay = s.name.to_ascii_lowercase().contains(q)
-                        || s.provider.to_ascii_lowercase().contains(q)
-                        || s.status.to_ascii_lowercase().contains(q);
-                    if !hay {
-                        return false;
-                    }
-                }
-                true
-            })
-            .collect();
-        let (page_items, next) = paginate(&filtered, filters.page, filters.per_page);
-        return json_api_response(StatusCode::OK, &page_items, is_head, next);
-    }
-    if let Some(raw_name) = path.strip_prefix("/api/tcp/services/") {
-        if !raw_name.contains('/') {
-            let Ok(name) = percent_decode_path_segment(raw_name) else {
-                return api_error(StatusCode::BAD_REQUEST, "invalid URL encoding", is_head);
-            };
-            return match snap.tcp_services.get(&name) {
-                Some(s) => json_api_response(StatusCode::OK, s, is_head, None),
-                None => api_error(StatusCode::NOT_FOUND, "not found", is_head),
-            };
-        }
-    }
-
-    // /api/udp/routers and /api/udp/routers/{name}
-    if path == "/api/udp/routers" || path == "/api/udp/routers/" {
-        let filtered: Vec<&ApiUdpRouter> = snap
-            .udp_routers
-            .values()
-            .filter(|r| {
-                if let Some(ref st) = filters.status {
-                    if !r.status.eq_ignore_ascii_case(st) {
-                        return false;
-                    }
-                }
-                if let Some(ref prov) = filters.provider {
-                    if !r.provider.eq_ignore_ascii_case(prov) {
-                        return false;
-                    }
-                }
-                if let Some(ref svc) = filters.service_name {
-                    if !matches_name_filter(&r.service, svc) {
-                        return false;
-                    }
-                }
-                if let Some(ref q) = filters.search {
-                    let hay = r.name.to_ascii_lowercase().contains(q)
-                        || r.service.to_ascii_lowercase().contains(q)
-                        || r.provider.to_ascii_lowercase().contains(q);
-                    if !hay {
-                        return false;
-                    }
-                }
-                true
-            })
-            .collect();
-        let (page_items, next) = paginate(&filtered, filters.page, filters.per_page);
-        return json_api_response(StatusCode::OK, &page_items, is_head, next);
-    }
-    if let Some(raw_name) = path.strip_prefix("/api/udp/routers/") {
-        if !raw_name.contains('/') {
-            let Ok(name) = percent_decode_path_segment(raw_name) else {
-                return api_error(StatusCode::BAD_REQUEST, "invalid URL encoding", is_head);
-            };
-            return match snap.udp_routers.get(&name) {
-                Some(r) => json_api_response(StatusCode::OK, r, is_head, None),
-                None => api_error(StatusCode::NOT_FOUND, "not found", is_head),
-            };
-        }
-    }
-
-    // /api/udp/services and /api/udp/services/{name}
-    if path == "/api/udp/services" || path == "/api/udp/services/" {
-        let filtered: Vec<&ApiUdpService> = snap
-            .udp_services
-            .values()
-            .filter(|s| {
-                if let Some(ref st) = filters.status {
-                    if !s.status.eq_ignore_ascii_case(st) {
-                        return false;
-                    }
-                }
-                if let Some(ref prov) = filters.provider {
-                    if !s.provider.eq_ignore_ascii_case(prov) {
-                        return false;
-                    }
-                }
-                if let Some(ref q) = filters.search {
-                    let hay = s.name.to_ascii_lowercase().contains(q)
-                        || s.provider.to_ascii_lowercase().contains(q)
-                        || s.status.to_ascii_lowercase().contains(q);
-                    if !hay {
-                        return false;
-                    }
-                }
-                true
-            })
-            .collect();
-        let (page_items, next) = paginate(&filtered, filters.page, filters.per_page);
-        return json_api_response(StatusCode::OK, &page_items, is_head, next);
-    }
-    if let Some(raw_name) = path.strip_prefix("/api/udp/services/") {
-        if !raw_name.contains('/') {
-            let Ok(name) = percent_decode_path_segment(raw_name) else {
-                return api_error(StatusCode::BAD_REQUEST, "invalid URL encoding", is_head);
-            };
-            return match snap.udp_services.get(&name) {
-                Some(s) => json_api_response(StatusCode::OK, s, is_head, None),
-                None => api_error(StatusCode::NOT_FOUND, "not found", is_head),
-            };
-        }
-    }
-
-    api_error(StatusCode::NOT_FOUND, "not found", is_head)
-}
-
 #[cfg(test)]
 mod tests {
+    use super::handlers::*;
     use super::*;
     use crate::config::ServerConfig;
 
@@ -3185,7 +1556,7 @@ mod tests {
             );
         }
 
-        // Typed Phase 1 & Phase 5 middlewares are actually present with accurate `kind` and redacted configs.
+        // Typed HTTP middlewares are present with accurate `kind` and redacted configs.
         assert_eq!(
             snap.http_middlewares["basic-auth-mw@file"].kind,
             "basicAuth"
@@ -3211,7 +1582,7 @@ mod tests {
             .is_some());
         assert!(mw_json.contains("accessControlAllowOriginList"));
 
-        // Phase 2 non-LB services report accurate `kind` and config blocks.
+        // Non-LB services report accurate `kind` and config blocks.
         assert_eq!(snap.http_services["canary-svc@file"].kind, "weighted");
         assert!(snap.http_services["canary-svc@file"].weighted.is_some());
         assert_eq!(snap.http_services["mirror-svc@file"].kind, "mirroring");
@@ -3219,7 +1590,7 @@ mod tests {
         assert_eq!(snap.http_services["failover-svc@file"].kind, "failover");
         assert!(snap.http_services["failover-svc@file"].failover.is_some());
 
-        // Phase 3 custom TCP entrypoint name & tcp.middlewares overview count.
+        // Custom TCP entrypoint name & tcp.middlewares overview count.
         assert!(snap.entrypoints.contains_key("postgres"));
         assert!(!snap.entrypoints.contains_key("tcp-5432"));
         assert_eq!(snap.overview.tcp.middlewares.total, 1);

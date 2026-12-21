@@ -1,3 +1,27 @@
+mod fingerprint;
+#[cfg(feature = "pangolin")]
+mod pangolin;
+mod path_security;
+mod redirect;
+mod url_template;
+
+pub use fingerprint::PoolConfigFingerprint;
+#[cfg(feature = "pangolin")]
+pub use pangolin::{
+    CompiledPangolinEndpoint, CompiledPathOp, CompiledRedirectRegex, CompiledStickyCookie,
+    CookieSameSite,
+};
+pub use path_security::{
+    validate_request_path, validate_request_path_with_options, validate_route_param,
+};
+pub(crate) use redirect::normalize_k8s_prefix;
+pub use redirect::{CompiledHttpsRedirect, CompiledRedirect};
+pub use url_template::{CompiledUrlTemplate, ParamPosition, TemplateSegment};
+
+use fingerprint::*;
+use redirect::*;
+use url_template::*;
+
 use super::{
     normalize_route_host, AuthConfig, BackendConfig, BackendTlsConfig, CircuitBreakerConfig,
     CompressionConfig, ConfigError, DiscoveryConfig, EndpointConfig, ErrorStrategy, GatewayConfig,
@@ -20,7 +44,8 @@ use crate::middleware::health::{HostHealthPool, HostInFlightGuard, HostSlot, Wei
 use crate::middleware::rate_limit::{EffectiveRateLimiter, RateLimiter};
 use crate::middleware::trusted_proxy::TrustedProxies;
 use crate::proxy::l7::client::{
-    build_custom_upstream_client_with_mode, UpstreamClient, UpstreamProtocolMode,
+    build_custom_sharded_upstream_client_with_mode, ShardedUpstreamClient, UpstreamClient,
+    UpstreamProtocolMode,
 };
 use http::header::{HeaderName, HeaderValue, ACCEPT_RANGES, IF_RANGE, RANGE};
 use http::{Method, StatusCode, Uri};
@@ -68,764 +93,6 @@ impl FieldTree {
 pub struct CompiledMapping {
     pub from: Vec<String>,
     pub to: Vec<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ParamPosition {
-    Path,
-    Query,
-}
-
-#[derive(Debug, Clone)]
-pub enum TemplateSegment {
-    Literal(String),
-    Param {
-        name: String,
-        position: ParamPosition,
-    },
-}
-
-#[derive(Debug, Clone)]
-pub struct CompiledUrlTemplate {
-    /// `None` when `url_pattern` is omitted (forward incoming request path verbatim).
-    segments: Option<Vec<TemplateSegment>>,
-    has_query: bool,
-    /// Normalized leading prefix stripped at a segment boundary (never trailing `'/'`).
-    strip_prefix: Option<String>,
-    /// Normalized prefix prepended after `strip_prefix` (never trailing `'/'`).
-    add_prefix: Option<String>,
-    /// Gateway API `ReplacePrefixMatch` `(matched_prefix, rep_exact, rep_trimmed)`.
-    replace_prefix: Option<(String, String, String)>,
-}
-
-/// Small stack-allocated UTF-8 buffer that spills to a heap `String` only when `N` bytes are exceeded.
-enum SmallStr<const N: usize> {
-    Inline { buf: [u8; N], len: usize },
-    Heap(String),
-}
-
-impl<const N: usize> SmallStr<N> {
-    #[inline]
-    fn new() -> Self {
-        Self::Inline {
-            buf: [0u8; N],
-            len: 0,
-        }
-    }
-
-    #[inline]
-    fn as_bytes(&self) -> &[u8] {
-        match self {
-            Self::Inline { buf, len } => &buf[..*len],
-            Self::Heap(s) => s.as_bytes(),
-        }
-    }
-
-    #[inline]
-    fn as_str(&self) -> &str {
-        match self {
-            Self::Inline { buf, len } => {
-                std::str::from_utf8(&buf[..*len]).expect("SmallStr only contains valid UTF-8")
-            }
-            Self::Heap(s) => s.as_str(),
-        }
-    }
-
-    #[inline]
-    fn push_str(&mut self, s: &str) {
-        match self {
-            Self::Inline { buf, len } => {
-                if s.len() <= N - *len {
-                    buf[*len..*len + s.len()].copy_from_slice(s.as_bytes());
-                    *len += s.len();
-                } else {
-                    let cap = (*len).saturating_add(s.len()).max(N.saturating_mul(2));
-                    let mut heap = String::with_capacity(cap);
-                    let prefix = std::str::from_utf8(&buf[..*len])
-                        .expect("SmallStr only contains valid UTF-8");
-                    heap.push_str(prefix);
-                    heap.push_str(s);
-                    *self = Self::Heap(heap);
-                }
-            }
-            Self::Heap(heap) => heap.push_str(s),
-        }
-    }
-
-    #[inline]
-    fn push_char(&mut self, c: char) {
-        match self {
-            Self::Inline { buf, len } if c.is_ascii() && *len < N => {
-                buf[*len] = c as u8;
-                *len += 1;
-                return;
-            }
-            Self::Heap(heap) => {
-                heap.push(c);
-                return;
-            }
-            _ => {}
-        }
-        let mut tmp = [0u8; 4];
-        self.push_str(c.encode_utf8(&mut tmp));
-    }
-
-    #[inline]
-    fn into_uri(self) -> Result<Uri, http::uri::InvalidUri> {
-        match self {
-            Self::Inline { buf, len } => Uri::try_from(&buf[..len]),
-            Self::Heap(s) => Uri::try_from(s),
-        }
-    }
-}
-
-impl<const N: usize> std::fmt::Write for SmallStr<N> {
-    #[inline]
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        self.push_str(s);
-        Ok(())
-    }
-
-    #[inline]
-    fn write_char(&mut self, c: char) -> std::fmt::Result {
-        self.push_char(c);
-        Ok(())
-    }
-}
-
-trait StrSink {
-    fn push_str(&mut self, s: &str);
-    fn push_char(&mut self, c: char);
-    fn as_bytes(&self) -> &[u8];
-}
-
-impl StrSink for String {
-    #[inline]
-    fn push_str(&mut self, s: &str) {
-        String::push_str(self, s);
-    }
-
-    #[inline]
-    fn push_char(&mut self, c: char) {
-        String::push(self, c);
-    }
-
-    #[inline]
-    fn as_bytes(&self) -> &[u8] {
-        String::as_bytes(self)
-    }
-}
-
-impl<const N: usize> StrSink for SmallStr<N> {
-    #[inline]
-    fn push_str(&mut self, s: &str) {
-        SmallStr::push_str(self, s);
-    }
-
-    #[inline]
-    fn push_char(&mut self, c: char) {
-        SmallStr::push_char(self, c);
-    }
-
-    #[inline]
-    fn as_bytes(&self) -> &[u8] {
-        SmallStr::as_bytes(self)
-    }
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    crate::util::hex_nibble(b)
-}
-
-fn has_encoded_byte(input: &str, pred: impl Fn(u8) -> bool) -> bool {
-    let bytes = input.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                if pred((hi << 4) | lo) {
-                    return true;
-                }
-                i += 3;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-/// Detect `.` / `..` segments including percent-encoded forms (`%2e`, `%2E`, mixed)
-/// and servlet matrix-parameter bypasses (`..;`, `.;`, `..;x`, `%2e%2e;`, `..%3b`).
-/// Zero-allocation check: counts up to 2 decoded `.` bytes before `;` or end of segment.
-#[inline]
-fn is_dot_segment(seg: &str) -> bool {
-    let bytes = seg.as_bytes();
-    let Some(&first) = bytes.first() else {
-        return false;
-    };
-    if first != b'.' && first != b'%' {
-        return false;
-    }
-    let mut dots = 0u8;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                i += 3;
-                (hi << 4) | lo
-            } else {
-                let raw = bytes[i];
-                i += 1;
-                raw
-            }
-        } else {
-            let raw = bytes[i];
-            i += 1;
-            raw
-        };
-        if b == b';' {
-            break;
-        }
-        if b != b'.' || dots == 2 {
-            return false;
-        }
-        dots += 1;
-    }
-    dots == 1 || dots == 2
-}
-
-/// Validate a matched route parameter against path traversal and unsafe encodings.
-/// - Single-segment params (`!is_catch_all`): reject `.` / `..` (raw or percent-encoded),
-///   reject raw or percent-encoded `/` (`%2f`), `\` (`%5c`), and control/NUL bytes.
-/// - Catch-all params (`{*rest}`): allow raw `/` segment separators, but reject any dot-segment
-///   (`.`,`..`, raw or percent-encoded), raw or percent-encoded `\`, percent-encoded `/`, and control/NUL bytes.
-pub fn validate_route_param(val: &str, is_catch_all: bool) -> Result<(), &'static str> {
-    // Reject raw backslash and ASCII control bytes
-    if val.bytes().any(|b| b == b'\\' || b < 0x20 || b == 0x7f) {
-        return Err("invalid characters in route parameter");
-    }
-
-    // Reject percent-encoded backslash, NUL, or control characters
-    if has_encoded_byte(val, |b| b == b'\\' || b < 0x20 || b == b'\x7f') {
-        return Err("invalid percent-encoded characters in route parameter");
-    }
-
-    // Reject double-encoded traversal / separator / control bytes (`%252e`, `%252f`, `%255c`, `%2500`, etc.)
-    if has_double_encoded_traversal_byte(val) {
-        return Err("double-encoded traversal characters not permitted in route parameter");
-    }
-
-    if !is_catch_all {
-        if val.contains('/') || has_encoded_byte(val, |b| b == b'/') {
-            return Err("slash not permitted in single-segment route parameter");
-        }
-        if is_dot_segment(val) {
-            return Err("dot-segment traversal not permitted in route parameter");
-        }
-        return Ok(());
-    }
-
-    // Catch-all: reject percent-encoded slashes, leading slash, repeated slashes (`//`), and dot-segments
-    if has_encoded_byte(val, |b| b == b'/') {
-        return Err("percent-encoded slash not permitted in route parameter");
-    }
-    if val.starts_with('/') || val.contains("//") {
-        return Err("repeated slashes not permitted in route parameter");
-    }
-    for seg in val.split('/') {
-        if is_dot_segment(seg) {
-            return Err("dot-segment traversal not permitted in route parameter");
-        }
-    }
-    Ok(())
-}
-
-/// Validate a full request path against path traversal, repeated slashes (`//`),
-/// backslash/encoded-slash smuggling, and control/NUL bytes.
-/// Used for `PathType::Prefix`, `PathType::Exact`, `default_backend`, and `https_redirect`
-/// exclude matching where `matchit` route parameters are not present.
-pub fn validate_request_path(path: &str) -> Result<(), &'static str> {
-    validate_request_path_with_options(path, false)
-}
-
-/// Validate a full request path with optional `allow_encoded_slash` (`%2f`/`%2F`).
-/// Even when `allow_encoded_slash` is `true`, dot-segment traversals separated by either
-/// `/` or `%2f`/`%2F` (e.g. `/api/%2e%2e%2fsecret`, `/api/..%2Fadmin`), repeated slashes
-/// (including encoded empty segments like `/%2F`, `a%2F%2Fb`, `a%2F/b`), double-encoded
-/// traversal bytes (`%252e`, `%252f`, `%255c`), backslashes (`\` / `%5c`), and control/NUL
-/// bytes remain strictly rejected.
-pub fn validate_request_path_with_options(
-    path: &str,
-    allow_encoded_slash: bool,
-) -> Result<(), &'static str> {
-    let bytes = path.as_bytes();
-    if bytes.first() != Some(&b'/') {
-        return Err("request path must start with '/'");
-    }
-    let mut prev_slash = false;
-    let mut has_percent = false;
-    let mut seg_start = 1usize;
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'\\' || b < 0x20 || b == 0x7f {
-            return Err("invalid characters in request path");
-        }
-        if b == b'/' {
-            if prev_slash {
-                return Err("repeated slashes not permitted in request path");
-            }
-            if i > seg_start {
-                validate_path_segment(&path[seg_start..i], allow_encoded_slash, true)?;
-            }
-            prev_slash = true;
-            seg_start = i + 1;
-        } else {
-            prev_slash = false;
-            if b == b'%' {
-                has_percent = true;
-            }
-        }
-    }
-    if bytes.len() > seg_start {
-        validate_path_segment(&path[seg_start..], allow_encoded_slash, false)?;
-    }
-    if has_percent {
-        let forbidden = if allow_encoded_slash {
-            has_encoded_byte(path, |b| b == b'\\' || b < 0x20 || b == 0x7f)
-        } else {
-            has_encoded_byte(path, |b| b == b'\\' || b == b'/' || b < 0x20 || b == 0x7f)
-        };
-        if forbidden || has_double_encoded_traversal_byte(path) {
-            return Err("invalid percent-encoded characters in request path");
-        }
-    }
-    Ok(())
-}
-
-fn validate_path_segment(
-    seg: &str,
-    split_encoded_slash: bool,
-    followed_by_slash: bool,
-) -> Result<(), &'static str> {
-    if is_dot_segment(seg) {
-        return Err("dot-segment traversal not permitted in request path");
-    }
-    if !split_encoded_slash || !seg.contains('%') {
-        return Ok(());
-    }
-    let bytes = seg.as_bytes();
-    let mut sub_start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && bytes[i + 1] == b'2'
-            && (bytes[i + 2] == b'f' || bytes[i + 2] == b'F')
-        {
-            if i == sub_start {
-                // Reject `/%2F...` and `a%2F%2Fb` (encoded repeated slashes).
-                return Err("repeated slashes not permitted in request path");
-            }
-            if is_dot_segment(&seg[sub_start..i]) {
-                return Err("dot-segment traversal not permitted in request path");
-            }
-            i += 3;
-            sub_start = i;
-            continue;
-        }
-        i += 1;
-    }
-    if sub_start == bytes.len() && followed_by_slash {
-        // Reject `a%2F/b` (encoded slash immediately followed by literal slash).
-        return Err("repeated slashes not permitted in request path");
-    }
-    if sub_start < bytes.len() && is_dot_segment(&seg[sub_start..]) {
-        return Err("dot-segment traversal not permitted in request path");
-    }
-    Ok(())
-}
-
-#[inline]
-fn is_forbidden_decoded_traversal_byte(b: u8) -> bool {
-    matches!(b, b'.' | b'/' | b'\\') || b < 0x20 || b == 0x7f
-}
-
-/// Decode a URL byte at `pos`, peeling up to `MAX_PEEL_LAYERS` nested `%25` layers in O(1) stack
-/// space without heap allocation. Returns `(decoded_byte, next_pos, peeled_multi_layer)`.
-#[inline]
-fn decode_peeled_url_byte(b: &[u8], mut pos: usize) -> Option<(u8, usize, bool)> {
-    const MAX_PEEL_LAYERS: usize = 8;
-    let mut cur = *b.get(pos)?;
-    pos += 1;
-    let mut layers = 0usize;
-    while cur == b'%' && pos + 1 < b.len() && layers < MAX_PEEL_LAYERS {
-        let (Some(hi), Some(lo)) = (hex_val(b[pos]), hex_val(b[pos + 1])) else {
-            break;
-        };
-        cur = (hi << 4) | lo;
-        pos += 2;
-        layers += 1;
-        if cur != b'%' {
-            return Some((cur, pos, layers >= 2));
-        }
-    }
-    Some((cur, pos, layers >= 2))
-}
-
-/// Detect double-, triple-, or multi-encoded path-special bytes (`%252e`, `%25252e`, `%252f`,
-/// `%255c`, `%2500`–`%251f`, `%257f`, case-insensitive, including when the hex digits after `%25`
-/// are themselves percent-encoded such as `%25%32%65`, `%25%32%35%32%65`, or `%2525%2532%2565`)
-/// which can smuggle dot-segments, separators, or control/NUL bytes through multi-decoding
-/// upstreams. Strictly O(N) time and O(1) stack space.
-fn has_double_encoded_traversal_byte(path: &str) -> bool {
-    const MAX_CHAIN_STEPS: usize = 8;
-    let b = path.as_bytes();
-    let mut i = 0usize;
-    while i + 4 < b.len() {
-        if b[i] == b'%' && b[i + 1] == b'2' && b[i + 2] == b'5' {
-            let mut pos = i + 3;
-            for _ in 0..MAX_CHAIN_STEPS {
-                let Some((c1, next1, multi1)) = decode_peeled_url_byte(b, pos) else {
-                    break;
-                };
-                if multi1 && is_forbidden_decoded_traversal_byte(c1) {
-                    return true;
-                }
-                let Some((c2, next2, multi2)) = decode_peeled_url_byte(b, next1) else {
-                    break;
-                };
-                if multi2 && is_forbidden_decoded_traversal_byte(c2) {
-                    return true;
-                }
-                let (Some(hi), Some(lo)) = (hex_val(c1), hex_val(c2)) else {
-                    break;
-                };
-                let decoded = (hi << 4) | lo;
-                if decoded == b'%' {
-                    // Chained multi-encoding (`%25252e`, `%2525%2532%2565`): keep peeling `%`.
-                    pos = next2;
-                    continue;
-                }
-                if is_forbidden_decoded_traversal_byte(decoded) {
-                    return true;
-                }
-                break;
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-fn push_percent_encoded<S: StrSink>(out: &mut S, b: u8) {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    out.push_char('%');
-    out.push_char(HEX[(b >> 4) as usize] as char);
-    out.push_char(HEX[(b & 0x0f) as usize] as char);
-}
-
-fn append_encoded_query_param<S: StrSink>(out: &mut S, val: &str) {
-    for &b in val.as_bytes() {
-        match b {
-            b'&'
-            | b'='
-            | b'#'
-            | b'+'
-            | b'?'
-            | b' '
-            | b'"'
-            | b'<'
-            | b'>'
-            | b'{'
-            | b'}'
-            | b'|'
-            | b'\\'
-            | b'^'
-            | b'`'
-            | 0x00..=0x1f
-            | 0x7f
-            | 0x80..=0xff => push_percent_encoded(out, b),
-            _ => out.push_char(b as char),
-        }
-    }
-}
-
-fn append_encoded_path_param<S: StrSink>(out: &mut S, val: &str) {
-    for &b in val.as_bytes() {
-        match b {
-            b'?'
-            | b'#'
-            | b' '
-            | b'"'
-            | b'<'
-            | b'>'
-            | b'{'
-            | b'}'
-            | b'|'
-            | b'\\'
-            | b'^'
-            | b'`'
-            | 0x00..=0x1f
-            | 0x7f
-            | 0x80..=0xff => push_percent_encoded(out, b),
-            _ => out.push_char(b as char),
-        }
-    }
-}
-
-fn normalize_prefix(raw: Option<&str>) -> Option<String> {
-    let trimmed = raw?.trim_end_matches('/');
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
-}
-
-/// Apply segment-boundary `strip_prefix` and `add_prefix` to `path_and_query`, appending into `out`.
-fn apply_path_prefix_rewrites<S: StrSink>(
-    path_and_query: &str,
-    strip_prefix: Option<&str>,
-    add_prefix: Option<&str>,
-    out: &mut S,
-) {
-    if strip_prefix.is_none() && add_prefix.is_none() {
-        out.push_str(path_and_query);
-        return;
-    }
-
-    let (path_only, query_suffix) = match path_and_query.split_once('?') {
-        Some((p, q)) => (p, Some(q)),
-        None => (path_and_query, None),
-    };
-
-    let after_strip = if let Some(sp) = strip_prefix {
-        if let Some(rest) = path_only.strip_prefix(sp) {
-            if rest.is_empty() || rest.starts_with('/') {
-                rest
-            } else {
-                path_only
-            }
-        } else {
-            path_only
-        }
-    } else {
-        path_only
-    };
-
-    if let Some(ap) = add_prefix {
-        out.push_str(ap);
-        if !after_strip.is_empty() {
-            if !after_strip.starts_with('/') {
-                out.push_char('/');
-            }
-            out.push_str(after_strip);
-        }
-    } else if after_strip.is_empty() {
-        out.push_char('/');
-    } else {
-        out.push_str(after_strip);
-    }
-
-    if let Some(q) = query_suffix {
-        out.push_char('?');
-        out.push_str(q);
-    }
-}
-
-impl CompiledUrlTemplate {
-    pub fn compile(pattern: &str) -> Self {
-        Self::compile_with_rewrites(Some(pattern), None, None)
-    }
-
-    pub fn compile_with_rewrites(
-        pattern: Option<&str>,
-        strip_prefix: Option<&str>,
-        add_prefix: Option<&str>,
-    ) -> Self {
-        Self::compile_with_rewrites_and_replace_prefix(pattern, strip_prefix, add_prefix, None)
-    }
-
-    pub fn compile_with_rewrites_and_replace_prefix(
-        pattern: Option<&str>,
-        strip_prefix: Option<&str>,
-        add_prefix: Option<&str>,
-        replace_prefix: Option<(&str, &str)>,
-    ) -> Self {
-        let strip_prefix = normalize_prefix(strip_prefix);
-        let add_prefix = normalize_prefix(add_prefix);
-        let replace_prefix = replace_prefix.map(|(matched, rep)| {
-            let matched_norm = normalize_matched_prefix(matched);
-            let rep_exact = if rep.chars().all(|c| c == '/') {
-                "/".to_string()
-            } else {
-                rep.to_string()
-            };
-            let rep_trimmed = normalize_k8s_prefix(rep);
-            (matched_norm, rep_exact, rep_trimmed)
-        });
-
-        let Some(pattern) = pattern else {
-            return Self {
-                segments: None,
-                has_query: false,
-                strip_prefix,
-                add_prefix,
-                replace_prefix,
-            };
-        };
-
-        let mut segments = Vec::new();
-        let mut cursor = 0;
-        let bytes = pattern.as_bytes();
-        let mut i = 0;
-        let mut in_query = false;
-
-        while i < bytes.len() {
-            if bytes[i] == b'?' {
-                in_query = true;
-            }
-            if bytes[i] == b'{' {
-                if let Some(end_rel) = pattern[i + 1..].find('}') {
-                    if i > cursor {
-                        segments.push(TemplateSegment::Literal(pattern[cursor..i].to_string()));
-                    }
-                    let param_name = pattern[i + 1..i + 1 + end_rel].trim().to_string();
-                    segments.push(TemplateSegment::Param {
-                        name: param_name,
-                        position: if in_query {
-                            ParamPosition::Query
-                        } else {
-                            ParamPosition::Path
-                        },
-                    });
-                    i = i + 1 + end_rel + 1;
-                    cursor = i;
-                    continue;
-                }
-            }
-            i += 1;
-        }
-
-        if cursor < pattern.len() {
-            segments.push(TemplateSegment::Literal(pattern[cursor..].to_string()));
-        }
-
-        Self {
-            has_query: pattern.contains('?'),
-            segments: Some(segments),
-            strip_prefix,
-            add_prefix,
-            replace_prefix,
-        }
-    }
-
-    #[inline]
-    pub fn has_params(&self) -> bool {
-        match &self.segments {
-            None => true,
-            Some(segs) => segs
-                .iter()
-                .any(|s| matches!(s, TemplateSegment::Param { .. })),
-        }
-    }
-
-    pub fn render(
-        &self,
-        base_host: &str,
-        params: &[(&str, &str)],
-        extra_query: Option<&str>,
-    ) -> String {
-        self.render_with_path(base_host, "/", params, extra_query)
-    }
-
-    pub fn render_with_path(
-        &self,
-        base_host: &str,
-        incoming_path: &str,
-        params: &[(&str, &str)],
-        extra_query: Option<&str>,
-    ) -> String {
-        let mut out = String::with_capacity(base_host.len() + incoming_path.len().max(64));
-        out.push_str(base_host);
-        self.render_path_and_query_into(incoming_path, params, extra_query, &mut out);
-        out
-    }
-
-    #[inline]
-    fn render_segments<S: StrSink>(segs: &[TemplateSegment], params: &[(&str, &str)], out: &mut S) {
-        for seg in segs {
-            match seg {
-                TemplateSegment::Literal(lit) => out.push_str(lit),
-                TemplateSegment::Param { name, position } => {
-                    if let Some((_, val)) = params.iter().find(|(k, _)| *k == name.as_str()) {
-                        match position {
-                            ParamPosition::Path => append_encoded_path_param(out, val),
-                            ParamPosition::Query => append_encoded_query_param(out, val),
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn apply_rewrites_into<S: StrSink>(&self, path_and_query: &str, out: &mut S) {
-        if let Some((matched, rep_exact, rep_trimmed)) = &self.replace_prefix {
-            let (path_only, query_suffix) = match path_and_query.split_once('?') {
-                Some((p, q)) => (p, Some(q)),
-                None => (path_and_query, None),
-            };
-            write_replace_prefix(out, path_only, matched, rep_exact, rep_trimmed);
-            if let Some(q) = query_suffix {
-                out.push_char('?');
-                out.push_str(q);
-            }
-            return;
-        }
-        apply_path_prefix_rewrites(
-            path_and_query,
-            self.strip_prefix.as_deref(),
-            self.add_prefix.as_deref(),
-            out,
-        );
-    }
-
-    fn render_path_and_query_into<S: StrSink>(
-        &self,
-        incoming_path: &str,
-        params: &[(&str, &str)],
-        extra_query: Option<&str>,
-        out: &mut S,
-    ) {
-        match &self.segments {
-            None => {
-                self.apply_rewrites_into(incoming_path, out);
-            }
-            Some(segs) => {
-                if self.strip_prefix.is_none()
-                    && self.add_prefix.is_none()
-                    && self.replace_prefix.is_none()
-                {
-                    Self::render_segments(segs, params, out);
-                } else {
-                    let mut rendered_path = SmallStr::<256>::new();
-                    Self::render_segments(segs, params, &mut rendered_path);
-                    self.apply_rewrites_into(rendered_path.as_str(), out);
-                }
-            }
-        }
-
-        if let Some(q) = extra_query {
-            if !q.is_empty() {
-                if self.has_query || out.as_bytes().contains(&b'?') {
-                    out.push_char('&');
-                } else {
-                    out.push_char('?');
-                }
-                out.push_str(q);
-            }
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -1087,10 +354,11 @@ pub struct CompiledBackend {
     pub retry_budget: Option<Arc<RetryBudget>>,
     pub circuit_breaker: Option<Arc<CircuitBreaker>>,
     pub http2_only: bool,
-    /// Optional per-backend custom TLS client (deduplicated at compile time across identical TLS configs).
-    pub client: Option<Arc<UpstreamClient>>,
+    /// Optional per-backend custom TLS client (deduplicated at compile time across identical TLS configs,
+    /// sharded per worker when `http2_only` is enabled).
+    pub client: Option<Arc<ShardedUpstreamClient>>,
     /// Optional HTTP/1.1-only TLS client for WebSocket upgrades to HTTPS upstreams that advertise `h2`.
-    pub ws_client: Option<Arc<UpstreamClient>>,
+    pub ws_client: Option<Arc<ShardedUpstreamClient>>,
     pub host_override: HostOverride,
     /// Optional dynamic/health-aware host pool (present when health_check, outlier_detection, or discovery is set).
     /// None on default static-host configs for zero hot-path overhead.
@@ -1114,16 +382,18 @@ pub type ResolvedTarget = (Uri, Option<Arc<HostSlot>>, Option<HostInFlightGuard>
 
 impl CompiledBackend {
     /// Select the effective HTTP client for this backend (per-backend custom TLS client,
-    /// otherwise prior-knowledge HTTP/2 or default HTTP/1.1+HTTP/2 client).
+    /// otherwise worker-sharded prior-knowledge HTTP/2 or default HTTP/1.1+HTTP/2 client).
     #[inline]
     pub(crate) fn select_client<'a>(
         &'a self,
         h1: &'a UpstreamClient,
-        h2: &'a UpstreamClient,
+        h2: &'a ShardedUpstreamClient,
     ) -> &'a UpstreamClient {
-        self.client
-            .as_deref()
-            .unwrap_or(if self.http2_only { h2 } else { h1 })
+        match &self.client {
+            Some(c) => c.get(),
+            None if self.http2_only => h2.get(),
+            None => h1,
+        }
     }
 
     /// Select an HTTP/1.1-only upstream client for WebSocket `Upgrade` requests so HTTPS
@@ -1133,7 +403,7 @@ impl CompiledBackend {
         &'a self,
         h1_only: &'a UpstreamClient,
     ) -> &'a UpstreamClient {
-        self.ws_client.as_deref().unwrap_or(h1_only)
+        self.ws_client.as_deref().map_or(h1_only, |c| c.first())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1353,7 +623,7 @@ impl CompiledBackend {
                 resets,
                 || format!("endpoint {ep_metrics_key} backend[{backend_idx}] upstream_tls_client"),
                 || {
-                    Ok(Arc::new(build_custom_upstream_client_with_mode(
+                    Ok(Arc::new(build_custom_sharded_upstream_client_with_mode(
                         effective_server,
                         &tls_cfg,
                         mode,
@@ -1379,7 +649,7 @@ impl CompiledBackend {
                         )
                     },
                     || {
-                        Ok(Arc::new(build_custom_upstream_client_with_mode(
+                        Ok(Arc::new(build_custom_sharded_upstream_client_with_mode(
                             effective_server,
                             &tls_cfg,
                             UpstreamProtocolMode::Http1Only,
@@ -1600,7 +870,7 @@ impl CompiledBackend {
         extra_query: Option<&str>,
         avoid_slot: Option<&HostSlot>,
     ) -> Result<ResolvedTarget, ResolveUriError> {
-        if self.health_pool.is_none() {
+        let Some(pool) = self.health_pool.as_ref() else {
             if self.hosts.is_empty() {
                 return Err(ResolveUriError::NoAvailableHosts);
             }
@@ -1618,9 +888,10 @@ impl CompiledBackend {
                 .ok_or(ResolveUriError::NoAvailableHosts)?;
             let uri = self.build_uri_for_host(host, incoming_path, params, non_empty_query)?;
             return Ok((uri, None, None));
-        }
+        };
 
         self.resolve_uri_from_pool(
+            pool,
             start_idx,
             attempt,
             incoming_path,
@@ -1684,6 +955,7 @@ impl CompiledBackend {
                 }
             }
             let resolved = self.resolve_uri_from_pool(
+                pool,
                 start_idx,
                 attempt,
                 incoming_path,
@@ -1751,8 +1023,10 @@ impl CompiledBackend {
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn resolve_uri_from_pool(
         &self,
+        pool: &HostHealthPool,
         start_idx: usize,
         attempt: u32,
         incoming_path: &str,
@@ -1760,7 +1034,6 @@ impl CompiledBackend {
         extra_query: Option<&str>,
         avoid_slot: Option<&HostSlot>,
     ) -> Result<ResolvedTarget, ResolveUriError> {
-        let pool = self.health_pool.as_ref().unwrap();
         let Some(slot) = pool.select_host_avoiding(start_idx, attempt, avoid_slot) else {
             return Err(ResolveUriError::NoAvailableHosts);
         };
@@ -1849,321 +1122,6 @@ fn endpoint_metrics_key(hosts: &[String], method: &str, path_type: PathType, pat
     }
 }
 
-/// Pre-compiled per-endpoint HTTP redirect action (Gateway API `RequestRedirect` compatible).
-#[derive(Debug, Clone)]
-pub struct CompiledRedirect {
-    pub status: StatusCode,
-    pub scheme: Option<String>,
-    pub hostname: Option<String>,
-    pub port: Option<u16>,
-    pub path: Option<String>,
-    /// Pre-normalized `replace_prefix` pair `(exact_when_no_suffix, trimmed_when_suffix)`
-    /// kept private so the normalized representation cannot desync from configuration.
-    replace_prefix: Option<(String, String)>,
-    /// Normalized matched prefix (preserves explicit trailing `/` on non-root prefixes so
-    /// Gateway API `ReplacePrefixMatch` honors `/v1/` vs `/v1` segment semantics).
-    pub matched_prefix: String,
-}
-
-impl CompiledRedirect {
-    fn compile(cfg: &RedirectConfig, route_path: &str) -> Result<Self, ConfigError> {
-        let status = StatusCode::from_u16(cfg.status_code).map_err(|_| {
-            ConfigError::Compile(format!("invalid redirect status_code {}", cfg.status_code))
-        })?;
-        let hostname = match &cfg.hostname {
-            Some(h) => Some(normalize_route_host(h).map_err(|msg| {
-                ConfigError::Compile(format!("invalid redirect hostname '{h}': {msg}"))
-            })?),
-            None => None,
-        };
-        let matched_prefix = normalize_matched_prefix(route_path);
-        let replace_prefix = cfg.replace_prefix.as_deref().map(|rp| {
-            let exact = if rp.chars().all(|c| c == '/') {
-                "/".to_string()
-            } else {
-                rp.to_string()
-            };
-            let trimmed = normalize_k8s_prefix(rp);
-            (exact, trimmed)
-        });
-        Ok(Self {
-            status,
-            scheme: cfg.scheme.as_deref().map(|s| s.to_ascii_lowercase()),
-            hostname,
-            port: cfg.port,
-            path: cfg.path.clone(),
-            replace_prefix,
-            matched_prefix,
-        })
-    }
-
-    /// Returns `true` when this redirect only enforces a scheme (and optional port) and the
-    /// incoming request already uses the exact target scheme and effective port with no host or
-    /// path change (prevents `https -> https` and `https:8443 -> https:8443` self-redirect loops,
-    /// while preserving explicit port redirects like `https://host:8443 -> https://host:443`).
-    pub fn is_scheme_only_self_redirect(
-        &self,
-        incoming_scheme: &str,
-        incoming_host: Option<&str>,
-    ) -> bool {
-        if self.hostname.is_some() || self.path.is_some() || self.replace_prefix.is_some() {
-            return false;
-        }
-        let Some(target_scheme) = self.scheme.as_deref() else {
-            return false;
-        };
-        if !target_scheme.eq_ignore_ascii_case(incoming_scheme) {
-            return false;
-        }
-        match self.port {
-            None => true,
-            Some(target_port) => {
-                let default_port = if target_scheme.eq_ignore_ascii_case("https") {
-                    443
-                } else {
-                    80
-                };
-                let incoming_port = incoming_host
-                    .and_then(extract_host_port)
-                    .unwrap_or(default_port);
-                target_port == incoming_port
-            }
-        }
-    }
-
-    pub fn build_location(
-        &self,
-        incoming_scheme: &str,
-        incoming_host: Option<&str>,
-        req_path: &str,
-        req_query: Option<&str>,
-    ) -> Option<HeaderValue> {
-        if !req_path.starts_with('/') {
-            return None;
-        }
-        let validated_incoming = match incoming_host {
-            Some(h) if crate::router::is_valid_request_host(h) => Some(h),
-            Some(_) => return None,
-            None => None,
-        };
-
-        let scheme = self.scheme.as_deref().unwrap_or(incoming_scheme);
-
-        let raw_host = match self.hostname.as_deref() {
-            Some(h) => h,
-            None => strip_host_port(validated_incoming?)?,
-        };
-
-        let mut loc = SmallStr::<256>::new();
-        loc.push_str(scheme);
-        loc.push_str("://");
-        loc.push_str(raw_host);
-        let effective_port = self.port.or_else(|| {
-            if scheme.eq_ignore_ascii_case(incoming_scheme) {
-                validated_incoming.and_then(extract_host_port)
-            } else {
-                None
-            }
-        });
-        if let Some(p) = effective_port {
-            let is_default = (scheme.eq_ignore_ascii_case("https") && p == 443)
-                || (scheme.eq_ignore_ascii_case("http") && p == 80);
-            if !is_default {
-                use std::fmt::Write as _;
-                let _ = write!(loc, ":{p}");
-            }
-        }
-        if let Some(full) = &self.path {
-            loc.push_str(full);
-        } else if let Some((rep_exact, rep_trimmed)) = &self.replace_prefix {
-            write_replace_prefix(
-                &mut loc,
-                req_path,
-                &self.matched_prefix,
-                rep_exact,
-                rep_trimmed,
-            );
-        } else {
-            loc.push_str(req_path);
-        }
-        if let Some(q) = req_query {
-            loc.push_char('?');
-            loc.push_str(q);
-        }
-        HeaderValue::from_str(loc.as_str()).ok()
-    }
-}
-
-/// Pre-compiled server-wide HTTP -> HTTPS redirect policy.
-#[derive(Debug, Clone)]
-pub struct CompiledHttpsRedirect {
-    pub status: StatusCode,
-    pub port: Option<u16>,
-    pub exclude_paths: Vec<String>,
-}
-
-impl CompiledHttpsRedirect {
-    fn compile(cfg: &HttpsRedirectConfig) -> Result<Self, ConfigError> {
-        let status = StatusCode::from_u16(cfg.status_code).map_err(|_| {
-            ConfigError::Compile(format!(
-                "invalid server.https_redirect.status_code {}",
-                cfg.status_code
-            ))
-        })?;
-        Ok(Self {
-            status,
-            port: cfg.port,
-            exclude_paths: cfg.exclude_paths.clone(),
-        })
-    }
-
-    #[inline]
-    pub fn should_redirect(&self, path: &str) -> bool {
-        !self.exclude_paths.iter().any(|prefix| {
-            if prefix == "/" {
-                true
-            } else if prefix.ends_with('/') {
-                path.starts_with(prefix.as_str())
-            } else {
-                path == prefix.as_str()
-                    || (path.starts_with(prefix.as_str())
-                        && path.as_bytes().get(prefix.len()) == Some(&b'/'))
-            }
-        })
-    }
-
-    pub fn build_location(
-        &self,
-        incoming_host: &str,
-        req_path: &str,
-        req_query: Option<&str>,
-    ) -> Option<HeaderValue> {
-        if !req_path.starts_with('/') || !crate::router::is_valid_request_host(incoming_host) {
-            return None;
-        }
-        let host = strip_host_port(incoming_host)?;
-        let mut loc = SmallStr::<256>::new();
-        loc.push_str("https://");
-        loc.push_str(host);
-        if let Some(p) = self.port {
-            if p != 443 {
-                use std::fmt::Write as _;
-                let _ = write!(loc, ":{p}");
-            }
-        }
-        loc.push_str(req_path);
-        if let Some(q) = req_query {
-            loc.push_char('?');
-            loc.push_str(q);
-        }
-        HeaderValue::from_str(loc.as_str()).ok()
-    }
-}
-
-pub(crate) fn normalize_k8s_prefix(raw: &str) -> String {
-    if raw.len() > 1 {
-        let trimmed = raw.trim_end_matches('/');
-        if trimmed.is_empty() {
-            "/".to_string()
-        } else {
-            trimmed.to_string()
-        }
-    } else {
-        raw.to_string()
-    }
-}
-
-fn strip_host_port(raw: &str) -> Option<&str> {
-    if raw.is_empty() {
-        return None;
-    }
-    if raw.starts_with('[') {
-        let close = raw.find(']')?;
-        return Some(&raw[..=close]);
-    }
-    let host = match raw.split_once(':') {
-        Some((h, _)) => h,
-        None => raw,
-    };
-    let host = host.strip_suffix('.').unwrap_or(host);
-    if host.is_empty() {
-        None
-    } else {
-        Some(host)
-    }
-}
-
-fn extract_host_port(raw: &str) -> Option<u16> {
-    if raw.starts_with('[') {
-        let close = raw.find(']')?;
-        let rest = &raw[close + 1..];
-        rest.strip_prefix(':')?.parse::<u16>().ok()
-    } else {
-        raw.split_once(':')?.1.parse::<u16>().ok()
-    }
-}
-
-#[inline]
-fn normalize_matched_prefix(raw: &str) -> String {
-    if raw.is_empty() || raw.chars().all(|c| c == '/') {
-        "/".to_string()
-    } else {
-        raw.to_string()
-    }
-}
-
-#[inline]
-fn write_replace_prefix<S: StrSink>(
-    out: &mut S,
-    req_path: &str,
-    matched_prefix: &str,
-    rep_exact: &str,
-    rep_trimmed: &str,
-) {
-    let suffix = if matched_prefix == "/" {
-        if req_path == "/" {
-            ""
-        } else {
-            req_path
-        }
-    } else if matched_prefix.ends_with('/') {
-        if let Some(rest) = req_path.strip_prefix(matched_prefix) {
-            rest
-        } else if req_path == matched_prefix.trim_end_matches('/') {
-            ""
-        } else {
-            out.push_str(req_path);
-            return;
-        }
-    } else if let Some(rest) = req_path.strip_prefix(matched_prefix) {
-        if rest.is_empty() || rest.starts_with('/') {
-            rest
-        } else {
-            out.push_str(req_path);
-            return;
-        }
-    } else {
-        out.push_str(req_path);
-        return;
-    };
-    if suffix.is_empty() {
-        out.push_str(rep_exact);
-        return;
-    }
-    if rep_trimmed == "/" {
-        if !suffix.starts_with('/') {
-            out.push_char('/');
-        }
-        out.push_str(suffix);
-    } else {
-        out.push_str(rep_trimmed);
-        if !suffix.starts_with('/') {
-            out.push_char('/');
-        }
-        out.push_str(suffix);
-    }
-}
-
 /// Pre-compiled exact HTTP header matcher for route selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledHeaderMatch {
@@ -2203,443 +1161,6 @@ impl CompiledMirror {
             }
         }
     }
-}
-
-/// Ordered Traefik/Pangolin path rewrite operation evaluated in exact middleware chain order.
-#[cfg(feature = "pangolin")]
-#[derive(Debug, Clone)]
-pub enum CompiledPathOp {
-    StripPrefix(Vec<String>),
-    StripPrefixRegex(Vec<crate::pangolin::regex::SimpleRegex>),
-    AddPrefix(String),
-    ReplacePath(String),
-    ReplacePathRegex {
-        regex: crate::pangolin::regex::SimpleRegex,
-        replacement: String,
-    },
-}
-
-/// `SameSite` attribute for Traefik/Pangolin sticky session cookies.
-#[cfg(feature = "pangolin")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CookieSameSite {
-    None,
-    Lax,
-    Strict,
-}
-
-/// Pre-compiled cookie-based sticky session config (`loadBalancer.sticky.cookie`) with precomputed
-/// host hashes so no SHA-256 work occurs per request.
-#[cfg(feature = "pangolin")]
-#[derive(Debug, Clone)]
-pub struct CompiledStickyCookie {
-    pub name: String,
-    pub secure: bool,
-    pub http_only: bool,
-    pub same_site: Option<CookieSameSite>,
-    pub max_age: Option<i64>,
-    pub path: String,
-    pub domain: Option<String>,
-    /// `(host_url, 16-char sha256 hex hash)` aligned 1:1 with `backend.hosts`.
-    pub host_hashes: Vec<(String, String)>,
-}
-
-#[cfg(feature = "pangolin")]
-impl CompiledStickyCookie {
-    #[allow(clippy::too_many_arguments)]
-    pub fn compile(
-        name: String,
-        secure: bool,
-        http_only: bool,
-        same_site: Option<CookieSameSite>,
-        max_age: Option<i64>,
-        path: String,
-        domain: Option<String>,
-        hosts: &[String],
-    ) -> Self {
-        use sha2::{Digest, Sha256};
-        use std::fmt::Write as _;
-
-        let host_hashes = hosts
-            .iter()
-            .map(|h| {
-                let digest = Sha256::digest(h.as_bytes());
-                let mut hex = String::with_capacity(16);
-                for b in &digest[..8] {
-                    let _ = write!(hex, "{b:02x}");
-                }
-                (h.clone(), hex)
-            })
-            .collect();
-        Self {
-            name,
-            secure,
-            http_only,
-            same_site,
-            max_age,
-            path,
-            domain,
-            host_hashes,
-        }
-    }
-
-    pub fn find_host_index_by_cookie(&self, cookie_val: &str) -> Option<usize> {
-        self.host_hashes
-            .iter()
-            .position(|(_, hash)| hash == cookie_val)
-    }
-
-    pub fn build_set_cookie_for_index(&self, host_idx: usize) -> Option<HeaderValue> {
-        use std::fmt::Write as _;
-
-        let (_, hash) = self.host_hashes.get(host_idx)?;
-        let mut val = format!("{}={hash}; Path={}", self.name, self.path);
-        if let Some(ref domain) = self.domain {
-            val.push_str("; Domain=");
-            val.push_str(domain);
-        }
-        if let Some(max_age) = self.max_age {
-            let _ = write!(val, "; Max-Age={max_age}");
-        }
-        if self.http_only {
-            val.push_str("; HttpOnly");
-        }
-        if self.secure {
-            val.push_str("; Secure");
-        }
-        if let Some(same_site) = self.same_site {
-            val.push_str("; SameSite=");
-            val.push_str(match same_site {
-                CookieSameSite::None => "None",
-                CookieSameSite::Lax => "Lax",
-                CookieSameSite::Strict => "Strict",
-            });
-        }
-        HeaderValue::from_str(&val).ok()
-    }
-}
-
-#[cfg(feature = "pangolin")]
-#[derive(Debug, Clone)]
-pub struct CompiledRedirectRegex {
-    pub regex: crate::pangolin::regex::SimpleRegex,
-    pub replacement: String,
-    pub status: StatusCode,
-}
-
-#[cfg(feature = "pangolin")]
-impl CompiledRedirectRegex {
-    /// Evaluate `redirectRegex` against the full incoming URL (`scheme://host[:port]/path[?query]`).
-    /// Returns `Some((status, Location))` when matched, the target is a safe `http://`/`https://`
-    /// or origin-relative single-slash URL, and the target differs from both `full_url` and
-    /// `incoming_pq` (preventing self-redirect loops on relative replacements).
-    pub fn evaluate(&self, full_url: &str, incoming_pq: &str) -> Option<(StatusCode, HeaderValue)> {
-        let target = self.regex.replace_all(full_url, &self.replacement)?;
-        if target.is_empty() || target == full_url || target == incoming_pq {
-            return None;
-        }
-        // Reject CRLF/control/non-ASCII bytes to prevent HTTP response splitting.
-        if target
-            .bytes()
-            .any(|b| b < 0x20 || b == 0x7f || !b.is_ascii())
-        {
-            return None;
-        }
-        // Allow only explicit `http://`/`https://` URLs or origin-relative single-slash paths
-        // (reject protocol-relative `//evil.com`, backslash `/\evil.com`, and `javascript:`/`data:`).
-        let is_safe_scheme = target.len() >= 7
-            && (target[..7].eq_ignore_ascii_case("http://")
-                || (target.len() >= 8 && target[..8].eq_ignore_ascii_case("https://")));
-        let is_safe_relative =
-            target.starts_with('/') && !target.starts_with("//") && !target.starts_with("/\\");
-        if !is_safe_scheme && !is_safe_relative {
-            return None;
-        }
-        let hv = HeaderValue::from_str(&target).ok()?;
-        Some((self.status, hv))
-    }
-}
-
-/// Optional Pangolin/Traefik per-endpoint extensions (boxed so non-Pangolin endpoints pay only 8 bytes).
-#[cfg(feature = "pangolin")]
-#[derive(Clone, Default)]
-pub struct CompiledPangolinEndpoint {
-    pub router_name: String,
-    pub service_name: String,
-    pub router_label: Arc<str>,
-    pub service_label: Arc<str>,
-    pub crowdsecs: Vec<Arc<crate::middleware::crowdsec::CompiledCrowdSec>>,
-    pub geoblocks: Vec<Arc<crate::middleware::geoblock::CompiledGeoBlock>>,
-    pub badgers: Vec<Arc<crate::middleware::badger::CompiledBadger>>,
-    pub ip_allow_lists:
-        Vec<Arc<crate::middleware::traefik_http::ip_allow_list::CompiledIpAllowList>>,
-    pub basic_auths: Vec<Arc<crate::middleware::traefik_http::basic_auth::CompiledBasicAuth>>,
-    pub digest_auths: Vec<Arc<crate::middleware::traefik_http::digest_auth::CompiledDigestAuth>>,
-    pub forward_auths: Vec<Arc<crate::middleware::traefik_http::forward_auth::CompiledForwardAuth>>,
-    pub in_flight_reqs: Vec<Arc<crate::middleware::traefik_http::in_flight::CompiledInFlightReq>>,
-    pub errors: Vec<Arc<crate::middleware::traefik_http::errors::CompiledErrors>>,
-    pub pass_tls_client_cert: Option<crate::middleware::traefik_http::CompiledPassTlsClientCert>,
-    pub require_client_cert: bool,
-    pub redirect_regexes: Vec<CompiledRedirectRegex>,
-    pub path_ops: Vec<CompiledPathOp>,
-    pub sticky_cookie: Option<CompiledStickyCookie>,
-    pub noop_service: bool,
-    pub max_response_body_bytes: Option<usize>,
-    pub content_type_auto_detect: Option<bool>,
-    pub rate_limit_ip_strategy: Option<crate::middleware::traefik_http::CompiledIpStrategy>,
-    pub rate_limit_use_host: bool,
-}
-
-#[cfg(feature = "pangolin")]
-impl CompiledPangolinEndpoint {
-    /// Execute all configured path rewrite operations in exact Traefik middleware order,
-    /// always normalizing empty or non-leading-slash outputs to start with `'/'`.
-    pub fn apply_path_ops(&self, path: &str) -> Option<String> {
-        self.apply_path_ops_with_options(path, false)
-    }
-
-    /// Same as `apply_path_ops`, aligning `StripPrefix` and `ReplacePathRegex` with `%2F`-decoded
-    /// Traefik rule matching when `allow_encoded_slash` is enabled while preserving encoded
-    /// slashes in the unstripped remainder of the path.
-    pub fn apply_path_ops_with_options(
-        &self,
-        path: &str,
-        allow_encoded_slash: bool,
-    ) -> Option<String> {
-        if self.path_ops.is_empty() {
-            return None;
-        }
-        let mut cur = path.to_string();
-        let mut changed = false;
-        for op in &self.path_ops {
-            match op {
-                CompiledPathOp::StripPrefix(prefixes) => {
-                    for prefix in prefixes {
-                        if let Some(raw_len) =
-                            match_strip_prefix_len(&cur, prefix, allow_encoded_slash)
-                        {
-                            let stripped = &cur[raw_len..];
-                            cur = if stripped.is_empty() {
-                                "/".to_string()
-                            } else if stripped.starts_with('/') {
-                                stripped.to_string()
-                            } else if allow_encoded_slash
-                                && stripped.len() >= 3
-                                && stripped.as_bytes()[0] == b'%'
-                                && stripped.as_bytes()[1] == b'2'
-                                && matches!(stripped.as_bytes()[2], b'f' | b'F')
-                            {
-                                format!("/{}", &stripped[3..])
-                            } else {
-                                format!("/{stripped}")
-                            };
-                            changed = true;
-                            break;
-                        }
-                    }
-                }
-                CompiledPathOp::StripPrefixRegex(regexes) => {
-                    for re in regexes {
-                        let raw_end = if allow_encoded_slash {
-                            if let Some((decoded, byte_map)) = decode_encoded_slashes_with_map(&cur)
-                            {
-                                re.captures(&decoded)
-                                    .and_then(|c| c.first().copied().flatten())
-                                    .filter(|&(s, _)| s == 0)
-                                    .and_then(|(_, e)| byte_map.get(e).copied())
-                            } else {
-                                re.captures(&cur)
-                                    .and_then(|c| c.first().copied().flatten())
-                                    .filter(|&(s, _)| s == 0)
-                                    .map(|(_, e)| e)
-                            }
-                        } else {
-                            re.captures(&cur)
-                                .and_then(|c| c.first().copied().flatten())
-                                .filter(|&(s, _)| s == 0)
-                                .map(|(_, e)| e)
-                        };
-                        if let Some(end) = raw_end {
-                            let stripped = &cur[end..];
-                            cur = if stripped.is_empty() {
-                                "/".to_string()
-                            } else if stripped.starts_with('/') {
-                                stripped.to_string()
-                            } else if allow_encoded_slash
-                                && stripped.len() >= 3
-                                && stripped.as_bytes()[0] == b'%'
-                                && stripped.as_bytes()[1] == b'2'
-                                && matches!(stripped.as_bytes()[2], b'f' | b'F')
-                            {
-                                format!("/{}", &stripped[3..])
-                            } else {
-                                format!("/{stripped}")
-                            };
-                            changed = true;
-                            break;
-                        }
-                    }
-                }
-                CompiledPathOp::AddPrefix(prefix) => {
-                    let p = prefix.trim().trim_end_matches('/');
-                    if !p.is_empty() {
-                        let lead = if p.starts_with('/') { "" } else { "/" };
-                        if cur == "/" {
-                            cur = format!("{lead}{p}/");
-                        } else if cur.starts_with('/') {
-                            cur = format!("{lead}{p}{cur}");
-                        } else {
-                            cur = format!("{lead}{p}/{cur}");
-                        }
-                        changed = true;
-                    }
-                }
-                CompiledPathOp::ReplacePath(new_path) => {
-                    let trimmed = new_path.trim();
-                    cur = if trimmed.is_empty() {
-                        "/".to_string()
-                    } else if trimmed.starts_with('/') {
-                        trimmed.to_string()
-                    } else {
-                        format!("/{trimmed}")
-                    };
-                    changed = true;
-                }
-                CompiledPathOp::ReplacePathRegex { regex, replacement } => {
-                    let replaced = if allow_encoded_slash {
-                        if let Some((decoded, byte_map)) = decode_encoded_slashes_with_map(&cur) {
-                            regex.replace_all_mapped(&decoded, &cur, &byte_map, replacement)
-                        } else {
-                            regex.replace_all(&cur, replacement)
-                        }
-                    } else {
-                        regex.replace_all(&cur, replacement)
-                    };
-                    if let Some(replaced) = replaced {
-                        cur = if replaced.is_empty() {
-                            "/".to_string()
-                        } else if replaced.starts_with('/') {
-                            replaced
-                        } else if allow_encoded_slash
-                            && replaced.len() >= 3
-                            && replaced.as_bytes()[0] == b'%'
-                            && replaced.as_bytes()[1] == b'2'
-                            && matches!(replaced.as_bytes()[2], b'f' | b'F')
-                        {
-                            format!("/{}", &replaced[3..])
-                        } else {
-                            format!("/{replaced}")
-                        };
-                        changed = true;
-                    }
-                }
-            }
-        }
-        changed.then_some(cur)
-    }
-}
-
-/// Match `prefix` against `path` at segment boundaries. When `allow_encoded_slash` is true,
-/// `'/'` in `prefix` also matches `%2F`/`%2f` in `path`, returning the exact raw byte offset
-/// to slice off so encoded slashes in the remainder are preserved untouched.
-#[cfg(feature = "pangolin")]
-fn match_strip_prefix_len(path: &str, prefix: &str, allow_encoded_slash: bool) -> Option<usize> {
-    if !allow_encoded_slash || !path.contains('%') {
-        if crate::pangolin::rule::matches_path_prefix(path, prefix) {
-            return Some(prefix.trim_end_matches('/').len());
-        }
-        return None;
-    }
-    let clean_prefix = prefix.trim_end_matches('/');
-    if clean_prefix.is_empty() {
-        return path.starts_with('/').then_some(0);
-    }
-    let pb = path.as_bytes();
-    let fb = clean_prefix.as_bytes();
-    let mut pi = 0usize;
-    let mut fi = 0usize;
-    while fi < fb.len() {
-        if pi >= pb.len() {
-            return None;
-        }
-        if fb[fi] == b'/' {
-            if pb[pi] == b'/' {
-                pi += 1;
-                fi += 1;
-            } else if pb[pi] == b'%'
-                && pi + 2 < pb.len()
-                && pb[pi + 1] == b'2'
-                && matches!(pb[pi + 2], b'f' | b'F')
-            {
-                pi += 3;
-                fi += 1;
-            } else {
-                return None;
-            }
-        } else if pb[pi] == fb[fi] {
-            pi += 1;
-            fi += 1;
-        } else {
-            return None;
-        }
-    }
-    let next_is_sep = pi < pb.len()
-        && (pb[pi] == b'/'
-            || (pb[pi] == b'%'
-                && pi + 2 < pb.len()
-                && pb[pi + 1] == b'2'
-                && matches!(pb[pi + 2], b'f' | b'F')));
-    if prefix.ends_with('/') {
-        next_is_sep.then_some(pi)
-    } else if pi == pb.len() || next_is_sep {
-        Some(pi)
-    } else {
-        None
-    }
-}
-
-#[cfg(feature = "pangolin")]
-fn decode_encoded_slashes_with_map(path: &str) -> Option<(String, Vec<usize>)> {
-    let bytes = path.as_bytes();
-    if !bytes.contains(&b'%') {
-        return None;
-    }
-    let mut i = 0usize;
-    let mut out: Option<(String, Vec<usize>)> = None;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && bytes[i + 1] == b'2'
-            && matches!(bytes[i + 2], b'f' | b'F')
-        {
-            let (buf, map) = out.get_or_insert_with(|| {
-                let mut s = String::with_capacity(path.len());
-                s.push_str(&path[..i]);
-                let mut m = Vec::with_capacity(path.len() + 1);
-                m.extend(0..i);
-                (s, m)
-            });
-            map.push(i);
-            buf.push('/');
-            i += 3;
-            continue;
-        }
-        if let Some((ref mut buf, ref mut map)) = out {
-            let ch = path[i..].chars().next().unwrap();
-            let clen = ch.len_utf8();
-            for j in 0..clen {
-                map.push(i + j);
-            }
-            buf.push(ch);
-            i += clen;
-        } else {
-            i += 1;
-        }
-    }
-    out.map(|(buf, mut map)| {
-        map.push(path.len());
-        (buf, map)
-    })
 }
 
 pub struct CompiledEndpoint {
@@ -2796,630 +1317,6 @@ struct GlobalDefaults<'a> {
     cluster: Option<&'a Arc<ClusterHandle>>,
 }
 
-/// Canonical fingerprints for stateful components carried across SIGHUP reloads.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct RateLimitFingerprint {
-    per_second_bits: u64,
-    burst: Option<u32>,
-    strategy: RateLimitStrategy,
-    header: Option<String>,
-    claim: Option<String>,
-    overflow_multiplier: u32,
-}
-
-impl RateLimitFingerprint {
-    fn from_cfg(cfg: &RateLimitConfig) -> Self {
-        Self {
-            per_second_bits: cfg.per_second.to_bits(),
-            burst: cfg.burst,
-            strategy: cfg.strategy,
-            header: cfg.header.as_deref().map(|h| h.trim().to_ascii_lowercase()),
-            claim: cfg.claim.as_deref().map(|c| c.trim().to_string()),
-            overflow_multiplier: cfg.overflow_multiplier,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct DiscoveryFingerprint {
-    dns: String,
-    port: u16,
-    scheme: String,
-    refresh_interval: Duration,
-}
-
-impl DiscoveryFingerprint {
-    fn from_cfg(cfg: &DiscoveryConfig) -> Self {
-        Self {
-            dns: cfg.dns.clone(),
-            port: cfg.port,
-            scheme: cfg.scheme.to_ascii_lowercase(),
-            refresh_interval: cfg.refresh_interval,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct HealthCheckFingerprint {
-    path: String,
-    interval: Duration,
-    timeout: Duration,
-    healthy_threshold: u32,
-    unhealthy_threshold: u32,
-    expected_status: u16,
-    scheme: Option<String>,
-    port: Option<u16>,
-    hostname: Option<String>,
-    headers: Vec<(String, String)>,
-    accept_2xx_3xx: bool,
-    follow_redirects: bool,
-}
-
-impl HealthCheckFingerprint {
-    fn from_cfg(cfg: &HealthCheckConfig) -> Self {
-        let mut headers: Vec<(String, String)> = cfg
-            .headers
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        headers.sort();
-        Self {
-            path: cfg.path.clone(),
-            interval: cfg.interval,
-            timeout: cfg.timeout,
-            healthy_threshold: cfg.healthy_threshold,
-            unhealthy_threshold: cfg.unhealthy_threshold,
-            expected_status: cfg.expected_status,
-            scheme: cfg.scheme.as_deref().map(|s| s.to_ascii_lowercase()),
-            port: cfg.port,
-            hostname: cfg.hostname.clone(),
-            headers,
-            accept_2xx_3xx: cfg.accept_2xx_3xx,
-            follow_redirects: cfg.follow_redirects,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct OutlierFingerprint {
-    consecutive_failures: u32,
-    base_ejection_time: Duration,
-    max_ejection_time: Duration,
-    ejection_decay: Option<Duration>,
-}
-
-impl OutlierFingerprint {
-    fn from_cfg(cfg: &OutlierDetectionConfig) -> Self {
-        Self {
-            consecutive_failures: cfg.consecutive_failures,
-            base_ejection_time: cfg.base_ejection_time,
-            max_ejection_time: cfg.max_ejection_time,
-            ejection_decay: cfg.ejection_decay,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct CircuitBreakerFingerprint {
-    hosts: Vec<String>,
-    discovery: Option<DiscoveryFingerprint>,
-    url_pattern: Option<String>,
-    strip_prefix: Option<String>,
-    add_prefix: Option<String>,
-    replace_prefix: Option<(String, String)>,
-    max_errors: u32,
-    timeout: Duration,
-}
-
-impl CircuitBreakerFingerprint {
-    fn from_backend(hosts: &[String], cfg: &BackendConfig, cb: &CircuitBreakerConfig) -> Self {
-        Self {
-            hosts: hosts.to_vec(),
-            discovery: cfg.discovery.as_ref().map(DiscoveryFingerprint::from_cfg),
-            url_pattern: cfg.url_pattern.clone(),
-            strip_prefix: cfg.strip_prefix.clone(),
-            add_prefix: cfg.add_prefix.clone(),
-            replace_prefix: cfg.replace_prefix.clone(),
-            max_errors: cb.max_errors,
-            timeout: cb.timeout,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct HealthPoolHostIdentity {
-    hosts: Vec<String>,
-    discovery: Option<DiscoveryFingerprint>,
-}
-
-fn cluster_health_pool_id(
-    ep_hosts: &[String],
-    ep_method: &str,
-    ep_path: &str,
-    backend_idx: usize,
-    hosts: &[String],
-    discovery: Option<&DiscoveryConfig>,
-) -> String {
-    let idx_bytes = (backend_idx as u64).to_be_bytes();
-    let identity = HealthPoolHostIdentity {
-        hosts: hosts.to_vec(),
-        discovery: discovery.map(DiscoveryFingerprint::from_cfg),
-    };
-    let identity_debug = format!("{identity:?}");
-    crate::cluster::id_hash_with_hosts(
-        ep_hosts,
-        &[
-            ep_method.as_bytes(),
-            ep_path.as_bytes(),
-            &idx_bytes,
-            identity_debug.as_bytes(),
-        ],
-    )
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct HealthPoolFingerprint {
-    hosts: Vec<String>,
-    weights: Vec<u32>,
-    lb_strategy: LbStrategy,
-    url_pattern: Option<String>,
-    strip_prefix: Option<String>,
-    add_prefix: Option<String>,
-    replace_prefix: Option<(String, String)>,
-    discovery: Option<DiscoveryFingerprint>,
-    health_check: Option<HealthCheckFingerprint>,
-    outlier_detection: Option<OutlierFingerprint>,
-}
-
-impl HealthPoolFingerprint {
-    fn from_backend(hosts: &[String], weights: &[u32], cfg: &BackendConfig) -> Self {
-        Self {
-            hosts: hosts.to_vec(),
-            weights: weights.to_vec(),
-            lb_strategy: cfg.lb_strategy,
-            url_pattern: cfg.url_pattern.clone(),
-            strip_prefix: cfg.strip_prefix.clone(),
-            add_prefix: cfg.add_prefix.clone(),
-            replace_prefix: cfg.replace_prefix.clone(),
-            discovery: cfg.discovery.as_ref().map(DiscoveryFingerprint::from_cfg),
-            health_check: cfg
-                .health_check
-                .as_ref()
-                .map(HealthCheckFingerprint::from_cfg),
-            outlier_detection: cfg
-                .outlier_detection
-                .as_ref()
-                .map(OutlierFingerprint::from_cfg),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct JwksCacheKey {
-    url: String,
-    refresh_interval: Duration,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct IntrospectionCacheKey {
-    url: String,
-    client_id: String,
-    client_secret_hash: [u8; 32],
-    client_auth: IntrospectionClientAuth,
-    token_type_hint: Option<String>,
-    cache_ttl: Duration,
-    cache_max_entries: usize,
-    negative_cache_ttl: Duration,
-    cb_max_errors: Option<u32>,
-    cb_timeout: Option<Duration>,
-}
-
-impl IntrospectionCacheKey {
-    fn from_cfg(cfg: &IntrospectionAuthConfig) -> Self {
-        use sha2::{Digest, Sha256};
-        Self {
-            url: cfg.url.clone(),
-            client_id: cfg.client_id.clone(),
-            client_secret_hash: Sha256::digest(cfg.client_secret.as_bytes()).into(),
-            client_auth: cfg.client_auth,
-            token_type_hint: cfg.token_type_hint.clone(),
-            cache_ttl: cfg.cache_ttl,
-            cache_max_entries: cfg.cache_max_entries,
-            negative_cache_ttl: cfg.negative_cache_ttl,
-            cb_max_errors: cfg.circuit_breaker.as_ref().map(|c| c.max_errors),
-            cb_timeout: cfg.circuit_breaker.as_ref().map(|c| c.timeout),
-        }
-    }
-}
-
-/// Full effective endpoint fingerprint guarding response cache reuse so a stale cached
-/// response can never be served under a changed backend, transform, filter, auth, or budget.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct EndpointCacheFingerprint {
-    hosts: Vec<String>,
-    listener_protocol: Option<ListenerProtocol>,
-    method: String,
-    path_type: PathType,
-    path: String,
-    match_headers: Vec<(String, String)>,
-    match_query_params: Vec<(String, String)>,
-    output_encoding: OutputEncoding,
-    cache_ttl: Duration,
-    cache_stale_while_revalidate: Duration,
-    cache_max_bytes: usize,
-    input_headers: Vec<String>,
-    input_query_strings: Vec<String>,
-    request_headers: BTreeMap<String, String>,
-    add_request_headers: BTreeMap<String, String>,
-    extra_add_request_headers: Vec<(String, String)>,
-    remove_request_headers: Vec<String>,
-    response_headers: BTreeMap<String, String>,
-    extra_response_headers: Vec<(String, String)>,
-    set_response_headers: BTreeMap<String, String>,
-    remove_response_headers: Vec<String>,
-    compression: Option<(usize, bool, bool)>,
-    auth_canonical: String,
-    backends: Vec<BackendCacheFingerprint>,
-    fallback_backends: Vec<BackendCacheFingerprint>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct BackendCacheFingerprint {
-    hosts: Vec<(String, u32)>,
-    lb_strategy: LbStrategy,
-    discovery: Option<DiscoveryFingerprint>,
-    url_pattern: Option<String>,
-    strip_prefix: Option<String>,
-    add_prefix: Option<String>,
-    replace_prefix: Option<(String, String)>,
-    method: Option<String>,
-    group: Option<String>,
-    target: Option<String>,
-    is_collection: bool,
-    allow: Vec<String>,
-    deny: Vec<String>,
-    mapping: BTreeMap<String, String>,
-    extra_headers: BTreeMap<String, String>,
-    remove_request_headers: Vec<String>,
-    on_error: ErrorStrategy,
-    fallback_json: Option<String>,
-    http1_only: bool,
-    http2_only: bool,
-    tls: Option<BackendTlsConfig>,
-    host_header: Option<String>,
-    preserve_host: bool,
-}
-
-impl BackendCacheFingerprint {
-    fn from_cfg(b: &BackendConfig) -> Self {
-        let mut b_rem: Vec<String> = b
-            .remove_request_headers
-            .iter()
-            .map(|h| h.to_ascii_lowercase())
-            .collect();
-        b_rem.sort();
-        b_rem.dedup();
-        Self {
-            hosts: b
-                .hosts
-                .iter()
-                .map(|h| (h.url().trim_end_matches('/').to_string(), h.weight()))
-                .collect(),
-            lb_strategy: b.lb_strategy,
-            discovery: b.discovery.as_ref().map(DiscoveryFingerprint::from_cfg),
-            url_pattern: b.url_pattern.clone(),
-            strip_prefix: b.strip_prefix.clone(),
-            add_prefix: b.add_prefix.clone(),
-            replace_prefix: b.replace_prefix.clone(),
-            method: b.method.as_ref().map(|m| m.to_uppercase()),
-            group: b.group.clone(),
-            target: b.target.clone(),
-            is_collection: b.is_collection,
-            allow: b.allow.clone(),
-            deny: b.deny.clone(),
-            mapping: b
-                .mapping
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
-            extra_headers: b
-                .extra_headers
-                .iter()
-                .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
-                .collect(),
-            remove_request_headers: b_rem,
-            on_error: b.on_error,
-            fallback_json: b
-                .fallback
-                .as_ref()
-                .and_then(|v| serde_json::to_string(v).ok()),
-            http1_only: b.http1_only,
-            http2_only: b.http2_only,
-            tls: b.tls.clone(),
-            host_header: b.host_header.clone(),
-            preserve_host: b.preserve_host,
-        }
-    }
-}
-
-impl EndpointCacheFingerprint {
-    fn from_effective(
-        hosts: &[String],
-        method: &str,
-        cfg: &EndpointConfig,
-        cache_ttl: Duration,
-        cache_stale_while_revalidate: Duration,
-        cache_max_bytes: usize,
-        defaults: &GlobalDefaults<'_>,
-    ) -> Self {
-        let mut input_headers: Vec<String> = cfg
-            .input_headers
-            .as_deref()
-            .unwrap_or(defaults.input_headers)
-            .iter()
-            .map(|h| h.to_ascii_lowercase())
-            .collect();
-        input_headers.sort();
-
-        let mut input_query_strings: Vec<String> = cfg
-            .input_query_strings
-            .as_deref()
-            .unwrap_or(defaults.input_query_strings)
-            .to_vec();
-        input_query_strings.sort();
-
-        let mut match_headers: Vec<(String, String)> = cfg
-            .match_headers
-            .iter()
-            .map(|h| (h.name.to_ascii_lowercase(), h.value.clone()))
-            .collect();
-        match_headers.sort();
-
-        let mut match_query_params: Vec<(String, String)> = cfg
-            .match_query_params
-            .iter()
-            .map(|q| (q.name.clone(), q.value.clone()))
-            .collect();
-        match_query_params.sort();
-
-        let request_headers = merge_lowercase_map(defaults.request_headers, &cfg.request_headers);
-        let add_request_headers = merge_lowercase_map(&HashMap::new(), &cfg.add_request_headers);
-        let extra_add_request_headers: Vec<(String, String)> = cfg
-            .extra_add_request_headers
-            .iter()
-            .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
-            .collect();
-        let remove_request_headers =
-            merge_lowercase_list(defaults.remove_request_headers, &cfg.remove_request_headers);
-        let response_headers =
-            merge_lowercase_map(defaults.response_headers, &cfg.response_headers);
-        let extra_response_headers: Vec<(String, String)> = cfg
-            .extra_response_headers
-            .iter()
-            .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
-            .collect();
-        let set_response_headers =
-            merge_lowercase_map(defaults.set_response_headers, &cfg.set_response_headers);
-        let remove_response_headers = merge_lowercase_list(
-            defaults.remove_response_headers,
-            &cfg.remove_response_headers,
-        );
-
-        let effective_comp = match &cfg.compression {
-            Some(c) if c.enabled => Some((c.min_bytes, c.gzip, c.brotli)),
-            Some(_) => None,
-            None => defaults
-                .compression_cfg
-                .filter(|c| c.enabled)
-                .map(|c| (c.min_bytes, c.gzip, c.brotli)),
-        };
-
-        let effective_auth = match &cfg.auth {
-            Some(a) if a.disabled => None,
-            Some(a) => Some(a),
-            None => defaults.auth_cfg.filter(|a| !a.disabled),
-        };
-        let auth_canonical = canonical_auth_fingerprint(effective_auth);
-
-        let backends = cfg
-            .backends
-            .iter()
-            .map(BackendCacheFingerprint::from_cfg)
-            .collect();
-        let fallback_backends = cfg
-            .fallback_backends
-            .iter()
-            .map(BackendCacheFingerprint::from_cfg)
-            .collect();
-
-        let fp_path = if cfg.path_type == PathType::Prefix {
-            normalize_k8s_prefix(&cfg.path)
-        } else {
-            cfg.path.clone()
-        };
-
-        Self {
-            hosts: hosts.to_vec(),
-            listener_protocol: cfg.listener_protocol,
-            method: method.to_string(),
-            path_type: cfg.path_type,
-            path: fp_path,
-            match_headers,
-            match_query_params,
-            output_encoding: cfg.output_encoding,
-            cache_ttl,
-            cache_stale_while_revalidate,
-            cache_max_bytes,
-            input_headers,
-            input_query_strings,
-            request_headers,
-            add_request_headers,
-            extra_add_request_headers,
-            remove_request_headers,
-            response_headers,
-            extra_response_headers,
-            set_response_headers,
-            remove_response_headers,
-            compression: effective_comp,
-            auth_canonical,
-            backends,
-            fallback_backends,
-        }
-    }
-}
-
-fn canonical_auth_fingerprint(auth: Option<&AuthConfig>) -> String {
-    use sha2::{Digest, Sha256};
-
-    let Some(a) = auth else {
-        return String::new();
-    };
-    let mut parts = Vec::new();
-    if let Some(ak) = &a.api_key {
-        let mut key_hashes: Vec<[u8; 32]> = ak
-            .keys
-            .iter()
-            .map(|k| Sha256::digest(k.as_bytes()).into())
-            .collect();
-        key_hashes.sort();
-        parts.push(format!(
-            "ak:{}:{:x?}",
-            ak.header.to_ascii_lowercase(),
-            key_hashes
-        ));
-    }
-    if let Some(j) = &a.jwt {
-        let claims: BTreeMap<&String, &String> = j.propagate_claims.iter().collect();
-        let secret_hash: Option<[u8; 32]> = j
-            .secret
-            .as_deref()
-            .map(|s| Sha256::digest(s.as_bytes()).into());
-        parts.push(format!(
-            "jwt:{:x?}:{:?}:{}:{}:{:?}:{:?}:{:?}:{:?}",
-            secret_hash,
-            j.jwks_url,
-            j.jwks_refresh_interval.as_nanos(),
-            j.algorithm.to_uppercase(),
-            j.issuer,
-            j.audience,
-            j.header.to_ascii_lowercase(),
-            claims
-        ));
-    }
-    if let Some(intro) = &a.introspection {
-        let claims: BTreeMap<&String, &String> = intro.propagate_claims.iter().collect();
-        let secret_hash: [u8; 32] = Sha256::digest(intro.client_secret.as_bytes()).into();
-        parts.push(format!(
-            "intro:{}:{}:{:x?}:{:?}:{:?}:{}:{:?}",
-            intro.url,
-            intro.client_id,
-            secret_hash,
-            intro.client_auth,
-            intro.token_type_hint,
-            intro.header.to_ascii_lowercase(),
-            claims
-        ));
-    }
-    if let Some(mtls) = &a.mtls {
-        parts.push(format!(
-            "mtls:{}:{:?}:{:?}",
-            mtls.required, mtls.allowed_subjects, mtls.allowed_sans
-        ));
-    }
-    parts.join("|")
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct PoolConfigFingerprint {
-    pub pool_max_idle_per_host: usize,
-    pub pool_idle_timeout: Duration,
-    pub tcp_nodelay: bool,
-    pub connect_timeout: Duration,
-    pub write_timeout: Duration,
-    pub upstream_tcp_keepalive: Option<Duration>,
-    pub upstream_http2_keep_alive_interval: Option<Duration>,
-    pub upstream_http2_keep_alive_timeout: Duration,
-}
-
-impl PoolConfigFingerprint {
-    pub fn from_server(cfg: &ServerConfig) -> Self {
-        Self {
-            pool_max_idle_per_host: cfg.pool_max_idle_per_host,
-            pool_idle_timeout: cfg.pool_idle_timeout,
-            tcp_nodelay: cfg.tcp_nodelay,
-            connect_timeout: cfg.connect_timeout.unwrap_or(cfg.timeout),
-            write_timeout: cfg.write_timeout,
-            upstream_tcp_keepalive: cfg.upstream_tcp_keepalive.filter(|d| !d.is_zero()),
-            upstream_http2_keep_alive_interval: cfg
-                .upstream_http2_keep_alive_interval
-                .filter(|d| !d.is_zero()),
-            upstream_http2_keep_alive_timeout: cfg.upstream_http2_keep_alive_timeout,
-        }
-    }
-}
-
-fn file_stamp(path: Option<&str>) -> Option<(u64, u64, [u8; 32])> {
-    use sha2::{Digest, Sha256};
-    let p = path?;
-    let meta = std::fs::metadata(p).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    let mtime_ns = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    // Hash PEM contents (up to 4 MiB) so same-second equal-length rotations still trigger reload.
-    // Wrap in `ZeroizingBytes` so private-key PEM bytes read for stamping are scrubbed on drop.
-    let hash: [u8; 32] = if meta.len() <= crate::tls::MAX_TLS_FILE_BYTES as u64 {
-        crate::tls::read_bounded_tls_file(p, "tls file stamp", crate::tls::MAX_TLS_FILE_BYTES)
-            .ok()
-            .map(|b| {
-                let zb = crate::tls::ZeroizingBytes::new(b);
-                Sha256::digest(&*zb).into()
-            })
-            .unwrap_or([0u8; 32])
-    } else {
-        [0u8; 32]
-    };
-    Some((mtime_ns, meta.len(), hash))
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct CustomTlsClientKey {
-    pool: PoolConfigFingerprint,
-    tls: BackendTlsConfig,
-    proto_mode: UpstreamProtocolMode,
-    file_stamps: [Option<(u64, u64, [u8; 32])>; 3],
-    ca_files_stamps: Vec<Option<(u64, u64, [u8; 32])>>,
-}
-
-impl CustomTlsClientKey {
-    fn new(
-        server_cfg: &ServerConfig,
-        tls: &BackendTlsConfig,
-        proto_mode: UpstreamProtocolMode,
-    ) -> Self {
-        Self {
-            pool: PoolConfigFingerprint::from_server(server_cfg),
-            tls: tls.clone(),
-            proto_mode,
-            file_stamps: [
-                file_stamp(tls.ca_file.as_deref()),
-                file_stamp(tls.client_cert_file.as_deref()),
-                file_stamp(tls.client_key_file.as_deref()),
-            ],
-            ca_files_stamps: tls
-                .ca_files
-                .iter()
-                .map(|p| file_stamp(Some(p.as_str())))
-                .collect(),
-        }
-    }
-}
-
 /// Registry of stateful components owned by a `CompiledGateway`, used to carry unchanged
 /// runtime state over across `SIGHUP` configuration reloads. Never read on the hot path.
 #[derive(Default)]
@@ -3434,7 +1331,7 @@ pub struct ReloadStateRegistry {
     global_cache_budget: Option<(usize, Arc<GlobalCacheBudget>)>,
     response_caches: HashMap<EndpointId, (EndpointCacheFingerprint, Arc<ResponseCache>)>,
     retry_budgets: HashMap<(EndpointId, usize), (RetryBudgetConfig, Arc<RetryBudget>)>,
-    custom_tls_clients: HashMap<CustomTlsClientKey, Arc<UpstreamClient>>,
+    custom_tls_clients: HashMap<CustomTlsClientKey, Arc<ShardedUpstreamClient>>,
 }
 
 fn insert_header_map(
@@ -4099,14 +1996,30 @@ impl CompiledEndpoint {
 impl CompiledGateway {
     /// Attach compiled Pangolin per-endpoint extensions (Badger, regex path rewrites, sticky
     /// cookies, mTLS header pass-through, noop service) to each freshly compiled endpoint.
-    pub fn attach_pangolin_extras(&mut self, extras: Vec<Option<CompiledPangolinEndpoint>>) {
+    /// Fails closed if lengths mismatch or any endpoint `Arc` is already shared.
+    pub fn attach_pangolin_extras(
+        &mut self,
+        extras: Vec<Option<CompiledPangolinEndpoint>>,
+    ) -> Result<(), ConfigError> {
+        if self.endpoints.len() != extras.len() {
+            return Err(ConfigError::Compile(format!(
+                "Pangolin extras count ({}) does not match compiled endpoints ({})",
+                extras.len(),
+                self.endpoints.len()
+            )));
+        }
         for (ep_arc, extra) in self.endpoints.iter_mut().zip(extras) {
             if let Some(p) = extra {
-                if let Some(ep) = Arc::get_mut(ep_arc) {
-                    ep.pangolin = Some(Box::new(p));
-                }
+                let ep = Arc::get_mut(ep_arc).ok_or_else(|| {
+                    ConfigError::Compile(
+                        "cannot attach Pangolin middleware to shared CompiledEndpoint Arc"
+                            .to_string(),
+                    )
+                })?;
+                ep.pangolin = Some(Box::new(p));
             }
         }
+        Ok(())
     }
 }
 
@@ -5377,10 +3290,50 @@ endpoints:
         ep_h1.backends[0].http1_only = true;
         assert_ne!(fp(&ep_h1), base_fp);
 
-        let mut ep_extra_resp = ep_base;
+        let mut ep_extra_resp = ep_base.clone();
         ep_extra_resp
             .extra_response_headers
             .push(("Set-Cookie".into(), "a=1".into()));
         assert_ne!(fp(&ep_extra_resp), base_fp);
+
+        // Compression filter fields must affect EndpointCacheFingerprint
+        let mut ep_comp_excl = ep_base.clone();
+        ep_comp_excl.compression = Some(CompressionConfig {
+            excluded_content_types: vec!["text/event-stream".into()],
+            ..Default::default()
+        });
+        let comp_excl_fp = fp(&ep_comp_excl);
+        assert_ne!(comp_excl_fp, base_fp);
+
+        let mut ep_comp_incl = ep_base.clone();
+        ep_comp_incl.compression = Some(CompressionConfig {
+            included_content_types: vec!["application/json".into()],
+            ..Default::default()
+        });
+        assert_ne!(fp(&ep_comp_incl), comp_excl_fp);
+
+        let mut ep_comp_enc = ep_base.clone();
+        ep_comp_enc.compression = Some(CompressionConfig {
+            default_encoding: Some("gzip".into()),
+            ..Default::default()
+        });
+        assert_ne!(fp(&ep_comp_enc), base_fp);
+
+        // CircuitBreakerFingerprint must detect response_code changes
+        let backend_cfg = &ep_base.backends[0];
+        let hosts = vec!["http://127.0.0.1:8080".to_string()];
+        let cb_default = CircuitBreakerConfig {
+            max_errors: 5,
+            timeout: Duration::from_secs(30),
+            response_code: None,
+        };
+        let cb_502 = CircuitBreakerConfig {
+            response_code: Some(502),
+            ..cb_default.clone()
+        };
+        assert_ne!(
+            CircuitBreakerFingerprint::from_backend(&hosts, backend_cfg, &cb_default),
+            CircuitBreakerFingerprint::from_backend(&hosts, backend_cfg, &cb_502)
+        );
     }
 }

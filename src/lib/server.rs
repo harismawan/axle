@@ -15,7 +15,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -38,42 +38,90 @@ thread_local! {
     /// Pairs each HTTP/2 `service_fn` invocation with the synchronous `Executor::execute` call
     /// that `hyper::proto::h2::server` performs immediately afterward on the same thread.
     static PENDING_H2_STREAM: Cell<Option<(usize, Arc<H2StreamTracker>)>> = const { Cell::new(None) };
+    /// Thread-local free-list recycling finished `H2StreamTracker` `Arc` allocations so
+    /// steady HTTP/2 traffic incurs zero heap allocations per stream.
+    static FREE_H2_TRACKERS: std::cell::RefCell<Vec<Arc<H2StreamTracker>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Per-stream stall tracker for HTTP/2 responses.
+const MAX_FREE_H2_TRACKERS: usize = 64;
+
+/// Bit 0: a response frame was handed to hyper and has not been drained yet.
+const H2_WAITING_BIT: u64 = 1;
+/// Bit 1: stream response completed or guard dropped; eligible for reap/recycle.
+const H2_FINISHED_BIT: u64 = 2;
+
+/// Fast check for hyper's `H2Stream` executor future type. Checking the exact prefix first
+/// matches at byte 0 (constant-folded by LLVM per monomorphization), with `.contains("H2Stream")`
+/// as a fallback if wrapped.
+#[inline(always)]
+fn is_h2_stream_type<F>() -> bool {
+    let name = std::any::type_name::<F>();
+    name.starts_with("hyper::proto::h2::server::H2Stream") || name.contains("H2Stream")
+}
+
+/// Compact 8-byte per-stream stall tracker for HTTP/2 responses.
 ///
-/// `TrackedBody::poll_frame` updates `pending_write_since_ms` with a single atomic store (no
-/// locks or allocations per frame). When a stream stalls past `server.write_timeout`, the
-/// connection loop aborts only that stream's `H2Stream` task via `abort_handle`, causing `h2`
-/// to send `RST_STREAM(CANCEL)` for that stream while leaving the connection and sibling
-/// streams alive.
+/// Packs `(frame_seq << 2) | H2_FINISHED_BIT | H2_WAITING_BIT` into a single `AtomicU64` so
+/// `TrackedBody::poll_frame` updates stall state with one release store and zero `Instant::now()`
+/// syscalls. `AbortHandle` and stall timestamps live only on the connection task in
+/// `RegisteredH2Stream`.
 struct H2StreamTracker {
-    pending_write_since_ms: AtomicU64,
-    finished: AtomicBool,
-    abort_handle: OnceLock<tokio::task::AbortHandle>,
+    state: AtomicU64,
 }
 
 impl H2StreamTracker {
-    fn new() -> Self {
-        Self {
-            pending_write_since_ms: AtomicU64::new(0),
-            finished: AtomicBool::new(false),
-            abort_handle: OnceLock::new(),
-        }
+    #[inline]
+    fn acquire() -> Arc<Self> {
+        FREE_H2_TRACKERS.with(|cell| {
+            if let Ok(mut free) = cell.try_borrow_mut() {
+                if let Some(t) = free.pop() {
+                    return t;
+                }
+            }
+            Arc::new(Self {
+                state: AtomicU64::new(0),
+            })
+        })
     }
+
+    #[inline]
+    fn recycle(mut tracker: Arc<Self>) {
+        // `Arc::get_mut` synchronizes with the last releasing drop via `Acquire`, preventing
+        // weak-memory-model races between an old stream's `H2_FINISHED_BIT` store and reuse.
+        let Some(inner) = Arc::get_mut(&mut tracker) else {
+            return;
+        };
+        *inner.state.get_mut() = 0;
+        FREE_H2_TRACKERS.with(|cell| {
+            if let Ok(mut free) = cell.try_borrow_mut() {
+                if free.len() < MAX_FREE_H2_TRACKERS {
+                    free.push(tracker);
+                }
+            }
+        });
+    }
+}
+
+struct RegisteredH2Stream {
+    tracker: Arc<H2StreamTracker>,
+    abort_handle: Option<tokio::task::AbortHandle>,
+    last_seq: u64,
+    stall_since_ms: u64,
 }
 
 struct ConnActivity {
     started: Instant,
     seen_first: AtomicBool,
     in_flight: AtomicUsize,
-    last_activity_ms: AtomicU64,
-    /// HTTP/1.1 single-response stall marker (`now_ms + 1`, or `0` when not waiting for drain).
+    /// Set to `true` on request completion or WebSocket activity (zero `Instant::now()` on the
+    /// hot path; cleared lazily when Phase 2 evaluates `idle_timeout`).
+    active_since_check: AtomicBool,
+    /// HTTP/1.1 single-response stall state: `(frame_seq << 1) | waiting_drain`.
     /// Cleared on next `poll_frame`, EOS, error, or drop so quiet `Poll::Pending` streams are
-    /// never disconnected.
-    h1_pending_write_since_ms: AtomicU64,
+    /// never disconnected, without calling `Instant::now()` per frame.
+    h1_write_state: AtomicU64,
     /// HTTP/2 active per-stream trackers; never touched on HTTP/1.1 connections or per frame.
-    h2_streams: Mutex<Vec<Arc<H2StreamTracker>>>,
+    h2_streams: Mutex<Vec<RegisteredH2Stream>>,
     has_h2_streams: AtomicBool,
     h2_reset_disabled: &'static AtomicBool,
     first_notify: Notify,
@@ -95,8 +143,8 @@ impl ConnActivity {
             started: Instant::now(),
             seen_first: AtomicBool::new(false),
             in_flight: AtomicUsize::new(0),
-            last_activity_ms: AtomicU64::new(0),
-            h1_pending_write_since_ms: AtomicU64::new(0),
+            active_since_check: AtomicBool::new(false),
+            h1_write_state: AtomicU64::new(0),
             h2_streams: Mutex::new(Vec::new()),
             has_h2_streams: AtomicBool::new(false),
             h2_reset_disabled,
@@ -111,6 +159,11 @@ impl ConnActivity {
         self.started.elapsed().as_millis() as u64
     }
 
+    #[inline]
+    fn mark_active(&self) {
+        self.active_since_check.store(true, Ordering::Release);
+    }
+
     fn disable_h2_per_stream_reset(&self, reason: &'static str) {
         if !self.h2_reset_disabled.swap(true, Ordering::AcqRel) {
             warn!(
@@ -118,10 +171,15 @@ impl ConnActivity {
                 "HTTP/2 per-stream write_timeout pairing invariant broken; permanently disabling per-stream resets"
             );
         }
-        // Drop any registered trackers without aborting them so healthy streams are never reset
+        // Drop any registered trackers without aborting them so healthy streams are never reset.
         let mut streams = self.h2_streams.lock();
         streams.clear();
         self.has_h2_streams.store(false, Ordering::Release);
+        FREE_H2_TRACKERS.with(|cell| {
+            if let Ok(mut free) = cell.try_borrow_mut() {
+                free.clear();
+            }
+        });
     }
 
     #[inline]
@@ -143,7 +201,7 @@ impl ConnActivity {
         } else if self.h2_reset_disabled.load(Ordering::Acquire) {
             StreamWriteTracker::Disabled
         } else {
-            let h2_tracker = Arc::new(H2StreamTracker::new());
+            let h2_tracker = H2StreamTracker::acquire();
             let conn_id = Arc::as_ptr(self) as usize;
             let leftover = PENDING_H2_STREAM
                 .with(|cell| cell.replace(Some((conn_id, Arc::clone(&h2_tracker)))));
@@ -196,21 +254,48 @@ impl ConnActivity {
         matched
     }
 
-    fn register_h2_stream(&self, tracker: Arc<H2StreamTracker>) {
+    fn register_h2_stream(
+        &self,
+        tracker: Arc<H2StreamTracker>,
+        abort_handle: Option<tokio::task::AbortHandle>,
+    ) {
         if self.h2_reset_disabled.load(Ordering::Acquire) {
             return;
         }
+        if (tracker.state.load(Ordering::Acquire) & H2_FINISHED_BIT) != 0 {
+            H2StreamTracker::recycle(tracker);
+            return;
+        }
+        let entry = RegisteredH2Stream {
+            tracker,
+            abort_handle,
+            last_seq: 0,
+            stall_since_ms: 0,
+        };
         let mut streams = self.h2_streams.lock();
-        // Avoid O(N) scan on every stream registration; compact opportunistically.
+        // Fast serial/ping-pong path: reuse the finished tail slot in-place so `streams`
+        // stays at length 1 with zero Vec growth or bulk compaction.
+        if let Some(last) = streams.last_mut() {
+            if (last.tracker.state.load(Ordering::Acquire) & H2_FINISHED_BIT) != 0 {
+                let old = std::mem::replace(last, entry);
+                drop(streams);
+                H2StreamTracker::recycle(old.tracker);
+                return;
+            }
+        }
         if streams.len() >= 16 {
-            streams.retain(|s| !s.finished.load(Ordering::Acquire));
+            let mut i = 0;
+            while i < streams.len() {
+                if (streams[i].tracker.state.load(Ordering::Acquire) & H2_FINISHED_BIT) != 0 {
+                    let removed = streams.swap_remove(i);
+                    H2StreamTracker::recycle(removed.tracker);
+                } else {
+                    i += 1;
+                }
+            }
         }
-        if !tracker.finished.load(Ordering::Acquire) {
-            streams.push(tracker);
-            self.has_h2_streams.store(true, Ordering::Release);
-        } else if streams.is_empty() {
-            self.has_h2_streams.store(false, Ordering::Release);
-        }
+        streams.push(entry);
+        self.has_h2_streams.store(true, Ordering::Release);
     }
 
     fn abort_all_h2_streams(&self) {
@@ -218,13 +303,14 @@ impl ConnActivity {
             return;
         }
         let mut streams = self.h2_streams.lock();
-        for s in streams.drain(..) {
-            if !s.finished.swap(true, Ordering::AcqRel) {
-                s.pending_write_since_ms.store(0, Ordering::Release);
-                if let Some(handle) = s.abort_handle.get() {
+        for entry in streams.drain(..) {
+            if (entry.tracker.state.swap(H2_FINISHED_BIT, Ordering::AcqRel) & H2_FINISHED_BIT) == 0
+            {
+                if let Some(handle) = &entry.abort_handle {
                     handle.abort();
                 }
             }
+            H2StreamTracker::recycle(entry.tracker);
         }
         self.has_h2_streams.store(false, Ordering::Release);
     }
@@ -239,8 +325,8 @@ impl Drop for ConnH2Cleanup {
     }
 }
 
-/// Custom `hyper::rt::Executor` that records each HTTP/2 stream task's `AbortHandle` in its
-/// `H2StreamTracker` so `serve_connection_bounded` can reset individual stalled streams with
+/// Custom `hyper::rt::Executor` that records each HTTP/2 stream task's `AbortHandle` in
+/// `ConnActivity` so `serve_connection_bounded` can reset individual stalled streams with
 /// `RST_STREAM(CANCEL)` without closing the connection or affecting healthy sibling streams.
 #[derive(Clone)]
 struct ConnExecutor {
@@ -253,18 +339,18 @@ where
     F::Output: Send + 'static,
 {
     fn execute(&self, fut: F) {
-        let is_h2_stream = std::any::type_name::<F>().contains("H2Stream");
+        let is_h2_stream = is_h2_stream_type::<F>();
         let tracker = self.activity.take_pending_h2_stream(is_h2_stream);
         let handle = tokio::spawn(fut);
         if let Some(tracker) = tracker {
-            let _ = tracker.abort_handle.set(handle.abort_handle());
-            self.activity.register_h2_stream(tracker);
+            self.activity
+                .register_h2_stream(tracker, Some(handle.abort_handle()));
         }
     }
 }
 
 enum StreamWriteTracker {
-    /// HTTP/1.1 connection: single active response tracked via `ConnActivity::h1_pending_write_since_ms`.
+    /// HTTP/1.1 connection: single active response tracked via `ConnActivity::h1_write_state`.
     H1,
     /// HTTP/2 stream: per-stream tracker that can be reset via `RST_STREAM(CANCEL)`.
     H2(Arc<H2StreamTracker>),
@@ -279,39 +365,38 @@ struct RequestActivityGuard {
 
 impl RequestActivityGuard {
     #[inline]
-    fn touch(&self) {
-        self.activity
-            .last_activity_ms
-            .store(self.activity.now_ms(), Ordering::Release);
-    }
-
-    #[inline]
-    fn mark_pending_write(&self) {
+    fn mark_pending_write(&self, seq: u64) {
         match &self.tracker {
             StreamWriteTracker::H1 => {
-                let ts = self.activity.now_ms().saturating_add(1);
+                // Keep HTTP/1.1 frame sequence strictly monotonic across the entire connection
+                // lifetime so a subsequent request's frame 1 can never alias an earlier request's
+                // sampled `h1_stall` sequence (prevents ABA false write_timeout disconnects).
+                let next =
+                    (self.activity.h1_write_state.load(Ordering::Relaxed) >> 1).wrapping_add(1);
                 self.activity
-                    .h1_pending_write_since_ms
-                    .store(ts, Ordering::Release);
+                    .h1_write_state
+                    .store((next << 1) | 1, Ordering::Release);
             }
             StreamWriteTracker::H2(stream) => {
-                let ts = self.activity.now_ms().saturating_add(1);
-                stream.pending_write_since_ms.store(ts, Ordering::Release);
+                stream
+                    .state
+                    .store((seq << 2) | H2_WAITING_BIT, Ordering::Release);
             }
             StreamWriteTracker::Disabled => {}
         }
     }
 
     #[inline]
-    fn clear_pending_write(&self) {
+    fn clear_pending_write(&self, seq: u64) {
         match &self.tracker {
             StreamWriteTracker::H1 => {
+                let cur = self.activity.h1_write_state.load(Ordering::Relaxed);
                 self.activity
-                    .h1_pending_write_since_ms
-                    .store(0, Ordering::Release);
+                    .h1_write_state
+                    .store(cur & !1, Ordering::Release);
             }
             StreamWriteTracker::H2(stream) => {
-                stream.pending_write_since_ms.store(0, Ordering::Release);
+                stream.state.store(seq << 2, Ordering::Release);
             }
             StreamWriteTracker::Disabled => {}
         }
@@ -319,36 +404,43 @@ impl RequestActivityGuard {
 }
 
 impl Drop for RequestActivityGuard {
+    #[inline]
     fn drop(&mut self) {
-        self.touch();
+        self.activity.mark_active();
         if let StreamWriteTracker::H2(stream) = &self.tracker {
-            stream.pending_write_since_ms.store(0, Ordering::Release);
-            stream.finished.store(true, Ordering::Release);
+            stream.state.store(H2_FINISHED_BIT, Ordering::Release);
         }
         if self.activity.in_flight.fetch_sub(1, Ordering::AcqRel) == 1
             && matches!(self.tracker, StreamWriteTracker::H1)
         {
+            let cur = self.activity.h1_write_state.load(Ordering::Relaxed);
             self.activity
-                .h1_pending_write_since_ms
-                .store(0, Ordering::Release);
+                .h1_write_state
+                .store(cur & !1, Ordering::Release);
         }
     }
 }
 
-/// Zero-Box response body wrapper that keeps `RequestActivityGuard` alive (and refreshes
-/// `last_activity_ms` and `pending_write_since_ms` on every yielded frame) until the
-/// response body finishes or is dropped.
+/// Zero-Box response body wrapper that keeps `RequestActivityGuard` alive (and updates stall
+/// state with a single atomic store, zero `Instant::now()` calls) until the response body finishes
+/// or is dropped.
 struct TrackedBody<B> {
     inner: B,
     guard: Option<RequestActivityGuard>,
     waiting_drain: bool,
+    seq: u64,
 }
 
 impl<B> Drop for TrackedBody<B> {
+    #[inline]
     fn drop(&mut self) {
         if self.waiting_drain {
             if let Some(g) = &self.guard {
-                g.clear_pending_write();
+                // H2 `RequestActivityGuard::drop` immediately overwrites the same atomic with
+                // `H2_FINISHED_BIT`; only HTTP/1.1 needs to clear the waiting bit here.
+                if matches!(g.tracker, StreamWriteTracker::H1) {
+                    g.clear_pending_write(self.seq);
+                }
             }
         }
     }
@@ -367,15 +459,16 @@ impl<B: Body + Unpin> Body for TrackedBody<B> {
         if this.waiting_drain {
             this.waiting_drain = false;
             if let Some(g) = &this.guard {
-                g.clear_pending_write();
+                g.clear_pending_write(this.seq);
             }
         }
         let poll = Pin::new(&mut this.inner).poll_frame(cx);
         match &poll {
             Poll::Ready(Some(Ok(_))) => {
                 this.waiting_drain = true;
+                this.seq = this.seq.wrapping_add(1);
                 if let Some(g) = &this.guard {
-                    g.mark_pending_write();
+                    g.mark_pending_write(this.seq);
                 }
             }
             Poll::Ready(None) | Poll::Ready(Some(Err(_))) => {
@@ -445,9 +538,7 @@ async fn serve_connection_bounded<I>(
         conn_shutdown.clone(),
         timeouts.idle,
         Arc::new(move || {
-            ws_activity
-                .last_activity_ms
-                .store(ws_activity.now_ms(), Ordering::Release);
+            ws_activity.mark_active();
         }),
     );
     let svc_ws_tracker = ws_tracker.clone();
@@ -540,6 +631,7 @@ async fn serve_connection_bounded<I>(
                     inner: body,
                     guard: body_guard,
                     waiting_drain: false,
+                    seq: 0,
                 },
             ))
         }
@@ -621,18 +713,35 @@ async fn serve_connection_bounded<I>(
                 .max(1),
         )
         .unwrap_or(u64::MAX);
+        let mut last_activity_ms = activity.now_ms();
+        let mut h1_stall: Option<(u64, u64)> = None;
         loop {
             let now_ms = activity.now_ms();
+            if activity.active_since_check.swap(false, Ordering::AcqRel) {
+                last_activity_ms = now_ms;
+            }
 
             // HTTP/1.1 slow-reader check: one active response at a time -> hard-close connection.
-            let h1_pending = activity.h1_pending_write_since_ms.load(Ordering::Acquire);
-            if h1_pending != 0 && now_ms.saturating_sub(h1_pending - 1) >= write_ms {
-                debug!(
-                    peer = %peer_addr,
-                    tls = is_tls,
-                    "closing HTTP/1 connection due to write_timeout (slow reader)"
-                );
-                break 'conn_loop;
+            let h1_ws = activity.h1_write_state.load(Ordering::Acquire);
+            if (h1_ws & 1) != 0 {
+                let seq = h1_ws >> 1;
+                match h1_stall {
+                    Some((prev_seq, since)) if prev_seq == seq => {
+                        if now_ms.saturating_sub(since) >= write_ms {
+                            debug!(
+                                peer = %peer_addr,
+                                tls = is_tls,
+                                "closing HTTP/1 connection due to write_timeout (slow reader)"
+                            );
+                            break 'conn_loop;
+                        }
+                    }
+                    _ => {
+                        h1_stall = Some((seq, now_ms));
+                    }
+                }
+            } else {
+                h1_stall = None;
             }
 
             // HTTP/2 per-stream slow-reader check: abort only stalled streams so h2 sends
@@ -646,31 +755,49 @@ async fn serve_connection_bounded<I>(
                     activity.has_h2_streams.store(false, Ordering::Release);
                 } else {
                     let mut streams = activity.h2_streams.lock();
-                    streams.retain(|s| {
-                        if s.finished.load(Ordering::Acquire) {
-                            return false;
+                    let mut i = 0;
+                    while i < streams.len() {
+                        let st = streams[i].tracker.state.load(Ordering::Acquire);
+                        if (st & H2_FINISHED_BIT) != 0 {
+                            let removed = streams.swap_remove(i);
+                            H2StreamTracker::recycle(removed.tracker);
+                            continue;
                         }
-                        let pending = s.pending_write_since_ms.load(Ordering::Acquire);
-                        if pending != 0 {
-                            let elapsed = now_ms.saturating_sub(pending - 1);
-                            if elapsed >= write_ms {
-                                debug!(
-                                    peer = %peer_addr,
-                                    tls = is_tls,
-                                    "resetting stalled HTTP/2 stream due to write_timeout"
-                                );
-                                s.finished.store(true, Ordering::Release);
-                                s.pending_write_since_ms.store(0, Ordering::Release);
-                                if let Some(handle) = s.abort_handle.get() {
-                                    handle.abort();
+                        if (st & H2_WAITING_BIT) != 0 {
+                            let seq = st >> 2;
+                            if streams[i].stall_since_ms != 0 && streams[i].last_seq == seq {
+                                let elapsed = now_ms.saturating_sub(streams[i].stall_since_ms - 1);
+                                if elapsed >= write_ms {
+                                    debug!(
+                                        peer = %peer_addr,
+                                        tls = is_tls,
+                                        "resetting stalled HTTP/2 stream due to write_timeout"
+                                    );
+                                    let removed = streams.swap_remove(i);
+                                    removed
+                                        .tracker
+                                        .state
+                                        .store(H2_FINISHED_BIT, Ordering::Release);
+                                    if let Some(handle) = &removed.abort_handle {
+                                        handle.abort();
+                                    }
+                                    H2StreamTracker::recycle(removed.tracker);
+                                    continue;
                                 }
-                                return false;
+                                let rem = write_ms.saturating_sub(elapsed).max(1);
+                                h2_next_wake_ms =
+                                    Some(h2_next_wake_ms.map_or(rem, |cur| cur.min(rem)));
+                            } else {
+                                streams[i].last_seq = seq;
+                                streams[i].stall_since_ms = now_ms.saturating_add(1);
+                                h2_next_wake_ms =
+                                    Some(h2_next_wake_ms.map_or(write_ms, |cur| cur.min(write_ms)));
                             }
-                            let rem = write_ms.saturating_sub(elapsed).max(1);
-                            h2_next_wake_ms = Some(h2_next_wake_ms.map_or(rem, |cur| cur.min(rem)));
+                        } else {
+                            streams[i].stall_since_ms = 0;
                         }
-                        true
-                    });
+                        i += 1;
+                    }
                     if streams.is_empty() {
                         activity.has_h2_streams.store(false, Ordering::Release);
                     }
@@ -679,9 +806,9 @@ async fn serve_connection_bounded<I>(
 
             let active_poll_ms = (write_ms / 2).max(1).min(idle_ms);
             let mut is_idle_wait = false;
-            let mut wait_ms = if h1_pending != 0 {
-                let elapsed = now_ms.saturating_sub(h1_pending - 1);
-                write_ms.saturating_sub(elapsed).max(1)
+            let mut wait_ms = if let Some((_, since)) = h1_stall {
+                let elapsed = now_ms.saturating_sub(since);
+                write_ms.saturating_sub(elapsed).min(active_poll_ms).max(1)
             } else if activity.in_flight.load(Ordering::Acquire) > 0
                 || ws_tracker.has_active_tunnels()
             {
@@ -690,9 +817,8 @@ async fn serve_connection_bounded<I>(
                 active_poll_ms
             } else {
                 is_idle_wait = true;
-                let last_ms = activity.last_activity_ms.load(Ordering::Acquire);
                 idle_ms
-                    .saturating_sub(now_ms.saturating_sub(last_ms))
+                    .saturating_sub(now_ms.saturating_sub(last_activity_ms))
                     .max(1)
             };
             if let Some(h2_rem) = h2_next_wake_ms {
@@ -709,7 +835,7 @@ async fn serve_connection_bounded<I>(
                 idle_woken.as_mut().enable();
                 activity.idle_sleeping.store(true, Ordering::Relaxed);
                 if activity.in_flight.load(Ordering::Acquire) > 0
-                    || activity.h1_pending_write_since_ms.load(Ordering::Acquire) != 0
+                    || (activity.h1_write_state.load(Ordering::Acquire) & 1) != 0
                     || ws_tracker.has_active_tunnels()
                 {
                     activity.idle_sleeping.store(false, Ordering::Relaxed);
@@ -750,8 +876,9 @@ async fn serve_connection_bounded<I>(
                         && !ws_tracker.has_active_tunnels()
                     {
                         let now_ms = activity.now_ms();
-                        let latest = activity.last_activity_ms.load(Ordering::Acquire);
-                        if now_ms.saturating_sub(latest) >= idle_ms {
+                        if activity.active_since_check.swap(false, Ordering::AcqRel) {
+                            last_activity_ms = now_ms;
+                        } else if now_ms.saturating_sub(last_activity_ms) >= idle_ms {
                             debug!(peer = %peer_addr, tls = is_tls, "closing idle keep-alive connection");
                             conn.as_mut().graceful_shutdown();
                             let _ = tokio::time::timeout(IDLE_GRACEFUL_DRAIN_CAP, conn.as_mut()).await;
@@ -1019,21 +1146,85 @@ impl Drop for StandaloneL4Guard {
     }
 }
 
+fn parse_socket_addr_field(field: &str, raw: &str) -> std::io::Result<SocketAddr> {
+    raw.parse().map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid {field} '{raw}': {e}"),
+        )
+    })
+}
+
+async fn bind_admin_listener_and_warn(
+    admin_addr: Option<SocketAddr>,
+    listen_addr: SocketAddr,
+    http_addr: Option<SocketAddr>,
+    metrics_enabled: bool,
+) -> std::io::Result<Option<TcpListener>> {
+    match admin_addr {
+        Some(aa) => {
+            let l = TcpListener::bind(aa).await?;
+            info!(
+                admin_listen = %aa,
+                "axle admin listener bound for /__health and /__metrics"
+            );
+            Ok(Some(l))
+        }
+        None => {
+            let non_loopback_http = http_addr.is_some_and(|a| !a.ip().is_loopback());
+            if metrics_enabled && (!listen_addr.ip().is_loopback() || non_loopback_http) {
+                warn!(
+                    listen = %listen_addr,
+                    "metrics endpoint /__metrics is exposed on a non-loopback address; set server.admin_listen to isolate operational endpoints"
+                );
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// Isolate HTTP/3 from TCP so UDP/QUIC floods can never starve TCP HTTPS while keeping the
+/// combined connection budget within `max_connections`.
+#[inline]
+fn split_connection_budget(max_connections: usize, http3_active: bool) -> (usize, usize) {
+    if http3_active {
+        let h3_budget = (max_connections / 2).max(1);
+        let tcp_budget = max_connections.saturating_sub(h3_budget).max(1);
+        (tcp_budget, h3_budget)
+    } else {
+        (max_connections, 0)
+    }
+}
+
+fn record_listener_task_result(
+    label: &str,
+    res: Result<std::io::Result<()>, tokio::task::JoinError>,
+    first_err: &mut Option<std::io::Error>,
+) {
+    match res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            error!(error = %e, "{label} exited with error");
+            if first_err.is_none() {
+                *first_err = Some(e);
+            }
+        }
+        Err(e) => {
+            error!(error = %e, "{label} task panicked");
+            if first_err.is_none() {
+                *first_err = Some(std::io::Error::other(e.to_string()));
+            }
+        }
+    }
+}
+
 pub async fn run_server_with_tls_holder(
     state_holder: Arc<ArcSwap<GatewayState>>,
     tls_holder: TlsAcceptorHolder,
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
     let snapshot = state_holder.load();
-    let listen_addr: SocketAddr = snapshot.config.server.listen.parse().map_err(|e| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!(
-                "invalid server.listen '{}': {e}",
-                snapshot.config.server.listen
-            ),
-        )
-    })?;
+    let listen_addr = parse_socket_addr_field("server.listen", &snapshot.config.server.listen)?;
 
     let tls_enabled = tls_holder.load().is_some();
     let http3_enabled = snapshot.config.server.is_http3_enabled();
@@ -1083,12 +1274,7 @@ pub async fn run_server_with_tls_holder(
 
     let http_listener = match &snapshot.config.server.http_listen {
         Some(http_str) => {
-            let http_addr: SocketAddr = http_str.parse().map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("invalid server.http_listen '{http_str}': {e}"),
-                )
-            })?;
+            let http_addr = parse_socket_addr_field("server.http_listen", http_str)?;
             let l = TcpListener::bind(http_addr).await?;
             info!(
                 http_listen = %http_addr,
@@ -1100,36 +1286,20 @@ pub async fn run_server_with_tls_holder(
         None => None,
     };
 
-    let admin_listener = match &snapshot.config.server.admin_listen {
-        Some(admin_str) => {
-            let admin_addr: SocketAddr = admin_str.parse().map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("invalid server.admin_listen '{admin_str}': {e}"),
-                )
-            })?;
-            let l = TcpListener::bind(admin_addr).await?;
-            info!(
-                admin_listen = %admin_addr,
-                "axle admin listener bound for /__health and /__metrics"
-            );
-            Some(l)
-        }
-        None => {
-            let non_loopback_http = http_listener
-                .as_ref()
-                .is_some_and(|(_, a)| !a.ip().is_loopback());
-            if snapshot.config.server.metrics_enabled
-                && (!listen_addr.ip().is_loopback() || non_loopback_http)
-            {
-                warn!(
-                    listen = %listen_addr,
-                    "metrics endpoint /__metrics is exposed on a non-loopback address; set server.admin_listen to isolate operational endpoints"
-                );
-            }
-            None
-        }
-    };
+    let admin_addr = snapshot
+        .config
+        .server
+        .admin_listen
+        .as_deref()
+        .map(|s| parse_socket_addr_field("server.admin_listen", s))
+        .transpose()?;
+    let admin_listener = bind_admin_listener_and_warn(
+        admin_addr,
+        listen_addr,
+        http_listener.as_ref().map(|(_, a)| *a),
+        snapshot.config.server.metrics_enabled,
+    )
+    .await?;
 
     let max_connections = snapshot.config.server.max_connections;
 
@@ -1146,15 +1316,8 @@ pub async fn run_server_with_tls_holder(
     drop(snapshot);
 
     let serve_ops = admin_listener.is_none();
-    // Isolate HTTP/3 from TCP so UDP/QUIC floods can never starve TCP HTTPS while keeping
-    // the combined connection budget within `max_connections`.
-    let (tcp_max_conns, h3_max_conns) = if http3_endpoint.is_some() {
-        let h3_budget = (max_connections / 2).max(1);
-        let tcp_budget = max_connections.saturating_sub(h3_budget).max(1);
-        (tcp_budget, h3_budget)
-    } else {
-        (max_connections, 0)
-    };
+    let (tcp_max_conns, h3_max_conns) =
+        split_connection_budget(max_connections, http3_endpoint.is_some());
     let shared_public_sem = Arc::new(Semaphore::new(tcp_max_conns.min(Semaphore::MAX_PERMITS)));
 
     let l4_guard = StandaloneL4Guard::start(bound_addr.ip(), Arc::clone(&state_holder));
@@ -1246,49 +1409,19 @@ pub async fn run_server_with_tls_holder(
             hres = poll_opt_task(&mut http_task) => {
                 let _ = stop_tx.send(true);
                 http_task = None;
-                match hres {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        error!(error = %e, "plain-HTTP listener exited with error");
-                        http_err = Some(e);
-                    }
-                    Err(e) => {
-                        error!(error = %e, "plain-HTTP listener task panicked");
-                        http_err = Some(std::io::Error::other(e.to_string()));
-                    }
-                }
+                record_listener_task_result("plain-HTTP listener", hres, &mut http_err);
                 pub_task.await
             }
             h3res = poll_opt_task(&mut http3_task) => {
                 let _ = stop_tx.send(true);
                 http3_task = None;
-                match h3res {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        error!(error = %e, "HTTP/3 listener exited with error");
-                        http_err = Some(e);
-                    }
-                    Err(e) => {
-                        error!(error = %e, "HTTP/3 listener task panicked");
-                        http_err = Some(std::io::Error::other(e.to_string()));
-                    }
-                }
+                record_listener_task_result("HTTP/3 listener", h3res, &mut http_err);
                 pub_task.await
             }
             ares = poll_opt_task(&mut admin_task) => {
                 let _ = stop_tx.send(true);
                 admin_task = None;
-                match ares {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        error!(error = %e, "admin listener exited with error");
-                        http_err = Some(e);
-                    }
-                    Err(e) => {
-                        error!(error = %e, "admin listener task panicked");
-                        http_err = Some(std::io::Error::other(e.to_string()));
-                    }
-                }
+                record_listener_task_result("admin listener", ares, &mut http_err);
                 pub_task.await
             }
             _ = &mut shutdown => {
@@ -1297,52 +1430,13 @@ pub async fn run_server_with_tls_holder(
             }
         };
         if let Some(task) = http_task {
-            match task.await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    error!(error = %e, "plain-HTTP listener exited with error during shutdown");
-                    if http_err.is_none() {
-                        http_err = Some(e);
-                    }
-                }
-                Err(e) => {
-                    error!(error = %e, "plain-HTTP listener task failed during shutdown");
-                }
-            }
+            record_listener_task_result("plain-HTTP listener", task.await, &mut http_err);
         }
         if let Some(task) = http3_task {
-            match task.await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    error!(error = %e, "HTTP/3 listener exited with error");
-                    if http_err.is_none() {
-                        http_err = Some(e);
-                    }
-                }
-                Err(e) => {
-                    error!(error = %e, "HTTP/3 listener task panicked");
-                    if http_err.is_none() {
-                        http_err = Some(std::io::Error::other(e.to_string()));
-                    }
-                }
-            }
+            record_listener_task_result("HTTP/3 listener", task.await, &mut http_err);
         }
         if let Some(task) = admin_task {
-            match task.await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    error!(error = %e, "admin listener exited with error");
-                    if http_err.is_none() {
-                        http_err = Some(e);
-                    }
-                }
-                Err(e) => {
-                    error!(error = %e, "admin listener task panicked");
-                    if http_err.is_none() {
-                        http_err = Some(std::io::Error::other(e.to_string()));
-                    }
-                }
-            }
+            record_listener_task_result("admin listener", task.await, &mut http_err);
         }
         pub_res.and(match http_err {
             Some(e) => Err(e),
@@ -1365,15 +1459,7 @@ pub async fn run_server_with_tls_holder(
 
 #[cfg(target_os = "linux")]
 fn bind_reuseport_std_listener(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
-    use socket2::{Domain, Protocol, Socket, Type};
-    let domain = Domain::for_address(addr);
-    let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
-    sock.set_reuse_address(true)?;
-    sock.set_reuse_port(true)?;
-    sock.set_nonblocking(true)?;
-    sock.bind(&addr.into())?;
-    sock.listen(4096)?;
-    Ok(sock.into())
+    crate::util::bind_reuseport_tcp_socket(addr)
 }
 
 /// Thread-per-core Linux runner using `SO_REUSEPORT` + per-worker `current_thread` Tokio runtimes.
@@ -1395,35 +1481,21 @@ pub async fn run_server_thread_per_core(
     #[cfg(target_os = "linux")]
     {
         let snapshot = state_holder.load();
-        let listen_addr: SocketAddr = snapshot.config.server.listen.parse().map_err(|e| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "invalid server.listen '{}': {e}",
-                    snapshot.config.server.listen
-                ),
-            )
-        })?;
-
-        let http_addr: Option<SocketAddr> = match &snapshot.config.server.http_listen {
-            Some(http_str) => Some(http_str.parse().map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("invalid server.http_listen '{http_str}': {e}"),
-                )
-            })?),
-            None => None,
-        };
-
-        let admin_addr: Option<SocketAddr> = match &snapshot.config.server.admin_listen {
-            Some(admin_str) => Some(admin_str.parse().map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("invalid server.admin_listen '{admin_str}': {e}"),
-                )
-            })?),
-            None => None,
-        };
+        let listen_addr = parse_socket_addr_field("server.listen", &snapshot.config.server.listen)?;
+        let http_addr = snapshot
+            .config
+            .server
+            .http_listen
+            .as_deref()
+            .map(|s| parse_socket_addr_field("server.http_listen", s))
+            .transpose()?;
+        let admin_addr = snapshot
+            .config
+            .server
+            .admin_listen
+            .as_deref()
+            .map(|s| parse_socket_addr_field("server.admin_listen", s))
+            .transpose()?;
 
         // Ephemeral port 0 cannot be shared across independent SO_REUSEPORT sockets reliably.
         if listen_addr.port() == 0 || http_addr.is_some_and(|a| a.port() == 0) {
@@ -1457,28 +1529,13 @@ pub async fn run_server_thread_per_core(
             );
         }
 
-        let admin_listener = match admin_addr {
-            Some(aa) => {
-                let l = TcpListener::bind(aa).await?;
-                info!(
-                    admin_listen = %aa,
-                    "axle admin listener bound for /__health and /__metrics"
-                );
-                Some(l)
-            }
-            None => {
-                let non_loopback_http = http_addr.is_some_and(|a| !a.ip().is_loopback());
-                if snapshot.config.server.metrics_enabled
-                    && (!listen_addr.ip().is_loopback() || non_loopback_http)
-                {
-                    warn!(
-                        listen = %listen_addr,
-                        "metrics endpoint /__metrics is exposed on a non-loopback address; set server.admin_listen to isolate operational endpoints"
-                    );
-                }
-                None
-            }
-        };
+        let admin_listener = bind_admin_listener_and_warn(
+            admin_addr,
+            listen_addr,
+            http_addr,
+            snapshot.config.server.metrics_enabled,
+        )
+        .await?;
 
         let tls_enabled = tls_holder.load().is_some();
         let http3_enabled = snapshot.config.server.is_http3_enabled();
@@ -1546,14 +1603,7 @@ pub async fn run_server_thread_per_core(
 
         let serve_ops = admin_listener.is_none();
         let http_serve_ops = serve_ops;
-        // Budget TCP workers + HTTP/3 workers within `max_connections` so total cap does not double.
-        let (tcp_budget, h3_budget) = if http3_active {
-            let h3_b = (max_connections / 2).max(1);
-            let tcp_b = max_connections.saturating_sub(h3_b).max(1);
-            (tcp_b, h3_b)
-        } else {
-            (max_connections, 0)
-        };
+        let (tcp_budget, h3_budget) = split_connection_budget(max_connections, http3_active);
         // Divide TCP and HTTP/3 connection budgets across workers (min 1 per worker) to avoid cross-core Semaphore contention.
         let per_worker_max_conns = (tcp_budget / num_workers).max(1);
         let per_worker_h3_max_conns = (h3_budget / num_workers).max(1);
@@ -1633,6 +1683,7 @@ pub async fn run_server_thread_per_core(
                         result: None,
                     };
                     crate::proxy::l7::fast_http1::set_thread_per_core_mode(true);
+                    crate::proxy::l7::client::set_worker_shard_idx(worker_idx);
                     let res = (|| -> std::io::Result<()> {
                         let rt = tokio::runtime::Builder::new_current_thread()
                             .enable_all()
@@ -2108,6 +2159,47 @@ async fn serve_stream_with_optional_tls<S>(
     .await;
 }
 
+async fn accept_plain_tls<S>(
+    stream: S,
+    tls: &TlsAcceptor,
+    holder: &ArcSwap<GatewayState>,
+    peer_addr: SocketAddr,
+    tls_handshake_timeout: Duration,
+    conn_shutdown: &mut watch::Receiver<bool>,
+) -> Option<tokio_rustls::server::TlsStream<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    tokio::select! {
+        _ = conn_shutdown.changed() => None,
+        res = tokio::time::timeout(tls_handshake_timeout, tls.accept(stream)) => match res {
+            Ok(Ok(s)) => {
+                let st = holder.load();
+                if st.config.server.metrics_enabled {
+                    st.metrics.record_tls_handshake(true);
+                }
+                Some(s)
+            }
+            Ok(Err(err)) => {
+                let st = holder.load();
+                if st.config.server.metrics_enabled {
+                    st.metrics.record_tls_handshake(false);
+                }
+                debug!(peer = %peer_addr, error = %err, "TLS handshake failed");
+                None
+            }
+            Err(_) => {
+                let st = holder.load();
+                if st.config.server.metrics_enabled {
+                    st.metrics.record_tls_handshake(false);
+                }
+                debug!(peer = %peer_addr, "TLS handshake timed out");
+                None
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve_stream_with_tls_inner<S>(
     stream: S,
@@ -2222,63 +2314,35 @@ async fn serve_stream_with_tls_inner<S>(
                     }
                 }
             } else {
-                tokio::select! {
-                    _ = conn_shutdown.changed() => return,
-                    res = tokio::time::timeout(tls_handshake_timeout, tls.accept(stream)) => match res {
-                        Ok(Ok(s)) => {
-                            let st = holder.load();
-                            if st.config.server.metrics_enabled {
-                                st.metrics.record_tls_handshake(true);
-                            }
-                            s
-                        }
-                        Ok(Err(err)) => {
-                            let st = holder.load();
-                            if st.config.server.metrics_enabled {
-                                st.metrics.record_tls_handshake(false);
-                            }
-                            debug!(peer = %peer_addr, error = %err, "TLS handshake failed");
-                            return;
-                        }
-                        Err(_) => {
-                            let st = holder.load();
-                            if st.config.server.metrics_enabled {
-                                st.metrics.record_tls_handshake(false);
-                            }
-                            debug!(peer = %peer_addr, "TLS handshake timed out");
-                            return;
-                        }
-                    }
-                }
+                let Some(s) = accept_plain_tls(
+                    stream,
+                    tls,
+                    &holder,
+                    peer_addr,
+                    tls_handshake_timeout,
+                    &mut conn_shutdown,
+                )
+                .await
+                else {
+                    return;
+                };
+                s
             }
             #[cfg(not(feature = "pangolin"))]
-            tokio::select! {
-                _ = conn_shutdown.changed() => return,
-                res = tokio::time::timeout(tls_handshake_timeout, tls.accept(stream)) => match res {
-                    Ok(Ok(s)) => {
-                        let st = holder.load();
-                        if st.config.server.metrics_enabled {
-                            st.metrics.record_tls_handshake(true);
-                        }
-                        s
-                    }
-                    Ok(Err(err)) => {
-                        let st = holder.load();
-                        if st.config.server.metrics_enabled {
-                            st.metrics.record_tls_handshake(false);
-                        }
-                        debug!(peer = %peer_addr, error = %err, "TLS handshake failed");
-                        return;
-                    }
-                    Err(_) => {
-                        let st = holder.load();
-                        if st.config.server.metrics_enabled {
-                            st.metrics.record_tls_handshake(false);
-                        }
-                        debug!(peer = %peer_addr, "TLS handshake timed out");
-                        return;
-                    }
-                }
+            {
+                let Some(s) = accept_plain_tls(
+                    stream,
+                    tls,
+                    &holder,
+                    peer_addr,
+                    tls_handshake_timeout,
+                    &mut conn_shutdown,
+                )
+                .await
+                else {
+                    return;
+                };
+                s
             }
         };
         #[cfg(feature = "pangolin")]
@@ -2395,167 +2459,174 @@ async fn serve_listener_inner(
             }
         };
 
-        tokio::select! {
-            _ = &mut shutdown => {
-                drop(permit);
-                begin_shutdown("shutdown signal received, draining connections...");
-                break;
-            }
-            accepted = listener.accept() => {
-                let (stream, peer_addr) = match accepted {
-                    Ok(pair) => {
-                        accept_backoff = ACCEPT_ERR_BACKOFF_INITIAL;
-                        pair
-                    }
-                    Err(e) => {
-                        drop(permit);
-                        error!(
-                            error = %e,
-                            backoff_ms = accept_backoff.as_millis() as u64,
-                            "failed to accept TCP connection"
-                        );
-                        tokio::select! {
-                            _ = &mut shutdown => {
-                                begin_shutdown("shutdown signal received during accept backoff, draining...");
-                                break;
-                            }
-                            _ = tokio::time::sleep(accept_backoff) => {}
-                        }
-                        accept_backoff = (accept_backoff * 2).min(ACCEPT_ERR_BACKOFF_MAX);
-                        continue;
-                    }
-                };
-
-                if tcp_nodelay {
-                    let _ = stream.set_nodelay(true);
+        let accepted = loop {
+            tokio::select! {
+                biased;
+                _ = &mut shutdown => {
+                    begin_shutdown("shutdown signal received, draining connections...");
+                    break None;
                 }
+                res = listener.accept() => break Some(res),
+                Some(_) = active_tasks.join_next(), if !active_tasks.is_empty() => {
+                    while active_tasks.try_join_next().is_some() {}
+                }
+            }
+        };
+        let Some(accepted) = accepted else {
+            drop(permit);
+            break;
+        };
+        let (stream, peer_addr) = match accepted {
+            Ok(pair) => {
+                accept_backoff = ACCEPT_ERR_BACKOFF_INITIAL;
+                pair
+            }
+            Err(e) => {
+                drop(permit);
+                error!(
+                    error = %e,
+                    backoff_ms = accept_backoff.as_millis() as u64,
+                    "failed to accept TCP connection"
+                );
+                tokio::select! {
+                    _ = &mut shutdown => {
+                        begin_shutdown("shutdown signal received during accept backoff, draining...");
+                        break;
+                    }
+                    _ = tokio::time::sleep(accept_backoff) => {}
+                }
+                accept_backoff = (accept_backoff * 2).min(ACCEPT_ERR_BACKOFF_MAX);
+                continue;
+            }
+        };
 
-                let holder = Arc::clone(&state_holder);
-                let conn_shutdown = shutdown_rx.clone();
-                let acceptor = tls_holder.load_full();
-                // Snapshot `https_tcp_passthrough` and `conn_local_addr` atomically together so
-                // normal L7 listeners avoid a per-accept `getsockname()` syscall (`stream.local_addr()`)
-                // while wildcard-bound Pangolin HTTPS TCP passthrough routes always receive the
-                // real destination socket IP (no live-reload TOCTOU on outbound PROXY headers).
-                #[cfg(feature = "pangolin")]
-                let (passthrough_routes, conn_local_addr) =
-                    if acceptor.is_some() && matches!(mode, ListenerMode::Public { .. }) {
-                        let st = holder.load();
-                        if st.https_tcp_passthrough.is_empty() {
-                            (None, listener_local_addr)
-                        } else {
-                            let local = if listener_local_addr.ip().is_unspecified() {
-                                stream.local_addr().unwrap_or(listener_local_addr)
-                            } else {
-                                listener_local_addr
-                            };
-                            (Some(Arc::clone(&st.https_tcp_passthrough)), local)
-                        }
-                    } else {
-                        (None, listener_local_addr)
-                    };
-                #[cfg(not(feature = "pangolin"))]
-                let conn_local_addr = listener_local_addr;
-                let conn_metric_guard = if matches!(mode, ListenerMode::Public { .. }) {
-                    let m = Arc::clone(&holder.load().metrics);
-                    m.inc_active_connection();
-                    #[cfg(feature = "pangolin")]
-                    let traefik_is_tls = if m.has_traefik_metrics() {
-                        let is_tls = acceptor.is_some();
-                        m.inc_traefik_open_connection(is_tls, "tcp");
-                        Some(is_tls)
-                    } else {
-                        None
-                    };
-                    Some(ActiveConnMetricGuard {
-                        metrics: m,
-                        #[cfg(feature = "pangolin")]
-                        traefik_is_tls,
-                    })
+        if tcp_nodelay {
+            let _ = stream.set_nodelay(true);
+        }
+
+        let holder = Arc::clone(&state_holder);
+        let conn_shutdown = shutdown_rx.clone();
+        let acceptor = tls_holder.load_full();
+        // Snapshot `https_tcp_passthrough` and `conn_local_addr` atomically together so
+        // normal L7 listeners avoid a per-accept `getsockname()` syscall (`stream.local_addr()`)
+        // while wildcard-bound Pangolin HTTPS TCP passthrough routes always receive the
+        // real destination socket IP (no live-reload TOCTOU on outbound PROXY headers).
+        #[cfg(feature = "pangolin")]
+        let (passthrough_routes, conn_local_addr) =
+            if acceptor.is_some() && matches!(mode, ListenerMode::Public { .. }) {
+                let st = holder.load();
+                if st.https_tcp_passthrough.is_empty() {
+                    (None, listener_local_addr)
                 } else {
-                    None
-                };
+                    let local = if listener_local_addr.ip().is_unspecified() {
+                        stream.local_addr().unwrap_or(listener_local_addr)
+                    } else {
+                        listener_local_addr
+                    };
+                    (Some(Arc::clone(&st.https_tcp_passthrough)), local)
+                }
+            } else {
+                (None, listener_local_addr)
+            };
+        #[cfg(not(feature = "pangolin"))]
+        let conn_local_addr = listener_local_addr;
+        let conn_metric_guard = if matches!(mode, ListenerMode::Public { .. }) {
+            let m = Arc::clone(&holder.load().metrics);
+            m.inc_active_connection();
+            #[cfg(feature = "pangolin")]
+            let traefik_is_tls = if m.has_traefik_metrics() {
+                let is_tls = acceptor.is_some();
+                m.inc_traefik_open_connection(is_tls, "tcp");
+                Some(is_tls)
+            } else {
+                None
+            };
+            Some(ActiveConnMetricGuard {
+                metrics: m,
+                #[cfg(feature = "pangolin")]
+                traefik_is_tls,
+            })
+        } else {
+            None
+        };
 
-                active_tasks.spawn(async move {
-                    let _permit = permit;
-                    let _conn_metric_guard = conn_metric_guard;
-                    if proxy_protocol {
-                        let mut conn_shutdown = conn_shutdown;
-                        if !holder
-                            .load()
-                            .config
-                            .proxy_protocol_trusted_proxies
-                            .is_trusted(peer_addr.ip())
-                        {
-                            warn!(
+        active_tasks.spawn(async move {
+            let _permit = permit;
+            let _conn_metric_guard = conn_metric_guard;
+            if proxy_protocol {
+                let mut conn_shutdown = conn_shutdown;
+                if !holder
+                    .load()
+                    .config
+                    .proxy_protocol_trusted_proxies
+                    .is_trusted(peer_addr.ip())
+                {
+                    warn!(
+                        peer = %peer_addr,
+                        "rejecting PROXY protocol connection from untrusted peer"
+                    );
+                    return;
+                }
+                let (hdr, prefixed) = tokio::select! {
+                    _ = conn_shutdown.changed() => return,
+                    res = tokio::time::timeout(
+                        conn_timeouts.header_read,
+                        read_proxy_header(stream),
+                    ) => match res {
+                        Ok(Ok(pair)) => pair,
+                        Ok(Err(err)) => {
+                            debug!(
                                 peer = %peer_addr,
-                                "rejecting PROXY protocol connection from untrusted peer"
+                                error = %err,
+                                "failed to parse PROXY protocol header"
                             );
                             return;
                         }
-                        let (hdr, prefixed) = tokio::select! {
-                            _ = conn_shutdown.changed() => return,
-                            res = tokio::time::timeout(
-                                conn_timeouts.header_read,
-                                read_proxy_header(stream),
-                            ) => match res {
-                                Ok(Ok(pair)) => pair,
-                                Ok(Err(err)) => {
-                                    debug!(
-                                        peer = %peer_addr,
-                                        error = %err,
-                                        "failed to parse PROXY protocol header"
-                                    );
-                                    return;
-                                }
-                                Err(_) => {
-                                    debug!(peer = %peer_addr, "PROXY protocol header timed out");
-                                    return;
-                                }
-                            }
-                        };
-                        let (effective_peer, allow_l7_proxy_trust) = match hdr {
-                            ProxyHeader::Proxied { src } => (src, true),
-                            ProxyHeader::Local => (peer_addr, false),
-                        };
-                        serve_stream_with_optional_tls(
-                            prefixed,
-                            holder,
-                            effective_peer,
-                            conn_local_addr,
-                            acceptor,
-                            #[cfg(feature = "pangolin")]
-                            passthrough_routes,
-                            tls_handshake_timeout,
-                            allow_l7_proxy_trust,
-                            mode,
-                            conn_timeouts,
-                            conn_shutdown,
-                        )
-                        .await;
-                    } else {
-                        serve_stream_with_optional_tls(
-                            stream,
-                            holder,
-                            peer_addr,
-                            conn_local_addr,
-                            acceptor,
-                            #[cfg(feature = "pangolin")]
-                            passthrough_routes,
-                            tls_handshake_timeout,
-                            true,
-                            mode,
-                            conn_timeouts,
-                            conn_shutdown,
-                        )
-                        .await;
+                        Err(_) => {
+                            debug!(peer = %peer_addr, "PROXY protocol header timed out");
+                            return;
+                        }
                     }
-                });
+                };
+                let (effective_peer, allow_l7_proxy_trust) = match hdr {
+                    ProxyHeader::Proxied { src } => (src, true),
+                    ProxyHeader::Local => (peer_addr, false),
+                };
+                serve_stream_with_optional_tls(
+                    prefixed,
+                    holder,
+                    effective_peer,
+                    conn_local_addr,
+                    acceptor,
+                    #[cfg(feature = "pangolin")]
+                    passthrough_routes,
+                    tls_handshake_timeout,
+                    allow_l7_proxy_trust,
+                    mode,
+                    conn_timeouts,
+                    conn_shutdown,
+                )
+                .await;
+            } else {
+                serve_stream_with_optional_tls(
+                    stream,
+                    holder,
+                    peer_addr,
+                    conn_local_addr,
+                    acceptor,
+                    #[cfg(feature = "pangolin")]
+                    passthrough_routes,
+                    tls_handshake_timeout,
+                    true,
+                    mode,
+                    conn_timeouts,
+                    conn_shutdown,
+                )
+                .await;
             }
-        }
+        });
     }
 
-    // Drain active connections within shutdown_timeout
     let drain = async { while active_tasks.join_next().await.is_some() {} };
 
     if tokio::time::timeout(shutdown_timeout, drain).await.is_err() {
@@ -2605,11 +2676,8 @@ mod tests {
         assert!(matches!(g2.tracker, StreamWriteTracker::Disabled));
 
         // Once degraded, marking pending write must NOT touch H1 marker or register H2 streams
-        g2.mark_pending_write();
-        assert_eq!(
-            activity.h1_pending_write_since_ms.load(Ordering::Acquire),
-            0
-        );
+        g2.mark_pending_write(1);
+        assert_eq!(activity.h1_write_state.load(Ordering::Acquire), 0);
         assert!(!activity.has_h2_streams.load(Ordering::Acquire));
 
         // Subsequent H2 requests remain degraded and never register trackers
@@ -2636,7 +2704,7 @@ mod tests {
         let t1 = activity
             .take_pending_h2_stream(true)
             .expect("normal paired H2 stream must match");
-        activity.register_h2_stream(t1);
+        activity.register_h2_stream(t1, None);
         assert!(activity.has_h2_streams.load(Ordering::Acquire));
 
         // H2Stream executor runs with no paired tracker in thread-local slot -> broken pairing
@@ -2653,14 +2721,53 @@ mod tests {
         // Subsequent H2 request stays disabled
         let g2 = activity.begin_request(true);
         assert!(matches!(g2.tracker, StreamWriteTracker::Disabled));
-        g2.mark_pending_write();
-        assert_eq!(
-            activity.h1_pending_write_since_ms.load(Ordering::Acquire),
-            0
-        );
+        g2.mark_pending_write(1);
+        assert_eq!(activity.h1_write_state.load(Ordering::Acquire), 0);
 
         drop(g2);
         drop(g1);
+    }
+
+    #[test]
+    fn h1_write_state_is_monotonic_across_requests_and_h2_recycle_resets_state() {
+        static TEST_DISABLED_C: AtomicBool = AtomicBool::new(false);
+        let activity = Arc::new(ConnActivity::new_with_disable_flag(&TEST_DISABLED_C));
+
+        // Consecutive HTTP/1.1 requests must produce distinct sequences on frame 1 (no ABA).
+        let g1 = activity.begin_request(false);
+        g1.mark_pending_write(1);
+        let ws1 = activity.h1_write_state.load(Ordering::Acquire);
+        assert_eq!(ws1 & 1, 1);
+        drop(g1);
+        let ws1_after = activity.h1_write_state.load(Ordering::Acquire);
+        assert_eq!(ws1_after & 1, 0);
+        assert_eq!(ws1_after >> 1, ws1 >> 1);
+
+        let g2 = activity.begin_request(false);
+        g2.mark_pending_write(1);
+        let ws2 = activity.h1_write_state.load(Ordering::Acquire);
+        assert_eq!(ws2 & 1, 1);
+        assert_ne!(ws2 >> 1, ws1 >> 1);
+        drop(g2);
+
+        // Recycling a finished H2StreamTracker via `Arc::get_mut` must zero its state and reuse
+        // the exact same allocation; recycling while another clone is held must be a no-op.
+        let t = H2StreamTracker::acquire();
+        let ptr = Arc::as_ptr(&t);
+        t.state.store(H2_FINISHED_BIT | (7 << 2), Ordering::Release);
+        H2StreamTracker::recycle(t);
+        let reused = H2StreamTracker::acquire();
+        assert!(std::ptr::eq(Arc::as_ptr(&reused), ptr));
+        assert_eq!(reused.state.load(Ordering::Acquire), 0);
+
+        reused
+            .state
+            .store(H2_WAITING_BIT | (3 << 2), Ordering::Release);
+        H2StreamTracker::recycle(Arc::clone(&reused));
+        assert_eq!(
+            reused.state.load(Ordering::Acquire),
+            H2_WAITING_BIT | (3 << 2)
+        );
     }
 
     #[test]

@@ -34,7 +34,7 @@ impl UdpTargetSet {
         }
         let idx = if self.sticky_ip && self.servers.len() > 1 {
             let mut h = DefaultHasher::new();
-            peer.ip().hash(&mut h);
+            peer.ip().to_canonical().hash(&mut h);
             (h.finish() as usize) % self.servers.len()
         } else {
             rr.fetch_add(1, Ordering::Relaxed) % self.servers.len()
@@ -150,22 +150,12 @@ pub fn bind_reuseport_udp_sockets(
     addr: SocketAddr,
     count: usize,
 ) -> std::io::Result<Vec<std::net::UdpSocket>> {
-    use socket2::{Domain, Protocol, Socket, Type};
-
     let count = count.max(1);
     let mut out = Vec::with_capacity(count);
     let mut effective_addr = addr;
 
     for i in 0..count {
-        let domain = Domain::for_address(effective_addr);
-        let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
-        sock.set_reuse_address(true)?;
-        sock.set_reuse_port(true)?;
-        let _ = sock.set_recv_buffer_size(2 * 1024 * 1024);
-        let _ = sock.set_send_buffer_size(2 * 1024 * 1024);
-        sock.set_nonblocking(true)?;
-        sock.bind(&effective_addr.into())?;
-        let std_u: std::net::UdpSocket = sock.into();
+        let std_u = crate::util::bind_reuseport_udp_socket(effective_addr)?;
         if i == 0 && effective_addr.port() == 0 {
             effective_addr = std_u.local_addr()?;
         }
@@ -250,7 +240,7 @@ impl LinuxUdpBatch {
             if rc < 0 {
                 Err(std::io::Error::last_os_error())
             } else {
-                let n = rc as usize;
+                let n = (rc as usize).min(UDP_RECV_BATCH);
                 if n < UDP_RECV_BATCH {
                     // Kernel hit EAGAIN internally after filling `n < UDP_RECV_BATCH` packets.
                     // Return `WouldBlock` to `try_io` so Tokio clears pre-syscall `READABLE`
@@ -337,22 +327,11 @@ pub async fn run_udp_proxy_listener(
     runtime: crate::proxy::l4::tcp::L4RuntimeContext,
     mut shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
-    let front_sock = {
-        let mut attempts = 0u32;
-        loop {
-            match UdpSocket::bind(bind_addr).await {
-                Ok(s) => break s,
-                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempts < 10 => {
-                    attempts += 1;
-                    let delay = Duration::from_millis(50 * u64::from(attempts));
-                    tokio::select! {
-                        _ = shutdown.changed() => return Ok(()),
-                        _ = tokio::time::sleep(delay) => {}
-                    }
-                }
-                Err(e) => return Err(e),
-            }
-        }
+    let Some(front_sock) =
+        crate::util::bind_with_addr_in_use_retry(&mut shutdown, || UdpSocket::bind(bind_addr))
+            .await?
+    else {
+        return Ok(());
     };
     let local_addr = front_sock.local_addr()?;
     info!(listen = %local_addr, "L4 UDP proxy listener started");
@@ -899,4 +878,31 @@ fn pick_unverified_eviction_candidate(
         .filter(|(_, s)| !s.reply_seen.load(Ordering::Relaxed))
         .min_by_key(|(_, s)| s.last_activity_ms.load(Ordering::Relaxed))
         .map(|(k, _)| *k)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn sticky_ip_canonicalizes_ipv4_mapped_ipv6() {
+        let targets = UdpTargetSet {
+            servers: (0..16).map(|i| format!("10.0.0.{i}:51820")).collect(),
+            sticky_ip: true,
+            router_name: None,
+            entrypoint: None,
+        };
+        let rr = AtomicUsize::new(0);
+        for octet in [1u8, 7, 42, 128, 203] {
+            let v4 = Ipv4Addr::new(192, 0, 2, octet);
+            let mapped = v4.to_ipv6_mapped();
+            let s4 = targets.select(SocketAddr::new(IpAddr::V4(v4), 10001), &rr);
+            let s6 = targets.select(SocketAddr::new(IpAddr::V6(mapped), 20002), &rr);
+            assert_eq!(
+                s4, s6,
+                "IPv4 {v4} and IPv4-mapped IPv6 {mapped} must hash to identical sticky backend"
+            );
+        }
+    }
 }

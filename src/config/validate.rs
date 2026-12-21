@@ -694,7 +694,6 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         port_str.parse::<u16>().is_ok_and(|p| p > 0)
     }
 
-    // Validate L4 global limits and graceful drain timeout
     if cfg.l4.max_tcp_connections == 0 || cfg.l4.max_tcp_connections > 1_000_000 {
         errors.push(format!(
             "l4.max_tcp_connections ({}) must be between 1 and 1000000",
@@ -720,69 +719,89 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         ));
     }
 
-    // Validate L4 TCP and UDP proxy configurations
-    let mut seen_l4_tcp: Vec<SocketAddr> = Vec::new();
-    for (idx, tcp) in cfg.l4.tcp.iter().enumerate() {
-        let prefix = format!("l4.tcp[{idx}]");
-        match tcp.listen.parse::<SocketAddr>() {
+    let validate_l4_common = |kind: &str,
+                              idx: usize,
+                              listen: &str,
+                              backends: &[String],
+                              seen: &mut Vec<SocketAddr>,
+                              errors: &mut Vec<String>|
+     -> Option<SocketAddr> {
+        let prefix = format!("l4.{kind}[{idx}]");
+        let parsed_addr = match listen.parse::<SocketAddr>() {
             Ok(addr) => {
                 if addr.port() == 0 {
                     errors.push(format!(
                         "{prefix}: listen address '{addr}' must specify a non-zero port"
                     ));
+                    None
                 } else {
-                    if let Some(prev) = seen_l4_tcp
+                    if let Some(prev) = seen
                         .iter()
                         .copied()
                         .find(|&p| socket_addrs_overlap(p, addr))
                     {
                         errors.push(format!(
-                            "{prefix}: listen address '{addr}' conflicts with previous l4.tcp listener '{prev}'"
+                            "{prefix}: listen address '{addr}' conflicts with previous l4.{kind} listener '{prev}'"
                         ));
                     } else {
-                        seen_l4_tcp.push(addr);
+                        seen.push(addr);
                     }
-                    if parsed_listen
-                        .as_ref()
-                        .is_ok_and(|&l| socket_addrs_overlap(l, addr))
-                    {
-                        errors.push(format!(
-                            "{prefix}: listen address '{addr}' conflicts with server.listen"
-                        ));
-                    }
-                    if parsed_http_listen
-                        .as_ref()
-                        .is_some_and(|r| r.as_ref().is_ok_and(|&l| socket_addrs_overlap(l, addr)))
-                    {
-                        errors.push(format!(
-                            "{prefix}: listen address '{addr}' conflicts with server.http_listen"
-                        ));
-                    }
-                    if parsed_admin_listen
-                        .as_ref()
-                        .is_some_and(|r| r.as_ref().is_ok_and(|&l| socket_addrs_overlap(l, addr)))
-                    {
-                        errors.push(format!(
-                            "{prefix}: listen address '{addr}' conflicts with server.admin_listen"
-                        ));
-                    }
+                    Some(addr)
                 }
             }
             Err(_) => {
                 errors.push(format!(
-                    "{prefix}: listen '{}' is not a valid socket address (expected ip:port)",
-                    tcp.listen
+                    "{prefix}: listen '{listen}' is not a valid socket address (expected ip:port)"
+                ));
+                None
+            }
+        };
+        if backends.is_empty() {
+            errors.push(format!("{prefix}: backends must not be empty"));
+        }
+        for (b_idx, b) in backends.iter().enumerate() {
+            if !is_valid_l4_backend(b) {
+                errors.push(format!(
+                    "{prefix}.backends[{b_idx}]: '{b}' must be a valid host:port address with port > 0"
                 ));
             }
         }
-        if tcp.backends.is_empty() {
-            errors.push(format!("{prefix}: backends must not be empty"));
-        }
-        for (b_idx, b) in tcp.backends.iter().enumerate() {
-            if !is_valid_l4_backend(b) {
+        parsed_addr
+    };
+
+    let mut seen_l4_tcp: Vec<SocketAddr> = Vec::new();
+    for (idx, tcp) in cfg.l4.tcp.iter().enumerate() {
+        let prefix = format!("l4.tcp[{idx}]");
+        if let Some(addr) = validate_l4_common(
+            "tcp",
+            idx,
+            &tcp.listen,
+            &tcp.backends,
+            &mut seen_l4_tcp,
+            &mut errors,
+        ) {
+            if parsed_listen
+                .as_ref()
+                .is_ok_and(|&l| socket_addrs_overlap(l, addr))
+            {
                 errors.push(format!(
-                    "{prefix}.backends[{b_idx}]: '{}' must be a valid host:port address with port > 0",
-                    b
+                    "{prefix}: listen address '{addr}' conflicts with server.listen"
+                ));
+            }
+            if parsed_http_listen
+                .as_ref()
+                .is_some_and(|r| r.as_ref().is_ok_and(|&l| socket_addrs_overlap(l, addr)))
+            {
+                errors.push(format!(
+                    "{prefix}: listen address '{addr}' conflicts with server.http_listen"
+                ));
+            }
+            if parsed_admin_listen
+                .as_ref()
+                .is_some_and(|r| r.as_ref().is_ok_and(|&l| socket_addrs_overlap(l, addr)))
+            {
+                errors.push(format!(
+                    "{prefix}: listen address '{addr}' conflicts with server.admin_listen"
                 ));
             }
         }
@@ -791,50 +810,21 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
     let mut seen_l4_udp: Vec<SocketAddr> = Vec::new();
     for (idx, udp) in cfg.l4.udp.iter().enumerate() {
         let prefix = format!("l4.udp[{idx}]");
-        match udp.listen.parse::<SocketAddr>() {
-            Ok(addr) => {
-                if addr.port() == 0 {
-                    errors.push(format!(
-                        "{prefix}: listen address '{addr}' must specify a non-zero port"
-                    ));
-                } else {
-                    if let Some(prev) = seen_l4_udp
-                        .iter()
-                        .copied()
-                        .find(|&p| socket_addrs_overlap(p, addr))
-                    {
-                        errors.push(format!(
-                            "{prefix}: listen address '{addr}' conflicts with previous l4.udp listener '{prev}'"
-                        ));
-                    } else {
-                        seen_l4_udp.push(addr);
-                    }
-                    if cfg.server.is_http3_enabled()
-                        && parsed_listen
-                            .as_ref()
-                            .is_ok_and(|&l| socket_addrs_overlap(l, addr))
-                    {
-                        errors.push(format!(
-                            "{prefix}: UDP listen address '{addr}' conflicts with server.http3 on server.listen"
-                        ));
-                    }
-                }
-            }
-            Err(_) => {
+        if let Some(addr) = validate_l4_common(
+            "udp",
+            idx,
+            &udp.listen,
+            &udp.backends,
+            &mut seen_l4_udp,
+            &mut errors,
+        ) {
+            if cfg.server.is_http3_enabled()
+                && parsed_listen
+                    .as_ref()
+                    .is_ok_and(|&l| socket_addrs_overlap(l, addr))
+            {
                 errors.push(format!(
-                    "{prefix}: listen '{}' is not a valid socket address (expected ip:port)",
-                    udp.listen
-                ));
-            }
-        }
-        if udp.backends.is_empty() {
-            errors.push(format!("{prefix}: backends must not be empty"));
-        }
-        for (b_idx, b) in udp.backends.iter().enumerate() {
-            if !is_valid_l4_backend(b) {
-                errors.push(format!(
-                    "{prefix}.backends[{b_idx}]: '{}' must be a valid host:port address with port > 0",
-                    b
+                    "{prefix}: UDP listen address '{addr}' conflicts with server.http3 on server.listen"
                 ));
             }
         }
@@ -1496,24 +1486,7 @@ fn validate_backend(
     );
 
     if let Some(cb) = &backend.circuit_breaker {
-        if cb.max_errors == 0 {
-            errors.push(format!(
-                "{b_prefix}.circuit_breaker.max_errors must be >= 1"
-            ));
-        }
-        check_duration_bounds(
-            &format!("{b_prefix}.circuit_breaker.timeout"),
-            cb.timeout,
-            false,
-            errors,
-        );
-        if let Some(code) = cb.response_code {
-            if !(200..=599).contains(&code) {
-                errors.push(format!(
-                    "{b_prefix}.circuit_breaker.response_code ({code}) must be between 200 and 599"
-                ));
-            }
-        }
+        validate_circuit_breaker(&format!("{b_prefix}.circuit_breaker"), cb, errors);
     }
 
     for (i, &code) in backend.retry_on_status.iter().enumerate() {
@@ -2285,24 +2258,29 @@ fn validate_auth(
             }
         }
         if let Some(cb) = &intro.circuit_breaker {
-            if cb.max_errors == 0 {
-                errors.push(format!(
-                    "{prefix}.introspection.circuit_breaker.max_errors must be >= 1"
-                ));
-            }
-            check_duration_bounds(
-                &format!("{prefix}.introspection.circuit_breaker.timeout"),
-                cb.timeout,
-                false,
+            validate_circuit_breaker(
+                &format!("{prefix}.introspection.circuit_breaker"),
+                cb,
                 errors,
             );
-            if let Some(code) = cb.response_code {
-                if !(200..=599).contains(&code) {
-                    errors.push(format!(
-                        "{prefix}.introspection.circuit_breaker.response_code ({code}) must be between 200 and 599"
-                    ));
-                }
-            }
+        }
+    }
+}
+
+fn validate_circuit_breaker(
+    prefix: &str,
+    cb: &super::CircuitBreakerConfig,
+    errors: &mut Vec<String>,
+) {
+    if cb.max_errors == 0 {
+        errors.push(format!("{prefix}.max_errors must be >= 1"));
+    }
+    check_duration_bounds(&format!("{prefix}.timeout"), cb.timeout, false, errors);
+    if let Some(code) = cb.response_code {
+        if !(200..=599).contains(&code) {
+            errors.push(format!(
+                "{prefix}.response_code ({code}) must be between 200 and 599"
+            ));
         }
     }
 }

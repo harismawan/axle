@@ -177,11 +177,10 @@ impl AcmeManager {
                     MAX_TLS_FILE_BYTES as u64,
                     true,
                 );
-                let key_res = crate::util::read_bounded_regular_file(
+                let key_res = crate::tls::read_bounded_private_key_file(
                     key_path,
                     "static_key",
-                    MAX_TLS_FILE_BYTES as u64,
-                    true,
+                    MAX_TLS_FILE_BYTES,
                 );
                 match (cert_res, key_res) {
                     (Ok(cert_pem), Ok(key_pem)) => match parse_cert_metadata(&cert_pem, &key_pem) {
@@ -940,10 +939,19 @@ impl AcmeManager {
                                         kid: c.account_kid().to_string(),
                                         jwk_thumbprint: c.account_thumbprint(),
                                     };
-                                    let _ = tokio::task::spawn_blocking(move || {
-                                        let _ = storage_save.save_account_meta(&meta_to_save);
+                                    match tokio::task::spawn_blocking(move || {
+                                        storage_save.save_account_meta(&meta_to_save)
                                     })
-                                    .await;
+                                    .await
+                                    {
+                                        Ok(Ok(())) => {}
+                                        Ok(Err(e)) => {
+                                            warn!(error = %e, "failed to persist ACME account metadata");
+                                        }
+                                        Err(e) => {
+                                            warn!(error = %e, "ACME account metadata persistence task failed");
+                                        }
+                                    }
                                     client = Some(c);
                                     ignore_saved_kid = false;
                                     init_backoff = None;
@@ -1005,15 +1013,28 @@ impl AcmeManager {
                             .await
                         {
                             Ok((cert_pem, key_pem)) => {
+                                let key_pem = crate::util::ZeroizingBytes::new(key_pem);
                                 // Validate cert + keypair match BEFORE persisting to disk so a corrupt
                                 // ACME response can never overwrite a healthy certificate on disk.
                                 match parse_cert_metadata(&cert_pem, &key_pem) {
                                     Ok(mut meta) => {
                                         meta.resolver = order.resolver.clone();
-                                        if let Err(e) =
-                                            storage.save_cert(&storage_key, &cert_pem, &key_pem)
-                                        {
-                                            warn!(domain = %order.main, error = %e, "failed to persist issued ACME cert");
+                                        let save_res = {
+                                            let st = storage.clone();
+                                            let sk = storage_key.clone();
+                                            tokio::task::spawn_blocking(move || {
+                                                st.save_cert(&sk, &cert_pem, &key_pem)
+                                            })
+                                            .await
+                                        };
+                                        match save_res {
+                                            Ok(Ok(())) => {}
+                                            Ok(Err(e)) => {
+                                                warn!(domain = %order.main, error = %e, "failed to persist issued ACME cert");
+                                            }
+                                            Err(e) => {
+                                                warn!(domain = %order.main, error = %e, "ACME cert persistence task failed");
+                                            }
                                         }
                                         let mut certs_w = self.certs.write();
                                         let new_fp = meta.fingerprint.clone();
@@ -1100,7 +1121,13 @@ impl AcmeManager {
                     }
                     if issued_any {
                         account_reset_backoff = None;
-                        self.rebuild_tls_acceptor();
+                        let mgr_rebuild = Arc::clone(&self);
+                        if let Err(e) =
+                            tokio::task::spawn_blocking(move || mgr_rebuild.rebuild_tls_acceptor())
+                                .await
+                        {
+                            warn!(error = %e, "ACME TLS acceptor rebuild task failed");
+                        }
                         self.sync_and_export_traefik_acme_async(Some(
                             acme.account_kid().to_string(),
                         ))

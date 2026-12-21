@@ -1,17 +1,5 @@
+use crate::util::hex_encode;
 use sha2::{Digest, Sha256};
-
-const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
-
-/// Encode raw bytes as lowercase hexadecimal characters.
-#[inline]
-pub(crate) fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX_LOWER[(b >> 4) as usize] as char);
-        out.push(HEX_LOWER[(b & 0x0f) as usize] as char);
-    }
-    out
-}
 
 #[inline]
 fn update_length_prefixed(hasher: &mut Sha256, part: &[u8]) {
