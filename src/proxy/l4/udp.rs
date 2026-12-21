@@ -190,6 +190,7 @@ struct LinuxUdpBatch {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
 impl LinuxUdpBatch {
     fn new() -> Self {
         let bufs = (0..UDP_RECV_BATCH)
@@ -274,6 +275,7 @@ impl LinuxUdpBatch {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
 #[inline]
 fn sockaddr_storage_to_socket_addr(
     storage: &libc::sockaddr_storage,

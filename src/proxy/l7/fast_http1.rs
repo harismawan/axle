@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 
 const MAX_RESP_HEADER_BYTES: usize = 64 * 1024;
@@ -1751,14 +1751,15 @@ impl FastHttp1Stream {
         let Some(conn) = self.conn.as_mut() else {
             return Poll::Ready(Ok(0));
         };
-        let old_len = conn.read_buf.len();
-        let read_cap = (conn.read_buf.capacity() - old_len).clamp(8192, 16384);
-        let target_len = old_len + read_cap;
-        conn.read_buf.resize(target_len, 0);
-        let mut rbuf = ReadBuf::new(&mut conn.read_buf[old_len..target_len]);
-        match Pin::new(&mut conn.stream).poll_read(cx, &mut rbuf) {
+        if conn.read_buf.capacity() - conn.read_buf.len() < 4096 {
+            conn.read_buf.reserve(8192);
+        }
+        let poll_res = {
+            let mut limited = (&mut conn.read_buf).limit(16384);
+            std::future::Future::poll(std::pin::pin!(conn.stream.read_buf(&mut limited)), cx)
+        };
+        match poll_res {
             Poll::Pending => {
-                conn.read_buf.truncate(old_len);
                 // Lazily arm the upstream idle timer ONLY when the socket actually returns Pending
                 // (zero timer-wheel / `clock_gettime` cost on ready/buffered responses).
                 if let Some(dur) = self.idle_timeout {
@@ -1780,14 +1781,11 @@ impl FastHttp1Stream {
                 }
                 Poll::Pending
             }
-            Poll::Ready(Ok(())) => {
+            Poll::Ready(Ok(n)) => {
                 self.idle_sleep = None;
-                let n = rbuf.filled().len();
-                conn.read_buf.truncate(old_len + n);
                 Poll::Ready(Ok(n))
             }
             Poll::Ready(Err(e)) => {
-                conn.read_buf.truncate(old_len);
                 self.idle_sleep = None;
                 Poll::Ready(Err(e))
             }

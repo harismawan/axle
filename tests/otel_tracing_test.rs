@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 mod common;
 
 use axle::config::{OtlpProtocol, TracingConfig};

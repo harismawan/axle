@@ -41,9 +41,9 @@ fn with_lowercased_host<R>(host: &str, f: impl FnOnce(&str) -> Option<R>) -> Opt
     crate::util::with_ascii_lowercased_253(host, f)?
 }
 
-enum ValidatedHost<'a> {
-    Ipv6 { raw: &'a str, inner: &'a str },
-    Dns { host: &'a str, has_upper: bool },
+enum ValidatedHostSpan {
+    Ipv6 { close: usize },
+    Dns { end: usize, has_upper: bool },
 }
 
 /// ASCII lookup table for single-pass RFC 1123 / IPv4 host validation:
@@ -87,25 +87,21 @@ fn is_valid_port_bytes(bytes: &[u8]) -> bool {
 }
 
 #[inline]
-fn validate_request_host_bytes(bytes: &[u8]) -> Option<ValidatedHost<'_>> {
+fn validate_request_host_bytes(bytes: &[u8]) -> Option<ValidatedHostSpan> {
     if bytes.is_empty() {
         return None;
     }
 
     if bytes[0] == b'[' {
-        let raw = std::str::from_utf8(bytes).ok()?;
-        let close = raw.find(']')?;
-        let rest = &raw[close + 1..];
+        let close = bytes.iter().position(|&b| b == b']')?;
+        let rest = &bytes[close + 1..];
         if !rest.is_empty() {
-            let port = rest.strip_prefix(':')?;
-            if !is_valid_port_bytes(port.as_bytes()) {
+            let port = rest.strip_prefix(b":")?;
+            if !is_valid_port_bytes(port) {
                 return None;
             }
         }
-        return Some(ValidatedHost::Ipv6 {
-            raw,
-            inner: &raw[1..close],
-        });
+        return Some(ValidatedHostSpan::Ipv6 { close });
     }
 
     // Single-pass RFC 1123 / IPv4 syntax validation, optional `:port` check, and uppercase detection.
@@ -173,13 +169,7 @@ fn validate_request_host_bytes(bytes: &[u8]) -> Option<ValidatedHost<'_>> {
         return None;
     }
 
-    let host = std::str::from_utf8(&bytes[..end]).ok()?;
-    Some(ValidatedHost::Dns { host, has_upper })
-}
-
-#[inline]
-fn validate_request_host_parts(raw: &str) -> Option<ValidatedHost<'_>> {
-    validate_request_host_bytes(raw.as_bytes())
+    Some(ValidatedHostSpan::Dns { end, has_upper })
 }
 
 /// Validate and normalize an incoming HTTP `Host` / `:authority` header and pass the normalized
@@ -194,9 +184,10 @@ fn validate_request_host_parts(raw: &str) -> Option<ValidatedHost<'_>> {
 /// - Borrows directly when already ASCII-lowercase; uses an outlined stack buffer only on uppercase.
 #[inline]
 pub(crate) fn with_normalized_host<R>(raw: &str, f: impl FnOnce(&str) -> Option<R>) -> Option<R> {
-    match validate_request_host_parts(raw)? {
-        ValidatedHost::Ipv6 { inner, .. } => with_canonical_ipv6(inner, f),
-        ValidatedHost::Dns { host, has_upper } => {
+    match validate_request_host_bytes(raw.as_bytes())? {
+        ValidatedHostSpan::Ipv6 { close } => with_canonical_ipv6(&raw[1..close], f),
+        ValidatedHostSpan::Dns { end, has_upper } => {
+            let host = &raw[..end];
             if !has_upper {
                 f(host)
             } else {
@@ -213,24 +204,30 @@ pub(crate) fn is_valid_request_host(raw: &str) -> bool {
     is_valid_request_host_bytes(raw.as_bytes())
 }
 
-/// Byte-slice validation returning the original `&str` without a redundant UTF-8 pre-scan on
-/// `HeaderValue` bytes for the common DNS/IPv4 ASCII host case.
+/// Byte-slice validation returning the original `&str` with a single UTF-8 check after syntax validation.
 #[inline]
 pub(crate) fn validate_request_host_bytes_str(raw: &[u8]) -> Option<&str> {
     match validate_request_host_bytes(raw)? {
-        ValidatedHost::Dns { .. } => std::str::from_utf8(raw).ok(),
-        ValidatedHost::Ipv6 { raw, inner } => {
-            inner.parse::<Ipv6Addr>().ok()?;
-            Some(raw)
+        ValidatedHostSpan::Dns { .. } => std::str::from_utf8(raw).ok(),
+        ValidatedHostSpan::Ipv6 { close } => {
+            let s = std::str::from_utf8(raw).ok()?;
+            s[1..close].parse::<Ipv6Addr>().ok()?;
+            Some(s)
         }
     }
 }
 
-/// Byte-slice variant of [`is_valid_request_host`] avoiding a redundant UTF-8 pre-scan on
-/// `HeaderValue` bytes for the common DNS/IPv4 ASCII host case.
+/// Byte-slice variant of [`is_valid_request_host`] validating ASCII DNS/IPv4 syntax in a single pass.
 #[inline]
 pub(crate) fn is_valid_request_host_bytes(raw: &[u8]) -> bool {
-    validate_request_host_bytes_str(raw).is_some()
+    match validate_request_host_bytes(raw) {
+        Some(ValidatedHostSpan::Dns { .. }) => true,
+        Some(ValidatedHostSpan::Ipv6 { close }) => std::str::from_utf8(&raw[1..close])
+            .ok()
+            .and_then(|inner| inner.parse::<Ipv6Addr>().ok())
+            .is_some(),
+        None => false,
+    }
 }
 
 /// Zero-allocation comparison of a raw percent-encoded query key/value against an expected string.

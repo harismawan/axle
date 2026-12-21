@@ -67,6 +67,7 @@ jsonwebtoken = { version = "12", features = ["rust_crypto"] }
 x509-cert = { version = "0.3", default-features = false }
 sha2 = "0.11"
 base64 = "0.23"
+zeroize = { version = "1", default-features = false }
 
 # Logging & Distributed Tracing (OpenTelemetry)
 tracing = "0.1"

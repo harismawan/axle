@@ -27,7 +27,7 @@ use crate::proxy::l7::byte_range::{
 use crate::proxy::l7::fast_http1::ProxyBodyError;
 use crate::proxy::l7::{error_json, full_body, ProxyBody};
 use crate::sharded_map::FastShardedMap;
-use bytes::{Bytes, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use http::header::{
     HeaderMap, HeaderValue, ACCEPT_RANGES, ALLOW, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH,
     CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, LAST_MODIFIED,
@@ -46,7 +46,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::UNIX_EPOCH;
-use tokio::io::{AsyncRead, AsyncSeekExt, ReadBuf};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::OnceCell;
 
 /// Files up to 4 MiB are read into `Bytes` (eligible for on-the-fly compression); larger files
@@ -405,27 +405,30 @@ impl Body for StaticFileStream {
             return Poll::Ready(None);
         }
         let chunk_cap = this.remaining.min(STREAM_CHUNK_BYTES as u64) as usize;
-        if this.buf.len() < chunk_cap {
-            this.buf.resize(chunk_cap, 0);
+        this.buf.clear();
+        if this.buf.capacity() < chunk_cap {
+            this.buf.reserve(chunk_cap);
         }
-        let mut read_buf = ReadBuf::new(&mut this.buf[..chunk_cap]);
-        match Pin::new(&mut this.file).poll_read(cx, &mut read_buf) {
+        let poll_res = {
+            let mut limited = (&mut this.buf).limit(chunk_cap);
+            std::future::Future::poll(std::pin::pin!(this.file.read_buf(&mut limited)), cx)
+        };
+        match poll_res {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(e)) => Poll::Ready(Some(Err(ProxyBodyError::Io(e)))),
-            Poll::Ready(Ok(())) => {
-                let n = read_buf.filled().len();
-                if n == 0 {
-                    // File shrank/truncated mid-stream after Content-Length was committed: signal
-                    // an error so HTTP/1.1, HTTP/2, and HTTP/3 abort the stream instead of
-                    // delivering a silently truncated body.
-                    this.remaining = 0;
-                    return Poll::Ready(Some(Err(ProxyBodyError::Io(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "static file truncated mid-stream",
-                    )))));
-                }
+            Poll::Ready(Ok(0)) => {
+                // File shrank/truncated mid-stream after Content-Length was committed: signal
+                // an error so HTTP/1.1, HTTP/2, and HTTP/3 abort the stream instead of
+                // delivering a silently truncated body.
+                this.remaining = 0;
+                Poll::Ready(Some(Err(ProxyBodyError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "static file truncated mid-stream",
+                )))))
+            }
+            Poll::Ready(Ok(n)) => {
                 this.remaining = this.remaining.saturating_sub(n as u64);
-                let chunk = this.buf.split_to(n).freeze();
+                let chunk = this.buf.split().freeze();
                 Poll::Ready(Some(Ok(Frame::data(chunk))))
             }
         }

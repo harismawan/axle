@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 #[cfg(feature = "pangolin")]
 pub mod acme;
 pub mod cluster;

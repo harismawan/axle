@@ -21,7 +21,7 @@ pub(super) fn strip_ascii_prefix(arg: &OsStr, prefix: &str) -> Option<PathBuf> {
         let wide: Vec<u16> = arg.encode_wide().collect();
         let pref: Vec<u16> = prefix.encode_utf16().collect();
         let suffix = wide.strip_prefix(pref.as_slice())?;
-        Some(PathBuf::from(OsString::from_wide(suffix)))
+        Some(PathBuf::from(std::ffi::OsString::from_wide(suffix)))
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -53,10 +53,8 @@ pub(super) fn split_os_flag(arg: &OsStr) -> (String, Option<OsString>) {
     }
     #[cfg(not(any(unix, windows)))]
     {
-        if let Some(s) = arg.to_str() {
-            if let Some((k, v)) = s.split_once('=') {
-                return (k.to_string(), Some(OsString::from(v)));
-            }
+        if let Some((k, v)) = arg.to_str().and_then(|s| s.split_once('=')) {
+            return (k.to_string(), Some(OsString::from(v)));
         }
     }
     (arg.to_string_lossy().into_owned(), None)
