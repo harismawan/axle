@@ -6,12 +6,10 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, SocketAddr};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Semaphore};
 use tracing::{debug, info, warn};
@@ -191,53 +189,19 @@ impl Drop for L4TcpConnMetricGuard {
     }
 }
 
-struct IdleTrackedTcp<T> {
-    inner: T,
-    activity: Arc<AtomicBool>,
-}
+struct AtomicBoolActivity(Arc<AtomicBool>);
 
-impl<T> IdleTrackedTcp<T> {
+impl crate::util::ActivityHook for AtomicBoolActivity {
     #[inline]
     fn touch(&self) {
-        self.activity.store(true, Ordering::Relaxed);
+        self.0.store(true, Ordering::Relaxed);
     }
 }
 
-impl<T: AsyncRead + Unpin> AsyncRead for IdleTrackedTcp<T> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let before = buf.filled().len();
-        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
-        if matches!(res, Poll::Ready(Ok(()))) && buf.filled().len() > before {
-            self.touch();
-        }
-        res
-    }
-}
+type IdleTrackedTcp<T> = crate::util::ActivityTrackedIo<T, AtomicBoolActivity>;
 
-impl<T: AsyncWrite + Unpin> AsyncWrite for IdleTrackedTcp<T> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
-        if matches!(res, Poll::Ready(Ok(n)) if n > 0) {
-            self.touch();
-        }
-        res
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
+fn idle_tracked_tcp<T>(inner: T, activity: Arc<AtomicBool>) -> IdleTrackedTcp<T> {
+    crate::util::ActivityTrackedIo::new(inner, AtomicBoolActivity(activity))
 }
 
 /// TLS handling mode for a compiled L4 TCP router.
@@ -526,21 +490,12 @@ pub fn bind_reuseport_tcp_sockets(
     addr: SocketAddr,
     count: usize,
 ) -> std::io::Result<Vec<std::net::TcpListener>> {
-    use socket2::{Domain, Protocol, Socket, Type};
-
     let count = count.max(1);
     let mut out = Vec::with_capacity(count);
     let mut effective_addr = addr;
 
     for i in 0..count {
-        let domain = Domain::for_address(effective_addr);
-        let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
-        sock.set_reuse_address(true)?;
-        sock.set_reuse_port(true)?;
-        sock.set_nonblocking(true)?;
-        sock.bind(&effective_addr.into())?;
-        sock.listen(4096)?;
-        let std_l: std::net::TcpListener = sock.into();
+        let std_l = crate::util::bind_reuseport_tcp_socket(effective_addr)?;
         if i == 0 && effective_addr.port() == 0 {
             effective_addr = std_l.local_addr()?;
         }
@@ -557,22 +512,11 @@ pub async fn run_tcp_proxy_listener(
     runtime: L4RuntimeContext,
     mut shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
-    let listener = {
-        let mut attempts = 0u32;
-        loop {
-            match TcpListener::bind(bind_addr).await {
-                Ok(l) => break l,
-                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempts < 10 => {
-                    attempts += 1;
-                    let delay = Duration::from_millis(50 * u64::from(attempts));
-                    tokio::select! {
-                        _ = shutdown.changed() => return Ok(()),
-                        _ = tokio::time::sleep(delay) => {}
-                    }
-                }
-                Err(e) => return Err(e),
-            }
-        }
+    let Some(listener) =
+        crate::util::bind_with_addr_in_use_retry(&mut shutdown, || TcpListener::bind(bind_addr))
+            .await?
+    else {
+        return Ok(());
     };
     let local_addr = listener.local_addr()?;
     info!(listen = %local_addr, "L4 TCP proxy listener started");
@@ -699,14 +643,8 @@ async fn pump_bidirectional<I, O>(
     O: AsyncRead + AsyncWrite + Unpin,
 {
     let activity = Arc::new(AtomicBool::new(false));
-    let mut in_io = IdleTrackedTcp {
-        inner: inbound,
-        activity: Arc::clone(&activity),
-    };
-    let mut out_io = IdleTrackedTcp {
-        inner: outbound,
-        activity: Arc::clone(&activity),
-    };
+    let mut in_io = idle_tracked_tcp(inbound, Arc::clone(&activity));
+    let mut out_io = idle_tracked_tcp(outbound, Arc::clone(&activity));
     let idle_fut = async {
         let mut tick = tokio::time::interval(TCP_IDLE_TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

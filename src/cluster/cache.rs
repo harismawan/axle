@@ -24,10 +24,6 @@ pub struct L2Entry {
     pub must_revalidate: bool,
 }
 
-fn sha256_hex(input: &str) -> String {
-    crate::util::sha256_hex(input.as_bytes())
-}
-
 fn read_u8(cur: &mut &[u8]) -> Option<u8> {
     let (&head, rest) = cur.split_first()?;
     *cur = rest;
@@ -221,7 +217,7 @@ impl ClusterCache {
     }
 
     fn redis_key(&self, cache_key: &str) -> String {
-        let suffix = format!(":{}", sha256_hex(cache_key));
+        let suffix = format!(":{}", crate::util::sha256_hex(cache_key.as_bytes()));
         self.store.key("rc", &self.id, &suffix)
     }
 

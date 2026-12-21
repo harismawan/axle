@@ -1,5 +1,6 @@
 use crate::config::{redact_url_userinfo, ClusterRedisConfig, ConfigError};
 use crate::metrics::Metrics;
+use crate::util::{is_loopback_host, LogThrottle};
 use arc_swap::ArcSwapOption;
 use bytes::Bytes;
 use futures_util::stream::{BoxStream, StreamExt};
@@ -8,8 +9,7 @@ use redis::aio::MultiplexedConnection;
 use redis::{AsyncConnectionConfig, ConnectionAddr, IntoConnectionInfo};
 use std::fmt;
 use std::future::Future;
-use std::net::IpAddr;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
@@ -95,6 +95,8 @@ struct TrackerState {
 /// backoff starting at 1s and doubling up to 30s. Any successful operation resets the
 /// failure count and backoff.
 pub(crate) struct AvailabilityTracker {
+    tripped: AtomicBool,
+    dirty: AtomicBool,
     state: Mutex<TrackerState>,
     metrics: Arc<Metrics>,
     clock: Clock,
@@ -137,6 +139,8 @@ impl AvailabilityTracker {
         clock: impl Fn() -> Instant + Send + Sync + 'static,
     ) -> Self {
         Self {
+            tripped: AtomicBool::new(false),
+            dirty: AtomicBool::new(true),
             state: Mutex::new(TrackerState {
                 consecutive_failures: 0,
                 tripped: false,
@@ -150,11 +154,30 @@ impl AvailabilityTracker {
         }
     }
 
-    pub(crate) fn is_available(&self) -> bool {
-        !self.state.lock().tripped
+    #[inline]
+    pub(crate) fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::Release);
     }
 
+    #[inline]
+    pub(crate) fn is_available(&self) -> bool {
+        !self.tripped.load(Ordering::Acquire)
+    }
+
+    #[inline]
     pub(crate) fn begin_call(&self) -> Option<CallGuard<'_>> {
+        if !self.tripped.load(Ordering::Acquire) {
+            return Some(CallGuard {
+                tracker: self,
+                is_probe: false,
+                completed: false,
+            });
+        }
+        self.begin_call_slow()
+    }
+
+    #[cold]
+    fn begin_call_slow(&self) -> Option<CallGuard<'_>> {
         let mut state = self.state.lock();
         if !state.tripped {
             return Some(CallGuard {
@@ -175,7 +198,16 @@ impl AvailabilityTracker {
         None
     }
 
+    #[inline]
     pub(crate) fn record_success(&self) -> bool {
+        if !self.dirty.load(Ordering::Acquire) && !self.tripped.load(Ordering::Acquire) {
+            return false;
+        }
+        self.record_success_slow()
+    }
+
+    #[cold]
+    fn record_success_slow(&self) -> bool {
         let (was_tripped, should_log) = {
             let mut state = self.state.lock();
             let was_tripped = std::mem::replace(&mut state.tripped, false);
@@ -184,6 +216,8 @@ impl AvailabilityTracker {
             state.backoff = INITIAL_BACKOFF;
             state.next_probe_at = None;
             state.probe_in_flight = false;
+            self.tripped.store(false, Ordering::Release);
+            self.dirty.store(false, Ordering::Release);
             self.metrics.set_cluster_redis_up(true);
             (was_tripped, was_tripped || was_logged_down)
         };
@@ -202,6 +236,7 @@ impl AvailabilityTracker {
         let now = (self.clock)();
         let (just_tripped, should_log) = {
             let mut state = self.state.lock();
+            self.dirty.store(true, Ordering::Release);
             if state.tripped {
                 if is_probe {
                     state.probe_in_flight = false;
@@ -216,6 +251,7 @@ impl AvailabilityTracker {
                 state.consecutive_failures = state.consecutive_failures.saturating_add(1);
                 if state.consecutive_failures >= FAILURE_THRESHOLD {
                     state.tripped = true;
+                    self.tripped.store(true, Ordering::Release);
                     state.backoff = INITIAL_BACKOFF;
                     state.next_probe_at = Some(now + state.backoff);
                     state.probe_in_flight = false;
@@ -239,6 +275,9 @@ impl AvailabilityTracker {
     }
 
     pub(crate) fn next_probe_delay(&self) -> Option<Duration> {
+        if !self.tripped.load(Ordering::Acquire) {
+            return None;
+        }
         let state = self.state.lock();
         if !state.tripped {
             return None;
@@ -252,17 +291,6 @@ impl AvailabilityTracker {
     }
 }
 
-pub(crate) fn is_loopback_host(host: &str) -> bool {
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    let stripped = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    stripped.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
-}
-
 /// Consecutive command timeouts on a single pooled slot before evicting it (detects half-open
 /// blackholed TCP sockets in multi-slot pools without tearing down healthy sockets on a single
 /// transient spike).
@@ -271,6 +299,12 @@ const SLOT_CONSECUTIVE_TIMEOUT_EVICT_THRESHOLD: u32 = 3;
 struct SlotConn {
     conn: MultiplexedConnection,
     consecutive_timeouts: AtomicU32,
+}
+
+enum SlotConnectErr {
+    LockWaitTimeout,
+    ConnectTimeout,
+    Redis(redis::RedisError),
 }
 
 struct PoolSlot {
@@ -319,8 +353,7 @@ pub struct RedisStore {
     tracker: AvailabilityTracker,
     metrics: Arc<Metrics>,
     startup_warning: Option<StartupWarning>,
-    started_at: Instant,
-    last_err_log_ms: AtomicU64,
+    err_log_throttle: LogThrottle,
 }
 
 impl RedisStore {
@@ -330,7 +363,7 @@ impl RedisStore {
         cfg: &ClusterRedisConfig,
         metrics: Arc<Metrics>,
     ) -> Result<Arc<Self>, ConfigError> {
-        // Install the rustls ring CryptoProvider once before any Redis TLS use (e.g. rediss://.../#insecure).
+        // Install the rustls aws-lc-rs CryptoProvider once before any Redis TLS use (e.g. rediss://.../#insecure).
         crate::tls::ensure_crypto_provider();
 
         let conn_info = cfg.url.as_str().into_connection_info().map_err(|_| {
@@ -401,14 +434,14 @@ impl RedisStore {
             tracker,
             metrics,
             startup_warning,
-            started_at: Instant::now(),
-            last_err_log_ms: AtomicU64::new(0),
+            err_log_throttle: LogThrottle::new(10),
         }))
     }
 
     /// Commit a prepared `RedisStore`: reset `axle_cluster_redis_up` to `0` until the first
     /// successful Redis command and emit any security warnings for the configured URI.
     pub(crate) fn activate(&self) {
+        self.tracker.mark_dirty();
         self.metrics.set_cluster_redis_up(false);
         match &self.startup_warning {
             Some(StartupWarning::PlaintextNonLoopback(url)) => {
@@ -481,24 +514,45 @@ impl RedisStore {
         &self,
         idx: usize,
         force_fresh: bool,
-    ) -> redis::RedisResult<Arc<SlotConn>> {
+    ) -> Result<Arc<SlotConn>, SlotConnectErr> {
         let slot = &self.pool[idx];
         if !force_fresh {
             if let Some(entry) = slot.conn.load_full() {
                 return Ok(entry);
             }
         }
-        let _connect_guard = slot.connect_lock.lock().await;
+        let deadline = tokio::time::Instant::now() + self.connect_timeout;
+        let _connect_guard = tokio::time::timeout_at(deadline, slot.connect_lock.lock())
+            .await
+            .map_err(|_| SlotConnectErr::LockWaitTimeout)?;
         if force_fresh {
             slot.conn.store(None);
-        } else if let Some(entry) = slot.conn.load_full() {
-            return Ok(entry);
+        } else {
+            if let Some(entry) = slot.conn.load_full() {
+                return Ok(entry);
+            }
+            if !self.tracker.is_available() {
+                // Circuit tripped while queued on `connect_lock`; bail without dialing dead Redis
+                // or double-counting another failure.
+                return Err(SlotConnectErr::LockWaitTimeout);
+            }
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let min_dial_budget = (self.connect_timeout / 4).min(Duration::from_millis(50));
+        if remaining.is_zero() || remaining < min_dial_budget {
+            // Nearly all of `connect_timeout` was consumed waiting behind another dialer; do not
+            // launch a doomed short-timeout dial that would double-count failures.
+            return Err(SlotConnectErr::LockWaitTimeout);
         }
         let epoch = self.pool_epoch.load(Ordering::Acquire);
-        let conn = self
-            .client
-            .get_multiplexed_async_connection_with_config(&self.conn_config)
-            .await?;
+        let conn = tokio::time::timeout(
+            remaining,
+            self.client
+                .get_multiplexed_async_connection_with_config(&self.conn_config),
+        )
+        .await
+        .map_err(|_| SlotConnectErr::ConnectTimeout)?
+        .map_err(SlotConnectErr::Redis)?;
         let entry = Arc::new(SlotConn {
             conn,
             consecutive_timeouts: AtomicU32::new(0),
@@ -533,16 +587,8 @@ impl RedisStore {
 
     #[inline]
     fn log_redis_error_rate_limited(&self, op: &'static str, detail: &str) {
-        const LOG_INTERVAL_MS: u64 = 10_000;
-        let now_ms = self.started_at.elapsed().as_millis() as u64;
-        let prev = self.last_err_log_ms.load(Ordering::Relaxed);
-        if (prev == 0 || now_ms.saturating_sub(prev) >= LOG_INTERVAL_MS)
-            && self
-                .last_err_log_ms
-                .compare_exchange(prev, now_ms.max(1), Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-        {
-            tracing::warn!(op, error = %detail, "cluster Redis operation failed");
+        if let Some(suppressed) = self.err_log_throttle.should_log() {
+            tracing::warn!(op, error = %detail, suppressed, "cluster Redis operation failed");
         }
     }
 
@@ -559,17 +605,21 @@ impl RedisStore {
         let start = Instant::now();
         let mut used_entry: Option<Arc<SlotConn>> = None;
         enum OpErr {
+            ConnectLockWaitTimeout,
             ConnectTimeout,
             ConnectErr(redis::RedisError),
             CmdTimeout,
             CmdErr(redis::RedisError),
         }
         let res = async {
-            let entry =
-                tokio::time::timeout(self.connect_timeout, self.get_or_connect(idx, is_probe))
-                    .await
-                    .map_err(|_| OpErr::ConnectTimeout)?
-                    .map_err(OpErr::ConnectErr)?;
+            let entry = self
+                .get_or_connect(idx, is_probe)
+                .await
+                .map_err(|e| match e {
+                    SlotConnectErr::LockWaitTimeout => OpErr::ConnectLockWaitTimeout,
+                    SlotConnectErr::ConnectTimeout => OpErr::ConnectTimeout,
+                    SlotConnectErr::Redis(re) => OpErr::ConnectErr(re),
+                })?;
             let conn = entry.conn.clone();
             used_entry = Some(entry);
             tokio::time::timeout(self.timeout, f(conn))
@@ -594,6 +644,14 @@ impl RedisStore {
                 }
                 Ok(val)
             }
+            Err(OpErr::ConnectLockWaitTimeout) => {
+                // Timed out waiting behind another task's in-flight dial on this slot: do not
+                // double-count the same slow connect toward `FAILURE_THRESHOLD`.
+                self.log_redis_error_rate_limited(op, "connect lock wait timed out");
+                self.metrics.inc_cluster_redis_error(op);
+                drop(guard);
+                Err(Unavailable)
+            }
             Err(err) => {
                 // Evict immediately on broken transport or failover/role-change errors (`LOADING`,
                 // `READONLY`, `MASTERDOWN`, `CLUSTERDOWN`, etc.). For timeouts (both our outer
@@ -610,7 +668,7 @@ impl RedisStore {
                 } else {
                     match &err {
                         OpErr::ConnectTimeout | OpErr::ConnectErr(_) => true,
-                        OpErr::CmdTimeout => false,
+                        OpErr::ConnectLockWaitTimeout | OpErr::CmdTimeout => false,
                         OpErr::CmdErr(re) => {
                             re.is_io_error()
                                 || re.is_connection_dropped()
@@ -635,6 +693,7 @@ impl RedisStore {
                     }
                 };
                 match &err {
+                    OpErr::ConnectLockWaitTimeout => {}
                     OpErr::ConnectTimeout => {
                         self.log_redis_error_rate_limited(op, "connect timed out")
                     }
@@ -1422,5 +1481,55 @@ mod tests {
                 "expected non-zero warm anchored debt for elapsed={elapsed2:?}"
             );
         }
+    }
+
+    #[test]
+    fn availability_tracker_lock_free_transitions() {
+        let now = Arc::new(Mutex::new(Instant::now()));
+        let now_ref = Arc::clone(&now);
+        let tracker =
+            AvailabilityTracker::with_clock(Arc::new(Metrics::new()), move || *now_ref.lock());
+
+        assert!(tracker.is_available());
+        // Initial dirty=true clears on first success; subsequent successes stay on lock-free fast path
+        assert!(!tracker.record_success());
+        assert!(!tracker.dirty.load(Ordering::Acquire));
+        assert!(!tracker.record_success());
+
+        // Trip after FAILURE_THRESHOLD consecutive failures
+        for _ in 0..FAILURE_THRESHOLD {
+            let g = tracker.begin_call().expect("call allowed before trip");
+            g.record_failure();
+        }
+        assert!(!tracker.is_available());
+        assert!(
+            tracker.begin_call().is_none(),
+            "calls must be short-circuited while backoff has not elapsed"
+        );
+
+        // Advance clock past INITIAL_BACKOFF -> single half-open probe allowed
+        *now.lock() += INITIAL_BACKOFF + Duration::from_millis(10);
+        let probe = tracker
+            .begin_call()
+            .expect("single half-open probe allowed after backoff");
+        assert!(
+            tracker.begin_call().is_none(),
+            "second concurrent probe must be blocked while probe is in flight"
+        );
+
+        // Dropping an unfinished probe re-arms probe_in_flight
+        drop(probe);
+        let probe2 = tracker
+            .begin_call()
+            .expect("probe re-armed after previous probe dropped");
+        assert!(probe2.record_success(), "probe success reports recovery");
+        assert!(tracker.is_available());
+        assert!(!tracker.dirty.load(Ordering::Acquire));
+
+        // mark_dirty re-enables slow-path reset on next success
+        tracker.mark_dirty();
+        assert!(tracker.dirty.load(Ordering::Acquire));
+        assert!(!tracker.record_success());
+        assert!(!tracker.dirty.load(Ordering::Acquire));
     }
 }

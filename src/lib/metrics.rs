@@ -1529,7 +1529,6 @@ impl TraefikMetrics {
     pub fn append_prometheus(&self, out: &mut String, certs: &[(String, Vec<String>, u64)]) {
         use std::collections::BTreeMap;
 
-        // 1. traefik_entrypoint_requests_total
         let mut ep_agg: BTreeMap<(u16, String, &'static str, &'static str), u64> = BTreeMap::new();
         self.entrypoint_requests.for_each(|k, v| {
             let count = v.load(Ordering::Relaxed);
@@ -1599,7 +1598,6 @@ impl TraefikMetrics {
             }
         }
 
-        // 3. traefik_service_requests_total
         let mut svc_entries: Vec<(u16, &'static str, &'static str, String, u64)> = Vec::new();
         self.service_requests.for_each(|k, v| {
             let count = v.load(Ordering::Relaxed);
@@ -1620,7 +1618,6 @@ impl TraefikMetrics {
             }
         }
 
-        // 4. traefik_router_request_duration_seconds
         if !router_entries.is_empty() {
             out.push_str("# HELP traefik_router_request_duration_seconds How long it took to process the request on a router, partitioned by service, status code, protocol, and method.\n");
             out.push_str("# TYPE traefik_router_request_duration_seconds histogram\n");
@@ -1643,7 +1640,6 @@ impl TraefikMetrics {
             }
         }
 
-        // 5. traefik_open_connections
         let mut conn_agg: BTreeMap<(String, &'static str), i64> = BTreeMap::new();
         self.open_connections.for_each(|(is_tls, proto), v| {
             let ep_name = self.entrypoint_name(*is_tls).to_string();
@@ -1660,19 +1656,16 @@ impl TraefikMetrics {
             );
         }
 
-        // 6. traefik_config_reloads_total
         let reloads = self.config_reloads_total.load(Ordering::Relaxed);
         out.push_str("# HELP traefik_config_reloads_total Config reloads.\n");
         out.push_str("# TYPE traefik_config_reloads_total counter\n");
         let _ = writeln!(out, "traefik_config_reloads_total {reloads}");
 
-        // 7. traefik_config_last_reload_success
         let last_reload = self.config_last_reload_success.load(Ordering::Relaxed);
         out.push_str("# HELP traefik_config_last_reload_success Last config reload success.\n");
         out.push_str("# TYPE traefik_config_last_reload_success gauge\n");
         let _ = writeln!(out, "traefik_config_last_reload_success {last_reload}");
 
-        // 8. traefik_tls_certs_not_after
         if !certs.is_empty() {
             out.push_str(
                 "# HELP traefik_tls_certs_not_after Timestamp of expiration of a certificate.\n",
@@ -1688,7 +1681,6 @@ impl TraefikMetrics {
             }
         }
 
-        // 9. axle_traefik_metrics_overflow_total
         let overflow = self.overflow_dropped.load(Ordering::Relaxed);
         out.push_str("# HELP axle_traefik_metrics_overflow_total Traefik metric updates dropped due to series cardinality caps.\n");
         out.push_str("# TYPE axle_traefik_metrics_overflow_total counter\n");

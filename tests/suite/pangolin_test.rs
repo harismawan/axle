@@ -1712,7 +1712,7 @@ async fn test_pangolin_weighted_sticky_cookie_and_ordered_path_ops() {
 
 #[tokio::test]
 async fn test_pangolin_security_regressions_utf8_cert_traversal_fail_closed_and_ca_rotation() {
-    // 1. Critical #1: UTF-8 multi-byte RDN in client cert (`O=Über GmbH`, `L=東京`) must NEVER panic or drop identity
+    // 1. UTF-8 multi-byte RDN in client cert (`O=Über GmbH`, `L=東京`) must NEVER panic or drop identity
     let mut ca_params = rcgen::CertificateParams::new(vec![]).unwrap();
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let ca_key = rcgen::KeyPair::generate().unwrap();
@@ -1742,7 +1742,7 @@ async fn test_pangolin_security_regressions_utf8_cert_traversal_fail_closed_and_
     assert!(parsed.subject.contains("東京"));
     assert!(parsed.traefik_cert_info.is_some());
 
-    // 2. Critical #4 & Low #21: SimpleRegex unanchored 8 KiB non-matching input, nested empty repeat cap, & RE2 replace_all parity
+    // 2. SimpleRegex unanchored 8 KiB non-matching input, nested empty repeat cap, & RE2 replace_all parity
     let unanchored = axle::pangolin::regex::SimpleRegex::new("a+b+c+d+e+f+g+needle").unwrap();
     let big_haystack = "z".repeat(8192);
     let t0 = std::time::Instant::now();
@@ -1759,7 +1759,7 @@ async fn test_pangolin_security_regressions_utf8_cert_traversal_fail_closed_and_
     let star_a = axle::pangolin::regex::SimpleRegex::new("a*").unwrap();
     assert_eq!(star_a.replace_all("ab", "X").as_deref(), Some("XbX"));
 
-    // 3. Critical #2 & #3, High #5 & #6, Medium #14: live HTTP server tests
+    // 3. Live HTTP server security & forwarding tests
     let (backend_addr, _sb) = spawn_echo_backend("reg-backend").await;
     let pangolin_json = serde_json::json!({
         "http": {
@@ -1893,7 +1893,7 @@ async fn test_pangolin_security_regressions_utf8_cert_traversal_fail_closed_and_
 
     let client = reqwest::Client::new();
 
-    // Critical #2: malformed Badger middleware MUST fail closed with 500 (never expose upstream!)
+    // Malformed Badger middleware MUST fail closed with 500 (never expose upstream!)
     let bad_resp = client
         .get(format!("http://{gw_addr}/secret"))
         .header(HOST, "broken-badger.example.com")
@@ -1902,7 +1902,7 @@ async fn test_pangolin_security_regressions_utf8_cert_traversal_fail_closed_and_
         .unwrap();
     assert_eq!(bad_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
 
-    // Critical #3: raw path traversal (`/public/../admin` & `//admin`) rejected with 400 BEFORE routing!
+    // Raw path traversal (`/public/../admin` & `//admin`) rejected with 400 BEFORE routing!
     let mut raw_stream = TcpStream::connect(gw_addr).await.unwrap();
     raw_stream
         .write_all(
@@ -1917,7 +1917,7 @@ async fn test_pangolin_security_regressions_utf8_cert_traversal_fail_closed_and_
         "expected 400 Bad Request for traversal path, got: {raw_resp}"
     );
 
-    // High #6 & Medium #14: right-to-left XFF skipping trusted proxy + trusted X-Forwarded-Proto propagated upstream!
+    // Right-to-left XFF skipping trusted proxy + trusted X-Forwarded-Proto propagated upstream!
     let xff_resp = client
         .get(format!("http://{gw_addr}/ip"))
         .header(HOST, "xff.example.com")
@@ -1939,7 +1939,7 @@ async fn test_pangolin_security_regressions_utf8_cert_traversal_fail_closed_and_
 
     let _ = stop_tx.send(true);
 
-    // 4. Medium #11: Live per-host mTLS CA rotation invalidates persistent keep-alive TLS connection with 421!
+    // 4. Live per-host mTLS CA rotation invalidates persistent keep-alive TLS connection with 421!
     let tmp_dir = std::env::temp_dir().join(format!("axle_pg_rot_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp_dir);
     let server_ck = rcgen::generate_simple_self_signed(vec!["rot.example.com".into()]).unwrap();
@@ -2803,7 +2803,7 @@ http:
         (status, body_part.to_string())
     }
 
-    // 1. H1 + M9: Chunked POST without Content-Length with SQLi MUST be blocked (403) by entrypoint AppSec
+    // 1. Chunked POST without Content-Length with SQLi MUST be blocked (403) by entrypoint AppSec
     //    even though router also attached `cs-router-lapi-only@file` (M9: both CrowdSecs run).
     let (st_sqli, _) =
         send_chunked_post(addr, "chunked.example.com", b"q=1; DROP TABLE users;--").await;
@@ -2812,7 +2812,7 @@ http:
         "chunked SQLi body without Content-Length must be blocked"
     );
 
-    // 2. H1 + M5: Chunked body larger than crowdsecAppsecBodyLimit (64 B) with benign prefix MUST
+    // 2. Chunked body larger than crowdsecAppsecBodyLimit (64 B) with benign prefix MUST
     //    pass AppSec AND forward ALL 200 bytes intact via PrefixedStream!
     let big_body = format!("prefix-ok-{}", "A".repeat(190));
     assert_eq!(big_body.len(), 200);
@@ -2825,7 +2825,7 @@ http:
         echoed.len()
     );
 
-    // 2b. Pass-2 C1: Fixed Content-Length POST larger than crowdsecAppsecBodyLimit (64 B) MUST
+    // 2b. Fixed Content-Length POST larger than crowdsecAppsecBodyLimit (64 B) MUST
     //     NOT panic in `LimitedStreamBody::size_hint()` and must forward all 200 bytes intact!
     let cl_client = reqwest::Client::new();
     let cl_resp = cl_client
@@ -3038,7 +3038,7 @@ http:
         "injected middleware with unrecognized plugin key must fail closed with 500"
     );
 
-    // Case 3 (Pass-2 H3 & M1):
+    // Case 3:
     // - `web_middlewares: [redirect-to-https@file]` + `websecure_middlewares: [sec-hdrs@file]`
     //   splits `no-ep@http` cleanly: HTTP redirects to https, HTTPS keeps backends intact (no loop!)
     // - Duplicate router ref AND empty chain injected via CLI STILL fail closed with 500
@@ -3102,7 +3102,7 @@ http:
         "empty CLI-injected chain must fail closed with 500"
     );
 
-    // Case 3b (Pass-3 Findings #2, #5, #6):
+    // Case 3b:
     // - Identical web == websecure CLI middlewares with HSTS shorthand still splits dual router
     // - Nested empty sub-chain combined with valid sibling fails closed with 500
     // - Unqualified CLI middleware (`badger` in @file) does NOT drop `@http` router's own `badger`
@@ -3232,7 +3232,7 @@ http:
         "unqualified CLI `badger` (@file) must not drop @http router's own `badger` (forwardAuth=true)"
     );
 
-    // Case 4 (Pass-2 M4 + Pass-3 Finding #7): StripPrefix AND ReplacePathRegex match `%2F`-separated
+    // Case 4: StripPrefix AND ReplacePathRegex match `%2F`-separated
     // prefix while preserving `%2F` intact in the unstripped/captured remainder.
     let pg_ep = axle::config::compiled::CompiledPangolinEndpoint {
         path_ops: vec![axle::config::compiled::CompiledPathOp::StripPrefix(vec![
@@ -3265,7 +3265,7 @@ http:
 
 #[tokio::test]
 async fn test_self_redirect_loop_returns_508_instead_of_panicking() {
-    // Regression test for Pass-3 Finding #1 (Critical): a redirect-only endpoint with
+    // Regression test: a redirect-only endpoint with
     // `scheme: https` (and empty backends) hit with effective scheme `https` (e.g. behind
     // a trusted proxy sending `X-Forwarded-Proto: https`) must return 508 Loop Detected
     // rather than falling through to `endpoint.backends[0]` and panicking.
@@ -3346,7 +3346,7 @@ async fn test_dmz_gaps_tls13_pq_mlkem_redirect_regex_and_https_h2_websocket_fall
     use axle::tls::{build_tls_acceptor_with_resolver_and_options, PemCertEntry, SniCertResolver};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    // 1. Pass-4 Low #1: ReplacePathRegex leading `%2F` normalization under allow_encoded_slash
+    // 1. ReplacePathRegex leading `%2F` normalization under allow_encoded_slash
     let pg_regex_ep = axle::config::compiled::CompiledPangolinEndpoint {
         path_ops: vec![axle::config::compiled::CompiledPathOp::ReplacePathRegex {
             regex: axle::pangolin::regex::SimpleRegex::new("^/api/v1").unwrap(),
@@ -3360,7 +3360,7 @@ async fn test_dmz_gaps_tls13_pq_mlkem_redirect_regex_and_https_h2_websocket_fall
         "ReplacePathRegex must normalize leading %2F to / just like StripPrefix"
     );
 
-    // 1b. Pass-5 Finding #3: redirectRegex rejects unsafe/protocol-relative targets and relative self-loops
+    // 1b. redirectRegex rejects unsafe/protocol-relative targets and relative self-loops
     let open_rr = axle::config::compiled::CompiledRedirectRegex {
         regex: axle::pangolin::regex::SimpleRegex::new("^https?://[^/]+/go/(.*)").unwrap(),
         replacement: "$1".into(),
@@ -3402,7 +3402,7 @@ async fn test_dmz_gaps_tls13_pq_mlkem_redirect_regex_and_https_h2_websocket_fall
         "origin-relative redirectRegex must suppress self-redirect loop"
     );
 
-    // 2. Pass-4 Low #2 + DMZ Gap (tls.options.default + redirectRegex) translation checks
+    // 2. tls.options.default + redirectRegex translation checks
     let file_yaml = r#"
 http:
   middlewares:
@@ -8724,9 +8724,7 @@ tcp:
     );
 }
 
-// ============================================================================
-// Phase 4: ACME v2 & TLS Advanced Parity Integration Tests
-// ============================================================================
+// ACME v2 & TLS Advanced Parity Integration Tests
 
 fn full_body(data: impl Into<Bytes>) -> Full<Bytes> {
     Full::new(data.into())
@@ -8737,84 +8735,14 @@ where
     F: Fn(Request<Incoming>) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = Response<Full<Bytes>>> + Send + 'static,
 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let handler = Arc::new(handler);
-    tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            let h = Arc::clone(&handler);
-            tokio::spawn(async move {
-                let io = TokioIo::new(stream);
-                let _ = http1::Builder::new()
-                    .serve_connection(
-                        io,
-                        service_fn(move |req| {
-                            let h = Arc::clone(&h);
-                            async move { Ok::<_, std::convert::Infallible>(h(req).await) }
-                        }),
-                    )
-                    .await;
-            });
-        }
-    });
-    addr
-}
-
-#[derive(Debug)]
-struct InsecureTestCertVerifier;
-
-impl rustls::client::danger::ServerCertVerifier for InsecureTestCertVerifier {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &rustls::pki_types::CertificateDer<'_>,
-        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::aws_lc_rs::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
+    crate::common::spawn_mock_server_addr(handler).await
 }
 
 fn make_tls_connector(
     versions: &[&'static rustls::SupportedProtocolVersion],
     alpn: Vec<Vec<u8>>,
 ) -> tokio_rustls::TlsConnector {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_protocol_versions(versions)
-    .unwrap()
-    .dangerous()
-    .with_custom_certificate_verifier(Arc::new(InsecureTestCertVerifier))
-    .with_no_client_auth();
-    cfg.alpn_protocols = alpn;
-    tokio_rustls::TlsConnector::from(Arc::new(cfg))
+    crate::common::build_insecure_tls_connector_with(versions, alpn)
 }
 
 #[tokio::test]
@@ -12930,4 +12858,248 @@ http:
     let _ = stop_tx.send(true);
     let _ = tokio::join!(web_task, admin_task);
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn pangolin_strip_prefix_swr_refresh_and_host_rate_limit_normalization() {
+    use axle::config::compiled::{CompiledPangolinEndpoint, CompiledPathOp};
+    use axle::config::GatewayConfig;
+    use axle::pangolin::rule::TraefikRule;
+    use axle::proxy::l7::GatewayState;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let swr_paths = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let agg_paths = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let swr_bg = Arc::clone(&swr_paths);
+    let agg_bg = Arc::clone(&agg_paths);
+    let hits_bg = Arc::clone(&hits);
+
+    let backend_addr = spawn_mock_http(move |req| {
+        let swr_paths = Arc::clone(&swr_bg);
+        let agg_paths = Arc::clone(&agg_bg);
+        let hits = Arc::clone(&hits_bg);
+        async move {
+            let p = req.uri().path().to_string();
+            let n = if p == "/users" {
+                agg_paths.lock().await.push(p);
+                0
+            } else {
+                let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                swr_paths.lock().await.push(p);
+                n
+            };
+            Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .header("cache-control", "public, max-age=1")
+                .body(full_body(format!(r#"{{"hit":{n}}}"#)))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+version: 1
+server:
+  listen: "127.0.0.1:0"
+endpoints:
+  - path: "/v1/{{*rest}}"
+    method: "GET"
+    cache_ttl: "100ms"
+    cache_stale_while_revalidate: "5s"
+    backends:
+      - hosts: ["http://{backend_addr}"]
+  - path: "/agg/{{*rest}}"
+    method: "GET"
+    output_encoding: json
+    backends:
+      - hosts: ["http://{backend_addr}"]
+        group: "data"
+  - path: "/rl"
+    method: "GET"
+    rate_limit:
+      per_second: 0.1
+      burst: 1
+      strategy: ip
+    backends:
+      - hosts: ["http://{backend_addr}"]
+"#
+    );
+    let cfg = GatewayConfig::from_yaml_str(&yaml).expect("valid yaml");
+    let extras = vec![
+        Some(CompiledPangolinEndpoint {
+            router_name: "swr-strip@http".into(),
+            service_name: "svc@http".into(),
+            path_ops: vec![CompiledPathOp::StripPrefix(vec!["/v1".into()])],
+            ..Default::default()
+        }),
+        Some(CompiledPangolinEndpoint {
+            router_name: "agg-strip@http".into(),
+            service_name: "svc@http".into(),
+            path_ops: vec![CompiledPathOp::StripPrefix(vec!["/agg".into()])],
+            ..Default::default()
+        }),
+        Some(CompiledPangolinEndpoint {
+            router_name: "host-rl@http".into(),
+            service_name: "svc@http".into(),
+            rate_limit_use_host: true,
+            ..Default::default()
+        }),
+    ];
+    let route_specs = vec![
+        (
+            "swr-strip@http".into(),
+            TraefikRule::parse("PathPrefix(`/v1`)").unwrap(),
+            10,
+            None,
+        ),
+        (
+            "agg-strip@http".into(),
+            TraefikRule::parse("PathPrefix(`/agg`)").unwrap(),
+            10,
+            None,
+        ),
+        (
+            "host-rl@http".into(),
+            TraefikRule::parse("Path(`/rl`)").unwrap(),
+            10,
+            None,
+        ),
+    ];
+
+    let state = GatewayState::from_pangolin(&cfg, extras, route_specs, None, None, None)
+        .expect("pangolin state");
+    let holder = Arc::new(ArcSwap::from_pointee(state));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axle::server::serve_with_listener(listener, holder, None, async {
+            let _ = shutdown_rx.await;
+        })
+        .await;
+    });
+    let base_url = format!("http://{gw_addr}");
+    let client = reqwest::Client::new();
+
+    // 1. SWR cache: r1 populates cache (hit 1), r2 serves stale (still hit 1) and triggers async
+    //    SWR refresh on stripped `/items`, and subsequent requests observe the refreshed entry (hit 2).
+    let r1 = client
+        .get(format!("{base_url}/v1/items"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+    assert_eq!(r1.text().await.unwrap(), r#"{"hit":1}"#);
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    let r2 = client
+        .get(format!("{base_url}/v1/items"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+    assert_eq!(
+        r2.text().await.unwrap(),
+        r#"{"hit":1}"#,
+        "r2 must serve the stale cached body while triggering background SWR refresh"
+    );
+    // Poll until the async SWR background fetch commits `{"hit":2}` into the cache.
+    let swr_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let r_check = client
+            .get(format!("{base_url}/v1/items"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_check.status(), 200);
+        let body = r_check.text().await.unwrap();
+        if body != r#"{"hit":1}"# {
+            assert!(
+                body.starts_with(r#"{"hit":"#),
+                "unexpected refreshed SWR body: {body}"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < swr_deadline,
+            "timed out waiting for background SWR refresh to populate cache"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    {
+        let paths = swr_paths.lock().await;
+        assert!(
+            paths.len() >= 2,
+            "expected initial fetch + SWR background refresh, got {:?}",
+            *paths
+        );
+        assert!(
+            paths.iter().all(|p| p == "/items"),
+            "both initial request and SWR background refresh must preserve stripped path '/items', got {:?}",
+            *paths
+        );
+    }
+
+    // 2. JSON aggregate mode must also forward stripped effective_path `/users`
+    let agg_resp = client
+        .get(format!("{base_url}/agg/users"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(agg_resp.status(), 200);
+    let agg_body = agg_resp.text().await.unwrap();
+    assert!(
+        agg_body.contains("\"data\""),
+        "expected grouped JSON aggregate body, got: {agg_body}"
+    );
+    {
+        let paths = agg_paths.lock().await;
+        assert_eq!(
+            paths.as_slice(),
+            &["/users"],
+            "JSON aggregate mode must forward stripped effective_path '/users'"
+        );
+    }
+
+    // 3. rate_limit_use_host normalizes case, strips :port, and RFC 5952-canonicalizes IPv6 hosts
+    let rl1 = client
+        .get(format!("{base_url}/rl"))
+        .header("host", "App.Example.COM:443")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rl1.status(), 200);
+    let rl2 = client
+        .get(format!("{base_url}/rl"))
+        .header("host", "app.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        rl2.status(),
+        429,
+        "Host 'App.Example.COM:443' and 'app.example.com' must share the same rate_limit_use_host bucket"
+    );
+    let rl_v6_1 = client
+        .get(format!("{base_url}/rl"))
+        .header("host", "[::1]:443")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rl_v6_1.status(), 200);
+    let rl_v6_2 = client
+        .get(format!("{base_url}/rl"))
+        .header("host", "[0:0:0:0:0:0:0:1]")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        rl_v6_2.status(),
+        429,
+        "IPv6 variants '[::1]:443' and '[0:0:0:0:0:0:0:1]' must canonicalize to the same rate_limit_use_host bucket"
+    );
+
+    let _ = shutdown_tx.send(());
 }

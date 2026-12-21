@@ -66,11 +66,7 @@ impl std::fmt::Debug for StoredCert {
 
 impl Drop for StoredCert {
     fn drop(&mut self) {
-        for b in self.key_pem.iter_mut() {
-            // SAFETY: `b` is a valid mutable reference to an initialized `u8`.
-            unsafe { std::ptr::write_volatile(b, 0) };
-        }
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        crate::util::zeroize_bytes(&mut self.key_pem);
     }
 }
 
@@ -241,7 +237,7 @@ impl AcmeStorage {
     pub fn save_account_meta(&self, meta: &StoredAccountMeta) -> std::io::Result<()> {
         let _lock = acquire_dir_lock(&self.dir);
         let path = self.dir.join("account.json");
-        let bytes = serde_json::to_vec_pretty(meta).unwrap_or_default();
+        let bytes = serde_json::to_vec_pretty(meta).map_err(std::io::Error::other)?;
         write_atomic(&path, &bytes, false)
     }
 
@@ -914,7 +910,6 @@ struct TraefikCertDomain {
 /// Parse certificate PEM + private key PEM, eagerly verifying both the keypair match
 /// (`CertifiedKey::keys_match`) and X.509 metadata (`notAfter`, SAN DNS names).
 pub fn parse_cert_metadata(cert_pem: &[u8], key_pem: &[u8]) -> Result<StoredCert, String> {
-    use std::fmt::Write as _;
     use x509_cert::der::Decode;
     use x509_cert::ext::pkix::name::GeneralName;
     use x509_cert::ext::pkix::SubjectAltName;
@@ -948,22 +943,23 @@ pub fn parse_cert_metadata(cert_pem: &[u8], key_pem: &[u8]) -> Result<StoredCert
         .as_secs();
 
     let mut sans = Vec::new();
-    if let Ok(Some((_, san_ext))) = cert.tbs_certificate().get_extension::<SubjectAltName>() {
-        for gn in &san_ext.0 {
-            if let GeneralName::DnsName(d) = gn {
-                let norm = d.as_str().trim().trim_end_matches('.').to_ascii_lowercase();
-                if !norm.is_empty() && !sans.contains(&norm) {
-                    sans.push(norm);
+    match cert.tbs_certificate().get_extension::<SubjectAltName>() {
+        Ok(Some((_, san_ext))) => {
+            for gn in &san_ext.0 {
+                if let GeneralName::DnsName(d) = gn {
+                    let norm = d.as_str().trim().trim_end_matches('.').to_ascii_lowercase();
+                    if !norm.is_empty() && !sans.contains(&norm) {
+                        sans.push(norm);
+                    }
                 }
             }
         }
+        Ok(None) => {}
+        Err(e) => return Err(format!("malformed SubjectAltName extension: {e}")),
     }
 
     let digest = Sha256::digest(leaf_der.as_ref());
-    let mut fingerprint = String::with_capacity(32);
-    for b in &digest[..16] {
-        let _ = write!(fingerprint, "{b:02x}");
-    }
+    let fingerprint = crate::util::hex_encode(&digest[..16]);
 
     let main_domain = sans
         .first()

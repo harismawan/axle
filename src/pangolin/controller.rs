@@ -901,15 +901,12 @@ fn build_file_provider_config(
             if content.trim().is_empty() {
                 continue;
             }
-            let mut opts = serde_saphyr::Options::default();
             // Never embed surrounding YAML lines in parse errors (may contain CrowdSec keys or headers).
-            opts.with_snippet = false;
-            opts.strict_booleans = true;
-            let file_cfg =
-                serde_saphyr::from_str_with_options::<TraefikDynamicConfig>(content, opts)
-                    .map_err(|e| {
-                        format!("invalid YAML in static dynamic config '{rel_path}': {e}")
-                    })?;
+            let file_cfg = serde_saphyr::from_str_with_options::<TraefikDynamicConfig>(
+                content,
+                crate::util::safe_yaml_options(),
+            )
+            .map_err(|e| format!("invalid YAML in static dynamic config '{rel_path}': {e}"))?;
             base.merge(file_cfg);
         }
     }
@@ -925,9 +922,7 @@ async fn fetch_pangolin_config(
     if let Ok(uri) = endpoint.parse::<http::Uri>() {
         if uri.scheme_str() == Some("http")
             && token.is_some_and(|t| !t.trim().is_empty())
-            && !uri
-                .host()
-                .is_some_and(crate::cluster::store::is_loopback_host)
+            && !uri.host().is_some_and(crate::util::is_loopback_host)
         {
             warn!(
                 endpoint = %crate::config::redact_url_userinfo(endpoint),

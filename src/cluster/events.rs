@@ -339,8 +339,7 @@ pub(crate) fn spawn_subscriber_task(
     instance_id: u64,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut last_decode_log: Option<Instant> = None;
-        let mut suppressed_decode_errors: u64 = 0;
+        let decode_log_throttle = crate::util::LogThrottle::new(DECODE_LOG_INTERVAL.as_secs());
 
         const SUBSCRIBER_MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
         const HEALTHY_STREAM_THRESHOLD: Duration = Duration::from_secs(5);
@@ -378,20 +377,12 @@ pub(crate) fn spawn_subscriber_task(
                                 DecodeOutcome::Event(ev) => bus.dispatch(ev),
                                 DecodeOutcome::OwnOrigin => {}
                                 DecodeOutcome::Malformed(err) => {
-                                    let now = Instant::now();
-                                    let should_log = last_decode_log
-                                        .is_none_or(|prev| now.duration_since(prev) >= DECODE_LOG_INTERVAL);
-                                    if should_log {
+                                    if let Some(suppressed) = decode_log_throttle.should_log() {
                                         debug!(
                                             error = %err,
-                                            suppressed = suppressed_decode_errors,
+                                            suppressed,
                                             "ignoring undecodable cluster event payload"
                                         );
-                                        last_decode_log = Some(now);
-                                        suppressed_decode_errors = 0;
-                                    } else {
-                                        suppressed_decode_errors =
-                                            suppressed_decode_errors.saturating_add(1);
                                     }
                                 }
                             }

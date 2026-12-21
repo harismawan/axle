@@ -1141,7 +1141,6 @@ pub fn translate_snapshot(snapshot: &KubeSnapshot, ctrl: &KubeControllerConfig) 
                         ctrl.allow_loopback_endpoints,
                     ) {
                         Ok(b) => (vec![b], None),
-                        Err(BackendResolveErr::NoReadyEndpoints) => (Vec::new(), Some(503)),
                         Err(_) => (Vec::new(), Some(503)),
                     };
 
@@ -2101,15 +2100,7 @@ fn extract_tls_secret(snapshot: &KubeSnapshot, ns: &str, name: &str) -> Option<(
     let key_b64 = secret.data.get("tls.key")?;
     let cert_pem = B64.decode(cert_b64.trim()).ok()?;
     let key_pem = B64.decode(key_b64.trim()).ok()?;
-    let test_entry = PemCertEntry {
-        hosts: Vec::new(),
-        cert_pem: cert_pem.clone(),
-        key_pem: key_pem.clone(),
-        default: true,
-    };
-    if crate::tls::SniCertResolver::from_pem_entries(&[test_entry]).is_err() {
-        return None;
-    }
+    crate::tls::parse_certified_key_from_pem(&cert_pem, &key_pem, "k8s TLS secret").ok()?;
     Some((cert_pem, key_pem))
 }
 
@@ -2515,42 +2506,74 @@ fn parse_path_modifier(
     }
 }
 
+struct CommonRouteFilter<'a> {
+    filter_type: &'a str,
+    req_hdr_mod: Option<&'a HttpHeaderFilter>,
+    resp_hdr_mod: Option<&'a HttpHeaderFilter>,
+    req_mirror: Option<&'a HttpRequestMirrorFilter>,
+}
+
+#[derive(Default)]
+struct CommonFilterState {
+    saw_req_hdr_mod: bool,
+    saw_resp_hdr_mod: bool,
+    saw_redirect: bool,
+}
+
+fn apply_common_route_filter(
+    filter: CommonRouteFilter<'_>,
+    state: &mut CommonFilterState,
+    out: &mut ParsedRouteFilters,
+) -> Result<bool, &'static str> {
+    match filter.filter_type {
+        "RequestHeaderModifier" => {
+            if state.saw_req_hdr_mod {
+                return Err("IncompatibleFilters");
+            }
+            state.saw_req_hdr_mod = true;
+            apply_header_modifier(
+                filter.req_hdr_mod,
+                &mut out.req_set_headers,
+                &mut out.req_add_headers,
+                &mut out.req_remove_headers,
+            )?;
+            Ok(true)
+        }
+        "ResponseHeaderModifier" => {
+            if state.saw_resp_hdr_mod {
+                return Err("IncompatibleFilters");
+            }
+            state.saw_resp_hdr_mod = true;
+            apply_header_modifier(
+                filter.resp_hdr_mod,
+                &mut out.resp_set_headers,
+                &mut out.resp_add_headers,
+                &mut out.resp_remove_headers,
+            )?;
+            Ok(true)
+        }
+        "RequestMirror" => {
+            parse_request_mirror_filter(&mut out.mirror, filter.req_mirror, state.saw_redirect)?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 fn parse_grpc_route_filters(
     filters: &[GrpcRouteFilter],
 ) -> Result<ParsedRouteFilters, &'static str> {
     let mut out = ParsedRouteFilters::default();
-    let mut saw_req_hdr_mod = false;
-    let mut saw_resp_hdr_mod = false;
+    let mut state = CommonFilterState::default();
     for f in filters {
-        match f.filter_type.as_str() {
-            "RequestHeaderModifier" => {
-                if saw_req_hdr_mod {
-                    return Err("IncompatibleFilters");
-                }
-                saw_req_hdr_mod = true;
-                apply_header_modifier(
-                    f.request_header_modifier.as_ref(),
-                    &mut out.req_set_headers,
-                    &mut out.req_add_headers,
-                    &mut out.req_remove_headers,
-                )?
-            }
-            "ResponseHeaderModifier" => {
-                if saw_resp_hdr_mod {
-                    return Err("IncompatibleFilters");
-                }
-                saw_resp_hdr_mod = true;
-                apply_header_modifier(
-                    f.response_header_modifier.as_ref(),
-                    &mut out.resp_set_headers,
-                    &mut out.resp_add_headers,
-                    &mut out.resp_remove_headers,
-                )?
-            }
-            "RequestMirror" => {
-                parse_request_mirror_filter(&mut out.mirror, f.request_mirror.as_ref(), false)?
-            }
-            _ => return Err("UnsupportedValue"),
+        let common = CommonRouteFilter {
+            filter_type: f.filter_type.as_str(),
+            req_hdr_mod: f.request_header_modifier.as_ref(),
+            resp_hdr_mod: f.response_header_modifier.as_ref(),
+            req_mirror: f.request_mirror.as_ref(),
+        };
+        if !apply_common_route_filter(common, &mut state, &mut out)? {
+            return Err("UnsupportedValue");
         }
     }
     Ok(out)
@@ -2560,42 +2583,25 @@ fn parse_http_route_filters(
     filters: &[HttpRouteFilter],
 ) -> Result<ParsedRouteFilters, &'static str> {
     let mut out = ParsedRouteFilters::default();
-    let mut saw_req_hdr_mod = false;
-    let mut saw_resp_hdr_mod = false;
-    let mut saw_redirect = false;
+    let mut state = CommonFilterState::default();
     let mut saw_rewrite = false;
 
     for f in filters {
+        let common = CommonRouteFilter {
+            filter_type: f.filter_type.as_str(),
+            req_hdr_mod: f.request_header_modifier.as_ref(),
+            resp_hdr_mod: f.response_header_modifier.as_ref(),
+            req_mirror: f.request_mirror.as_ref(),
+        };
+        if apply_common_route_filter(common, &mut state, &mut out)? {
+            continue;
+        }
         match f.filter_type.as_str() {
-            "RequestHeaderModifier" => {
-                if saw_req_hdr_mod {
-                    return Err("IncompatibleFilters");
-                }
-                saw_req_hdr_mod = true;
-                apply_header_modifier(
-                    f.request_header_modifier.as_ref(),
-                    &mut out.req_set_headers,
-                    &mut out.req_add_headers,
-                    &mut out.req_remove_headers,
-                )?
-            }
-            "ResponseHeaderModifier" => {
-                if saw_resp_hdr_mod {
-                    return Err("IncompatibleFilters");
-                }
-                saw_resp_hdr_mod = true;
-                apply_header_modifier(
-                    f.response_header_modifier.as_ref(),
-                    &mut out.resp_set_headers,
-                    &mut out.resp_add_headers,
-                    &mut out.resp_remove_headers,
-                )?
-            }
             "RequestRedirect" => {
-                if saw_redirect || saw_rewrite {
+                if state.saw_redirect || saw_rewrite {
                     return Err("IncompatibleFilters");
                 }
-                saw_redirect = true;
+                state.saw_redirect = true;
                 let Some(rr) = &f.request_redirect else {
                     return Err("UnsupportedValue");
                 };
@@ -2637,7 +2643,7 @@ fn parse_http_route_filters(
                 });
             }
             "URLRewrite" => {
-                if saw_redirect || saw_rewrite {
+                if state.saw_redirect || saw_rewrite {
                     return Err("IncompatibleFilters");
                 }
                 saw_rewrite = true;
@@ -2657,16 +2663,11 @@ fn parse_http_route_filters(
                     out.rewrite_replace_prefix = prefix;
                 }
             }
-            "RequestMirror" => parse_request_mirror_filter(
-                &mut out.mirror,
-                f.request_mirror.as_ref(),
-                saw_redirect,
-            )?,
             // Fail closed on unknown / unsupported filters (e.g. ExtensionRef auth/WAF)
             _ => return Err("UnsupportedValue"),
         }
     }
-    if saw_redirect && out.mirror.is_some() {
+    if state.saw_redirect && out.mirror.is_some() {
         return Err("IncompatibleFilters");
     }
     Ok(out)
@@ -2894,17 +2895,8 @@ fn resolve_route_backend(
     ))
 }
 
-fn gcd(mut a: u64, mut b: u64) -> u64 {
-    while b != 0 {
-        let t = b;
-        b = a % b;
-        a = t;
-    }
-    a.max(1)
-}
-
 fn lcm_capped(a: u64, b: u64, cap: u64) -> u64 {
-    let g = gcd(a, b);
+    let g = crate::util::gcd_u128(u128::from(a), u128::from(b)) as u64;
     (a / g).saturating_mul(b).clamp(1, cap)
 }
 

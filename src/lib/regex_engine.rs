@@ -217,7 +217,7 @@ impl Parser {
         }
         let prev_ci = self.ci;
         let index = if self.peek() == Some('?') {
-            self.next(); // consume '?'
+            self.next();
             match self.peek() {
                 Some(':') => {
                     self.next();
@@ -390,7 +390,7 @@ impl Parser {
                 if self.peek() == Some('-')
                     && self.chars.get(self.pos + 1).is_some_and(|&n| n != ']')
                 {
-                    self.next(); // consume '-'
+                    self.next();
                     let end_item = match self.next() {
                         Some('\\') => self.read_class_escape()?,
                         Some(ch) => ClassItem::Single(ch),

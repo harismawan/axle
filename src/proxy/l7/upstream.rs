@@ -101,7 +101,6 @@ pub(crate) fn populate_upstream_headers<
 
     if ctx.has_body && !ctx.backend.removes_request_header(&CONTENT_TYPE) {
         if let Some(ct) = ctx.req_headers.get(CONTENT_TYPE) {
-            out_hdrs.remove(CONTENT_TYPE);
             let _ = out_hdrs.try_insert(CONTENT_TYPE, ct.clone());
         }
     }
@@ -130,8 +129,8 @@ pub(crate) fn populate_upstream_headers<
     }
 
     // Gateway-controlled proxy forwarding headers (never client-supplied).
+    // `try_insert` atomically replaces any existing values for `name`.
     for (name, value) in ctx.forwarding_headers {
-        out_hdrs.remove(name);
         let _ = out_hdrs.try_insert(name.clone(), value.clone());
     }
 
@@ -141,13 +140,13 @@ pub(crate) fn populate_upstream_headers<
     // closed without leaving untrusted client copies intact AND multi-value propagated headers
     // (e.g. forwardAuth authResponseHeaders) are all preserved.
     for (name, _) in ctx.propagated_headers {
-        if is_hop_by_hop_header(name.as_str()) || name == http::header::CONTENT_LENGTH {
+        if is_hop_by_hop_header(name.as_str()) {
             continue;
         }
         out_hdrs.remove(name);
     }
     for (name, value) in ctx.propagated_headers {
-        if is_hop_by_hop_header(name.as_str()) || name == http::header::CONTENT_LENGTH {
+        if is_hop_by_hop_header(name.as_str()) {
             continue;
         }
         let _ = out_hdrs.try_append(name.clone(), value.clone());
@@ -155,15 +154,14 @@ pub(crate) fn populate_upstream_headers<
 
     // Gateway-controlled backend static extra headers override any client values.
     for (name, value) in &ctx.backend.extra_headers {
-        if is_hop_by_hop_header(name.as_str()) || name == http::header::CONTENT_LENGTH {
+        if is_hop_by_hop_header(name.as_str()) {
             continue;
         }
-        out_hdrs.remove(name);
         let _ = out_hdrs.try_insert(name.clone(), value.clone());
     }
     // Gateway API RequestHeaderModifier.add headers append to existing client values.
     for (name, value) in &ctx.backend.add_headers {
-        if is_hop_by_hop_header(name.as_str()) || name == http::header::CONTENT_LENGTH {
+        if is_hop_by_hop_header(name.as_str()) {
             continue;
         }
         let _ = out_hdrs.try_append(name.clone(), value.clone());
@@ -173,17 +171,19 @@ pub(crate) fn populate_upstream_headers<
     match &ctx.backend.host_override {
         HostOverride::Default => {}
         HostOverride::Fixed(hv) => {
-            out_hdrs.remove(HOST);
             let _ = out_hdrs.try_insert(HOST, hv.clone());
         }
         HostOverride::Preserve => {
-            out_hdrs.remove(HOST);
             if let Some(hv) = ctx.req_headers.get(HOST) {
                 let _ = out_hdrs.try_insert(HOST, hv.clone());
             } else if let Some(auth) = ctx.req_authority {
                 if let Ok(hv) = HeaderValue::from_str(auth.as_str()) {
                     let _ = out_hdrs.try_insert(HOST, hv);
+                } else {
+                    out_hdrs.remove(HOST);
                 }
+            } else {
+                out_hdrs.remove(HOST);
             }
         }
     }

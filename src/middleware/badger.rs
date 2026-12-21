@@ -248,21 +248,31 @@ fn parse_opt_header_name(raw: Option<&str>) -> Result<Option<HeaderName>, String
     }
 }
 
-/// Normalize IPv4-mapped IPv6 CIDRs (`::ffff:10.0.0.0/104`) into canonical IPv4 CIDRs so
-/// `.contains(&peer_ip.to_canonical())` matches consistently across IPv4 & dual-stack IPv6 sockets.
-pub(crate) fn canonicalize_ip_net(net: IpNet) -> IpNet {
-    crate::util::canonicalize_ip_net(net)
-}
+const MAX_BADGER_EXTRA_HEADERS: usize = 128;
 
 fn parse_ip_or_cidr(raw: &str) -> Result<IpNet, String> {
-    let trimmed = raw.trim();
-    if let Ok(net) = trimmed.parse::<IpNet>() {
-        return Ok(canonicalize_ip_net(net));
+    crate::util::parse_canonical_ip_net(raw)
+        .ok_or_else(|| format!("invalid trustip CIDR '{}'", raw.trim()))
+}
+
+fn collect_safe_badger_resp_headers(
+    extra: Option<HashMap<String, String>>,
+) -> Vec<(HeaderName, HeaderValue)> {
+    let Some(map) = extra else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(map.len().min(MAX_BADGER_EXTRA_HEADERS));
+    for (k, v) in map.into_iter().take(MAX_BADGER_EXTRA_HEADERS) {
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(&v),
+        ) {
+            if !is_unsafe_badger_resp_header(&hn) {
+                out.push((hn, hv));
+            }
+        }
     }
-    if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        return Ok(IpNet::from(ip.to_canonical()));
-    }
-    Err(format!("invalid trustip CIDR '{trimmed}'"))
+    out
 }
 
 impl CompiledBadger {
@@ -302,8 +312,8 @@ impl CompiledBadger {
         let mut cf_ips = Vec::new();
         if !cfg.disable_default_cf_ips {
             for cidr in DEFAULT_CF_IPS {
-                if let Ok(net) = cidr.parse::<IpNet>() {
-                    cf_ips.push(canonicalize_ip_net(net));
+                if let Some(net) = crate::util::parse_canonical_ip_net(cidr) {
+                    cf_ips.push(net);
                 }
             }
         }
@@ -376,27 +386,12 @@ impl CompiledBadger {
     /// (`X-Forwarded-For`) header by walking occurrences and comma-separated entries right-to-left,
     /// skipping trusted proxies and failing closed on malformed or non-UTF-8 entries.
     fn extract_real_ip_from_header(&self, headers: &HeaderMap, hdr: &HeaderName) -> Option<String> {
-        let mut last_valid: Option<IpAddr> = None;
-        for hv in headers.get_all(hdr).iter().rev() {
-            let Ok(raw) = hv.to_str() else {
-                return last_valid.map(|ip| ip.to_string());
-            };
-            for part in raw.rsplit(',') {
-                let trimmed = part.trim();
-                if trimmed.is_empty() {
-                    return last_valid.map(|ip| ip.to_string());
-                }
-                let Ok(ip) = trimmed.parse::<IpAddr>() else {
-                    return last_valid.map(|ip| ip.to_string());
-                };
-                let canon = ip.to_canonical();
-                if !self.is_trusted_ip(canon) {
-                    return Some(canon.to_string());
-                }
-                last_valid = Some(canon);
-            }
+        match crate::middleware::trusted_proxy::walk_ip_header_rtl(headers, hdr, |ip| {
+            self.is_trusted_ip(ip)
+        }) {
+            crate::middleware::trusted_proxy::HeaderIpWalk::Resolved(ip) => Some(ip.to_string()),
+            _ => None,
         }
-        last_valid.map(|ip| ip.to_string())
     }
 
     fn resolve_real_ip(&self, peer_ip: IpAddr, headers: &HeaderMap) -> (String, bool, bool, bool) {
@@ -655,18 +650,8 @@ impl CompiledBadger {
                             builder = builder.header(SET_COOKIE, hv);
                         }
                     }
-                    if let Some(extra) = parsed.data.response_headers {
-                        for (k, v) in extra.into_iter().take(MAX_BADGER_EXTRA_HEADERS) {
-                            if let (Ok(hn), Ok(hv)) = (
-                                HeaderName::from_bytes(k.as_bytes()),
-                                HeaderValue::from_str(&v),
-                            ) {
-                                if is_unsafe_badger_resp_header(&hn) {
-                                    continue;
-                                }
-                                builder = builder.header(hn, hv);
-                            }
-                        }
+                    for (hn, hv) in collect_safe_badger_resp_headers(parsed.data.response_headers) {
+                        builder = builder.header(hn, hv);
                     }
                     debug!("badger exchanged session token and issued redirect");
                     return BadgerOutcome::Respond(
@@ -819,39 +804,18 @@ impl CompiledBadger {
         };
 
         // Always strip client-supplied identity headers to prevent spoofing.
-        mutation
-            .remove_request_headers
-            .push(self.remote_user_header.clone());
-        mutation
-            .remove_request_headers
-            .push(self.remote_email_header.clone());
-        mutation
-            .remove_request_headers
-            .push(self.remote_name_header.clone());
-        mutation
-            .remove_request_headers
-            .push(self.remote_role_header.clone());
-        mutation
-            .remove_request_headers
-            .push(self.remote_user_id_header.clone());
-        mutation
-            .remove_request_headers
-            .push(self.remote_virtual_api_key_id_header.clone());
+        mutation.remove_request_headers.extend([
+            self.remote_user_header.clone(),
+            self.remote_email_header.clone(),
+            self.remote_name_header.clone(),
+            self.remote_role_header.clone(),
+            self.remote_user_id_header.clone(),
+            self.remote_virtual_api_key_id_header.clone(),
+        ]);
 
-        const MAX_BADGER_EXTRA_HEADERS: usize = 128;
-        if let Some(resp_hdrs) = parsed.data.response_headers {
-            for (k, v) in resp_hdrs.into_iter().take(MAX_BADGER_EXTRA_HEADERS) {
-                if let (Ok(hn), Ok(hv)) = (
-                    HeaderName::from_bytes(k.as_bytes()),
-                    HeaderValue::from_str(&v),
-                ) {
-                    if is_unsafe_badger_resp_header(&hn) {
-                        continue;
-                    }
-                    extra_resp_headers.push((hn, hv));
-                }
-            }
-        }
+        extra_resp_headers.extend(collect_safe_badger_resp_headers(
+            parsed.data.response_headers,
+        ));
 
         // Case 1: Header auth challenge (Basic Auth + optional HTML redirect fallback).
         if parsed.data.header_auth_challenged {
@@ -913,46 +877,19 @@ impl CompiledBadger {
                 }
             }
 
-            if let Some(v) = parsed.data.user_id.as_deref() {
-                if let Ok(hv) = HeaderValue::from_str(v) {
-                    mutation
-                        .set_request_headers
-                        .push((self.remote_user_id_header.clone(), hv));
-                }
-            }
-            if let Some(v) = parsed.data.username.as_deref() {
-                if let Ok(hv) = HeaderValue::from_str(v) {
-                    mutation
-                        .set_request_headers
-                        .push((self.remote_user_header.clone(), hv));
-                }
-            }
-            if let Some(v) = parsed.data.email.as_deref() {
-                if let Ok(hv) = HeaderValue::from_str(v) {
-                    mutation
-                        .set_request_headers
-                        .push((self.remote_email_header.clone(), hv));
-                }
-            }
-            if let Some(v) = parsed.data.name.as_deref() {
-                if let Ok(hv) = HeaderValue::from_str(v) {
-                    mutation
-                        .set_request_headers
-                        .push((self.remote_name_header.clone(), hv));
-                }
-            }
-            if let Some(v) = parsed.data.role.as_deref() {
-                if let Ok(hv) = HeaderValue::from_str(v) {
-                    mutation
-                        .set_request_headers
-                        .push((self.remote_role_header.clone(), hv));
-                }
-            }
-            if let Some(v) = parsed.data.virtual_api_key_id.as_deref() {
-                if let Ok(hv) = HeaderValue::from_str(v) {
-                    mutation
-                        .set_request_headers
-                        .push((self.remote_virtual_api_key_id_header.clone(), hv));
+            for (hdr, val) in [
+                (&self.remote_user_id_header, parsed.data.user_id.as_deref()),
+                (&self.remote_user_header, parsed.data.username.as_deref()),
+                (&self.remote_email_header, parsed.data.email.as_deref()),
+                (&self.remote_name_header, parsed.data.name.as_deref()),
+                (&self.remote_role_header, parsed.data.role.as_deref()),
+                (
+                    &self.remote_virtual_api_key_id_header,
+                    parsed.data.virtual_api_key_id.as_deref(),
+                ),
+            ] {
+                if let Some(hv) = val.and_then(|v| HeaderValue::from_str(v).ok()) {
+                    mutation.set_request_headers.push((hdr.clone(), hv));
                 }
             }
 
@@ -1026,10 +963,7 @@ struct SimpleHttpResp {
 
 #[inline]
 fn is_unsafe_badger_resp_header(hn: &HeaderName) -> bool {
-    let lower = hn.as_str();
-    crate::middleware::traefik_http::is_hop_by_hop_or_framing(lower)
-        || *hn == http::header::CONTENT_LENGTH
-        || *hn == http::header::CONNECTION
+    crate::util::is_hop_by_hop_or_framing(hn.as_str())
 }
 
 async fn post_json(
@@ -1153,10 +1087,6 @@ fn strip_raw_query_params(raw_query: Option<&str>, exclude: &[&str]) -> Option<S
 
 fn decode_form_component(s: &str) -> String {
     crate::util::form_urldecode(s.as_bytes())
-}
-
-pub(crate) fn percent_encode_component(input: &str) -> String {
-    crate::util::percent_encode_unreserved(input)
 }
 
 fn extract_session_cookies(headers: &HeaderMap, prefix: &str) -> HashMap<String, String> {

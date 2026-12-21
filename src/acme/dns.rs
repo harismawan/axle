@@ -4,9 +4,12 @@
 //!   and generic HTTP Webhook.
 //! - Timeout-bounded external hook executable (`--acme-dns-hook`).
 
-use crate::acme::crypto::unix_to_utc_ymdhms;
 use crate::proxy::l7::aggregate::read_limited_body;
 use crate::proxy::l7::client::{UpstreamBody, UpstreamClient};
+use crate::util::{
+    hex_encode, is_loopback_host, percent_encode_unreserved as percent_encode, sha256_hex,
+    unix_to_utc_ymdhms, zeroize_bytes,
+};
 use aws_lc_rs::hmac;
 use bytes::Bytes;
 use http::header::{HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE, HOST, USER_AGENT};
@@ -228,16 +231,15 @@ fn relative_record_name(fqdn: &str, zone: &str) -> String {
         .to_string()
 }
 
-fn percent_encode(input: &str) -> String {
-    crate::util::percent_encode_unreserved(input)
+fn resolve_api_base<'a>(api_base: Option<&'a str>, default_base: &'a str) -> &'a str {
+    api_base.unwrap_or(default_base).trim_end_matches('/')
 }
 
-fn sha256_hex(data: &[u8]) -> String {
-    crate::util::sha256_hex(data)
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    crate::cluster::ids::hex_encode(bytes)
+fn json_id_to_string(id: &serde_json::Value) -> Option<String> {
+    id.as_str()
+        .map(String::from)
+        .or_else(|| id.as_u64().map(|n| n.to_string()))
+        .or_else(|| id.as_i64().map(|n| n.to_string()))
 }
 
 fn xml_escape(input: &str) -> String {
@@ -274,6 +276,40 @@ async fn send_dns_request(
     .map_err(|_| format!("{label} body read timed out"))?
     .map_err(|e| format!("{label} body read error: {e:?}"))?;
     Ok((status, body))
+}
+
+async fn send_dns_cleanup(
+    client: &UpstreamClient,
+    req: Result<Request<UpstreamBody>, http::Error>,
+    provider: &str,
+    target: &str,
+) {
+    let req = match req {
+        Ok(r) => r,
+        Err(e) => {
+            warn!(provider, target, error = %e, "failed to build DNS-01 cleanup request");
+            return;
+        }
+    };
+    let label = format!("{provider} DNS delete");
+    match send_dns_request(client, req, &label).await {
+        Ok((status, _)) if status.is_success() => {
+            debug!(provider, target, "deleted DNS-01 TXT record");
+        }
+        Ok((status, body)) => {
+            let snippet = String::from_utf8_lossy(&body[..body.len().min(256)]);
+            warn!(
+                provider,
+                target,
+                status = status.as_u16(),
+                body = %snippet.trim(),
+                "DNS-01 TXT record cleanup returned non-success status"
+            );
+        }
+        Err(e) => {
+            warn!(provider, target, error = %e, "DNS-01 TXT record cleanup failed");
+        }
+    }
 }
 
 fn run_hook_with_timeout(
@@ -337,10 +373,7 @@ impl Dns01Provider {
                 api_token,
                 api_base,
             } => {
-                let base = api_base
-                    .as_deref()
-                    .unwrap_or(CF_API_BASE)
-                    .trim_end_matches('/');
+                let base = resolve_api_base(api_base.as_deref(), CF_API_BASE);
                 let zone_id = cf_find_zone_id(client, base, api_token, &clean_domain).await?;
                 let record_id =
                     cf_create_txt_record(client, base, api_token, &zone_id, &fqdn, txt_value)
@@ -354,10 +387,7 @@ impl Dns01Provider {
                 api_token,
                 api_base,
             } => {
-                let base = api_base
-                    .as_deref()
-                    .unwrap_or(DO_API_BASE)
-                    .trim_end_matches('/');
+                let base = resolve_api_base(api_base.as_deref(), DO_API_BASE);
                 let zone = do_find_zone(client, base, api_token, &clean_domain).await?;
                 let rel_name = relative_record_name(&fqdn, &zone);
                 let record_id =
@@ -373,10 +403,7 @@ impl Dns01Provider {
                 secret_api_key,
                 api_base,
             } => {
-                let base = api_base
-                    .as_deref()
-                    .unwrap_or(PORKBUN_API_BASE)
-                    .trim_end_matches('/');
+                let base = resolve_api_base(api_base.as_deref(), PORKBUN_API_BASE);
                 let zone =
                     porkbun_find_zone(client, base, api_key, secret_api_key, &clean_domain).await?;
                 let rel_name = relative_record_name(&fqdn, &zone);
@@ -396,10 +423,7 @@ impl Dns01Provider {
                 })
             }
             Self::Hetzner { api_key, api_base } => {
-                let base = api_base
-                    .as_deref()
-                    .unwrap_or(HETZNER_API_BASE)
-                    .trim_end_matches('/');
+                let base = resolve_api_base(api_base.as_deref(), HETZNER_API_BASE);
                 let (zone_id, zone_name) =
                     hetzner_find_zone(client, base, api_key, &clean_domain).await?;
                 let rel_name = relative_record_name(&fqdn, &zone_name);
@@ -413,10 +437,7 @@ impl Dns01Provider {
                 })
             }
             Self::DuckDns { token, api_base } => {
-                let base = api_base
-                    .as_deref()
-                    .unwrap_or(DUCKDNS_API_BASE)
-                    .trim_end_matches('/');
+                let base = resolve_api_base(api_base.as_deref(), DUCKDNS_API_BASE);
                 let subdomain = extract_duckdns_subdomain(&clean_domain)?;
                 duckdns_update(client, base, token, &subdomain, Some(txt_value)).await?;
                 info!(fqdn = %fqdn, subdomain = %subdomain, "updated DuckDNS DNS-01 TXT record");
@@ -425,10 +446,7 @@ impl Dns01Provider {
                 })
             }
             Self::DeSec { token, api_base } => {
-                let base = api_base
-                    .as_deref()
-                    .unwrap_or(DESEC_API_BASE)
-                    .trim_end_matches('/');
+                let base = resolve_api_base(api_base.as_deref(), DESEC_API_BASE);
                 let zone = desec_find_zone(client, base, token, &clean_domain).await?;
                 let subname = relative_record_name(&fqdn, &zone);
                 desec_create_txt_rrset(client, base, token, &zone, &subname, txt_value).await?;
@@ -443,10 +461,7 @@ impl Dns01Provider {
                 session_token,
                 api_base,
             } => {
-                let base = api_base
-                    .as_deref()
-                    .unwrap_or(ROUTE53_API_BASE)
-                    .trim_end_matches('/');
+                let base = resolve_api_base(api_base.as_deref(), ROUTE53_API_BASE);
                 let zone_id = route53_find_hosted_zone(
                     client,
                     base,
@@ -518,24 +533,18 @@ impl Dns01Provider {
                 },
                 ProviderHandle::Cloudflare { zone_id, record_id },
             ) => {
-                let base = api_base
-                    .as_deref()
-                    .unwrap_or(CF_API_BASE)
-                    .trim_end_matches('/');
+                let base = resolve_api_base(api_base.as_deref(), CF_API_BASE);
                 let url = format!(
                     "{base}/zones/{}/dns_records/{}",
                     percent_encode(&zone_id),
                     percent_encode(&record_id)
                 );
-                if let Ok(req) = Request::builder()
+                let req = Request::builder()
                     .method(Method::DELETE)
                     .uri(&url)
                     .header(AUTHORIZATION, format!("Bearer {api_token}"))
-                    .body(UpstreamBody::empty())
-                {
-                    let _ = send_dns_request(client, req, "Cloudflare DNS delete").await;
-                    debug!(record_id = %record_id, "deleted Cloudflare DNS-01 TXT record");
-                }
+                    .body(UpstreamBody::empty());
+                send_dns_cleanup(client, req, "Cloudflare", &record_id).await;
             }
             (
                 Self::DigitalOcean {
@@ -544,24 +553,18 @@ impl Dns01Provider {
                 },
                 ProviderHandle::DigitalOcean { zone, record_id },
             ) => {
-                let base = api_base
-                    .as_deref()
-                    .unwrap_or(DO_API_BASE)
-                    .trim_end_matches('/');
+                let base = resolve_api_base(api_base.as_deref(), DO_API_BASE);
                 let url = format!(
                     "{base}/domains/{}/records/{}",
                     percent_encode(&zone),
                     percent_encode(&record_id)
                 );
-                if let Ok(req) = Request::builder()
+                let req = Request::builder()
                     .method(Method::DELETE)
                     .uri(&url)
                     .header(AUTHORIZATION, format!("Bearer {api_token}"))
-                    .body(UpstreamBody::empty())
-                {
-                    let _ = send_dns_request(client, req, "DigitalOcean DNS delete").await;
-                    debug!(zone = %zone, record_id = %record_id, "deleted DigitalOcean DNS-01 TXT record");
-                }
+                    .body(UpstreamBody::empty());
+                send_dns_cleanup(client, req, "DigitalOcean", &format!("{zone}/{record_id}")).await;
             }
             (
                 Self::Porkbun {
@@ -571,10 +574,7 @@ impl Dns01Provider {
                 },
                 ProviderHandle::Porkbun { zone, record_id },
             ) => {
-                let base = api_base
-                    .as_deref()
-                    .unwrap_or(PORKBUN_API_BASE)
-                    .trim_end_matches('/');
+                let base = resolve_api_base(api_base.as_deref(), PORKBUN_API_BASE);
                 let url = format!(
                     "{base}/dns/delete/{}/{}",
                     percent_encode(&zone),
@@ -584,61 +584,53 @@ impl Dns01Provider {
                     "apikey": api_key,
                     "secretapikey": secret_api_key,
                 });
-                if let Ok(bytes) = serde_json::to_vec(&payload) {
-                    if let Ok(req) = Request::builder()
-                        .method(Method::POST)
-                        .uri(&url)
-                        .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
-                        .body(UpstreamBody::full(Bytes::from(bytes)))
-                    {
-                        let _ = send_dns_request(client, req, "Porkbun DNS delete").await;
-                        debug!(zone = %zone, record_id = %record_id, "deleted Porkbun DNS-01 TXT record");
+                match serde_json::to_vec(&payload) {
+                    Ok(bytes) => {
+                        let req = Request::builder()
+                            .method(Method::POST)
+                            .uri(&url)
+                            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+                            .body(UpstreamBody::full(Bytes::from(bytes)));
+                        send_dns_cleanup(client, req, "Porkbun", &format!("{zone}/{record_id}"))
+                            .await;
+                    }
+                    Err(e) => {
+                        warn!(zone = %zone, record_id = %record_id, error = %e, "failed to serialize Porkbun DNS-01 cleanup payload");
                     }
                 }
             }
             (Self::Hetzner { api_key, api_base }, ProviderHandle::Hetzner { record_id }) => {
-                let base = api_base
-                    .as_deref()
-                    .unwrap_or(HETZNER_API_BASE)
-                    .trim_end_matches('/');
+                let base = resolve_api_base(api_base.as_deref(), HETZNER_API_BASE);
                 let url = format!("{base}/records/{}", percent_encode(&record_id));
-                if let Ok(req) = Request::builder()
+                let req = Request::builder()
                     .method(Method::DELETE)
                     .uri(&url)
                     .header("Auth-API-Token", api_key.as_str())
-                    .body(UpstreamBody::empty())
-                {
-                    let _ = send_dns_request(client, req, "Hetzner DNS delete").await;
-                    debug!(record_id = %record_id, "deleted Hetzner DNS-01 TXT record");
-                }
+                    .body(UpstreamBody::empty());
+                send_dns_cleanup(client, req, "Hetzner", &record_id).await;
             }
             (Self::DuckDns { token, api_base }, ProviderHandle::DuckDns { subdomain }) => {
-                let base = api_base
-                    .as_deref()
-                    .unwrap_or(DUCKDNS_API_BASE)
-                    .trim_end_matches('/');
-                let _ = duckdns_update(client, base, token, &subdomain, None).await;
-                debug!(subdomain = %subdomain, "cleared DuckDNS DNS-01 TXT record");
+                let base = resolve_api_base(api_base.as_deref(), DUCKDNS_API_BASE);
+                match duckdns_update(client, base, token, &subdomain, None).await {
+                    Ok(()) => debug!(subdomain = %subdomain, "cleared DuckDNS DNS-01 TXT record"),
+                    Err(e) => {
+                        warn!(subdomain = %subdomain, error = %e, "DuckDNS DNS-01 TXT cleanup failed")
+                    }
+                }
             }
             (Self::DeSec { token, api_base }, ProviderHandle::DeSec { zone, subname }) => {
-                let base = api_base
-                    .as_deref()
-                    .unwrap_or(DESEC_API_BASE)
-                    .trim_end_matches('/');
+                let base = resolve_api_base(api_base.as_deref(), DESEC_API_BASE);
                 let url = format!(
                     "{base}/domains/{}/rrsets/{}/TXT/",
                     percent_encode(&zone),
                     percent_encode(&subname)
                 );
-                if let Ok(req) = Request::builder()
+                let req = Request::builder()
                     .method(Method::DELETE)
                     .uri(&url)
                     .header(AUTHORIZATION, format!("Token {token}"))
-                    .body(UpstreamBody::empty())
-                {
-                    let _ = send_dns_request(client, req, "deSEC DNS delete").await;
-                    debug!(zone = %zone, subname = %subname, "deleted deSEC DNS-01 TXT RRset");
-                }
+                    .body(UpstreamBody::empty());
+                send_dns_cleanup(client, req, "deSEC", &format!("{subname}.{zone}")).await;
             }
             (
                 Self::Route53 {
@@ -653,11 +645,8 @@ impl Dns01Provider {
                     txt_value,
                 },
             ) => {
-                let base = api_base
-                    .as_deref()
-                    .unwrap_or(ROUTE53_API_BASE)
-                    .trim_end_matches('/');
-                let _ = route53_change_txt_record(
+                let base = resolve_api_base(api_base.as_deref(), ROUTE53_API_BASE);
+                match route53_change_txt_record(
                     client,
                     base,
                     access_key_id,
@@ -668,28 +657,52 @@ impl Dns01Provider {
                     &fqdn,
                     &txt_value,
                 )
-                .await;
-                debug!(zone_id = %zone_id, fqdn = %fqdn, "deleted AWS Route53 DNS-01 TXT record");
+                .await
+                {
+                    Ok(()) => {
+                        debug!(zone_id = %zone_id, fqdn = %fqdn, "deleted AWS Route53 DNS-01 TXT record");
+                    }
+                    Err(e) => {
+                        warn!(zone_id = %zone_id, fqdn = %fqdn, error = %e, "AWS Route53 DNS-01 TXT cleanup failed");
+                    }
+                }
             }
             (Self::Webhook { url, token }, ProviderHandle::Webhook { fqdn, value }) => {
-                let _ = webhook_call(client, url, token.as_deref(), "cleanup", &fqdn, &value).await;
-                debug!(fqdn = %fqdn, "cleaned up DNS-01 TXT record via HTTP webhook");
+                match webhook_call(client, url, token.as_deref(), "cleanup", &fqdn, &value).await {
+                    Ok(()) => debug!(fqdn = %fqdn, "cleaned up DNS-01 TXT record via HTTP webhook"),
+                    Err(e) => {
+                        warn!(fqdn = %fqdn, error = %e, "DNS-01 HTTP webhook cleanup failed");
+                    }
+                }
             }
             (Self::Hook { command }, ProviderHandle::Hook { fqdn, value }) => {
                 let cmd = command.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = run_hook_with_timeout(cmd, "cleanup", fqdn, value);
+                let fqdn_log = fqdn.clone();
+                match tokio::task::spawn_blocking(move || {
+                    run_hook_with_timeout(cmd, "cleanup", fqdn, value)
                 })
-                .await;
+                .await
+                {
+                    Ok(Ok(status)) if status.success() => {
+                        debug!(fqdn = %fqdn_log, "cleaned up DNS-01 TXT record via hook");
+                    }
+                    Ok(Ok(status)) => {
+                        warn!(fqdn = %fqdn_log, status = %status, "DNS-01 hook cleanup exited with non-zero status");
+                    }
+                    Ok(Err(e)) => {
+                        warn!(fqdn = %fqdn_log, error = %e, "DNS-01 hook cleanup failed");
+                    }
+                    Err(e) => {
+                        warn!(fqdn = %fqdn_log, error = %e, "DNS-01 hook cleanup task failed");
+                    }
+                }
             }
             _ => {}
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// 1. Cloudflare
-// ---------------------------------------------------------------------------
+// Cloudflare
 
 #[derive(Deserialize)]
 struct CfZonesResponse {
@@ -788,12 +801,18 @@ async fn cf_create_txt_record(
         .body(UpstreamBody::full(Bytes::from(bytes)))
         .map_err(|e| format!("failed to build Cloudflare DNS record request: {e}"))?;
 
-    let (_, body) = send_dns_request(client, req, "Cloudflare DNS create API").await?;
+    let (status, body) = send_dns_request(client, req, "Cloudflare DNS create API").await?;
+    if !status.is_success() {
+        return Err(format!(
+            "Cloudflare rejected TXT record creation for {fqdn} ({status}): {}",
+            String::from_utf8_lossy(&body)
+        ));
+    }
     let parsed: CfCreateRecordResponse = serde_json::from_slice(&body)
         .map_err(|e| format!("failed to parse Cloudflare create record response: {e}"))?;
     if !parsed.success {
         return Err(format!(
-            "Cloudflare rejected TXT record creation for {fqdn}: {}",
+            "Cloudflare rejected TXT record creation for {fqdn} ({status}): {}",
             String::from_utf8_lossy(&body)
         ));
     }
@@ -803,9 +822,7 @@ async fn cf_create_txt_record(
         .ok_or_else(|| "Cloudflare create record response missing id".to_string())
 }
 
-// ---------------------------------------------------------------------------
-// 2. DigitalOcean
-// ---------------------------------------------------------------------------
+// DigitalOcean
 
 async fn do_find_zone(
     client: &UpstreamClient,
@@ -867,18 +884,11 @@ async fn do_create_txt_record(
         .map_err(|e| format!("failed to parse DigitalOcean create response: {e}"))?;
     val.get("domain_record")
         .and_then(|r| r.get("id"))
-        .and_then(|id| {
-            id.as_str()
-                .map(String::from)
-                .or_else(|| id.as_u64().map(|n| n.to_string()))
-                .or_else(|| id.as_i64().map(|n| n.to_string()))
-        })
+        .and_then(json_id_to_string)
         .ok_or_else(|| "DigitalOcean create record response missing domain_record.id".to_string())
 }
 
-// ---------------------------------------------------------------------------
-// 3. Porkbun
-// ---------------------------------------------------------------------------
+// Porkbun
 
 async fn porkbun_find_zone(
     client: &UpstreamClient,
@@ -951,18 +961,11 @@ async fn porkbun_create_txt_record(
         ));
     }
     val.get("id")
-        .and_then(|id| {
-            id.as_str()
-                .map(String::from)
-                .or_else(|| id.as_u64().map(|n| n.to_string()))
-                .or_else(|| id.as_i64().map(|n| n.to_string()))
-        })
+        .and_then(json_id_to_string)
         .ok_or_else(|| "Porkbun create record response missing id".to_string())
 }
 
-// ---------------------------------------------------------------------------
-// 4. Hetzner DNS
-// ---------------------------------------------------------------------------
+// Hetzner DNS
 
 #[derive(Deserialize)]
 struct HetznerZonesResponse {
@@ -1059,9 +1062,7 @@ async fn hetzner_create_txt_record(
         .ok_or_else(|| "Hetzner create record response missing record.id".to_string())
 }
 
-// ---------------------------------------------------------------------------
-// 5. DuckDNS
-// ---------------------------------------------------------------------------
+// DuckDNS
 
 fn extract_duckdns_subdomain(clean_domain: &str) -> Result<String, String> {
     let prefix = clean_domain.strip_suffix(".duckdns.org").ok_or_else(|| {
@@ -1112,9 +1113,7 @@ async fn duckdns_update(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// 6. deSEC
-// ---------------------------------------------------------------------------
+// deSEC
 
 async fn desec_find_zone(
     client: &UpstreamClient,
@@ -1207,9 +1206,7 @@ async fn desec_create_txt_rrset(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// 7. AWS Route53 (Pure-Rust AWS Signature Version 4 + XML)
-// ---------------------------------------------------------------------------
+// AWS Route53 (Pure-Rust AWS Signature Version 4 + XML)
 
 /// Compute AWS Signature Version 4 headers (`host`, `x-amz-date`, `x-amz-content-sha256`,
 /// optional `x-amz-security-token`, and `authorization`) for an HTTP request.
@@ -1289,12 +1286,17 @@ pub fn sign_aws_sigv4(
         sha256_hex(canonical_request.as_bytes())
     );
 
-    let k_secret = format!("AWS4{secret_access_key}");
-    let k_date = hmac_sha256(k_secret.as_bytes(), date_stamp.as_bytes());
-    let k_region = hmac_sha256(&k_date, region.as_bytes());
-    let k_service = hmac_sha256(&k_region, service.as_bytes());
-    let k_signing = hmac_sha256(&k_service, b"aws4_request");
-    let signature = hex_lower(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+    let mut k_secret = format!("AWS4{secret_access_key}").into_bytes();
+    let mut k_date = hmac_sha256(&k_secret, date_stamp.as_bytes());
+    zeroize_bytes(&mut k_secret);
+    let mut k_region = hmac_sha256(&k_date, region.as_bytes());
+    zeroize_bytes(&mut k_date);
+    let mut k_service = hmac_sha256(&k_region, service.as_bytes());
+    zeroize_bytes(&mut k_region);
+    let mut k_signing = hmac_sha256(&k_service, b"aws4_request");
+    zeroize_bytes(&mut k_service);
+    let signature = hex_encode(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+    zeroize_bytes(&mut k_signing);
 
     let authorization = format!(
         "AWS4-HMAC-SHA256 Credential={access_key_id}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}"
@@ -1379,6 +1381,55 @@ pub fn parse_route53_hosted_zone_id(xml: &str, candidate_zone: &str) -> Option<S
     None
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn send_route53_signed(
+    client: &UpstreamClient,
+    method: Method,
+    url: &str,
+    body_bytes: Vec<u8>,
+    content_type: Option<&'static str>,
+    access_key_id: &str,
+    secret_access_key: &str,
+    session_token: Option<&str>,
+    label: &str,
+) -> Result<(StatusCode, Bytes), String> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let signed = sign_aws_sigv4(
+        method.as_str(),
+        url,
+        &body_bytes,
+        access_key_id,
+        secret_access_key,
+        session_token,
+        "us-east-1",
+        "route53",
+        now,
+    )?;
+    let mut builder = Request::builder().method(method).uri(url);
+    if let Some(ct) = content_type {
+        builder = builder.header(CONTENT_TYPE, HeaderValue::from_static(ct));
+    }
+    for (k, v) in signed {
+        if k == "host" {
+            builder = builder.header(HOST, v);
+        } else if let Ok(hn) = HeaderName::from_bytes(k.as_bytes()) {
+            builder = builder.header(hn, v);
+        }
+    }
+    let body = if body_bytes.is_empty() {
+        UpstreamBody::empty()
+    } else {
+        UpstreamBody::full(Bytes::from(body_bytes))
+    };
+    let req = builder
+        .body(body)
+        .map_err(|e| format!("failed to build {label} request: {e}"))?;
+    send_dns_request(client, req, label).await
+}
+
 async fn route53_find_hosted_zone(
     client: &UpstreamClient,
     base: &str,
@@ -1389,33 +1440,18 @@ async fn route53_find_hosted_zone(
 ) -> Result<String, String> {
     for candidate in candidate_zones(domain) {
         let url = format!("{base}/2013-04-01/hostedzonesbyname?dnsname={candidate}&maxitems=100");
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let signed = sign_aws_sigv4(
-            "GET",
+        let (status, body) = send_route53_signed(
+            client,
+            Method::GET,
             &url,
-            b"",
+            Vec::new(),
+            None,
             access_key_id,
             secret_access_key,
             session_token,
-            "us-east-1",
-            "route53",
-            now,
-        )?;
-        let mut builder = Request::builder().method(Method::GET).uri(&url);
-        for (k, v) in signed {
-            if k == "host" {
-                builder = builder.header(HOST, v);
-            } else if let Ok(hn) = HeaderName::from_bytes(k.as_bytes()) {
-                builder = builder.header(hn, v);
-            }
-        }
-        let req = builder
-            .body(UpstreamBody::empty())
-            .map_err(|e| format!("failed to build Route53 ListHostedZonesByName request: {e}"))?;
-        let (status, body) = send_dns_request(client, req, "Route53 ListHostedZonesByName").await?;
+            "Route53 ListHostedZonesByName",
+        )
+        .await?;
         if let Some(err) = dns_zone_lookup_hard_error("AWS Route53", status, &body) {
             return Err(err);
         }
@@ -1448,36 +1484,18 @@ async fn route53_change_txt_record(
         percent_encode(zone_id)
     );
     let xml_body = build_route53_change_xml(action, fqdn, txt_value);
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let signed = sign_aws_sigv4(
-        "POST",
+    let (status, body) = send_route53_signed(
+        client,
+        Method::POST,
         &url,
-        xml_body.as_bytes(),
+        xml_body.into_bytes(),
+        Some("application/xml"),
         access_key_id,
         secret_access_key,
         session_token,
-        "us-east-1",
-        "route53",
-        now,
-    )?;
-    let mut builder = Request::builder()
-        .method(Method::POST)
-        .uri(&url)
-        .header(CONTENT_TYPE, HeaderValue::from_static("application/xml"));
-    for (k, v) in signed {
-        if k == "host" {
-            builder = builder.header(HOST, v);
-        } else if let Ok(hn) = HeaderName::from_bytes(k.as_bytes()) {
-            builder = builder.header(hn, v);
-        }
-    }
-    let req = builder
-        .body(UpstreamBody::full(Bytes::from(xml_body.into_bytes())))
-        .map_err(|e| format!("failed to build Route53 ChangeResourceRecordSets request: {e}"))?;
-    let (status, body) = send_dns_request(client, req, "Route53 ChangeResourceRecordSets").await?;
+        "Route53 ChangeResourceRecordSets",
+    )
+    .await?;
     if !status.is_success() {
         return Err(format!(
             "Route53 {action} TXT record failed ({status}): {}",
@@ -1487,9 +1505,7 @@ async fn route53_change_txt_record(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// 8. Generic HTTP Webhook (distroless-friendly)
-// ---------------------------------------------------------------------------
+// Generic HTTP Webhook (distroless-friendly)
 
 async fn webhook_call(
     client: &UpstreamClient,
@@ -1502,9 +1518,7 @@ async fn webhook_call(
     if let Ok(uri) = url.parse::<http::Uri>() {
         if uri.scheme_str() == Some("http")
             && token.is_some_and(|t| !t.trim().is_empty())
-            && !uri
-                .host()
-                .is_some_and(crate::cluster::store::is_loopback_host)
+            && !uri.host().is_some_and(is_loopback_host)
         {
             warn!(
                 url = %crate::config::redact_url_userinfo(url),

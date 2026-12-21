@@ -1449,7 +1449,7 @@ endpoints:
     let _ = shutdown.send(());
 }
 
-/// Regression test for Issue 1: client-sent claim target headers and backend extra_headers
+/// Regression test: client-sent claim target headers and backend extra_headers
 /// must never spoof or precede gateway-injected values (even when input_headers is "*").
 #[tokio::test]
 async fn test_regression_claim_and_extra_header_spoofing() {
@@ -1563,7 +1563,7 @@ endpoints:
     let _ = shutdown.send(());
 }
 
-/// Regression test for Issue 2: cache must bypass authenticated endpoints, never store
+/// Regression test: cache must bypass authenticated endpoints, never store
 /// responses with Set-Cookie or Cache-Control: no-store/private, and vary by forwarded headers.
 #[tokio::test]
 async fn test_regression_cache_isolation_and_response_rules() {
@@ -1798,7 +1798,7 @@ async fn raw_http_get_status(gw_addr: &str, raw_target: &str) -> u16 {
         .unwrap_or(0)
 }
 
-/// Regression test for Issue 3: dot-segments (raw and percent-encoded) and encoded
+/// Regression test: dot-segments (raw and percent-encoded) and encoded
 /// slashes/backslashes in route parameters must be rejected with 400 before hitting upstream.
 #[tokio::test]
 async fn test_regression_path_traversal_rejected() {
@@ -1882,7 +1882,7 @@ endpoints:
     let _ = shutdown.send(());
 }
 
-/// Regression test for Issue 4: params rendered into query templates must be percent-encoded
+/// Regression test: params rendered into query templates must be percent-encoded
 /// so injected `&`, `=`, `+`, `#`, `?`, and spaces cannot add extra query parameters.
 #[tokio::test]
 async fn test_regression_query_injection_encoded() {
@@ -1949,7 +1949,7 @@ endpoints:
     let _ = shutdown.send(());
 }
 
-/// Regression test for Issue 5: client-supplied X-Forwarded-*, X-Real-IP, and Forwarded
+/// Regression test: client-supplied X-Forwarded-*, X-Real-IP, and Forwarded
 /// headers must never pass through verbatim; gateway sets canonical values based on
 /// trusted_proxies and TLS state.
 #[tokio::test]
@@ -2093,7 +2093,7 @@ endpoints:
     let _ = std::fs::remove_file(key_path);
 }
 
-/// Regression test for Issue 6: hanging backend where backend.timeout == endpoint.timeout
+/// Regression test: hanging backend where backend.timeout == endpoint.timeout
 /// must still trip the circuit breaker, and a dropped/cancelled HALF_OPEN probe must never
 /// leave the circuit stuck in HALF_OPEN.
 #[tokio::test]
@@ -2246,7 +2246,7 @@ endpoints:
     let _ = shutdown.send(());
 }
 
-/// Regression test for Issue 7: Slowloris header timeout, TLS handshake timeout,
+/// Regression test: Slowloris header timeout, TLS handshake timeout,
 /// request body timeout, max_connections semaphore limit, and config validation.
 #[tokio::test]
 async fn test_regression_slowloris_timeouts_and_max_connections() {
@@ -2417,7 +2417,7 @@ endpoints:
     let _ = std::fs::remove_file(key_path);
 }
 
-/// Regression test for Review Fix 1: client disconnects while upstream is still processing
+/// Regression test: client disconnects while upstream is still processing
 /// must never increment circuit breaker failures or trip the breaker OPEN.
 #[tokio::test]
 async fn test_regression_client_disconnect_does_not_trip_breaker() {
@@ -2492,7 +2492,7 @@ endpoints:
     let _ = shutdown.send(());
 }
 
-/// Regression test for Review Fix 2: idle TCP sockets that never send a byte and idle HTTP/2
+/// Regression test: idle TCP sockets that never send a byte and idle HTTP/2
 /// connections with no active streams must be closed within timeout so they cannot exhaust max_connections.
 #[tokio::test]
 async fn test_regression_idle_sockets_and_h2_do_not_exhaust_max_connections() {
@@ -2634,7 +2634,7 @@ endpoints:
     let _ = shutdown_b.send(());
 }
 
-/// Regression test for Review Fix 3: matrix-parameter dot-segments (`..;`, `.;`, `..;x`,
+/// Regression test: matrix-parameter dot-segments (`..;`, `.;`, `..;x`,
 /// `%2e%2e;`, `..%3b`) must be rejected with 400 and never reach upstream.
 #[tokio::test]
 async fn test_regression_semicolon_matrix_traversal_rejected() {
@@ -2706,7 +2706,7 @@ endpoints:
     let _ = shutdown.send(());
 }
 
-/// Regression test for Review Fix 4: cache key must exclude request_id_header so endpoints
+/// Regression test: cache key must exclude request_id_header so endpoints
 /// forwarding X-Request-Id still get cache HITs, and input_headers "*" must bypass caching.
 #[tokio::test]
 async fn test_regression_cache_excludes_request_id_and_bypasses_wildcard_headers() {
@@ -2809,7 +2809,7 @@ endpoints:
     let _ = shutdown.send(());
 }
 
-/// Regression test for Review Fix 5: behind a trusted TLS-terminating LB, valid
+/// Regression test: behind a trusted TLS-terminating LB, valid
 /// X-Forwarded-Proto (http/https) and X-Forwarded-Host must be preserved; invalid proto falls back.
 #[tokio::test]
 async fn test_regression_trusted_proxy_preserves_xf_proto_and_host() {
@@ -2886,7 +2886,7 @@ endpoints:
     let _ = shutdown.send(());
 }
 
-/// Regression test for Review Fix 6: oversized upstream responses exceeding max_body_bytes
+/// Regression test: oversized upstream responses exceeding max_body_bytes
 /// must fail immediately without retrying and without tripping the circuit breaker.
 #[tokio::test]
 async fn test_regression_oversized_upstream_body_not_retried_or_tripping_breaker() {
@@ -2978,7 +2978,7 @@ endpoints:
     let _ = shutdown.send(());
 }
 
-/// Regression test for Blocker 1: long-lived streaming responses (SSE / large download / gRPC)
+/// Regression test: long-lived streaming responses (SSE / large download / gRPC)
 /// lasting longer than `server.idle_timeout + IDLE_GRACEFUL_DRAIN_CAP` must NOT be cut off.
 #[tokio::test]
 async fn test_regression_sse_stream_exceeding_idle_timeout() {
@@ -3084,7 +3084,7 @@ async fn raw_slow_post_status(
         .unwrap_or(0)
 }
 
-/// Regression test for Issue 2: slow POST body upload (~250ms delay) followed by a hanging
+/// Regression test: slow POST body upload (~250ms delay) followed by a hanging
 /// backend must still deterministically trip the circuit breaker (no outer-vs-inner timer race)
 /// for both no-op passthrough and multi-backend JSON fan-out.
 #[tokio::test]
@@ -11939,7 +11939,7 @@ async fn test_http2_extended_connect_websocket_rfc8441_h1_and_h2_upstreams() {
                         .get::<hyper::ext::Protocol>()
                         .map(|p| p.as_str().to_string());
                     assert_eq!(proto.as_deref(), Some("websocket"));
-                    // Verify Pass-5 Finding #1: Sec-WebSocket-Version & Sec-WebSocket-Protocol
+                    // Verify Sec-WebSocket-Version & Sec-WebSocket-Protocol
                     // are forwarded on H2->H2 even with default input_headers, while Sec-WebSocket-Key
                     // and HTTP/1.1 Connection/Upgrade are omitted.
                     assert_eq!(
@@ -12109,7 +12109,7 @@ endpoints:
     drop(io2);
 
     // Case 2: RFC 8441 H2 WebSocket -> `http2_only: true` RFC 8441 H2 upstream!
-    // Also tests Pass-5 Finding #1 (forwarding Sec-WebSocket-Version/Protocol, stripping Key)
+    // Also tests forwarding Sec-WebSocket-Version/Protocol and stripping Sec-WebSocket-Key
     // and Finding #4 (holding WS open > idle_timeout=350ms refreshes H2 connection idle timer).
     let mut req_h2 = Request::builder()
         .method(http::Method::CONNECT)
@@ -12180,7 +12180,7 @@ endpoints:
     let resp_bad = sender.send_request(req_bad).await.unwrap();
     assert_eq!(resp_bad.status(), StatusCode::BAD_GATEWAY);
 
-    // Case 5 (Pass-5 Finding #2): H2 Extended CONNECT to a non-WS 200 OK HTTP/1.1 endpoint -> 502,
+    // Case 5: H2 Extended CONNECT to a non-WS 200 OK HTTP/1.1 endpoint -> 502,
     // and to an `output_encoding: json` endpoint -> 405 (never falsely 200 or RST_STREAM).
     let mut req_plain = Request::builder()
         .method(http::Method::CONNECT)

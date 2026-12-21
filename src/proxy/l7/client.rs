@@ -10,9 +10,10 @@ use hyper_util::rt::{TokioExecutor, TokioTimer};
 use rustls::pki_types::pem::{self, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use smallvec::SmallVec;
+use std::cell::Cell;
 use std::fmt;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use tracing::warn;
@@ -40,14 +41,52 @@ impl fmt::Display for UpstreamBodyError {
 
 impl std::error::Error for UpstreamBodyError {}
 
+struct LimitedFrameBudget {
+    prefix: Option<Bytes>,
+    remaining: usize,
+    error_kind: Arc<AtomicU8>,
+}
+
+impl LimitedFrameBudget {
+    #[inline]
+    fn take_prefix(&mut self) -> Option<Result<Frame<Bytes>, UpstreamBodyError>> {
+        let prefix = self.prefix.take()?;
+        if prefix.is_empty() {
+            return None;
+        }
+        if prefix.len() > self.remaining {
+            self.error_kind.store(BODY_ERR_TOO_LARGE, Ordering::Release);
+            return Some(Err(UpstreamBodyError::PayloadTooLarge));
+        }
+        self.remaining -= prefix.len();
+        Some(Ok(Frame::data(prefix)))
+    }
+
+    #[inline]
+    fn charge_frame(&mut self, frame: Frame<Bytes>) -> Result<Frame<Bytes>, UpstreamBodyError> {
+        if let Some(data) = frame.data_ref() {
+            if data.len() > self.remaining {
+                self.error_kind.store(BODY_ERR_TOO_LARGE, Ordering::Release);
+                return Err(UpstreamBodyError::PayloadTooLarge);
+            }
+            self.remaining -= data.len();
+        }
+        Ok(frame)
+    }
+
+    #[inline]
+    fn record_client_abort(&self) {
+        self.error_kind
+            .store(BODY_ERR_CLIENT_ABORT, Ordering::Release);
+    }
+}
+
 /// Zero-Box wrapper around `hyper::body::Incoming` that enforces `max_body_bytes`
 /// while streaming DATA frames (and passing TRAILERS straight through), recording
 /// client-side limit/abort errors via `error_kind` so they never blame upstream backends.
 pub struct LimitedStreamBody {
-    prefix: Option<Bytes>,
+    budget: LimitedFrameBudget,
     inner: Incoming,
-    remaining: usize,
-    error_kind: Arc<AtomicU8>,
 }
 
 impl Body for LimitedStreamBody {
@@ -60,30 +99,13 @@ impl Body for LimitedStreamBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
-        if let Some(prefix) = this.prefix.take() {
-            if !prefix.is_empty() {
-                if prefix.len() > this.remaining {
-                    this.error_kind.store(BODY_ERR_TOO_LARGE, Ordering::Release);
-                    return Poll::Ready(Some(Err(UpstreamBodyError::PayloadTooLarge)));
-                }
-                this.remaining -= prefix.len();
-                return Poll::Ready(Some(Ok(Frame::data(prefix))));
-            }
+        if let Some(res) = this.budget.take_prefix() {
+            return Poll::Ready(Some(res));
         }
         match Pin::new(&mut this.inner).poll_frame(cx) {
-            Poll::Ready(Some(Ok(frame))) => {
-                if let Some(data) = frame.data_ref() {
-                    if data.len() > this.remaining {
-                        this.error_kind.store(BODY_ERR_TOO_LARGE, Ordering::Release);
-                        return Poll::Ready(Some(Err(UpstreamBodyError::PayloadTooLarge)));
-                    }
-                    this.remaining -= data.len();
-                }
-                Poll::Ready(Some(Ok(frame)))
-            }
+            Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(this.budget.charge_frame(frame))),
             Poll::Ready(Some(Err(e))) => {
-                this.error_kind
-                    .store(BODY_ERR_CLIENT_ABORT, Ordering::Release);
+                this.budget.record_client_abort();
                 Poll::Ready(Some(Err(UpstreamBodyError::Hyper(e))))
             }
             Poll::Ready(None) => Poll::Ready(None),
@@ -93,14 +115,14 @@ impl Body for LimitedStreamBody {
 
     #[inline]
     fn is_end_stream(&self) -> bool {
-        self.prefix.as_ref().is_none_or(|b| b.is_empty()) && self.inner.is_end_stream()
+        self.budget.prefix.as_ref().is_none_or(|b| b.is_empty()) && self.inner.is_end_stream()
     }
 
     #[inline]
     fn size_hint(&self) -> SizeHint {
         let hint = self.inner.size_hint();
-        let prefix_len = self.prefix.as_ref().map_or(0u64, |b| b.len() as u64);
-        let rem = self.remaining as u64;
+        let prefix_len = self.budget.prefix.as_ref().map_or(0u64, |b| b.len() as u64);
+        let rem = self.budget.remaining as u64;
         let new_lower = hint.lower().saturating_add(prefix_len).min(rem);
         // Build a fresh SizeHint so `set_lower` never asserts against a smaller stale `upper`.
         let mut out = SizeHint::new();
@@ -115,10 +137,8 @@ impl Body for LimitedStreamBody {
 /// Channel-backed bounded streaming request body (used by HTTP/3 QUIC streams so large
 /// uploads and streaming RPCs flow straight to upstreams without buffering into RAM).
 pub struct LimitedChannelBody {
-    prefix: Option<Bytes>,
+    budget: LimitedFrameBudget,
     rx: tokio::sync::mpsc::Receiver<Result<Frame<Bytes>, String>>,
-    remaining: usize,
-    error_kind: Arc<AtomicU8>,
 }
 
 impl Body for LimitedChannelBody {
@@ -130,30 +150,13 @@ impl Body for LimitedChannelBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
-        if let Some(prefix) = this.prefix.take() {
-            if !prefix.is_empty() {
-                if prefix.len() > this.remaining {
-                    this.error_kind.store(BODY_ERR_TOO_LARGE, Ordering::Release);
-                    return Poll::Ready(Some(Err(UpstreamBodyError::PayloadTooLarge)));
-                }
-                this.remaining -= prefix.len();
-                return Poll::Ready(Some(Ok(Frame::data(prefix))));
-            }
+        if let Some(res) = this.budget.take_prefix() {
+            return Poll::Ready(Some(res));
         }
         match this.rx.poll_recv(cx) {
-            Poll::Ready(Some(Ok(frame))) => {
-                if let Some(data) = frame.data_ref() {
-                    if data.len() > this.remaining {
-                        this.error_kind.store(BODY_ERR_TOO_LARGE, Ordering::Release);
-                        return Poll::Ready(Some(Err(UpstreamBodyError::PayloadTooLarge)));
-                    }
-                    this.remaining -= data.len();
-                }
-                Poll::Ready(Some(Ok(frame)))
-            }
+            Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(this.budget.charge_frame(frame))),
             Poll::Ready(Some(Err(e))) => {
-                this.error_kind
-                    .store(BODY_ERR_CLIENT_ABORT, Ordering::Release);
+                this.budget.record_client_abort();
                 Poll::Ready(Some(Err(UpstreamBodyError::Stream(e))))
             }
             Poll::Ready(None) => Poll::Ready(None),
@@ -194,10 +197,12 @@ impl UpstreamBody {
         error_kind: Arc<AtomicU8>,
     ) -> Self {
         Self::Stream(LimitedStreamBody {
-            prefix,
+            budget: LimitedFrameBudget {
+                prefix,
+                remaining: max_bytes,
+                error_kind,
+            },
             inner,
-            remaining: max_bytes,
-            error_kind,
         })
     }
 
@@ -216,10 +221,12 @@ impl UpstreamBody {
         error_kind: Arc<AtomicU8>,
     ) -> Self {
         Self::Channel(Box::new(LimitedChannelBody {
-            prefix,
+            budget: LimitedFrameBudget {
+                prefix,
+                remaining: max_bytes,
+                error_kind,
+            },
             rx,
-            remaining: max_bytes,
-            error_kind,
         }))
     }
 }
@@ -304,10 +311,130 @@ pub fn build_upstream_client_http1_only(cfg: &ServerConfig) -> UpstreamClient {
     build_upstream_client_inner(cfg, UpstreamProtocolMode::Http1Only)
 }
 
+thread_local! {
+    static WORKER_SHARD_IDX: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+static NEXT_FALLBACK_SHARD_IDX: AtomicUsize = AtomicUsize::new(0);
+
+/// Pin the current thread-per-core worker to a deterministic upstream HTTP/2 shard index.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn set_worker_shard_idx(idx: usize) {
+    WORKER_SHARD_IDX.with(|c| c.set(Some(idx)));
+}
+
+#[inline]
+fn current_worker_shard_idx() -> usize {
+    WORKER_SHARD_IDX.with(|c| {
+        if let Some(idx) = c.get() {
+            idx
+        } else {
+            let assigned = NEXT_FALLBACK_SHARD_IDX.fetch_add(1, Ordering::Relaxed);
+            c.set(Some(assigned));
+            assigned
+        }
+    })
+}
+
+/// Resolve the default upstream HTTP/2 client shard count (matching the server worker count,
+/// clamped to `1..=64`).
+pub(crate) fn default_h2_shard_count() -> usize {
+    let available = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let env_workers = std::env::var("TOKIO_WORKER_THREADS").ok();
+    crate::server::resolve_worker_count(env_workers.as_deref(), available).clamp(1, 64)
+}
+
+/// Sharded `UpstreamClient` pool for HTTP/2 (`http2_only`) upstreams.
+///
+/// `hyper_util`'s HTTP/2 client pools a single multiplexed TCP connection per upstream authority.
+/// Sharing one `UpstreamClient` across all thread-per-core workers pins the sole upstream `h2`
+/// driver task onto whichever worker dialed first, forcing every other core to hop threads and
+/// serialize through one TCP socket. Sharding one `UpstreamClient` per worker gives each worker
+/// its own local upstream HTTP/2 connection(s) driven on its own `current_thread` runtime with
+/// zero cross-thread contention and clean `SIGHUP` carryover/teardown.
+#[derive(Clone)]
+pub struct ShardedUpstreamClient {
+    shards: Arc<[UpstreamClient]>,
+}
+
+impl ShardedUpstreamClient {
+    pub fn single(client: UpstreamClient) -> Self {
+        Self {
+            shards: Arc::from([client]),
+        }
+    }
+
+    pub fn new(shards: Vec<UpstreamClient>) -> Self {
+        assert!(
+            !shards.is_empty(),
+            "ShardedUpstreamClient requires at least one shard"
+        );
+        Self {
+            shards: Arc::from(shards),
+        }
+    }
+
+    /// Select the shard pinned to the current worker thread (lock-free, zero allocations).
+    #[inline]
+    pub fn get(&self) -> &UpstreamClient {
+        let len = self.shards.len();
+        if len == 1 {
+            return &self.shards[0];
+        }
+        &self.shards[current_worker_shard_idx() % len]
+    }
+
+    /// Return the first shard (used for low-rate background health probes).
+    #[inline]
+    pub fn first(&self) -> &UpstreamClient {
+        &self.shards[0]
+    }
+
+    #[inline]
+    pub fn shard_count(&self) -> usize {
+        self.shards.len()
+    }
+}
+
 /// Build an upstream client configured for prior-knowledge HTTP/2 (supports h2c on `http://`
 /// upstreams as well as HTTP/2-only over `https://`).
 pub fn build_upstream_client_h2c(cfg: &ServerConfig) -> UpstreamClient {
     build_upstream_client_inner(cfg, UpstreamProtocolMode::Http2Only)
+}
+
+fn build_default_tls_client_config() -> rustls::ClientConfig {
+    crate::tls::ensure_crypto_provider();
+    rustls::ClientConfig::builder()
+        .with_webpki_roots()
+        .with_no_client_auth()
+}
+
+/// Build a worker-sharded upstream HTTP/2 client pool (one independent `UpstreamClient` per
+/// worker thread, clamped to `1..=64`) so gRPC/h2c and H2-only upstreams scale across all cores.
+/// Shares a single pre-built `rustls::ClientConfig` (`webpki_roots`) across all shards.
+pub fn build_sharded_upstream_client_h2c(cfg: &ServerConfig) -> ShardedUpstreamClient {
+    build_sharded_upstream_client_h2c_with_shards(cfg, default_h2_shard_count())
+}
+
+pub fn build_sharded_upstream_client_h2c_with_shards(
+    cfg: &ServerConfig,
+    num_shards: usize,
+) -> ShardedUpstreamClient {
+    let count = num_shards.clamp(1, 64);
+    let client_tls_cfg = build_default_tls_client_config();
+    let shards = (0..count)
+        .map(|_| {
+            build_client_from_parsed_tls_config(
+                cfg,
+                client_tls_cfg.clone(),
+                None,
+                UpstreamProtocolMode::Http2Only,
+            )
+        })
+        .collect();
+    ShardedUpstreamClient::new(shards)
 }
 
 fn apply_upstream_client_options(
@@ -343,23 +470,7 @@ fn apply_upstream_client_options(
 }
 
 fn build_upstream_client_inner(cfg: &ServerConfig, mode: UpstreamProtocolMode) -> UpstreamClient {
-    crate::tls::ensure_crypto_provider();
-
-    let mut http = HttpConnector::new();
-    let mut builder = Client::builder(TokioExecutor::new());
-    apply_upstream_client_options(
-        cfg,
-        &mut http,
-        &mut builder,
-        mode == UpstreamProtocolMode::Http2Only,
-    );
-
-    let https_builder = hyper_rustls::HttpsConnectorBuilder::new()
-        .with_webpki_roots()
-        .https_or_http();
-    let https = finish_https_connector(https_builder, http, mode);
-
-    builder.build(https)
+    build_client_from_parsed_tls_config(cfg, build_default_tls_client_config(), None, mode)
 }
 
 /// Build an `UpstreamClient` with per-backend TLS options (custom CA, mTLS client cert,
@@ -377,11 +488,47 @@ pub fn build_custom_upstream_client(
     build_custom_upstream_client_with_mode(cfg, tls, mode)
 }
 
-pub fn build_custom_upstream_client_with_mode(
+fn parse_backend_server_name(
+    server_name: Option<&str>,
+) -> Result<Option<ServerName<'static>>, ConfigError> {
+    server_name
+        .map(|sn| {
+            ServerName::try_from(sn.to_string()).map_err(|e| {
+                ConfigError::Compile(format!("invalid backend tls.server_name '{sn}': {e}"))
+            })
+        })
+        .transpose()
+}
+
+fn build_client_from_parsed_tls_config(
     cfg: &ServerConfig,
-    tls: &BackendTlsConfig,
+    client_tls_cfg: rustls::ClientConfig,
+    server_name: Option<ServerName<'static>>,
     mode: UpstreamProtocolMode,
-) -> Result<UpstreamClient, ConfigError> {
+) -> UpstreamClient {
+    let mut http = HttpConnector::new();
+    let mut builder = Client::builder(TokioExecutor::new());
+    apply_upstream_client_options(
+        cfg,
+        &mut http,
+        &mut builder,
+        mode == UpstreamProtocolMode::Http2Only,
+    );
+
+    let connector_builder = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_tls_config(client_tls_cfg)
+        .https_or_http();
+    let connector_builder = if let Some(sn_parsed) = server_name {
+        connector_builder.with_server_name_resolver(FixedServerNameResolver::new(sn_parsed))
+    } else {
+        connector_builder
+    };
+
+    let https = finish_https_connector(connector_builder, http, mode);
+    builder.build(https)
+}
+
+fn build_custom_tls_config(tls: &BackendTlsConfig) -> Result<rustls::ClientConfig, ConfigError> {
     crate::tls::ensure_crypto_provider();
 
     let has_custom_cas =
@@ -407,7 +554,7 @@ pub fn build_custom_upstream_client_with_mode(
         rustls::ClientConfig::builder().with_webpki_roots()
     };
 
-    let client_tls_cfg = match (&tls.client_cert_file, &tls.client_key_file) {
+    match (&tls.client_cert_file, &tls.client_key_file) {
         (Some(cert_path), Some(key_path)) => {
             let cert_bytes = crate::tls::read_bounded_tls_file(
                 cert_path,
@@ -445,35 +592,52 @@ pub fn build_custom_upstream_client_with_mode(
 
             wants_auth.with_client_auth_cert(certs, key).map_err(|e| {
                 ConfigError::Compile(format!("invalid backend mTLS client cert/key: {e}"))
-            })?
+            })
         }
-        _ => wants_auth.with_no_client_auth(),
-    };
+        _ => Ok(wants_auth.with_no_client_auth()),
+    }
+}
 
-    let mut http = HttpConnector::new();
-    let mut builder = Client::builder(TokioExecutor::new());
-    apply_upstream_client_options(
+pub fn build_custom_upstream_client_with_mode(
+    cfg: &ServerConfig,
+    tls: &BackendTlsConfig,
+    mode: UpstreamProtocolMode,
+) -> Result<UpstreamClient, ConfigError> {
+    let client_tls_cfg = build_custom_tls_config(tls)?;
+    let parsed_sn = parse_backend_server_name(tls.server_name.as_deref())?;
+    Ok(build_client_from_parsed_tls_config(
         cfg,
-        &mut http,
-        &mut builder,
-        mode == UpstreamProtocolMode::Http2Only,
-    );
+        client_tls_cfg,
+        parsed_sn,
+        mode,
+    ))
+}
 
-    let connector_builder = hyper_rustls::HttpsConnectorBuilder::new()
-        .with_tls_config(client_tls_cfg)
-        .https_or_http();
-    let connector_builder = if let Some(sn) = &tls.server_name {
-        let server_name = ServerName::try_from(sn.clone()).map_err(|e| {
-            ConfigError::Compile(format!("invalid backend tls.server_name '{sn}': {e}"))
-        })?;
-        connector_builder.with_server_name_resolver(FixedServerNameResolver::new(server_name))
+/// Build a custom-TLS `ShardedUpstreamClient`: sharded across workers for `Http2Only` backends
+/// (sharing a single parsed `rustls::ClientConfig` and `ServerName` across shards) and
+/// single-shard for HTTP/1.1.
+pub fn build_custom_sharded_upstream_client_with_mode(
+    cfg: &ServerConfig,
+    tls: &BackendTlsConfig,
+    mode: UpstreamProtocolMode,
+) -> Result<ShardedUpstreamClient, ConfigError> {
+    let client_tls_cfg = build_custom_tls_config(tls)?;
+    let parsed_sn = parse_backend_server_name(tls.server_name.as_deref())?;
+    let count = if mode == UpstreamProtocolMode::Http2Only {
+        default_h2_shard_count()
     } else {
-        connector_builder
+        1
     };
-
-    let https = finish_https_connector(connector_builder, http, mode);
-
-    Ok(builder.build(https))
+    let mut shards = Vec::with_capacity(count);
+    for _ in 0..count {
+        shards.push(build_client_from_parsed_tls_config(
+            cfg,
+            client_tls_cfg.clone(),
+            parsed_sn.clone(),
+            mode,
+        ));
+    }
+    Ok(ShardedUpstreamClient::new(shards))
 }
 
 /// Build an `UpstreamClient` with optional inline PEM CA bundle and/or `insecure_skip_verify`.
@@ -499,18 +663,12 @@ pub fn build_upstream_client_with_tls(
         rustls::ClientConfig::builder().with_webpki_roots()
     };
 
-    let client_tls_cfg = wants_auth.with_no_client_auth();
-
-    let mut http = HttpConnector::new();
-    let mut builder = Client::builder(TokioExecutor::new());
-    apply_upstream_client_options(cfg, &mut http, &mut builder, false);
-
-    let connector_builder = hyper_rustls::HttpsConnectorBuilder::new()
-        .with_tls_config(client_tls_cfg)
-        .https_or_http();
-    let https = finish_https_connector(connector_builder, http, UpstreamProtocolMode::Auto);
-
-    Ok(builder.build(https))
+    Ok(build_client_from_parsed_tls_config(
+        cfg,
+        wants_auth.with_no_client_auth(),
+        None,
+        UpstreamProtocolMode::Auto,
+    ))
 }
 
 /// Hop-by-hop headers defined by RFC 7230 that must not be forwarded by a proxy.
@@ -598,4 +756,50 @@ pub fn is_forwarding_header(name: &str) -> bool {
             | "x-forwarded-tls-client-cert"
             | "x-forwarded-tls-client-cert-info"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sharded_h2_client_routes_each_worker_to_its_own_shard() {
+        let cfg = ServerConfig::default();
+        let pool = build_sharded_upstream_client_h2c_with_shards(&cfg, 4);
+        assert_eq!(pool.shard_count(), 4);
+
+        let ptrs: Vec<usize> = (0..4)
+            .map(|idx| {
+                let p = pool.clone();
+                std::thread::spawn(move || {
+                    set_worker_shard_idx(idx);
+                    p.get() as *const UpstreamClient as usize
+                })
+                .join()
+                .unwrap()
+            })
+            .collect();
+        // All 4 worker indices must map to 4 distinct UpstreamClient instances.
+        let unique: std::collections::HashSet<usize> = ptrs.iter().copied().collect();
+        assert_eq!(unique.len(), 4);
+
+        // Worker index wraps cleanly modulo shard count.
+        let wrapped = {
+            let p = pool.clone();
+            std::thread::spawn(move || {
+                set_worker_shard_idx(5);
+                p.get() as *const UpstreamClient as usize
+            })
+            .join()
+            .unwrap()
+        };
+        assert_eq!(wrapped, ptrs[1]);
+
+        let single = ShardedUpstreamClient::single(build_upstream_client_h2c(&cfg));
+        assert_eq!(single.shard_count(), 1);
+        assert_eq!(
+            single.get() as *const UpstreamClient,
+            single.first() as *const UpstreamClient
+        );
+    }
 }

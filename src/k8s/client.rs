@@ -77,11 +77,21 @@ impl fmt::Debug for TokenSource {
     }
 }
 
+const MAX_K8S_TOKEN_BYTES: u64 = 1024 * 1024;
+const MAX_KUBECONFIG_BYTES: u64 = 16 * 1024 * 1024;
+
 impl TokenSource {
     fn from_file(path: PathBuf) -> Result<Self, KubeError> {
-        let tok = std::fs::read_to_string(&path)
+        let raw = crate::util::read_bounded_regular_file(
+            &path,
+            "k8s bearer token",
+            MAX_K8S_TOKEN_BYTES,
+            true,
+        )
+        .map_err(|e| KubeError::Config(e.to_string()))?;
+        let tok = String::from_utf8(raw)
             .map_err(|e| {
-                KubeError::Config(format!("failed to read token '{}': {e}", path.display()))
+                KubeError::Config(format!("invalid UTF-8 in token '{}': {e}", path.display()))
             })?
             .trim()
             .to_string();
@@ -104,8 +114,21 @@ impl TokenSource {
                     }
                 }
                 let path_clone = path.clone();
-                let read_res =
-                    tokio::task::spawn_blocking(move || std::fs::read_to_string(&path_clone)).await;
+                let read_res = tokio::task::spawn_blocking(move || {
+                    let bytes = crate::util::read_bounded_regular_file(
+                        &path_clone,
+                        "k8s bearer token",
+                        MAX_K8S_TOKEN_BYTES,
+                        true,
+                    )?;
+                    String::from_utf8(bytes).map_err(|e| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("invalid UTF-8 in k8s token: {e}"),
+                        )
+                    })
+                })
+                .await;
                 match read_res {
                     Ok(Ok(raw)) => {
                         let trimmed = raw.trim().to_string();
@@ -152,8 +175,9 @@ pub struct KubeClient {
 
 impl fmt::Debug for KubeClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted = crate::config::redact_url_userinfo(&self.base_url);
         f.debug_struct("KubeClient")
-            .field("base_url", &self.base_url)
+            .field("base_url", &redacted)
             .field("token", &self.token)
             .finish()
     }
@@ -218,9 +242,13 @@ impl KubeClient {
         } else {
             host
         };
-        let ca_pem = std::fs::read(IN_CLUSTER_CA_PATH).map_err(|e| {
-            KubeError::Config(format!("failed to read '{IN_CLUSTER_CA_PATH}': {e}"))
-        })?;
+        let ca_pem = crate::util::read_bounded_regular_file(
+            Path::new(IN_CLUSTER_CA_PATH),
+            "in-cluster CA",
+            crate::tls::MAX_TLS_FILE_BYTES as u64,
+            true,
+        )
+        .map_err(|e| KubeError::Config(e.to_string()))?;
         Self::from_config(KubeClientConfig {
             base_url: format!("https://{formatted_host}:{port}"),
             ca_pem: Some(ca_pem),
@@ -234,17 +262,18 @@ impl KubeClient {
 
     /// Build client from a YAML kubeconfig file (supports current-context, CA, client mTLS, token/tokenFile).
     pub fn from_kubeconfig_file(path: &Path) -> Result<Self, KubeError> {
-        let raw = std::fs::read_to_string(path).map_err(|e| {
+        let raw_bytes =
+            crate::util::read_bounded_regular_file(path, "kubeconfig", MAX_KUBECONFIG_BYTES, true)
+                .map_err(|e| KubeError::Config(e.to_string()))?;
+        let raw = String::from_utf8(raw_bytes).map_err(|e| {
             KubeError::Config(format!(
-                "failed to read kubeconfig '{}': {e}",
+                "invalid UTF-8 in kubeconfig '{}': {e}",
                 path.display()
             ))
         })?;
-        let mut opts = serde_saphyr::Options::default();
-        opts.with_snippet = false;
-        opts.strict_booleans = true;
-        let kc: KubeConfigFile = serde_saphyr::from_str_with_options(&raw, opts)
-            .map_err(|e| KubeError::Config(format!("failed to parse kubeconfig YAML: {e}")))?;
+        let kc: KubeConfigFile =
+            serde_saphyr::from_str_with_options(&raw, crate::util::safe_yaml_options())
+                .map_err(|e| KubeError::Config(format!("failed to parse kubeconfig YAML: {e}")))?;
 
         let ctx_entry = if !kc.current_context.trim().is_empty() {
             kc.contexts
@@ -372,9 +401,7 @@ impl KubeClient {
 
         if parsed_uri.scheme_str() == Some("http")
             && !matches!(token, TokenSource::None)
-            && !parsed_uri
-                .host()
-                .is_some_and(crate::cluster::store::is_loopback_host)
+            && !parsed_uri.host().is_some_and(crate::util::is_loopback_host)
         {
             warn!(
                 api_server = %crate::config::redact_url_userinfo(&base_url),
@@ -868,7 +895,7 @@ impl KubeClient {
                         }
                         backoff = (backoff * 2).min(max_backoff);
                         error_relist = true;
-                        break; // relist
+                        break;
                     }
                 };
 
@@ -1032,7 +1059,7 @@ impl KubeClient {
                                 while let Some(nl) = line_buf.iter().position(|&b| b == b'\n') {
                                     let line = line_buf.split_to(nl + 1);
                                     process_line(
-                                        trim_ascii_slice(&line),
+                                        line.trim_ascii(),
                                         &mut rv,
                                         &mut on_event,
                                         &mut need_relist,
@@ -1060,7 +1087,7 @@ impl KubeClient {
                         Ok(None) => {
                             if !line_buf.is_empty() {
                                 process_line(
-                                    trim_ascii_slice(&line_buf),
+                                    line_buf.trim_ascii(),
                                     &mut rv,
                                     &mut on_event,
                                     &mut need_relist,
@@ -1115,24 +1142,6 @@ pub enum WatchAction<T> {
     Delete(T),
 }
 
-fn trim_ascii_slice(mut s: &[u8]) -> &[u8] {
-    while let Some((&first, rest)) = s.split_first() {
-        if first.is_ascii_whitespace() {
-            s = rest;
-        } else {
-            break;
-        }
-    }
-    while let Some((&last, rest)) = s.split_last() {
-        if last.is_ascii_whitespace() {
-            s = rest;
-        } else {
-            break;
-        }
-    }
-    s
-}
-
 /// RFC 3986 percent-encode a URL path segment or query parameter value (unreserved chars only).
 pub(crate) fn percent_encode_component(input: &str) -> String {
     crate::util::percent_encode_unreserved(input)
@@ -1168,9 +1177,16 @@ fn load_pem_data_or_file(
             KubeError::Config(format!("invalid {label} base64: {e}"))
         })?))
     } else if let Some(path) = file_path {
-        Ok(Some(std::fs::read(resolve_path(path)).map_err(|e| {
-            KubeError::Config(format!("failed to read {label} '{path}': {e}"))
-        })?))
+        let resolved = resolve_path(path);
+        Ok(Some(
+            crate::util::read_bounded_regular_file(
+                &resolved,
+                label,
+                crate::tls::MAX_TLS_FILE_BYTES as u64,
+                true,
+            )
+            .map_err(|e| KubeError::Config(e.to_string()))?,
+        ))
     } else {
         Ok(None)
     }
@@ -1232,9 +1248,7 @@ fn build_client_tls_config(
     Ok(cfg)
 }
 
-// ---------------------------------------------------------------------------
 // Minimal Kubeconfig YAML schema
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 struct KubeConfigFile {

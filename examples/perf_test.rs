@@ -499,75 +499,107 @@ async fn run_h1_worker(spec: BenchSpec, wid: u64, deadline: Instant) -> WorkerSt
     stats
 }
 
-async fn run_h2_worker(spec: BenchSpec, wid: u64, deadline: Instant) -> WorkerStats {
+struct SharedH2State {
+    epoch: u64,
+    sender: Option<hyper::client::conn::http2::SendRequest<Full<Bytes>>>,
+}
+
+type SharedH2Slot = Arc<tokio::sync::Mutex<SharedH2State>>;
+
+async fn dial_h2_sender(
+    spec: &BenchSpec,
+    deadline: Instant,
+) -> Option<hyper::client::conn::http2::SendRequest<Full<Bytes>>> {
+    let rem = deadline.checked_duration_since(Instant::now())?;
+    let dial_fut = async {
+        let stream = TcpStream::connect(spec.addr).await.ok()?;
+        let _ = stream.set_nodelay(true);
+        let builder = hyper::client::conn::http2::Builder::new(TokioExecutor::new());
+        match &spec.proto {
+            BenchProto::H2c => match builder.handshake(TokioIo::new(stream)).await {
+                Ok((s, conn)) => {
+                    tokio::spawn(async move {
+                        let _ = conn.await;
+                    });
+                    Some(s)
+                }
+                Err(_) => None,
+            },
+            BenchProto::HttpsH2 { sni, tls } => {
+                let connector = tokio_rustls::TlsConnector::from(Arc::clone(tls));
+                let server_name = ServerName::try_from(sni.clone()).ok()?;
+                let tls_stream = connector.connect(server_name, stream).await.ok()?;
+                match builder.handshake(TokioIo::new(tls_stream)).await {
+                    Ok((s, conn)) => {
+                        tokio::spawn(async move {
+                            let _ = conn.await;
+                        });
+                        Some(s)
+                    }
+                    Err(_) => None,
+                }
+            }
+            _ => None,
+        }
+    };
+    tokio::time::timeout(rem, dial_fut).await.ok().flatten()
+}
+
+async fn acquire_shared_h2_sender(
+    spec: &BenchSpec,
+    slot: &SharedH2Slot,
+    failed_epoch: Option<u64>,
+    deadline: Instant,
+) -> Option<(u64, hyper::client::conn::http2::SendRequest<Full<Bytes>>)> {
+    let mut guard = slot.lock().await;
+    if let Some(ref existing) = guard.sender {
+        let stale = failed_epoch == Some(guard.epoch);
+        if !stale && !existing.is_closed() {
+            return Some((guard.epoch, existing.clone()));
+        }
+        guard.sender = None;
+    }
+    let fresh = dial_h2_sender(spec, deadline).await?;
+    guard.epoch = guard.epoch.wrapping_add(1);
+    let epoch = guard.epoch;
+    let cloned = fresh.clone();
+    guard.sender = Some(fresh);
+    Some((epoch, cloned))
+}
+
+async fn run_h2_worker(
+    spec: BenchSpec,
+    slot: SharedH2Slot,
+    wid: u64,
+    deadline: Instant,
+) -> WorkerStats {
     let mut stats = WorkerStats {
         total: 0,
         ok: 0,
         bytes: 0,
         latencies_ns: Vec::with_capacity(4096),
     };
-    let mut sender: Option<hyper::client::conn::http2::SendRequest<Full<Bytes>>> = None;
+    let mut sender: Option<(u64, hyper::client::conn::http2::SendRequest<Full<Bytes>>)> = None;
+    let mut failed_epoch: Option<u64> = None;
 
     while Instant::now() < deadline {
         if sender.is_none() {
-            let Ok(stream) = TcpStream::connect(spec.addr).await else {
-                tokio::time::sleep(Duration::from_millis(2)).await;
-                continue;
-            };
-            let _ = stream.set_nodelay(true);
-            let h2_res = match &spec.proto {
-                BenchProto::H2c => {
-                    match hyper::client::conn::http2::handshake(
-                        TokioExecutor::new(),
-                        TokioIo::new(stream),
-                    )
-                    .await
-                    {
-                        Ok((s, conn)) => {
-                            tokio::spawn(async move {
-                                let _ = conn.await;
-                            });
-                            Ok(s)
-                        }
-                        Err(_) => Err(()),
-                    }
+            match acquire_shared_h2_sender(&spec, &slot, failed_epoch, deadline).await {
+                Some(pair) => {
+                    failed_epoch = None;
+                    sender = Some(pair);
                 }
-                BenchProto::HttpsH2 { sni, tls } => {
-                    let connector = tokio_rustls::TlsConnector::from(Arc::clone(tls));
-                    let server_name = ServerName::try_from(sni.clone()).unwrap();
-                    match connector.connect(server_name, stream).await {
-                        Ok(tls_stream) => {
-                            match hyper::client::conn::http2::handshake(
-                                TokioExecutor::new(),
-                                TokioIo::new(tls_stream),
-                            )
-                            .await
-                            {
-                                Ok((s, conn)) => {
-                                    tokio::spawn(async move {
-                                        let _ = conn.await;
-                                    });
-                                    Ok(s)
-                                }
-                                Err(_) => Err(()),
-                            }
-                        }
-                        Err(_) => Err(()),
-                    }
-                }
-                _ => Err(()),
-            };
-            match h2_res {
-                Ok(s) => sender = Some(s),
-                Err(()) => {
+                None => {
                     tokio::time::sleep(Duration::from_millis(2)).await;
                     continue;
                 }
             }
         }
 
-        let s = sender.as_mut().unwrap();
+        let (cur_epoch, s) = sender.as_mut().unwrap();
+        let cur_epoch = *cur_epoch;
         if s.ready().await.is_err() {
+            failed_epoch = Some(cur_epoch);
             sender = None;
             continue;
         }
@@ -599,6 +631,7 @@ async fn run_h2_worker(spec: BenchSpec, wid: u64, deadline: Instant) -> WorkerSt
                     stats.ok += 1;
                 }
                 if err {
+                    failed_epoch = Some(cur_epoch);
                     sender = None;
                 }
                 stats.bytes += nbytes;
@@ -606,6 +639,7 @@ async fn run_h2_worker(spec: BenchSpec, wid: u64, deadline: Instant) -> WorkerSt
             }
             Err(_) => {
                 stats.total += 1;
+                failed_epoch = Some(cur_epoch);
                 sender = None;
             }
         }
@@ -841,16 +875,41 @@ async fn run_bench(args: &BenchArgs, spec: BenchSpec) {
 
     let start = Instant::now();
     let deadline = start + args.duration;
-    let h3_ep = matches!(spec.proto, BenchProto::Http3 { .. }).then(build_h3_client_endpoint);
+    // Create multiple independent client QUIC endpoints (distinct UDP source ports) so Linux
+    // SO_REUSEPORT 4-tuple hashing fans out HTTP/3 flows across all server workers rather than
+    // pinning every QUIC connection to a single core.
+    let h3_eps: Vec<quinn::Endpoint> = if matches!(spec.proto, BenchProto::Http3 { .. }) {
+        let num_eps = args.concurrency.clamp(1, 16);
+        (0..num_eps).map(|_| build_h3_client_endpoint()).collect()
+    } else {
+        Vec::new()
+    };
+    // Multiplex HTTP/2 streams across up to 16 persistent connections (matching real gRPC/H2
+    // clients and giving Linux SO_REUSEPORT clean multi-core distribution).
+    let h2_slots: Vec<SharedH2Slot> =
+        if matches!(spec.proto, BenchProto::H2c | BenchProto::HttpsH2 { .. }) {
+            let num_conns = args.concurrency.clamp(1, 16);
+            (0..num_conns)
+                .map(|_| {
+                    Arc::new(tokio::sync::Mutex::new(SharedH2State {
+                        epoch: 0,
+                        sender: None,
+                    }))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
     let mut handles = Vec::with_capacity(args.concurrency);
     for wid in 0..args.concurrency {
         let s = spec.clone();
-        let ep_opt = h3_ep.clone();
+        let ep_opt = (!h3_eps.is_empty()).then(|| h3_eps[wid % h3_eps.len()].clone());
+        let h2_slot = (!h2_slots.is_empty()).then(|| Arc::clone(&h2_slots[wid % h2_slots.len()]));
         handles.push(tokio::spawn(async move {
             match s.proto {
                 BenchProto::Http1 => run_h1_worker(s, wid as u64, deadline).await,
                 BenchProto::H2c | BenchProto::HttpsH2 { .. } => {
-                    run_h2_worker(s, wid as u64, deadline).await
+                    run_h2_worker(s, h2_slot.unwrap(), wid as u64, deadline).await
                 }
                 BenchProto::HttpsH2Ws { .. } => run_h2_ws_worker(s, deadline).await,
                 BenchProto::Http3 { .. } => {
@@ -870,6 +929,9 @@ async fn run_bench(args: &BenchArgs, spec: BenchSpec) {
         ok += st.ok;
         bytes += st.bytes;
         all_lats.extend_from_slice(&st.latencies_ns);
+    }
+    for ep in &h3_eps {
+        ep.close(0u32.into(), b"done");
     }
     let elapsed = start.elapsed().as_secs_f64().max(0.001);
     let rps = total as f64 / elapsed;
@@ -1907,6 +1969,10 @@ async fn run_h3_load_json(args: &BenchArgs, addr_str: &str, sni: &str, path: &st
         ok += st.ok;
         all_lats.extend_from_slice(&st.latencies_ns);
     }
+    for ep in &h3_eps {
+        ep.close(0u32.into(), b"done");
+    }
+    tokio::task::yield_now().await;
     let elapsed = start.elapsed().as_secs_f64().max(0.001);
     let rps = total as f64 / elapsed;
     let (p50_s, p99_s) = if all_lats.is_empty() {

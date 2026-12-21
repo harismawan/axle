@@ -1,47 +1,11 @@
 use crate::proxy::l7::{error_json, ProxyBody};
-use crate::util::parse_imf_fixdate_unix;
+use crate::util::{parse_imf_fixdate_unix, StackBuf};
 use http::header::{
     HeaderMap, HeaderValue, ACCEPT_RANGES, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_RANGE, DATE,
     ETAG, IF_RANGE, LAST_MODIFIED, RANGE,
 };
 use http::{Response, StatusCode};
-use std::fmt::{self, Write as _};
-
-/// Fixed-capacity stack string buffer avoiding heap `String` allocation when formatting small
-/// response headers (`Content-Range`) on hot paths.
-struct StackBuf<const N: usize> {
-    buf: [u8; N],
-    len: usize,
-}
-
-impl<const N: usize> StackBuf<N> {
-    #[inline]
-    const fn new() -> Self {
-        Self {
-            buf: [0; N],
-            len: 0,
-        }
-    }
-
-    #[inline]
-    fn as_bytes(&self) -> &[u8] {
-        &self.buf[..self.len]
-    }
-}
-
-impl<const N: usize> fmt::Write for StackBuf<N> {
-    #[inline]
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        let bytes = s.as_bytes();
-        let end = self.len.checked_add(bytes.len()).ok_or(fmt::Error)?;
-        if end > N {
-            return Err(fmt::Error);
-        }
-        self.buf[self.len..end].copy_from_slice(bytes);
-        self.len = end;
-        Ok(())
-    }
-}
+use std::fmt::Write as _;
 
 /// Outcome of evaluating a single RFC 9110 §14.1.2 `Range: bytes=...` request header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +72,42 @@ fn is_strong_etag(bytes: &[u8]) -> bool {
             .all(|&c| c == 0x21 || (0x23..=0x7E).contains(&c) || c >= 0x80)
 }
 
+enum ParsedIfRange<'a> {
+    Absent,
+    Invalid,
+    StrongEtag(&'a [u8]),
+    HttpDate(&'a str),
+}
+
+fn parse_single_if_range(req_headers: &HeaderMap) -> ParsedIfRange<'_> {
+    let mut vals = req_headers.get_all(IF_RANGE).iter();
+    let Some(hv) = vals.next() else {
+        return ParsedIfRange::Absent;
+    };
+    if vals.next().is_some() {
+        // Multiple If-Range headers are malformed: fail closed to full 200 OK.
+        return ParsedIfRange::Invalid;
+    }
+    let trimmed = hv.as_bytes().trim_ascii();
+    if trimmed.is_empty() {
+        return ParsedIfRange::Invalid;
+    }
+    if trimmed[0] == b'"' {
+        return if is_strong_etag(trimmed) {
+            ParsedIfRange::StrongEtag(trimmed)
+        } else {
+            ParsedIfRange::Invalid
+        };
+    }
+    if trimmed.starts_with(b"W/") || trimmed.starts_with(b"w/") {
+        return ParsedIfRange::Invalid;
+    }
+    match std::str::from_utf8(trimmed) {
+        Ok(s) => ParsedIfRange::HttpDate(s),
+        Err(_) => ParsedIfRange::Invalid,
+    }
+}
+
 /// RFC 9110 §13.1.5 `If-Range` evaluation when the strong ETag and `mtime_secs` are known directly
 /// (e.g. `static_files` fingerprint). Matches ONLY on exact strong ETag equality (weak `W/` tags
 /// MUST NOT match) OR exact `Last-Modified` HTTP-date equality. Missing `If-Range` matches.
@@ -116,28 +116,14 @@ pub(crate) fn if_range_matches_fp(
     strong_etag: &HeaderValue,
     mtime_secs: u64,
 ) -> bool {
-    let mut vals = req_headers.get_all(IF_RANGE).iter();
-    let Some(hv) = vals.next() else {
-        return true;
-    };
-    if vals.next().is_some() {
-        // Multiple If-Range headers are malformed: fail closed to full 200 OK.
-        return false;
+    match parse_single_if_range(req_headers) {
+        ParsedIfRange::Absent => true,
+        ParsedIfRange::Invalid => false,
+        ParsedIfRange::StrongEtag(tag) => strong_etag.as_bytes() == tag,
+        ParsedIfRange::HttpDate(req_str) => {
+            mtime_secs > 0 && parse_imf_fixdate_unix(req_str) == Some(mtime_secs)
+        }
     }
-    let trimmed = hv.as_bytes().trim_ascii();
-    if trimmed.is_empty() {
-        return false;
-    }
-    if trimmed[0] == b'"' {
-        return is_strong_etag(trimmed) && strong_etag.as_bytes() == trimmed;
-    }
-    if trimmed.starts_with(b"W/") || trimmed.starts_with(b"w/") {
-        return false;
-    }
-    let Ok(trimmed_str) = std::str::from_utf8(trimmed) else {
-        return false;
-    };
-    mtime_secs > 0 && parse_imf_fixdate_unix(trimmed_str) == Some(mtime_secs)
 }
 
 /// RFC 9110 §13.1.5 + §8.8.2.2 `If-Range` evaluation against arbitrary buffered/cached response
@@ -151,36 +137,20 @@ pub(crate) fn if_range_matches_fp(
 ///   header (`lm_ts > 0`) AND a single valid `Date` header on `resp_headers` with `date_ts > lm_ts`
 ///   (proving `Last-Modified` is a strong validator under RFC 9110 §8.8.2.2).
 pub(crate) fn if_range_matches_headers(req_headers: &HeaderMap, resp_headers: &HeaderMap) -> bool {
-    let mut vals = req_headers.get_all(IF_RANGE).iter();
-    let Some(hv) = vals.next() else {
-        return true;
-    };
-    if vals.next().is_some() {
-        return false;
-    }
-    let trimmed = hv.as_bytes().trim_ascii();
-    if trimmed.is_empty() {
-        return false;
-    }
-    if trimmed[0] == b'"' {
-        if !is_strong_etag(trimmed) {
-            return false;
+    let req_str = match parse_single_if_range(req_headers) {
+        ParsedIfRange::Absent => return true,
+        ParsedIfRange::Invalid => return false,
+        ParsedIfRange::StrongEtag(tag) => {
+            let mut etags = resp_headers.get_all(ETAG).iter();
+            let Some(resp_etag) = etags.next() else {
+                return false;
+            };
+            if etags.next().is_some() {
+                return false;
+            }
+            return resp_etag.as_bytes().trim_ascii() == tag;
         }
-        let mut etags = resp_headers.get_all(ETAG).iter();
-        let Some(resp_etag) = etags.next() else {
-            return false;
-        };
-        if etags.next().is_some() {
-            return false;
-        }
-        let resp_trimmed = resp_etag.as_bytes().trim_ascii();
-        return resp_trimmed == trimmed;
-    }
-    if trimmed.starts_with(b"W/") || trimmed.starts_with(b"w/") {
-        return false;
-    }
-    let Ok(req_str) = std::str::from_utf8(trimmed) else {
-        return false;
+        ParsedIfRange::HttpDate(s) => s,
     };
     let mut lms = resp_headers.get_all(LAST_MODIFIED).iter();
     let Some(resp_lm) = lms.next() else {

@@ -146,10 +146,6 @@ pub enum IntOrString {
     String(String),
 }
 
-// ---------------------------------------------------------------------------
-// Core v1: Service & Secret
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Service {
@@ -201,12 +197,8 @@ impl Drop for Secret {
         for v in self.data.values_mut() {
             // SAFETY: Zeroizing the UTF-8 byte buffer with ASCII NULs preserves valid UTF-8.
             let bytes = unsafe { v.as_bytes_mut() };
-            for b in bytes.iter_mut() {
-                // SAFETY: `b` is a valid mutable reference to an initialized `u8`.
-                unsafe { std::ptr::write_volatile(b, 0) };
-            }
+            crate::util::zeroize_bytes(bytes);
         }
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -220,10 +212,6 @@ impl std::fmt::Debug for Secret {
             .finish()
     }
 }
-
-// ---------------------------------------------------------------------------
-// discovery.k8s.io/v1: EndpointSlice
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -270,10 +258,6 @@ pub struct EndpointSlicePort {
     #[serde(default)]
     pub app_protocol: Option<String>,
 }
-
-// ---------------------------------------------------------------------------
-// networking.k8s.io/v1: IngressClass & Ingress
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -371,11 +355,6 @@ pub struct ServiceBackendPort {
     #[serde(default)]
     pub number: Option<i32>,
 }
-
-// ---------------------------------------------------------------------------
-// gateway.networking.k8s.io/v1: GatewayClass, Gateway, HTTPRoute
-// gateway.networking.k8s.io/v1beta1: ReferenceGrant
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -806,10 +785,6 @@ pub struct ReferenceGrantTo {
     #[serde(default)]
     pub name: Option<String>,
 }
-
-// ---------------------------------------------------------------------------
-// coordination.k8s.io/v1: Lease (Leader Election)
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

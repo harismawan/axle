@@ -2,6 +2,7 @@
 //! `aws-lc-rs`, RFC 7638 JWK thumbprints, RFC 2986 PKCS#10 CSR DER generation, RFC 8737
 //! TLS-ALPN-01 validation certificates, and RFC 8555 §7.3.4 EAB HS256 JWS signing.
 
+use crate::util::{unix_to_utc_ymdhms, zeroize_bytes, ZeroizingBytes};
 use aws_lc_rs::hmac;
 use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
 use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair as _, ECDSA_P256_SHA256_ASN1_SIGNING};
@@ -14,25 +15,7 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn zeroize_bytes(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        // SAFETY: `b` is a valid mutable reference to an initialized `u8`.
-        unsafe { std::ptr::write_volatile(b, 0) };
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-}
-
-struct ZeroizeBuf(Vec<u8>);
-
-impl Drop for ZeroizeBuf {
-    fn drop(&mut self) {
-        zeroize_bytes(&mut self.0);
-    }
-}
-
-// ---------------------------------------------------------------------------
 // ASN.1 DER helpers for CSR & ECDSA DER -> P1363 conversion
-// ---------------------------------------------------------------------------
 
 fn der_len(len: usize, out: &mut Vec<u8>) {
     if len < 0x80 {
@@ -129,11 +112,6 @@ const OID_SUBJECT_ALT_NAME: &[u8] = &[0x06, 0x03, 0x55, 0x1D, 0x11];
 // 1.3.6.1.5.5.7.1.31 (id-pe-acmeIdentifier, RFC 8737 §3)
 const OID_ACME_IDENTIFIER: &[u8] = &[0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x1F];
 
-/// Convert Unix epoch seconds to UTC `(year, month, day, hour, minute, second)`.
-pub(crate) fn unix_to_utc_ymdhms(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
-    crate::util::unix_to_utc_ymdhms(secs)
-}
-
 fn der_asn1_time(unix_secs: u64) -> Vec<u8> {
     let (year, month, day, hour, minute, second) = unix_to_utc_ymdhms(unix_secs);
     if (1950..=2049).contains(&year) {
@@ -150,11 +128,24 @@ fn encode_pem(label: &str, der: &[u8]) -> String {
     let b64 = BASE64_STD.encode(der);
     let mut out = format!("-----BEGIN {label}-----\n");
     for chunk in b64.as_bytes().chunks(64) {
-        out.push_str(std::str::from_utf8(chunk).unwrap());
-        out.push('\n');
+        if let Ok(line) = std::str::from_utf8(chunk) {
+            out.push_str(line);
+            out.push('\n');
+        }
     }
     out.push_str(&format!("-----END {label}-----\n"));
     out
+}
+
+fn build_p256_spki_der(pub_x: &[u8; 32], pub_y: &[u8; 32]) -> Vec<u8> {
+    let mut pub_uncompressed = [0u8; 65];
+    pub_uncompressed[0] = 0x04;
+    pub_uncompressed[1..33].copy_from_slice(pub_x);
+    pub_uncompressed[33..65].copy_from_slice(pub_y);
+    der_sequence(&[
+        der_sequence(&[OID_EC_PUBLIC_KEY.to_vec(), OID_PRIME256V1.to_vec()]),
+        der_bit_string(&pub_uncompressed),
+    ])
 }
 
 fn read_der_ecdsa_int(slice: &[u8]) -> Result<([u8; 32], &[u8]), String> {
@@ -211,7 +202,7 @@ fn validate_csr_dns_name(domain: &str) -> Result<(), String> {
 
 /// Constant-time ECDSA P-256 keypair backed by `aws-lc-rs` for ACME accounts and leaf CSRs.
 pub struct P256Key {
-    pkcs8_der: ZeroizeBuf,
+    pkcs8_der: ZeroizingBytes,
     pub_x: [u8; 32],
     pub_y: [u8; 32],
     key_pair: EcdsaKeyPair,
@@ -240,9 +231,9 @@ impl P256Key {
     }
 
     fn from_pkcs8_der(pkcs8_der_raw: Vec<u8>) -> Result<Self, String> {
-        // Wrap immediately in `ZeroizeBuf` so error paths never leave key material unzeroized.
-        let pkcs8_der = ZeroizeBuf(pkcs8_der_raw);
-        let key_pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &pkcs8_der.0)
+        // Wrap immediately in `ZeroizingBytes` so error paths never leave key material unzeroized.
+        let pkcs8_der = ZeroizingBytes::new(pkcs8_der_raw);
+        let key_pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &pkcs8_der)
             .map_err(|_| "failed to parse P-256 PKCS#8 private key with aws-lc-rs".to_string())?;
         let pub_bytes = key_pair.public_key().as_ref();
         if pub_bytes.len() != 65 || pub_bytes[0] != 0x04 {
@@ -261,7 +252,7 @@ impl P256Key {
     }
 
     pub fn to_pkcs8_pem(&self) -> String {
-        encode_pem("PRIVATE KEY", &self.pkcs8_der.0)
+        encode_pem("PRIVATE KEY", &self.pkcs8_der)
     }
 
     /// Sign arbitrary bytes producing ASN.1 DER ECDSA-with-SHA256 signature.
@@ -316,15 +307,7 @@ impl P256Key {
 
         // Empty Subject DN (all hostnames are encoded in SubjectAltName)
         let subject = der_sequence(&[]);
-
-        let mut pub_uncompressed = [0u8; 65];
-        pub_uncompressed[0] = 0x04;
-        pub_uncompressed[1..33].copy_from_slice(&self.pub_x);
-        pub_uncompressed[33..65].copy_from_slice(&self.pub_y);
-        let spki = der_sequence(&[
-            der_sequence(&[OID_EC_PUBLIC_KEY.to_vec(), OID_PRIME256V1.to_vec()]),
-            der_bit_string(&pub_uncompressed),
-        ]);
+        let spki = build_p256_spki_der(&self.pub_x, &self.pub_y);
 
         let san_entries: Vec<Vec<u8>> = domains
             .iter()
@@ -344,7 +327,7 @@ impl P256Key {
     }
 
     pub(crate) fn pkcs8_der(&self) -> &[u8] {
-        &self.pkcs8_der.0
+        &self.pkcs8_der
     }
 }
 
@@ -395,15 +378,7 @@ pub fn generate_tls_alpn01_cert_der(
     ])]);
     let dn = der_sequence(&[cn_rdn]);
     let validity = der_sequence(&[der_asn1_time(not_before), der_asn1_time(not_after)]);
-
-    let mut pub_uncompressed = [0u8; 65];
-    pub_uncompressed[0] = 0x04;
-    pub_uncompressed[1..33].copy_from_slice(&key.pub_x);
-    pub_uncompressed[33..65].copy_from_slice(&key.pub_y);
-    let spki = der_sequence(&[
-        der_sequence(&[OID_EC_PUBLIC_KEY.to_vec(), OID_PRIME256V1.to_vec()]),
-        der_bit_string(&pub_uncompressed),
-    ]);
+    let spki = build_p256_spki_der(&key.pub_x, &key.pub_y);
 
     // Extension 1: SubjectAltName (non-critical) with single dNSName
     let san_value = der_sequence(&[der_tlv(0x82, norm_domain.as_bytes())]);

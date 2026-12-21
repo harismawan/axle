@@ -136,11 +136,8 @@ fn inspect_tls_records(buf: &[u8]) -> ParseState {
         total_hs_bytes = total_hs_bytes.saturating_add(rec_len);
         pos = rec_end;
 
-        if total_hs_bytes >= 1 {
-            // Check HandshakeType byte 0
-            if fragments[0][0] != TLS_HANDSHAKE_TYPE_CLIENT_HELLO {
-                return ParseState::Done(None);
-            }
+        if total_hs_bytes >= 1 && fragments[0][0] != TLS_HANDSHAKE_TYPE_CLIENT_HELLO {
+            return ParseState::Done(None);
         }
         if total_hs_bytes >= 4 {
             let hdr = read_first_four_bytes(&fragments);
