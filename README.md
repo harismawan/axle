@@ -73,6 +73,7 @@ docker run --rm -p 8080:8080 -p 9090:9090 \
 | Guide | Covers |
 | --- | --- |
 | [USAGE.md](./USAGE.md) & [axle.yaml](./axle.yaml) | Complete YAML reference: routing, BFF transforms, static/SPA serving, L4 TCP/UDP, HTTP/3, TLS/mTLS, auth, GCRA rate limiting, retries, circuit breakers, Redis cluster mode, Prometheus & OpenTelemetry |
+| [schema/axle.schema.json](./schema/axle.schema.json) | JSON Schema for `axle.yaml` (types, defaults, enums, field docs) for editors and config tooling |
 | [deploy/k8s/README.md](./deploy/k8s/README.md) | Embedded Kubernetes `Ingress` & Gateway API controller (`axle kube`), CLI flags, Kustomize manifests, and standalone K8s deployment |
 | [deploy/pangolin/README.md](./deploy/pangolin/README.md) | Drop-in Traefik replacement for Pangolin DMZ (`axle pangolin`): Badger SSO, CrowdSec WAF, GeoBlock, ACME v2, L4 TCP/UDP, Traefik REST API, and Docker Compose migration |
 | [PERFORMANCE.md](./PERFORMANCE.md) | 6-way gateway benchmarks, cluster overhead analysis, and pinned reproduction scripts |

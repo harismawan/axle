@@ -3010,8 +3010,17 @@ async fn introspection_l2_rejects_locally_expired_claims() {
     )
     .expect("store");
 
+    // Same namespace as `ClusterIntrospectionCache::new`: URL, client id, SHA-256 of the client
+    // secret, client auth mode, and token type hint (the YAML above uses the defaults: `basic`, none).
     let introspect_url = format!("{idp_url}/introspect");
-    let id = axle::cluster::id_hash(&[introspect_url.as_bytes(), b"axle-gw"]);
+    let secret_hash: [u8; 32] = Sha256::digest(b"s3cr3t").into();
+    let id = axle::cluster::id_hash(&[
+        introspect_url.as_bytes(),
+        b"axle-gw",
+        &secret_hash,
+        b"basic",
+        b"",
+    ]);
     let raw_token = "clock-skew-expired-token";
     let digest: [u8; 32] = Sha256::digest(raw_token.as_bytes()).into();
     let mut hex_hash = String::with_capacity(64);
