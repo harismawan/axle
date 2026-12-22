@@ -3,7 +3,7 @@
 use ipnet::IpNet;
 use sha2::{Digest, Sha256};
 use std::fmt;
-use std::io::{self, Read as _};
+use std::io;
 use std::net::IpAddr;
 #[cfg(target_os = "linux")]
 use std::net::SocketAddr;
@@ -122,27 +122,56 @@ pub(crate) fn read_bounded_regular_file(
             format!("{label} '{}' must be a regular file", path.display()),
         ));
     }
-    let cap = meta.len().min(max_bytes).min(usize::MAX as u64) as usize;
-    let mut buf = Vec::with_capacity(cap);
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                format!("failed to read {label} '{}': {e}", path.display()),
-            )
-        })?;
-    if buf.len() as u64 > max_bytes {
-        zeroize_bytes(&mut buf);
-        return Err(io::Error::new(
+    let contents = read_clearing(file, meta.len(), max_bytes).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("failed to read {label} '{}': {e}", path.display()),
+        )
+    })?;
+    contents.ok_or_else(|| {
+        io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
                 "{label} '{}' exceeds maximum size ({max_bytes} bytes)",
                 path.display()
             ),
-        ));
+        )
+    })
+}
+
+/// Read everything, or `None` if that is more than `max_bytes`. What was read is cleared from memory
+/// if it is not returned, and so are buffers that turn out to be too small.
+fn read_clearing(
+    mut source: impl io::Read,
+    expected_len: u64,
+    max_bytes: u64,
+) -> io::Result<Option<Vec<u8>>> {
+    let max_len = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    // One byte more shows whether there is more.
+    let max_buffer = max_len.saturating_add(1);
+    let expected_len = usize::try_from(expected_len).unwrap_or(usize::MAX);
+    let mut buf = ZeroizingBytes::new(vec![0; expected_len.saturating_add(1).min(max_buffer)]);
+    let mut len = 0;
+    while len <= max_len {
+        if len == buf.0.len() {
+            let size = len.saturating_mul(2).max(4096).min(max_buffer);
+            let mut larger = Vec::with_capacity(size);
+            larger.extend_from_slice(&buf);
+            larger.resize(size, 0);
+            buf = ZeroizingBytes::new(larger);
+        }
+        match source.read(&mut buf.0[len..]) {
+            Ok(0) => {
+                let mut contents = std::mem::take(&mut buf.0);
+                contents.truncate(len);
+                return Ok(Some(contents));
+            }
+            Ok(n) => len += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
     }
-    Ok(buf)
+    Ok(None)
 }
 
 /// Decode a single ASCII hexadecimal nibble (`0-9`, `a-f`, `A-F`).
@@ -1040,6 +1069,49 @@ mod tests {
             assert!(!shared.eq(&a, &c));
         }
         assert_eq!(count.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn contents_that_are_not_returned_are_cleared() {
+        /// Returns up to three bytes at a time, then an error if there is one.
+        struct Source<'a>(&'a [u8], Option<io::ErrorKind>);
+        impl io::Read for Source<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.0.is_empty() {
+                    if let Some(kind) = self.1.take() {
+                        return Err(kind.into());
+                    }
+                }
+                let n = self.0.len().min(buf.len()).min(3);
+                buf[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+        let read = |contents: &[u8], error, expected_len, max| {
+            let before = CLEARED_BYTES.get();
+            let result = read_clearing(Source(contents, error), expected_len, max);
+            (result, CLEARED_BYTES.get() - before)
+        };
+        let secret = &b"secret".repeat(2000)[..];
+        let len = secret.len();
+        let max = len as u64;
+
+        let (result, cleared) = read(secret, None, max, max);
+        assert_eq!((result.unwrap().as_deref(), cleared), (Some(secret), 0));
+        let (result, _) = read(secret, Some(io::ErrorKind::Interrupted), max, max);
+        assert_eq!(result.unwrap().as_deref(), Some(secret));
+        // It has grown since its size was read.
+        for expected_len in [0, 10, max - 1] {
+            let (result, cleared) = read(secret, None, expected_len, 2 * max);
+            assert_eq!(result.unwrap().as_deref(), Some(secret));
+            assert!(cleared > expected_len as usize, "the smaller buffers");
+        }
+        let (result, cleared) = read(secret, Some(io::ErrorKind::Other), max, max);
+        assert!(result.is_err() && cleared >= len);
+        let (result, cleared) = read(secret, None, max, max - 1);
+        assert!(result.unwrap().is_none() && cleared >= len);
+        assert_eq!(read(b"", None, 0, 0).0.unwrap().as_deref(), Some(&b""[..]));
     }
 
     #[test]
