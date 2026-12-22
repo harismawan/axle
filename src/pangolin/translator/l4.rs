@@ -139,7 +139,24 @@ fn resolve_tcp_route_tls(
 }
 
 type CompiledTcpTransport =
-    Result<Option<Arc<crate::proxy::l4::tcp::TcpUpstreamTransport>>, String>;
+    Result<Option<Arc<crate::proxy::l4::tcp::TcpUpstreamTransport>>, TcpTransportError>;
+
+#[derive(Debug, Clone)]
+pub(super) struct TcpTransportError {
+    message: String,
+    /// The settings are fine, but a certificate or key file cannot be loaded, perhaps only while it
+    /// is being replaced.
+    local_files: bool,
+}
+
+impl From<String> for TcpTransportError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            local_files: false,
+        }
+    }
+}
 
 const MAX_L4_SERVICE_DEPTH: usize = 8;
 /// Distinct server addresses one weighted service may resolve to.
@@ -557,7 +574,8 @@ pub(super) fn compile_tcp_upstream_transport(
         return Err(format!(
             "unsupported TCP serversTransport option(s) {:?}",
             abbreviate_keys(t.extra.keys())
-        ));
+        )
+        .into());
     }
     let parse_dur = |raw: &Option<String>, label: &str| -> Result<Option<Duration>, String> {
         match raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -589,34 +607,51 @@ pub(super) fn compile_tcp_upstream_transport(
     let mut fp = Sha256::new();
     fp.update(format!("{dial_timeout:?}|{keep_alive:?}|{termination_delay:?}|").as_bytes());
 
+    let file_error = |message: String| TcpTransportError {
+        message,
+        local_files: true,
+    };
     let tls = if servers_use_tls {
         let tcfg = t.tls.clone().unwrap_or_default();
         if !tcfg.extra.is_empty() {
             return Err(format!(
                 "unsupported serversTransport.tls option(s) {:?}",
                 abbreviate_keys(tcfg.extra.keys())
-            ));
+            )
+            .into());
         }
         if tcfg
             .peer_cert_uri
             .as_deref()
             .is_some_and(|u| !u.trim().is_empty())
         {
-            return Err("serversTransport.tls.peerCertURI is not supported".into());
+            return Err("serversTransport.tls.peerCertURI is not supported"
+                .to_string()
+                .into());
         }
         let mut ca_files = Vec::new();
         let mut ca_pems = Vec::new();
         for raw in &tcfg.root_cas {
             let entry = raw.trim();
             if entry.is_empty() {
-                return Err("empty serversTransport.tls.rootCAs entry".into());
+                return Err("empty serversTransport.tls.rootCAs entry"
+                    .to_string()
+                    .into());
             }
             if entry.contains("-----BEGIN ") {
+                crate::tls::load_root_cert_store_from_bytes(
+                    entry.as_bytes(),
+                    "inline rootCA",
+                    "serversTransport.tls.rootCAs",
+                )
+                .map_err(|e| e.to_string())?;
                 ca_pems.push(entry.to_string());
                 fp.update(entry.as_bytes());
             } else if t_scope == ProviderScope::Http {
                 return Err(
-                    "remote @http serversTransport.tls.rootCAs may only contain inline PEM".into(),
+                    "remote @http serversTransport.tls.rootCAs may only contain inline PEM"
+                        .to_string()
+                        .into(),
                 );
             } else {
                 let bytes = crate::tls::read_bounded_tls_file(
@@ -624,18 +659,29 @@ pub(super) fn compile_tcp_upstream_transport(
                     "serversTransport.tls.rootCAs",
                     crate::tls::MAX_TLS_FILE_BYTES,
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| file_error(e.to_string()))?;
                 fp.update(&bytes);
                 ca_files.push(entry.to_string());
             }
         }
         let (client_cert_file, client_key_file) = match tcfg.certificates.first() {
             Some(_) if t_scope == ProviderScope::Http => {
-                return Err("remote @http serversTransport.tls.certificates is disallowed".into());
+                return Err(
+                    "remote @http serversTransport.tls.certificates is disallowed"
+                        .to_string()
+                        .into(),
+                );
             }
             Some(c) => {
                 let (cf, kf) = (c.cert_file.trim(), c.key_file.trim());
-                let (cert_pem, key_pem) = super::services::read_transport_client_cert_pair(cf, kf)?;
+                let are_paths = [cf, kf]
+                    .iter()
+                    .all(|p| !p.is_empty() && !p.contains("-----BEGIN"));
+                let (cert_pem, key_pem) = super::services::read_transport_client_cert_pair(cf, kf)
+                    .map_err(|message| TcpTransportError {
+                        message,
+                        local_files: are_paths,
+                    })?;
                 fp.update(&cert_pem);
                 fp.update(&*key_pem);
                 (Some(cf.to_string()), Some(kf.to_string()))
@@ -659,6 +705,7 @@ pub(super) fn compile_tcp_upstream_transport(
             None => None,
         };
         let has_custom_cas = !ca_files.is_empty() || !ca_pems.is_empty();
+        let uses_files = !ca_files.is_empty() || client_cert_file.is_some();
         let insecure = tcfg
             .insecure_skip_verify
             .unwrap_or(!has_custom_cas && opts.insecure_skip_verify);
@@ -672,7 +719,10 @@ pub(super) fn compile_tcp_upstream_transport(
             server_name: None,
             insecure_skip_verify: insecure,
         })
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| TcpTransportError {
+            message: e.to_string(),
+            local_files: uses_files,
+        })?;
         Some(crate::proxy::l4::tcp::TcpUpstreamTls {
             connector: tokio_rustls::TlsConnector::from(Arc::new(client_cfg)),
             server_name,
@@ -867,32 +917,34 @@ pub(super) fn translate_l4_state(
                         .clone(),
                     None => Ok(None),
                 };
+                let tls_mode = match &router.tls {
+                    None => TcpTlsMode::None,
+                    Some(t) if t.passthrough => TcpTlsMode::Passthrough,
+                    Some(_) => TcpTlsMode::Terminate,
+                };
+                if tls_mode == TcpTlsMode::Passthrough && resolved.tls {
+                    tcp_router_errors.entry(qualified_name).or_default().push(
+                        "tls.passthrough cannot be combined with TLS upstream servers".into(),
+                    );
+                    continue;
+                }
+                let mut files_missing = false;
                 let transport = match transport {
                     Ok(t) => t,
                     Err(e) => {
                         reject_l4_router(
                             tcp_router_errors,
                             "tcp",
-                            qualified_name,
-                            &format!("invalid TCP serversTransport: {e}"),
+                            qualified_name.clone(),
+                            &format!("invalid TCP serversTransport: {}", e.message),
                         );
-                        continue;
+                        if !e.local_files {
+                            continue;
+                        }
+                        files_missing = true;
+                        None
                     }
                 };
-
-                let tls_mode = match &router.tls {
-                    None => TcpTlsMode::None,
-                    Some(t) if t.passthrough => TcpTlsMode::Passthrough,
-                    Some(_) => TcpTlsMode::Terminate,
-                };
-                if tls_mode == TcpTlsMode::Passthrough
-                    && transport.as_ref().is_some_and(|t| t.tls.is_some())
-                {
-                    tcp_router_errors.entry(qualified_name).or_default().push(
-                        "tls.passthrough cannot be combined with TLS upstream servers".into(),
-                    );
-                    continue;
-                }
                 let (tls_auth, tcp_tls_opts) = if tls_mode == TcpTlsMode::Terminate {
                     resolve_tcp_route_tls(
                         router.tls.as_ref().and_then(|t| t.options.as_deref()),
@@ -926,6 +978,14 @@ pub(super) fn translate_l4_state(
                         .or_default()
                         .push("TCP middleware failed to compile (router failing closed)".into());
                 }
+                // Stay bound and reject new connections until the files can be loaded. Closing the
+                // port would cut open tunnels, and leaving out the route would hand its connections
+                // to another router.
+                let compiled_mws = if files_missing {
+                    Arc::new([CompiledTcpMiddleware::RejectAll]) as Arc<[_]>
+                } else {
+                    compiled_mws
+                };
 
                 let mut bound_any_ep = false;
                 let mut bound_terminating_tcp_port = false;

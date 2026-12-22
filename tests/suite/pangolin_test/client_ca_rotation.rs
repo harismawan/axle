@@ -1,5 +1,4 @@
-//! Client CA files and upstream client certificates replaced on disk while `axle pangolin` is
-//! running.
+//! Certificate and key files replaced on disk while `axle pangolin` is running.
 
 use super::*;
 use axle::pangolin::controller::PangolinControllerHandles;
@@ -312,6 +311,113 @@ async fn unrelated_reloads_keep_the_tls_state() {
     eventually!(endpoints() == before + 1, "unrelated router added");
     assert_eq!(gw.tls_generation(), generation);
     assert!(gw.https_ok(&gw.client(&ca, &[])).await);
+}
+
+/// Echoes over TLS for as long as a connection is open.
+async fn spawn_tls_tunnel_backend(cert: &str, key: &str) -> SocketAddr {
+    let acceptor = build_tls_acceptor_for_pem(cert, key);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                if let Ok(stream) = acceptor.accept(sock).await {
+                    let (mut read, mut write) = tokio::io::split(stream);
+                    let mut buf = [0u8; 64];
+                    while let Ok(n @ 1..) = read.read(&mut buf).await {
+                        let _ = write.write_all(&buf[..n]).await;
+                        let _ = write.flush().await;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// Send `data` through a plain connection and expect it back.
+async fn echoes(stream: &mut TcpStream, data: &[u8]) -> bool {
+    let mut buf = vec![0u8; data.len()];
+    stream.write_all(data).await.is_ok()
+        && tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut buf))
+            .await
+            .is_ok_and(|r| r.is_ok())
+        && buf == data
+}
+
+#[tokio::test]
+async fn tcp_tunnels_survive_while_an_upstream_ca_file_is_missing() {
+    let gw = Gateway::start("upstream", "https", &ClientCa::new()).await;
+    // A listener that is removed cuts its tunnels at once.
+    gw.handles
+        .l4_manager
+        .drain_timeout_ms()
+        .store(0, Ordering::SeqCst);
+    let (cert, key) = generate_self_signed_pem_pair("up.example.com");
+    let backend = spawn_tls_tunnel_backend(&cert, &key).await;
+    let (fallback, _stop_fallback) = spawn_plain_tcp_echo_backend("fallback").await;
+    let ca_path = gw.dir.join("up-ca.pem");
+    std::fs::write(&ca_path, &cert).unwrap();
+
+    let mut dynamic: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&gw.dynamic_config).unwrap()).unwrap();
+    let port = find_free_tcp_port();
+    let router = |service: &str, priority: i64| {
+        serde_json::json!({
+            "rule": "HostSNI(`*`)",
+            "service": service,
+            "priority": priority,
+            "entryPoints": [format!("tcp-{port}")]
+        })
+    };
+    let tcp = &mut dynamic["tcp"];
+    tcp["serversTransports"] = serde_json::json!({ "up": { "tls": {
+        "serverName": "up.example.com", "rootCAs": [ca_path]
+    } } });
+    tcp["routers"]["up"] = router("up", 10);
+    tcp["routers"]["fallback"] = router("fallback", 1);
+    tcp["services"]["up"] = serde_json::json!({ "loadBalancer": {
+        "serversTransport": "up",
+        "servers": [{ "address": backend.to_string(), "tls": true }]
+    } });
+    tcp["services"]["fallback"] = serde_json::json!({ "loadBalancer": {
+        "servers": [{ "address": fallback.to_string() }]
+    } });
+    std::fs::write(&gw.dynamic_config, dynamic.to_string()).unwrap();
+
+    let open = async || TcpStream::connect(("127.0.0.1", port)).await;
+    let works = async || match open().await {
+        Ok(mut stream) => echoes(&mut stream, b"ping").await,
+        Err(_) => false,
+    };
+    let errors = || {
+        let snapshot = gw.handles.traefik_api_snapshot.load();
+        snapshot.tcp_routers["up@file"].error.len()
+    };
+    eventually!(works().await, "TLS upstream reachable");
+    let mut tunnel = open().await.unwrap();
+    assert!(echoes(&mut tunnel, b"before").await);
+
+    std::fs::remove_file(&ca_path).unwrap();
+    eventually!(errors() == 1, "the failure is reported");
+    for _ in 0..5 {
+        let mut refused = open().await.expect("the port stays open");
+        let _ = refused.write_all(b"ping").await;
+        let mut answer = Vec::new();
+        let _ = refused.read_to_end(&mut answer).await;
+        assert!(
+            answer.is_empty(),
+            "closed without an answer, not even from the other router: {answer:?}"
+        );
+        assert!(echoes(&mut tunnel, b"meanwhile").await);
+        tokio::time::sleep(POLL).await;
+    }
+
+    std::fs::write(&ca_path, &cert).unwrap();
+    eventually!(works().await, "new connections work again");
+    assert_eq!(errors(), 0);
+    assert!(echoes(&mut tunnel, b"after").await);
 }
 
 #[tokio::test]

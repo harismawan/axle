@@ -1581,7 +1581,13 @@ mod tests {
         });
         let reload = || {
             let tr = translate_with(file.clone(), json!({}), &opts());
-            let ports: BTreeSet<u16> = tr.l4_state.tcp_ports.keys().copied().collect();
+            let accepts = |port: u16| {
+                let set = &tr.l4_state.tcp_ports[&port];
+                !set.routes
+                    .iter()
+                    .any(|r| *r.middlewares == [CompiledTcpMiddleware::RejectAll])
+            };
+            let tcp = [accepts(7001), accepts(7002)];
             let names: Vec<_> = tr.route_specs.iter().map(|r| r.0.clone()).collect();
             let state = compile_gateway(tr);
             let status = |name: &str| {
@@ -1590,20 +1596,102 @@ mod tests {
             };
             let http = ["mtls", "health", "errors", "http", "h2c", "plain"]
                 .map(|name| status(&format!("{name}@file")));
-            (http, ports.into_iter().collect::<Vec<_>>())
+            (http, tcp)
         };
         assert_eq!(
             reload(),
             (
                 [Some(503), Some(503), Some(500), None, None, None],
-                vec![7002]
+                [false, true]
             )
         );
         std::fs::write(path("key.pem"), id.signing_key.serialize_pem()).unwrap();
-        assert_eq!(reload(), ([None; 6], vec![7001, 7002]));
+        assert_eq!(reload(), ([None; 6], [true, true]));
         std::fs::remove_file(path("key.pem")).unwrap();
         let unreadable = [Some(503), Some(503), Some(500), Some(503), Some(503), None];
-        assert_eq!(reload(), (unreadable, vec![7002]));
+        assert_eq!(reload(), (unreadable, [false, true]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tcp_routers_with_unloadable_files_keep_their_place_and_reject() {
+        let dir = std::env::temp_dir().join(format!("axle_unloadable_tcp_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+        let ca = self_signed_pem("ca.example.com");
+        std::fs::write(path("ca.pem"), &ca).unwrap();
+        std::fs::write(path("broken.pem"), "no certificate").unwrap();
+
+        let router = |service: &str, tls: Value| {
+            json!({
+                "rule": "HostSNI(`a.example.com`)",
+                "service": service,
+                "entryPoints": ["tcp-7001", "websecure"],
+                "priority": 1000,
+                "tls": tls
+            })
+        };
+        // Returns the names of the routes on the port in order, `!` marking those that reject.
+        let routes = |tls: Value, router_tls: Value| {
+            let file = json!({ "tcp": {
+                "serversTransports": { "t": { "tls": tls } },
+                "routers": { "r": router("s", router_tls) },
+                "services": { "s": { "loadBalancer": {
+                    "serversTransport": "t",
+                    "servers": [{ "address": "127.0.0.1:1", "tls": true }]
+                } } }
+            } });
+            let http = json!({ "tcp": {
+                "routers": { "other": {
+                    "rule": "HostSNI(`a.example.com`)", "service": "o", "entryPoints": ["tcp-7001"]
+                } },
+                "services": { "o": { "loadBalancer": {
+                    "servers": [{ "address": "127.0.0.1:2" }]
+                } } }
+            } });
+            let out = translate_with(file, http, &opts());
+            assert!(out.https_tcp_passthrough.is_empty());
+            let failed = out.api_snapshot.tcp_routers["r@file"]
+                .error
+                .iter()
+                .any(|e| {
+                    e.contains("invalid TCP serversTransport") || e.contains("cannot be combined")
+                });
+            let names: Vec<String> = out.l4_state.tcp_ports[&7001]
+                .routes
+                .iter()
+                .map(|r| {
+                    let rejects = *r.middlewares == [CompiledTcpMiddleware::RejectAll];
+                    format!("{}{}", if rejects { "!" } else { "" }, r.router_name)
+                })
+                .collect();
+            (names.join(" "), failed)
+        };
+        let kept = |rejecting: &str| (format!("{rejecting}r@file other@http"), true);
+        let gone = ("other@http".to_string(), true);
+        let cas = |entries: Value| routes(json!({ "rootCAs": entries }), Value::Null);
+        assert_eq!(
+            cas(json!([path("ca.pem")])),
+            ("r@file other@http".into(), false)
+        );
+        for file in ["missing.pem", "broken.pem"] {
+            assert_eq!(cas(json!([path("ca.pem"), path(file)])), kept("!"));
+        }
+        let identity = |cert: &str, key: &str| {
+            let certs = json!([{ "certFile": cert, "keyFile": key }]);
+            routes(json!({ "certificates": certs }), json!({}))
+        };
+        assert_eq!(identity(&path("ca.pem"), &path("missing.pem")), kept("!"));
+        assert_eq!(identity(&path("ca.pem"), &path("ca.pem")), kept("!"));
+
+        // Settings that no file can fix.
+        assert_eq!(cas(json!([ca.replace('M', "!")])), gone);
+        assert_eq!(cas(json!([ca.replace('M', "!"), path("ca.pem")])), gone);
+        assert_eq!(identity(&ca, &path("missing.pem")), gone);
+        assert_eq!(identity("", &path("missing.pem")), gone);
+        let passthrough = json!({ "passthrough": true });
+        let missing = json!({ "rootCAs": [path("missing.pem")] });
+        assert_eq!(routes(missing, passthrough), gone);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
