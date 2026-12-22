@@ -31,8 +31,8 @@ pub(super) enum PluginResolution<T> {
     Failed(String),
 }
 
-/// Work allowed for expanding nested service references, per router and per translation. One
-/// unit is a service, a listed child, a nested server, or 256 bytes of copied configuration.
+/// Work allowed for resolving services, per router and per translation. One
+/// unit is a service, a listed child, a server, or 256 bytes of copied configuration.
 /// Each provider's routers draw on their own total, so remote config cannot starve `@file`.
 const MAX_ROUTER_RESOLUTION_COST: usize = 65_536;
 const MAX_TOTAL_RESOLUTION_COST: usize = 1 << 20;
@@ -43,19 +43,21 @@ pub(super) struct ResolutionBudget<'a> {
 }
 
 impl ResolutionBudget<'_> {
-    /// Returns `false`, permanently for this router, once either limit is exceeded.
+    /// Returns `false`, permanently for this router, once either limit is exceeded. An overrun
+    /// uses up what the router had left, so repeating it across routers drains the total too.
     pub(super) fn charge(&self, units: usize, bytes: usize) -> bool {
         let cost = units.saturating_add(bytes / 256);
-        let (Some(router), Some(total)) = (
-            self.router.get().checked_sub(cost),
-            self.total.get().checked_sub(cost),
-        ) else {
-            self.router.set(0);
-            return false;
-        };
-        self.router.set(router);
-        self.total.set(total);
-        true
+        let left = self.router.get();
+        let within = cost <= left && cost <= self.total.get();
+        let used = if within { cost } else { left.max(1) };
+        self.router.set(left.saturating_sub(used));
+        self.total.set(self.total.get().saturating_sub(used));
+        if !within {
+            tracing::warn!(
+                "Traefik service references expand to too much configuration; failing closed"
+            );
+        }
+        within
     }
 }
 
@@ -550,31 +552,34 @@ impl<'a> ScopedRegistry<'a> {
         owner: ProviderScope,
         depth: usize,
     ) -> (Vec<(String, ProviderScope)>, bool) {
+        const MAX_FLATTENED_MIDDLEWARES: usize = 1024;
         if depth > 8 {
             return (Vec::new(), true);
         }
-        let mut out = Vec::with_capacity(names.len());
-        let mut broken_chain = false;
+        let mut out = Vec::with_capacity(names.len().min(MAX_FLATTENED_MIDDLEWARES));
         for raw in names {
+            // A broken chain fails the router, so stop there instead of expanding further.
+            if out.len() >= MAX_FLATTENED_MIDDLEWARES {
+                return (out, true);
+            }
             if let Some((mw, mw_scope)) = self.resolve_middleware(raw, owner) {
                 if let Some(chain) = &mw.chain {
                     let has_sibling = mw.has_any_non_chain_field();
                     if chain.middlewares.is_empty() || !mw.extra.is_empty() || has_sibling {
-                        broken_chain = true;
-                        continue;
+                        return (out, true);
                     }
                     let (sub, sub_broken) =
                         self.flatten_middlewares(&chain.middlewares, mw_scope, depth + 1);
-                    if sub_broken {
-                        broken_chain = true;
-                    }
                     out.extend(sub);
+                    if sub_broken {
+                        return (out, true);
+                    }
                     continue;
                 }
             }
             out.push((raw.clone(), owner));
         }
-        (out, broken_chain)
+        (out, false)
     }
 
     pub(super) fn refers_to_same_middleware(

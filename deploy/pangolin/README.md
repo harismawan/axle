@@ -27,6 +27,7 @@
 - Precedence: explicit flags, then the imported file, then environment variables and defaults. List flags such as `--trusted-proxies` add to the imported values.
 - Settings without an Axle equivalent print a `warning: --traefik-config: ...` line on stderr. Review these once when migrating.
 - `forwardedHeaders.insecure` and `proxyProtocol.insecure` are never imported; name the proxies instead.
+- `api` is imported only with `insecure: true`. A secure Traefik API needs a router to `api@internal`, which Axle does not have; pass `--traefik-api` to serve it on `--admin-listen`.
 - `serversTransport.insecureSkipVerify: true` is imported and disables upstream certificate verification globally, as in Traefik. Add `--verify-upstream-tls` to keep verification on.
 - Imported on/off flags have no "off" form, except that `--verify-upstream-tls` cancels `--insecure-skip-verify` and `--no-tls` drops the imported redirect and HTTP/3. Edit the Traefik file to turn others off.
 - If `accessLog.filePath` is imported (for example `/var/log/traefik/access.log`), mount that directory as a volume: the Compose service uses a read-only root filesystem.

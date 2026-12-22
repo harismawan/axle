@@ -1629,6 +1629,48 @@ mod tests {
         assert_eq!(health.repick_weighted(&servers, &weights, 0, 0, now), 0);
     }
 
+    #[tokio::test]
+    async fn connects_spread_an_ejected_share_by_weight() {
+        let heavy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let light = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let servers = [
+            "127.0.0.1:1".to_string(),
+            light.local_addr().unwrap().to_string(),
+            heavy.local_addr().unwrap().to_string(),
+        ];
+        for listener in [heavy, light] {
+            tokio::spawn(async move { while listener.accept().await.is_ok() {} });
+        }
+        let weights = L4Weights::new(vec![1000, 1, 4]);
+        let health = TcpPassiveHealth::default();
+        health.mark_failed_for(&servers[0], Instant::now(), Duration::from_secs(60));
+        let rr = AtomicUsize::new(0);
+        let (_tx, mut shutdown) = watch::channel(false);
+        let mut heavy_hits = 0;
+        for _ in 0..200 {
+            let targets = TcpTargets {
+                servers: &servers,
+                weights: Some(&weights),
+                sticky_ip: false,
+            };
+            let (_, addr) = connect_upstream_tcp_failover(
+                targets,
+                "10.0.0.1:1".parse().unwrap(),
+                &rr,
+                &health,
+                TcpDialOptions::default(),
+                &mut shutdown,
+            )
+            .await
+            .unwrap();
+            heavy_hits += u32::from(addr == servers[2]);
+        }
+        assert!(
+            (130..=185).contains(&heavy_hits),
+            "expected about 160, got {heavy_hits}"
+        );
+    }
+
     #[test]
     fn long_dial_timeout_leaves_budget_for_failover() {
         let s = Duration::from_secs;

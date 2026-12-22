@@ -954,11 +954,13 @@ impl HostHealthPool {
     }
 }
 
-/// How long peers keep a host out after `HostDown`: until this node's next probe can refresh it.
+/// How long peers keep a host out after `HostDown`: until this node's next probe, including its
+/// timeout, can refresh it.
 fn host_down_ttl(hc: &HealthCheckConfig) -> Duration {
     hc.interval
         .max(hc.unhealthy_interval.unwrap_or(hc.interval))
         .saturating_mul(hc.healthy_threshold.max(1))
+        .saturating_add(hc.timeout)
 }
 
 /// Fixed-rate schedule that skips missed ticks instead of bursting.

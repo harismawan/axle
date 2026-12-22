@@ -145,6 +145,10 @@ impl<'a> Section<'a> {
         }
     }
 
+    fn warn_at(&self, path: &str, msg: &str) {
+        self.warnings.borrow_mut().push(format!("{path}: {msg}"));
+    }
+
     fn warn(&self, key: &str, msg: &str) {
         self.warnings
             .borrow_mut()
@@ -324,10 +328,13 @@ fn import_entry_points(root: &Section<'_>, args: &mut Args) -> Result<Vec<EntryP
             })
         });
 
-    let metrics_ep = root
-        .section("metrics")
-        .section("prometheus")
-        .string("entryPoint");
+    let metrics = root.section("metrics");
+    let metrics_ep = metrics.has("prometheus").then(|| {
+        metrics
+            .section("prometheus")
+            .string("entryPoint")
+            .unwrap_or_else(|| "traefik".into())
+    });
     let api_listen = (root.section("api").bool("insecure") == Some(true))
         .then(|| internal_listen(&eps).to_string());
     let mut encoded_slash: Vec<bool> = Vec::new();
@@ -661,7 +668,11 @@ fn import_api_and_ping(root: &Section<'_>, eps: &[EntryPoint], args: &mut Args) 
     if api.bool("insecure") == Some(true) {
         args.value("--traefik-api-listen", internal_listen(eps));
     } else if root.has("api") {
-        args.flag("--traefik-api");
+        // Serving it on an imported listener would expose what Traefik keeps behind a router.
+        root.warn_at(
+            "api",
+            "not served: Traefik only exposes a secure API through a router to api@internal, which Axle does not support; add --traefik-api to serve it on --admin-listen",
+        );
     }
     api.finish();
 
@@ -765,7 +776,7 @@ fn import_metrics(root: &Section<'_>, args: &mut Args) {
         let prom = metrics.section("prometheus");
         prom.ignore(&LABEL_OPTIONS);
         if let Some(ep) = prom.string("entryPoint") {
-            if ["web", "websecure", "traefik"].contains(&ep.to_ascii_lowercase().as_str()) {
+            if ["web", "websecure"].contains(&ep.to_ascii_lowercase().as_str()) {
                 prom.warn(
                     "entryPoint",
                     "/metrics is served on --admin-listen and --traefik-api-listen only",
@@ -1125,19 +1136,27 @@ certificatesResolvers: {r: {acme: {storage: /le/certs.json, dnsChallenge: {provi
 
     #[test]
     fn metrics_on_the_traefik_entry_point_keep_a_dedicated_listener() {
-        let import = import_traefik_static_config(
-            "entryPoints: {web: {address: ':80'}, websecure: {address: ':443'}, traefik: {address: ':8082'}}\n\
-             metrics: {prometheus: {entryPoint: traefik}}\n",
-        )
+        for prometheus in ["{entryPoint: traefik}", "{}"] {
+            let import = import_traefik_static_config(&format!(
+            "api: {{dashboard: false}}\n\
+             entryPoints: {{web: {{address: ':80'}}, websecure: {{address: ':443'}}, traefik: {{address: ':8082'}}}}\n\
+             metrics: {{prometheus: {prometheus}}}\n",
+        ))
         .unwrap();
-        assert!(import
-            .args
-            .iter()
-            .any(|a| a == "--admin-listen=0.0.0.0:8082"));
-        assert!(!import
-            .args
-            .iter()
-            .any(|a| a.starts_with("--tcp-entrypoint")));
+            assert!(!import.args.iter().any(|a| a.starts_with("--traefik-api")));
+            assert!(import
+                .warnings
+                .iter()
+                .any(|w| w.starts_with("api: not served")));
+            assert!(import
+                .args
+                .iter()
+                .any(|a| a == "--admin-listen=0.0.0.0:8082"));
+            assert!(!import
+                .args
+                .iter()
+                .any(|a| a.starts_with("--tcp-entrypoint")));
+        }
     }
 
     #[test]

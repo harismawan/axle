@@ -1,6 +1,8 @@
 use super::*;
+use std::cell::RefCell;
+use std::rc::Rc;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct ServicePlan {
     pub(super) backends: Vec<BackendConfig>,
     pub(super) fallback_backends: Vec<BackendConfig>,
@@ -13,6 +15,8 @@ pub(super) struct ServicePlan {
     /// Rejected configuration: a parent `weighted` service must not hand this child's share to
     /// its siblings.
     pub(super) invalid: bool,
+    /// Approximate size of the backend configuration, charged whenever a parent copies it.
+    bytes: usize,
 }
 
 impl ServicePlan {
@@ -373,28 +377,69 @@ struct ServiceResolveCtx<'a> {
     host_override: Option<&'a str>,
     clear_host: bool,
     budget: &'a ResolutionBudget<'a>,
+    resolved: &'a RefCell<HashMap<*const TraefikHttpService, Rc<ServicePlan>>>,
 }
 
-/// `(units, bytes)` copied when a load balancer is reached through a nested reference.
-fn nested_load_balancer_cost(
-    lb: &TraefikHttpLoadBalancer,
+impl ServiceResolveCtx<'_> {
+    /// Copy a shared plan, or `None` when the copy would exceed the budget.
+    fn copy_plan(&self, plan: &ServicePlan) -> Option<ServicePlan> {
+        self.budget.charge(1, plan.bytes).then(|| plan.clone())
+    }
+}
+
+/// Length of the serialized backends: unlike a sum over chosen fields, it cannot miss one.
+fn backend_config_bytes(plan: &ServicePlan) -> usize {
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    let parts = (
+        &plan.backends,
+        &plan.fallback_backends,
+        &plan.mirror,
+        &plan.extra_mirrors,
+    );
+    match serde_json::to_writer(&mut counter, &parts) {
+        Ok(()) => counter.0,
+        Err(_) => usize::MAX,
+    }
+}
+
+/// `(units, bytes)` read while resolving `svc` itself, excluding the services it references.
+fn own_resolution_cost(
+    svc: &TraefikHttpService,
     scope: ProviderScope,
     reg: &ScopedRegistry<'_>,
 ) -> (usize, usize) {
-    let urls: usize = lb.servers.iter().map(|s| s.url.len()).sum();
-    let health: usize = lb.health_check.as_ref().map_or(0, |hc| {
-        hc.path.as_deref().map_or(0, str::len)
-            + hc.headers
-                .iter()
-                .map(|(k, v)| k.len() + v.len())
-                .sum::<usize>()
-    });
-    let pems: usize = lb
-        .servers_transport
-        .as_deref()
-        .and_then(|t| reg.resolve_http_transport(t.trim(), scope))
-        .map_or(0, |(t, _)| t.root_cas.iter().map(String::len).sum());
-    (lb.servers.len(), urls + health + pems)
+    let mut units = 1;
+    let mut bytes = 0;
+    if let Some(w) = &svc.weighted {
+        units += w.services.len();
+        bytes += w.services.iter().map(|e| e.name.len()).sum::<usize>();
+    }
+    if let Some(m) = &svc.mirroring {
+        units += m.mirrors.len();
+        bytes += m.mirrors.iter().map(|e| e.name.len()).sum::<usize>();
+    }
+    if let Some(lb) = &svc.load_balancer {
+        units += lb.servers.len();
+        bytes += lb.servers.iter().map(|s| s.url.len()).sum::<usize>();
+        if let Some(name) = &lb.servers_transport {
+            bytes += name.len();
+            if let Some((t, _)) = reg.resolve_http_transport(name.trim(), scope) {
+                bytes += t.root_cas.iter().map(String::len).sum::<usize>();
+                bytes += t.server_name.as_deref().map_or(0, str::len);
+            }
+        }
+    }
+    (units, bytes)
 }
 
 pub(super) fn build_backend_for_service(
@@ -412,78 +457,94 @@ pub(super) fn build_backend_for_service(
         host_override,
         clear_host,
         budget: &budget,
+        resolved: &RefCell::default(),
     };
     let mut visited = Vec::with_capacity(MAX_SERVICE_RESOLUTION_DEPTH + 1);
-    resolve_service_plan(svc, svc_scope, &ctx, 0, &mut visited)
+    let plan = resolve_service_plan(svc, svc_scope, &ctx, 0, &mut visited);
+    Rc::unwrap_or_clone(plan)
 }
 
+/// Resolve a service once per router; repeated references share the result.
 fn resolve_service_plan(
     svc: &TraefikHttpService,
     svc_scope: ProviderScope,
     ctx: &ServiceResolveCtx<'_>,
     depth: usize,
     visited: &mut Vec<*const TraefikHttpService>,
-) -> ServicePlan {
+) -> Rc<ServicePlan> {
     let svc_ptr = svc as *const TraefikHttpService;
+    if let Some(plan) = ctx.resolved.borrow().get(&svc_ptr) {
+        return Rc::clone(plan);
+    }
     if depth > MAX_SERVICE_RESOLUTION_DEPTH || visited.contains(&svc_ptr) {
         warn!(
             depth,
             provider = svc_scope.tag(),
             "cyclic or overly deep Traefik HTTP service reference; failing closed with 503"
         );
-        return ServicePlan::cyclic_error();
+        return Rc::new(ServicePlan::cyclic_error());
     }
 
-    let references = svc.weighted.as_ref().map_or(0, |w| w.services.len())
-        + svc.mirroring.as_ref().map_or(0, |m| m.mirrors.len());
-    // A directly referenced load balancer is not multiplied, so its servers are free.
-    let (servers, bytes) = match &svc.load_balancer {
-        Some(lb) if depth > 0 => nested_load_balancer_cost(lb, svc_scope, ctx.reg),
-        _ => (0, 0),
+    let (units, bytes) = own_resolution_cost(svc, svc_scope, ctx.reg);
+    let mut plan = if ctx.budget.charge(units, bytes) {
+        visited.push(svc_ptr);
+        let plan = build_service_plan(svc, svc_scope, ctx, depth, visited);
+        visited.pop();
+        plan
+    } else {
+        ServicePlan::invalid()
     };
-    if !ctx.budget.charge(1 + references + servers, bytes) {
-        warn!(
-            provider = svc_scope.tag(),
-            "nested Traefik HTTP services expand to too much configuration; failing closed with 503"
-        );
-        return ServicePlan::invalid();
+    if plan.cyclic {
+        return Rc::new(plan);
     }
-
-    let active_kinds = usize::from(svc.load_balancer.is_some())
-        + usize::from(svc.weighted.is_some())
-        + usize::from(svc.mirroring.is_some())
-        + usize::from(svc.failover.is_some());
-    if active_kinds != 1 {
-        if active_kinds > 1 {
-            warn!(
-                provider = svc_scope.tag(),
-                "Traefik HTTP service specifies multiple conflicting service types; failing closed with 503"
-            );
-        }
-        return ServicePlan::invalid();
+    plan.bytes = backend_config_bytes(&plan);
+    if svc.load_balancer.is_some() && !ctx.budget.charge(0, plan.bytes) {
+        plan = ServicePlan::invalid();
     }
+    let plan = Rc::new(plan);
+    ctx.resolved.borrow_mut().insert(svc_ptr, Rc::clone(&plan));
+    plan
+}
 
-    visited.push(svc_ptr);
-    let plan = if let Some(lb) = &svc.load_balancer {
-        build_load_balancer_plan(
+fn build_service_plan(
+    svc: &TraefikHttpService,
+    svc_scope: ProviderScope,
+    ctx: &ServiceResolveCtx<'_>,
+    depth: usize,
+    visited: &mut Vec<*const TraefikHttpService>,
+) -> ServicePlan {
+    match (
+        &svc.load_balancer,
+        &svc.weighted,
+        &svc.mirroring,
+        &svc.failover,
+    ) {
+        (Some(lb), None, None, None) => build_load_balancer_plan(
             lb,
             svc_scope,
             ctx.reg,
             ctx.opts,
             ctx.host_override,
             ctx.clear_host,
-        )
-    } else if let Some(weighted) = &svc.weighted {
-        build_weighted_plan(weighted, svc_scope, ctx, depth, visited)
-    } else if let Some(mirroring) = &svc.mirroring {
-        build_mirroring_plan(mirroring, svc_scope, ctx, depth, visited)
-    } else if let Some(failover) = &svc.failover {
-        build_failover_plan(failover, svc_scope, ctx, depth, visited)
-    } else {
-        ServicePlan::invalid()
-    };
-    visited.pop();
-    plan
+        ),
+        (None, Some(weighted), None, None) => {
+            build_weighted_plan(weighted, svc_scope, ctx, depth, visited)
+        }
+        (None, None, Some(mirroring), None) => {
+            build_mirroring_plan(mirroring, svc_scope, ctx, depth, visited)
+        }
+        (None, None, None, Some(failover)) => {
+            build_failover_plan(failover, svc_scope, ctx, depth, visited)
+        }
+        (None, None, None, None) => ServicePlan::invalid(),
+        _ => {
+            warn!(
+                provider = svc_scope.tag(),
+                "Traefik HTTP service specifies multiple conflicting service types; failing closed with 503"
+            );
+            ServicePlan::invalid()
+        }
+    }
 }
 
 pub(super) fn build_load_balancer_plan(
@@ -637,6 +698,10 @@ pub(super) fn build_load_balancer_plan(
             .map(str::trim)
             .filter(|sn| {
                 if sn.is_empty() {
+                    return false;
+                }
+                if sn.len() > 253 {
+                    warn!("ignoring overlong Pangolin serversTransport serverName");
                     return false;
                 }
                 if rustls::pki_types::ServerName::try_from((*sn).to_string()).is_ok() {
@@ -904,6 +969,7 @@ pub(super) fn build_load_balancer_plan(
         static_status: None,
         cyclic: false,
         invalid: false,
+        bytes: 0,
     }
 }
 
@@ -914,8 +980,8 @@ fn build_weighted_plan(
     depth: usize,
     visited: &mut Vec<*const TraefikHttpService>,
 ) -> ServicePlan {
-    let mut resolved_children: Vec<(u32, BackendConfig, Option<Duration>)> = Vec::new();
-    let mut child_fallbacks: Vec<BackendConfig> = Vec::new();
+    let mut resolved_children: Vec<(u32, Rc<ServicePlan>)> = Vec::new();
+    let mut has_fallbacks = false;
     let mut unknown: Vec<&str> = Vec::new();
     for entry in &weighted.services {
         let child_weight = entry.weight.unwrap_or(1);
@@ -933,12 +999,16 @@ fn build_weighted_plan(
         if child_plan.invalid {
             return ServicePlan::invalid();
         }
-        child_fallbacks.extend(child_plan.fallback_backends);
-        if let Some(backend) = child_plan.backends.into_iter().next() {
-            if !backend.hosts.is_empty() {
-                resolved_children.push((child_weight, backend, child_plan.endpoint_timeout));
-            }
+        has_fallbacks |= !child_plan.fallback_backends.is_empty();
+        let Some(backend) = child_plan.backends.first().filter(|b| !b.hosts.is_empty()) else {
+            continue;
+        };
+        // Every reference contributes its own copy of the child's host list.
+        let host_bytes = backend.hosts.iter().map(|h| h.url().len()).sum();
+        if !ctx.budget.charge(backend.hosts.len(), host_bytes) {
+            return ServicePlan::invalid();
         }
+        resolved_children.push((child_weight, child_plan));
     }
 
     if let Some(first) = unknown.first() {
@@ -956,18 +1026,26 @@ fn build_weighted_plan(
 
     // Children share one host pool, so a fallback attached to a mixed pool would also receive
     // the siblings' failed requests. It is only equivalent to Traefik with a single child.
-    if resolved_children.len() > 1 && !child_fallbacks.is_empty() {
+    let keep_fallbacks = has_fallbacks && resolved_children.len() == 1;
+    if has_fallbacks && !keep_fallbacks {
         warn!(
             provider = svc_scope.tag(),
             "failover fallbacks nested under a weighted service with several children are not used"
         );
-        child_fallbacks.clear();
     }
 
     // Fail closed if weighted children have incompatible transport/TLS/Host policies so we never
     // silently downgrade TLS verification, drop custom rootCAs/mTLS, or mix protocol modes.
-    let first = &resolved_children[0].1;
-    if resolved_children.iter().skip(1).any(|(_, b, _)| {
+    let first_plan = Rc::clone(&resolved_children[0].1);
+    let first = &first_plan.backends[0];
+    // Repeated references share one plan, so compare each distinct plan once.
+    let mut seen = std::collections::HashSet::from([Rc::as_ptr(&first_plan)]);
+    let others: Vec<&BackendConfig> = resolved_children
+        .iter()
+        .filter(|(_, plan)| seen.insert(Rc::as_ptr(plan)))
+        .map(|(_, plan)| &plan.backends[0])
+        .collect();
+    if others.iter().any(|b| {
         b.http2_only != first.http2_only
             || b.http1_only != first.http1_only
             || b.tls != first.tls
@@ -983,11 +1061,8 @@ fn build_weighted_plan(
 
     let pool_policy =
         |b: &BackendConfig| serde_json::json!([b.lb_strategy, b.health_check, b.outlier_detection]);
-    if resolved_children
-        .iter()
-        .skip(1)
-        .any(|(_, b, _)| pool_policy(b) != pool_policy(first))
-    {
+    let first_policy = pool_policy(first);
+    if others.iter().any(|b| pool_policy(b) != first_policy) {
         warn!(
             provider = svc_scope.tag(),
             "weighted children use different strategy/healthCheck/passiveHealthCheck settings; the first child's apply to all"
@@ -1002,8 +1077,9 @@ fn build_weighted_plan(
     // exact w_{i,j} / S_i share. Finally divide all raw weights by their overall GCD.
     let child_sums: Vec<u128> = resolved_children
         .iter()
-        .map(|(_, b, _)| {
-            b.hosts
+        .map(|(_, plan)| {
+            plan.backends[0]
+                .hosts
                 .iter()
                 .map(|h| h.weight().max(1) as u128)
                 .sum::<u128>()
@@ -1025,11 +1101,11 @@ fn build_weighted_plan(
     let exact_entries: Option<Vec<(String, u128)>> = if !lcm_overflowed {
         let mut entries = Vec::new();
         let mut overflowed = false;
-        'exact: for ((child_weight, backend, _), child_sum) in
+        'exact: for ((child_weight, plan), child_sum) in
             resolved_children.iter().zip(child_sums.iter().copied())
         {
             let factor = common_lcm / child_sum;
-            for h in &backend.hosts {
+            for h in &plan.backends[0].hosts {
                 let hw = h.weight().max(1) as u128;
                 match (*child_weight as u128)
                     .checked_mul(hw)
@@ -1053,10 +1129,10 @@ fn build_weighted_plan(
         None => {
             // Uniform scaled fallback so no child is asymmetrically clamped on u128 overflow.
             let mut entries = Vec::new();
-            for ((child_weight, backend, _), child_sum) in
+            for ((child_weight, plan), child_sum) in
                 resolved_children.iter().zip(child_sums.iter().copied())
             {
-                for h in &backend.hosts {
+                for h in &plan.backends[0].hosts {
                     let hw = h.weight().max(1) as u128;
                     let raw = ((*child_weight as u128)
                         .saturating_mul(hw)
@@ -1096,8 +1172,14 @@ fn build_weighted_plan(
         });
     }
 
-    let endpoint_timeout = resolved_children.iter().filter_map(|(_, _, t)| *t).max();
-    let mut combined_backend = resolved_children.remove(0).1;
+    let endpoint_timeout = resolved_children
+        .iter()
+        .filter_map(|(_, plan)| plan.endpoint_timeout)
+        .max();
+    let Some(mut copied) = ctx.copy_plan(&first_plan) else {
+        return ServicePlan::invalid();
+    };
+    let mut combined_backend = copied.backends.swap_remove(0);
     combined_backend.hosts = combined_hosts;
 
     let sticky_cookie = weighted
@@ -1107,7 +1189,11 @@ fn build_weighted_plan(
 
     ServicePlan {
         backends: vec![combined_backend],
-        fallback_backends: child_fallbacks,
+        fallback_backends: if keep_fallbacks {
+            copied.fallback_backends
+        } else {
+            Vec::new()
+        },
         mirror: None,
         extra_mirrors: Vec::new(),
         sticky_cookie,
@@ -1115,6 +1201,7 @@ fn build_weighted_plan(
         static_status: None,
         cyclic: false,
         invalid: false,
+        bytes: 0,
     }
 }
 
@@ -1134,7 +1221,7 @@ fn build_mirroring_plan(
         );
         return ServicePlan::status(503);
     };
-    let mut plan = resolve_service_plan(primary_svc, primary_scope, ctx, depth + 1, visited);
+    let plan = resolve_service_plan(primary_svc, primary_scope, ctx, depth + 1, visited);
     if plan.cyclic {
         return ServicePlan::cyclic_error();
     }
@@ -1145,6 +1232,9 @@ fn build_mirroring_plan(
             ServicePlan::status(503)
         };
     }
+    let Some(mut plan) = ctx.copy_plan(&plan) else {
+        return ServicePlan::invalid();
+    };
 
     const MAX_MIRROR_CAP: usize = 1024 * 1024;
     let max_body_size = match mirroring.max_body_size {
@@ -1176,7 +1266,14 @@ fn build_mirroring_plan(
         if mirror_plan.cyclic {
             return ServicePlan::cyclic_error();
         }
-        if let Some(mirror_backend) = mirror_plan.backends.into_iter().next() {
+        if mirror_plan.invalid {
+            return ServicePlan::invalid();
+        }
+        if !mirror_plan.backends.is_empty() {
+            let Some(mut copied) = ctx.copy_plan(&mirror_plan) else {
+                return ServicePlan::invalid();
+            };
+            let mirror_backend = copied.backends.swap_remove(0);
             let cfg = MirrorConfig {
                 backend: mirror_backend,
                 percentage: (m.percent.min(100)) as f64,
@@ -1229,6 +1326,14 @@ fn build_failover_plan(
         .into_iter()
         .flatten()
         .any(|p| p.invalid);
+    let copy = |plan: Option<Rc<ServicePlan>>| match plan {
+        Some(p) => ctx.copy_plan(&p).map(Some),
+        None => Some(None),
+    };
+    let (Some(primary_plan), Some(fallback_plan)) = (copy(primary_plan), copy(fallback_plan))
+    else {
+        return ServicePlan::invalid();
+    };
     match (primary_plan, fallback_plan) {
         (Some(mut primary), Some(fallback)) if !primary.backends.is_empty() => {
             primary.fallback_backends.extend(fallback.backends);

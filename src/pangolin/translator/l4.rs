@@ -1,4 +1,6 @@
 use super::*;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 pub(super) fn compile_tcp_ip_allow_list(
     source_range: &[String],
@@ -186,7 +188,7 @@ impl L4TransportRef {
 /// Merge weighted children into distinct servers with relative weights: each child receives
 /// `weight / sum(weights)`, divided among its servers by their own weights.
 pub(super) fn merge_weighted_l4_children(
-    children: Vec<(u32, ResolvedL4Service)>,
+    children: &[(u32, Rc<ResolvedL4Service>)],
 ) -> Result<(Vec<String>, Vec<u32>), String> {
     use crate::util::{gcd_u128, lcm_u128};
     // Keeps `child weight * server weight * factor`, summed over all targets, within `u128`.
@@ -206,15 +208,15 @@ pub(super) fn merge_weighted_l4_children(
         })
         .unwrap_or(MAX_COMMON);
 
-    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut index: HashMap<&str, usize> = HashMap::new();
     let mut servers: Vec<String> = Vec::new();
     let mut raw: Vec<u128> = Vec::new();
-    for ((child_weight, child), sum) in children.into_iter().zip(sums) {
+    for ((child_weight, child), sum) in children.iter().zip(sums) {
         let factor = (common / sum.max(1)).max(1);
-        for (i, server) in child.servers.into_iter().enumerate() {
+        for (i, server) in child.servers.iter().enumerate() {
             let own = child.weights.as_ref().map_or(1, |w| u128::from(w[i]));
-            let share = u128::from(child_weight) * own * factor;
-            match index.get(&server) {
+            let share = u128::from(*child_weight) * own * factor;
+            match index.get(server.as_str()) {
                 Some(&at) => raw[at] += share,
                 None => {
                     if servers.len() >= MAX_L4_WEIGHTED_TARGETS {
@@ -222,8 +224,8 @@ pub(super) fn merge_weighted_l4_children(
                             "weighted service exceeds {MAX_L4_WEIGHTED_TARGETS} distinct servers"
                         ));
                     }
-                    index.insert(server.clone(), servers.len());
-                    servers.push(server);
+                    index.insert(server, servers.len());
+                    servers.push(server.clone());
                     raw.push(share);
                 }
             }
@@ -239,31 +241,59 @@ pub(super) fn merge_weighted_l4_children(
     Ok((servers, weights))
 }
 
-fn charge_l4_resolution(
-    budget: &ResolutionBudget<'_>,
-    depth: usize,
-    servers: &[crate::pangolin::traefik_types::TraefikL4Server],
-    weighted: Option<&crate::pangolin::traefik_types::TraefikL4WeightedService>,
-) -> Result<(), String> {
-    if depth > MAX_L4_SERVICE_DEPTH {
-        return Err("cyclic or overly deep weighted service reference".into());
+/// Per-router resolution state. Each service is resolved once and shared between references.
+struct L4ResolveCtx<'a> {
+    file_cfg: &'a TraefikDynamicConfig,
+    http_cfg: &'a TraefikDynamicConfig,
+    reg: &'a ScopedRegistry<'a>,
+    budget: ResolutionBudget<'a>,
+    resolved: RefCell<HashMap<*const (), Rc<ResolvedL4Service>>>,
+}
+
+impl L4ResolveCtx<'_> {
+    fn charge(&self, units: usize, bytes: usize) -> Result<(), String> {
+        if self.budget.charge(units, bytes) {
+            Ok(())
+        } else {
+            Err("expands to too much configuration".into())
+        }
     }
-    if servers
-        .iter()
-        .any(|s| s.address.trim().len() > MAX_L4_ADDRESS_BYTES)
-    {
-        return Err(format!(
-            "has a server address longer than {MAX_L4_ADDRESS_BYTES} bytes"
-        ));
+
+    fn enter(
+        &self,
+        depth: usize,
+        servers: &[crate::pangolin::traefik_types::TraefikL4Server],
+        weighted: Option<&crate::pangolin::traefik_types::TraefikL4WeightedService>,
+    ) -> Result<(), String> {
+        if depth > MAX_L4_SERVICE_DEPTH {
+            return Err("cyclic or overly deep weighted service reference".into());
+        }
+        if servers
+            .iter()
+            .any(|s| s.address.trim().len() > MAX_L4_ADDRESS_BYTES)
+        {
+            return Err(format!(
+                "has a server address longer than {MAX_L4_ADDRESS_BYTES} bytes"
+            ));
+        }
+        let children = weighted.map_or(&[][..], |w| &w.services);
+        self.charge(
+            1 + servers.len() + children.len(),
+            servers.iter().map(|s| s.address.len()).sum::<usize>()
+                + children.iter().map(|c| c.name.len()).sum::<usize>(),
+        )
     }
-    // A directly referenced load balancer is not multiplied, so its servers are free.
-    let nested = if depth > 0 { servers.len() } else { 0 };
-    let bytes = nested * MAX_L4_ADDRESS_BYTES / 4;
-    let children = weighted.map_or(0, |w| w.services.len());
-    if !budget.charge(1 + children + nested, bytes) {
-        return Err("nested weighted services expand to too much configuration".into());
+
+    /// Merge weighted children, charging every reference for the servers it contributes.
+    fn merge(
+        &self,
+        children: &[(u32, Rc<ResolvedL4Service>)],
+    ) -> Result<(Vec<String>, Vec<u32>), String> {
+        for (_, child) in children {
+            self.charge(child.servers.len(), 0)?;
+        }
+        merge_weighted_l4_children(children)
     }
-    Ok(())
 }
 
 fn lookup_tcp_service<'a>(
@@ -322,24 +352,24 @@ fn lookup_udp_service<'a>(
     }
 }
 
-pub(super) fn resolve_tcp_service(
-    file_cfg: &TraefikDynamicConfig,
-    http_cfg: &TraefikDynamicConfig,
-    reg: &ScopedRegistry<'_>,
+fn resolve_tcp_service(
+    ctx: &L4ResolveCtx<'_>,
     (svc, scope): (
         &crate::pangolin::traefik_types::TraefikTcpService,
         ProviderScope,
     ),
     depth: usize,
-    budget: &ResolutionBudget<'_>,
-) -> Result<ResolvedL4Service, String> {
-    charge_l4_resolution(
-        budget,
+) -> Result<Rc<ResolvedL4Service>, String> {
+    let key = std::ptr::from_ref(svc).cast::<()>();
+    if let Some(hit) = ctx.resolved.borrow().get(&key) {
+        return Ok(Rc::clone(hit));
+    }
+    ctx.enter(
         depth,
         svc.load_balancer.as_ref().map_or(&[], |lb| &lb.servers),
         svc.weighted.as_ref(),
     )?;
-    match (&svc.load_balancer, &svc.weighted) {
+    let resolved = match (&svc.load_balancer, &svc.weighted) {
         (Some(lb), None) => {
             let live = || lb.servers.iter().filter(|s| !s.address.trim().is_empty());
             let servers: Vec<String> = live().map(|s| s.address.trim().to_string()).collect();
@@ -358,40 +388,38 @@ pub(super) fn resolve_tcp_service(
                 .map(|t| L4TransportRef {
                     name: t.to_string(),
                     owner: scope,
-                    resolved_in: reg.resolve_tcp_transport(t, scope).map(|(_, s)| s),
+                    resolved_in: ctx.reg.resolve_tcp_transport(t, scope).map(|(_, s)| s),
                 });
-            Ok(ResolvedL4Service {
+            ResolvedL4Service {
                 servers,
                 weights: None,
                 tls,
                 transport,
                 sticky: lb.sticky.is_some(),
-            })
+            }
         }
         (None, Some(weighted)) => {
-            let mut children: Vec<(u32, ResolvedL4Service)> = Vec::new();
+            let mut children: Vec<(u32, Rc<ResolvedL4Service>)> = Vec::new();
             for entry in &weighted.services {
                 let w = entry.weight.unwrap_or(1);
                 if w == 0 {
                     continue;
                 }
-                let child = lookup_tcp_service(file_cfg, http_cfg, &entry.name, scope)
+                let child = lookup_tcp_service(ctx.file_cfg, ctx.http_cfg, &entry.name, scope)
                     .ok_or_else(|| format!("references unknown service \"{}\"", entry.name))?;
-                children.push((
-                    w,
-                    resolve_tcp_service(file_cfg, http_cfg, reg, child, depth + 1, budget)?,
-                ));
+                children.push((w, resolve_tcp_service(ctx, child, depth + 1)?));
             }
             let Some((_, first)) = children.first() else {
                 return Err("weighted service has no children".into());
             };
-            let compatible = |c: &ResolvedL4Service| {
-                c.tls == first.tls
-                    && match (&c.transport, &first.transport) {
-                        (Some(a), Some(b)) => a.same_target(b),
-                        (None, None) => true,
-                        _ => false,
-                    }
+            let compatible = |c: &Rc<ResolvedL4Service>| {
+                Rc::ptr_eq(c, first)
+                    || c.tls == first.tls
+                        && match (&c.transport, &first.transport) {
+                            (Some(a), Some(b)) => a.same_target(b),
+                            (None, None) => true,
+                            _ => false,
+                        }
             };
             if !children.iter().all(|(_, c)| compatible(c)) {
                 return Err(
@@ -400,32 +428,36 @@ pub(super) fn resolve_tcp_service(
                 );
             }
             let (tls, transport) = (first.tls, first.transport.clone());
-            let (servers, weights) = merge_weighted_l4_children(children)?;
-            Ok(ResolvedL4Service {
+            let (servers, weights) = ctx.merge(&children)?;
+            ResolvedL4Service {
                 servers,
                 weights: Some(weights),
                 tls,
                 transport,
                 sticky: false,
-            })
+            }
         }
-        (Some(_), Some(_)) => Err("specifies both loadBalancer and weighted".into()),
-        (None, None) => Err("has no loadBalancer or weighted".into()),
-    }
+        (Some(_), Some(_)) => return Err("specifies both loadBalancer and weighted".into()),
+        (None, None) => return Err("has no loadBalancer or weighted".into()),
+    };
+    let resolved = Rc::new(resolved);
+    ctx.resolved.borrow_mut().insert(key, Rc::clone(&resolved));
+    Ok(resolved)
 }
 
-pub(super) fn resolve_udp_service(
-    file_cfg: &TraefikDynamicConfig,
-    http_cfg: &TraefikDynamicConfig,
+fn resolve_udp_service(
+    ctx: &L4ResolveCtx<'_>,
     (svc, scope): (
         &crate::pangolin::traefik_types::TraefikUdpService,
         ProviderScope,
     ),
     depth: usize,
-    budget: &ResolutionBudget<'_>,
-) -> Result<ResolvedL4Service, String> {
-    charge_l4_resolution(
-        budget,
+) -> Result<Rc<ResolvedL4Service>, String> {
+    let key = std::ptr::from_ref(svc).cast::<()>();
+    if let Some(hit) = ctx.resolved.borrow().get(&key) {
+        return Ok(Rc::clone(hit));
+    }
+    ctx.enter(
         depth,
         svc.load_balancer.as_ref().map_or(&[], |lb| &lb.servers),
         svc.weighted.as_ref(),
@@ -441,20 +473,17 @@ pub(super) fn resolve_udp_service(
             (servers, None, lb.sticky.is_some())
         }
         (None, Some(weighted)) => {
-            let mut children: Vec<(u32, ResolvedL4Service)> = Vec::new();
+            let mut children: Vec<(u32, Rc<ResolvedL4Service>)> = Vec::new();
             for entry in &weighted.services {
                 let w = entry.weight.unwrap_or(1);
                 if w == 0 {
                     continue;
                 }
-                let child = lookup_udp_service(file_cfg, http_cfg, &entry.name, scope)
+                let child = lookup_udp_service(ctx.file_cfg, ctx.http_cfg, &entry.name, scope)
                     .ok_or_else(|| format!("references unknown service \"{}\"", entry.name))?;
-                children.push((
-                    w,
-                    resolve_udp_service(file_cfg, http_cfg, child, depth + 1, budget)?,
-                ));
+                children.push((w, resolve_udp_service(ctx, child, depth + 1)?));
             }
-            let (servers, weights) = merge_weighted_l4_children(children)?;
+            let (servers, weights) = ctx.merge(&children)?;
             (servers, Some(weights), false)
         }
         (Some(_), Some(_)) => return Err("specifies both loadBalancer and weighted".into()),
@@ -463,13 +492,15 @@ pub(super) fn resolve_udp_service(
     if servers.is_empty() {
         return Err("has no servers".into());
     }
-    Ok(ResolvedL4Service {
+    let resolved = Rc::new(ResolvedL4Service {
         servers,
         weights,
         tls: false,
         transport: None,
         sticky,
-    })
+    });
+    ctx.resolved.borrow_mut().insert(key, Rc::clone(&resolved));
+    Ok(resolved)
 }
 
 /// Compile a TCP `serversTransport` into runtime dial/TLS settings. Returns `Ok(None)` when the
@@ -694,14 +725,14 @@ pub(super) fn translate_l4_state(
                         .push(format!("the service \"{}\" does not exist", router.service));
                     continue;
                 };
-                let resolved = match resolve_tcp_service(
+                let resolve_ctx = L4ResolveCtx {
                     file_cfg,
                     http_cfg,
                     reg,
-                    (svc, svc_scope),
-                    0,
-                    &reg.service_budget(scope),
-                ) {
+                    budget: reg.service_budget(scope),
+                    resolved: RefCell::default(),
+                };
+                let resolved = match resolve_tcp_service(&resolve_ctx, (svc, svc_scope), 0) {
                     Ok(r) => r,
                     Err(e) => {
                         tcp_router_errors
@@ -711,9 +742,10 @@ pub(super) fn translate_l4_state(
                         continue;
                     }
                 };
-                let servers = resolved.servers;
+                let servers = resolved.servers.clone();
                 let weights = resolved
                     .weights
+                    .clone()
                     .map(|w| Arc::new(crate::proxy::l4::L4Weights::new(w)));
                 let sticky_ip = resolved.sticky;
 
@@ -945,13 +977,14 @@ pub(super) fn translate_l4_state(
                         .push(format!("the service \"{}\" does not exist", router.service));
                     continue;
                 };
-                let resolved = match resolve_udp_service(
+                let resolve_ctx = L4ResolveCtx {
                     file_cfg,
                     http_cfg,
-                    (svc, svc_scope),
-                    0,
-                    &reg.service_budget(scope),
-                ) {
+                    reg,
+                    budget: reg.service_budget(scope),
+                    resolved: RefCell::default(),
+                };
+                let resolved = match resolve_udp_service(&resolve_ctx, (svc, svc_scope), 0) {
                     Ok(r) => r,
                     Err(e) => {
                         udp_router_errors
@@ -961,7 +994,7 @@ pub(super) fn translate_l4_state(
                         continue;
                     }
                 };
-                let servers = resolved.servers;
+                let servers = resolved.servers.clone();
                 let mut bound_any_udp = false;
                 for ep in &router.entry_points {
                     if let Some(port) =

@@ -1350,16 +1350,18 @@ http:
 
 #[test]
 fn weighted_l4_children_keep_exact_shares() {
-    let child = |servers: &[String]| super::l4::ResolvedL4Service {
-        servers: servers.to_vec(),
-        weights: None,
-        tls: false,
-        transport: None,
-        sticky: false,
+    let child = |servers: &[String]| {
+        std::rc::Rc::new(super::l4::ResolvedL4Service {
+            servers: servers.to_vec(),
+            weights: None,
+            tls: false,
+            transport: None,
+            sticky: false,
+        })
     };
     let names = |n: usize| (0..n).map(|i| format!("s{i}:1")).collect::<Vec<_>>();
     let a = ["a:1".to_string()];
-    let (servers, weights) = super::l4::merge_weighted_l4_children(vec![
+    let (servers, weights) = super::l4::merge_weighted_l4_children(&[
         (3, child(&a)),
         (1, child(&names(2))),
         (1, child(&a)),
@@ -1369,12 +1371,11 @@ fn weighted_l4_children_keep_exact_shares() {
     assert_eq!(weights, [8, 1, 1], "duplicate servers add up");
 
     let (_, weights) =
-        super::l4::merge_weighted_l4_children(vec![(99, child(&a)), (1, child(&names(100)))])
-            .unwrap();
+        super::l4::merge_weighted_l4_children(&[(99, child(&a)), (1, child(&names(100)))]).unwrap();
     let total: u64 = weights.iter().map(|&w| u64::from(w)).sum();
     assert_eq!(u64::from(weights[0]) * 100, total * 99);
 
-    assert!(super::l4::merge_weighted_l4_children(vec![(1, child(&names(2000)))]).is_err());
+    assert!(super::l4::merge_weighted_l4_children(&[(1, child(&names(2000)))]).is_err());
 }
 
 #[test]
@@ -1446,7 +1447,12 @@ fn l4_weighted_fan_out_is_bounded_and_unknown_references_fail() {
     assert!(started.elapsed() < Duration::from_secs(5));
     let ports = &out.l4_state.tcp_ports;
     assert_eq!(ports[&41001].servers, ["10.0.0.1:1"]);
-    for port in [41002, 41003, 41004, 41006, 41007] {
+    assert_eq!(
+        ports[&41002].servers,
+        ["10.0.0.1:1"],
+        "shared children resolve once"
+    );
+    for port in [41003, 41004, 41006, 41007] {
         assert!(!ports.contains_key(&port), "{port} must fail closed");
     }
     let transport = ports[&41005].routes[0].transport.as_ref().unwrap();
@@ -1757,14 +1763,6 @@ fn http_service_fan_out_is_bounded() {
             json!({"weighted": {"services": vec![child; 10]}}),
         );
     }
-    services.insert(
-        "unknowns".into(),
-        json!({"weighted": {"services": vec![json!({"name": "nope"}); 5000]}}),
-    );
-    services.insert(
-        "many-unknowns".into(),
-        json!({"weighted": {"services": vec![json!({"name": "unknowns"}); 1000]}}),
-    );
     let empty = json!({"loadBalancer": {"servers": []}});
     services.insert("empty".into(), empty);
     services.insert(
@@ -1777,7 +1775,6 @@ fn http_service_fan_out_is_bounded() {
     );
     let cfg: TraefikDynamicConfig = serde_json::from_value(json!({"http": {
         "routers": {
-            "unknowns": {"rule": "Host(`u.example.com`)", "entryPoints": ["web"], "service": "many-unknowns"},
             "with-empty": {"rule": "Host(`e.example.com`)", "entryPoints": ["web"], "service": "with-empty"},
             "deep": {"rule": "Host(`d.example.com`)", "entryPoints": ["web"], "service": "s8"},
             "fine": {"rule": "Host(`f.example.com`)", "entryPoints": ["web"], "service": "s2"},
@@ -1792,9 +1789,8 @@ fn http_service_fan_out_is_bounded() {
         let idx = out.route_specs.iter().position(|r| r.0 == name).unwrap();
         out.gateway_config.endpoints[idx].static_status
     };
-    assert_eq!(status("deep@http"), Some(503));
+    assert_eq!(status("deep@http"), Some(503), "10^8 combined hosts");
     assert_eq!(status("fine@http"), None);
-    assert_eq!(status("unknowns@http"), Some(503));
     assert_eq!(
         status("with-empty@http"),
         None,
@@ -1803,26 +1799,100 @@ fn http_service_fan_out_is_bounded() {
 }
 
 #[test]
-fn remote_config_cannot_exhaust_the_local_resolution_budget() {
+fn resolution_budget_charges_overruns_and_separates_providers() {
+    let (file, http) = Default::default();
+    let reg = ScopedRegistry::new(&file, &http, &test_opts(), None, None);
+    let remote = || reg.service_budget(ProviderScope::Http);
+    let first = remote();
+    assert!(first.charge(65_000, 0));
+    assert!(
+        !first.charge(0, 1024 * 1024),
+        "bytes count against the router"
+    );
+    assert!(!first.charge(1, 0), "an overrun is final for the router");
+    let exhausted = (0..100).position(|_| !remote().charge(65_536, 0));
+    assert_eq!(exhausted, Some(14), "routers share one total per provider");
+    assert!(reg.service_budget(ProviderScope::File).charge(65_536, 0));
+}
+
+#[test]
+fn oversized_strings_and_repeated_references_stay_cheap() {
     use serde_json::json;
-    let wide = json!({"weighted": {"services": vec![json!({"name": "nope"}); 60_000]}});
-    let routers: serde_json::Map<String, serde_json::Value> = (0..40)
-        .map(|i| {
-            let router = json!({
-                "rule": format!("Host(`r{i}.example.com`)"), "entryPoints": ["web"], "service": "wide"
-            });
-            (format!("r{i}"), router)
-        })
-        .collect();
-    let remote: TraefikDynamicConfig = serde_json::from_value(json!({"http": {
-        "routers": routers, "services": {"wide": wide}
-    }}))
+    let long = "a".repeat(4 * 1024 * 1024);
+    let leaf = json!({"loadBalancer": {
+        "servers": [{"url": "http://10.0.0.1:80"}],
+        "healthCheck": {"path": "/", "hostname": long},
+    }});
+    let children = |name: &str| vec![json!({"name": name}); 20_000];
+    let host = |h: &str, svc: &str| json!({"rule": format!("Host(`{h}.example.com`)"), "entryPoints": ["web"], "service": svc});
+    let cfg: TraefikDynamicConfig = serde_json::from_value(json!({
+        "http": {
+            "routers": {
+                "fan": host("a", "fan"),
+                "mirrored": host("b", "mirrored"),
+                "ok": host("c", "ok-fan"),
+            },
+            "services": {
+                "leaf": leaf,
+                "ok-leaf": {"loadBalancer": {"servers": [{"url": "http://10.0.0.2:80"}]}},
+                "fan": {"weighted": {"services": children("leaf")}},
+                "ok-fan": {"weighted": {"services": children("ok-leaf")}},
+                "mirrored": {"mirroring": {
+                    "service": "ok-leaf",
+                    "mirrors": vec![json!({"name": "leaf", "percent": 1}); 20_000],
+                }},
+            },
+        },
+        "tcp": {
+            "routers": {"db": {"rule": "HostSNI(`*`)", "entryPoints": ["tcp-41100"], "service": "fan"}},
+            "services": {
+                "leaf": {"loadBalancer": {
+                    "serversTransport": long, "servers": [{"address": "10.0.0.1:1"}]
+                }},
+                "fan": {"weighted": {"services": children("leaf")}},
+            },
+        },
+    }))
     .unwrap();
-    let local: TraefikDynamicConfig = serde_json::from_value(json!({"tcp": {
-        "routers": {"db": {"rule": "HostSNI(`*`)", "entryPoints": ["tcp-41100"], "service": "db"}},
-        "services": {"db": {"loadBalancer": {"servers": [{"address": "10.0.0.1:1"}]}}}
-    }}))
-    .unwrap();
-    let out = translate_pangolin_configs(&local, &remote, &test_opts());
-    assert!(out.l4_state.tcp_ports.contains_key(&41100));
+    let started = std::time::Instant::now();
+    let out = translate_pangolin_configs(&TraefikDynamicConfig::default(), &cfg, &test_opts());
+    assert!(started.elapsed() < Duration::from_secs(20));
+    let status = |name: &str| {
+        let idx = out.route_specs.iter().position(|r| r.0 == name).unwrap();
+        out.gateway_config.endpoints[idx].static_status
+    };
+    assert_eq!(
+        status("mirrored@http"),
+        Some(503),
+        "each mirror needs its own copy"
+    );
+    assert_eq!(status("ok@http"), None);
+    assert_eq!(out.l4_state.tcp_ports[&41100].servers, ["10.0.0.1:1"]);
+}
+
+#[test]
+fn middleware_chain_fan_out_is_bounded() {
+    use serde_json::json;
+    let mut mws = serde_json::Map::new();
+    mws.insert("m0".into(), json!({"addPrefix": {"prefix": "/a"}}));
+    mws.insert("e0".into(), json!({"chain": {"middlewares": []}}));
+    for level in 1..=8 {
+        for kind in ["m", "e"] {
+            let prev = format!("{kind}{}", level - 1);
+            mws.insert(
+                format!("{kind}{level}"),
+                json!({"chain": {"middlewares": vec![prev; 50]}}),
+            );
+        }
+    }
+    let cfg: TraefikDynamicConfig =
+        serde_json::from_value(json!({"http": {"middlewares": mws}})).unwrap();
+    let empty = TraefikDynamicConfig::default();
+    let reg = ScopedRegistry::new(&empty, &cfg, &test_opts(), None, None);
+    let started = std::time::Instant::now();
+    let flatten = |name: &str| reg.flatten_middlewares(&[name.into()], ProviderScope::Http, 0);
+    assert_eq!(flatten("m1").0.len(), 50);
+    assert!(!flatten("m1").1);
+    assert!(flatten("m8").1 && flatten("e8").1);
+    assert!(started.elapsed() < Duration::from_secs(5));
 }
