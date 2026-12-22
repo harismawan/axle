@@ -482,9 +482,9 @@ fn server_name_for_addr(addr: &str) -> Option<rustls::pki_types::ServerName<'sta
 pub struct TcpRoute {
     pub router_name: String,
     pub entrypoint: String,
-    pub rule: crate::pangolin::tcp_rule::TraefikTcpRule,
+    pub rule: Arc<crate::pangolin::tcp_rule::TraefikTcpRule>,
     pub priority: i64,
-    pub servers: Vec<String>,
+    pub servers: Arc<[String]>,
     pub proxy_protocol: Option<ProxyProtocolOutVersion>,
     pub sticky_ip: bool,
     pub tls_mode: TcpTlsMode,
@@ -533,9 +533,9 @@ impl std::fmt::Debug for TcpRoute {
 pub struct TcpRouteSpec {
     pub router_name: String,
     pub entrypoint: String,
-    pub rule: crate::pangolin::tcp_rule::TraefikTcpRule,
+    pub rule: Arc<crate::pangolin::tcp_rule::TraefikTcpRule>,
     pub priority: i64,
-    pub servers: Vec<String>,
+    pub servers: Arc<[String]>,
     pub proxy_protocol: Option<ProxyProtocolOutVersion>,
     pub sticky_ip: bool,
     pub tls_mode: TcpTlsMode,
@@ -642,20 +642,17 @@ impl TcpRoute {
         } = self;
         *router_name == other.router_name
             && *entrypoint == other.entrypoint
-            && *rule == other.rule
+            && shared.eq(rule, &other.rule)
             && *priority == other.priority
-            && *servers == other.servers
+            && shared.eq(servers, &other.servers)
             && *proxy_protocol == other.proxy_protocol
             && *sticky_ip == other.sticky_ip
             && *tls_mode == other.tls_mode
             && tls_auth.same_policy(&other.tls_auth, shared)
-            && match (tls_options, &other.tls_options) {
-                (Some(a), Some(b)) => shared.eq(a, b),
-                (a, b) => a.is_none() && b.is_none(),
-            }
+            && shared.eq_option(tls_options, &other.tls_options)
             && shared.eq_with(middlewares, &other.middlewares, same_tcp_middlewares)
-            && *transport == other.transport
-            && *weights == other.weights
+            && shared.eq_option(transport, &other.transport)
+            && shared.eq_option(weights, &other.weights)
     }
 }
 
@@ -724,9 +721,8 @@ impl TcpTargets<'_> {
 }
 
 #[derive(Debug, Clone, Default)]
-#[cfg_attr(not(feature = "pangolin"), derive(PartialEq, Eq))]
 pub struct TcpTargetSet {
-    pub servers: Vec<String>,
+    pub servers: Arc<[String]>,
     pub weights: Option<Arc<L4Weights>>,
     pub proxy_protocol: Option<ProxyProtocolOutVersion>,
     pub sticky_ip: bool,
@@ -739,7 +735,6 @@ pub struct TcpTargetSet {
     pub routes: Vec<TcpRoute>,
 }
 
-#[cfg(feature = "pangolin")]
 impl TcpTargetSet {
     pub(crate) fn same_config(&self, other: &Self, shared: &mut crate::util::SharedEq) -> bool {
         // No `..`, so that a new field cannot be forgotten here.
@@ -750,26 +745,28 @@ impl TcpTargetSet {
             sticky_ip,
             router_name,
             entrypoint,
+            #[cfg(feature = "pangolin")]
             routes,
         } = self;
-        *servers == other.servers
-            && *weights == other.weights
+        #[cfg(feature = "pangolin")]
+        if !same_tcp_routes(routes, &other.routes, shared) {
+            return false;
+        }
+        shared.eq(servers, &other.servers)
+            && shared.eq_option(weights, &other.weights)
             && *proxy_protocol == other.proxy_protocol
             && *sticky_ip == other.sticky_ip
             && *router_name == other.router_name
             && *entrypoint == other.entrypoint
-            && same_tcp_routes(routes, &other.routes, shared)
     }
 }
 
-#[cfg(feature = "pangolin")]
 impl PartialEq for TcpTargetSet {
     fn eq(&self, other: &Self) -> bool {
         self.same_config(other, &mut Default::default())
     }
 }
 
-#[cfg(feature = "pangolin")]
 impl Eq for TcpTargetSet {}
 
 /// Bind `count` Linux `SO_REUSEPORT` non-blocking TCP sockets for thread-per-core L4 TCP scaling.
@@ -1902,7 +1899,7 @@ mod tests {
         let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let front_addr = front.local_addr().unwrap();
         let targets = Arc::new(ArcSwap::from_pointee(TcpTargetSet {
-            servers: vec![dead_addr.to_string(), live_addr.to_string()],
+            servers: [dead_addr.to_string(), live_addr.to_string()].into(),
             sticky_ip: false,
             ..Default::default()
         }));
@@ -1950,7 +1947,8 @@ mod tests {
     fn reload_comparison_notices_a_change_in_every_field() {
         use crate::tls::{TcpRouteTlsAuth, TlsServerOptions};
         let weights = |w: u32| Some(Arc::new(L4Weights::new(vec![w, 1])));
-        let rule = |raw: &str| crate::pangolin::tcp_rule::TraefikTcpRule::parse(raw).unwrap();
+        let rule =
+            |raw: &str| Arc::new(crate::pangolin::tcp_rule::TraefikTcpRule::parse(raw).unwrap());
         let allow = |net: &str| CompiledTcpMiddleware::IpAllowList([net.parse().unwrap()].into());
         let auth = |ca: &str, require| TcpRouteTlsAuth::ClientAuth {
             ca_entries: [ca.to_string()].into(),
@@ -1975,7 +1973,7 @@ mod tests {
                 entrypoint: "tcp-1".into(),
                 rule: rule("HostSNI(`a.example.com`)"),
                 priority: 1,
-                servers: vec!["127.0.0.1:1".into(), "127.0.0.1:2".into()],
+                servers: ["127.0.0.1:1".into(), "127.0.0.1:2".into()].into(),
                 proxy_protocol: None,
                 sticky_ip: false,
                 tls_mode: TcpTlsMode::Terminate,
@@ -1995,7 +1993,7 @@ mod tests {
         with("router_name", &|r| r.router_name.push('x'));
         with("entrypoint", &|r| r.entrypoint.push('x'));
         with("priority", &|r| r.priority = 2);
-        with("servers", &|r| r.servers.reverse());
+        with("servers", &|r| Arc::make_mut(&mut r.servers).reverse());
         with("sticky_ip", &|r| r.sticky_ip = true);
         with("rule", &|r| r.rule = rule("HostSNI(`b.example.com`)"));
         with("proxy_protocol", &|r| {
@@ -2037,7 +2035,7 @@ mod tests {
         }
 
         let set = || TcpTargetSet {
-            servers: vec!["127.0.0.1:1".into(), "127.0.0.1:2".into()],
+            servers: ["127.0.0.1:1".into(), "127.0.0.1:2".into()].into(),
             weights: weights(1),
             proxy_protocol: None,
             sticky_ip: false,
@@ -2052,7 +2050,7 @@ mod tests {
             change(&mut s);
             changed.push((field, s));
         };
-        with("servers", &|s| s.servers.reverse());
+        with("servers", &|s| Arc::make_mut(&mut s.servers).reverse());
         with("weights", &|s| s.weights = weights(2));
         with("proxy_protocol", &|s| {
             s.proxy_protocol = Some(ProxyProtocolOutVersion::V1)
@@ -2077,9 +2075,11 @@ mod tests {
         let route = TcpRoute::new(TcpRouteSpec {
             router_name: "r".into(),
             entrypoint: "tcp-1".into(),
-            rule: crate::pangolin::tcp_rule::TraefikTcpRule::parse("HostSNI(`*`)").unwrap(),
+            rule: crate::pangolin::tcp_rule::TraefikTcpRule::parse("HostSNI(`*`)")
+                .unwrap()
+                .into(),
             priority: 1,
-            servers: vec!["127.0.0.1:1".into()],
+            servers: ["127.0.0.1:1".into()].into(),
             proxy_protocol: None,
             sticky_ip: false,
             tls_mode: TcpTlsMode::Terminate,

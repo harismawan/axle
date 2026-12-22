@@ -743,11 +743,9 @@ pub(crate) fn form_urldecode(raw: &[u8]) -> String {
 
 /// Compares values shared through `Arc` by many owners, looking inside each distinct pair of
 /// allocations only once. Every compared `Arc` must outlive this memo.
-#[cfg(feature = "pangolin")]
 #[derive(Default)]
 pub(crate) struct SharedEq(std::collections::HashMap<(usize, usize), bool>);
 
-#[cfg(feature = "pangolin")]
 impl SharedEq {
     pub(crate) fn eq<T: PartialEq + ?Sized>(
         &mut self,
@@ -775,6 +773,18 @@ impl SharedEq {
         let result = same(a, b, self);
         self.0.insert(key, result);
         result
+    }
+
+    pub(crate) fn eq_option<T: PartialEq + ?Sized>(
+        &mut self,
+        a: &Option<std::sync::Arc<T>>,
+        b: &Option<std::sync::Arc<T>>,
+    ) -> bool {
+        match (a, b) {
+            (Some(a), Some(b)) => self.eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
     }
 }
 

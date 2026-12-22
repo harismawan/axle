@@ -20,9 +20,9 @@ const UDP_DNS_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 /// Maximum number of UDP datagrams drained per readiness wakeup / `recvmmsg` syscall.
 const UDP_RECV_BATCH: usize = 16;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct UdpTargetSet {
-    pub servers: Vec<String>,
+    pub servers: Arc<[String]>,
     pub weights: Option<Arc<L4Weights>>,
     pub sticky_ip: bool,
     pub router_name: Option<String>,
@@ -30,6 +30,22 @@ pub struct UdpTargetSet {
 }
 
 impl UdpTargetSet {
+    pub(crate) fn same_config(&self, other: &Self, shared: &mut crate::util::SharedEq) -> bool {
+        // No `..`, so that a new field cannot be forgotten here.
+        let Self {
+            servers,
+            weights,
+            sticky_ip,
+            router_name,
+            entrypoint,
+        } = self;
+        shared.eq(servers, &other.servers)
+            && shared.eq_option(weights, &other.weights)
+            && *sticky_ip == other.sticky_ip
+            && *router_name == other.router_name
+            && *entrypoint == other.entrypoint
+    }
+
     fn select<'a>(&'a self, peer: SocketAddr, rr: &AtomicUsize) -> Option<&'a str> {
         if self.servers.is_empty() {
             return None;
@@ -48,6 +64,14 @@ impl UdpTargetSet {
         Some(self.servers[idx].as_str())
     }
 }
+
+impl PartialEq for UdpTargetSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_config(other, &mut Default::default())
+    }
+}
+
+impl Eq for UdpTargetSet {}
 
 struct UdpSession {
     target_addr: String,
@@ -892,6 +916,35 @@ mod tests {
                 s4, s6,
                 "IPv4 {v4} and IPv4-mapped IPv6 {mapped} must hash to identical sticky backend"
             );
+        }
+    }
+
+    #[test]
+    fn reload_comparison_notices_a_change_in_every_field() {
+        // Built anew each time, so that equal values are not one allocation.
+        let set = || UdpTargetSet {
+            servers: ["127.0.0.1:1".to_string(), "127.0.0.1:2".to_string()].into(),
+            weights: Some(Arc::new(L4Weights::new(vec![1, 1]))),
+            sticky_ip: false,
+            router_name: Some("r".into()),
+            entrypoint: Some("udp-1".into()),
+        };
+        assert!(set() == set());
+        type Change = (&'static str, fn(&mut UdpTargetSet));
+        let changes: [Change; 6] = [
+            ("servers", |s| Arc::make_mut(&mut s.servers).reverse()),
+            ("weights", |s| {
+                s.weights = Some(Arc::new(L4Weights::new(vec![2, 1])))
+            }),
+            ("no weights", |s| s.weights = None),
+            ("sticky_ip", |s| s.sticky_ip = true),
+            ("router_name", |s| s.router_name = None),
+            ("entrypoint", |s| s.entrypoint = None),
+        ];
+        for (field, change) in changes {
+            let mut other = set();
+            change(&mut other);
+            assert!(set() != other, "{field}");
         }
     }
 }

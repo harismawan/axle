@@ -1121,8 +1121,8 @@ udp:
         .get(&51820)
         .expect("port 51820 UDP listener present");
     assert_eq!(
-        udp_51820.servers,
-        vec!["10.0.0.10:51820".to_string()],
+        *udp_51820.servers,
+        ["10.0.0.10:51820".to_string()],
         "remote @http UDP router must not overwrite @file UDP port"
     );
     assert_eq!(udp_51820.router_name.as_deref(), Some("local-wg@file"));
@@ -1354,7 +1354,7 @@ http:
 fn weighted_l4_children_keep_exact_shares() {
     let child = |servers: &[String]| {
         std::rc::Rc::new(super::l4::ResolvedL4Service {
-            servers: servers.to_vec(),
+            servers: servers.into(),
             weights: None,
             tls: false,
             transport: None,
@@ -1448,9 +1448,9 @@ fn l4_weighted_fan_out_is_bounded_and_unknown_references_fail() {
     let out = translate_pangolin_configs(&TraefikDynamicConfig::default(), &cfg, &test_opts());
     assert!(started.elapsed() < Duration::from_secs(5));
     let ports = &out.l4_state.tcp_ports;
-    assert_eq!(ports[&41001].servers, ["10.0.0.1:1"]);
+    assert_eq!(*ports[&41001].servers, ["10.0.0.1:1"]);
     assert_eq!(
-        ports[&41002].servers,
+        *ports[&41002].servers,
         ["10.0.0.1:1"],
         "shared children resolve once"
     );
@@ -1547,7 +1547,7 @@ udp:
     let l4 = &out.l4_state;
 
     let weighted = &l4.tcp_ports[&40001];
-    assert_eq!(weighted.servers, ["10.0.0.1:5432", "10.0.0.2:5432"]);
+    assert_eq!(*weighted.servers, ["10.0.0.1:5432", "10.0.0.2:5432"]);
     assert_eq!(weighted.weights.as_ref().unwrap().weights(), [2, 1]);
     assert!(
         !l4.tcp_ports.contains_key(&40002),
@@ -1577,7 +1577,7 @@ udp:
     assert!(transport.tls.as_ref().unwrap().server_name.is_some());
 
     let udp = &l4.udp_ports[&40053];
-    let mut udp_servers = udp.servers.clone();
+    let mut udp_servers = udp.servers.to_vec();
     udp_servers.sort();
     assert_eq!(udp_servers, vec!["10.0.1.1:53", "10.0.1.2:53"]);
 }
@@ -1927,7 +1927,7 @@ fn oversized_strings_and_repeated_references_stay_cheap() {
             "{name}: {errs:?}"
         );
     }
-    assert_eq!(out.l4_state.tcp_ports[&41100].servers, ["10.0.0.1:1"]);
+    assert_eq!(*out.l4_state.tcp_ports[&41100].servers, ["10.0.0.1:1"]);
 }
 
 #[test]
