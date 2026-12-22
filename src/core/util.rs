@@ -21,11 +21,19 @@ pub(crate) struct CachePadded<T>(pub(crate) T);
 /// Scrub secret bytes in memory using volatile writes via `zeroize`.
 #[inline]
 pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
+    #[cfg(test)]
+    CLEARED_BYTES.set(CLEARED_BYTES.get() + buf.len());
     zeroize::Zeroize::zeroize(buf);
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Bytes scrubbed on this thread by [`zeroize_bytes`].
+    pub(crate) static CLEARED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Drop guard that scrubs secret bytes in memory using volatile writes.
-pub(crate) struct ZeroizingBytes(Vec<u8>);
+pub struct ZeroizingBytes(Vec<u8>);
 
 impl ZeroizingBytes {
     pub(crate) fn new(bytes: Vec<u8>) -> Self {
@@ -125,6 +133,7 @@ pub(crate) fn read_bounded_regular_file(
             )
         })?;
     if buf.len() as u64 > max_bytes {
+        zeroize_bytes(&mut buf);
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
