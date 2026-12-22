@@ -821,6 +821,7 @@ fn spawn_swr_background_refresh(
                 endpoint_deadline: refresh_deadline,
                 tracing_enabled,
                 client_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                retry_counter: None,
             };
             match endpoint.output_encoding {
                 OutputEncoding::NoOp => {

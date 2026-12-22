@@ -1464,6 +1464,8 @@ http:
         tcp_entrypoints: Default::default(),
         udp_entrypoints: Default::default(),
         default_rule_syntax: Default::default(),
+        access_log_options: Default::default(),
+        metrics_export: Default::default(),
     };
     let handles = spawn_pangolin_reconciler(ctrl_cfg, stop_rx.clone()).unwrap();
     tokio::time::timeout(Duration::from_secs(5), handles.reconciled.notified())
@@ -1628,6 +1630,8 @@ async fn test_pangolin_inbound_proxy_protocol_v1_v2_preserves_client_ip_through_
             tcp_entrypoints: Default::default(),
             udp_entrypoints: Default::default(),
             default_rule_syntax: Default::default(),
+            access_log_options: Default::default(),
+            metrics_export: Default::default(),
         };
         assert!(
             spawn_pangolin_reconciler(bad_cfg, rx).is_err(),

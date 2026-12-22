@@ -422,6 +422,8 @@ async fn main() -> ExitCode {
                     eab: cli.acme_eab,
                 },
                 default_rule_syntax: cli.default_rule_syntax,
+                access_log_options: cli.access_log_options,
+                metrics_export: cli.metrics_export,
             };
 
             if ctrl_cfg.insecure_skip_verify {
@@ -780,6 +782,58 @@ mod tests {
                 assert_eq!(p.udp_entrypoints.get("dns"), Some(&5353));
             }
             other => panic!("expected Pangolin, got {other:?}"),
+        }
+        match parse_cli_from(os(&[
+            "pangolin",
+            "--access-log-format=common",
+            "--access-log-status-codes=404,500-599",
+            "--access-log-min-duration=100ms",
+            "--access-log-retry-attempts",
+            "--access-log-fields-default=drop",
+            "--access-log-field=ClientHost=keep",
+            "--access-log-header=X-Real-Ip=redact",
+            "--metrics-statsd-address=127.0.0.1:8125",
+            "--metrics-influxdb2-address=http://influx:8086",
+            "--metrics-influxdb2-token=hunter2",
+            "--metrics-influxdb2-org=acme",
+            "--metrics-influxdb2-bucket=edge",
+            "--metrics-otlp-endpoint=http://otel:4318/v1/metrics",
+            "--metrics-otlp-header=X-Api-Key=hunter2",
+            "--metrics-push-interval=30s",
+        ]))
+        .expect("valid observability flags")
+        {
+            Commands::Pangolin(p) => {
+                use axle::pangolin::access_log_options::FieldMode;
+                let log = &p.access_log_options;
+                assert_eq!(log.status_ranges, vec![(404, 404), (500, 599)]);
+                assert!(log.only_retries);
+                assert_eq!(log.fields_default, Some(FieldMode::Drop));
+                assert_eq!(
+                    log.headers.get(&http::HeaderName::from_static("x-real-ip")),
+                    Some(&FieldMode::Redact)
+                );
+                let m = &p.metrics_export;
+                assert_eq!(m.statsd.as_ref().unwrap().prefix, "traefik");
+                assert_eq!(m.push_interval, std::time::Duration::from_secs(30));
+                assert!(!format!("{m:?}").contains("hunter2"));
+            }
+            other => panic!("expected Pangolin, got {other:?}"),
+        }
+        for bad in [
+            "--access-log-format=xml",
+            "--access-log-status-codes=700",
+            "--access-log-field=ClientHost",
+            "--access-log-fields-default=redact",
+            "--metrics-statsd-address=nohost",
+            "--metrics-otlp-endpoint=otel:4318",
+            "--metrics-influxdb2-address=http://influx:8086",
+        ] {
+            assert_eq!(
+                parse_cli_from(os(&["pangolin", bad])),
+                Err(2),
+                "expected failure for {bad}"
+            );
         }
         // Ephemeral port 0 listeners must not falsely collide
         assert!(parse_cli_from(os(&[

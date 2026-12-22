@@ -81,6 +81,19 @@ pub struct TraefikHttpRouter {
     pub tls: Option<TraefikRouterTls>,
     #[serde(default)]
     pub rule_syntax: Option<String>,
+    #[serde(default)]
+    pub observability: Option<TraefikRouterObservability>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraefikRouterObservability {
+    #[serde(default)]
+    pub access_logs: Option<bool>,
+    #[serde(default)]
+    pub metrics: Option<bool>,
+    #[serde(default)]
+    pub tracing: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

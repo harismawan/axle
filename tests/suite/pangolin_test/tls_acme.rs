@@ -95,6 +95,8 @@ async fn pangolin_tls_alpn01_live_handshake_serves_validation_cert_and_blocks_ht
         tcp_entrypoints: Default::default(),
         udp_entrypoints: Default::default(),
         default_rule_syntax: Default::default(),
+        access_log_options: Default::default(),
+        metrics_export: Default::default(),
     };
 
     let handles = spawn_pangolin_reconciler(ctrl_cfg, stop_rx.clone()).unwrap();
@@ -906,6 +908,8 @@ tls:
         tcp_entrypoints: Default::default(),
         udp_entrypoints: Default::default(),
         default_rule_syntax: Default::default(),
+        access_log_options: Default::default(),
+        metrics_export: Default::default(),
     };
     let handles = spawn_pangolin_reconciler(ctrl_cfg, stop_rx.clone()).unwrap();
     tokio::time::timeout(Duration::from_secs(5), handles.reconciled.notified())
@@ -1097,6 +1101,8 @@ async fn pangolin_per_router_named_tls_options_versions_sni_strict_and_mtls() {
         tcp_entrypoints: Default::default(),
         udp_entrypoints: Default::default(),
         default_rule_syntax: Default::default(),
+        access_log_options: Default::default(),
+        metrics_export: Default::default(),
     };
     let handles = spawn_pangolin_reconciler(ctrl_cfg, stop_rx.clone()).unwrap();
     tokio::time::timeout(Duration::from_secs(5), handles.reconciled.notified())

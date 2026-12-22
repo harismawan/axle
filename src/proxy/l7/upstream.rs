@@ -49,6 +49,7 @@ pub struct UpstreamRequestCtx<'a> {
     pub tracing_enabled: bool,
     /// Resolved client IP (keys `hrw` host selection).
     pub client_ip: std::net::IpAddr,
+    pub retry_counter: Option<&'a std::sync::atomic::AtomicU32>,
 }
 
 /// Borrowed request/endpoint context passed to [`populate_upstream_headers`].

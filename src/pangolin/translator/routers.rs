@@ -438,6 +438,16 @@ fn emit_router_endpoint_for_proto(ctx: &RouterProtoEmitCtx<'_>, acc: &mut HttpRo
         rate_limit_use_host: mw_chain.rate_limit_use_host,
         secure_headers: mw_chain.secure_headers,
         grpc_web: mw_chain.grpc_web,
+        observability: ctx
+            .router
+            .observability
+            .as_ref()
+            .map(|o| crate::config::compiled::RouterObservability {
+                access_logs_off: o.access_logs == Some(false),
+                metrics_off: o.metrics == Some(false),
+                tracing_off: o.tracing == Some(false),
+            })
+            .unwrap_or_default(),
     };
 
     acc.endpoints.push(ep);

@@ -74,6 +74,8 @@ pub struct PangolinControllerConfig {
     pub tls_enabled: bool,
     pub acme: AcmeManagerConfig,
     pub default_rule_syntax: crate::pangolin::rule::RuleSyntax,
+    pub access_log_options: crate::pangolin::access_log_options::AccessLogOptions,
+    pub metrics_export: crate::pangolin::metrics_export::MetricsExportConfig,
 }
 
 impl std::fmt::Debug for PangolinControllerConfig {
@@ -267,10 +269,11 @@ pub fn spawn_pangolin_reconciler(
 
     let pangolin_access_log = match &cfg.access_log_file {
         Some(path) => {
-            let log = crate::pangolin::access_log::PangolinAccessLog::spawn(
+            let log = crate::pangolin::access_log::PangolinAccessLog::spawn_with_options(
                 path.clone(),
                 cfg.http_entrypoint.clone(),
                 cfg.https_entrypoint.clone(),
+                cfg.access_log_options.clone(),
             )?;
             info!(path = %path.display(), "enabled Traefik-format JSON access log writer");
             Some(log)
@@ -378,7 +381,7 @@ pub fn spawn_pangolin_reconciler(
     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
     initial_state.config.startup_tls_enabled = tls_mode;
     initial_state.config.allow_encoded_slash = cfg.allow_encoded_slash;
-    if cfg.traefik_metrics {
+    if cfg.traefik_metrics || cfg.metrics_export.is_enabled() {
         initial_state
             .metrics
             .enable_traefik_metrics(cfg.http_entrypoint.clone(), cfg.https_entrypoint.clone());
@@ -433,6 +436,16 @@ pub fn spawn_pangolin_reconciler(
     tokio::spawn(async move {
         acme_worker.run_loop(acme_http, acme_shutdown).await;
     });
+
+    if cfg.metrics_export.is_enabled() {
+        let exporter = crate::pangolin::metrics_export::MetricsExporter::new(
+            cfg.metrics_export.clone(),
+            Arc::clone(&state_holder.load().metrics),
+            Arc::clone(&acme_manager),
+            poll_client.clone(),
+        );
+        tokio::spawn(exporter.run(shutdown.clone()));
+    }
 
     // Spawn Pangolin polling & reconciliation worker
     let worker_state = Arc::clone(&state_holder);

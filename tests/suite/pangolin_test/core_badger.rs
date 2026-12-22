@@ -224,6 +224,8 @@ async fn test_pangolin_badger_sso_acme_http01_and_dynamic_hot_reload() {
             ..Default::default()
         },
         default_rule_syntax: Default::default(),
+        access_log_options: Default::default(),
+        metrics_export: Default::default(),
     };
 
     let handles = spawn_pangolin_reconciler(ctrl_cfg, stop_rx.clone()).unwrap();
@@ -541,6 +543,8 @@ async fn test_pangolin_raw_tcp_with_proxy_protocol_v2_and_udp_proxy() {
             ..Default::default()
         },
         default_rule_syntax: Default::default(),
+        access_log_options: Default::default(),
+        metrics_export: Default::default(),
     };
 
     let handles = spawn_pangolin_reconciler(ctrl_cfg, stop_rx).unwrap();
@@ -708,6 +712,8 @@ async fn test_pangolin_per_host_mtls_and_pass_tls_client_cert() {
             ..Default::default()
         },
         default_rule_syntax: Default::default(),
+        access_log_options: Default::default(),
+        metrics_export: Default::default(),
     };
 
     let handles = spawn_pangolin_reconciler(ctrl_cfg, stop_rx.clone()).unwrap();
@@ -891,6 +897,8 @@ async fn test_pangolin_sticky_cookie_and_dashboard_routing() {
             ..Default::default()
         },
         default_rule_syntax: Default::default(),
+        access_log_options: Default::default(),
+        metrics_export: Default::default(),
     };
 
     let handles = spawn_pangolin_reconciler(ctrl_cfg, stop_rx.clone()).unwrap();
@@ -1111,6 +1119,8 @@ http:
             ..Default::default()
         },
         default_rule_syntax: Default::default(),
+        access_log_options: Default::default(),
+        metrics_export: Default::default(),
     };
 
     let handles = spawn_pangolin_reconciler(ctrl_cfg, stop_rx.clone()).unwrap();
@@ -1323,6 +1333,8 @@ async fn test_pangolin_mtls_sni_fronting_421_spoof_strip_and_fail_closed_isolati
             ..Default::default()
         },
         default_rule_syntax: Default::default(),
+        access_log_options: Default::default(),
+        metrics_export: Default::default(),
     };
 
     let handles = spawn_pangolin_reconciler(ctrl_cfg, stop_rx.clone()).unwrap();
@@ -1559,6 +1571,8 @@ async fn test_pangolin_weighted_sticky_cookie_and_ordered_path_ops() {
             ..Default::default()
         },
         default_rule_syntax: Default::default(),
+        access_log_options: Default::default(),
+        metrics_export: Default::default(),
     };
 
     let handles = spawn_pangolin_reconciler(ctrl_cfg, stop_rx.clone()).unwrap();
@@ -1785,6 +1799,8 @@ async fn test_pangolin_security_regressions_utf8_cert_traversal_fail_closed_and_
             ..Default::default()
         },
         default_rule_syntax: Default::default(),
+        access_log_options: Default::default(),
+        metrics_export: Default::default(),
     };
 
     let handles = spawn_pangolin_reconciler(ctrl_cfg, stop_rx.clone()).unwrap();
@@ -1947,6 +1963,8 @@ async fn test_pangolin_security_regressions_utf8_cert_traversal_fail_closed_and_
             ..Default::default()
         },
         default_rule_syntax: Default::default(),
+        access_log_options: Default::default(),
+        metrics_export: Default::default(),
     };
     let rot_handles = spawn_pangolin_reconciler(rot_ctrl, rot_stop_rx.clone()).unwrap();
     tokio::time::timeout(Duration::from_secs(5), rot_handles.reconciled.notified())

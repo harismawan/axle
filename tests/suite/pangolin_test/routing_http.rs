@@ -270,6 +270,8 @@ http:
             ..Default::default()
         },
         default_rule_syntax: Default::default(),
+        access_log_options: Default::default(),
+        metrics_export: Default::default(),
     };
 
     let handles = spawn_pangolin_reconciler(ctrl_cfg, stop_rx.clone()).unwrap();
@@ -1806,6 +1808,8 @@ async fn test_pangolin_acme_http01_served_over_https_for_cloudflare_full_and_red
             tcp_entrypoints: Default::default(),
             udp_entrypoints: Default::default(),
             default_rule_syntax: Default::default(),
+            access_log_options: Default::default(),
+            metrics_export: Default::default(),
         },
         ctrl_stop_rx,
     )
@@ -2036,6 +2040,8 @@ http:
         tcp_entrypoints: Default::default(),
         udp_entrypoints: Default::default(),
         default_rule_syntax: Default::default(),
+        access_log_options: Default::default(),
+        metrics_export: Default::default(),
     };
 
     let handles = spawn_pangolin_reconciler(cfg, stop_rx).unwrap();

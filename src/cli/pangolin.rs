@@ -1,6 +1,10 @@
 use super::common::{
     extend_csv, parse_positive_duration, parse_socket_addr_cli, split_os_flag, CommonServerFlags,
 };
+use axle::pangolin::access_log_options::{AccessLogFormat, AccessLogOptions, FieldMode};
+use axle::pangolin::metrics_export::{
+    InfluxDb2Target, MetricsExportConfig, OtlpTarget, StatsdTarget,
+};
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -38,6 +42,25 @@ Options:
   --default-rule-syntax <v2|v3>         Rule syntax for routers without ruleSyntax (matches Traefik core.defaultRuleSyntax) [default: v3]
   --allow-encoded-slash                 Allow %2F/%2f in request paths (matches Traefik allowEncodedSlash; still blocks .. traversal)
   --access-log-file <PATH>              Write Traefik-format JSON Lines access logs for CrowdSec log parser
+  --access-log-format <json|common>     Access log format [default: json]
+  --access-log-status-codes <RANGE,...> Only log these statuses (e.g. 404,500-599); filters combine with OR
+  --access-log-min-duration <DURATION>  Only log requests slower than this
+  --access-log-retry-attempts           Only log requests that were retried upstream
+  --access-log-fields-default <MODE>    Default JSON field mode (keep|drop) [default: keep]
+  --access-log-field <NAME=MODE>        Per-field mode keep|drop|redact (repeatable, e.g. ClientHost=redact)
+  --access-log-headers-default <MODE>   Default header mode (keep|drop|redact); credential headers are always redacted
+  --access-log-header <NAME=MODE>       Per-header mode keep|drop|redact (repeatable, e.g. X-Real-Ip=keep)
+  --metrics-statsd-address <HOST:PORT>  Push Traefik metrics to StatsD (UDP)
+  --metrics-statsd-prefix <PREFIX>      StatsD metric prefix [default: traefik]
+  --metrics-datadog-address <HOST:PORT> Push Traefik metrics to a Datadog agent (DogStatsD, UDP)
+  --metrics-datadog-prefix <PREFIX>     Datadog metric prefix [default: traefik]
+  --metrics-influxdb2-address <URL>     Push Traefik metrics to InfluxDB v2
+  --metrics-influxdb2-token <TOKEN>     InfluxDB v2 API token [default: $INFLUXDB2_TOKEN]
+  --metrics-influxdb2-org <ORG>         InfluxDB v2 organization
+  --metrics-influxdb2-bucket <BUCKET>   InfluxDB v2 bucket
+  --metrics-otlp-endpoint <URL>         Push Traefik metrics over OTLP/HTTP JSON (e.g. http://otel:4318/v1/metrics)
+  --metrics-otlp-header <NAME=VALUE>    Extra OTLP metrics request header (repeatable)
+  --metrics-push-interval <DURATION>    Push interval for all metric exporters [default: 10s]
   --acme-email <EMAIL>                  Let's Encrypt registration email [default: $ACME_EMAIL]
   --acme-storage <DIR>                  Directory for ACME account & certificates [default: $ACME_STORAGE or /letsencrypt]
   --acme-directory <URL>                ACME v2 directory URL [default: Let's Encrypt production]
@@ -110,6 +133,8 @@ pub(crate) struct PangolinCliArgs {
     pub allow_encoded_slash: bool,
     pub default_rule_syntax: axle::pangolin::rule::RuleSyntax,
     pub access_log_file: Option<PathBuf>,
+    pub access_log_options: axle::pangolin::access_log_options::AccessLogOptions,
+    pub metrics_export: axle::pangolin::metrics_export::MetricsExportConfig,
     pub acme_email: String,
     pub acme_storage: PathBuf,
     pub acme_directory: String,
@@ -226,6 +251,155 @@ fn parse_l4_entrypoint_mapping(
         return Err(2);
     }
     Ok(())
+}
+
+fn try_parse_access_log_flag(
+    opts: &mut AccessLogOptions,
+    flag: &str,
+    next_val: &mut impl FnMut(&str) -> Result<String, i32>,
+) -> Result<bool, i32> {
+    let invalid = |e: String| {
+        eprintln!("error: {flag}: {e}");
+        2
+    };
+    let name_mode = |raw: &str| -> Result<(String, FieldMode), i32> {
+        let (name, mode) = raw
+            .split_once('=')
+            .filter(|(n, _)| !n.trim().is_empty())
+            .ok_or_else(|| invalid(format!("invalid value '{raw}' (expected NAME=MODE)")))?;
+        Ok((
+            name.trim().to_string(),
+            FieldMode::parse(mode).map_err(invalid)?,
+        ))
+    };
+    match flag {
+        "--access-log-format" => {
+            opts.format = AccessLogFormat::parse(&next_val(flag)?).map_err(invalid)?;
+        }
+        "--access-log-status-codes" => {
+            for part in next_val(flag)?.split(',').filter(|p| !p.trim().is_empty()) {
+                opts.status_ranges
+                    .push(AccessLogOptions::parse_status_range(part).map_err(invalid)?);
+            }
+        }
+        "--access-log-min-duration" => {
+            opts.min_duration = Some(parse_positive_duration(flag, &next_val(flag)?)?);
+        }
+        "--access-log-fields-default" => {
+            opts.fields_default = Some(match FieldMode::parse(&next_val(flag)?) {
+                Ok(FieldMode::Redact) => {
+                    return Err(invalid("expected keep or drop".to_string()));
+                }
+                Ok(mode) => mode,
+                Err(e) => return Err(invalid(e)),
+            });
+        }
+        "--access-log-field" => {
+            let (name, mode) = name_mode(&next_val(flag)?)?;
+            opts.fields.insert(name, mode);
+        }
+        "--access-log-headers-default" => {
+            opts.headers_default = Some(FieldMode::parse(&next_val(flag)?).map_err(invalid)?);
+        }
+        "--access-log-header" => {
+            let (name, mode) = name_mode(&next_val(flag)?)?;
+            let name = http::HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| invalid(format!("invalid header name '{name}'")))?;
+            opts.headers.insert(name, mode);
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+#[derive(Default)]
+struct MetricsFlags {
+    statsd_address: Option<String>,
+    statsd_prefix: Option<String>,
+    datadog_address: Option<String>,
+    datadog_prefix: Option<String>,
+    influx_address: Option<String>,
+    influx_token: Option<String>,
+    influx_org: String,
+    influx_bucket: String,
+    otlp_endpoint: Option<String>,
+    otlp_headers: Vec<(http::HeaderName, http::HeaderValue)>,
+    push_interval: Option<std::time::Duration>,
+}
+
+impl MetricsFlags {
+    fn try_parse_kv(
+        &mut self,
+        flag: &str,
+        next_val: &mut impl FnMut(&str) -> Result<String, i32>,
+    ) -> Result<bool, i32> {
+        match flag {
+            "--metrics-statsd-address" => self.statsd_address = Some(next_val(flag)?),
+            "--metrics-statsd-prefix" => self.statsd_prefix = Some(next_val(flag)?),
+            "--metrics-datadog-address" => self.datadog_address = Some(next_val(flag)?),
+            "--metrics-datadog-prefix" => self.datadog_prefix = Some(next_val(flag)?),
+            "--metrics-influxdb2-address" => self.influx_address = Some(next_val(flag)?),
+            "--metrics-influxdb2-token" => self.influx_token = Some(next_val(flag)?),
+            "--metrics-influxdb2-org" => self.influx_org = next_val(flag)?,
+            "--metrics-influxdb2-bucket" => self.influx_bucket = next_val(flag)?,
+            "--metrics-otlp-endpoint" => self.otlp_endpoint = Some(next_val(flag)?),
+            "--metrics-otlp-header" => {
+                let raw = next_val(flag)?;
+                let parsed = raw.split_once('=').and_then(|(n, v)| {
+                    let name = http::HeaderName::from_bytes(n.trim().as_bytes()).ok()?;
+                    let mut value = http::HeaderValue::from_str(v.trim()).ok()?;
+                    value.set_sensitive(true);
+                    Some((name, value))
+                });
+                let Some(header) = parsed else {
+                    // The value may be a credential, so it is not echoed.
+                    eprintln!("error: invalid {flag} (expected NAME=VALUE)");
+                    return Err(2);
+                };
+                self.otlp_headers.push(header);
+            }
+            "--metrics-push-interval" => {
+                self.push_interval = Some(parse_positive_duration(flag, &next_val(flag)?)?);
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn finish(self) -> Result<MetricsExportConfig, i32> {
+        let statsd_target = |address: Option<String>, prefix: Option<String>| {
+            address.map(|address| StatsdTarget {
+                address,
+                prefix: prefix.unwrap_or_else(|| "traefik".to_string()),
+            })
+        };
+        let influx_token = self
+            .influx_token
+            .or_else(|| non_empty_env("INFLUXDB2_TOKEN"))
+            .unwrap_or_default();
+        let cfg = MetricsExportConfig {
+            push_interval: self
+                .push_interval
+                .unwrap_or(axle::pangolin::metrics_export::DEFAULT_PUSH_INTERVAL),
+            statsd: statsd_target(self.statsd_address, self.statsd_prefix),
+            datadog: statsd_target(self.datadog_address, self.datadog_prefix),
+            influxdb2: self.influx_address.map(|address| InfluxDb2Target {
+                address,
+                token: influx_token,
+                org: self.influx_org,
+                bucket: self.influx_bucket,
+            }),
+            otlp: self.otlp_endpoint.map(|endpoint| OtlpTarget {
+                endpoint,
+                headers: self.otlp_headers,
+            }),
+        };
+        cfg.validate().map_err(|e| {
+            eprintln!("error: {e}");
+            2
+        })?;
+        Ok(cfg)
+    }
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
@@ -411,6 +585,8 @@ pub(super) fn parse_pangolin_flags(
     let mut allow_encoded_slash = false;
     let mut default_rule_syntax = axle::pangolin::rule::RuleSyntax::V3;
     let mut access_log_file = None;
+    let mut access_log_options = AccessLogOptions::default();
+    let mut metrics = MetricsFlags::default();
     let mut acme_email = std::env::var("ACME_EMAIL").unwrap_or_default();
     let mut acme_storage = PathBuf::from(
         std::env::var("ACME_STORAGE")
@@ -506,6 +682,10 @@ pub(super) fn parse_pangolin_flags(
             traefik_api = true;
             continue;
         }
+        if arg == "--access-log-retry-attempts" {
+            access_log_options.only_retries = true;
+            continue;
+        }
         if arg == "--traefik-metrics" {
             traefik_metrics = true;
             continue;
@@ -529,7 +709,10 @@ pub(super) fn parse_pangolin_flags(
             next_os_val(name).map(|v| v.to_string_lossy().into_owned())
         };
 
-        if common.try_parse_kv(flag, &mut next_val)? {
+        if common.try_parse_kv(flag, &mut next_val)?
+            || try_parse_access_log_flag(&mut access_log_options, flag, &mut next_val)?
+            || metrics.try_parse_kv(flag, &mut next_val)?
+        {
             continue;
         }
 
@@ -813,6 +996,8 @@ pub(super) fn parse_pangolin_flags(
         allow_encoded_slash,
         default_rule_syntax,
         access_log_file,
+        access_log_options,
+        metrics_export: metrics.finish()?,
         acme_email,
         acme_storage,
         acme_directory,

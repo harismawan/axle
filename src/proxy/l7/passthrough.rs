@@ -299,6 +299,9 @@ pub async fn execute_passthrough_backend(
     }
 
     for attempt in 0..max_attempts {
+        if let (1.., Some(counter)) = (attempt, req.retry_counter) {
+            counter.store(attempt, std::sync::atomic::Ordering::Relaxed);
+        }
         let Some(attempt_deadline) = upstream::compute_attempt_deadline(
             need_inner_timeout,
             backend.timeout,

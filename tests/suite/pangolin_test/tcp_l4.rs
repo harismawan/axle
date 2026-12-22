@@ -448,6 +448,8 @@ async fn test_tcp_tls_termination_decrypts_to_plaintext_backend() {
         traefik_api_listen: None,
         traefik_metrics: false,
         default_rule_syntax: Default::default(),
+        access_log_options: Default::default(),
+        metrics_export: Default::default(),
     };
 
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -799,6 +801,8 @@ async fn test_custom_tcp_udp_entrypoints_and_l4_access_logs() {
         traefik_api_listen: None,
         traefik_metrics: false,
         default_rule_syntax: Default::default(),
+        access_log_options: Default::default(),
+        metrics_export: Default::default(),
     };
 
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -1092,6 +1096,8 @@ async fn test_tcp_tls_termination_per_route_mtls_fail_closed_and_l7_isolation() 
         traefik_api_listen: None,
         traefik_metrics: false,
         default_rule_syntax: Default::default(),
+        access_log_options: Default::default(),
+        metrics_export: Default::default(),
     };
 
     let (stop_tx, stop_rx) = watch::channel(false);

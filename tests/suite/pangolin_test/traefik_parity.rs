@@ -393,3 +393,166 @@ http:
         .unwrap();
     assert_eq!(bad.status(), 400);
 }
+
+#[tokio::test]
+async fn test_metric_exporters_and_router_observability() {
+    use axle::pangolin::metrics_export::{MetricsExportConfig, OtlpTarget, StatsdTarget};
+
+    let (echo_addr, _stop_echo) = spawn_echo_backend("obs").await;
+    let statsd = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (otlp_tx, mut otlp_rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    let (otlp_addr, _stop_otlp) = spawn_http_mock(move |req| {
+        let tx = otlp_tx.clone();
+        async move {
+            assert_eq!(req.headers()["x-api-key"], "k");
+            let body = req.into_body().collect().await.unwrap().to_bytes();
+            let _ = tx.send(serde_json::from_slice(&body).unwrap());
+            Response::new(Full::new(Bytes::from_static(b"{}")))
+        }
+    })
+    .await;
+    let (pangolin_addr, _stop_pangolin) =
+        spawn_http_mock(|_req| async move { Response::new(Full::new(Bytes::from_static(b"{}"))) })
+            .await;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "axle_obs_{}_{}",
+        std::process::id(),
+        otlp_addr.port()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let dynamic = tmp.join("dynamic.yml");
+    std::fs::write(
+        &dynamic,
+        format!(
+            r#"
+http:
+  routers:
+    loud: {{rule: "Host(`loud.example.com`)", entryPoints: [web], service: echo}}
+    quiet:
+      rule: "Host(`quiet.example.com`)"
+      entryPoints: [web]
+      service: echo
+      observability: {{accessLogs: false, metrics: false}}
+  services:
+    echo: {{loadBalancer: {{servers: [{{url: "http://{echo_addr}"}}]}}}}
+"#
+        ),
+    )
+    .unwrap();
+    let log_path = tmp.join("access.log");
+    let opts = parity_opts(Vec::new());
+    let cfg = PangolinControllerConfig {
+        endpoint: format!("http://{pangolin_addr}/api/v1/traefik-config"),
+        poll_interval: Duration::from_millis(200),
+        config_token: None,
+        api_base_url: opts.api_base_url.clone(),
+        dynamic_config_path: Some(dynamic),
+        dashboard_domain: None,
+        dashboard_next_url: "http://127.0.0.1:3002".into(),
+        dashboard_api_url: "http://127.0.0.1:3000".into(),
+        http_entrypoint: "web".into(),
+        https_entrypoint: "websecure".into(),
+        web_middlewares: Vec::new(),
+        websecure_middlewares: Vec::new(),
+        allow_encoded_slash: false,
+        access_log_file: Some(log_path.clone()),
+        ping_on_web: false,
+        traefik_api: false,
+        traefik_api_listen: None,
+        traefik_metrics: false,
+        insecure_skip_verify: true,
+        trust_ips: vec![],
+        disable_default_cf_ips: true,
+        allow_raw_resources: false,
+        l4_bind_ip: "127.0.0.1".parse().unwrap(),
+        tcp_entrypoints: Default::default(),
+        udp_entrypoints: Default::default(),
+        server: ServerConfig::default(),
+        tls_enabled: false,
+        tracing: Default::default(),
+        acme: AcmeManagerConfig {
+            enabled: false,
+            storage_dir: tmp.clone(),
+            ..Default::default()
+        },
+        default_rule_syntax: Default::default(),
+        access_log_options: Default::default(),
+        metrics_export: MetricsExportConfig {
+            push_interval: Duration::from_millis(200),
+            statsd: Some(StatsdTarget {
+                address: statsd.local_addr().unwrap().to_string(),
+                prefix: "edge".into(),
+            }),
+            otlp: Some(OtlpTarget {
+                endpoint: format!("http://{otlp_addr}/v1/metrics"),
+                headers: vec![("x-api-key".parse().unwrap(), "k".parse().unwrap())],
+            }),
+            ..Default::default()
+        },
+    };
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let handles = spawn_pangolin_reconciler(cfg, stop_rx.clone()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let holder = Arc::clone(&handles.state_holder);
+    let mut srv_stop = stop_rx.clone();
+    tokio::spawn(async move {
+        let _ = serve_with_listener(listener, holder, None, async move {
+            let _ = srv_stop.changed().await;
+        })
+        .await;
+    });
+
+    let client = reqwest::Client::new();
+    for host in ["loud.example.com", "loud.example.com", "quiet.example.com"] {
+        let r = client
+            .get(format!("http://{addr}/"))
+            .header(HOST, host)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut requests = 0u64;
+    let mut buf = vec![0u8; 2048];
+    while requests < 2 {
+        let n = tokio::time::timeout_at(deadline, statsd.recv(&mut buf))
+            .await
+            .expect("StatsD counters within deadline")
+            .unwrap();
+        for line in std::str::from_utf8(&buf[..n]).unwrap().lines() {
+            if let Some(v) = line.strip_prefix("edge.router.request.total:") {
+                requests += v.trim_end_matches("|c").parse::<u64>().unwrap();
+            }
+        }
+    }
+    assert_eq!(
+        requests, 2,
+        "observability.metrics: false must not be counted"
+    );
+
+    loop {
+        let payload = tokio::time::timeout_at(deadline, otlp_rx.recv())
+            .await
+            .expect("OTLP push within deadline")
+            .unwrap()
+            .to_string();
+        if payload.contains("traefik_router_requests_total") {
+            assert!(payload.contains("loud@file") && !payload.contains("quiet@file"));
+            break;
+        }
+    }
+
+    let mut log = String::new();
+    while log.lines().count() < 2 {
+        assert!(tokio::time::Instant::now() < deadline, "log: {log}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        log = std::fs::read_to_string(&log_path).unwrap_or_default();
+    }
+    assert!(!log.contains("quiet.example.com"), "{log}");
+    let _ = stop_tx.send(true);
+    let _ = std::fs::remove_dir_all(&tmp);
+}

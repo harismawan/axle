@@ -1,5 +1,7 @@
 pub mod access_log;
+pub mod access_log_options;
 pub mod controller;
+pub mod metrics_export;
 pub use crate::regex_engine as regex;
 pub mod rule;
 pub mod tcp_rule;

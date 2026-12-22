@@ -190,6 +190,7 @@ pub fn synthesize_dashboard_config(
             priority: None,
             tls: None,
             rule_syntax: None,
+            observability: None,
         },
     );
     routers.insert(
@@ -206,6 +207,7 @@ pub fn synthesize_dashboard_config(
                 domains: Vec::new(),
             }),
             rule_syntax: None,
+            observability: None,
         },
     );
     routers.insert(
@@ -222,6 +224,7 @@ pub fn synthesize_dashboard_config(
                 domains: Vec::new(),
             }),
             rule_syntax: None,
+            observability: None,
         },
     );
 
