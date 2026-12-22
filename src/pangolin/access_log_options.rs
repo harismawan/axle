@@ -232,6 +232,9 @@ mod tests {
         req.insert("x-auth-key", "hunter2".parse().unwrap());
         req.insert("apikey", "hunter2".parse().unwrap());
         req.insert("x-noise", "1".parse().unwrap());
+        for _ in 0..2 {
+            req.append("x-proxy", "u:hunter2@proxy:3128".parse().unwrap());
+        }
         req.insert(
             "referer",
             "https://a.example.com/?token=hunter2".parse().unwrap(),
@@ -245,6 +248,7 @@ mod tests {
         assert_eq!(entry["request_User-Agent"], agent);
         assert_eq!(entry["request_Authorization"], REDACTED);
         assert_eq!(entry["downstream_Set-Cookie"], REDACTED);
+        assert_eq!(entry["request_X-Proxy"], "[REDACTED]@proxy:3128");
         assert!(!entry.contains_key("request_X-Noise"));
         assert!(!serde_json::to_string(&entry).unwrap().contains("hunter2"));
     }

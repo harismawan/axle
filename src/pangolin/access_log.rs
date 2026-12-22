@@ -686,60 +686,56 @@ pub(crate) fn redact_url_secrets(raw: &str) -> Cow<'_, str> {
     }
 }
 
-/// Redact a header value for the access log. Headers that hold one URL are handled as such; in all
-/// others, for example `User-Agent`, only the URLs within the text are, so that the rest stays
-/// readable and searchable.
+/// Longest `User-Agent` whose text is kept around redacted URLs; only 512 bytes are logged anyway.
+const MAX_FREE_TEXT_BYTES: usize = 2048;
+
+/// Redact a header value for the access log. Any header may hold a URL or credentials in a form
+/// that cannot be told from text, so all are handled as one URL. Only in a `User-Agent`, which
+/// commonly names a URL and an e-mail address, the text around them stays readable.
 pub(crate) fn redact_header_value<'a>(name: &HeaderName, value: &'a str) -> Cow<'a, str> {
-    use http::header::{CONTENT_LOCATION, LOCATION, ORIGIN, REFERER};
-    let is_delimiter = |c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'');
-    let is_url = [REFERER, LOCATION, CONTENT_LOCATION, ORIGIN].contains(name)
-        || !value.contains("://") && !value.contains(is_delimiter);
-    if is_url {
+    if *name != USER_AGENT || value.len() > MAX_FREE_TEXT_BYTES {
         return redact_url_secrets(value);
     }
-    let mut out = String::new();
-    let mut changed = false;
-    for piece in value.split_inclusive(is_delimiter) {
-        let text = piece.trim_end_matches(is_delimiter);
-        let safe = if has_url_credentials(text) {
+    if !value.contains(['@', '?']) {
+        return Cow::Borrowed(value);
+    }
+    let mut out = String::with_capacity(value.len());
+    for piece in value.split_inclusive(char::is_whitespace) {
+        let text = piece.trim_end();
+        out.push_str(&if has_url_credentials(text) {
             redact_url_secrets(text)
         } else {
             redact_query_params(text)
-        };
-        changed |= matches!(safe, Cow::Owned(_));
-        out.push_str(&safe);
+        });
         out.push_str(&piece[text.len()..]);
     }
-    if changed {
-        Cow::Owned(out)
-    } else {
-        Cow::Borrowed(value)
-    }
+    Cow::Owned(out)
 }
 
-/// Whether an `@` in `text` can belong to the credentials of a URL, and not to an e-mail address
-/// next to it as in `+http://host/bot;me@host`.
+/// Whether an `@` in `text`, which has no spaces, can belong to credentials, and not to an e-mail
+/// address after the path of a URL as in `+http://host:80/bot;me@host`. In doubt it does. The input
+/// comes from clients, so this has to stay linear.
 fn has_url_credentials(text: &str) -> bool {
     let is_scheme = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.');
-    let is_end = |c: char| matches!(c, '/' | '?' | '#' | ';' | ',' | '(' | ')');
-    text.match_indices("://").any(|(i, separator)| {
-        if text[..i].trim_end_matches(is_scheme).ends_with('@') {
-            return true;
-        }
-        let Some((before_at, _)) = text[i + separator.len()..].rsplit_once('@') else {
-            return false;
-        };
-        // `user@` or `user:pass@`, or a password that contains characters like `/`.
-        !before_at.contains(is_end)
-            || before_at.match_indices(':').any(|(colon, _)| {
-                let next = &before_at[colon + 1..];
-                let after_port = next.trim_start_matches(|c: char| c.is_ascii_digit());
-                let is_port = after_port.len() < next.len() && after_port.starts_with(is_end);
-                let is_scheme = next.starts_with("//")
-                    || before_at[..colon].to_ascii_lowercase().ends_with("mailto");
-                !is_port && !is_scheme
-            })
-    })
+    let Some((before_at, _)) = text.rsplit_once('@') else {
+        return false;
+    };
+    let before_scheme = |rest: &str| rest.trim_start_matches(is_scheme).starts_with("://");
+    if text.split('@').skip(1).any(before_scheme) {
+        return true;
+    }
+    let Some((_, url)) = before_at.split_once("://") else {
+        return before_at.contains(':');
+    };
+    let Some(path_start) = url.find(['/', '?', '#']) else {
+        return true;
+    };
+    let (authority, path) = url.split_at(path_start);
+    let is_port = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    path.contains(':')
+        || authority
+            .split_once(':')
+            .is_some_and(|(_, port)| !is_port(port))
 }
 
 fn decode_query_key_for_redaction(raw: &str) -> Cow<'_, str> {
@@ -1220,85 +1216,127 @@ mod tests {
     }
 
     #[test]
-    fn header_values_keep_their_text_and_hide_url_credentials() {
-        let redact = |name: &str, value: &str| {
-            let name = HeaderName::from_bytes(name.as_bytes()).unwrap();
-            redact_header_value(&name, value).into_owned()
-        };
-        for (name, unchanged) in [
-            ("user-agent", "sqlmap/1.7#stable (https://sqlmap.org)"),
-            (
-                "user-agent",
-                "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
-            ),
-            (
-                "user-agent",
-                "Bot/1.0 (+https://bot.example/info; bot@bot.example)",
-            ),
-            (
-                "user-agent",
-                "Bot/1.0 (+https://bot.example:8443/info;bot@bot.example)",
-            ),
-            (
-                "user-agent",
-                "Bot/1.0 (http://bot.example;mailto:bot@bot.example)",
-            ),
-            ("user-agent", "Bot (me@bot.example,http://bot.example)"),
-            ("link", "<https://app.example/a>; rel=\"next\", </b>; rel=x"),
-            ("location", "/login?next=https://app/"),
-            ("location", "/login?next=https://app/path"),
-            ("referer", "https://app.example/path?q=1#top"),
+    fn user_agents_keep_their_text_and_hide_url_credentials() {
+        for unchanged in [
+            "sqlmap/1.7#stable (https://sqlmap.org)",
+            "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+            "Bot/1.0 (+https://bot.example/info; bot@bot.example)",
+            "Bot/1.0 (+https://bot.example:8443/info;bot@bot.example)",
+            "Bot (me@bot.example,http://bot.example)",
         ] {
-            assert_eq!(redact(name, unchanged), unchanged, "{name}");
+            assert_eq!(redact_header_value(&USER_AGENT, unchanged), unchanged);
         }
-        for (name, value, expected) in [
+        for (value, expected) in [
             (
-                "referer",
-                "https://u:SECRET@app/x",
-                "https://[REDACTED]@app/x",
-            ),
-            (
-                "referer",
-                "https://u:SEC/RET@app/x",
-                "https://[REDACTED]@app/x",
-            ),
-            ("location", "https://SECRET@app/", "https://[REDACTED]@app/"),
-            (
-                "location",
-                "/login?next=https://u:SECRET@app/",
-                "/login?next=https://[REDACTED]@app/",
-            ),
-            (
-                "location",
-                "https://app/cb?code=SECRET&x=1",
-                "https://app/cb?code=[REDACTED]&x=1",
-            ),
-            (
-                "user-agent",
                 "Bot (+http://u:SECRET@bot.example/a; bot@bot.example)",
                 "Bot (+http://[REDACTED]@bot.example/a; bot@bot.example)",
             ),
             (
-                "user-agent",
-                "Bot u:SECRET@http://bot.example/ x",
-                "Bot [REDACTED]://bot.example/ x",
+                "Bot u:SECRET@http://bot.example/me@bot.example x",
+                "Bot [REDACTED]://[REDACTED]@bot.example x",
             ),
             (
-                "x-proxy",
-                "via http://u:SEC;RET@proxy:3128 now",
-                "via http://[REDACTED]@proxy:3128 now",
+                "Bot http://bot.example/,http://SECRET@bot.example x",
+                "Bot http://[REDACTED]@bot.example x",
             ),
             (
-                "link",
-                "<https://SECRET@app/a?token=SECRET>; rel=next",
-                "<https://[REDACTED]@app/a?token=[REDACTED]>; rel=next",
+                "Bot http://bot.example/?token=SECRET x",
+                "Bot http://bot.example/?token=[REDACTED] x",
             ),
-            ("x-proxy", "u:SECRET@proxy:3128", "[REDACTED]@proxy:3128"),
+            ("Bot u:SECRET@proxy:3128 x", "Bot [REDACTED]@proxy:3128 x"),
+            (
+                "Bot http://u:SEC/SECRET@bot.example/ x",
+                "Bot http://[REDACTED]@bot.example/ x",
+            ),
         ] {
-            let redacted = redact(name, value);
-            assert_eq!(redacted, expected, "{name}");
-            assert!(!redacted.contains("SECRET"));
+            assert_eq!(redact_header_value(&USER_AGENT, value), expected);
         }
+        let long = format!("{} http://u:SEC RET@bot.example/", "x".repeat(2048));
+        assert_eq!(
+            redact_header_value(&USER_AGENT, &long),
+            redact_url_secrets(&long)
+        );
+    }
+
+    #[test]
+    fn header_values_hide_credentials_next_to_delimiters() {
+        let names = [
+            "x-proxy",
+            "link",
+            "via",
+            "referer",
+            "origin",
+            "location",
+            "content-location",
+            "user-agent",
+        ];
+        for (value, secrets) in [
+            ("https://admin:2024;Secret@host/", &["2024", "Secret"][..]),
+            ("https://tok,en@host/", &["tok", "en@"]),
+            ("http://u:pa'ss@host/", &["pa'", "ss@"]),
+            ("http://u:pa\"s<s>@host/", &["pa\"", "s<s"]),
+            ("/a?token=ab'cd", &["ab'", "cd"]),
+            ("https://app/cb?code=SECRET&x=1", &["SECRET"]),
+            ("/login?next=https://u:SECRET@app/", &["SECRET"]),
+        ] {
+            for name in names {
+                let name = HeaderName::from_static(name);
+                let shown = redact_header_value(&name, value);
+                for secret in secrets {
+                    assert!(!shown.contains(secret), "{name}: {value} -> {shown}");
+                }
+            }
+        }
+        for name in names.iter().filter(|name| **name != "user-agent") {
+            let name = HeaderName::from_static(name);
+            for value in [
+                "u:SECRET@proxy:3128, u:SECRET@proxy:3128",
+                "SECRET@proxy:3128, SECRET@proxy:3128",
+                "via http://u:SEC RET@proxy:3128 now",
+                "<https://SECRET@app/a?token=SECRET>; rel=next",
+            ] {
+                let shown = redact_header_value(&name, value);
+                assert_eq!(shown, redact_url_secrets(value), "{name}");
+                assert!(!shown.contains("SEC") && !shown.contains("RET@"), "{shown}");
+            }
+            for unchanged in [
+                "https://app.example/path?q=1#top",
+                "/login?next=https://app/path",
+                "<https://app.example/a>; rel=\"next\", </b>; rel=x",
+            ] {
+                assert_eq!(redact_header_value(&name, unchanged), unchanged, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn redaction_of_hostile_header_values_stays_linear() {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            const PART: usize = 256 * 1024;
+            let fill = |s: &str| s.repeat(PART / s.len());
+            for hostile in [
+                format!("{}{}@x", fill("://"), fill(":1/")),
+                format!("{}@x", fill("a://b:1/;")),
+                format!("{}{}", fill("a"), fill("@a")),
+                format!("{}@://", fill("a@a.")),
+                format!("/?{}token=x", fill("a&")),
+                format!("/?{}@x", fill("%74oken=x&")),
+                format!("{}@x", fill("a:@ ?")),
+            ] {
+                has_url_credentials(&hostile);
+                redact_header_value(&USER_AGENT, &hostile);
+                redact_header_value(&REFERER, &hostile);
+                sanitize_log_path_and_query("/", Some(&hostile));
+                for piece in hostile.as_bytes().chunks(MAX_FREE_TEXT_BYTES) {
+                    redact_header_value(&USER_AGENT, std::str::from_utf8(piece).unwrap());
+                }
+            }
+            done.send(()).unwrap();
+        });
+        finished
+            .recv_timeout(Duration::from_secs(60))
+            .expect("redaction takes more than linear time");
     }
 
     #[test]
