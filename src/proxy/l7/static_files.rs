@@ -27,7 +27,7 @@ use crate::proxy::l7::byte_range::{
 use crate::proxy::l7::fast_http1::ProxyBodyError;
 use crate::proxy::l7::{error_json, full_body, ProxyBody};
 use crate::sharded_map::FastShardedMap;
-use bytes::{Bytes, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use http::header::{
     HeaderMap, HeaderValue, ACCEPT_RANGES, ALLOW, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH,
     CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, LAST_MODIFIED,
@@ -46,7 +46,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::UNIX_EPOCH;
-use tokio::io::{AsyncRead, AsyncSeekExt, ReadBuf};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::OnceCell;
 
 /// Files up to 4 MiB are read into `Bytes` (eligible for on-the-fly compression); larger files
@@ -409,30 +409,24 @@ impl Body for StaticFileStream {
         if this.buf.capacity() < chunk_cap {
             this.buf.reserve(chunk_cap);
         }
-        // SAFETY: `spare_capacity_mut()` is initialized exclusively through `ReadBuf::uninit` and
-        // `buf.set_len(n)` only exposes the `n` bytes initialized by `poll_read`.
-        let spare = this.buf.spare_capacity_mut();
-        let to_read = spare.len().min(chunk_cap);
-        let mut read_buf = ReadBuf::uninit(&mut spare[..to_read]);
-        match Pin::new(&mut this.file).poll_read(cx, &mut read_buf) {
+        let poll_res = {
+            let mut limited = (&mut this.buf).limit(chunk_cap);
+            std::future::Future::poll(std::pin::pin!(this.file.read_buf(&mut limited)), cx)
+        };
+        match poll_res {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(e)) => Poll::Ready(Some(Err(ProxyBodyError::Io(e)))),
-            Poll::Ready(Ok(())) => {
-                let n = read_buf.filled().len();
-                if n == 0 {
-                    // File shrank/truncated mid-stream after Content-Length was committed: signal
-                    // an error so HTTP/1.1, HTTP/2, and HTTP/3 abort the stream instead of
-                    // delivering a silently truncated body.
-                    this.remaining = 0;
-                    return Poll::Ready(Some(Err(ProxyBodyError::Io(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "static file truncated mid-stream",
-                    )))));
-                }
-                // SAFETY: `poll_read` initialized `n` bytes in `spare[..to_read]`.
-                unsafe {
-                    this.buf.set_len(n);
-                }
+            Poll::Ready(Ok(0)) => {
+                // File shrank/truncated mid-stream after Content-Length was committed: signal
+                // an error so HTTP/1.1, HTTP/2, and HTTP/3 abort the stream instead of
+                // delivering a silently truncated body.
+                this.remaining = 0;
+                Poll::Ready(Some(Err(ProxyBodyError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "static file truncated mid-stream",
+                )))))
+            }
+            Poll::Ready(Ok(n)) => {
                 this.remaining = this.remaining.saturating_sub(n as u64);
                 let chunk = this.buf.split().freeze();
                 Poll::Ready(Some(Ok(Frame::data(chunk))))
@@ -630,15 +624,18 @@ impl CompiledStaticFiles {
 
         if let Some((enc, sc_path, sc_fp)) = sidecar {
             let cached = cache.get_fresh(sc_path, *sc_fp)?;
+            let req_meta = StaticReqMeta {
+                content_type: &cached_route.content_type,
+                cache_control,
+                req_headers,
+                is_head,
+            };
             return Some(Self::build_sidecar_hit_response(
                 *enc,
                 &cached,
                 cached_route.fp.mtime_secs,
                 cached_route.orig_last_modified.as_ref(),
-                cached_route.content_type.clone(),
-                cache_control,
-                req_headers,
-                is_head,
+                &req_meta,
             ));
         }
 
@@ -904,15 +901,18 @@ impl CompiledStaticFiles {
                 };
                 if let Some((enc, sc_path, sc_fp)) = sidecar {
                     if let Some(cached) = cache.get_fresh(sc_path, *sc_fp) {
+                        let req_meta = StaticReqMeta {
+                            content_type: &cached_route.content_type,
+                            cache_control,
+                            req_headers,
+                            is_head,
+                        };
                         return Self::build_sidecar_hit_response(
                             *enc,
                             &cached,
                             cached_route.fp.mtime_secs,
                             cached_route.orig_last_modified.as_ref(),
-                            cached_route.content_type.clone(),
-                            cache_control,
-                            req_headers,
-                            is_head,
+                            &req_meta,
                         );
                     }
                 } else if let Some(cached) = cache.get_fresh(&cached_route.path, cached_route.fp) {
@@ -943,16 +943,16 @@ impl CompiledStaticFiles {
         let probe_sidecars = self.precompressed;
 
         let (resolved, all_sidecars) = match tokio::task::spawn_blocking(move || {
-            resolve_static_target_sync(
-                &root,
-                &rel_path,
+            resolve_static_target_sync(&StaticResolveQuery {
+                canonical_root: &root,
+                rel_path: &rel_path,
                 trailing_slash,
-                index.as_deref().map(PathBuf::as_path),
-                spa_fallback.as_deref().map(PathBuf::as_path),
+                index: index.as_deref().map(PathBuf::as_path),
+                spa_fallback: spa_fallback.as_deref().map(PathBuf::as_path),
                 allow_hidden,
                 probe_sidecars,
-                &sidecar_encs,
-            )
+                sidecar_encs: &sidecar_encs,
+            })
         })
         .await
         {
@@ -997,6 +997,13 @@ impl CompiledStaticFiles {
             self.cache_control.as_ref()
         };
 
+        let req_meta = StaticReqMeta {
+            content_type: &content_type,
+            cache_control,
+            req_headers,
+            is_head,
+        };
+
         // 1. Pre-compressed sidecar path (`.br` / `.gz`, ordered by client preference).
         //    Bypass precompressed sidecars when serving an active byte-range request so offsets
         //    always correspond to the uncompressed canonical representation and strong ETag.
@@ -1012,15 +1019,10 @@ impl CompiledStaticFiles {
             if !range_active {
                 if let Some(resp) = self
                     .serve_precompressed_sidecar(
-                        enc,
-                        sidecar_path,
-                        sidecar_fp,
+                        (enc, sidecar_path, sidecar_fp),
                         resolved.fp,
                         url_key,
-                        content_type.clone(),
-                        cache_control,
-                        req_headers,
-                        is_head,
+                        &req_meta,
                     )
                     .await
                 {
@@ -1032,52 +1034,32 @@ impl CompiledStaticFiles {
         // 2. Buffered / in-memory cached path (`<= 4 MiB`)
         if resolved.fp.len <= MAX_BUFFERED_STATIC_BYTES {
             return self
-                .serve_buffered(
-                    resolved.path,
-                    resolved.fp,
-                    url_key,
-                    content_type,
-                    cache_control,
-                    req_headers,
-                    compression,
-                    is_head,
-                )
+                .serve_buffered(resolved.path, resolved.fp, url_key, &req_meta, compression)
                 .await;
         }
 
         // 3. Large file streaming path (`> 4 MiB`)
-        self.serve_streamed(
-            &resolved.path,
-            resolved.fp,
-            content_type,
-            cache_control,
-            req_headers,
-            is_head,
-        )
-        .await
+        self.serve_streamed(&resolved.path, resolved.fp, &req_meta)
+            .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[inline]
     fn build_sidecar_hit_response(
         enc: Encoding,
         cached: &CachedStaticFile,
         orig_mtime_secs: u64,
         orig_last_modified: Option<&HeaderValue>,
-        content_type: HeaderValue,
-        cache_control: Option<&HeaderValue>,
-        req_headers: &HeaderMap,
-        is_head: bool,
+        meta: &StaticReqMeta<'_>,
     ) -> Response<ProxyBody> {
-        if is_not_modified(req_headers, &cached.weak_etag, orig_mtime_secs) {
+        if is_not_modified(meta.req_headers, &cached.weak_etag, orig_mtime_secs) {
             return build_not_modified_response(
                 &cached.weak_etag,
                 orig_last_modified,
-                cache_control,
+                meta.cache_control,
                 true,
             );
         }
-        let body = if is_head {
+        let body = if meta.is_head {
             full_body(Bytes::new())
         } else {
             full_body(cached.bytes.clone())
@@ -1085,33 +1067,28 @@ impl CompiledStaticFiles {
         let mut resp = Response::new(body);
         let headers = resp.headers_mut();
         headers.reserve(7);
-        headers.insert(CONTENT_TYPE, content_type);
+        headers.insert(CONTENT_TYPE, meta.content_type.clone());
         headers.insert(CONTENT_ENCODING, enc.header_value());
         headers.insert(ETAG, cached.weak_etag.clone());
         headers.insert(CONTENT_LENGTH, cached.content_length.clone());
         if let Some(lm) = orig_last_modified {
             headers.insert(LAST_MODIFIED, lm.clone());
         }
-        if let Some(cc) = cache_control {
+        if let Some(cc) = meta.cache_control {
             headers.insert(CACHE_CONTROL, cc.clone());
         }
         headers.insert(VARY, HeaderValue::from_static("Accept-Encoding"));
         resp
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn serve_precompressed_sidecar(
         &self,
-        enc: Encoding,
-        sidecar_path: PathBuf,
-        sidecar_fp: FileFingerprint,
+        sidecar: (Encoding, PathBuf, FileFingerprint),
         orig_fp: FileFingerprint,
         url_key: &str,
-        content_type: HeaderValue,
-        cache_control: Option<&HeaderValue>,
-        req_headers: &HeaderMap,
-        is_head: bool,
+        meta: &StaticReqMeta<'_>,
     ) -> Option<Response<ProxyBody>> {
+        let (enc, sidecar_path, sidecar_fp) = sidecar;
         let last_modified = orig_fp.last_modified_header();
 
         if sidecar_fp.len <= MAX_BUFFERED_STATIC_BYTES {
@@ -1123,11 +1100,11 @@ impl CompiledStaticFiles {
                 Some(hit) => hit,
                 None => {
                     let (_, weak_etag) = sidecar_fp.etag_headers();
-                    if is_not_modified(req_headers, &weak_etag, orig_fp.mtime_secs) {
+                    if is_not_modified(meta.req_headers, &weak_etag, orig_fp.mtime_secs) {
                         return Some(build_not_modified_response(
                             &weak_etag,
                             last_modified.as_ref(),
-                            cache_control,
+                            meta.cache_control,
                             true,
                         ));
                     }
@@ -1169,11 +1146,9 @@ impl CompiledStaticFiles {
                                 file,
                                 actual_fp,
                                 last_modified,
-                                content_type,
                                 Some(enc),
-                                cache_control,
                                 true,
-                                is_head,
+                                meta,
                             ));
                         }
                         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -1187,7 +1162,7 @@ impl CompiledStaticFiles {
                             return Some(static_error(
                                 StatusCode::INTERNAL_SERVER_ERROR,
                                 "failed to read static file",
-                                is_head,
+                                meta.is_head,
                             ));
                         }
                     }
@@ -1199,19 +1174,16 @@ impl CompiledStaticFiles {
                 &cached,
                 orig_fp.mtime_secs,
                 last_modified.as_ref(),
-                content_type,
-                cache_control,
-                req_headers,
-                is_head,
+                meta,
             ));
         }
 
         let (_, weak_etag) = sidecar_fp.etag_headers();
-        if is_not_modified(req_headers, &weak_etag, orig_fp.mtime_secs) {
+        if is_not_modified(meta.req_headers, &weak_etag, orig_fp.mtime_secs) {
             return Some(build_not_modified_response(
                 &weak_etag,
                 last_modified.as_ref(),
-                cache_control,
+                meta.cache_control,
                 true,
             ));
         }
@@ -1228,11 +1200,9 @@ impl CompiledStaticFiles {
                 file,
                 actual_fp,
                 last_modified,
-                content_type,
                 Some(enc),
-                cache_control,
                 true,
-                is_head,
+                meta,
             )),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 if let Some(cache) = &self.mem_cache {
@@ -1244,22 +1214,18 @@ impl CompiledStaticFiles {
             Err(_) => Some(static_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "failed to open static file",
-                is_head,
+                meta.is_head,
             )),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn serve_buffered(
         &self,
         target_path: PathBuf,
         fp: FileFingerprint,
         url_key: &str,
-        content_type: HeaderValue,
-        cache_control: Option<&HeaderValue>,
-        req_headers: &HeaderMap,
+        meta: &StaticReqMeta<'_>,
         compression: Option<&CompiledCompression>,
-        is_head: bool,
     ) -> Response<ProxyBody> {
         let cached: Arc<CachedStaticFile> = match self
             .mem_cache
@@ -1307,29 +1273,20 @@ impl CompiledStaticFiles {
                     if let Some(cache) = &self.mem_cache {
                         cache.remove_route(url_key);
                     }
-                    return serve_opened_stream(
-                        file,
-                        actual_fp,
-                        content_type,
-                        cache_control,
-                        self.precompressed,
-                        req_headers,
-                        is_head,
-                    )
-                    .await;
+                    return serve_opened_stream(file, actual_fp, self.precompressed, meta).await;
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     if let Some(cache) = &self.mem_cache {
                         cache.remove(&target_path);
                         cache.remove_route(url_key);
                     }
-                    return static_error(StatusCode::NOT_FOUND, "not found", is_head);
+                    return static_error(StatusCode::NOT_FOUND, "not found", meta.is_head);
                 }
                 Err(_) => {
                     return static_error(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "failed to read static file",
-                        is_head,
+                        meta.is_head,
                     );
                 }
             },
@@ -1337,16 +1294,15 @@ impl CompiledStaticFiles {
 
         self.serve_buffered_hit(
             cached,
-            content_type,
-            cache_control,
-            req_headers,
+            meta.content_type.clone(),
+            meta.cache_control,
+            meta.req_headers,
             compression,
-            is_head,
+            meta.is_head,
         )
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn serve_buffered_hit(
         &self,
         cached: Arc<CachedStaticFile>,
@@ -1449,19 +1405,16 @@ impl CompiledStaticFiles {
         &self,
         target_path: &Path,
         fp: FileFingerprint,
-        content_type: HeaderValue,
-        cache_control: Option<&HeaderValue>,
-        req_headers: &HeaderMap,
-        is_head: bool,
+        meta: &StaticReqMeta<'_>,
     ) -> Response<ProxyBody> {
         let (etag, _) = fp.etag_headers();
         let last_modified = fp.last_modified_header();
 
-        if is_not_modified(req_headers, &etag, fp.mtime_secs) {
+        if is_not_modified(meta.req_headers, &etag, fp.mtime_secs) {
             return build_not_modified_response(
                 &etag,
                 last_modified.as_ref(),
-                cache_control,
+                meta.cache_control,
                 self.precompressed,
             );
         }
@@ -1474,24 +1427,15 @@ impl CompiledStaticFiles {
         .await
         {
             Ok((file, actual_fp)) => {
-                serve_opened_stream(
-                    file,
-                    actual_fp,
-                    content_type,
-                    cache_control,
-                    self.precompressed,
-                    req_headers,
-                    is_head,
-                )
-                .await
+                serve_opened_stream(file, actual_fp, self.precompressed, meta).await
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                static_error(StatusCode::NOT_FOUND, "not found", is_head)
+                static_error(StatusCode::NOT_FOUND, "not found", meta.is_head)
             }
             Err(_) => static_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "failed to open static file",
-                is_head,
+                meta.is_head,
             ),
         }
     }
@@ -1523,52 +1467,63 @@ impl CompiledStaticFiles {
     }
 }
 
+#[derive(Clone, Copy)]
+struct StaticReqMeta<'a> {
+    content_type: &'a HeaderValue,
+    cache_control: Option<&'a HeaderValue>,
+    req_headers: &'a HeaderMap,
+    is_head: bool,
+}
+
+struct StaticResolveQuery<'a> {
+    canonical_root: &'a Path,
+    rel_path: &'a Path,
+    trailing_slash: bool,
+    index: Option<&'a Path>,
+    spa_fallback: Option<&'a Path>,
+    allow_hidden: bool,
+    probe_sidecars: bool,
+    sidecar_encs: &'a [Encoding],
+}
+
 /// Resolve candidate file (or directory index, or SPA fallback) and best fresh precompressed
 /// sidecar in ONE blocking call, strictly enforcing root containment and `allow_hidden` on
 /// canonicalized symlink targets.
-#[allow(clippy::too_many_arguments)]
 fn resolve_static_target_sync(
-    canonical_root: &Path,
-    rel_path: &Path,
-    trailing_slash: bool,
-    index: Option<&Path>,
-    spa_fallback: Option<&Path>,
-    allow_hidden: bool,
-    probe_sidecars: bool,
-    sidecar_encs: &[Encoding],
+    q: &StaticResolveQuery<'_>,
 ) -> Option<(ResolvedStaticTarget, SidecarList)> {
     let mut is_spa_fallback = false;
-    let candidate = if rel_path.as_os_str().is_empty() {
-        canonical_root.to_path_buf()
+    let candidate = if q.rel_path.as_os_str().is_empty() {
+        q.canonical_root.to_path_buf()
     } else {
-        canonical_root.join(rel_path)
+        q.canonical_root.join(q.rel_path)
     };
 
     let primary = resolve_disk_target_sync(
-        canonical_root,
+        q.canonical_root,
         &candidate,
-        trailing_slash,
-        index,
-        allow_hidden,
+        q.trailing_slash,
+        q.index,
+        q.allow_hidden,
     );
     let (path, fp) = match primary {
         Some(found) => found,
         None => {
-            let fb = spa_fallback?;
-            let found = resolve_contained_file_sync(canonical_root, fb, allow_hidden)?;
+            let fb = q.spa_fallback?;
+            let found = resolve_contained_file_sync(q.canonical_root, fb, q.allow_hidden)?;
             is_spa_fallback = true;
             found
         }
     };
 
     let mut all_sidecars: SidecarList = SmallVec::new();
-    if probe_sidecars {
+    if q.probe_sidecars {
         for (enc, ext) in [(Encoding::Brotli, ".br"), (Encoding::Gzip, ".gz")] {
             let mut sidecar_os = path.as_os_str().to_os_string();
             sidecar_os.push(ext);
             let sidecar_candidate = PathBuf::from(sidecar_os);
             if let Some((canon_sc, sc_fp)) =
-                resolve_contained_file_sync(canonical_root, &sidecar_candidate, allow_hidden)
+                resolve_contained_file_sync(q.canonical_root, &sidecar_candidate, q.allow_hidden)
             {
                 if (sc_fp.mtime_secs, sc_fp.mtime_nanos) >= (fp.mtime_secs, fp.mtime_nanos) {
                     all_sidecars.push((enc, canon_sc, sc_fp));
@@ -1576,7 +1531,7 @@ fn resolve_static_target_sync(
             }
         }
     }
-    let sidecar = sidecar_encs.iter().find_map(|&want| {
+    let sidecar = q.sidecar_encs.iter().find_map(|&want| {
         all_sidecars
             .iter()
             .find(|(enc, _, _)| *enc == want)
@@ -1810,30 +1765,26 @@ async fn read_bounded_file(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn serve_opened_stream(
     mut file: tokio::fs::File,
     actual_fp: FileFingerprint,
-    content_type: HeaderValue,
-    cache_control: Option<&HeaderValue>,
     vary_accept_encoding: bool,
-    req_headers: &HeaderMap,
-    is_head: bool,
+    meta: &StaticReqMeta<'_>,
 ) -> Response<ProxyBody> {
     let (strong_etag, _) = actual_fp.etag_headers();
     let last_modified = actual_fp.last_modified_header();
 
-    if is_not_modified(req_headers, &strong_etag, actual_fp.mtime_secs) {
+    if is_not_modified(meta.req_headers, &strong_etag, actual_fp.mtime_secs) {
         return build_not_modified_response(
             &strong_etag,
             last_modified.as_ref(),
-            cache_control,
+            meta.cache_control,
             vary_accept_encoding,
         );
     }
 
-    if !is_head && req_headers.contains_key(RANGE) {
-        match evaluate_byte_range(req_headers, actual_fp, &strong_etag, false) {
+    if !meta.is_head && meta.req_headers.contains_key(RANGE) {
+        match evaluate_byte_range(meta.req_headers, actual_fp, &strong_etag, false) {
             ByteRangeOutcome::Satisfiable { start, end } => {
                 if start > 0 && file.seek(io::SeekFrom::Start(start)).await.is_err() {
                     return static_error(
@@ -1846,7 +1797,7 @@ async fn serve_opened_stream(
                 let content_range = format_content_range(start, end, actual_fp.len);
                 let mut builder = Response::builder()
                     .status(StatusCode::PARTIAL_CONTENT)
-                    .header(CONTENT_TYPE, content_type)
+                    .header(CONTENT_TYPE, meta.content_type.clone())
                     .header(ETAG, strong_etag)
                     .header(ACCEPT_RANGES, HeaderValue::from_static("bytes"))
                     .header(CONTENT_RANGE, content_range)
@@ -1854,7 +1805,7 @@ async fn serve_opened_stream(
                 if let Some(lm) = last_modified {
                     builder = builder.header(LAST_MODIFIED, lm);
                 }
-                if let Some(cc) = cache_control {
+                if let Some(cc) = meta.cache_control {
                     builder = builder.header(CACHE_CONTROL, cc.clone());
                 }
                 let mut resp = builder
@@ -1880,24 +1831,19 @@ async fn serve_opened_stream(
         file,
         actual_fp,
         last_modified,
-        content_type,
         None,
-        cache_control,
         vary_accept_encoding,
-        is_head,
+        meta,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_streamed_response(
     file: tokio::fs::File,
     fp: FileFingerprint,
     last_modified_override: Option<HeaderValue>,
-    content_type: HeaderValue,
     content_encoding: Option<Encoding>,
-    cache_control: Option<&HeaderValue>,
     vary_accept_encoding: bool,
-    is_head: bool,
+    meta: &StaticReqMeta<'_>,
 ) -> Response<ProxyBody> {
     let (strong_etag, weak_etag) = fp.etag_headers();
     let etag = if content_encoding.is_some() {
@@ -1909,7 +1855,7 @@ fn build_streamed_response(
 
     let mut builder = Response::builder()
         .status(StatusCode::OK)
-        .header(CONTENT_TYPE, content_type)
+        .header(CONTENT_TYPE, meta.content_type.clone())
         .header(ETAG, etag)
         .header(CONTENT_LENGTH, HeaderValue::from(fp.len));
     if content_encoding.is_none() {
@@ -1918,19 +1864,23 @@ fn build_streamed_response(
     if let Some(lm) = last_modified {
         builder = builder.header(LAST_MODIFIED, lm);
     }
-    if let Some(cc) = cache_control {
+    if let Some(cc) = meta.cache_control {
         builder = builder.header(CACHE_CONTROL, cc.clone());
     }
     if let Some(enc) = content_encoding {
         builder = builder.header(CONTENT_ENCODING, enc.header_value());
     }
-    let body = if is_head {
+    let body = if meta.is_head {
         full_body(Bytes::new())
     } else {
         ProxyBody::FileStream(Box::new(StaticFileStream::new(file, fp.len)))
     };
     let mut resp = builder.body(body).unwrap_or_else(|_| {
-        static_error(StatusCode::INTERNAL_SERVER_ERROR, "response error", is_head)
+        static_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "response error",
+            meta.is_head,
+        )
     });
     if vary_accept_encoding {
         ensure_vary_accept_encoding(resp.headers_mut());

@@ -9,27 +9,55 @@ use std::time::Duration;
 
 /// Strip a valid ASCII prefix from an `OsStr` without forcing UTF-8 conversion of the suffix.
 pub(super) fn strip_ascii_prefix(arg: &OsStr, prefix: &str) -> Option<PathBuf> {
-    let bytes = arg.as_encoded_bytes();
-    let suffix = bytes.strip_prefix(prefix.as_bytes())?;
-    // SAFETY: `prefix` is valid ASCII so splitting immediately after it preserves
-    // `OsStr`'s platform encoding invariants on the remainder `suffix`.
-    let os_suffix = unsafe { OsStr::from_encoded_bytes_unchecked(suffix) };
-    Some(PathBuf::from(os_suffix))
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let suffix = arg.as_bytes().strip_prefix(prefix.as_bytes())?;
+        Some(PathBuf::from(OsStr::from_bytes(suffix)))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let wide: Vec<u16> = arg.encode_wide().collect();
+        let pref: Vec<u16> = prefix.encode_utf16().collect();
+        let suffix = wide.strip_prefix(pref.as_slice())?;
+        Some(PathBuf::from(std::ffi::OsString::from_wide(suffix)))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        arg.to_str()?.strip_prefix(prefix).map(PathBuf::from)
+    }
 }
 
 #[cfg(any(feature = "k8s", feature = "pangolin"))]
 pub(super) fn split_os_flag(arg: &OsStr) -> (String, Option<OsString>) {
-    let raw_bytes = arg.as_encoded_bytes();
-    if let Some(eq_idx) = raw_bytes.iter().position(|&b| b == b'=') {
-        // SAFETY: `raw_bytes` came from `arg.as_encoded_bytes()` and `b'='` is ASCII,
-        // so splitting around `eq_idx` preserves valid OsStr encoding on all platforms.
-        let key_str = String::from_utf8_lossy(&raw_bytes[..eq_idx]).into_owned();
-        let val_os =
-            unsafe { OsStr::from_encoded_bytes_unchecked(&raw_bytes[eq_idx + 1..]) }.to_os_string();
-        (key_str, Some(val_os))
-    } else {
-        (arg.to_string_lossy().into_owned(), None)
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let raw_bytes = arg.as_bytes();
+        if let Some(eq_idx) = raw_bytes.iter().position(|&b| b == b'=') {
+            let key_str = String::from_utf8_lossy(&raw_bytes[..eq_idx]).into_owned();
+            let val_os = OsStr::from_bytes(&raw_bytes[eq_idx + 1..]).to_os_string();
+            return (key_str, Some(val_os));
+        }
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let wide: Vec<u16> = arg.encode_wide().collect();
+        if let Some(eq_idx) = wide.iter().position(|&w| w == u16::from(b'=')) {
+            let key_str = String::from_utf16_lossy(&wide[..eq_idx]);
+            let val_os = OsString::from_wide(&wide[eq_idx + 1..]);
+            return (key_str, Some(val_os));
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        if let Some((k, v)) = arg.to_str().and_then(|s| s.split_once('=')) {
+            return (k.to_string(), Some(OsString::from(v)));
+        }
+    }
+    (arg.to_string_lossy().into_owned(), None)
 }
 
 #[cfg(any(feature = "k8s", feature = "pangolin"))]

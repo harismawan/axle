@@ -1,7 +1,7 @@
 use super::{
     build_forwarding_headers, error_json, extract_request_host, extract_trusted_xf_host,
     finalize_buffered_response, resolve_effective_scheme, GatewayState, ProxyBody,
-    UpstreamCachePolicy,
+    RequestDispatchCtx, UpstreamCachePolicy,
 };
 use crate::config::compiled::{CompiledEndpoint, HeaderFilter};
 use crate::config::OutputEncoding;
@@ -15,9 +15,9 @@ use crate::proxy::l7::client::{
     is_forwarding_header, is_hop_by_hop_header, parse_connection_headers,
 };
 use crate::proxy::l7::passthrough::{
-    execute_passthrough, PassthroughBody, PassthroughReqBody, WsUpgradeMode,
+    execute_passthrough, PassthroughBody, PassthroughOpts, PassthroughReqBody, WsUpgradeMode,
 };
-use crate::proxy::l7::upstream;
+use crate::proxy::l7::upstream::{self, UpstreamRequestCtx, UpstreamRuntime};
 use bytes::Bytes;
 use http::header::{
     HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, AGE, AUTHORIZATION, CACHE_CONTROL,
@@ -26,7 +26,6 @@ use http::header::{
 };
 use http::{Method, Response, StatusCode};
 use smallvec::SmallVec;
-use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::Instrument as _;
@@ -301,17 +300,17 @@ pub(crate) fn evaluate_response_cache_policy_for_endpoint(
 
 /// Build a deterministic cache key including method, path, filtered query, and allowlisted
 /// forwarded request headers (always excluding `request_id_header`).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn build_cache_key(
     endpoint: &CompiledEndpoint,
     effective_method: &Method,
     parts: &http::request::Parts,
     req_headers: &HeaderMap,
     filtered_query: Option<&str>,
-    req_id_header: &HeaderName,
-    is_trusted_proxy: bool,
-    is_tls: bool,
+    ctx: &RequestDispatchCtx<'_>,
 ) -> String {
+    let req_id_header = ctx.req_id_header;
+    let is_trusted_proxy = ctx.is_l7_trusted;
+    let is_tls = ctx.is_tls;
     let path = parts.uri.path();
     let mut key = String::with_capacity(path.len() + 64);
     key.push_str(effective_method.as_str());
@@ -412,22 +411,33 @@ impl CachePayload<'_> {
     }
 }
 
+pub(super) struct CacheStoreCandidate<'a> {
+    pub status: StatusCode,
+    pub payload: CachePayload<'a>,
+    pub upstream_policy: UpstreamCachePolicy,
+    pub req_id_header: &'a HeaderName,
+    pub req_headers: &'a HeaderMap,
+    pub req_has_authorization: bool,
+}
+
 /// Insert a cacheable buffered response into L1 (and L2 cluster cache when enabled), honoring
 /// RFC 9111 `s-maxage`/`max-age` TTL clamping, incoming `Age`, and RFC 9111 §3.5 `Authorization`
 /// restrictions. Defers cloning borrowed payloads until all cacheability checks pass.
-#[allow(clippy::too_many_arguments)]
 #[inline]
 pub(super) fn try_store_cache_entry(
     endpoint: &CompiledEndpoint,
     cache: &ResponseCache,
     key: String,
-    status: StatusCode,
-    payload: CachePayload<'_>,
-    upstream_policy: UpstreamCachePolicy,
-    req_id_header: &HeaderName,
-    req_headers: &HeaderMap,
-    req_has_authorization: bool,
+    candidate: CacheStoreCandidate<'_>,
 ) -> Option<Arc<CachedResponse>> {
+    let CacheStoreCandidate {
+        status,
+        payload,
+        upstream_policy,
+        req_id_header,
+        req_headers,
+        req_has_authorization,
+    } = candidate;
     if !status.is_success() || status == StatusCode::PARTIAL_CONTENT || !upstream_policy.cacheable {
         return None;
     }
@@ -462,34 +472,21 @@ pub(super) fn try_store_cache_entry(
         cache.stale_while_revalidate()
     };
     let (headers, body) = payload.into_owned();
+    let insert_meta = crate::middleware::cache::CacheInsertMeta {
+        fresh_for,
+        stale_for,
+        initial_age_secs: effective.initial_age_secs,
+        allow_shared_with_auth: effective.allow_shared_with_auth,
+        must_revalidate: effective.must_revalidate,
+    };
     if let Some(cluster_cache) = &endpoint.cluster_cache {
-        let entry = cache.insert_with_metadata(
-            key.clone(),
-            status,
-            headers,
-            body,
-            fresh_for,
-            stale_for,
-            effective.initial_age_secs,
-            effective.allow_shared_with_auth,
-            effective.must_revalidate,
-        );
+        let entry = cache.insert_with_metadata(key.clone(), status, headers, body, insert_meta);
         if let Some(e) = &entry {
             cluster_cache.put_detached(&key, e);
         }
         entry
     } else {
-        cache.insert_with_metadata(
-            key,
-            status,
-            headers,
-            body,
-            fresh_for,
-            stale_for,
-            effective.initial_age_secs,
-            effective.allow_shared_with_auth,
-            effective.must_revalidate,
-        )
+        cache.insert_with_metadata(key, status, headers, body, insert_meta)
     }
 }
 
@@ -511,28 +508,27 @@ pub(super) enum CacheMissResolution {
     FetchUncoalesced,
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct CacheMissReq<'a> {
+    pub key: &'a str,
+    pub parts: &'a http::request::Parts,
+    pub effective_path: &'a str,
+    pub req_headers: &'a HeaderMap,
+    pub upstream_method: &'a Method,
+    pub propagated_headers: &'a SmallVec<[(HeaderName, HeaderValue); 4]>,
+    pub params: &'a [(&'a str, &'a str)],
+    pub filtered_query: Option<&'a str>,
+    pub is_head: bool,
+    pub endpoint_deadline: tokio::time::Instant,
+}
+
 #[inline(never)]
 pub(super) async fn resolve_cache_miss_or_stale(
     state: &GatewayState,
     endpoint: &Arc<CompiledEndpoint>,
     cache: &Arc<ResponseCache>,
-    key: &str,
     initial: CacheLookup,
-    parts: &http::request::Parts,
-    effective_path: &str,
-    req_headers: &HeaderMap,
-    peer_ip: IpAddr,
-    peer_ip_header: &HeaderValue,
-    client_ip: IpAddr,
-    is_l7_trusted: bool,
-    is_tls: bool,
-    upstream_method: &Method,
-    propagated_headers: &SmallVec<[(HeaderName, HeaderValue); 4]>,
-    params: &[(&str, &str)],
-    filtered_query: Option<&str>,
-    is_head: bool,
-    endpoint_deadline: tokio::time::Instant,
+    ctx: &RequestDispatchCtx<'_>,
+    req: &CacheMissReq<'_>,
 ) -> CacheMissResolution {
     let mut lookup = initial;
     let mut counted_miss = false;
@@ -542,45 +538,50 @@ pub(super) async fn resolve_cache_miss_or_stale(
             CacheLookup::Fresh(cached) => {
                 state.metrics.inc_cache_hit();
                 let resp =
-                    build_cached_response(endpoint, req_headers, is_head, &cached, "HIT").await;
+                    build_cached_response(endpoint, req.req_headers, req.is_head, &cached, "HIT")
+                        .await;
                 return CacheMissResolution::Serve(resp);
             }
             CacheLookup::Stale(stale) => {
                 state.metrics.inc_cache_stale();
                 if tokio::runtime::Handle::try_current().is_ok() {
-                    if let Some(leader) = cache.try_begin_background_refresh(key) {
+                    if let Some(leader) = cache.try_begin_background_refresh(req.key) {
                         let forwarding_headers = build_forwarding_headers(
-                            parts,
-                            peer_ip,
-                            peer_ip_header,
-                            client_ip,
-                            is_l7_trusted,
-                            is_tls,
+                            req.parts,
+                            ctx.peer_ip,
+                            ctx.peer_ip_header,
+                            ctx.client_ip,
+                            ctx.is_l7_trusted,
+                            ctx.is_tls,
                             !endpoint.has_preserve_host,
                         );
                         spawn_swr_background_refresh(
                             state,
                             Arc::clone(endpoint),
                             Arc::clone(cache),
-                            key.to_string(),
                             leader,
-                            upstream_method.clone(),
-                            effective_path.to_string(),
-                            req_headers.clone(),
-                            parts.uri.authority().cloned(),
-                            forwarding_headers,
-                            propagated_headers.clone(),
-                            params
-                                .iter()
-                                .map(|&(k, v)| (k.to_string(), v.to_string()))
-                                .collect(),
-                            filtered_query.map(str::to_string),
-                            is_head,
+                            SwrRefreshSpec {
+                                cache_key: req.key.to_string(),
+                                upstream_method: req.upstream_method.clone(),
+                                req_path: req.effective_path.to_string(),
+                                req_headers: req.req_headers.clone(),
+                                req_authority: req.parts.uri.authority().cloned(),
+                                forwarding_headers,
+                                propagated_headers: req.propagated_headers.clone(),
+                                params: req
+                                    .params
+                                    .iter()
+                                    .map(|&(k, v)| (k.to_string(), v.to_string()))
+                                    .collect(),
+                                filtered_query: req.filtered_query.map(str::to_string),
+                                is_head: req.is_head,
+                            },
                         );
                     }
                 }
                 let resp =
-                    build_cached_response(endpoint, req_headers, is_head, &stale, "STALE").await;
+                    build_cached_response(endpoint, req.req_headers, req.is_head, &stale, "STALE")
+                        .await;
                 return CacheMissResolution::Serve(resp);
             }
             CacheLookup::Miss => {}
@@ -591,15 +592,20 @@ pub(super) async fn resolve_cache_miss_or_stale(
             counted_miss = true;
         }
 
-        match cache.begin_coalesce(key) {
+        match cache.begin_coalesce(req.key) {
             CoalesceRole::Leader(leader) => {
-                match cache.lookup(key) {
+                match cache.lookup(req.key) {
                     CacheLookup::Fresh(cached) => {
                         leader.complete_cached(Arc::clone(&cached));
                         state.metrics.inc_cache_hit();
-                        let resp =
-                            build_cached_response(endpoint, req_headers, is_head, &cached, "HIT")
-                                .await;
+                        let resp = build_cached_response(
+                            endpoint,
+                            req.req_headers,
+                            req.is_head,
+                            &cached,
+                            "HIT",
+                        )
+                        .await;
                         return CacheMissResolution::Serve(resp);
                     }
                     CacheLookup::Stale(stale) => {
@@ -611,7 +617,7 @@ pub(super) async fn resolve_cache_miss_or_stale(
                 }
                 if let Some(cluster_cache) = &endpoint.cluster_cache {
                     if let Some(l2) =
-                        tokio::time::timeout_at(endpoint_deadline, cluster_cache.get(key))
+                        tokio::time::timeout_at(req.endpoint_deadline, cluster_cache.get(req.key))
                             .await
                             .ok()
                             .flatten()
@@ -625,15 +631,17 @@ pub(super) async fn resolve_cache_miss_or_stale(
                         let initial_age = l2.age_secs;
                         if !fresh_for.is_zero() {
                             let inserted = cache.insert_with_metadata(
-                                key.to_string(),
+                                req.key.to_string(),
                                 l2.status,
                                 l2.headers.clone(),
                                 l2.body.clone(),
-                                fresh_for,
-                                stale_for,
-                                initial_age,
-                                l2.allow_shared_with_auth,
-                                l2.must_revalidate,
+                                crate::middleware::cache::CacheInsertMeta {
+                                    fresh_for,
+                                    stale_for,
+                                    initial_age_secs: initial_age,
+                                    allow_shared_with_auth: l2.allow_shared_with_auth,
+                                    must_revalidate: l2.must_revalidate,
+                                },
                             );
                             state.metrics.inc_cache_hit_l2();
                             state.metrics.inc_cache_hit();
@@ -641,8 +649,8 @@ pub(super) async fn resolve_cache_miss_or_stale(
                                 leader.complete_cached(Arc::clone(&cached));
                                 build_cached_response(
                                     endpoint,
-                                    req_headers,
-                                    is_head,
+                                    req.req_headers,
+                                    req.is_head,
                                     &cached,
                                     "HIT",
                                 )
@@ -651,13 +659,15 @@ pub(super) async fn resolve_cache_miss_or_stale(
                                 leader.complete_uncacheable();
                                 build_l2_response(
                                     endpoint,
-                                    req_headers,
-                                    is_head,
-                                    l2.status,
-                                    l2.headers,
-                                    l2.body,
-                                    initial_age,
-                                    "HIT",
+                                    req.req_headers,
+                                    req.is_head,
+                                    L2ResponsePayload {
+                                        status: l2.status,
+                                        headers: l2.headers,
+                                        body: l2.body,
+                                        age_secs: initial_age,
+                                        cache_status: "HIT",
+                                    },
                                 )
                                 .await
                             };
@@ -665,20 +675,22 @@ pub(super) async fn resolve_cache_miss_or_stale(
                         } else if !stale_for.is_zero()
                             && cache
                                 .insert_with_metadata(
-                                    key.to_string(),
+                                    req.key.to_string(),
                                     l2.status,
                                     l2.headers,
                                     l2.body,
-                                    Duration::ZERO,
-                                    stale_for,
-                                    initial_age,
-                                    l2.allow_shared_with_auth,
-                                    l2.must_revalidate,
+                                    crate::middleware::cache::CacheInsertMeta {
+                                        fresh_for: Duration::ZERO,
+                                        stale_for,
+                                        initial_age_secs: initial_age,
+                                        allow_shared_with_auth: l2.allow_shared_with_auth,
+                                        must_revalidate: l2.must_revalidate,
+                                    },
                                 )
                                 .is_some()
                         {
                             drop(leader);
-                            lookup = cache.lookup(key);
+                            lookup = cache.lookup(req.key);
                             continue;
                         }
                     }
@@ -689,21 +701,23 @@ pub(super) async fn resolve_cache_miss_or_stale(
                 return CacheMissResolution::FetchUncoalesced;
             }
             CoalesceRole::Waiter(mut rx) => {
-                let wait_res =
-                    match tokio::time::timeout_at(endpoint_deadline, rx.wait_for(|v| v.is_some()))
-                        .await
-                    {
-                        Ok(Ok(guard)) => Ok(guard.clone()),
-                        Ok(Err(_)) => Ok(None),
-                        Err(_) => Err(()),
-                    };
+                let wait_res = match tokio::time::timeout_at(
+                    req.endpoint_deadline,
+                    rx.wait_for(|v| v.is_some()),
+                )
+                .await
+                {
+                    Ok(Ok(guard)) => Ok(guard.clone()),
+                    Ok(Err(_)) => Ok(None),
+                    Err(_) => Err(()),
+                };
                 match wait_res {
                     Ok(Some(CoalesceOutcome::Cached(cached))) => {
                         state.metrics.inc_cache_coalesced();
                         let resp = build_cached_response(
                             endpoint,
-                            req_headers,
-                            is_head,
+                            req.req_headers,
+                            req.is_head,
                             &cached,
                             "COALESCED",
                         )
@@ -714,7 +728,7 @@ pub(super) async fn resolve_cache_miss_or_stale(
                         return CacheMissResolution::FetchUncoalesced;
                     }
                     Ok(None) => {
-                        lookup = cache.lookup(key);
+                        lookup = cache.lookup(req.key);
                         continue;
                     }
                     Err(()) => {
@@ -729,13 +743,8 @@ pub(super) async fn resolve_cache_miss_or_stale(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn spawn_swr_background_refresh(
-    state: &GatewayState,
-    endpoint: Arc<CompiledEndpoint>,
-    cache: Arc<ResponseCache>,
+struct SwrRefreshSpec {
     cache_key: String,
-    leader: InFlightLeader,
     upstream_method: Method,
     req_path: String,
     req_headers: HeaderMap,
@@ -745,7 +754,27 @@ fn spawn_swr_background_refresh(
     params: Vec<(String, String)>,
     filtered_query: Option<String>,
     is_head: bool,
+}
+
+fn spawn_swr_background_refresh(
+    state: &GatewayState,
+    endpoint: Arc<CompiledEndpoint>,
+    cache: Arc<ResponseCache>,
+    leader: InFlightLeader,
+    spec: SwrRefreshSpec,
 ) {
+    let SwrRefreshSpec {
+        cache_key,
+        upstream_method,
+        req_path,
+        req_headers,
+        req_authority,
+        forwarding_headers,
+        propagated_headers,
+        params,
+        filtered_query,
+        is_head,
+    } = spec;
     // Capture only owned/Arc handles (NEVER Arc<GatewayState>, so GatewayState drops cleanly on reload).
     let client = state.client.clone();
     let h2_client = state.h2_client.clone();
@@ -778,36 +807,46 @@ fn spawn_swr_background_refresh(
             .collect();
 
         let refresh_fut = tokio::time::timeout_at(outer_deadline, async {
+            let up_req = UpstreamRequestCtx {
+                endpoint: &endpoint,
+                method: &upstream_method,
+                path: &req_path,
+                headers: &req_headers,
+                authority: req_authority.as_ref(),
+                forwarding_headers: &forwarding_headers,
+                propagated_headers: &propagated_headers,
+                params: &param_refs,
+                filtered_query: filtered_query.as_deref(),
+                max_body_bytes: max_body,
+                endpoint_deadline: refresh_deadline,
+                tracing_enabled,
+            };
             match endpoint.output_encoding {
                 OutputEncoding::NoOp => {
                     let upstream_client = endpoint
                         .backends
                         .first()?
                         .select_client(&client, &h2_client);
+                    let rt = UpstreamRuntime {
+                        client: &client,
+                        h2_client: &h2_client,
+                        fast_pool: Some(&fast_pool),
+                        fast_http2_pool: Some(&fast_http2_pool),
+                        metrics: &metrics,
+                        metrics_enabled,
+                    };
                     let res = execute_passthrough(
                         upstream_client,
-                        Some(&fast_pool),
-                        Some(&fast_http2_pool),
-                        &metrics,
-                        metrics_enabled,
-                        &endpoint,
-                        &upstream_method,
-                        &req_path,
-                        &req_headers,
-                        req_authority.as_ref(),
-                        &forwarding_headers,
-                        &propagated_headers,
-                        &param_refs,
-                        filtered_query.as_deref(),
+                        &rt,
+                        &up_req,
                         PassthroughReqBody::Empty,
-                        None,
-                        WsUpgradeMode::None,
-                        None,
-                        true,
-                        is_head && upstream_method == Method::HEAD,
-                        max_body,
-                        refresh_deadline,
-                        tracing_enabled,
+                        PassthroughOpts {
+                            client_upgrade: None,
+                            ws_mode: WsUpgradeMode::None,
+                            ws_tracker: None,
+                            buffer_for_cache: true,
+                            preserve_content_length: is_head && upstream_method == Method::HEAD,
+                        },
                     )
                     .await
                     .ok()?;
@@ -827,29 +866,17 @@ fn spawn_swr_background_refresh(
                 }
                 OutputEncoding::Json => {
                     let empty_body = Bytes::new();
-                    let res = execute_aggregate(
-                        &client,
-                        &h2_client,
-                        Some(&fast_pool),
-                        &metrics,
+                    let rt = UpstreamRuntime {
+                        client: &client,
+                        h2_client: &h2_client,
+                        fast_pool: Some(&fast_pool),
+                        fast_http2_pool: None,
+                        metrics: &metrics,
                         metrics_enabled,
-                        &endpoint,
-                        &upstream_method,
-                        &req_path,
-                        &req_headers,
-                        req_authority.as_ref(),
-                        &forwarding_headers,
-                        &propagated_headers,
-                        &param_refs,
-                        filtered_query.as_deref(),
-                        &empty_body,
-                        &req_id_header,
-                        max_body,
-                        refresh_deadline,
-                        tracing_enabled,
-                    )
-                    .await
-                    .ok()?;
+                    };
+                    let res = execute_aggregate(&rt, &up_req, &empty_body, &req_id_header)
+                        .await
+                        .ok()?;
                     let cap = endpoint
                         .response_headers
                         .len()
@@ -880,12 +907,14 @@ fn spawn_swr_background_refresh(
                 &endpoint,
                 &cache,
                 cache_key,
-                status,
-                CachePayload::Owned(headers, body),
-                upstream_cache_policy,
-                &req_id_header,
-                &req_headers,
-                req_headers.contains_key(AUTHORIZATION),
+                CacheStoreCandidate {
+                    status,
+                    payload: CachePayload::Owned(headers, body),
+                    upstream_policy: upstream_cache_policy,
+                    req_id_header: &req_id_header,
+                    req_headers: &req_headers,
+                    req_has_authorization: req_headers.contains_key(AUTHORIZATION),
+                },
             );
             // Non-cacheable response keeps any existing stale entry intact and releases singleflight slot.
             complete_coalesce_leader(leader, stored);
@@ -1098,17 +1127,27 @@ pub(super) async fn build_cached_response(
     finalize_buffered_response(cached.status, resp_headers, out_bytes, is_head)
 }
 
-#[allow(clippy::too_many_arguments)]
+struct L2ResponsePayload {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Bytes,
+    age_secs: u64,
+    cache_status: &'static str,
+}
+
 async fn build_l2_response(
     endpoint: &CompiledEndpoint,
     req_headers: &HeaderMap,
     is_head: bool,
-    status: StatusCode,
-    mut resp_headers: HeaderMap,
-    body: Bytes,
-    age_secs: u64,
-    cache_status: &'static str,
+    payload: L2ResponsePayload,
 ) -> Response<ProxyBody> {
+    let L2ResponsePayload {
+        status,
+        headers: mut resp_headers,
+        body,
+        age_secs,
+        cache_status,
+    } = payload;
     resp_headers.remove("x-axle-cache");
     let _ = resp_headers.try_insert(
         HeaderName::from_static("x-axle-cache"),

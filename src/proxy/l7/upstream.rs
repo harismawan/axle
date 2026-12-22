@@ -6,8 +6,10 @@ use crate::middleware::circuit_breaker::CircuitPermit;
 use crate::middleware::health::HostSlot;
 use crate::proxy::l7::aggregate::BackendCallError;
 use crate::proxy::l7::client::{
-    is_forwarding_header, is_hop_by_hop_header, UpstreamBody, UpstreamClient,
+    is_forwarding_header, is_hop_by_hop_header, ShardedUpstreamClient, UpstreamBody, UpstreamClient,
 };
+use crate::proxy::l7::fast_http1::FastPoolHandle;
+use crate::proxy::l7::fast_http2::FastHttp2PoolHandle;
 use bytes::Bytes;
 use http::header::{
     HeaderMap, HeaderName, HeaderValue, CONNECTION, CONTENT_TYPE, HOST, TE, UPGRADE,
@@ -17,6 +19,35 @@ use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+
+/// Borrowed upstream client pools and metrics handles shared by passthrough and aggregate flows.
+#[derive(Clone, Copy)]
+pub struct UpstreamRuntime<'a> {
+    pub client: &'a UpstreamClient,
+    pub h2_client: &'a ShardedUpstreamClient,
+    pub fast_pool: Option<&'a FastPoolHandle>,
+    pub fast_http2_pool: Option<&'a FastHttp2PoolHandle>,
+    pub metrics: &'a Metrics,
+    pub metrics_enabled: bool,
+}
+
+/// Borrowed per-request metadata passed across passthrough, aggregation, and mirroring calls.
+/// Passed by `&` so async state machines store a single pointer instead of 12 fields.
+#[derive(Clone, Copy)]
+pub struct UpstreamRequestCtx<'a> {
+    pub endpoint: &'a CompiledEndpoint,
+    pub method: &'a Method,
+    pub path: &'a str,
+    pub headers: &'a HeaderMap,
+    pub authority: Option<&'a http::uri::Authority>,
+    pub forwarding_headers: &'a [(HeaderName, HeaderValue)],
+    pub propagated_headers: &'a [(HeaderName, HeaderValue)],
+    pub params: &'a [(&'a str, &'a str)],
+    pub filtered_query: Option<&'a str>,
+    pub max_body_bytes: usize,
+    pub endpoint_deadline: tokio::time::Instant,
+    pub tracing_enabled: bool,
+}
 
 /// Borrowed request/endpoint context passed to [`populate_upstream_headers`].
 pub(crate) struct UpstreamHeaderCtx<'a> {

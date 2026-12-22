@@ -8,6 +8,19 @@ use std::fmt::Write as _;
 use std::net::Ipv6Addr;
 use std::sync::Arc;
 
+/// Borrowed per-request inputs for [`Router::find_traefik_route`].
+#[cfg(feature = "pangolin")]
+#[derive(Clone, Copy)]
+pub struct TraefikRouteQuery<'a> {
+    pub is_tls: bool,
+    pub host: Option<&'a str>,
+    pub method: &'a Method,
+    pub path: &'a str,
+    pub headers: &'a HeaderMap,
+    pub query: Option<&'a str>,
+    pub client_ip: std::net::IpAddr,
+}
+
 /// Immutable operator-configured routing map using a per-instance randomly-seeded 64-bit
 /// fast hasher (entries come solely from trusted config, never untrusted request input).
 type FastMap<K, V> = HashMap<K, V, SeededFastBuildHasher>;
@@ -28,9 +41,9 @@ fn with_lowercased_host<R>(host: &str, f: impl FnOnce(&str) -> Option<R>) -> Opt
     crate::util::with_ascii_lowercased_253(host, f)?
 }
 
-enum ValidatedHost<'a> {
-    Ipv6 { raw: &'a str, inner: &'a str },
-    Dns { host: &'a str, has_upper: bool },
+enum ValidatedHostSpan {
+    Ipv6 { close: usize },
+    Dns { end: usize, has_upper: bool },
 }
 
 /// ASCII lookup table for single-pass RFC 1123 / IPv4 host validation:
@@ -74,25 +87,21 @@ fn is_valid_port_bytes(bytes: &[u8]) -> bool {
 }
 
 #[inline]
-fn validate_request_host_bytes(bytes: &[u8]) -> Option<ValidatedHost<'_>> {
+fn validate_request_host_bytes(bytes: &[u8]) -> Option<ValidatedHostSpan> {
     if bytes.is_empty() {
         return None;
     }
 
     if bytes[0] == b'[' {
-        let raw = std::str::from_utf8(bytes).ok()?;
-        let close = raw.find(']')?;
-        let rest = &raw[close + 1..];
+        let close = bytes.iter().position(|&b| b == b']')?;
+        let rest = &bytes[close + 1..];
         if !rest.is_empty() {
-            let port = rest.strip_prefix(':')?;
-            if !is_valid_port_bytes(port.as_bytes()) {
+            let port = rest.strip_prefix(b":")?;
+            if !is_valid_port_bytes(port) {
                 return None;
             }
         }
-        return Some(ValidatedHost::Ipv6 {
-            raw,
-            inner: &raw[1..close],
-        });
+        return Some(ValidatedHostSpan::Ipv6 { close });
     }
 
     // Single-pass RFC 1123 / IPv4 syntax validation, optional `:port` check, and uppercase detection.
@@ -160,14 +169,7 @@ fn validate_request_host_bytes(bytes: &[u8]) -> Option<ValidatedHost<'_>> {
         return None;
     }
 
-    // SAFETY: Every byte in `&bytes[..end]` passed `HOST_BYTE_CLASS[b] in 1..=4` (strict ASCII).
-    let host = unsafe { std::str::from_utf8_unchecked(&bytes[..end]) };
-    Some(ValidatedHost::Dns { host, has_upper })
-}
-
-#[inline]
-fn validate_request_host_parts(raw: &str) -> Option<ValidatedHost<'_>> {
-    validate_request_host_bytes(raw.as_bytes())
+    Some(ValidatedHostSpan::Dns { end, has_upper })
 }
 
 /// Validate and normalize an incoming HTTP `Host` / `:authority` header and pass the normalized
@@ -182,9 +184,10 @@ fn validate_request_host_parts(raw: &str) -> Option<ValidatedHost<'_>> {
 /// - Borrows directly when already ASCII-lowercase; uses an outlined stack buffer only on uppercase.
 #[inline]
 pub(crate) fn with_normalized_host<R>(raw: &str, f: impl FnOnce(&str) -> Option<R>) -> Option<R> {
-    match validate_request_host_parts(raw)? {
-        ValidatedHost::Ipv6 { inner, .. } => with_canonical_ipv6(inner, f),
-        ValidatedHost::Dns { host, has_upper } => {
+    match validate_request_host_bytes(raw.as_bytes())? {
+        ValidatedHostSpan::Ipv6 { close } => with_canonical_ipv6(&raw[1..close], f),
+        ValidatedHostSpan::Dns { end, has_upper } => {
+            let host = &raw[..end];
             if !has_upper {
                 f(host)
             } else {
@@ -201,27 +204,30 @@ pub(crate) fn is_valid_request_host(raw: &str) -> bool {
     is_valid_request_host_bytes(raw.as_bytes())
 }
 
-/// Byte-slice validation returning the original `&str` without a redundant UTF-8 pre-scan on
-/// `HeaderValue` bytes for the common DNS/IPv4 ASCII host case.
+/// Byte-slice validation returning the original `&str` with a single UTF-8 check after syntax validation.
 #[inline]
 pub(crate) fn validate_request_host_bytes_str(raw: &[u8]) -> Option<&str> {
     match validate_request_host_bytes(raw)? {
-        ValidatedHost::Dns { .. } => {
-            // SAFETY: Every byte in `raw` was verified pure ASCII (DNS/IPv4 labels + optional `:digits`).
-            Some(unsafe { std::str::from_utf8_unchecked(raw) })
-        }
-        ValidatedHost::Ipv6 { raw, inner } => {
-            inner.parse::<Ipv6Addr>().ok()?;
-            Some(raw)
+        ValidatedHostSpan::Dns { .. } => std::str::from_utf8(raw).ok(),
+        ValidatedHostSpan::Ipv6 { close } => {
+            let s = std::str::from_utf8(raw).ok()?;
+            s[1..close].parse::<Ipv6Addr>().ok()?;
+            Some(s)
         }
     }
 }
 
-/// Byte-slice variant of [`is_valid_request_host`] avoiding a redundant UTF-8 pre-scan on
-/// `HeaderValue` bytes for the common DNS/IPv4 ASCII host case.
+/// Byte-slice variant of [`is_valid_request_host`] validating ASCII DNS/IPv4 syntax in a single pass.
 #[inline]
 pub(crate) fn is_valid_request_host_bytes(raw: &[u8]) -> bool {
-    validate_request_host_bytes_str(raw).is_some()
+    match validate_request_host_bytes(raw) {
+        Some(ValidatedHostSpan::Dns { .. }) => true,
+        Some(ValidatedHostSpan::Ipv6 { close }) => std::str::from_utf8(&raw[1..close])
+            .ok()
+            .and_then(|inner| inner.parse::<Ipv6Addr>().ok())
+            .is_some(),
+        None => false,
+    }
 }
 
 /// Zero-allocation comparison of a raw percent-encoded query key/value against an expected string.
@@ -1490,31 +1496,21 @@ impl Router {
     /// Uses O(1) exact-host indexing merged in priority order with fallback rules, and decodes
     /// `%2F` / strips `:port` / canonicalizes `client_ip` once per request.
     #[cfg(feature = "pangolin")]
-    #[allow(clippy::too_many_arguments)]
-    pub fn find_traefik_route<'a>(
-        &'a self,
-        is_tls: bool,
-        host: Option<&str>,
-        method: &Method,
-        path: &'a str,
-        headers: &HeaderMap,
-        query: Option<&str>,
-        client_ip: std::net::IpAddr,
-    ) -> Option<RouteMatch<'a>> {
-        let index = if is_tls {
+    pub fn find_traefik_route<'a>(&'a self, q: &TraefikRouteQuery<'a>) -> Option<RouteMatch<'a>> {
+        let index = if q.is_tls {
             &self.traefik_https_idx
         } else {
             &self.traefik_http_idx
         };
-        let clean_host = host.map(crate::pangolin::rule::strip_host_port);
+        let clean_host = q.host.map(crate::pangolin::rule::strip_host_port);
         let host_bucket: &[usize] = clean_host.and_then(|h| index.lookup_host(h)).unwrap_or(&[]);
         let fallback: &[usize] = &index.fallback;
         if host_bucket.is_empty() && fallback.is_empty() {
             return None;
         }
-        let effective_path = crate::pangolin::rule::decode_encoded_slashes(path);
+        let effective_path = crate::pangolin::rule::decode_encoded_slashes(q.path);
         let eff_path_ref = effective_path.as_ref();
-        let canon_ip = client_ip.to_canonical();
+        let canon_ip = q.client_ip.to_canonical();
 
         // Fast path: when there are no hostless/HostRegexp fallback rules (common case), iterate
         // the exact-host bucket directly without merge logic.
@@ -1523,10 +1519,10 @@ impl Router {
                 let r = &self.traefik_routes[route_idx];
                 if r.rule.matches_prepared(
                     clean_host,
-                    method,
+                    q.method,
                     eff_path_ref,
-                    headers,
-                    query,
+                    q.headers,
+                    q.query,
                     canon_ip,
                 ) {
                     return Some(RouteMatch {
@@ -1566,9 +1562,14 @@ impl Router {
                 b
             };
             let r = &self.traefik_routes[route_idx];
-            if r.rule
-                .matches_prepared(clean_host, method, eff_path_ref, headers, query, canon_ip)
-            {
+            if r.rule.matches_prepared(
+                clean_host,
+                q.method,
+                eff_path_ref,
+                q.headers,
+                q.query,
+                canon_ip,
+            ) {
                 return Some(RouteMatch {
                     endpoint: &r.endpoint,
                     params: SmallVec::new(),

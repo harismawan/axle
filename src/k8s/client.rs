@@ -746,7 +746,6 @@ impl KubeClient {
     /// Long-running Kubernetes Reflector (`LIST` + `WATCH` with bookmarks, `410 Gone` relist,
     /// periodic `404 Not Found` optional-CRD re-probing, fallback path support for version transitions
     /// like `ReferenceGrant` v1/v1beta1, idle stream timeout, and clean shutdown cancellation).
-    #[allow(clippy::too_many_arguments)]
     pub async fn watch_loop<T, FList, FEvent>(
         &self,
         resource_label: &'static str,

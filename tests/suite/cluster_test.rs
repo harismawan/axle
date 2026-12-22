@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::watch;
 
 /// Return `AXLE_TEST_REDIS_URL` if set, otherwise print the standard skip message and return `None`.
 fn redis_url() -> Option<String> {
@@ -85,21 +85,7 @@ async fn wait_for_redis_keys(
     }
 }
 
-/// Start an Axle gateway from an already-constructed `GatewayConfig`.
-async fn start_gateway_from_config(
-    cfg: &GatewayConfig,
-) -> (String, Arc<ArcSwap<GatewayState>>, oneshot::Sender<()>) {
-    let (url, tx, holder) = crate::common::start_gateway_from_config(cfg).await;
-    (url, holder, tx)
-}
-
-/// Start an Axle gateway on an ephemeral local port and return `(base_url, holder, shutdown_tx)`.
-async fn start_gateway_with_holder(
-    yaml: &str,
-) -> (String, Arc<ArcSwap<GatewayState>>, oneshot::Sender<()>) {
-    let (url, tx, holder) = crate::common::start_gateway_with_holder(yaml).await;
-    (url, holder, tx)
-}
+use crate::common::{start_gateway_from_config, start_gateway_with_holder};
 
 #[tokio::test]
 async fn store_roundtrip() {

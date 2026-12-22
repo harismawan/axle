@@ -233,6 +233,7 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "x509-cert",
+ "zeroize",
 ]
 
 [[package]]

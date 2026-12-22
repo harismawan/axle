@@ -361,23 +361,20 @@ pub async fn serve_http3_listener(
 
                 let st_holder = Arc::clone(&state_holder);
                 let conn_stop_rx = conn_stop_tx.subscribe();
+                let conn_cfg = H3ConnConfig {
+                    #[cfg(feature = "pangolin")]
+                    handshake_mtls_policy,
+                    handshake_listener_mtls_policy,
+                    serve_ops,
+                    handshake_timeout,
+                    header_read_timeout,
+                    idle_timeout,
+                    max_field_section_size,
+                };
                 conn_tasks.spawn(async move {
                     let _conn_permit = conn_permit;
-                    serve_h3_connection(
-                        connecting,
-                        hs_permit,
-                        st_holder,
-                        #[cfg(feature = "pangolin")]
-                        handshake_mtls_policy,
-                        handshake_listener_mtls_policy,
-                        serve_ops,
-                        handshake_timeout,
-                        header_read_timeout,
-                        idle_timeout,
-                        max_field_section_size,
-                        conn_stop_rx,
-                    )
-                    .await;
+                    serve_h3_connection(connecting, hs_permit, st_holder, conn_cfg, conn_stop_rx)
+                        .await;
                 });
             }
         }
@@ -397,20 +394,34 @@ pub async fn serve_http3_listener(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn serve_h3_connection(
-    connecting: quinn::Connecting,
-    hs_permit: tokio::sync::OwnedSemaphorePermit,
-    state_holder: Arc<ArcSwap<GatewayState>>,
-    #[cfg(feature = "pangolin")] handshake_mtls_policy: u64,
+struct H3ConnConfig {
+    #[cfg(feature = "pangolin")]
+    handshake_mtls_policy: u64,
     handshake_listener_mtls_policy: u64,
     serve_ops: bool,
     handshake_timeout: Duration,
     header_read_timeout: Duration,
     idle_timeout: Duration,
     max_field_section_size: usize,
+}
+
+async fn serve_h3_connection(
+    connecting: quinn::Connecting,
+    hs_permit: tokio::sync::OwnedSemaphorePermit,
+    state_holder: Arc<ArcSwap<GatewayState>>,
+    cfg: H3ConnConfig,
     mut conn_stop_rx: watch::Receiver<bool>,
 ) {
+    let H3ConnConfig {
+        #[cfg(feature = "pangolin")]
+        handshake_mtls_policy,
+        handshake_listener_mtls_policy,
+        serve_ops,
+        handshake_timeout,
+        header_read_timeout,
+        idle_timeout,
+        max_field_section_size,
+    } = cfg;
     let conn = tokio::select! {
         _ = conn_stop_rx.changed() => {
             debug!("QUIC handshake cancelled by graceful shutdown");
@@ -1172,21 +1183,23 @@ async fn handle_h3_stream_inner(
     let idle_timeout = state.config.server.idle_timeout;
     let is_head = parts.method == http::Method::HEAD;
 
-    let Ok(resp) = handle_h3_request(
-        &state,
-        parts,
-        req_body,
+    let conn_ctx = crate::proxy::l7::RequestConnCtx {
         peer_addr,
-        &ctx.peer_ip_header,
+        peer_ip_header: &ctx.peer_ip_header,
+        is_tls: true,
+        is_h3: true,
         #[cfg(feature = "pangolin")]
-        ctx.negotiated_sni.as_deref(),
+        negotiated_sni: ctx.negotiated_sni.as_deref(),
         #[cfg(feature = "pangolin")]
-        ctx.handshake_mtls_policy,
-        ctx.handshake_listener_mtls_policy,
-        ctx.client_cert.as_ref(),
-        ctx.serve_ops,
-    )
-    .await;
+        handshake_mtls_policy: ctx.handshake_mtls_policy,
+        handshake_listener_mtls_policy: ctx.handshake_listener_mtls_policy,
+        client_cert: ctx.client_cert.as_ref(),
+        serve_ops: ctx.serve_ops,
+        allow_l7_proxy_trust: true,
+        ws_tracker: None,
+        check_ws_upgrade: false,
+    };
+    let Ok(resp) = handle_h3_request(&state, parts, req_body, &conn_ctx).await;
     drop(state);
 
     // Strip forbidden HTTP/1.1 hop-by-hop headers in-place to avoid allocating/cloning a HeaderMap.

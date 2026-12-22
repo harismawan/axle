@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 mod cli;
 
 use arc_swap::ArcSwap;

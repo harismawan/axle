@@ -8,7 +8,7 @@ Guidelines for human and AI contributors working in `/home/homebrew/code/axle`.
 - **Do not add new external crates** to `Cargo.toml` unless explicitly approved.
 - Keep `k8s = []` and `pangolin = []` zero-extra-dependency Cargo features (`default = ["k8s", "pangolin"]`).
 - Use pure-Rust `rustls` + `aws-lc-rs` for all TLS/crypto — never re-introduce `ring` or OpenSSL.
-- Keep `hyper` pinned to `~1.13`: per-stream HTTP/2 `write_timeout` reset (`ConnExecutor` + `PENDING_H2_STREAM` in `src/lib/server.rs`) relies on `hyper 1.13` invoking `service.call()` synchronously before `exec.execute_h2stream()`.
+- Keep `hyper` pinned to `~1.13`: per-stream HTTP/2 `write_timeout` reset (`ConnExecutor` + `PENDING_H2_STREAM` in `src/net/server.rs`) relies on `hyper 1.13` invoking `service.call()` synchronously before `exec.execute_h2stream()`.
 - Keep `deny.toml` (`advisories`, `licenses`, `bans`, `sources`) green and use `--locked` in verification commands.
 
 ## 2. Performance Is Priority #1
@@ -25,6 +25,7 @@ Guidelines for human and AI contributors working in `/home/homebrew/code/axle`.
 - **Secure defaults**: Upstream HTTPS certificate verification is enabled by default (including `axle pangolin`; opt out only via explicit `--insecure-skip-verify` or per-service `serversTransport`).
 - **No secret leakage**: Never emit credentials, tokens, private keys, or secrets in logs, `Debug` impls, error messages, Prometheus labels, or Traefik API responses. Use `redact_url_secrets`, `sanitize_router_rule`, and volatile drop zeroization for private keys and K8s `Secret` data.
 - **Bound all untrusted inputs**: Enforce size/count caps on config files (32 MiB), request/response bodies, `1xx` interim responses, HTTP/3 empty `DATA` frames, header sections, caches, and regular-file reads (`read_bounded_regular_file`, rejecting FIFOs/device nodes).
+- **Avoid `unsafe` code**: `src/lib.rs` enforces `#![deny(unsafe_code)]` and `src/main.rs` / `tests/suite/main.rs` / `tests/otel_tracing_test.rs` enforce `#![forbid(unsafe_code)]`. Do not introduce new `unsafe` blocks anywhere in `src/` or `tests/`. Prefer safe Rust stdlib/crate APIs (`File::lock`/`unlock`, `zeroize`, `str::from_utf8`, `OsStrExt`, `AsyncReadExt::read_buf`, etc.). Existing `unsafe` is strictly isolated to the Linux `recvmmsg` UDP batch FFI (`src/proxy/l4/udp.rs`); any exception requires explicit approval and a rigorous `// SAFETY:` invariant comment.
 
 ## 4. Always Sync Docs With Code Changes
 Whenever you add or change CLI flags, defaults, config fields, validation rules, metrics, manifests, scripts, or CI/release behavior, **update the relevant docs in the same PR**:
@@ -56,4 +57,5 @@ Additional project rules:
 - **Shell & K8s manifests**: When editing `install.sh`, run `sh -n install.sh` (and `shellcheck -s sh install.sh`). Keep K8s manifests compliant with `kubeconform -strict` and Pod Security Standards `restricted`.
 - **MSRV alignment**: Keep `rust-version` in `Cargo.toml`, `Dockerfile`, and `.github/workflows/release.yml` aligned (`1.100`).
 - **Atomic reloads**: Preserve `SIGHUP` / controller `ArcSwap` zero-downtime hot-swaps with fingerprinted state carryover, and warn clearly on restart-required listener/socket changes.
+- **No unnecessary comments**: Do not add narration/tautological comments that restate obvious code, ASCII banner dividers (`// ----`), or ephemeral PR/review/pass/blocker labels (`Finding #1`, `Pass-2`, `Review Fix`, `[BLOCKER]`). Only comment non-obvious invariants, security/RFC rationale, or subtle concurrency/ordering constraints.
 - **Commits**: Use terse Conventional Commits (`feat`, `fix`, `perf`, `refactor`, `docs`, `test`, `chore`, `ci`).

@@ -348,16 +348,18 @@ pub(super) fn translate_l4_state(
                             }
                             bound_any_ep = true;
                             https_passthrough_routes.push(TcpRoute::new(
-                                qualified_name.clone(),
-                                ep.clone(),
-                                rule.clone(),
-                                priority,
-                                servers.clone(),
-                                proxy_protocol,
-                                lb.sticky.is_some(),
-                                TcpTlsMode::Passthrough,
-                                TcpRouteTlsAuth::InheritDefault,
-                                compiled_mws.clone(),
+                                crate::proxy::l4::tcp::TcpRouteSpec {
+                                    router_name: qualified_name.clone(),
+                                    entrypoint: ep.clone(),
+                                    rule: rule.clone(),
+                                    priority,
+                                    servers: servers.clone(),
+                                    proxy_protocol,
+                                    sticky_ip: lb.sticky.is_some(),
+                                    tls_mode: TcpTlsMode::Passthrough,
+                                    tls_auth: TcpRouteTlsAuth::InheritDefault,
+                                    middlewares: compiled_mws.clone(),
+                                },
                             ));
                         } else {
                             warn!(
@@ -380,18 +382,18 @@ pub(super) fn translate_l4_state(
                             bound_terminating_tcp_port = true;
                         }
                         tcp_routes_by_port.entry(port).or_default().push(
-                            TcpRoute::new(
-                                qualified_name.clone(),
-                                ep.clone(),
-                                rule.clone(),
+                            TcpRoute::new(crate::proxy::l4::tcp::TcpRouteSpec {
+                                router_name: qualified_name.clone(),
+                                entrypoint: ep.clone(),
+                                rule: rule.clone(),
                                 priority,
-                                servers.clone(),
+                                servers: servers.clone(),
                                 proxy_protocol,
-                                lb.sticky.is_some(),
+                                sticky_ip: lb.sticky.is_some(),
                                 tls_mode,
-                                tls_auth.clone(),
-                                compiled_mws.clone(),
-                            )
+                                tls_auth: tls_auth.clone(),
+                                middlewares: compiled_mws.clone(),
+                            })
                             .with_tls_options(tcp_tls_opts.clone()),
                         );
                     } else {

@@ -1019,34 +1019,24 @@ fn sanitize_domain_filename(domain: &str) -> String {
         .collect()
 }
 
-#[cfg(unix)]
 struct DirLockGuard(fs::File);
 
-#[cfg(unix)]
 impl Drop for DirLockGuard {
     fn drop(&mut self) {
-        use std::os::unix::io::AsRawFd;
-        // SAFETY: `self.0` is an open file descriptor owned by this guard.
-        unsafe {
-            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
-        }
+        let _ = self.0.unlock();
     }
 }
 
-#[cfg(unix)]
 fn acquire_dir_lock(dir: &Path) -> Option<DirLockGuard> {
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::os::unix::io::AsRawFd;
     let lock_path = dir.join(".acme.lock");
-    let file = match OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&lock_path)
+    let mut opts = OpenOptions::new();
+    opts.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = match opts.open(&lock_path) {
         Ok(f) => f,
         Err(e) => {
             warn!(path = %lock_path.display(), error = %e, "failed to open ACME advisory lock file");
@@ -1054,22 +1044,15 @@ fn acquire_dir_lock(dir: &Path) -> Option<DirLockGuard> {
         }
     };
     loop {
-        // SAFETY: `file` is a valid open file descriptor.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-        if rc == 0 {
-            return Some(DirLockGuard(file));
-        }
-        let err = std::io::Error::last_os_error();
-        if err.kind() != std::io::ErrorKind::Interrupted {
-            warn!(path = %lock_path.display(), error = %err, "failed to acquire ACME advisory flock");
-            return None;
+        match file.lock() {
+            Ok(()) => return Some(DirLockGuard(file)),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                warn!(path = %lock_path.display(), error = %e, "failed to acquire ACME advisory lock");
+                return None;
+            }
         }
     }
-}
-
-#[cfg(not(unix))]
-fn acquire_dir_lock(_dir: &Path) -> Option<()> {
-    None
 }
 
 fn sync_parent_dir(path: &Path) {

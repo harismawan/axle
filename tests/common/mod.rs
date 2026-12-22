@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod mmdb;
+
 use arc_swap::ArcSwap;
 use axle::config::GatewayConfig;
 use axle::proxy::l7::GatewayState;
@@ -66,10 +68,11 @@ where
     format!("http://{addr}")
 }
 
-/// Start an Axle gateway from an already-constructed `GatewayConfig` bound to an ephemeral loopback port.
+/// Start an Axle gateway from an already-constructed `GatewayConfig` bound to an ephemeral loopback port,
+/// returning `(base_url, holder, shutdown_tx)`.
 pub async fn start_gateway_from_config(
     cfg: &GatewayConfig,
-) -> (String, oneshot::Sender<()>, Arc<ArcSwap<GatewayState>>) {
+) -> (String, Arc<ArcSwap<GatewayState>>, oneshot::Sender<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
 
@@ -85,21 +88,21 @@ pub async fn start_gateway_from_config(
         .await;
     });
 
-    (format!("http://{addr}"), tx, holder_ret)
+    (format!("http://{addr}"), holder_ret, tx)
 }
 
 /// Start an Axle gateway bound directly to an already-listening `TcpListener` (no port TOCTOU race
 /// and no polling sleeps).
 pub async fn start_gateway(yaml: &str) -> (String, oneshot::Sender<()>) {
-    let (url, tx, _holder) = start_gateway_with_holder(yaml).await;
+    let (url, _holder, tx) = start_gateway_with_holder(yaml).await;
     (url, tx)
 }
 
 /// Same as [`start_gateway`], also returning the live `Arc<ArcSwap<GatewayState>>` for hot-reload
-/// and metrics assertions.
+/// and metrics assertions (`(base_url, holder, shutdown_tx)`).
 pub async fn start_gateway_with_holder(
     yaml: &str,
-) -> (String, oneshot::Sender<()>, Arc<ArcSwap<GatewayState>>) {
+) -> (String, Arc<ArcSwap<GatewayState>>, oneshot::Sender<()>) {
     let cfg = GatewayConfig::from_yaml_str(yaml).expect("valid test config");
     start_gateway_from_config(&cfg).await
 }

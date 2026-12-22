@@ -17,7 +17,7 @@ use http::{Method, Request, StatusCode};
 use serde::Deserialize;
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, warn};
 
 const CF_API_BASE: &str = "https://api.cloudflare.com/client/v4";
@@ -312,34 +312,82 @@ async fn send_dns_cleanup(
     }
 }
 
-fn run_hook_with_timeout(
+struct HookChildGuard(Option<std::process::Child>);
+
+impl Drop for HookChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    let _ = child.wait();
+                });
+            } else {
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
+async fn run_hook_with_timeout(
     cmd: PathBuf,
     action: &'static str,
     fqdn: String,
     val: String,
 ) -> Result<std::process::ExitStatus, String> {
-    let mut child = std::process::Command::new(&cmd)
-        .arg(action)
-        .arg(&fqdn)
-        .arg(&val)
-        .spawn()
-        .map_err(|e| format!("failed to spawn DNS-01 hook '{}': {e}", cmd.display()))?;
+    let cmd_for_spawn = cmd.clone();
+    let mut guard = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(&cmd_for_spawn)
+            .arg(action)
+            .arg(&fqdn)
+            .arg(&val)
+            .spawn()
+            .map(|c| HookChildGuard(Some(c)))
+            .map_err(|e| {
+                format!(
+                    "failed to spawn DNS-01 hook '{}': {e}",
+                    cmd_for_spawn.display()
+                )
+            })
+    })
+    .await
+    .map_err(|e| format!("DNS-01 hook spawn task join failed: {e}"))??;
 
-    let deadline = Instant::now() + DNS_HOOK_TIMEOUT;
+    let deadline = tokio::time::Instant::now() + DNS_HOOK_TIMEOUT;
+    let mut poll_ms = 10u64;
+
     loop {
+        let Some(child) = guard.0.as_mut() else {
+            return Err("DNS-01 hook child unexpectedly missing".to_string());
+        };
         match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
+            Ok(Some(status)) => {
+                // Process already reaped; disarm Drop guard.
+                guard.0 = None;
+                return Ok(status);
+            }
             Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    if let Some(mut timed_out) = guard.0.take() {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = timed_out.kill();
+                            let _ = timed_out.wait();
+                        })
+                        .await;
+                    }
                     return Err(format!(
                         "DNS-01 hook '{}' ({action}) timed out after {}s",
                         cmd.display(),
                         DNS_HOOK_TIMEOUT.as_secs()
                     ));
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                let remaining = deadline.saturating_duration_since(now);
+                tokio::time::sleep(Duration::from_millis(poll_ms).min(remaining)).await;
+                poll_ms = (poll_ms * 2).min(100);
             }
             Err(e) => return Err(format!("failed waiting on DNS-01 hook: {e}")),
         }
@@ -462,25 +510,14 @@ impl Dns01Provider {
                 api_base,
             } => {
                 let base = resolve_api_base(api_base.as_deref(), ROUTE53_API_BASE);
-                let zone_id = route53_find_hosted_zone(
-                    client,
-                    base,
+                let creds = AwsCredentials {
                     access_key_id,
                     secret_access_key,
-                    session_token.as_deref(),
-                    &clean_domain,
-                )
-                .await?;
+                    session_token: session_token.as_deref(),
+                };
+                let zone_id = route53_find_hosted_zone(client, base, creds, &clean_domain).await?;
                 route53_change_txt_record(
-                    client,
-                    base,
-                    access_key_id,
-                    secret_access_key,
-                    session_token.as_deref(),
-                    &zone_id,
-                    "UPSERT",
-                    &fqdn,
-                    txt_value,
+                    client, base, creds, &zone_id, "UPSERT", &fqdn, txt_value,
                 )
                 .await?;
                 info!(fqdn = %fqdn, zone_id = %zone_id, "upserted AWS Route53 DNS-01 TXT record");
@@ -503,14 +540,13 @@ impl Dns01Provider {
                 })
             }
             Self::Hook { command } => {
-                let cmd = command.clone();
-                let fqdn_arg = fqdn.clone();
-                let val_arg = txt_value.to_string();
-                let status = tokio::task::spawn_blocking(move || {
-                    run_hook_with_timeout(cmd, "present", fqdn_arg, val_arg)
-                })
-                .await
-                .map_err(|e| format!("DNS-01 hook task join failed: {e}"))??;
+                let status = run_hook_with_timeout(
+                    command.clone(),
+                    "present",
+                    fqdn.clone(),
+                    txt_value.to_string(),
+                )
+                .await?;
                 if !status.success() {
                     return Err(format!("DNS-01 hook present failed with status {status}"));
                 }
@@ -646,16 +682,13 @@ impl Dns01Provider {
                 },
             ) => {
                 let base = resolve_api_base(api_base.as_deref(), ROUTE53_API_BASE);
-                match route53_change_txt_record(
-                    client,
-                    base,
+                let creds = AwsCredentials {
                     access_key_id,
                     secret_access_key,
-                    session_token.as_deref(),
-                    &zone_id,
-                    "DELETE",
-                    &fqdn,
-                    &txt_value,
+                    session_token: session_token.as_deref(),
+                };
+                match route53_change_txt_record(
+                    client, base, creds, &zone_id, "DELETE", &fqdn, &txt_value,
                 )
                 .await
                 {
@@ -676,24 +709,16 @@ impl Dns01Provider {
                 }
             }
             (Self::Hook { command }, ProviderHandle::Hook { fqdn, value }) => {
-                let cmd = command.clone();
                 let fqdn_log = fqdn.clone();
-                match tokio::task::spawn_blocking(move || {
-                    run_hook_with_timeout(cmd, "cleanup", fqdn, value)
-                })
-                .await
-                {
-                    Ok(Ok(status)) if status.success() => {
+                match run_hook_with_timeout(command.clone(), "cleanup", fqdn, value).await {
+                    Ok(status) if status.success() => {
                         debug!(fqdn = %fqdn_log, "cleaned up DNS-01 TXT record via hook");
                     }
-                    Ok(Ok(status)) => {
+                    Ok(status) => {
                         warn!(fqdn = %fqdn_log, status = %status, "DNS-01 hook cleanup exited with non-zero status");
                     }
-                    Ok(Err(e)) => {
-                        warn!(fqdn = %fqdn_log, error = %e, "DNS-01 hook cleanup failed");
-                    }
                     Err(e) => {
-                        warn!(fqdn = %fqdn_log, error = %e, "DNS-01 hook cleanup task failed");
+                        warn!(fqdn = %fqdn_log, error = %e, "DNS-01 hook cleanup failed");
                     }
                 }
             }
@@ -1208,20 +1233,41 @@ async fn desec_create_txt_rrset(
 
 // AWS Route53 (Pure-Rust AWS Signature Version 4 + XML)
 
+/// Borrowed AWS credentials for SigV4 request signing (intentionally omits `Debug`).
+#[derive(Clone, Copy)]
+pub struct AwsCredentials<'a> {
+    pub access_key_id: &'a str,
+    pub secret_access_key: &'a str,
+    pub session_token: Option<&'a str>,
+}
+
+/// AWS SigV4 credential scope and timestamp parameters.
+#[derive(Clone, Copy)]
+pub struct AwsSigV4Scope<'a> {
+    pub region: &'a str,
+    pub service: &'a str,
+    pub unix_secs: u64,
+}
+
 /// Compute AWS Signature Version 4 headers (`host`, `x-amz-date`, `x-amz-content-sha256`,
 /// optional `x-amz-security-token`, and `authorization`) for an HTTP request.
-#[allow(clippy::too_many_arguments)]
 pub fn sign_aws_sigv4(
     method: &str,
     url: &str,
     body: &[u8],
-    access_key_id: &str,
-    secret_access_key: &str,
-    session_token: Option<&str>,
-    region: &str,
-    service: &str,
-    unix_secs: u64,
+    creds: AwsCredentials<'_>,
+    scope: AwsSigV4Scope<'_>,
 ) -> Result<Vec<(String, String)>, String> {
+    let AwsCredentials {
+        access_key_id,
+        secret_access_key,
+        session_token,
+    } = creds;
+    let AwsSigV4Scope {
+        region,
+        service,
+        unix_secs,
+    } = scope;
     let uri: http::Uri = url
         .parse()
         .map_err(|e| format!("invalid AWS URL '{url}': {e}"))?;
@@ -1381,16 +1427,13 @@ pub fn parse_route53_hosted_zone_id(xml: &str, candidate_zone: &str) -> Option<S
     None
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn send_route53_signed(
     client: &UpstreamClient,
     method: Method,
     url: &str,
     body_bytes: Vec<u8>,
     content_type: Option<&'static str>,
-    access_key_id: &str,
-    secret_access_key: &str,
-    session_token: Option<&str>,
+    creds: AwsCredentials<'_>,
     label: &str,
 ) -> Result<(StatusCode, Bytes), String> {
     let now = SystemTime::now()
@@ -1401,12 +1444,12 @@ async fn send_route53_signed(
         method.as_str(),
         url,
         &body_bytes,
-        access_key_id,
-        secret_access_key,
-        session_token,
-        "us-east-1",
-        "route53",
-        now,
+        creds,
+        AwsSigV4Scope {
+            region: "us-east-1",
+            service: "route53",
+            unix_secs: now,
+        },
     )?;
     let mut builder = Request::builder().method(method).uri(url);
     if let Some(ct) = content_type {
@@ -1433,9 +1476,7 @@ async fn send_route53_signed(
 async fn route53_find_hosted_zone(
     client: &UpstreamClient,
     base: &str,
-    access_key_id: &str,
-    secret_access_key: &str,
-    session_token: Option<&str>,
+    creds: AwsCredentials<'_>,
     domain: &str,
 ) -> Result<String, String> {
     for candidate in candidate_zones(domain) {
@@ -1446,9 +1487,7 @@ async fn route53_find_hosted_zone(
             &url,
             Vec::new(),
             None,
-            access_key_id,
-            secret_access_key,
-            session_token,
+            creds,
             "Route53 ListHostedZonesByName",
         )
         .await?;
@@ -1467,13 +1506,10 @@ async fn route53_find_hosted_zone(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn route53_change_txt_record(
     client: &UpstreamClient,
     base: &str,
-    access_key_id: &str,
-    secret_access_key: &str,
-    session_token: Option<&str>,
+    creds: AwsCredentials<'_>,
     zone_id: &str,
     action: &str,
     fqdn: &str,
@@ -1490,9 +1526,7 @@ async fn route53_change_txt_record(
         &url,
         xml_body.into_bytes(),
         Some("application/xml"),
-        access_key_id,
-        secret_access_key,
-        session_token,
+        creds,
         "Route53 ChangeResourceRecordSets",
     )
     .await?;
@@ -1563,16 +1597,22 @@ mod tests {
     #[test]
     fn route53_sigv4_matches_deterministic_signature_and_xml_payload() {
         // Test AWS SigV4 with fixed timestamp 2015-08-30T12:36:00Z
+        let creds = AwsCredentials {
+            access_key_id: "AKIAIOSFODNN7EXAMPLE",
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            session_token: Some("session-tok-1"),
+        };
+        let scope = AwsSigV4Scope {
+            region: "us-east-1",
+            service: "route53",
+            unix_secs: 1_440_938_160,
+        };
         let hdrs = sign_aws_sigv4(
             "GET",
             "https://route53.amazonaws.com/2013-04-01/hostedzonesbyname?maxitems=1&dnsname=example.com",
             b"",
-            "AKIAIOSFODNN7EXAMPLE",
-            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-            Some("session-tok-1"),
-            "us-east-1",
-            "route53",
-            1_440_938_160,
+            creds,
+            scope,
         )
         .expect("sigv4 sign");
 
@@ -1597,12 +1637,8 @@ mod tests {
             "GET",
             "https://route53.amazonaws.com/2013-04-01/hostedzonesbyname?dnsname=example.com&maxitems=1",
             b"",
-            "AKIAIOSFODNN7EXAMPLE",
-            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-            Some("session-tok-1"),
-            "us-east-1",
-            "route53",
-            1_440_938_160,
+            creds,
+            scope,
         )
         .unwrap();
         let map2: std::collections::HashMap<String, String> = hdrs2.into_iter().collect();

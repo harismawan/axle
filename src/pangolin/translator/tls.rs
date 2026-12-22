@@ -494,7 +494,11 @@ pub(super) fn parse_client_auth_type(auth_type: &str) -> Option<bool> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct HostTlsCollectOut<'a> {
+    pub(super) mtls_out: &'a mut BTreeMap<String, (Vec<String>, bool)>,
+    pub(super) host_tls_out: &'a mut BTreeMap<String, crate::tls::TlsServerOptions>,
+}
+
 pub(super) fn collect_host_tls_options(
     explicit_opt: Option<&str>,
     owner: ProviderScope,
@@ -502,9 +506,12 @@ pub(super) fn collect_host_tls_options(
     rule: &TraefikRule,
     reg: &ScopedRegistry<'_>,
     default_tls_options: &crate::tls::TlsServerOptions,
-    mtls_out: &mut BTreeMap<String, (Vec<String>, bool)>,
-    host_tls_out: &mut BTreeMap<String, crate::tls::TlsServerOptions>,
+    out: HostTlsCollectOut<'_>,
 ) -> Option<bool> {
+    let HostTlsCollectOut {
+        mtls_out,
+        host_tls_out,
+    } = out;
     let mut domains = rule.extract_domains();
     for d in &tls.domains {
         let main = d.main.trim().trim_end_matches('.').to_ascii_lowercase();

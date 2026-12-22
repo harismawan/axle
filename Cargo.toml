@@ -18,7 +18,7 @@ pangolin = []
 # Async runtime & HTTP stack (direct hyper 1.x for minimal overhead)
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "io-util", "fs"] }
 # Constrained to 1.13.x: per-stream HTTP/2 write_timeout reset (ConnExecutor + PENDING_H2_STREAM
-# in src/lib/server.rs) relies on hyper 1.13 calling service.call() immediately followed by
+# in src/net/server.rs) relies on hyper 1.13 calling service.call() immediately followed by
 # exec.execute_h2stream() synchronously with no .await in between (proto/h2/server.rs:312-319).
 # Guarded by integration tests:
 #   - test_h2_stalled_stream_reset_without_killing_quiet_sse_stream
@@ -67,6 +67,7 @@ jsonwebtoken = { version = "12", features = ["rust_crypto"] }
 x509-cert = { version = "0.3", default-features = false }
 sha2 = "0.11"
 base64 = "0.23"
+zeroize = { version = "1", default-features = false }
 
 # Logging & Distributed Tracing (OpenTelemetry)
 tracing = "0.1"

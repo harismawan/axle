@@ -144,42 +144,38 @@ pub fn spawn_kube_reconciler(
         None => String::new(),
     };
 
+    let watcher_ctx = WatcherCtx {
+        client: client.clone(),
+        initial_sync_counter: Some(Arc::clone(&required_syncs)),
+        snapshot: Arc::clone(&snapshot),
+        dirty: Arc::clone(&dirty),
+        shutdown: shutdown.clone(),
+    };
+
     // Core resources: Service, EndpointSlice, Secret
     spawn_typed_watcher::<Service, _>(
-        client.clone(),
+        &watcher_ctx,
         "services",
         vec![format!("/api/v1{ns_prefix}/services")],
         false,
-        Some(Arc::clone(&required_syncs)),
-        Arc::clone(&snapshot),
-        Arc::clone(&dirty),
-        shutdown.clone(),
         |s| &mut s.services,
     );
     spawn_typed_watcher::<EndpointSlice, _>(
-        client.clone(),
+        &watcher_ctx,
         "endpointslices",
         vec![format!(
             "/apis/discovery.k8s.io/v1{ns_prefix}/endpointslices"
         )],
         false,
-        Some(Arc::clone(&required_syncs)),
-        Arc::clone(&snapshot),
-        Arc::clone(&dirty),
-        shutdown.clone(),
         |s| &mut s.endpoint_slices,
     );
     spawn_typed_watcher::<Secret, _>(
-        client.clone(),
+        &watcher_ctx,
         "secrets",
         vec![format!(
             "/api/v1{ns_prefix}/secrets?fieldSelector=type%3Dkubernetes.io%2Ftls"
         )],
         false,
-        Some(Arc::clone(&required_syncs)),
-        Arc::clone(&snapshot),
-        Arc::clone(&dirty),
-        shutdown.clone(),
         |s| &mut s.secrets,
     );
 
@@ -187,25 +183,17 @@ pub fn spawn_kube_reconciler(
     if matches!(cfg.mode, KubeMode::Auto | KubeMode::Ingress) {
         required_syncs.fetch_add(2, Ordering::AcqRel);
         spawn_typed_watcher::<IngressClass, _>(
-            client.clone(),
+            &watcher_ctx,
             "ingressclasses",
             vec!["/apis/networking.k8s.io/v1/ingressclasses".to_string()],
             false,
-            Some(Arc::clone(&required_syncs)),
-            Arc::clone(&snapshot),
-            Arc::clone(&dirty),
-            shutdown.clone(),
             |s| &mut s.ingress_classes,
         );
         spawn_typed_watcher::<Ingress, _>(
-            client.clone(),
+            &watcher_ctx,
             "ingresses",
             vec![format!("/apis/networking.k8s.io/v1{ns_prefix}/ingresses")],
             false,
-            Some(Arc::clone(&required_syncs)),
-            Arc::clone(&snapshot),
-            Arc::clone(&dirty),
-            shutdown.clone(),
             |s| &mut s.ingresses,
         );
     }
@@ -217,71 +205,50 @@ pub fn spawn_kube_reconciler(
         // resources including GRPCRoute and ReferenceGrant so cross-namespace refs are never
         // temporarily denied before ReferenceGrant finishes syncing.
         required_syncs.fetch_add(5, Ordering::AcqRel);
-        let gw_sync = Some(Arc::clone(&required_syncs));
         spawn_typed_watcher::<GatewayClass, _>(
-            client.clone(),
+            &watcher_ctx,
             "gatewayclasses",
             vec!["/apis/gateway.networking.k8s.io/v1/gatewayclasses".to_string()],
             optional,
-            gw_sync.clone(),
-            Arc::clone(&snapshot),
-            Arc::clone(&dirty),
-            shutdown.clone(),
             |s| &mut s.gateway_classes,
         );
         spawn_typed_watcher::<Gateway, _>(
-            client.clone(),
+            &watcher_ctx,
             "gateways",
             vec![format!(
                 "/apis/gateway.networking.k8s.io/v1{ns_prefix}/gateways"
             )],
             optional,
-            gw_sync.clone(),
-            Arc::clone(&snapshot),
-            Arc::clone(&dirty),
-            shutdown.clone(),
             |s| &mut s.gateways,
         );
         spawn_typed_watcher::<HttpRoute, _>(
-            client.clone(),
+            &watcher_ctx,
             "httproutes",
             vec![format!(
                 "/apis/gateway.networking.k8s.io/v1{ns_prefix}/httproutes"
             )],
             optional,
-            gw_sync.clone(),
-            Arc::clone(&snapshot),
-            Arc::clone(&dirty),
-            shutdown.clone(),
             |s| &mut s.http_routes,
         );
         // Optional GRPCRoute CRD (`gateway.networking.k8s.io/v1`) with periodic 404 re-probing
         spawn_typed_watcher::<GrpcRoute, _>(
-            client.clone(),
+            &watcher_ctx,
             "grpcroutes",
             vec![format!(
                 "/apis/gateway.networking.k8s.io/v1{ns_prefix}/grpcroutes"
             )],
             true,
-            gw_sync.clone(),
-            Arc::clone(&snapshot),
-            Arc::clone(&dirty),
-            shutdown.clone(),
             |s| &mut s.grpc_routes,
         );
         // Support both Gateway API v1 and v1beta1 ReferenceGrant seamlessly
         spawn_typed_watcher::<ReferenceGrant, _>(
-            client.clone(),
+            &watcher_ctx,
             "referencegrants",
             vec![
                 format!("/apis/gateway.networking.k8s.io/v1{ns_prefix}/referencegrants"),
                 format!("/apis/gateway.networking.k8s.io/v1beta1{ns_prefix}/referencegrants"),
             ],
             true,
-            gw_sync,
-            Arc::clone(&snapshot),
-            Arc::clone(&dirty),
-            shutdown.clone(),
             |s| &mut s.reference_grants,
         );
     }
@@ -710,21 +677,29 @@ fn stamp_transition_times_inner(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn spawn_typed_watcher<T, FMap>(
+struct WatcherCtx {
     client: KubeClient,
-    label: &'static str,
-    paths: Vec<String>,
-    optional_crd: bool,
     initial_sync_counter: Option<Arc<AtomicUsize>>,
     snapshot: Arc<RwLock<KubeSnapshot>>,
     dirty: Arc<Notify>,
     shutdown: watch::Receiver<bool>,
+}
+
+fn spawn_typed_watcher<T, FMap>(
+    ctx: &WatcherCtx,
+    label: &'static str,
+    paths: Vec<String>,
+    optional_crd: bool,
     map_selector: FMap,
 ) where
     T: KubeObject,
     FMap: Fn(&mut KubeSnapshot) -> &mut BTreeMap<ResourceKey, T> + Send + Sync + 'static,
 {
+    let client = ctx.client.clone();
+    let initial_sync_counter = ctx.initial_sync_counter.clone();
+    let snapshot = Arc::clone(&ctx.snapshot);
+    let dirty = Arc::clone(&ctx.dirty);
+    let shutdown = ctx.shutdown.clone();
     let map_selector = Arc::new(map_selector);
     tokio::spawn(async move {
         let s_list = Arc::clone(&snapshot);

@@ -1,14 +1,13 @@
-use crate::config::compiled::{CompiledBackend, CompiledEndpoint};
-use crate::metrics::Metrics;
+use crate::config::compiled::CompiledBackend;
 use crate::middleware::circuit_breaker::CircuitPermit;
 use crate::proxy::l7::aggregate::{read_limited_body, BackendCallError};
 use crate::proxy::l7::client::{
     parse_connection_headers, UpstreamBody, UpstreamClient, BODY_ERR_CLIENT_ABORT, BODY_ERR_NONE,
     BODY_ERR_TOO_LARGE,
 };
-use crate::proxy::l7::fast_http1::{execute_fast_http1_attempt, FastH1Body, FastPoolHandle};
-use crate::proxy::l7::fast_http2::{FastHttp2PoolHandle, FastHttp2SendOutcome};
-use crate::proxy::l7::upstream::{self, UpstreamHeaderCtx};
+use crate::proxy::l7::fast_http1::{execute_fast_http1_attempt, FastH1Body, FastHttp1Attempt};
+use crate::proxy::l7::fast_http2::FastHttp2SendOutcome;
+use crate::proxy::l7::upstream::{self, UpstreamHeaderCtx, UpstreamRequestCtx, UpstreamRuntime};
 use crate::proxy::l7::ws::{
     compute_websocket_accept, generate_websocket_key, spawn_websocket_tunnel,
 };
@@ -138,129 +137,75 @@ fn check_client_body_error(
     Some(err)
 }
 
+/// Per-request passthrough execution options (WebSocket upgrade, caching, and HEAD framing).
+pub struct PassthroughOpts<'a> {
+    pub client_upgrade: Option<OnUpgrade>,
+    pub ws_mode: WsUpgradeMode,
+    pub ws_tracker: Option<&'a WsTunnelTracker>,
+    pub buffer_for_cache: bool,
+    pub preserve_content_length: bool,
+}
+
 /// Zero-copy `no-op` proxy fast path:
 /// - Streams upstream frames (including HTTP/2 trailers for gRPC and chunked SSE) without buffering.
 /// - Mutates upstream `HeaderMap` in-place (zero header table clones).
 /// - Uses pre-parsed `Uri` when `url_pattern` has no path params.
 /// - Supports full-duplex WebSocket upgrades via `hyper::upgrade`.
 /// - Supports multi-host retry & failover.
-#[allow(clippy::too_many_arguments)]
 pub async fn execute_passthrough(
     client: &UpstreamClient,
-    fast_pool: Option<&FastPoolHandle>,
-    fast_http2_pool: Option<&FastHttp2PoolHandle>,
-    metrics: &Metrics,
-    metrics_enabled: bool,
-    endpoint: &CompiledEndpoint,
-    req_method: &Method,
-    req_path: &str,
-    req_headers: &HeaderMap,
-    req_authority: Option<&http::uri::Authority>,
-    forwarding_headers: &[(HeaderName, HeaderValue)],
-    propagated_headers: &[(HeaderName, HeaderValue)],
-    params: &[(&str, &str)],
-    filtered_query: Option<&str>,
+    rt: &UpstreamRuntime<'_>,
+    req: &UpstreamRequestCtx<'_>,
     req_body: PassthroughReqBody,
-    client_upgrade: Option<OnUpgrade>,
-    ws_mode: WsUpgradeMode,
-    ws_tracker: Option<&WsTunnelTracker>,
-    buffer_for_cache: bool,
-    preserve_content_length: bool,
-    max_body_bytes: usize,
-    endpoint_deadline: tokio::time::Instant,
-    tracing_enabled: bool,
+    opts: PassthroughOpts<'_>,
 ) -> Result<PassthroughResponse, BackendCallError> {
-    let Some(backend) = endpoint.backends.first() else {
+    let Some(backend) = req.endpoint.backends.first() else {
         return Err(BackendCallError {
             status: StatusCode::SERVICE_UNAVAILABLE,
             message: "no upstream backends configured".into(),
         });
     };
-    execute_passthrough_backend(
-        client,
-        fast_pool,
-        fast_http2_pool,
-        metrics,
-        metrics_enabled,
-        endpoint,
-        backend,
-        true,
-        req_method,
-        req_path,
-        req_headers,
-        req_authority,
-        forwarding_headers,
-        propagated_headers,
-        params,
-        filtered_query,
-        req_body,
-        client_upgrade,
-        ws_mode,
-        ws_tracker,
-        buffer_for_cache,
-        preserve_content_length,
-        max_body_bytes,
-        endpoint_deadline,
-        tracing_enabled,
-    )
-    .await
+    execute_passthrough_backend(client, rt, backend, true, req, req_body, opts).await
 }
 
 /// Same as `execute_passthrough`, targeting a specific `CompiledBackend` (used by both primary
 /// passthrough and Traefik `failover` fallback execution).
-#[allow(clippy::too_many_arguments)]
 pub async fn execute_passthrough_backend(
     client: &UpstreamClient,
-    fast_pool: Option<&FastPoolHandle>,
-    fast_http2_pool: Option<&FastHttp2PoolHandle>,
-    metrics: &Metrics,
-    metrics_enabled: bool,
-    endpoint: &CompiledEndpoint,
+    rt: &UpstreamRuntime<'_>,
     backend: &CompiledBackend,
     apply_sticky: bool,
-    req_method: &Method,
-    req_path: &str,
-    req_headers: &HeaderMap,
-    req_authority: Option<&http::uri::Authority>,
-    forwarding_headers: &[(HeaderName, HeaderValue)],
-    propagated_headers: &[(HeaderName, HeaderValue)],
-    params: &[(&str, &str)],
-    filtered_query: Option<&str>,
+    req: &UpstreamRequestCtx<'_>,
     req_body: PassthroughReqBody,
-    client_upgrade: Option<OnUpgrade>,
-    ws_mode: WsUpgradeMode,
-    ws_tracker: Option<&WsTunnelTracker>,
-    buffer_for_cache: bool,
-    preserve_content_length: bool,
-    max_body_bytes: usize,
-    endpoint_deadline: tokio::time::Instant,
-    tracing_enabled: bool,
+    opts: PassthroughOpts<'_>,
 ) -> Result<PassthroughResponse, BackendCallError> {
     #[cfg(not(feature = "pangolin"))]
     let _ = apply_sticky;
-    let mut cb_permit = upstream::acquire_backend_permit(backend, metrics, endpoint_deadline)?;
+    let endpoint = req.endpoint;
+    let mut cb_permit =
+        upstream::acquire_backend_permit(backend, rt.metrics, req.endpoint_deadline)?;
 
-    let is_ws = client_upgrade.is_some()
-        && match ws_mode {
-            WsUpgradeMode::Http1 => !backend.http2_only && is_websocket_upgrade(req_headers),
+    let is_ws = opts.client_upgrade.is_some()
+        && match opts.ws_mode {
+            WsUpgradeMode::Http1 => !backend.http2_only && is_websocket_upgrade(req.headers),
             WsUpgradeMode::Http2Connect => true,
             WsUpgradeMode::None => false,
         };
-    let upstream_ws_h2 = is_ws && ws_mode == WsUpgradeMode::Http2Connect && backend.http2_only;
+    let upstream_ws_h2 = is_ws && opts.ws_mode == WsUpgradeMode::Http2Connect && backend.http2_only;
     let translate_h2_to_h1_ws =
-        is_ws && ws_mode == WsUpgradeMode::Http2Connect && !backend.http2_only;
+        is_ws && opts.ws_mode == WsUpgradeMode::Http2Connect && !backend.http2_only;
     let method = if translate_h2_to_h1_ws {
         &Method::GET
     } else if upstream_ws_h2 {
         &Method::CONNECT
     } else {
-        backend.method_override.as_ref().unwrap_or(req_method)
+        backend.method_override.as_ref().unwrap_or(req.method)
     };
 
     let (mut streamed_body, mut channel_body, mut stream_prefix, buffered_body) = match req_body {
         PassthroughReqBody::Empty => (None, None, None, None),
         PassthroughReqBody::Buffered(b) => {
-            if b.len() > max_body_bytes {
+            if b.len() > req.max_body_bytes {
                 return Err(BackendCallError {
                     status: StatusCode::PAYLOAD_TOO_LARGE,
                     message: "request body too large or unreadable".into(),
@@ -300,7 +245,7 @@ pub async fn execute_passthrough_backend(
 
     #[cfg(feature = "pangolin")]
     let sticky_matched_idx: Option<usize> = sticky_cookie.and_then(|sc| {
-        extract_cookie_value(req_headers, &sc.name)
+        extract_cookie_value(req.headers, &sc.name)
             .and_then(|val| sc.find_host_index_by_cookie(val))
     });
 
@@ -313,10 +258,10 @@ pub async fn execute_passthrough_backend(
     let max_resp_body_bytes: Option<usize> = None;
 
     #[cfg(feature = "pangolin")]
-    let effective_resp_max_bytes = max_resp_body_bytes.unwrap_or(max_body_bytes);
+    let effective_resp_max_bytes = max_resp_body_bytes.unwrap_or(req.max_body_bytes);
     #[cfg(not(feature = "pangolin"))]
-    let effective_resp_max_bytes = max_body_bytes;
-    let must_buffer_resp = buffer_for_cache || max_resp_body_bytes.is_some();
+    let effective_resp_max_bytes = req.max_body_bytes;
+    let must_buffer_resp = opts.buffer_for_cache || max_resp_body_bytes.is_some();
 
     #[cfg(feature = "pangolin")]
     let content_type_auto_detect = endpoint
@@ -339,7 +284,7 @@ pub async fn execute_passthrough_backend(
         || backend.timeout < endpoint.timeout;
     let scan_req_headers = is_ws || !endpoint.input_headers.is_none();
     let conn_nominated = if scan_req_headers {
-        parse_connection_headers(req_headers)
+        parse_connection_headers(req.headers)
     } else {
         smallvec::SmallVec::new()
     };
@@ -357,7 +302,7 @@ pub async fn execute_passthrough_backend(
         let Some(attempt_deadline) = upstream::compute_attempt_deadline(
             need_inner_timeout,
             backend.timeout,
-            endpoint_deadline,
+            req.endpoint_deadline,
         ) else {
             if last_err.is_none() {
                 last_err = Some(BackendCallError {
@@ -375,12 +320,14 @@ pub async fn execute_passthrough_backend(
             backend
                 .resolve_uri_for_sticky(
                     sticky_matched_idx,
-                    start_host_idx,
-                    attempt,
-                    req_path,
-                    params,
-                    filtered_query,
-                    prev_host_slot.as_deref(),
+                    &crate::config::compiled::UriResolveReq {
+                        start_idx: start_host_idx,
+                        attempt,
+                        incoming_path: req.path,
+                        params: req.params,
+                        extra_query: req.filtered_query,
+                        avoid_slot: prev_host_slot.as_deref(),
+                    },
                 )
                 .map_err(|e| match e {
                     crate::config::compiled::ResolveUriError::NoAvailableHosts => {
@@ -400,9 +347,9 @@ pub async fn execute_passthrough_backend(
                     backend,
                     start_host_idx,
                     attempt,
-                    req_path,
-                    params,
-                    filtered_query,
+                    req.path,
+                    req.params,
+                    req.filtered_query,
                     prev_host_slot.as_deref(),
                 )?,
                 None,
@@ -413,9 +360,9 @@ pub async fn execute_passthrough_backend(
             backend,
             start_host_idx,
             attempt,
-            req_path,
-            params,
-            filtered_query,
+            req.path,
+            req.params,
+            req.filtered_query,
             prev_host_slot.as_deref(),
         )?;
 
@@ -432,7 +379,7 @@ pub async fn execute_passthrough_backend(
         // Fast-path direct thread-local HTTP/1.1 keep-alive transport (zero Mutex, zero spawn,
         // zero mpsc/oneshot channel hop, zero HeaderMap alloc on common passthrough routes —
         // including when OpenTelemetry tracing is enabled).
-        if let Some(pool) = fast_pool.filter(|_| {
+        if let Some(pool) = rt.fast_pool.filter(|_| {
             backend.client.is_none()
                 && !backend.http2_only
                 && !is_ws
@@ -443,42 +390,48 @@ pub async fn execute_passthrough_backend(
                 let header_ctx = UpstreamHeaderCtx {
                     endpoint,
                     backend,
-                    req_headers,
-                    req_authority,
+                    req_headers: req.headers,
+                    req_authority: req.authority,
                     conn_nominated: &conn_nominated,
-                    forwarding_headers,
-                    propagated_headers,
+                    forwarding_headers: req.forwarding_headers,
+                    propagated_headers: req.propagated_headers,
                     claim_headers,
                     forward_ws_headers: false,
                     emit_h1_upgrade: false,
                     has_body,
                 };
-                if metrics_enabled {
-                    metrics.inc_backend_request();
+                if rt.metrics_enabled {
+                    rt.metrics.inc_backend_request();
                 }
-                let span_and_trace =
-                    upstream::start_fast_upstream_span(tracing_enabled, method, authority, attempt);
+                let span_and_trace = upstream::start_fast_upstream_span(
+                    req.tracing_enabled,
+                    method,
+                    authority,
+                    attempt,
+                );
                 let (attempt_span, trace_headers) = match span_and_trace {
                     Some((s, th)) => (Some(s), Some(th)),
                     None => (None, None),
                 };
-                let call_start = metrics_enabled.then(std::time::Instant::now);
+                let call_start = rt.metrics_enabled.then(std::time::Instant::now);
 
-                let fast_res = execute_fast_http1_attempt(
+                let fast_attempt = FastHttp1Attempt {
                     authority,
                     method,
-                    &target_uri,
-                    &header_ctx,
-                    buffered_body.as_ref(),
-                    trace_headers.as_ref(),
+                    target_uri: &target_uri,
+                    header_ctx: &header_ctx,
+                    req_body: buffered_body.as_ref(),
+                    trace_headers: trace_headers.as_ref(),
+                    buffer_for_cache: must_buffer_resp,
+                    preserve_content_length: opts.preserve_content_length,
+                    strip_accept_encoding: false,
+                    max_body_bytes: effective_resp_max_bytes,
+                };
+                let fast_res = execute_fast_http1_attempt(
+                    &fast_attempt,
                     pool,
-                    must_buffer_resp,
-                    preserve_content_length,
-                    false,
-                    effective_resp_max_bytes,
                     host_in_flight,
-                    need_inner_timeout,
-                    attempt_deadline,
+                    need_inner_timeout.then_some(attempt_deadline),
                 )
                 .await;
 
@@ -502,13 +455,13 @@ pub async fn execute_passthrough_backend(
                         if backend.should_retry_status(status) {
                             if let Some(delay) = upstream::try_acquire_retry_delay(
                                 backend,
-                                metrics,
+                                rt.metrics,
                                 attempt,
                                 max_attempts,
-                                endpoint_deadline,
+                                req.endpoint_deadline,
                             ) {
                                 if status.is_server_error() {
-                                    metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+                                    rt.metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
                                     backend.record_passive_outcome(host_slot.as_deref(), true);
                                 } else {
                                     backend.record_passive_outcome(host_slot.as_deref(), false);
@@ -532,7 +485,7 @@ pub async fn execute_passthrough_backend(
 
                         upstream::record_backend_status_outcome(
                             backend,
-                            metrics,
+                            rt.metrics,
                             host_slot.as_deref(),
                             &mut cb_permit,
                             status.is_server_error(),
@@ -595,16 +548,16 @@ pub async fn execute_passthrough_backend(
                             backend.metrics.record(cs.elapsed().as_micros() as u64);
                         }
                         if is_backend_fault {
-                            metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+                            rt.metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
                             backend.record_passive_outcome(host_slot.as_deref(), true);
                             last_err = Some(BackendCallError { status, message });
                             drop(attempt_span);
                             if let Some(delay) = upstream::try_acquire_retry_delay(
                                 backend,
-                                metrics,
+                                rt.metrics,
                                 attempt,
                                 max_attempts,
-                                endpoint_deadline,
+                                req.endpoint_deadline,
                             ) {
                                 prev_host_slot = host_slot;
                                 if !delay.is_zero() {
@@ -629,13 +582,13 @@ pub async fn execute_passthrough_backend(
             (Some(incoming), _) => UpstreamBody::stream_with_prefix(
                 stream_prefix.take(),
                 incoming,
-                max_body_bytes,
+                req.max_body_bytes,
                 Arc::clone(body_err_kind.as_ref().unwrap()),
             ),
             (None, Some(rx)) => UpstreamBody::channel_with_prefix(
                 stream_prefix.take(),
                 rx,
-                max_body_bytes,
+                req.max_body_bytes,
                 Arc::clone(body_err_kind.as_ref().unwrap()),
             ),
             (None, None) => match &buffered_body {
@@ -651,11 +604,11 @@ pub async fn execute_passthrough_backend(
             &UpstreamHeaderCtx {
                 endpoint,
                 backend,
-                req_headers,
-                req_authority,
+                req_headers: req.headers,
+                req_authority: req.authority,
                 conn_nominated: &conn_nominated,
-                forwarding_headers,
-                propagated_headers,
+                forwarding_headers: req.forwarding_headers,
+                propagated_headers: req.propagated_headers,
                 claim_headers,
                 forward_ws_headers: is_ws,
                 emit_h1_upgrade: is_ws && !upstream_ws_h2,
@@ -689,7 +642,7 @@ pub async fn execute_passthrough_backend(
         } else if is_ws {
             // HTTP/1.1 -> HTTP/1.1 WebSocket upgrade: require a single non-empty Sec-WebSocket-Key
             // and verify the upstream's 101 Sec-WebSocket-Accept matches RFC 6455 §4.2.2.
-            let mut key_iter = req_headers.get_all("sec-websocket-key").iter();
+            let mut key_iter = req.headers.get_all("sec-websocket-key").iter();
             let first_key = key_iter
                 .next()
                 .and_then(|v| v.to_str().ok())
@@ -712,14 +665,14 @@ pub async fn execute_passthrough_backend(
             None
         };
 
-        if metrics_enabled {
-            metrics.inc_backend_request();
+        if rt.metrics_enabled {
+            rt.metrics.inc_backend_request();
         }
         let attempt_span =
-            upstream::start_upstream_span(tracing_enabled, method, &mut upstream_req, attempt);
-        let call_start = metrics_enabled.then(std::time::Instant::now);
+            upstream::start_upstream_span(req.tracing_enabled, method, &mut upstream_req, attempt);
+        let call_start = rt.metrics_enabled.then(std::time::Instant::now);
 
-        let resp_res = if let Some(h2_pool) = fast_http2_pool.filter(|_| {
+        let resp_res = if let Some(h2_pool) = rt.fast_http2_pool.filter(|_| {
             backend.http2_only
                 && backend.client.is_none()
                 && !is_ws
@@ -773,7 +726,7 @@ pub async fn execute_passthrough_backend(
                         },
                     );
                 }
-                metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+                rt.metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
                 if let Some(cs) = call_start {
                     backend.metrics.record(cs.elapsed().as_micros() as u64);
                 }
@@ -783,10 +736,10 @@ pub async fn execute_passthrough_backend(
                 drop(attempt_span);
                 if let Some(delay) = upstream::try_acquire_retry_delay(
                     backend,
-                    metrics,
+                    rt.metrics,
                     attempt,
                     max_attempts,
-                    endpoint_deadline,
+                    req.endpoint_deadline,
                 ) {
                     prev_host_slot = host_slot;
                     if !delay.is_zero() {
@@ -829,13 +782,13 @@ pub async fn execute_passthrough_backend(
         if backend.should_retry_status(status) {
             if let Some(delay) = upstream::try_acquire_retry_delay(
                 backend,
-                metrics,
+                rt.metrics,
                 attempt,
                 max_attempts,
-                endpoint_deadline,
+                req.endpoint_deadline,
             ) {
                 if status.is_server_error() {
-                    metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+                    rt.metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
                     backend.record_passive_outcome(host_slot.as_deref(), true);
                 } else {
                     backend.record_passive_outcome(host_slot.as_deref(), false);
@@ -863,7 +816,7 @@ pub async fn execute_passthrough_backend(
                 || (!upstream_ws_h2 && status == StatusCode::SWITCHING_PROTOCOLS));
         if ws_handshake_ok {
             if !upstream_ws_h2 && !is_websocket_upgrade(resp.headers()) {
-                metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+                rt.metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
                 backend.record_passive_outcome(host_slot.as_deref(), true);
                 if let Some(permit) = cb_permit.take() {
                     permit.record_failure();
@@ -881,7 +834,7 @@ pub async fn execute_passthrough_backend(
                     .map(str::trim);
                 let has_duplicate = accept_iter.next().is_some();
                 if has_duplicate || first_accept != Some(expected_accept) {
-                    metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+                    rt.metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
                     backend.record_passive_outcome(host_slot.as_deref(), true);
                     if let Some(permit) = cb_permit.take() {
                         permit.record_failure();
@@ -901,7 +854,7 @@ pub async fn execute_passthrough_backend(
             // Always strip raw hop-by-hop headers (including raw Connection/Upgrade), then
             // re-emit canonical Upgrade headers only for HTTP/1.1 WebSocket upgrades.
             strip_hop_by_hop_in_place(&mut resp_parts.headers, false);
-            if ws_mode == WsUpgradeMode::Http1 {
+            if opts.ws_mode == WsUpgradeMode::Http1 {
                 let _ = resp_parts.headers.try_insert(
                     http::header::CONNECTION,
                     HeaderValue::from_static("Upgrade"),
@@ -912,14 +865,19 @@ pub async fn execute_passthrough_backend(
             } else {
                 resp_parts.headers.remove("sec-websocket-accept");
             }
-            let client_status = if ws_mode == WsUpgradeMode::Http2Connect {
+            let client_status = if opts.ws_mode == WsUpgradeMode::Http2Connect {
                 StatusCode::OK
             } else {
                 status
             };
 
-            if let Some(client_upg) = client_upgrade {
-                spawn_websocket_tunnel(client_upg, upstream_upgrade, ws_tracker, host_in_flight);
+            if let Some(client_upg) = opts.client_upgrade {
+                spawn_websocket_tunnel(
+                    client_upg,
+                    upstream_upgrade,
+                    opts.ws_tracker,
+                    host_in_flight,
+                );
             }
 
             #[cfg(feature = "pangolin")]
@@ -937,7 +895,7 @@ pub async fn execute_passthrough_backend(
         }
 
         if !is_ws && status == StatusCode::SWITCHING_PROTOCOLS {
-            metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+            rt.metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
             backend.record_passive_outcome(host_slot.as_deref(), true);
             if let Some(permit) = cb_permit.take() {
                 permit.record_failure();
@@ -979,7 +937,7 @@ pub async fn execute_passthrough_backend(
                     .exact()
                     .and_then(|n| usize::try_from(n).ok())
             });
-        strip_hop_by_hop_in_place(&mut resp_parts.headers, preserve_content_length);
+        strip_hop_by_hop_in_place(&mut resp_parts.headers, opts.preserve_content_length);
         #[cfg(feature = "pangolin")]
         let compress_buffer = !is_ws
             && status != StatusCode::PARTIAL_CONTENT
@@ -1043,14 +1001,14 @@ pub async fn execute_passthrough_backend(
                 }
             }
             if let Some(err) = read_err {
-                metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+                rt.metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
                 backend.record_passive_outcome(host_slot.as_deref(), true);
                 if let Some(delay) = upstream::try_acquire_retry_delay(
                     backend,
-                    metrics,
+                    rt.metrics,
                     attempt,
                     max_attempts,
-                    endpoint_deadline,
+                    req.endpoint_deadline,
                 ) {
                     prev_host_slot = host_slot;
                     last_err = Some(err);
@@ -1067,7 +1025,7 @@ pub async fn execute_passthrough_backend(
             }
             upstream::record_backend_status_outcome(
                 backend,
-                metrics,
+                rt.metrics,
                 host_slot.as_deref(),
                 &mut cb_permit,
                 status.is_server_error(),
@@ -1148,7 +1106,7 @@ pub async fn execute_passthrough_backend(
                 Ok(body) => {
                     upstream::record_backend_status_outcome(
                         backend,
-                        metrics,
+                        rt.metrics,
                         host_slot.as_deref(),
                         &mut cb_permit,
                         status.is_server_error(),
@@ -1167,14 +1125,14 @@ pub async fn execute_passthrough_backend(
                 }
                 Err((err, is_backend_fault)) => {
                     if is_backend_fault {
-                        metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+                        rt.metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
                         backend.record_passive_outcome(host_slot.as_deref(), true);
                         if let Some(delay) = upstream::try_acquire_retry_delay(
                             backend,
-                            metrics,
+                            rt.metrics,
                             attempt,
                             max_attempts,
-                            endpoint_deadline,
+                            req.endpoint_deadline,
                         ) {
                             prev_host_slot = host_slot;
                             last_err = Some(err);
@@ -1191,7 +1149,7 @@ pub async fn execute_passthrough_backend(
                     } else if status.is_server_error() {
                         upstream::record_backend_status_outcome(
                             backend,
-                            metrics,
+                            rt.metrics,
                             host_slot.as_deref(),
                             &mut cb_permit,
                             true,
@@ -1211,7 +1169,7 @@ pub async fn execute_passthrough_backend(
 
         upstream::record_backend_status_outcome(
             backend,
-            metrics,
+            rt.metrics,
             host_slot.as_deref(),
             &mut cb_permit,
             status.is_server_error(),

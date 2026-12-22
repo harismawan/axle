@@ -337,18 +337,21 @@ async fn read_source_for_appsec(
 }
 
 impl CompiledCrowdSec {
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn check_appsec(
         &self,
-        parts: &http::request::Parts,
+        ctx: &super::CrowdSecRequestCtx<'_>,
         incoming_body: IncomingReqBody,
         client_ip: IpAddr,
-        req_host: &str,
         client: &UpstreamClient,
-        max_body_bytes: usize,
-        body_read_deadline: tokio::time::Instant,
-        read_idle_timeout: Duration,
     ) -> CrowdSecOutcome {
+        let super::CrowdSecRequestCtx {
+            parts,
+            req_host,
+            is_tls: _,
+            max_body_bytes,
+            body_read_deadline,
+            read_idle_timeout,
+        } = *ctx;
         let declared_cl = parts
             .headers
             .get(CONTENT_LENGTH)

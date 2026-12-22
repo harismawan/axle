@@ -95,6 +95,16 @@ impl GlobalCacheBudget {
     }
 }
 
+/// RFC 9111 metadata for storing a response into L1 `ResponseCache`.
+#[derive(Debug, Clone, Copy)]
+pub struct CacheInsertMeta {
+    pub fresh_for: Duration,
+    pub stale_for: Duration,
+    pub initial_age_secs: u64,
+    pub allow_shared_with_auth: bool,
+    pub must_revalidate: bool,
+}
+
 /// High bit stored inside `CacheBudget::endpoint_bytes` once `ResponseCache` is dropped.
 /// Ensures zero leaks and zero double-releases between `ResponseCache::drop`, lazy variant
 /// memoization, and in-flight evictions across any thread interleaving.
@@ -712,23 +722,35 @@ impl ResponseCache {
         stale_for: Duration,
     ) -> Option<Arc<CachedResponse>> {
         self.insert_with_metadata(
-            key, status, headers, body, fresh_for, stale_for, 0, false, false,
+            key,
+            status,
+            headers,
+            body,
+            CacheInsertMeta {
+                fresh_for,
+                stale_for,
+                initial_age_secs: 0,
+                allow_shared_with_auth: false,
+                must_revalidate: false,
+            },
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn insert_with_metadata(
         &self,
         key: String,
         status: StatusCode,
         headers: HeaderMap,
         body: Bytes,
-        fresh_for: Duration,
-        stale_for: Duration,
-        initial_age_secs: u64,
-        allow_shared_with_auth: bool,
-        must_revalidate: bool,
+        meta: CacheInsertMeta,
     ) -> Option<Arc<CachedResponse>> {
+        let CacheInsertMeta {
+            fresh_for,
+            stale_for,
+            initial_age_secs,
+            allow_shared_with_auth,
+            must_revalidate,
+        } = meta;
         if body.len() > self.max_entry_bytes {
             return None;
         }

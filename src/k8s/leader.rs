@@ -79,6 +79,13 @@ pub async fn run_leader_election(
                 None => std::future::pending::<()>().await,
             }
         };
+        let lease_target = LeaseTarget {
+            collection_path: &collection_path,
+            item_path: &item_path,
+            namespace: &namespace,
+            lease_name: &lease_name,
+            holder_identity: &holder_identity,
+        };
         let attempt = tokio::select! {
             _ = shutdown.changed() => break,
             _ = lease_expiry_sleep => {
@@ -89,11 +96,7 @@ pub async fn run_leader_election(
             }
             res = try_acquire_or_renew(
                 &client,
-                &collection_path,
-                &item_path,
-                &namespace,
-                &lease_name,
-                &holder_identity,
+                &lease_target,
                 &mut observed,
                 rpc_deadline,
             ) => res,
@@ -164,17 +167,27 @@ async fn release_lease(client: &KubeClient, item_path: &str, holder_identity: &s
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct LeaseTarget<'a> {
+    collection_path: &'a str,
+    item_path: &'a str,
+    namespace: &'a str,
+    lease_name: &'a str,
+    holder_identity: &'a str,
+}
+
 async fn try_acquire_or_renew(
     client: &KubeClient,
-    collection_path: &str,
-    item_path: &str,
-    namespace: &str,
-    lease_name: &str,
-    holder_identity: &str,
+    target: &LeaseTarget<'_>,
     observed: &mut Option<(String, String, i32, Instant)>,
     rpc_deadline: tokio::time::Instant,
 ) -> Result<bool, KubeError> {
+    let LeaseTarget {
+        collection_path,
+        item_path,
+        namespace,
+        lease_name,
+        holder_identity,
+    } = *target;
     let remaining = || -> Result<Duration, KubeError> {
         let now = tokio::time::Instant::now();
         if now >= rpc_deadline {

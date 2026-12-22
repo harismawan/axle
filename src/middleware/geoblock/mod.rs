@@ -15,7 +15,9 @@
 //!   I/O capped at 128 MiB, and cached across unrelated Pangolin reloads by file stamp.
 
 mod mmdb;
-pub use mmdb::{build_synthetic_mmdb, build_synthetic_mmdb_with_field, MmdbReader};
+pub use mmdb::MmdbReader;
+#[cfg(test)]
+use mmdb::{build_synthetic_mmdb, build_synthetic_mmdb_with_field};
 
 use crate::middleware::trusted_proxy::{walk_ip_header_rtl, HeaderIpWalk, TrustedProxies};
 use crate::proxy::l7::{full_body, ProxyBody};

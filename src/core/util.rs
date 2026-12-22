@@ -18,14 +18,10 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 #[repr(align(64))]
 pub(crate) struct CachePadded<T>(pub(crate) T);
 
-/// Scrub secret bytes in memory using volatile writes followed by a compiler fence.
+/// Scrub secret bytes in memory using volatile writes via `zeroize`.
 #[inline]
 pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        // SAFETY: `b` is a valid mutable reference to an initialized `u8`.
-        unsafe { std::ptr::write_volatile(b, 0) };
-    }
-    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    zeroize::Zeroize::zeroize(buf);
 }
 
 /// Drop guard that scrubs secret bytes in memory using volatile writes.

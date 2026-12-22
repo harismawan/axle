@@ -180,20 +180,16 @@ pub(super) async fn execute_pangolin_chain(
         }
         let host_str = validated_host.unwrap_or("");
         let cs_deadline = ensure_endpoint_deadline(endpoint_deadline, req_start, endpoint.timeout);
+        let cs_ctx = crate::middleware::crowdsec::CrowdSecRequestCtx {
+            parts,
+            req_host: host_str,
+            is_tls,
+            max_body_bytes: endpoint.max_body_bytes,
+            body_read_deadline: cs_deadline,
+            read_idle_timeout: state.config.server.write_timeout,
+        };
         for cs in &pg.crowdsecs {
-            match Box::pin(cs.execute(
-                parts,
-                incoming_body,
-                peer_ip,
-                host_str,
-                is_tls,
-                &state.client,
-                endpoint.max_body_bytes,
-                cs_deadline,
-                state.config.server.write_timeout,
-            ))
-            .await
-            {
+            match Box::pin(cs.execute(&cs_ctx, incoming_body, peer_ip, &state.client)).await {
                 crate::middleware::crowdsec::CrowdSecOutcome::Allow(returned_body) => {
                     incoming_body = returned_body;
                 }
@@ -461,13 +457,15 @@ pub(super) async fn execute_pangolin_chain(
 
             let cur_hdrs = PangolinOverrides::current_headers(&pangolin_ov, &parts.headers);
             match Box::pin(fa.execute(
-                parts,
-                cur_hdrs,
-                forwarded_body,
-                client_ip,
-                is_l7_trusted,
-                host_str,
-                effective_scheme,
+                crate::middleware::traefik_http::forward_auth::ForwardAuthRequest {
+                    parts,
+                    effective_headers: cur_hdrs,
+                    forwarded_body,
+                    client_ip,
+                    is_l7_trusted,
+                    host_str,
+                    effective_scheme,
+                },
                 &state.client,
                 fa_deadline,
             ))

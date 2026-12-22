@@ -1,0 +1,1121 @@
+use super::http_middlewares::parse_circuit_breaker_config;
+use super::*;
+
+#[test]
+fn isolates_file_vs_http_badger_namespaces_preventing_auth_bypass_and_lockout() {
+    // Real Pangolin `dynamic_config.yml` defines `http.middlewares.badger` with
+    // `disableForwardAuth: true` for dashboard routes!
+    let file_yaml = r#"
+http:
+  middlewares:
+    badger:
+      plugin:
+        badger:
+          disableForwardAuth: true
+  routers:
+    next-router:
+      rule: "Host(`dash.example.com`)"
+      service: next-service
+      entryPoints: [websecure]
+      middlewares: [badger]
+      tls: {}
+  services:
+    next-service:
+      loadBalancer:
+        servers:
+          - url: "http://pangolin:3002"
+"#;
+    let file_cfg: TraefikDynamicConfig = serde_saphyr::from_str(file_yaml).unwrap();
+
+    // Polled `/api/v1/traefik-config` references `badger` (forward auth enabled) without
+    // redefining `http.middlewares.badger`!
+    let http_json = r#"{
+            "http": {
+                "routers": {
+                    "app-router": {
+                        "entryPoints": ["websecure"],
+                        "middlewares": ["badger"],
+                        "service": "app-service",
+                        "rule": "Host(`app.example.com`)",
+                        "tls": {}
+                    }
+                },
+                "services": {
+                    "app-service": {
+                        "loadBalancer": {
+                            "servers": [{ "url": "http://100.89.128.2:8080" }]
+                        }
+                    }
+                }
+            }
+        }"#;
+    let http_cfg: TraefikDynamicConfig = serde_json::from_str(http_json).unwrap();
+
+    let opts = TranslatorOptions {
+        server: ServerConfig::default(),
+        http_entrypoint: "web".into(),
+        https_entrypoint: "websecure".into(),
+        web_middlewares: Vec::new(),
+        websecure_middlewares: Vec::new(),
+        api_base_url: "http://pangolin:3001/api/v1".into(),
+        insecure_skip_verify: true,
+        trust_ips: vec![],
+        disable_default_cf_ips: false,
+        allow_raw_resources: true,
+        tcp_entrypoints: BTreeMap::new(),
+        udp_entrypoints: BTreeMap::new(),
+    };
+
+    let out = translate_pangolin_configs(&file_cfg, &http_cfg, &opts);
+    let dash_idx = out
+        .route_specs
+        .iter()
+        .position(|(n, _, _, _)| n == "next-router@file")
+        .unwrap();
+    let app_idx = out
+        .route_specs
+        .iter()
+        .position(|(n, _, _, _)| n == "app-router@http")
+        .unwrap();
+
+    let dash_badger = out.pangolin_extras[dash_idx]
+        .as_ref()
+        .unwrap()
+        .badgers
+        .first()
+        .unwrap();
+    let app_badger = out.pangolin_extras[app_idx]
+        .as_ref()
+        .unwrap()
+        .badgers
+        .first()
+        .unwrap();
+
+    assert!(
+        dash_badger.is_forward_auth_disabled(),
+        "dashboard badger@file MUST keep disableForwardAuth: true"
+    );
+    assert!(
+        !app_badger.is_forward_auth_disabled(),
+        "resource badger@http MUST enforce forward auth and NEVER inherit badger@file"
+    );
+}
+
+#[test]
+fn preserves_ordered_path_ops_across_strip_add_and_regex() {
+    let ep = CompiledPangolinEndpoint {
+        path_ops: vec![
+            CompiledPathOp::StripPrefix(vec!["/v1".into(), "/v2".into()]),
+            CompiledPathOp::AddPrefix("/internal".into()),
+            CompiledPathOp::ReplacePathRegex {
+                regex: SimpleRegex::new(r"^/internal/users/(.*)$").unwrap(),
+                replacement: "/u/$1".into(),
+            },
+        ],
+        ..Default::default()
+    };
+    assert_eq!(ep.apply_path_ops("/v2/users/42").as_deref(), Some("/u/42"));
+    assert_eq!(ep.apply_path_ops("/v1").as_deref(), Some("/internal/"));
+    // Segment-aware: /v10 must not strip /v1
+    assert_eq!(
+        ep.apply_path_ops("/v10/other").as_deref(),
+        Some("/internal/v10/other")
+    );
+
+    // stripPrefixRegex and replacePath in ordered path_ops
+    let ep2 = CompiledPangolinEndpoint {
+        path_ops: vec![
+            CompiledPathOp::StripPrefixRegex(vec![
+                SimpleRegex::new(r"^(?:/api/v[0-9]+/[a-z]+)").unwrap()
+            ]),
+            CompiledPathOp::AddPrefix("/svc".into()),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(
+        ep2.apply_path_ops("/api/v2/tenant/items").as_deref(),
+        Some("/svc/items")
+    );
+
+    let ep3 = CompiledPangolinEndpoint {
+        path_ops: vec![CompiledPathOp::ReplacePath("/fixed/target".into())],
+        ..Default::default()
+    };
+    assert_eq!(
+        ep3.apply_path_ops("/anything/here").as_deref(),
+        Some("/fixed/target")
+    );
+}
+
+#[test]
+fn parses_circuit_breaker_expressions_and_rejects_remote_users_file() {
+    let cb1 = parse_circuit_breaker_config(&TraefikCircuitBreaker {
+        expression: "NetworkErrorRatio() > 0.30".into(),
+        check_period: Some("100ms".into()),
+        fallback_duration: Some("15s".into()),
+        recovery_duration: Some("10s".into()),
+        response_code: Some(429),
+    })
+    .unwrap();
+    assert_eq!(cb1.max_errors, 3);
+    assert_eq!(cb1.timeout, std::time::Duration::from_secs(15));
+    assert_eq!(cb1.response_code, Some(429));
+
+    let cb2 = parse_circuit_breaker_config(&TraefikCircuitBreaker {
+        expression: "ResponseCodeRatio(500, 600, 0, 600) > 0.25".into(),
+        fallback_duration: Some("5s".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(cb2.max_errors, 3);
+    assert_eq!(cb2.timeout, std::time::Duration::from_secs(5));
+
+    assert!(parse_circuit_breaker_config(&TraefikCircuitBreaker {
+        expression: "UnknownMetric() > 0.5".into(),
+        ..Default::default()
+    })
+    .is_err());
+
+    // Malformed recoveryDuration must fail closed even when fallbackDuration is also set
+    assert!(parse_circuit_breaker_config(&TraefikCircuitBreaker {
+        expression: "NetworkErrorRatio() > 0.3".into(),
+        fallback_duration: Some("10s".into()),
+        recovery_duration: Some("not-a-duration".into()),
+        ..Default::default()
+    })
+    .is_err());
+
+    // Remote @http basicAuth.usersFile MUST fail closed (static_status == Some(500))
+    let http_json = r#"{
+            "http": {
+                "middlewares": {
+                    "remote-ba": {
+                        "basicAuth": { "usersFile": "/etc/passwd" }
+                    },
+                    "remote-da": {
+                        "digestAuth": { "usersFile": "/etc/passwd" }
+                    }
+                },
+                "routers": {
+                    "r-ba": { "rule": "Host(`ba.example.com`)", "service": "s1", "middlewares": ["remote-ba"] },
+                    "r-da": { "rule": "Host(`da.example.com`)", "service": "s1", "middlewares": ["remote-da"] }
+                },
+                "services": {
+                    "s1": { "loadBalancer": { "servers": [{ "url": "http://127.0.0.1:9001" }] } }
+                }
+            }
+        }"#;
+    let http_cfg: TraefikDynamicConfig = serde_json::from_str(http_json).unwrap();
+    let opts = TranslatorOptions {
+        server: ServerConfig::default(),
+        http_entrypoint: "web".into(),
+        https_entrypoint: "websecure".into(),
+        web_middlewares: Vec::new(),
+        websecure_middlewares: Vec::new(),
+        api_base_url: "http://127.0.0.1:3001/api/v1".into(),
+        insecure_skip_verify: true,
+        trust_ips: vec![],
+        disable_default_cf_ips: false,
+        allow_raw_resources: false,
+        tcp_entrypoints: Default::default(),
+        udp_entrypoints: Default::default(),
+    };
+    let out = translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &opts);
+    assert_eq!(out.gateway_config.endpoints.len(), 2);
+    for ep in &out.gateway_config.endpoints {
+        assert_eq!(
+            ep.static_status,
+            Some(500),
+            "remote @http usersFile must fail closed with 500"
+        );
+    }
+
+    // Remote @http buffering MUST NOT raise maxRequestBodyBytes or maxResponseBodyBytes
+    // above server.max_body_bytes.
+    let http_buf_json = r#"{
+            "http": {
+                "middlewares": {
+                    "huge-buf": {
+                        "buffering": {
+                            "maxRequestBodyBytes": 999999999,
+                            "maxResponseBodyBytes": 999999999
+                        }
+                    }
+                },
+                "routers": {
+                    "r-buf": { "rule": "Host(`buf.example.com`)", "service": "s1", "middlewares": ["huge-buf"] }
+                },
+                "services": {
+                    "s1": { "loadBalancer": { "servers": [{ "url": "http://127.0.0.1:9001" }] } }
+                }
+            }
+        }"#;
+    let http_buf_cfg: TraefikDynamicConfig = serde_json::from_str(http_buf_json).unwrap();
+    let mut bounded_opts = opts.clone();
+    bounded_opts.server.max_body_bytes = 4096;
+    let out_buf = translate_pangolin_configs(
+        &TraefikDynamicConfig::default(),
+        &http_buf_cfg,
+        &bounded_opts,
+    );
+    assert_eq!(
+        out_buf.gateway_config.endpoints[0].max_body_bytes,
+        Some(4096)
+    );
+    assert_eq!(
+        out_buf.pangolin_extras[0]
+            .as_ref()
+            .unwrap()
+            .max_response_body_bytes,
+        Some(4096)
+    );
+}
+
+fn test_opts() -> TranslatorOptions {
+    TranslatorOptions {
+        server: ServerConfig::default(),
+        http_entrypoint: "web".into(),
+        https_entrypoint: "websecure".into(),
+        web_middlewares: Vec::new(),
+        websecure_middlewares: Vec::new(),
+        api_base_url: "http://pangolin:3001/api/v1".into(),
+        insecure_skip_verify: true,
+        trust_ips: vec![],
+        disable_default_cf_ips: false,
+        allow_raw_resources: true,
+        tcp_entrypoints: Default::default(),
+        udp_entrypoints: Default::default(),
+    }
+}
+
+#[test]
+fn h2c_normalization_and_mixed_scheme_fail_closed() {
+    let http_json = r#"{
+            "http": {
+                "routers": {
+                    "grpc-ok": {
+                        "entryPoints": ["web"],
+                        "rule": "Host(`grpc.example.com`)",
+                        "service": "grpc-svc"
+                    },
+                    "mixed-bad": {
+                        "entryPoints": ["web"],
+                        "rule": "Host(`mixed.example.com`)",
+                        "service": "mixed-svc"
+                    },
+                    "h2c-disabled-bad": {
+                        "entryPoints": ["web"],
+                        "rule": "Host(`conflict.example.com`)",
+                        "service": "conflict-svc"
+                    }
+                },
+                "serversTransports": {
+                    "no-h2": { "disableHTTP2": true }
+                },
+                "services": {
+                    "grpc-svc": {
+                        "loadBalancer": {
+                            "servers": [{ "url": "H2C://127.0.0.1:50051" }]
+                        }
+                    },
+                    "mixed-svc": {
+                        "loadBalancer": {
+                            "servers": [
+                                { "url": "h2c://127.0.0.1:50051" },
+                                { "url": "http://127.0.0.1:8080" }
+                            ]
+                        }
+                    },
+                    "conflict-svc": {
+                        "loadBalancer": {
+                            "serversTransport": "no-h2",
+                            "servers": [{ "url": "h2c://127.0.0.1:50051" }]
+                        }
+                    }
+                }
+            }
+        }"#;
+    let http_cfg: TraefikDynamicConfig = serde_json::from_str(http_json).unwrap();
+    let out = translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &test_opts());
+
+    let idx = |name: &str| {
+        out.route_specs
+            .iter()
+            .position(|(n, _, _, _)| n == name)
+            .unwrap()
+    };
+    let ep_ok = &out.gateway_config.endpoints[idx("grpc-ok@http")];
+    assert_eq!(ep_ok.static_status, None);
+    assert_eq!(ep_ok.backends.len(), 1);
+    assert!(ep_ok.backends[0].http2_only);
+    assert_eq!(ep_ok.backends[0].hosts[0].url(), "http://127.0.0.1:50051");
+
+    let ep_mixed = &out.gateway_config.endpoints[idx("mixed-bad@http")];
+    assert_eq!(ep_mixed.static_status, Some(503));
+    assert!(ep_mixed.backends.is_empty());
+
+    let ep_conflict = &out.gateway_config.endpoints[idx("h2c-disabled-bad@http")];
+    assert_eq!(ep_conflict.static_status, Some(503));
+    assert!(ep_conflict.backends.is_empty());
+}
+
+#[test]
+fn remote_http_transport_rejects_local_file_root_cas_and_certificates() {
+    let http_json = r#"{
+            "http": {
+                "serversTransports": {
+                    "bad-ca-file": { "rootCAs": ["/etc/ssl/certs/ca.pem"] },
+                    "bad-mtls": {
+                        "certificates": [{ "certFile": "/etc/client.crt", "keyFile": "/etc/client.key" }]
+                    },
+                    "bad-inline": { "rootCAs": ["-----BEGIN CERTIFICATE-----\nnot-valid-base64\n-----END CERTIFICATE-----"] }
+                },
+                "routers": {
+                    "r-ca": { "entryPoints": ["web"], "rule": "Host(`a.example.com`)", "service": "s-ca" },
+                    "r-mtls": { "entryPoints": ["web"], "rule": "Host(`b.example.com`)", "service": "s-mtls" },
+                    "r-inline": { "entryPoints": ["web"], "rule": "Host(`c.example.com`)", "service": "s-inline" }
+                },
+                "services": {
+                    "s-ca": { "loadBalancer": { "serversTransport": "bad-ca-file", "servers": [{ "url": "https://127.0.0.1:8443" }] } },
+                    "s-mtls": { "loadBalancer": { "serversTransport": "bad-mtls", "servers": [{ "url": "https://127.0.0.1:8443" }] } },
+                    "s-inline": { "loadBalancer": { "serversTransport": "bad-inline", "servers": [{ "url": "https://127.0.0.1:8443" }] } }
+                }
+            }
+        }"#;
+    let http_cfg: TraefikDynamicConfig = serde_json::from_str(http_json).unwrap();
+    let out = translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &test_opts());
+
+    for name in ["r-ca@http", "r-mtls@http", "r-inline@http"] {
+        let idx = out
+            .route_specs
+            .iter()
+            .position(|(n, _, _, _)| n == name)
+            .unwrap();
+        assert_eq!(
+            out.gateway_config.endpoints[idx].static_status,
+            Some(503),
+            "{name} must fail closed with 503"
+        );
+        assert!(out.gateway_config.endpoints[idx].backends.is_empty());
+    }
+}
+
+#[test]
+fn sticky_cookie_attributes_and_injection_sanitization() {
+    let http_json = r#"{
+            "http": {
+                "routers": {
+                    "r-good": { "entryPoints": ["web"], "rule": "Host(`good.example.com`)", "service": "s-good" },
+                    "r-inject": { "entryPoints": ["web"], "rule": "Host(`inj.example.com`)", "service": "s-inject" }
+                },
+                "services": {
+                    "s-good": {
+                        "loadBalancer": {
+                            "servers": [{ "url": "http://127.0.0.1:1" }, { "url": "http://127.0.0.1:2" }],
+                            "sticky": {
+                                "cookie": {
+                                    "name": "affinity",
+                                    "secure": false,
+                                    "httpOnly": true,
+                                    "sameSite": "NONE",
+                                    "maxAge": 3600,
+                                    "path": "/app",
+                                    "domain": "sticky.example.com"
+                                }
+                            }
+                        }
+                    },
+                    "s-inject": {
+                        "loadBalancer": {
+                            "servers": [{ "url": "http://127.0.0.1:1" }, { "url": "http://127.0.0.1:2" }],
+                            "sticky": {
+                                "cookie": {
+                                    "name": "bad;name",
+                                    "sameSite": "strict",
+                                    "path": "/app; Evil=1\r\nX-Inject: yes",
+                                    "domain": "evil.com; HttpOnly=false"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }"#;
+    let http_cfg: TraefikDynamicConfig = serde_json::from_str(http_json).unwrap();
+    let out = translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &test_opts());
+
+    let good_idx = out
+        .route_specs
+        .iter()
+        .position(|(n, _, _, _)| n == "r-good@http")
+        .unwrap();
+    let good_sc = out.pangolin_extras[good_idx]
+        .as_ref()
+        .unwrap()
+        .sticky_cookie
+        .as_ref()
+        .unwrap();
+    let good_hdr = good_sc
+        .build_set_cookie_for_index(0)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(good_hdr.starts_with("affinity="));
+    assert!(good_hdr.contains("; Path=/app"));
+    assert!(good_hdr.contains("; Domain=sticky.example.com"));
+    assert!(good_hdr.contains("; Max-Age=3600"));
+    assert!(good_hdr.contains("; HttpOnly"));
+    assert!(
+        good_hdr.contains("; Secure"),
+        "SameSite=None must auto-enable Secure: {good_hdr}"
+    );
+    assert!(good_hdr.contains("; SameSite=None"));
+
+    let inj_idx = out
+        .route_specs
+        .iter()
+        .position(|(n, _, _, _)| n == "r-inject@http")
+        .unwrap();
+    let inj_sc = out.pangolin_extras[inj_idx]
+        .as_ref()
+        .unwrap()
+        .sticky_cookie
+        .as_ref()
+        .unwrap();
+    let inj_hdr = inj_sc
+        .build_set_cookie_for_index(0)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(inj_hdr.starts_with("p_sticky="));
+    assert!(inj_hdr.contains("; Path=/"));
+    assert!(!inj_hdr.contains("Evil"));
+    assert!(!inj_hdr.contains("Domain="));
+    assert!(inj_hdr.contains("; SameSite=Strict"));
+}
+
+#[test]
+fn weighted_and_failover_cycle_guards_and_exact_weights() {
+    let http_json = r#"{
+            "http": {
+                "routers": {
+                    "r-weighted": { "entryPoints": ["web"], "rule": "Host(`w.example.com`)", "service": "w-svc" },
+                    "r-w-cycle": { "entryPoints": ["web"], "rule": "Host(`wc.example.com`)", "service": "wc-a" },
+                    "r-f-cycle": { "entryPoints": ["web"], "rule": "Host(`fc.example.com`)", "service": "fc-a" }
+                },
+                "services": {
+                    "child-a": {
+                        "loadBalancer": {
+                            "servers": [
+                                { "url": "http://127.0.0.1:1001" },
+                                { "url": "http://127.0.0.1:1002" }
+                            ]
+                        }
+                    },
+                    "child-b": {
+                        "loadBalancer": {
+                            "servers": [{ "url": "http://127.0.0.1:1003" }]
+                        }
+                    },
+                    "child-zero": {
+                        "loadBalancer": {
+                            "servers": [{ "url": "http://127.0.0.1:1004" }]
+                        }
+                    },
+                    "w-svc": {
+                        "weighted": {
+                            "services": [
+                                { "name": "child-a", "weight": 3 },
+                                { "name": "child-b", "weight": 1 },
+                                { "name": "child-zero", "weight": 0 }
+                            ]
+                        }
+                    },
+                    "wc-a": { "weighted": { "services": [{ "name": "wc-b", "weight": 1 }] } },
+                    "wc-b": { "weighted": { "services": [{ "name": "wc-a", "weight": 1 }] } },
+                    "fc-a": { "failover": { "service": "fc-b", "fallback": "child-b" } },
+                    "fc-b": { "failover": { "service": "fc-a", "fallback": "child-b" } }
+                }
+            }
+        }"#;
+    let http_cfg: TraefikDynamicConfig = serde_json::from_str(http_json).unwrap();
+    let out = translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &test_opts());
+
+    let idx = |name: &str| {
+        out.route_specs
+            .iter()
+            .position(|(n, _, _, _)| n == name)
+            .unwrap()
+    };
+    let ep_w = &out.gateway_config.endpoints[idx("r-weighted@http")];
+    assert_eq!(ep_w.static_status, None);
+    let hosts = &ep_w.backends[0].hosts;
+    assert_eq!(hosts.len(), 3, "zero-weight child must be excluded");
+    // child-a has 2 servers and total weight 3 -> each gets weight 3; child-b has 1 server and weight 1 -> gets weight 2!
+    // Total child-a = 6, child-b = 2 => exact 3:1 ratio!
+    let w_a1 = hosts
+        .iter()
+        .find(|h| h.url() == "http://127.0.0.1:1001")
+        .unwrap()
+        .weight();
+    let w_a2 = hosts
+        .iter()
+        .find(|h| h.url() == "http://127.0.0.1:1002")
+        .unwrap()
+        .weight();
+    let w_b1 = hosts
+        .iter()
+        .find(|h| h.url() == "http://127.0.0.1:1003")
+        .unwrap()
+        .weight();
+    assert_eq!(w_a1, w_a2);
+    assert_eq!(w_a1 + w_a2, w_b1 * 3);
+
+    assert_eq!(
+        out.gateway_config.endpoints[idx("r-w-cycle@http")].static_status,
+        Some(503)
+    );
+    assert_eq!(
+        out.gateway_config.endpoints[idx("r-f-cycle@http")].static_status,
+        Some(503)
+    );
+}
+
+#[test]
+fn preserve_path_keeps_valid_base_path_and_strips_when_false() {
+    let http_json = r#"{
+            "http": {
+                "routers": {
+                    "r-keep": { "entryPoints": ["web"], "rule": "Host(`keep.example.com`)", "service": "s-keep" },
+                    "r-strip": { "entryPoints": ["web"], "rule": "Host(`strip.example.com`)", "service": "s-strip" },
+                    "r-trav": { "entryPoints": ["web"], "rule": "Host(`trav.example.com`)", "service": "s-trav" }
+                },
+                "services": {
+                    "s-keep": {
+                        "loadBalancer": {
+                            "servers": [{ "url": "http://127.0.0.1:8080/base/v1/", "preservePath": true }]
+                        }
+                    },
+                    "s-strip": {
+                        "loadBalancer": {
+                            "servers": [{ "url": "http://127.0.0.1:8080/base/v1" }]
+                        }
+                    },
+                    "s-trav": {
+                        "loadBalancer": {
+                            "servers": [{ "url": "http://127.0.0.1:8080/base/../secret", "preservePath": true }]
+                        }
+                    }
+                }
+            }
+        }"#;
+    let http_cfg: TraefikDynamicConfig = serde_json::from_str(http_json).unwrap();
+    let out = translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &test_opts());
+
+    let idx = |name: &str| {
+        out.route_specs
+            .iter()
+            .position(|(n, _, _, _)| n == name)
+            .unwrap()
+    };
+    assert_eq!(
+        out.gateway_config.endpoints[idx("r-keep@http")].backends[0].hosts[0].url(),
+        "http://127.0.0.1:8080/base/v1"
+    );
+    assert_eq!(
+        out.gateway_config.endpoints[idx("r-strip@http")].backends[0].hosts[0].url(),
+        "http://127.0.0.1:8080"
+    );
+    assert_eq!(
+        out.gateway_config.endpoints[idx("r-trav@http")].static_status,
+        Some(503)
+    );
+}
+
+#[test]
+fn weighted_rejects_incompatible_child_tls_and_disable_http2() {
+    let http_json = r#"{
+            "http": {
+                "serversTransports": {
+                    "t-strict": { "insecureSkipVerify": false, "serverName": "a.internal" },
+                    "t-insecure": { "insecureSkipVerify": true },
+                    "t-h1": { "disableHTTP2": true }
+                },
+                "routers": {
+                    "r-mixed-tls": { "entryPoints": ["web"], "rule": "Host(`mtls.example.com`)", "service": "w-mixed-tls" },
+                    "r-mixed-h1": { "entryPoints": ["web"], "rule": "Host(`mh1.example.com`)", "service": "w-mixed-h1" },
+                    "r-mixed-host": { "entryPoints": ["web"], "rule": "Host(`mhost.example.com`)", "service": "w-mixed-host" }
+                },
+                "services": {
+                    "s-strict": {
+                        "loadBalancer": {
+                            "serversTransport": "t-strict",
+                            "servers": [{ "url": "https://127.0.0.1:8443" }]
+                        }
+                    },
+                    "s-insecure": {
+                        "loadBalancer": {
+                            "serversTransport": "t-insecure",
+                            "servers": [{ "url": "https://127.0.0.1:8444" }]
+                        }
+                    },
+                    "s-h1": {
+                        "loadBalancer": {
+                            "serversTransport": "t-h1",
+                            "servers": [{ "url": "http://127.0.0.1:8081" }]
+                        }
+                    },
+                    "s-auto": {
+                        "loadBalancer": {
+                            "servers": [{ "url": "http://127.0.0.1:8082" }]
+                        }
+                    },
+                    "s-no-pass-host": {
+                        "loadBalancer": {
+                            "passHostHeader": false,
+                            "servers": [{ "url": "http://127.0.0.1:8083" }]
+                        }
+                    },
+                    "w-mixed-tls": {
+                        "weighted": {
+                            "services": [
+                                { "name": "s-strict", "weight": 1 },
+                                { "name": "s-insecure", "weight": 1 }
+                            ]
+                        }
+                    },
+                    "w-mixed-h1": {
+                        "weighted": {
+                            "services": [
+                                { "name": "s-h1", "weight": 1 },
+                                { "name": "s-auto", "weight": 1 }
+                            ]
+                        }
+                    },
+                    "w-mixed-host": {
+                        "weighted": {
+                            "services": [
+                                { "name": "s-auto", "weight": 1 },
+                                { "name": "s-no-pass-host", "weight": 1 }
+                            ]
+                        }
+                    }
+                }
+            }
+        }"#;
+    let http_cfg: TraefikDynamicConfig = serde_json::from_str(http_json).unwrap();
+    let out = translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &test_opts());
+
+    for name in ["r-mixed-tls@http", "r-mixed-h1@http", "r-mixed-host@http"] {
+        let idx = out
+            .route_specs
+            .iter()
+            .position(|(n, _, _, _)| n == name)
+            .unwrap();
+        assert_eq!(
+            out.gateway_config.endpoints[idx].static_status,
+            Some(503),
+            "{name} must fail closed with 503 on incompatible child policies"
+        );
+        assert!(out.gateway_config.endpoints[idx].backends.is_empty());
+    }
+}
+
+#[test]
+fn health_check_headers_deduplicates_validates_host_and_preserves_https_probe_tls() {
+    let http_json = r#"{
+            "http": {
+                "serversTransports": {
+                    "hc-tls": {
+                        "insecureSkipVerify": false,
+                        "serverName": "probe.internal"
+                    }
+                },
+                "routers": {
+                    "r-hc": { "entryPoints": ["web"], "rule": "Host(`hc.example.com`)", "service": "s-hc" },
+                    "r-bad-host": { "entryPoints": ["web"], "rule": "Host(`bh.example.com`)", "service": "s-bad-host" }
+                },
+                "services": {
+                    "s-hc": {
+                        "loadBalancer": {
+                            "serversTransport": "hc-tls",
+                            "servers": [{ "url": "http://127.0.0.1:8080" }],
+                            "healthCheck": {
+                                "path": "/health",
+                                "scheme": "https",
+                                "port": 8443,
+                                "headers": {
+                                    "Host": "first.example.com",
+                                    "host": "second.example.com",
+                                    "X-Check": "ok"
+                                }
+                            }
+                        }
+                    },
+                    "s-bad-host": {
+                        "loadBalancer": {
+                            "servers": [{ "url": "http://127.0.0.1:8080" }],
+                            "healthCheck": {
+                                "path": "/health",
+                                "headers": {
+                                    "Host": "bad host/with/path"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }"#;
+    let http_cfg: TraefikDynamicConfig = serde_json::from_str(http_json).unwrap();
+    let out = translate_pangolin_configs(&TraefikDynamicConfig::default(), &http_cfg, &test_opts());
+
+    let idx = |name: &str| {
+        out.route_specs
+            .iter()
+            .position(|(n, _, _, _)| n == name)
+            .unwrap()
+    };
+
+    let b_hc = &out.gateway_config.endpoints[idx("r-hc@http")].backends[0];
+    let hc = b_hc.health_check.as_ref().unwrap();
+    // Case-insensitive Host keys must be normalized/deduplicated into a single "host" entry
+    let host_entries: Vec<_> = hc
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("host"))
+        .collect();
+    assert_eq!(host_entries.len(), 1);
+    assert_eq!(host_entries[0].0, "host");
+    assert_eq!(hc.headers.get("x-check").map(String::as_str), Some("ok"));
+    // http:// backend with https healthCheck.scheme must retain serversTransport TLS config
+    let tls = b_hc
+        .tls
+        .as_ref()
+        .expect("HTTPS healthCheck must preserve backend TLS config");
+    assert_eq!(tls.server_name.as_deref(), Some("probe.internal"));
+    assert!(!tls.insecure_skip_verify);
+
+    let b_bad = &out.gateway_config.endpoints[idx("r-bad-host@http")].backends[0];
+    let hc_bad = b_bad.health_check.as_ref().unwrap();
+    assert!(
+        !hc_bad
+            .headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("host")),
+        "invalid Host value in healthCheck.headers must be rejected"
+    );
+}
+
+#[test]
+fn unmatched_entrypoints_fail_closed_redirect_default_port_and_chained_rate_limit() {
+    let file_yaml = r#"
+tls:
+  options:
+    bad-curves:
+      curvePreferences:
+        - "NotARealCurve"
+http:
+  middlewares:
+    file-strict-rl:
+      rateLimit:
+        average: 10
+        burst: 20
+        period: "1s"
+    file-default-burst-rl:
+      rateLimit:
+        average: 10
+        period: "1s"
+    redir-443:
+      redirectScheme:
+        scheme: "https"
+        port: "443"
+        permanent: true
+"#;
+    let file_cfg: TraefikDynamicConfig = serde_saphyr::from_str(file_yaml).unwrap();
+    let http_json = r#"{
+            "http": {
+                "middlewares": {
+                    "remote-loose-rl": {
+                        "rateLimit": { "average": 10000, "burst": 20000, "period": "1s" }
+                    },
+                    "remote-huge-burst-rl": {
+                        "rateLimit": { "average": 10, "burst": 1000000, "period": "1s" }
+                    },
+                    "remote-hijack-rl": {
+                        "rateLimit": {
+                            "average": 9,
+                            "burst": 1000000,
+                            "period": "1s",
+                            "sourceCriterion": { "requestHeaderName": "X-Bypass" }
+                        }
+                    },
+                    "overflow-rl": {
+                        "rateLimit": { "average": 1e308, "period": "1ns" }
+                    }
+                },
+                "routers": {
+                    "internal-only": {
+                        "entryPoints": ["traefik", "metrics"],
+                        "rule": "Host(`internal.example.com`)",
+                        "service": "app-svc"
+                    },
+                    "case-ep": {
+                        "entryPoints": ["WEB"],
+                        "rule": "Host(`case.example.com`)",
+                        "service": "app-svc"
+                    },
+                    "https-redir-443": {
+                        "entryPoints": ["websecure"],
+                        "rule": "Host(`redir443.example.com`)",
+                        "service": "app-svc",
+                        "middlewares": ["redir-443@file"],
+                        "tls": {}
+                    },
+                    "http-redir-with-svc": {
+                        "entryPoints": ["web"],
+                        "rule": "Host(`behind-proxy.example.com`)",
+                        "service": "app-svc",
+                        "middlewares": ["redir-443@file"]
+                    },
+                    "rl-chained": {
+                        "entryPoints": ["web"],
+                        "rule": "Host(`rl.example.com`)",
+                        "service": "app-svc",
+                        "middlewares": ["file-strict-rl@file", "remote-loose-rl"]
+                    },
+                    "rl-default-burst": {
+                        "entryPoints": ["web"],
+                        "rule": "Host(`rl-defburst.example.com`)",
+                        "service": "app-svc",
+                        "middlewares": ["file-default-burst-rl@file", "remote-huge-burst-rl"]
+                    },
+                    "rl-hijack-after": {
+                        "entryPoints": ["web"],
+                        "rule": "Host(`rl-hijack-after.example.com`)",
+                        "service": "app-svc",
+                        "middlewares": ["file-strict-rl@file", "remote-hijack-rl"]
+                    },
+                    "rl-hijack-before": {
+                        "entryPoints": ["web"],
+                        "rule": "Host(`rl-hijack-before.example.com`)",
+                        "service": "app-svc",
+                        "middlewares": ["remote-hijack-rl", "file-strict-rl@file"]
+                    },
+                    "rl-overflow": {
+                        "entryPoints": ["web"],
+                        "rule": "Host(`rl-overflow.example.com`)",
+                        "service": "app-svc",
+                        "middlewares": ["overflow-rl"]
+                    },
+                    "bad-tls-curves": {
+                        "entryPoints": ["websecure"],
+                        "rule": "Host(`badcurves.example.com`)",
+                        "service": "app-svc",
+                        "tls": { "options": "bad-curves@file" }
+                    }
+                },
+                "services": {
+                    "app-svc": {
+                        "loadBalancer": {
+                            "servers": [{ "url": "http://127.0.0.1:8080" }]
+                        }
+                    }
+                }
+            }
+        }"#;
+    let http_cfg: TraefikDynamicConfig = serde_json::from_str(http_json).unwrap();
+    let out = translate_pangolin_configs(&file_cfg, &http_cfg, &test_opts());
+
+    // 1. Unmatched entryPoints ["traefik", "metrics"] MUST NOT bind publicly and MUST report error
+    assert!(
+        !out.route_specs
+            .iter()
+            .any(|(n, _, _, _)| n == "internal-only@http"),
+        "router targeting non-public entryPoints must not be exposed on public listeners"
+    );
+    let internal_api = out
+        .api_snapshot
+        .http_routers
+        .get("internal-only@http")
+        .expect("internal router should appear in Traefik API snapshot with error");
+    assert_eq!(internal_api.status, "disabled");
+    assert!(!internal_api.error.is_empty());
+
+    // 2. Case-insensitive entryPoint ("WEB") binds to HTTP listener
+    let case_spec = out
+        .route_specs
+        .iter()
+        .find(|(n, _, _, _)| n == "case-ep@http")
+        .expect("case-insensitive WEB entrypoint must bind");
+    assert_eq!(case_spec.3, Some(ListenerProtocol::Http));
+
+    // 3. redirectScheme { scheme: "https", port: "443" } preserves explicit port 443 AND
+    //    retains resolvable backends so runtime `is_scheme_only_self_redirect` passes through
+    //    on default port 443 while still redirecting `:8443` -> `:443`.
+    let idx = |name: &str| {
+        out.route_specs
+            .iter()
+            .position(|(n, _, _, _)| n == name)
+            .unwrap()
+    };
+    let ep_https_443 = &out.gateway_config.endpoints[idx("https-redir-443@http")];
+    assert_eq!(
+        ep_https_443.redirect.as_ref().and_then(|r| r.port),
+        Some(443)
+    );
+    assert_eq!(ep_https_443.backends.len(), 1);
+
+    // 4. Plain-HTTP redirectScheme router retains resolvable service backends for self-scheme
+    //    requests behind TLS-terminating proxies (prevents 508 Loop Detected)
+    let ep_http_redir = &out.gateway_config.endpoints[idx("http-redir-with-svc@http")];
+    assert_eq!(
+        ep_http_redir.redirect.as_ref().and_then(|r| r.port),
+        Some(443)
+    );
+    assert_eq!(ep_http_redir.backends.len(), 1);
+
+    // 5. Remote @http loose rateLimit MUST NOT weaken @file strict rateLimit
+    let ep_rl = &out.gateway_config.endpoints[idx("rl-chained@http")];
+    let rl = ep_rl.rate_limit.as_ref().expect("rate limit present");
+    assert!((rl.per_second - 10.0).abs() < 1e-6);
+    assert_eq!(rl.burst, Some(20));
+
+    // 5b. @file with `burst: None` (effective burst 10) must NOT be weakened by @http `burst: 1_000_000`
+    let ep_rl_def = &out.gateway_config.endpoints[idx("rl-default-burst@http")];
+    let rl_def = ep_rl_def.rate_limit.as_ref().expect("rate limit present");
+    assert!((rl_def.per_second - 10.0).abs() < 1e-6);
+    assert_eq!(rl_def.burst, Some(10));
+
+    // 5c. Remote @http with lower average + huge burst + spoofable header MUST NOT weaken burst
+    //     OR hijack @file's IP keying strategy (in either middleware ordering)
+    for name in ["rl-hijack-after@http", "rl-hijack-before@http"] {
+        let ep_hj = &out.gateway_config.endpoints[idx(name)];
+        let rl_hj = ep_hj.rate_limit.as_ref().expect("rate limit present");
+        assert!(
+            (rl_hj.per_second - 9.0).abs() < 1e-6,
+            "{name}: rate clamped"
+        );
+        assert_eq!(
+            rl_hj.burst,
+            Some(20),
+            "{name}: burst must stay clamped to @file's 20"
+        );
+        assert_eq!(
+            rl_hj.strategy,
+            RateLimitStrategy::Ip,
+            "{name}: remote @http must not hijack @file per-IP strategy to Header"
+        );
+        assert!(rl_hj.header.is_none());
+    }
+
+    // 6. Overflowing rateLimit average/period fails closed with 500
+    let ep_ov = &out.gateway_config.endpoints[idx("rl-overflow@http")];
+    assert_eq!(ep_ov.static_status, Some(500));
+
+    // 7. Unsupported curvePreferences in tls.options fails closed
+    let curve_entry = out
+        .host_tls_entries
+        .iter()
+        .find(|e| e.host == "badcurves.example.com")
+        .expect("per-host TLS entry for badcurves.example.com");
+    assert!(curve_entry.options.fail_closed);
+}
+
+#[test]
+fn default_tls_options_validates_curve_preferences_and_client_auth_fail_closed() {
+    let opts = test_opts();
+
+    // Unsupported curvePreferences on tls.options.default must fail closed
+    let file_bad_curves: TraefikDynamicConfig = serde_saphyr::from_str(
+        r#"
+tls:
+  options:
+    default:
+      curvePreferences:
+        - CurveP999Unsupported
+"#,
+    )
+    .unwrap();
+    let out_curves =
+        translate_pangolin_configs(&file_bad_curves, &TraefikDynamicConfig::default(), &opts);
+    assert!(
+        out_curves.default_tls_options.fail_closed,
+        "tls.options.default with unsupported curvePreferences must fail closed"
+    );
+
+    // RequireAndVerifyClientCert without caFiles on tls.options.default must fail closed
+    let file_empty_ca: TraefikDynamicConfig = serde_saphyr::from_str(
+        r#"
+tls:
+  options:
+    default:
+      clientAuth:
+        clientAuthType: RequireAndVerifyClientCert
+        caFiles: []
+"#,
+    )
+    .unwrap();
+    let out_ca =
+        translate_pangolin_configs(&file_empty_ca, &TraefikDynamicConfig::default(), &opts);
+    assert!(
+        out_ca.default_tls_options.fail_closed,
+        "tls.options.default with RequireAndVerifyClientCert and empty caFiles must fail closed"
+    );
+}
+
+#[test]
+fn remote_http_udp_router_cannot_overwrite_file_udp_port() {
+    let mut opts = test_opts();
+    opts.udp_entrypoints.insert("wg".to_string(), 51820);
+
+    let file_cfg: TraefikDynamicConfig = serde_saphyr::from_str(
+        r#"
+udp:
+  routers:
+    local-wg:
+      entryPoints: [wg]
+      service: local-wg-svc
+  services:
+    local-wg-svc:
+      loadBalancer:
+        servers:
+          - address: "10.0.0.10:51820"
+"#,
+    )
+    .unwrap();
+    let http_cfg: TraefikDynamicConfig = serde_saphyr::from_str(
+        r#"
+udp:
+  routers:
+    remote-wg:
+      entryPoints: [wg]
+      service: remote-wg-svc
+  services:
+    remote-wg-svc:
+      loadBalancer:
+        servers:
+          - address: "198.51.100.99:51820"
+"#,
+    )
+    .unwrap();
+
+    let out = translate_pangolin_configs(&file_cfg, &http_cfg, &opts);
+    let udp_51820 = out
+        .l4_state
+        .udp_ports
+        .get(&51820)
+        .expect("port 51820 UDP listener present");
+    assert_eq!(
+        udp_51820.servers,
+        vec!["10.0.0.10:51820".to_string()],
+        "remote @http UDP router must not overwrite @file UDP port"
+    );
+    assert_eq!(udp_51820.router_name.as_deref(), Some("local-wg@file"));
+    assert_eq!(
+        out.api_snapshot.udp_routers["remote-wg@http"].error,
+        vec!["UDP port 51820 is already owned by @file".to_string()],
+        "rejected @http UDP router should only report the @file ownership error"
+    );
+}

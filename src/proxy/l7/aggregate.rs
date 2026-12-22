@@ -1,15 +1,12 @@
 use crate::config::compiled::{CompiledBackend, CompiledEndpoint, CompiledMapping, FieldTree};
 use crate::config::ErrorStrategy;
-use crate::metrics::Metrics;
-use crate::proxy::l7::client::{
-    parse_connection_headers, ShardedUpstreamClient, UpstreamBody, UpstreamClient,
-};
-use crate::proxy::l7::fast_http1::{execute_fast_http1_attempt, FastH1Body, FastPoolHandle};
-use crate::proxy::l7::upstream::{self, UpstreamHeaderCtx};
+use crate::proxy::l7::client::{parse_connection_headers, UpstreamBody, UpstreamClient};
+use crate::proxy::l7::fast_http1::{execute_fast_http1_attempt, FastH1Body, FastHttp1Attempt};
+use crate::proxy::l7::upstream::{self, UpstreamHeaderCtx, UpstreamRequestCtx, UpstreamRuntime};
 use bytes::Bytes;
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use http::header::{HeaderMap, HeaderName, HeaderValue};
-use http::{Method, Request, StatusCode};
+use http::header::{HeaderMap, HeaderName};
+use http::{Request, StatusCode};
 use serde_json::{Map, Value};
 use std::sync::atomic::Ordering;
 
@@ -51,56 +48,21 @@ impl BodyReadError {
 type TransformedBackendResult = Result<(StatusCode, Value, usize, HeaderMap), BackendCallError>;
 
 /// Execute all configured backends concurrently (fan-out) and merge JSON payloads.
-#[allow(clippy::too_many_arguments)]
 pub async fn execute_aggregate(
-    client: &UpstreamClient,
-    h2_client: &ShardedUpstreamClient,
-    fast_pool: Option<&FastPoolHandle>,
-    metrics: &Metrics,
-    metrics_enabled: bool,
-    endpoint: &CompiledEndpoint,
-    req_method: &Method,
-    req_path: &str,
-    req_headers: &HeaderMap,
-    req_authority: Option<&http::uri::Authority>,
-    forwarding_headers: &[(HeaderName, HeaderValue)],
-    propagated_headers: &[(HeaderName, HeaderValue)],
-    params: &[(&str, &str)],
-    filtered_query: Option<&str>,
+    rt: &UpstreamRuntime<'_>,
+    req: &UpstreamRequestCtx<'_>,
     req_body: &Bytes,
     req_id_header: &HeaderName,
-    max_body_bytes: usize,
-    endpoint_deadline: tokio::time::Instant,
-    tracing_enabled: bool,
 ) -> Result<AggregatedResponse, BackendCallError> {
+    let endpoint = req.endpoint;
     // Single-backend fast path: direct `.await` avoids `FuturesUnordered` allocation
     if endpoint.backends.len() == 1 {
         let backend = &endpoint.backends[0];
-        let b_client = backend.select_client(client, h2_client);
+        let b_client = backend.select_client(rt.client, rt.h2_client);
         let needs_transform = backend.needs_json_transform();
 
         if !needs_transform {
-            let res = call_backend_raw(
-                b_client,
-                fast_pool,
-                metrics,
-                metrics_enabled,
-                endpoint,
-                backend,
-                req_method,
-                req_path,
-                req_headers,
-                req_authority,
-                forwarding_headers,
-                propagated_headers,
-                params,
-                filtered_query,
-                req_body,
-                max_body_bytes,
-                endpoint_deadline,
-                tracing_enabled,
-            )
-            .await;
+            let res = call_backend_raw(b_client, rt, backend, req, req_body).await;
 
             return match res {
                 Ok((status, body, upstream_hdrs)) => Ok(AggregatedResponse {
@@ -116,34 +78,14 @@ pub async fn execute_aggregate(
                             &upstream_hdrs,
                             endpoint,
                             req_id_header,
-                            req_headers,
+                            req.headers,
                         ),
                 }),
                 Err(err) => resolve_single_backend_error(backend, err, false),
             };
         }
 
-        let res = call_and_transform_backend(
-            b_client,
-            fast_pool,
-            metrics,
-            metrics_enabled,
-            endpoint,
-            backend,
-            req_method,
-            req_path,
-            req_headers,
-            req_authority,
-            forwarding_headers,
-            propagated_headers,
-            params,
-            filtered_query,
-            req_body,
-            max_body_bytes,
-            endpoint_deadline,
-            tracing_enabled,
-        )
-        .await;
+        let res = call_and_transform_backend(b_client, rt, backend, req, req_body).await;
 
         return match res {
             Ok((status, val, raw_len, upstream_hdrs)) => {
@@ -158,7 +100,7 @@ pub async fn execute_aggregate(
                             &upstream_hdrs,
                             endpoint,
                             req_id_header,
-                            req_headers,
+                            req.headers,
                         ),
                 })
             }
@@ -171,49 +113,11 @@ pub async fn execute_aggregate(
     if endpoint.backends.len() == 2 {
         let b0 = &endpoint.backends[0];
         let b1 = &endpoint.backends[1];
-        let c0 = b0.select_client(client, h2_client);
-        let c1 = b1.select_client(client, h2_client);
+        let c0 = b0.select_client(rt.client, rt.h2_client);
+        let c1 = b1.select_client(rt.client, rt.h2_client);
 
-        let f0 = call_and_transform_backend(
-            c0,
-            fast_pool,
-            metrics,
-            metrics_enabled,
-            endpoint,
-            b0,
-            req_method,
-            req_path,
-            req_headers,
-            req_authority,
-            forwarding_headers,
-            propagated_headers,
-            params,
-            filtered_query,
-            req_body,
-            max_body_bytes,
-            endpoint_deadline,
-            tracing_enabled,
-        );
-        let f1 = call_and_transform_backend(
-            c1,
-            fast_pool,
-            metrics,
-            metrics_enabled,
-            endpoint,
-            b1,
-            req_method,
-            req_path,
-            req_headers,
-            req_authority,
-            forwarding_headers,
-            propagated_headers,
-            params,
-            filtered_query,
-            req_body,
-            max_body_bytes,
-            endpoint_deadline,
-            tracing_enabled,
-        );
+        let f0 = call_and_transform_backend(c0, rt, b0, req, req_body);
+        let f1 = call_and_transform_backend(c1, rt, b1, req, req_body);
         tokio::pin!(f0);
         tokio::pin!(f1);
 
@@ -245,7 +149,7 @@ pub async fn execute_aggregate(
         return merge_backend_results(
             endpoint,
             req_id_header,
-            req_headers,
+            req.headers,
             8,
             [(b0, r0), (b1, r1)],
         );
@@ -258,28 +162,8 @@ pub async fn execute_aggregate(
         .iter()
         .enumerate()
         .map(|(idx, backend)| async move {
-            let b_client = backend.select_client(client, h2_client);
-            let res = call_and_transform_backend(
-                b_client,
-                fast_pool,
-                metrics,
-                metrics_enabled,
-                endpoint,
-                backend,
-                req_method,
-                req_path,
-                req_headers,
-                req_authority,
-                forwarding_headers,
-                propagated_headers,
-                params,
-                filtered_query,
-                req_body,
-                max_body_bytes,
-                endpoint_deadline,
-                tracing_enabled,
-            )
-            .await;
+            let b_client = backend.select_client(rt.client, rt.h2_client);
+            let res = call_and_transform_backend(b_client, rt, backend, req, req_body).await;
             (idx, res)
         })
         .collect();
@@ -303,7 +187,7 @@ pub async fn execute_aggregate(
     merge_backend_results(
         endpoint,
         req_id_header,
-        req_headers,
+        req.headers,
         backend_count * 4,
         endpoint
             .backends
@@ -423,48 +307,15 @@ fn merge_value(merged: &mut Map<String, Value>, val: Value, group: Option<&str>)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn call_and_transform_backend(
     client: &UpstreamClient,
-    fast_pool: Option<&FastPoolHandle>,
-    metrics: &Metrics,
-    metrics_enabled: bool,
-    endpoint: &CompiledEndpoint,
+    rt: &UpstreamRuntime<'_>,
     backend: &CompiledBackend,
-    req_method: &Method,
-    req_path: &str,
-    req_headers: &HeaderMap,
-    req_authority: Option<&http::uri::Authority>,
-    forwarding_headers: &[(HeaderName, HeaderValue)],
-    propagated_headers: &[(HeaderName, HeaderValue)],
-    params: &[(&str, &str)],
-    filtered_query: Option<&str>,
+    req: &UpstreamRequestCtx<'_>,
     req_body: &Bytes,
-    max_body_bytes: usize,
-    endpoint_deadline: tokio::time::Instant,
-    tracing_enabled: bool,
 ) -> Result<(StatusCode, Value, usize, HeaderMap), BackendCallError> {
-    let (status, body_bytes, upstream_hdrs) = call_backend_raw(
-        client,
-        fast_pool,
-        metrics,
-        metrics_enabled,
-        endpoint,
-        backend,
-        req_method,
-        req_path,
-        req_headers,
-        req_authority,
-        forwarding_headers,
-        propagated_headers,
-        params,
-        filtered_query,
-        req_body,
-        max_body_bytes,
-        endpoint_deadline,
-        tracing_enabled,
-    )
-    .await?;
+    let (status, body_bytes, upstream_hdrs) =
+        call_backend_raw(client, rt, backend, req, req_body).await?;
 
     let raw_len = body_bytes.len();
     let json_val: Value = if body_bytes.is_empty() {
@@ -480,30 +331,18 @@ async fn call_and_transform_backend(
     Ok((status, transformed, raw_len, upstream_hdrs))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn call_backend_raw(
     client: &UpstreamClient,
-    fast_pool: Option<&FastPoolHandle>,
-    metrics: &Metrics,
-    metrics_enabled: bool,
-    endpoint: &CompiledEndpoint,
+    rt: &UpstreamRuntime<'_>,
     backend: &CompiledBackend,
-    req_method: &Method,
-    req_path: &str,
-    req_headers: &HeaderMap,
-    req_authority: Option<&http::uri::Authority>,
-    forwarding_headers: &[(HeaderName, HeaderValue)],
-    propagated_headers: &[(HeaderName, HeaderValue)],
-    params: &[(&str, &str)],
-    filtered_query: Option<&str>,
+    req: &UpstreamRequestCtx<'_>,
     req_body: &Bytes,
-    max_body_bytes: usize,
-    endpoint_deadline: tokio::time::Instant,
-    tracing_enabled: bool,
 ) -> Result<(StatusCode, Bytes, HeaderMap), BackendCallError> {
-    let mut cb_permit = upstream::acquire_backend_permit(backend, metrics, endpoint_deadline)?;
+    let endpoint = req.endpoint;
+    let mut cb_permit =
+        upstream::acquire_backend_permit(backend, rt.metrics, req.endpoint_deadline)?;
 
-    let method = backend.method_override.as_ref().unwrap_or(req_method);
+    let method = backend.method_override.as_ref().unwrap_or(req.method);
 
     let start_host_idx = backend.next_host_index();
     let max_attempts = if backend.can_retry_method(method) {
@@ -521,7 +360,7 @@ async fn call_backend_raw(
         || backend.on_error == ErrorStrategy::Ignore;
     let scan_req_headers = !endpoint.input_headers.is_none();
     let conn_nominated = if scan_req_headers {
-        parse_connection_headers(req_headers)
+        parse_connection_headers(req.headers)
     } else {
         smallvec::SmallVec::new()
     };
@@ -539,7 +378,7 @@ async fn call_backend_raw(
         let Some(attempt_deadline) = upstream::compute_attempt_deadline(
             need_inner_timeout,
             backend.timeout,
-            endpoint_deadline,
+            req.endpoint_deadline,
         ) else {
             if last_err.is_none() {
                 last_err = Some(BackendCallError {
@@ -554,13 +393,13 @@ async fn call_backend_raw(
             backend,
             start_host_idx,
             attempt,
-            req_path,
-            params,
-            filtered_query,
+            req.path,
+            req.params,
+            req.filtered_query,
             prev_host_slot.as_deref(),
         )?;
 
-        if let Some(pool) = fast_pool.filter(|_| {
+        if let Some(pool) = rt.fast_pool.filter(|_| {
             backend.client.is_none()
                 && !backend.http2_only
                 && target_uri.scheme_str() == Some("http")
@@ -569,47 +408,53 @@ async fn call_backend_raw(
                 let header_ctx = UpstreamHeaderCtx {
                     endpoint,
                     backend,
-                    req_headers,
-                    req_authority,
+                    req_headers: req.headers,
+                    req_authority: req.authority,
                     conn_nominated: &conn_nominated,
-                    forwarding_headers,
-                    propagated_headers,
+                    forwarding_headers: req.forwarding_headers,
+                    propagated_headers: req.propagated_headers,
                     claim_headers,
                     forward_ws_headers: false,
                     emit_h1_upgrade: false,
                     has_body: !req_body.is_empty(),
                 };
-                if metrics_enabled {
-                    metrics.inc_backend_request();
+                if rt.metrics_enabled {
+                    rt.metrics.inc_backend_request();
                 }
-                let span_and_trace =
-                    upstream::start_fast_upstream_span(tracing_enabled, method, authority, attempt);
+                let span_and_trace = upstream::start_fast_upstream_span(
+                    req.tracing_enabled,
+                    method,
+                    authority,
+                    attempt,
+                );
                 let (attempt_span, trace_headers) = match span_and_trace {
                     Some((s, th)) => (Some(s), Some(th)),
                     None => (None, None),
                 };
-                let call_start = metrics_enabled.then(std::time::Instant::now);
+                let call_start = rt.metrics_enabled.then(std::time::Instant::now);
                 let body_opt = if req_body.is_empty() {
                     None
                 } else {
                     Some(req_body)
                 };
 
-                let fast_res = execute_fast_http1_attempt(
+                let fast_attempt = FastHttp1Attempt {
                     authority,
                     method,
-                    &target_uri,
-                    &header_ctx,
-                    body_opt,
-                    trace_headers.as_ref(),
+                    target_uri: &target_uri,
+                    header_ctx: &header_ctx,
+                    req_body: body_opt,
+                    trace_headers: trace_headers.as_ref(),
+                    buffer_for_cache: true,
+                    preserve_content_length: false,
+                    strip_accept_encoding: true,
+                    max_body_bytes: req.max_body_bytes,
+                };
+                let fast_res = execute_fast_http1_attempt(
+                    &fast_attempt,
                     pool,
-                    true,
-                    false,
-                    true,
-                    max_body_bytes,
                     host_in_flight,
-                    need_inner_timeout,
-                    attempt_deadline,
+                    need_inner_timeout.then_some(attempt_deadline),
                 )
                 .await;
 
@@ -632,7 +477,7 @@ async fn call_backend_raw(
                         }
                         if backend.should_retry_status(status) {
                             if status.is_server_error() {
-                                metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+                                rt.metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
                                 backend.record_passive_outcome(host_slot.as_deref(), true);
                             } else {
                                 backend.record_passive_outcome(host_slot.as_deref(), false);
@@ -648,10 +493,10 @@ async fn call_backend_raw(
                             };
                             if let Some(delay) = upstream::try_acquire_retry_delay(
                                 backend,
-                                metrics,
+                                rt.metrics,
                                 attempt,
                                 max_attempts,
-                                endpoint_deadline,
+                                req.endpoint_deadline,
                             ) {
                                 last_err = Some(call_err);
                                 drop(fresp);
@@ -674,7 +519,7 @@ async fn call_backend_raw(
                         if status.is_server_error() {
                             upstream::record_backend_status_outcome(
                                 backend,
-                                metrics,
+                                rt.metrics,
                                 host_slot.as_deref(),
                                 &mut cb_permit,
                                 true,
@@ -687,7 +532,7 @@ async fn call_backend_raw(
                         if !status.is_success() {
                             upstream::record_backend_status_outcome(
                                 backend,
-                                metrics,
+                                rt.metrics,
                                 host_slot.as_deref(),
                                 &mut cb_permit,
                                 false,
@@ -703,7 +548,7 @@ async fn call_backend_raw(
                         };
                         upstream::record_backend_status_outcome(
                             backend,
-                            metrics,
+                            rt.metrics,
                             host_slot.as_deref(),
                             &mut cb_permit,
                             false,
@@ -733,16 +578,16 @@ async fn call_backend_raw(
                             }
                             return Err(BackendCallError { status, message });
                         }
-                        metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+                        rt.metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
                         backend.record_passive_outcome(host_slot.as_deref(), true);
                         last_err = Some(BackendCallError { status, message });
                         drop(attempt_span);
                         if let Some(delay) = upstream::try_acquire_retry_delay(
                             backend,
-                            metrics,
+                            rt.metrics,
                             attempt,
                             max_attempts,
-                            endpoint_deadline,
+                            req.endpoint_deadline,
                         ) {
                             prev_host_slot = host_slot;
                             if !delay.is_zero() {
@@ -766,11 +611,11 @@ async fn call_backend_raw(
             &UpstreamHeaderCtx {
                 endpoint,
                 backend,
-                req_headers,
-                req_authority,
+                req_headers: req.headers,
+                req_authority: req.authority,
                 conn_nominated: &conn_nominated,
-                forwarding_headers,
-                propagated_headers,
+                forwarding_headers: req.forwarding_headers,
+                propagated_headers: req.propagated_headers,
                 claim_headers,
                 forward_ws_headers: false,
                 emit_h1_upgrade: false,
@@ -778,12 +623,12 @@ async fn call_backend_raw(
             },
         );
 
-        if metrics_enabled {
-            metrics.inc_backend_request();
+        if rt.metrics_enabled {
+            rt.metrics.inc_backend_request();
         }
         let attempt_span =
-            upstream::start_upstream_span(tracing_enabled, method, &mut upstream_req, attempt);
-        let call_start = metrics_enabled.then(std::time::Instant::now);
+            upstream::start_upstream_span(req.tracing_enabled, method, &mut upstream_req, attempt);
+        let call_start = rt.metrics_enabled.then(std::time::Instant::now);
 
         let resp_res = upstream::send_upstream_request(
             client,
@@ -809,17 +654,17 @@ async fn call_backend_raw(
                 if let Some(cs) = call_start {
                     backend.metrics.record(cs.elapsed().as_micros() as u64);
                 }
-                metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+                rt.metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
                 backend.record_passive_outcome(host_slot.as_deref(), true);
                 last_err = Some(BackendCallError { status, message });
                 drop(host_in_flight);
                 drop(attempt_span);
                 if let Some(delay) = upstream::try_acquire_retry_delay(
                     backend,
-                    metrics,
+                    rt.metrics,
                     attempt,
                     max_attempts,
-                    endpoint_deadline,
+                    req.endpoint_deadline,
                 ) {
                     prev_host_slot = host_slot;
                     if !delay.is_zero() {
@@ -851,7 +696,7 @@ async fn call_backend_raw(
                 backend.metrics.record(cs.elapsed().as_micros() as u64);
             }
             if status.is_server_error() {
-                metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+                rt.metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
                 backend.record_passive_outcome(host_slot.as_deref(), true);
             } else {
                 backend.record_passive_outcome(host_slot.as_deref(), false);
@@ -867,10 +712,10 @@ async fn call_backend_raw(
             };
             if let Some(delay) = upstream::try_acquire_retry_delay(
                 backend,
-                metrics,
+                rt.metrics,
                 attempt,
                 max_attempts,
-                endpoint_deadline,
+                req.endpoint_deadline,
             ) {
                 last_err = Some(call_err);
                 drop(host_in_flight);
@@ -902,7 +747,7 @@ async fn call_backend_raw(
             }
             upstream::record_backend_status_outcome(
                 backend,
-                metrics,
+                rt.metrics,
                 host_slot.as_deref(),
                 &mut cb_permit,
                 true,
@@ -922,7 +767,7 @@ async fn call_backend_raw(
             }
             upstream::record_backend_status_outcome(
                 backend,
-                metrics,
+                rt.metrics,
                 host_slot.as_deref(),
                 &mut cb_permit,
                 false,
@@ -937,7 +782,7 @@ async fn call_backend_raw(
         let raw_body_res = if need_inner_timeout {
             match tokio::time::timeout_at(
                 attempt_deadline,
-                read_limited_body(resp_body, max_body_bytes),
+                read_limited_body(resp_body, req.max_body_bytes),
             )
             .await
             {
@@ -945,7 +790,7 @@ async fn call_backend_raw(
                 Err(_) => Err(()),
             }
         } else {
-            Ok(read_limited_body(resp_body, max_body_bytes).await)
+            Ok(read_limited_body(resp_body, req.max_body_bytes).await)
         };
         let body_res = match raw_body_res {
             Ok(Ok(b)) => Ok(b),
@@ -994,17 +839,17 @@ async fn call_backend_raw(
                 if let Some(cs) = call_start {
                     backend.metrics.record(cs.elapsed().as_micros() as u64);
                 }
-                metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
+                rt.metrics.backend_errors.fetch_add(1, Ordering::Relaxed);
                 backend.record_passive_outcome(host_slot.as_deref(), true);
                 last_err = Some(err);
                 drop(host_in_flight);
                 drop(attempt_span);
                 if let Some(delay) = upstream::try_acquire_retry_delay(
                     backend,
-                    metrics,
+                    rt.metrics,
                     attempt,
                     max_attempts,
-                    endpoint_deadline,
+                    req.endpoint_deadline,
                 ) {
                     prev_host_slot = host_slot;
                     if !delay.is_zero() {
@@ -1018,7 +863,7 @@ async fn call_backend_raw(
 
         upstream::record_backend_status_outcome(
             backend,
-            metrics,
+            rt.metrics,
             host_slot.as_deref(),
             &mut cb_permit,
             false,

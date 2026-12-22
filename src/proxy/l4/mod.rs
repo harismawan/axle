@@ -189,13 +189,15 @@ pub(crate) async fn run_l4_worker_dispatcher(
                         Ok(s) => {
                             if let Err(e) = udp::serve_udp_proxy_listener(
                                 s,
-                                targets,
-                                target_gen,
+                                udp::UdpProxyConfig {
+                                    targets,
+                                    target_gen,
+                                    global_session_sem: sem,
+                                    unverified_session_sem: unverified_sem,
+                                    per_worker_port_cap,
+                                    runtime,
+                                },
                                 resolved_cache,
-                                sem,
-                                unverified_sem,
-                                per_worker_port_cap,
-                                runtime,
                                 merged_rx,
                             )
                             .await
@@ -563,12 +565,14 @@ impl L4Manager {
         tokio::spawn(async move {
             if let Err(e) = run_udp_proxy_listener(
                 addr,
-                targets,
-                target_gen,
-                sem,
-                unverified_sem,
-                per_port_cap,
-                runtime,
+                udp::UdpProxyConfig {
+                    targets,
+                    target_gen,
+                    global_session_sem: sem,
+                    unverified_session_sem: unverified_sem,
+                    per_worker_port_cap: per_port_cap,
+                    runtime,
+                },
                 stop_rx,
             )
             .await

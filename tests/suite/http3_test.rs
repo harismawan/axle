@@ -795,7 +795,7 @@ endpoints:
     });
 
     // Send consecutive empty DATA frames (exceeding `MAX_CONSECUTIVE_EMPTY_DATA_FRAMES = 4`
-    // in `src/lib/http3.rs`): server must reject/abort rather than spinning forever.
+    // in `src/net/http3.rs`): server must reject/abort rather than spinning forever.
     let req = Request::builder()
         .method("POST")
         .uri("https://h3empty.example.com/stream")

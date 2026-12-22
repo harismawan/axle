@@ -6,6 +6,8 @@
 //! declarations and Docker builds that `.dockerignore` `tests/` continue to parse
 //! cleanly.
 
+#![forbid(unsafe_code)]
+
 #[path = "../common/mod.rs"]
 mod common;
 

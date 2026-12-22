@@ -1,10 +1,9 @@
 use super::{GatewayState, MAX_MIRROR_DRAIN_BYTES};
-use crate::config::compiled::{CompiledEndpoint, CompiledMirror};
+use crate::config::compiled::CompiledMirror;
 use crate::proxy::l7::client::{parse_connection_headers, UpstreamBody};
-use crate::proxy::l7::upstream::{self, UpstreamHeaderCtx};
+use crate::proxy::l7::upstream::{self, UpstreamHeaderCtx, UpstreamRequestCtx};
 use bytes::Bytes;
-use http::header::{HeaderMap, HeaderName, HeaderValue};
-use http::{Method, Request, StatusCode};
+use http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use smallvec::SmallVec;
 use std::sync::Arc;
@@ -12,26 +11,18 @@ use std::time::Instant;
 
 /// Fire-and-forget bounded shadow request for traffic mirroring (Gateway API `RequestMirror`).
 /// Errors and responses are discarded; primary request latency and status are never affected.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_mirror_request(
     state: &GatewayState,
-    endpoint: &CompiledEndpoint,
     mirror: Arc<CompiledMirror>,
     permit: tokio::sync::OwnedSemaphorePermit,
-    req_method: &Method,
-    req_path: &str,
-    req_headers: &HeaderMap,
-    req_authority: Option<&http::uri::Authority>,
-    forwarding_headers: &[(HeaderName, HeaderValue)],
-    propagated_headers: &[(HeaderName, HeaderValue)],
-    params: &[(&str, &str)],
-    filtered_query: Option<&str>,
+    req: &UpstreamRequestCtx<'_>,
     req_body: Bytes,
 ) {
+    let endpoint = req.endpoint;
     let backend = &mirror.backend;
     let start_idx = backend.next_host_index();
     let Ok((target_uri, host_slot, host_in_flight)) =
-        backend.resolve_uri_with_slot(start_idx, 0, req_path, params, filtered_query, None)
+        backend.resolve_uri_with_slot(start_idx, 0, req.path, req.params, req.filtered_query, None)
     else {
         drop(permit);
         return;
@@ -41,7 +32,7 @@ pub(super) fn spawn_mirror_request(
     let method = backend
         .method_override
         .as_ref()
-        .unwrap_or(req_method)
+        .unwrap_or(req.method)
         .clone();
     let out_body = if has_body {
         UpstreamBody::full(req_body)
@@ -53,18 +44,18 @@ pub(super) fn spawn_mirror_request(
     *upstream_req.uri_mut() = target_uri;
 
     let conn_nominated = if !endpoint.input_headers.is_none() {
-        parse_connection_headers(req_headers)
+        parse_connection_headers(req.headers)
     } else {
         SmallVec::new()
     };
     let header_ctx = UpstreamHeaderCtx {
         endpoint,
         backend,
-        req_headers,
-        req_authority,
+        req_headers: req.headers,
+        req_authority: req.authority,
         conn_nominated: &conn_nominated,
-        forwarding_headers,
-        propagated_headers,
+        forwarding_headers: req.forwarding_headers,
+        propagated_headers: req.propagated_headers,
         claim_headers: endpoint.claim_header_names(),
         forward_ws_headers: false,
         emit_h1_upgrade: false,

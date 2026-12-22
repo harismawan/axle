@@ -190,6 +190,7 @@ struct LinuxUdpBatch {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
 impl LinuxUdpBatch {
     fn new() -> Self {
         let bufs = (0..UDP_RECV_BATCH)
@@ -274,6 +275,7 @@ impl LinuxUdpBatch {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
 #[inline]
 fn sockaddr_storage_to_socket_addr(
     storage: &libc::sockaddr_storage,
@@ -315,16 +317,20 @@ fn sockaddr_storage_to_socket_addr(
     }
 }
 
+/// Shared runtime configuration for an L4 UDP proxy listener or worker shard.
+pub struct UdpProxyConfig {
+    pub targets: Arc<ArcSwap<UdpTargetSet>>,
+    pub target_gen: Arc<AtomicU64>,
+    pub global_session_sem: Arc<Semaphore>,
+    pub unverified_session_sem: Arc<Semaphore>,
+    pub per_worker_port_cap: usize,
+    pub runtime: crate::proxy::l4::tcp::L4RuntimeContext,
+}
+
 /// Bind a single UDP listener (with `AddrInUse` retry backoff) and serve it on the current runtime.
-#[allow(clippy::too_many_arguments)]
 pub async fn run_udp_proxy_listener(
     bind_addr: SocketAddr,
-    targets: Arc<ArcSwap<UdpTargetSet>>,
-    target_gen: Arc<AtomicU64>,
-    global_session_sem: Arc<Semaphore>,
-    unverified_session_sem: Arc<Semaphore>,
-    per_port_cap: usize,
-    runtime: crate::proxy::l4::tcp::L4RuntimeContext,
+    mut cfg: UdpProxyConfig,
     mut shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     let Some(front_sock) =
@@ -336,48 +342,41 @@ pub async fn run_udp_proxy_listener(
     let local_addr = front_sock.local_addr()?;
     info!(listen = %local_addr, "L4 UDP proxy listener started");
     let (resolved_cache, resolver_task) = spawn_udp_dns_resolver(
-        Arc::clone(&targets),
-        Arc::clone(&target_gen),
+        Arc::clone(&cfg.targets),
+        Arc::clone(&cfg.target_gen),
         shutdown.clone(),
     )
     .await;
-    let res = serve_udp_proxy_listener(
-        front_sock,
-        targets,
-        target_gen,
-        resolved_cache,
-        global_session_sem,
-        unverified_session_sem,
-        per_port_cap.max(1),
-        runtime,
-        shutdown,
-    )
-    .await;
+    cfg.per_worker_port_cap = cfg.per_worker_port_cap.max(1);
+    let res = serve_udp_proxy_listener(front_sock, cfg, resolved_cache, shutdown).await;
     resolver_task.abort();
     res
 }
 
-#[allow(clippy::too_many_arguments)]
+struct UdpForwardCtx<'a> {
+    local_addr: SocketAddr,
+    started: Instant,
+    front: &'a Arc<UdpSocket>,
+    targets: &'a Arc<ArcSwap<UdpTargetSet>>,
+    resolved_cache: &'a ResolvedUdpCache,
+    global_session_sem: &'a Arc<Semaphore>,
+    unverified_session_sem: &'a Arc<Semaphore>,
+    per_worker_port_cap: usize,
+    sessions: &'a Arc<Mutex<HashMap<SocketAddr, Arc<UdpSession>>>>,
+    rr: &'a AtomicUsize,
+    runtime: &'a crate::proxy::l4::tcp::L4RuntimeContext,
+    shutdown: &'a watch::Receiver<bool>,
+}
+
 async fn forward_udp_packet(
     pkt: &[u8],
     peer_addr: SocketAddr,
     now_ms: u64,
     cur_gen: u64,
-    local_addr: SocketAddr,
-    started: Instant,
-    front: &Arc<UdpSocket>,
-    targets: &Arc<ArcSwap<UdpTargetSet>>,
-    resolved_cache: &ResolvedUdpCache,
-    global_session_sem: &Arc<Semaphore>,
-    unverified_session_sem: &Arc<Semaphore>,
-    per_worker_port_cap: usize,
-    sessions: &Arc<Mutex<HashMap<SocketAddr, Arc<UdpSession>>>>,
-    rr: &AtomicUsize,
-    runtime: &crate::proxy::l4::tcp::L4RuntimeContext,
-    shutdown: &watch::Receiver<bool>,
+    ctx: &UdpForwardCtx<'_>,
 ) {
     let existing = {
-        let mut map = sessions.lock();
+        let mut map = ctx.sessions.lock();
         match map.get(&peer_addr) {
             Some(s) if !s.task.is_finished() => {
                 if s.target_gen.load(Ordering::Relaxed) == cur_gen {
@@ -385,14 +384,14 @@ async fn forward_udp_packet(
                     s.last_activity_ms.store(now_ms, Ordering::Relaxed);
                     Some(Arc::clone(s))
                 } else {
-                    let snap = targets.load();
+                    let snap = ctx.targets.load();
                     let server_still_active = snap.servers.iter().any(|srv| srv == &s.target_addr);
                     // Also re-validate connected IP against latest DNS cache when `target_gen` bumped.
                     let ip_still_valid = if server_still_active {
                         if s.target_addr.parse::<SocketAddr>().is_ok() {
                             true
                         } else if let Ok(connected_peer) = s.upstream.peer_addr() {
-                            let cache = resolved_cache.load();
+                            let cache = ctx.resolved_cache.load();
                             cache
                                 .get(&s.target_addr)
                                 .is_some_and(|addrs| addrs.contains(&connected_peer))
@@ -424,17 +423,17 @@ async fn forward_udp_packet(
     let session = if let Some(s) = existing {
         s
     } else {
-        let snap = targets.load();
-        let Some(target_addr) = snap.select(peer_addr, rr) else {
-            if let Some(ref m) = runtime.metrics {
+        let snap = ctx.targets.load();
+        let Some(target_addr) = snap.select(peer_addr, ctx.rr) else {
+            if let Some(ref m) = ctx.runtime.metrics {
                 m.record_l4_udp_error();
             }
-            debug!(peer = %peer_addr, listen = %local_addr, "L4 UDP: no upstream targets");
+            debug!(peer = %peer_addr, listen = %ctx.local_addr, "L4 UDP: no upstream targets");
             return;
         };
         let target_addr_owned = target_addr.to_string();
         #[cfg(feature = "pangolin")]
-        let log_meta = if runtime.access_log.is_some() {
+        let log_meta = if ctx.runtime.access_log.is_some() {
             Some((snap.router_name.clone(), snap.entrypoint.clone()))
         } else {
             None
@@ -446,7 +445,7 @@ async fn forward_udp_packet(
         {
             vec![addr]
         } else {
-            let cache = resolved_cache.load();
+            let cache = ctx.resolved_cache.load();
             match cache.get(&target_addr_owned) {
                 Some(addrs) if !addrs.is_empty() => addrs.clone(),
                 _ => {
@@ -461,11 +460,11 @@ async fn forward_udp_packet(
         // only evict the oldest unverified session on this port, otherwise drop the new packet.
         // Bounding total unverified sessions via `unverified_session_sem` (<= 50% of global cap)
         // prevents a spoofed-source flood on one UDP port from starving other ports on the worker.
-        let unverified_permit = match unverified_session_sem.clone().try_acquire_owned() {
+        let unverified_permit = match ctx.unverified_session_sem.clone().try_acquire_owned() {
             Ok(p) => p,
             Err(_) => {
                 let evicted = {
-                    let mut map = sessions.lock();
+                    let mut map = ctx.sessions.lock();
                     if let Some(evict_key) = pick_unverified_eviction_candidate(&map) {
                         map.remove(&evict_key);
                         true
@@ -474,16 +473,16 @@ async fn forward_udp_packet(
                     }
                 };
                 if !evicted {
-                    if let Some(ref m) = runtime.metrics {
+                    if let Some(ref m) = ctx.runtime.metrics {
                         m.record_l4_udp_error();
                     }
-                    debug!(peer = %peer_addr, listen = %local_addr, "L4 UDP unverified session cap reached; dropping packet");
+                    debug!(peer = %peer_addr, listen = %ctx.local_addr, "L4 UDP unverified session cap reached; dropping packet");
                     return;
                 }
-                match unverified_session_sem.clone().try_acquire_owned() {
+                match ctx.unverified_session_sem.clone().try_acquire_owned() {
                     Ok(p) => p,
                     Err(_) => {
-                        if let Some(ref m) = runtime.metrics {
+                        if let Some(ref m) = ctx.runtime.metrics {
                             m.record_l4_udp_error();
                         }
                         return;
@@ -492,20 +491,20 @@ async fn forward_udp_packet(
             }
         };
 
-        let global_permit = match global_session_sem.clone().try_acquire_owned() {
+        let global_permit = match ctx.global_session_sem.clone().try_acquire_owned() {
             Ok(p) => {
-                let mut map = sessions.lock();
-                if map.len() >= per_worker_port_cap {
+                let mut map = ctx.sessions.lock();
+                if map.len() >= ctx.per_worker_port_cap {
                     if let Some(evict_key) = pick_unverified_eviction_candidate(&map) {
                         map.remove(&evict_key);
                     } else {
                         drop(map);
                         drop(p);
                         drop(unverified_permit);
-                        if let Some(ref m) = runtime.metrics {
+                        if let Some(ref m) = ctx.runtime.metrics {
                             m.record_l4_udp_error();
                         }
-                        debug!(peer = %peer_addr, listen = %local_addr, "L4 UDP per-port established session cap reached; dropping packet");
+                        debug!(peer = %peer_addr, listen = %ctx.local_addr, "L4 UDP per-port established session cap reached; dropping packet");
                         return;
                     }
                 }
@@ -513,7 +512,7 @@ async fn forward_udp_packet(
             }
             Err(_) => {
                 let evicted = {
-                    let mut map = sessions.lock();
+                    let mut map = ctx.sessions.lock();
                     if let Some(evict_key) = pick_unverified_eviction_candidate(&map) {
                         map.remove(&evict_key);
                         true
@@ -523,17 +522,17 @@ async fn forward_udp_packet(
                 };
                 if !evicted {
                     drop(unverified_permit);
-                    if let Some(ref m) = runtime.metrics {
+                    if let Some(ref m) = ctx.runtime.metrics {
                         m.record_l4_udp_error();
                     }
-                    debug!(peer = %peer_addr, listen = %local_addr, "L4 UDP global session cap reached; dropping packet");
+                    debug!(peer = %peer_addr, listen = %ctx.local_addr, "L4 UDP global session cap reached; dropping packet");
                     return;
                 }
-                match global_session_sem.clone().try_acquire_owned() {
+                match ctx.global_session_sem.clone().try_acquire_owned() {
                     Ok(p) => p,
                     Err(_) => {
                         drop(unverified_permit);
-                        if let Some(ref m) = runtime.metrics {
+                        if let Some(ref m) = ctx.runtime.metrics {
                             m.record_l4_udp_error();
                         }
                         return;
@@ -543,15 +542,15 @@ async fn forward_udp_packet(
         };
 
         let Some(upstream_sock) = bind_and_connect_any(&candidates).await else {
-            if let Some(ref m) = runtime.metrics {
+            if let Some(ref m) = ctx.runtime.metrics {
                 m.record_l4_udp_error();
             }
             debug!(target = %target_addr_owned, "L4 UDP failed to bind/connect to any resolved address");
             return;
         };
         #[cfg(feature = "pangolin")]
-        if let (Some(ref log), Some((ref rname, ref ep))) = (&runtime.access_log, &log_meta) {
-            let dst = upstream_sock.peer_addr().unwrap_or(local_addr);
+        if let (Some(ref log), Some((ref rname, ref ep))) = (&ctx.runtime.access_log, &log_meta) {
+            let dst = upstream_sock.peer_addr().unwrap_or(ctx.local_addr);
             log.record_l4("udp", peer_addr, dst, rname.as_deref(), ep.as_deref(), None);
         }
         let upstream = Arc::new(upstream_sock);
@@ -560,13 +559,14 @@ async fn forward_udp_packet(
         let unverified_slot = Arc::new(Mutex::new(Some(unverified_permit)));
 
         // Spawn return-path pump (upstream -> client) with batched non-blocking drain.
-        let pump_front = Arc::clone(front);
+        let pump_front = Arc::clone(ctx.front);
         let pump_upstream = Arc::clone(&upstream);
         let pump_last = Arc::clone(&last_activity_ms);
         let pump_reply_seen = Arc::clone(&reply_seen);
         let pump_unverified = Arc::clone(&unverified_slot);
-        let pump_sessions = Arc::clone(sessions);
-        let mut pump_shutdown = shutdown.clone();
+        let pump_sessions = Arc::clone(ctx.sessions);
+        let mut pump_shutdown = ctx.shutdown.clone();
+        let started = ctx.started;
         let task = tokio::spawn(async move {
             // Borrow a worker thread-local 64 KiB scratch buffer during synchronous
             // `try_recv` + `try_send_to` so idle/flood UDP sessions hold 0 bytes of packet buffer
@@ -658,7 +658,7 @@ async fn forward_udp_packet(
             }
         });
 
-        if let Some(ref m) = runtime.metrics {
+        if let Some(ref m) = ctx.runtime.metrics {
             m.inc_l4_udp_session();
         }
         let new_session = Arc::new(UdpSession {
@@ -669,10 +669,12 @@ async fn forward_udp_packet(
             reply_seen,
             _global_permit: global_permit,
             _unverified_permit: unverified_slot,
-            metrics: runtime.metrics.clone(),
+            metrics: ctx.runtime.metrics.clone(),
             task,
         });
-        sessions.lock().insert(peer_addr, Arc::clone(&new_session));
+        ctx.sessions
+            .lock()
+            .insert(peer_addr, Arc::clone(&new_session));
         new_session
     };
 
@@ -682,13 +684,13 @@ async fn forward_udp_packet(
     match socket2::SockRef::from(&*session.upstream).send(pkt) {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-            if let Some(ref m) = runtime.metrics {
+            if let Some(ref m) = ctx.runtime.metrics {
                 m.record_l4_udp_error();
             }
             debug!(peer = %peer_addr, "L4 UDP upstream send buffer full; dropping datagram");
         }
         Err(e) => {
-            if let Some(ref m) = runtime.metrics {
+            if let Some(ref m) = ctx.runtime.metrics {
                 m.record_l4_udp_error();
             }
             debug!(peer = %peer_addr, error = %e, "L4 UDP forward to upstream failed");
@@ -698,18 +700,20 @@ async fn forward_udp_packet(
 
 /// Serve an already-bound `UdpSocket` (either single-listener fallback or a per-core
 /// `SO_REUSEPORT` worker socket) with a shard-local session table and batched `recvmmsg` on Linux.
-#[allow(clippy::too_many_arguments)]
 pub async fn serve_udp_proxy_listener(
     front_sock: UdpSocket,
-    targets: Arc<ArcSwap<UdpTargetSet>>,
-    target_gen: Arc<AtomicU64>,
+    cfg: UdpProxyConfig,
     resolved_cache: ResolvedUdpCache,
-    global_session_sem: Arc<Semaphore>,
-    unverified_session_sem: Arc<Semaphore>,
-    per_worker_port_cap: usize,
-    runtime: crate::proxy::l4::tcp::L4RuntimeContext,
     mut shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
+    let UdpProxyConfig {
+        targets,
+        target_gen,
+        global_session_sem,
+        unverified_session_sem,
+        per_worker_port_cap,
+        runtime,
+    } = cfg;
     let front = Arc::new(front_sock);
     let local_addr = front.local_addr()?;
     let per_worker_port_cap = per_worker_port_cap.max(1);
@@ -793,6 +797,20 @@ pub async fn serve_udp_proxy_listener(
 
         let now_ms = started.elapsed().as_millis() as u64;
         let cur_gen = target_gen.load(Ordering::Acquire);
+        let fwd_ctx = UdpForwardCtx {
+            local_addr,
+            started,
+            front: &front,
+            targets: &targets,
+            resolved_cache: &resolved_cache,
+            global_session_sem: &global_session_sem,
+            unverified_session_sem: &unverified_session_sem,
+            per_worker_port_cap,
+            sessions: &sessions,
+            rr: &rr,
+            runtime: &runtime,
+            shutdown: &shutdown,
+        };
 
         #[cfg(target_os = "linux")]
         {
@@ -800,25 +818,7 @@ pub async fn serve_udp_proxy_listener(
                 Ok(count) => {
                     for idx in 0..count {
                         if let Some((pkt, peer_addr)) = batch.packet(idx) {
-                            forward_udp_packet(
-                                pkt,
-                                peer_addr,
-                                now_ms,
-                                cur_gen,
-                                local_addr,
-                                started,
-                                &front,
-                                &targets,
-                                &resolved_cache,
-                                &global_session_sem,
-                                &unverified_session_sem,
-                                per_worker_port_cap,
-                                &sessions,
-                                &rr,
-                                &runtime,
-                                &shutdown,
-                            )
-                            .await;
+                            forward_udp_packet(pkt, peer_addr, now_ms, cur_gen, &fwd_ctx).await;
                         }
                     }
                 }
@@ -835,25 +835,7 @@ pub async fn serve_udp_proxy_listener(
             for _ in 0..UDP_RECV_BATCH {
                 match front.try_recv_from(&mut buf) {
                     Ok((n, peer_addr)) => {
-                        forward_udp_packet(
-                            &buf[..n],
-                            peer_addr,
-                            now_ms,
-                            cur_gen,
-                            local_addr,
-                            started,
-                            &front,
-                            &targets,
-                            &resolved_cache,
-                            &global_session_sem,
-                            &unverified_session_sem,
-                            per_worker_port_cap,
-                            &sessions,
-                            &rr,
-                            &runtime,
-                            &shutdown,
-                        )
-                        .await;
+                        forward_udp_packet(&buf[..n], peer_addr, now_ms, cur_gen, &fwd_ctx).await;
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                     Err(e) => {

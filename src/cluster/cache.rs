@@ -56,25 +56,45 @@ fn read_bytes<'a>(cur: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
     Some(head)
 }
 
+/// RFC 9111 metadata serialized alongside a version-3 L2 response cache entry.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EncodedCacheMeta {
+    pub swr: Duration,
+    pub total_px: Duration,
+    pub age_at_write_secs: u64,
+    pub allow_shared_with_auth: bool,
+    pub must_revalidate: bool,
+}
+
 /// Encode a cached response with relative stale-while-revalidate duration (ms) and leading version byte `3`.
 /// Total remaining lifetime is tracked exclusively by Redis `PX`/`PTTL` so pods never compare wall clocks.
 pub fn encode_entry(status: StatusCode, headers: &HeaderMap, body: &Bytes, swr: Duration) -> Bytes {
-    encode_entry_with_metadata(status, headers, body, swr, Duration::ZERO, 0, false, false)
+    encode_entry_with_metadata(
+        status,
+        headers,
+        body,
+        EncodedCacheMeta {
+            swr,
+            ..EncodedCacheMeta::default()
+        },
+    )
 }
 
 /// Encode a version-3 L2 response cache entry preserving exact RFC 9111 metadata (`total_px`,
 /// `age_at_write_secs`, `allow_shared_with_auth`, `must_revalidate`) across pods.
-#[allow(clippy::too_many_arguments)]
 pub fn encode_entry_with_metadata(
     status: StatusCode,
     headers: &HeaderMap,
     body: &Bytes,
-    swr: Duration,
-    total_px: Duration,
-    age_at_write_secs: u64,
-    allow_shared_with_auth: bool,
-    must_revalidate: bool,
+    meta: EncodedCacheMeta,
 ) -> Bytes {
+    let EncodedCacheMeta {
+        swr,
+        total_px,
+        age_at_write_secs,
+        allow_shared_with_auth,
+        must_revalidate,
+    } = meta;
     let swr_ms = if must_revalidate {
         0u64
     } else {
@@ -269,11 +289,13 @@ impl ClusterCache {
                     entry.status,
                     &entry.headers,
                     &entry.body,
-                    swr_remaining,
-                    total_remaining,
-                    age_at_write,
-                    allow_shared_with_auth,
-                    must_revalidate,
+                    EncodedCacheMeta {
+                        swr: swr_remaining,
+                        total_px: total_remaining,
+                        age_at_write_secs: age_at_write,
+                        allow_shared_with_auth,
+                        must_revalidate,
+                    },
                 ))
             },
             total_remaining,
@@ -359,11 +381,13 @@ mod tests {
             StatusCode::OK,
             &headers,
             &body,
-            Duration::from_secs(60),
-            Duration::from_secs(70), // 10s fresh + 60s swr
-            5,                       // age_at_write_secs = 5
-            true,
-            false,
+            EncodedCacheMeta {
+                swr: Duration::from_secs(60),
+                total_px: Duration::from_secs(70), // 10s fresh + 60s swr
+                age_at_write_secs: 5,
+                allow_shared_with_auth: true,
+                must_revalidate: false,
+            },
         );
         // At t=+40s (remaining_pttl = 30s -> inside SWR window): age = 5 + (70 - 30) = 45
         let meta_stale =
@@ -379,11 +403,13 @@ mod tests {
             StatusCode::OK,
             &headers,
             &body,
-            Duration::from_secs(60),
-            Duration::from_secs(10),
-            2,
-            true,
-            true,
+            EncodedCacheMeta {
+                swr: Duration::from_secs(60),
+                total_px: Duration::from_secs(10),
+                age_at_write_secs: 2,
+                allow_shared_with_auth: true,
+                must_revalidate: true,
+            },
         );
         let mr_dec = decode_entry(&mr_enc, Duration::from_secs(9)).expect("must-revalidate entry");
         assert_eq!(mr_dec.fresh_for, Duration::from_secs(9));

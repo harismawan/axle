@@ -95,6 +95,13 @@ pub struct BadgerConfig {
     pub remote_role_header: Option<String>,
 }
 
+struct ResolvedClientIp {
+    real_ip: String,
+    is_trusted: bool,
+    is_cf: bool,
+    is_explicit_trust: bool,
+}
+
 /// Pre-compiled Badger middleware runtime state.
 #[derive(Debug, Clone)]
 pub struct CompiledBadger {
@@ -394,7 +401,7 @@ impl CompiledBadger {
         }
     }
 
-    fn resolve_real_ip(&self, peer_ip: IpAddr, headers: &HeaderMap) -> (String, bool, bool, bool) {
+    fn resolve_real_ip(&self, peer_ip: IpAddr, headers: &HeaderMap) -> ResolvedClientIp {
         let canon_peer = peer_ip.to_canonical();
         let is_cf = self.is_cloudflare_ip(canon_peer);
         let is_explicit_trust = self.trust_ips.iter().any(|net| net.contains(&canon_peer));
@@ -402,31 +409,46 @@ impl CompiledBadger {
         if is_explicit_trust {
             if let Some(custom_hdr) = &self.custom_ip_header {
                 if let Some(val) = self.extract_real_ip_from_header(headers, custom_hdr) {
-                    return (val, true, is_cf, true);
+                    return ResolvedClientIp {
+                        real_ip: val,
+                        is_trusted: true,
+                        is_cf,
+                        is_explicit_trust: true,
+                    };
                 }
             }
         }
         if is_cf {
             const CF_CONNECTING_IP: HeaderName = HeaderName::from_static("cf-connecting-ip");
             if let Some(cf_ip) = self.extract_real_ip_from_header(headers, &CF_CONNECTING_IP) {
-                return (cf_ip, true, true, is_explicit_trust);
+                return ResolvedClientIp {
+                    real_ip: cf_ip,
+                    is_trusted: true,
+                    is_cf: true,
+                    is_explicit_trust,
+                };
             }
         }
-        (canon_peer.to_string(), is_trusted, is_cf, is_explicit_trust)
+        ResolvedClientIp {
+            real_ip: canon_peer.to_string(),
+            is_trusted,
+            is_cf,
+            is_explicit_trust,
+        }
     }
 
     /// Apply IP & scheme headers and return the effective external scheme (`"http"` or `"https"`).
-    #[allow(clippy::too_many_arguments)]
     fn apply_ip_headers(
         &self,
         headers: &HeaderMap,
-        real_ip: &str,
-        is_trusted: bool,
-        is_cf: bool,
-        is_explicit_trust: bool,
+        resolved: &ResolvedClientIp,
         is_tls: bool,
         mutation: &mut BadgerMutation,
     ) -> &'static str {
+        let real_ip = resolved.real_ip.as_str();
+        let is_trusted = resolved.is_trusted;
+        let is_cf = resolved.is_cf;
+        let is_explicit_trust = resolved.is_explicit_trust;
         let mut scheme = if is_tls { "https" } else { "http" };
 
         if let Ok(ip_hv) = HeaderValue::from_str(real_ip) {
@@ -524,7 +546,6 @@ impl CompiledBadger {
     }
 
     /// Execute Badger middleware on an incoming request.
-    #[allow(clippy::too_many_arguments)]
     pub async fn execute(
         &self,
         parts: &http::request::Parts,
@@ -534,21 +555,13 @@ impl CompiledBadger {
         client: &UpstreamClient,
         endpoint_deadline: tokio::time::Instant,
     ) -> BadgerOutcome {
-        let (real_ip, is_trusted, is_cf, is_explicit_trust) =
-            self.resolve_real_ip(peer_ip, &parts.headers);
+        let resolved = self.resolve_real_ip(peer_ip, &parts.headers);
         let mut mutation = BadgerMutation {
-            real_ip: real_ip.clone(),
+            real_ip: resolved.real_ip.clone(),
             ..Default::default()
         };
-        let scheme = self.apply_ip_headers(
-            &parts.headers,
-            &real_ip,
-            is_trusted,
-            is_cf,
-            is_explicit_trust,
-            is_tls,
-            &mut mutation,
-        );
+        let scheme = self.apply_ip_headers(&parts.headers, &resolved, is_tls, &mut mutation);
+        let real_ip = resolved.real_ip;
 
         if self.disable_forward_auth {
             return BadgerOutcome::Forward(mutation);
@@ -1276,14 +1289,13 @@ mod tests {
         // 1. Trusted Cloudflare-only peer (`::ffff:173.245.48.5`) must NOT trust client-spoofable
         // `custom_ip_header`, must resolve exclusively from `CF-Connecting-IP`, and must strip `custom_ip_header`.
         let cf_peer_v6: IpAddr = "::ffff:173.245.48.5".parse().unwrap();
-        let (ip, trusted, is_cf, explicit_trust) = compiled.resolve_real_ip(cf_peer_v6, &hdrs);
-        assert!(trusted);
-        assert!(is_cf);
-        assert!(!explicit_trust);
-        assert_eq!(ip, "203.0.113.42");
+        let resolved = compiled.resolve_real_ip(cf_peer_v6, &hdrs);
+        assert!(resolved.is_trusted);
+        assert!(resolved.is_cf);
+        assert!(!resolved.is_explicit_trust);
+        assert_eq!(resolved.real_ip, "203.0.113.42");
         let mut m = BadgerMutation::default();
-        let scheme =
-            compiled.apply_ip_headers(&hdrs, &ip, trusted, is_cf, explicit_trust, false, &mut m);
+        let scheme = compiled.apply_ip_headers(&hdrs, &resolved, false, &mut m);
         assert_eq!(scheme, "https");
         assert!(m
             .set_request_headers
@@ -1299,15 +1311,13 @@ mod tests {
 
         // 2. Explicit `trust_ip` peer honors `custom_ip_header` and strips CF-* headers.
         let local_proxy: IpAddr = "10.0.0.1".parse().unwrap();
-        let (ip_t, trusted_t, is_cf_t, explicit_t) = compiled.resolve_real_ip(local_proxy, &hdrs);
-        assert!(trusted_t);
-        assert!(!is_cf_t);
-        assert!(explicit_t);
-        assert_eq!(ip_t, "198.51.100.77");
+        let resolved_t = compiled.resolve_real_ip(local_proxy, &hdrs);
+        assert!(resolved_t.is_trusted);
+        assert!(!resolved_t.is_cf);
+        assert!(resolved_t.is_explicit_trust);
+        assert_eq!(resolved_t.real_ip, "198.51.100.77");
         let mut m_t = BadgerMutation::default();
-        let _ = compiled.apply_ip_headers(
-            &hdrs, &ip_t, trusted_t, is_cf_t, explicit_t, false, &mut m_t,
-        );
+        let _ = compiled.apply_ip_headers(&hdrs, &resolved_t, false, &mut m_t);
         assert!(m_t
             .set_request_headers
             .iter()
@@ -1315,14 +1325,13 @@ mod tests {
 
         // 3. Untrusted peer -> ignores & strips CF-* AND custom_ip_header, overwrites XFF/XFP
         let untrusted_peer: IpAddr = "198.51.100.9".parse().unwrap();
-        let (ip2, trusted2, is_cf2, explicit2) = compiled.resolve_real_ip(untrusted_peer, &hdrs);
-        assert!(!trusted2);
-        assert!(!is_cf2);
-        assert!(!explicit2);
-        assert_eq!(ip2, "198.51.100.9");
+        let resolved2 = compiled.resolve_real_ip(untrusted_peer, &hdrs);
+        assert!(!resolved2.is_trusted);
+        assert!(!resolved2.is_cf);
+        assert!(!resolved2.is_explicit_trust);
+        assert_eq!(resolved2.real_ip, "198.51.100.9");
         let mut m2 = BadgerMutation::default();
-        let scheme2 =
-            compiled.apply_ip_headers(&hdrs, &ip2, trusted2, is_cf2, explicit2, false, &mut m2);
+        let scheme2 = compiled.apply_ip_headers(&hdrs, &resolved2, false, &mut m2);
         assert_eq!(scheme2, "http");
         assert!(m2
             .remove_request_headers

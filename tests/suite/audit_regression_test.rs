@@ -2631,7 +2631,9 @@ endpoints:
 async fn forward_auth_trust_forward_header_gates_on_trusted_proxies_and_fails_closed_on_unknown_tls(
 ) {
     use axle::config::ServerConfig;
-    use axle::middleware::traefik_http::forward_auth::{CompiledForwardAuth, ForwardAuthOutcome};
+    use axle::middleware::traefik_http::forward_auth::{
+        CompiledForwardAuth, ForwardAuthOutcome, ForwardAuthRequest,
+    };
     use axle::pangolin::traefik_types::TraefikForwardAuth;
 
     // 1. Unknown forwardAuth.tls field (e.g. `ca` pinning) must fail closed during compile
@@ -2710,13 +2712,15 @@ async fn forward_auth_trust_forward_header_gates_on_trusted_proxies_and_fails_cl
     //     nominated headers MUST be overwritten/stripped.
     let out_untrusted = compiled
         .execute(
-            &parts,
-            &parts.headers,
-            None,
-            "198.51.100.7".parse().unwrap(),
-            false,
-            "admin.example.com",
-            "http",
+            ForwardAuthRequest {
+                parts: &parts,
+                effective_headers: &parts.headers,
+                forwarded_body: None,
+                client_ip: "198.51.100.7".parse().unwrap(),
+                is_l7_trusted: false,
+                host_str: "admin.example.com",
+                effective_scheme: "http",
+            },
             &client,
             deadline,
         )
@@ -2741,13 +2745,15 @@ async fn forward_auth_trust_forward_header_gates_on_trusted_proxies_and_fails_cl
     //     Port/Prefix/Forwarded, still derives X-Forwarded-Method & X-Forwarded-Uri from actual request.
     let out_trusted = compiled
         .execute(
-            &parts,
-            &parts.headers,
-            None,
-            "1.1.1.1".parse().unwrap(),
-            true,
-            "admin.example.com",
-            "http",
+            ForwardAuthRequest {
+                parts: &parts,
+                effective_headers: &parts.headers,
+                forwarded_body: None,
+                client_ip: "1.1.1.1".parse().unwrap(),
+                is_l7_trusted: true,
+                host_str: "admin.example.com",
+                effective_scheme: "http",
+            },
             &client,
             deadline,
         )
@@ -2789,13 +2795,15 @@ async fn forward_auth_trust_forward_header_gates_on_trusted_proxies_and_fails_cl
         CompiledForwardAuth::compile(&fa_allowlist_cfg, &ServerConfig::default()).unwrap();
     let out_allowlist_untrusted = compiled_allowlist
         .execute(
-            &parts,
-            &parts.headers,
-            None,
-            "198.51.100.7".parse().unwrap(),
-            false,
-            "admin.example.com",
-            "http",
+            ForwardAuthRequest {
+                parts: &parts,
+                effective_headers: &parts.headers,
+                forwarded_body: None,
+                client_ip: "198.51.100.7".parse().unwrap(),
+                is_l7_trusted: false,
+                host_str: "admin.example.com",
+                effective_scheme: "http",
+            },
             &client,
             deadline,
         )
@@ -3821,7 +3829,7 @@ endpoints:
             hosts: vec![axle::config::HostEntry::Url(fallback_up)],
             ..Default::default()
         });
-    let (gw_url, shutdown, _holder) = crate::common::start_gateway_from_config(&cfg).await;
+    let (gw_url, _holder, shutdown) = crate::common::start_gateway_from_config(&cfg).await;
     let client = reqwest::Client::new();
 
     // Part A: small no-op PUT body (<= 64 KiB) is pre-buffered and retried cleanly
