@@ -807,6 +807,8 @@ async fn write_bounded<W: AsyncWrite + Unpin>(
 
 /// Bidirectional copy that half-closes the peer when one direction reaches EOF, then allows the
 /// remaining direction at most `delay` before closing (Traefik `serversTransport.terminationDelay`).
+/// Uses `copy` rather than `copy_buf` because only the former flushes while the reader is idle,
+/// which TLS upstreams need to push out buffered records.
 async fn copy_bidirectional_with_termination_delay<A, B>(
     a: A,
     b: B,
@@ -819,14 +821,12 @@ where
     let (mut a_rd, mut a_wr) = tokio::io::split(a);
     let (mut b_rd, mut b_wr) = tokio::io::split(b);
     let a_to_b = async {
-        let mut rd = tokio::io::BufReader::with_capacity(TCP_COPY_BUF_BYTES, &mut a_rd);
-        let res = tokio::io::copy_buf(&mut rd, &mut b_wr).await;
+        let res = tokio::io::copy(&mut a_rd, &mut b_wr).await;
         let _ = b_wr.shutdown().await;
         res.map(|_| ())
     };
     let b_to_a = async {
-        let mut rd = tokio::io::BufReader::with_capacity(TCP_COPY_BUF_BYTES, &mut b_rd);
-        let res = tokio::io::copy_buf(&mut rd, &mut a_wr).await;
+        let res = tokio::io::copy(&mut b_rd, &mut a_wr).await;
         let _ = a_wr.shutdown().await;
         res.map(|_| ())
     };
