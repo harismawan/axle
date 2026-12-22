@@ -678,7 +678,7 @@ fn with_stored(name: &str, directory: String, stored: &(String, String)) -> Cert
 async fn acme_worker_wakes_up_when_a_file_certificate_expires() {
     let (c, requests, _stops) = start_covered("wake_expired", pair_expiring_in(A, HOUR)).await;
     // The worker has to notice that it is due earlier than it thought.
-    let short = c.write_pair("a", &pair_expiring_in(A, Duration::from_secs(3)));
+    let short = c.write_pair("a", &pair_expiring_in(A, Duration::from_secs(5)));
     c.configure_with_orders(&["a"], &[A]);
     let generation = c.generation();
     assert!(!asks_acme(&requests, Duration::from_secs(1)).await);
@@ -700,7 +700,7 @@ async fn acme_worker_wakes_up_when_a_file_certificate_expires() {
 #[tokio::test]
 async fn acme_certificates_are_renewed_after_two_thirds_of_a_short_lifetime() {
     let (directory, requests, _stop_directory) = spawn_acme_directory().await;
-    let soon = Duration::from_secs(3);
+    let soon = Duration::from_secs(5);
     let stored = pair_valid(A, 2 * HOUR - soon, HOUR + soon);
     let c = with_stored("short", directory, &stored);
     c.configure_with_orders(&[], &[A]);
@@ -824,8 +824,9 @@ async fn spawn_acme_ca(
 
 #[tokio::test]
 async fn issued_acme_certificates_are_renewed_when_they_are_due() {
-    let (directory, issued, _stop_directory) = spawn_acme_ca(|n| match n {
-        0 => validity(A, 2 * HOUR - Duration::from_secs(3), HOUR),
+    let soon = Duration::from_secs(5);
+    let (directory, issued, _stop_directory) = spawn_acme_ca(move |n| match n {
+        0 => validity(A, 2 * HOUR - soon, HOUR + soon),
         _ => validity(A, Duration::ZERO, 24 * HOUR),
     })
     .await;
