@@ -600,19 +600,38 @@ pub(crate) fn build_custom_tls_config(
     }
 }
 
+/// Parsed upstream TLS settings from which any number of independent clients can be built.
+pub(crate) struct ParsedUpstreamTls {
+    config: rustls::ClientConfig,
+    server_name: Option<ServerName<'static>>,
+}
+
+impl ParsedUpstreamTls {
+    pub(crate) fn parse(tls: &BackendTlsConfig) -> Result<Self, ConfigError> {
+        Ok(Self {
+            config: build_custom_tls_config(tls)?,
+            server_name: parse_backend_server_name(tls.server_name.as_deref())?,
+        })
+    }
+
+    /// Build a client with its own connection pool and TLS session cache.
+    pub(crate) fn build_client(
+        &self,
+        cfg: &ServerConfig,
+        mode: UpstreamProtocolMode,
+    ) -> UpstreamClient {
+        let mut config = self.config.clone();
+        config.resumption = rustls::client::Resumption::default();
+        build_client_from_parsed_tls_config(cfg, config, self.server_name.clone(), mode)
+    }
+}
+
 pub fn build_custom_upstream_client_with_mode(
     cfg: &ServerConfig,
     tls: &BackendTlsConfig,
     mode: UpstreamProtocolMode,
 ) -> Result<UpstreamClient, ConfigError> {
-    let client_tls_cfg = build_custom_tls_config(tls)?;
-    let parsed_sn = parse_backend_server_name(tls.server_name.as_deref())?;
-    Ok(build_client_from_parsed_tls_config(
-        cfg,
-        client_tls_cfg,
-        parsed_sn,
-        mode,
-    ))
+    Ok(ParsedUpstreamTls::parse(tls)?.build_client(cfg, mode))
 }
 
 /// Build a custom-TLS `ShardedUpstreamClient`: sharded across workers for `Http2Only` backends

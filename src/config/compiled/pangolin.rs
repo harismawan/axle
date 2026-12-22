@@ -176,8 +176,8 @@ pub struct CompiledPangolinEndpoint {
     pub errors: Vec<Arc<crate::middleware::traefik_http::errors::CompiledErrors>>,
     pub pass_tls_client_cert: Option<crate::middleware::traefik_http::CompiledPassTlsClientCert>,
     pub require_client_cert: bool,
-    pub redirect_regexes: Vec<CompiledRedirectRegex>,
-    pub path_ops: Vec<CompiledPathOp>,
+    pub redirect_regexes: Vec<Arc<CompiledRedirectRegex>>,
+    pub path_ops: Vec<Arc<CompiledPathOp>>,
     pub sticky_cookie: Option<CompiledStickyCookie>,
     pub noop_service: bool,
     pub max_response_body_bytes: Option<usize>,
@@ -185,7 +185,7 @@ pub struct CompiledPangolinEndpoint {
     pub rate_limit_ip_strategy: Option<crate::middleware::traefik_http::CompiledIpStrategy>,
     pub rate_limit_use_host: bool,
     pub grpc_web: bool,
-    pub grpc_web_cors: Option<crate::middleware::traefik_http::grpc_web::GrpcWebCors>,
+    pub grpc_web_cors: Option<Arc<crate::middleware::traefik_http::grpc_web::GrpcWebCors>>,
     pub observability: RouterObservability,
     pub secure_headers:
         Vec<Arc<crate::middleware::traefik_http::secure_headers::CompiledSecureHeaders>>,
@@ -229,7 +229,7 @@ impl CompiledPangolinEndpoint {
         let mut cur = path.to_string();
         let mut changed = false;
         for op in &self.path_ops {
-            match op {
+            match &**op {
                 CompiledPathOp::StripPrefix(prefixes) => {
                     for prefix in prefixes {
                         if let Some(raw_len) =

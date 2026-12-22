@@ -5,8 +5,7 @@ use crate::config::{BackendTlsConfig, ServerConfig};
 use crate::pangolin::traefik_types::TraefikForwardAuth;
 use crate::proxy::l7::aggregate::read_limited_body;
 use crate::proxy::l7::client::{
-    build_custom_upstream_client_with_mode, parse_connection_headers, UpstreamBody, UpstreamClient,
-    UpstreamProtocolMode,
+    parse_connection_headers, ParsedUpstreamTls, UpstreamBody, UpstreamClient, UpstreamProtocolMode,
 };
 use crate::proxy::l7::{full_body, ProxyBody};
 use crate::regex_engine::SimpleRegex;
@@ -14,27 +13,30 @@ use bytes::Bytes;
 use http::header::{HeaderMap, HeaderName, HeaderValue, LOCATION, SET_COOKIE};
 use http::{Method, Request, Response, StatusCode, Uri};
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::warn;
 
 const MAX_FORWARD_AUTH_RESPONSE_BYTES: usize = 1024 * 1024; // 1 MiB
+const WARN_INTERVAL_SECS: u64 = 30;
 const DEFAULT_FORWARD_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 pub struct CompiledForwardAuth {
     address: Uri,
     trust_forward_header: bool,
-    auth_response_headers: Vec<HeaderName>,
-    auth_response_headers_regex: Option<SimpleRegex>,
-    auth_request_headers: Option<Vec<HeaderName>>,
-    add_auth_cookies_to_response: Vec<String>,
+    auth_response_headers: Arc<[HeaderName]>,
+    auth_response_headers_regex: Option<Arc<SimpleRegex>>,
+    auth_request_headers: Option<Arc<[HeaderName]>>,
+    add_auth_cookies_to_response: Arc<[String]>,
     forward_body: bool,
     preserve_request_method: bool,
     preserve_location_header: bool,
     max_body_size: Option<usize>,
+    tls: Option<Arc<ParsedUpstreamTls>>,
     custom_client: Option<UpstreamClient>,
     timeout: Duration,
-    warn_throttle: std::sync::Arc<crate::util::LogThrottle>,
+    warn_throttle: Arc<crate::util::LogThrottle>,
 }
 
 impl std::fmt::Debug for CompiledForwardAuth {
@@ -166,11 +168,9 @@ impl CompiledForwardAuth {
                 SimpleRegex::new(pat)
                     .map_err(|e| format!("invalid forwardAuth.authResponseHeadersRegex: {e}"))?;
                 let ci_pat = format!("(?i:{pat})");
-                Some(
-                    SimpleRegex::new(&ci_pat).map_err(|e| {
-                        format!("invalid forwardAuth.authResponseHeadersRegex: {e}")
-                    })?,
-                )
+                Some(Arc::new(SimpleRegex::new(&ci_pat).map_err(|e| {
+                    format!("invalid forwardAuth.authResponseHeadersRegex: {e}")
+                })?))
             }
             None => None,
         };
@@ -191,10 +191,10 @@ impl CompiledForwardAuth {
                     list.push(hn);
                 }
             }
-            Some(list)
+            Some(list.into())
         };
 
-        let add_auth_cookies_to_response: Vec<String> = cfg
+        let add_auth_cookies_to_response = cfg
             .add_auth_cookies_to_response
             .iter()
             .map(|c| c.trim().to_string())
@@ -216,7 +216,7 @@ impl CompiledForwardAuth {
             }
         }
 
-        let custom_client = if is_https
+        let tls = if is_https
             && cfg
                 .tls
                 .as_ref()
@@ -227,13 +227,9 @@ impl CompiledForwardAuth {
                 insecure_skip_verify: true,
                 ..Default::default()
             };
-            let c = build_custom_upstream_client_with_mode(
-                server_cfg,
-                &tls_cfg,
-                UpstreamProtocolMode::Auto,
-            )
-            .map_err(|e| format!("failed to build forwardAuth TLS client: {e}"))?;
-            Some(c)
+            Some(Arc::new(ParsedUpstreamTls::parse(&tls_cfg).map_err(
+                |e| format!("failed to build forwardAuth TLS client: {e}"),
+            )?))
         } else {
             None
         };
@@ -241,7 +237,7 @@ impl CompiledForwardAuth {
         Ok(Self {
             address: uri,
             trust_forward_header: cfg.trust_forward_header.unwrap_or(false),
-            auth_response_headers,
+            auth_response_headers: auth_response_headers.into(),
             auth_response_headers_regex,
             auth_request_headers,
             add_auth_cookies_to_response,
@@ -249,10 +245,24 @@ impl CompiledForwardAuth {
             preserve_request_method: cfg.preserve_request_method.unwrap_or(false),
             preserve_location_header: cfg.preserve_location_header.unwrap_or(false),
             max_body_size,
-            custom_client,
+            tls,
+            custom_client: None,
             timeout: DEFAULT_FORWARD_AUTH_TIMEOUT,
-            warn_throttle: std::sync::Arc::new(crate::util::LogThrottle::new(30)),
-        })
+            warn_throttle: Arc::new(crate::util::LogThrottle::new(WARN_INTERVAL_SECS)),
+        }
+        .with_own_state(server_cfg))
+    }
+
+    /// The same settings with a separate connection pool and log throttle, for another router.
+    pub(crate) fn with_own_state(&self, server_cfg: &ServerConfig) -> Self {
+        Self {
+            custom_client: self
+                .tls
+                .as_ref()
+                .map(|tls| tls.build_client(server_cfg, UpstreamProtocolMode::Auto)),
+            warn_throttle: Arc::new(crate::util::LogThrottle::new(WARN_INTERVAL_SECS)),
+            ..self.clone()
+        }
     }
 
     #[inline]
@@ -268,7 +278,7 @@ impl CompiledForwardAuth {
     /// Collect all incoming headers that must be stripped before forwarding upstream
     /// (anti-spoofing for `authResponseHeaders` and `authResponseHeadersRegex`).
     fn collect_spoofable_headers(&self, incoming: &HeaderMap) -> Vec<HeaderName> {
-        let mut out = self.auth_response_headers.clone();
+        let mut out = self.auth_response_headers.to_vec();
         if let Some(re) = &self.auth_response_headers_regex {
             for name in incoming.keys() {
                 if !is_hop_by_hop_or_framing(name.as_str())
@@ -329,7 +339,7 @@ impl CompiledForwardAuth {
 
         match &self.auth_request_headers {
             Some(allowed) => {
-                for hn in allowed {
+                for hn in allowed.iter() {
                     let lower = hn.as_str();
                     if is_hop_by_hop_or_framing(lower)
                         || conn_nominated.iter().any(|c| c == hn)
@@ -568,5 +578,21 @@ mod tests {
             Some("http://sso.example.com/a")
         );
         assert_eq!(resolve("https://sso.example.com/a"), None);
+    }
+
+    #[test]
+    fn routers_sharing_an_auth_server_keep_their_own_state() {
+        let cfg = TraefikForwardAuth {
+            address: "http://127.0.0.1:1/".into(),
+            auth_response_headers: vec!["X-User".into()],
+            ..Default::default()
+        };
+        let a = CompiledForwardAuth::compile(&cfg, &ServerConfig::default()).unwrap();
+        let b = a.with_own_state(&ServerConfig::default());
+        assert!(Arc::ptr_eq(
+            &a.auth_response_headers,
+            &b.auth_response_headers
+        ));
+        assert!(!Arc::ptr_eq(&a.warn_throttle, &b.warn_throttle));
     }
 }

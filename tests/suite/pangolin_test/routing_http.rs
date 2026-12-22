@@ -875,6 +875,11 @@ http:
         default_rule_syntax: Default::default(),
     };
     let tr_missing = translate_pangolin_configs(&file_cfg, &http_cfg, &opts_missing);
+    fn response_header<'a>(ep: &'a axle::config::EndpointConfig, name: &str) -> Option<&'a str> {
+        let headers = ep.precompiled.headers.as_ref()?;
+        let (_, value) = headers.set_response.iter().find(|(n, _)| n == name)?;
+        value.to_str().ok()
+    }
     fn find_ep<'a>(
         tr: &'a axle::pangolin::translator::TranslatedPangolin,
         name: &str,
@@ -903,30 +908,20 @@ http:
     let plain_ep = find_ep(&tr_missing, "plain-http@http");
     assert_eq!(plain_ep.static_status, None);
     assert!(
-        !plain_ep
-            .set_response_headers
-            .contains_key("Strict-Transport-Security"),
+        response_header(plain_ep, "Strict-Transport-Security").is_none(),
         "HSTS shorthand must not be emitted on plain-HTTP router without forceSTSHeader"
     );
     assert!(
-        !plain_ep
-            .set_response_headers
-            .contains_key("Content-Security-Policy"),
+        response_header(plain_ep, "Content-Security-Policy").is_none(),
         "invalid CSP header value with CRLF must be skipped without breaking router"
     );
     assert_eq!(
-        plain_ep
-            .set_response_headers
-            .get("X-Content-Type-Options")
-            .map(String::as_str),
+        response_header(plain_ep, "X-Content-Type-Options"),
         Some("nosniff")
     );
     let force_ep = find_ep(&tr_missing, "plain-http-force@http");
     assert_eq!(
-        force_ep
-            .set_response_headers
-            .get("Strict-Transport-Security")
-            .map(String::as_str),
+        response_header(force_ep, "Strict-Transport-Security"),
         Some("max-age=31536000")
     );
 
@@ -988,10 +983,7 @@ http:
         "HTTPS split must NOT inherit HTTP redirect-to-https (no infinite loop)"
     );
     assert_eq!(
-        https_split
-            .set_response_headers
-            .get("Strict-Transport-Security")
-            .map(String::as_str),
+        response_header(https_split, "Strict-Transport-Security"),
         Some("max-age=31536000")
     );
 
@@ -1076,17 +1068,19 @@ http:
     };
     let tr_same_hsts = translate_pangolin_configs(&p3_file_cfg, &p3_http_cfg, &opts_same_hsts);
     assert_eq!(
-        find_ep(&tr_same_hsts, "dual-hsts@http__https")
-            .set_response_headers
-            .get("Strict-Transport-Security")
-            .map(String::as_str),
+        response_header(
+            find_ep(&tr_same_hsts, "dual-hsts@http__https"),
+            "Strict-Transport-Security"
+        ),
         Some("max-age=31536000"),
         "HTTPS split must emit HSTS when web == websecure CLI middlewares contain HSTS shorthand"
     );
     assert!(
-        !find_ep(&tr_same_hsts, "dual-hsts@http__http")
-            .set_response_headers
-            .contains_key("Strict-Transport-Security"),
+        response_header(
+            find_ep(&tr_same_hsts, "dual-hsts@http__http"),
+            "Strict-Transport-Security"
+        )
+        .is_none(),
         "HTTP split must NOT emit HTTPS-only HSTS shorthand"
     );
     assert!(find_ep(&tr_same_hsts, "dual-redir@http__http")
@@ -1140,9 +1134,9 @@ http:
     // Case 4: StripPrefix AND ReplacePathRegex match `%2F`-separated
     // prefix while preserving `%2F` intact in the unstripped/captured remainder.
     let pg_ep = axle::config::compiled::CompiledPangolinEndpoint {
-        path_ops: vec![axle::config::compiled::CompiledPathOp::StripPrefix(vec![
-            "/api/v1".into(),
-        ])],
+        path_ops: vec![
+            axle::config::compiled::CompiledPathOp::StripPrefix(vec!["/api/v1".into()]).into(),
+        ],
         ..Default::default()
     };
     assert_eq!(
@@ -1158,7 +1152,8 @@ http:
         path_ops: vec![axle::config::compiled::CompiledPathOp::ReplacePathRegex {
             regex: axle::pangolin::regex::SimpleRegex::new("^/api/v1/(.*)").unwrap(),
             replacement: "/$1".into(),
-        }],
+        }
+        .into()],
         ..Default::default()
     };
     assert_eq!(
@@ -1256,7 +1251,8 @@ async fn test_dmz_gaps_tls13_pq_mlkem_redirect_regex_and_https_h2_websocket_fall
         path_ops: vec![axle::config::compiled::CompiledPathOp::ReplacePathRegex {
             regex: axle::pangolin::regex::SimpleRegex::new("^/api/v1").unwrap(),
             replacement: "".into(),
-        }],
+        }
+        .into()],
         ..Default::default()
     };
     assert_eq!(

@@ -106,12 +106,13 @@ http:
 fn preserves_ordered_path_ops_across_strip_add_and_regex() {
     let ep = CompiledPangolinEndpoint {
         path_ops: vec![
-            CompiledPathOp::StripPrefix(vec!["/v1".into(), "/v2".into()]),
-            CompiledPathOp::AddPrefix("/internal".into()),
+            CompiledPathOp::StripPrefix(vec!["/v1".into(), "/v2".into()]).into(),
+            CompiledPathOp::AddPrefix("/internal".into()).into(),
             CompiledPathOp::ReplacePathRegex {
                 regex: SimpleRegex::new(r"^/internal/users/(.*)$").unwrap(),
                 replacement: "/u/$1".into(),
-            },
+            }
+            .into(),
         ],
         ..Default::default()
     };
@@ -128,8 +129,9 @@ fn preserves_ordered_path_ops_across_strip_add_and_regex() {
         path_ops: vec![
             CompiledPathOp::StripPrefixRegex(vec![
                 SimpleRegex::new(r"^(?:/api/v[0-9]+/[a-z]+)").unwrap()
-            ]),
-            CompiledPathOp::AddPrefix("/svc".into()),
+            ])
+            .into(),
+            CompiledPathOp::AddPrefix("/svc".into()).into(),
         ],
         ..Default::default()
     };
@@ -139,7 +141,7 @@ fn preserves_ordered_path_ops_across_strip_add_and_regex() {
     );
 
     let ep3 = CompiledPangolinEndpoint {
-        path_ops: vec![CompiledPathOp::ReplacePath("/fixed/target".into())],
+        path_ops: vec![CompiledPathOp::ReplacePath("/fixed/target".into()).into()],
         ..Default::default()
     };
     assert_eq!(
@@ -1174,6 +1176,11 @@ http:
     assert!(!v2_default.iter().any(|n| n.starts_with("bad-syntax@file")));
 }
 
+fn response_headers(ep: &EndpointConfig) -> http::HeaderMap {
+    let headers = ep.precompiled.headers.as_ref().unwrap();
+    headers.set_response.iter().cloned().collect()
+}
+
 #[test]
 fn headers_middleware_runtime_fields_and_fail_closed_unknown_keys() {
     let yaml = r#"
@@ -1281,26 +1288,21 @@ http:
 
     let (http_ep, http_pg) = find("secure-http@file");
     assert_eq!(http_pg.secure_headers.len(), 1);
-    assert!(!http_ep
-        .set_response_headers
+    assert!(!response_headers(http_ep)
         .keys()
-        .any(|k| k.eq_ignore_ascii_case("strict-transport-security")
-            || k.eq_ignore_ascii_case("public-key-pins")));
+        .any(|k| k == "strict-transport-security" || k == "public-key-pins"));
     let mut proxied = http::HeaderMap::new();
     proxied.insert("x-forwarded-proto", "https".parse().unwrap());
     let ssl_only = http_pg.secure_headers[0].ssl_only_headers_for(&proxied, false, true);
     assert_eq!(ssl_only.len(), 2);
     assert_eq!(
-        http_ep
-            .set_response_headers
-            .get("X-XSS-Protection")
-            .map(String::as_str),
-        Some("0")
+        response_headers(http_ep).get("X-XSS-Protection").unwrap(),
+        "0"
     );
 
     let (forced_ep, forced) = find("forced@file");
     assert_eq!(
-        forced_ep.set_response_headers["Strict-Transport-Security"],
+        response_headers(forced_ep)["Strict-Transport-Security"],
         "max-age=99"
     );
     let sts = http::header::STRICT_TRANSPORT_SECURITY;
@@ -1316,15 +1318,9 @@ http:
     assert_eq!(names, ["public-key-pins"]);
 
     let (https_ep, https_pg) = find("secure-https@file");
-    assert!(https_ep
-        .set_response_headers
-        .contains_key("Strict-Transport-Security"));
-    assert!(https_ep
-        .set_response_headers
-        .contains_key("Public-Key-Pins"));
-    assert!(https_ep
-        .set_response_headers
-        .contains_key("Content-Security-Policy-Report-Only"));
+    assert!(response_headers(https_ep).contains_key("Strict-Transport-Security"));
+    assert!(response_headers(https_ep).contains_key("Public-Key-Pins"));
+    assert!(response_headers(https_ep).contains_key("Content-Security-Policy-Report-Only"));
     assert!(!https_pg.secure_headers[0].host_allowed(
         Some("evil.example.com"),
         &http::HeaderMap::new(),
@@ -1333,16 +1329,14 @@ http:
 
     let (dev_ep, dev_pg) = find("dev@file");
     assert!(dev_pg.secure_headers.is_empty());
-    assert!(!dev_ep
-        .set_response_headers
-        .contains_key("Strict-Transport-Security"));
+    assert!(!response_headers(dev_ep).contains_key("Strict-Transport-Security"));
 
     let (casing_ep, _) = find("casing@file");
     assert_eq!(
-        casing_ep.set_response_headers["Strict-Transport-Security"],
+        response_headers(casing_ep)["Strict-Transport-Security"],
         "max-age=60; includeSubDomains"
     );
-    assert_eq!(casing_ep.set_response_headers["X-Number"], "1");
+    assert_eq!(response_headers(casing_ep)["X-Number"], "1");
 
     let (legacy_ep, _) = find("legacy@file");
     assert_eq!(legacy_ep.static_status, Some(500));
@@ -1729,9 +1723,9 @@ http:
     assert_eq!(ep("c-other@file").static_status, Some(500));
     assert_eq!(ep("d-cluster@file").static_status, Some(500));
 
-    let gz = ep("e-gz@file").compression.as_ref().unwrap();
+    let gz = ep("e-gz@file").precompiled.compression.as_ref().unwrap();
     assert!(gz.gzip && gz.brotli && gz.prefer_gzip);
-    let br = ep("f-br@file").compression.as_ref().unwrap();
+    let br = ep("f-br@file").precompiled.compression.as_ref().unwrap();
     assert!(br.brotli && !br.gzip && !br.prefer_gzip);
     assert_eq!(ep("g-bad@file").static_status, Some(500));
 
@@ -1842,6 +1836,10 @@ fn oversized_strings_and_repeated_references_stay_cheap() {
         "servers": [{"url": "http://10.0.0.1:80"}],
         "healthCheck": {"path": "/", "hostname": long},
     }});
+    // No single value of a service is copied beyond a few KiB, so only a long list is costly.
+    let wide_leaf = json!({"loadBalancer": {
+        "servers": vec![json!({"url": "http://10.0.0.1:80"}); 10_000],
+    }});
     let children = |name: &str| vec![json!({"name": name}); 20_000];
     let mirroring = |target: &str, n: usize| {
         json!({"mirroring": {
@@ -1862,10 +1860,11 @@ fn oversized_strings_and_repeated_references_stay_cheap() {
             },
             "services": {
                 "leaf": leaf,
+                "wide-leaf": wide_leaf,
                 "ok-leaf": {"loadBalancer": {"servers": [{"url": "http://10.0.0.2:80"}]}},
                 "fan": {"weighted": {"services": vec![json!({"name": "leaf"}); 5_000]}},
                 "ok-fan": {"weighted": {"services": children("ok-leaf")}},
-                "mirrored": mirroring("leaf", 100),
+                "mirrored": mirroring("wide-leaf", 100),
                 "mirrored-small": mirroring("ok-leaf", 100),
                 "bad-mirror": mirroring("rejected", 1),
                 "costly-ca": {"loadBalancer": {

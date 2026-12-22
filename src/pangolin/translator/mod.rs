@@ -22,13 +22,14 @@ use http_middlewares::{
 pub(crate) use l4::resolve_l4_entrypoint_port;
 use l4::*;
 use registry::*;
-use routers::{remove_case_insensitive, translate_http_routers, HttpRouterTranslateAcc};
+use routers::{translate_http_routers, HttpRouterTranslateAcc};
 use shared::*;
 use tls::*;
 
 use crate::acme::manager::{DesiredCertOrder, FileTlsCertRef};
 use crate::config::compiled::{
-    CompiledPangolinEndpoint, CompiledPathOp, CompiledStickyCookie, CookieSameSite,
+    CompiledPangolinEndpoint, CompiledPathOp, CompiledRedirectRegex, CompiledStickyCookie,
+    CookieSameSite, PrecompiledParts, StaticHeaders,
 };
 use crate::config::{
     BackendConfig, BackendTlsConfig, CircuitBreakerConfig, CompressionConfig, CorsConfig,
@@ -37,6 +38,8 @@ use crate::config::{
     ServerConfig,
 };
 use crate::middleware::badger::{BadgerConfig, CompiledBadger};
+use crate::middleware::compression::CompiledCompression;
+use crate::middleware::cors::CompiledCors;
 use crate::middleware::crowdsec::CompiledCrowdSec;
 use crate::middleware::geoblock::CompiledGeoBlock;
 use crate::middleware::traefik_http::basic_auth::CompiledBasicAuth;
@@ -424,7 +427,7 @@ pub fn translate_pangolin_configs_with_caches(
         let off = crate::config::ClusterToggle { enabled: false };
         crate::config::ClusterConfig {
             enabled: true,
-            redis,
+            redis: redis.as_ref().clone(),
             rate_limit: Default::default(),
             cache: crate::config::ClusterCacheConfig {
                 enabled: false,

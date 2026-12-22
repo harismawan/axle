@@ -140,7 +140,7 @@ pub(crate) fn parse_canonical_ip_net(raw: &str) -> Result<IpNet, String> {
 pub enum CompiledIpStrategy {
     Default,
     Depth(usize),
-    ExcludedIps(Vec<IpNet>),
+    ExcludedIps(std::sync::Arc<[IpNet]>),
 }
 
 impl CompiledIpStrategy {
@@ -158,7 +158,7 @@ impl CompiledIpStrategy {
             for raw in &cfg.excluded_ips {
                 nets.push(parse_canonical_ip_net(raw)?);
             }
-            return Ok(Self::ExcludedIps(nets));
+            return Ok(Self::ExcludedIps(nets.into()));
         }
         Ok(Self::Default)
     }

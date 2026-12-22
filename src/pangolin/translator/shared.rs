@@ -1,8 +1,18 @@
 //! Parts compiled once per translation and shared by every router that references them, so that
 //! their cost follows the size of the configuration rather than the number of routers.
 
+use super::http_middlewares::{
+    compile_header_layer, merge_header_layers, HeaderLayer, MergedHeaders, SharedRateLimit,
+};
+use super::services::TransportTls;
 use super::*;
-use crate::pangolin::traefik_types::TraefikTcpIpAllowList;
+use crate::middleware::traefik_http::grpc_web::GrpcWebCors;
+use crate::pangolin::traefik_types::{
+    TraefikBasicAuth, TraefikCompress, TraefikDigestAuth, TraefikErrors, TraefikForwardAuth,
+    TraefikGrpcWeb, TraefikHeadersMiddleware, TraefikIpAllowList, TraefikPluginMiddleware,
+    TraefikRateLimit, TraefikRedirectRegex, TraefikRetry, TraefikTcpIpAllowList,
+};
+use crate::proxy::l7::client::ParsedUpstreamTls;
 use crate::tls::{CaVerifierCell, TlsServerOptions};
 use crate::util::SharedEq;
 use std::cell::{OnceCell, RefCell};
@@ -82,7 +92,28 @@ impl SharedTlsOption {
 pub(super) struct SharedParts {
     /// Abbreviated names of the unrecognized settings of one middleware.
     pub(super) unknown_keys: Memo<HashMap<String, serde_json::Value>, Arc<[String]>>,
+    pub(super) unknown_plugin_keys: Memo<TraefikPluginMiddleware, Arc<[String]>>,
     pub(super) tcp_ip_allow_lists: Memo<TraefikTcpIpAllowList, Compiled<Arc<[IpNet]>>>,
+    pub(super) ip_allow_lists: Memo<TraefikIpAllowList, Compiled<Arc<CompiledIpAllowList>>>,
+    pub(super) basic_auths: Memo<TraefikBasicAuth, Compiled<Arc<CompiledBasicAuth>>>,
+    /// Templates: each router gets its own nonces, connection pools and counters.
+    pub(super) digest_auths: Memo<TraefikDigestAuth, Compiled<Arc<CompiledDigestAuth>>>,
+    pub(super) forward_auths: Memo<TraefikForwardAuth, Compiled<Arc<CompiledForwardAuth>>>,
+    pub(super) errors: Memo<TraefikErrors, Compiled<Arc<CompiledErrors>>>,
+    pub(super) redirect_regexes: Memo<TraefikRedirectRegex, Compiled<Arc<CompiledRedirectRegex>>>,
+    pub(super) path_ops: Memo<TraefikHttpMiddleware, Compiled<Arc<[Arc<CompiledPathOp>]>>>,
+    pub(super) rate_limits: Memo<TraefikRateLimit, Compiled<Option<SharedRateLimit>>>,
+    pub(super) compressions: Memo<TraefikCompress, Compiled<CompiledCompression>>,
+    pub(super) grpc_web_cors: Memo<TraefikGrpcWeb, Option<Arc<GrpcWebCors>>>,
+    pub(super) circuit_breakers: Memo<TraefikCircuitBreaker, Compiled<CircuitBreakerConfig>>,
+    pub(super) retries: Memo<TraefikRetry, Compiled<(u32, Duration)>>,
+    pub(super) transport_tls: Memo<TraefikHttpServersTransport, Compiled<Arc<TransportTls>>>,
+    pub(super) health_checks: Memo<TraefikHealthCheck, Option<HealthCheckConfig>>,
+    http_header_layers: Memo<TraefikHeadersMiddleware, Compiled<Arc<HeaderLayer>>>,
+    https_header_layers: Memo<TraefikHeadersMiddleware, Compiled<Arc<HeaderLayer>>>,
+    merged_headers: RefCell<HashMap<Vec<*const HeaderLayer>, Compiled<Arc<MergedHeaders>>>>,
+    /// Upstream TLS of `errors` services. Several middlewares may use one `serversTransport`.
+    upstream_tls: RefCell<HashMap<BackendTlsConfig, Compiled<Arc<ParsedUpstreamTls>>>>,
     pub(super) tls_options: Memo<TraefikTlsOption, Arc<SharedTlsOption>>,
     /// `tls.options.default` as applied to HTTP routers without an explicit option.
     pub(super) implicit_tls_options: Memo<TraefikTlsOption, Arc<SharedTlsOption>>,
@@ -115,6 +146,52 @@ impl SharedParts {
             }
         }
         files
+    }
+
+    /// A compiled `headers` middleware. HTTPS endpoints send HSTS and key pins unconditionally.
+    pub(super) fn header_layer(
+        &self,
+        hdrs: &TraefikHeadersMiddleware,
+        proto: Option<ListenerProtocol>,
+        mw_ref: &str,
+    ) -> Compiled<Arc<HeaderLayer>> {
+        let on_https = proto == Some(ListenerProtocol::Https);
+        let memo = if on_https {
+            &self.https_header_layers
+        } else {
+            &self.http_header_layers
+        };
+        memo.compile(hdrs, || compile_header_layer(hdrs, on_https, mw_ref))
+    }
+
+    /// Combine layers obtained from [`Self::header_layer`], once per distinct sequence.
+    pub(super) fn merged_headers(
+        &self,
+        layers: &[Arc<HeaderLayer>],
+    ) -> Compiled<Arc<MergedHeaders>> {
+        let key = layers.iter().map(Arc::as_ptr).collect();
+        self.merged_headers
+            .borrow_mut()
+            .entry(key)
+            .or_insert_with(|| merge_header_layers(layers).map_err(Arc::from))
+            .clone()
+    }
+
+    /// Upstream TLS settings with their certificates loaded.
+    pub(super) fn upstream_tls(
+        &self,
+        tls: &BackendTlsConfig,
+    ) -> Result<Arc<ParsedUpstreamTls>, String> {
+        if let Some(parsed) = self.upstream_tls.borrow().get(tls) {
+            return parsed.clone().map_err(|e| e.to_string());
+        }
+        let parsed = ParsedUpstreamTls::parse(tls)
+            .map(Arc::new)
+            .map_err(|e| Arc::from(clip(&format!("failed to build TLS client: {e}"), 512)));
+        self.upstream_tls
+            .borrow_mut()
+            .insert(tls.clone(), parsed.clone());
+        parsed.map_err(|e: Arc<str>| e.to_string())
     }
 
     /// Equality of two values owned by this registry's memos.
@@ -503,8 +580,458 @@ mod tests {
         assert!(logs.len() < 4096);
     }
 
+    fn http_routers(middlewares: &[&str], names: &[&str]) -> Value {
+        names
+            .iter()
+            .map(|name| {
+                let router = json!({
+                    "rule": format!("Host(`{name}.example.com`)"),
+                    "service": "app",
+                    "entryPoints": ["web"],
+                    "middlewares": middlewares
+                });
+                (name.to_string(), router)
+            })
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    }
+
     fn app_service() -> Value {
         json!({ "app": { "loadBalancer": { "servers": [{ "url": "http://127.0.0.1:1" }] } } })
+    }
+
+    fn compile_gateway(tr: TranslatedPangolin) -> crate::proxy::l7::GatewayState {
+        crate::proxy::l7::GatewayState::from_pangolin(
+            &tr.gateway_config,
+            tr.pangolin_extras,
+            tr.route_specs,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn http_middlewares_are_shared_but_per_router_state_is_not() {
+        let names = [
+            "ip", "basic", "digest", "forward", "errors", "redirect", "path", "headers", "limit",
+            "compress", "breaker", "inflight", "secure", "grpcweb",
+        ];
+        let tr = translate(json!({ "http": {
+            "middlewares": {
+                "ip": { "ipAllowList": { "sourceRange": ["127.0.0.0/8"] } },
+                "basic": { "basicAuth": { "users": ["u:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g="] } },
+                "digest": { "digestAuth": { "users": ["u:r:0123456789abcdef0123456789abcdef"] } },
+                "forward": { "forwardAuth": { "address": "http://127.0.0.1:1/" } },
+                "errors": { "errors": { "status": ["500"], "service": "app", "query": "/e" } },
+                "redirect": { "redirectRegex": { "regex": "^nope$", "replacement": "x" } },
+                "path": { "stripPrefixRegex": { "regex": ["/v[0-9]+"] } },
+                "headers": { "headers": {
+                    "customRequestHeaders": { "X-Req": "1", "X-Drop": "" },
+                    "customResponseHeaders": { "X-Resp": "1", "Server": "" },
+                    "accessControlAllowOriginList": ["https://a.example.com"]
+                } },
+                "limit": { "rateLimit": {
+                    "average": 10,
+                    "sourceCriterion": { "ipStrategy": { "excludedIPs": ["10.0.0.0/8"] } }
+                } },
+                "compress": { "compress": { "excludedContentTypes": ["text/csv"] } },
+                "breaker": { "circuitBreaker": { "expression": "NetworkErrorRatio() > 0.5" } },
+                "inflight": { "inFlightReq": { "amount": 2 } },
+                "secure": { "headers": { "allowedHosts": ["a.example.com"] } },
+                "grpcweb": { "grpcWeb": { "allowOrigins": ["https://a.example.com"] } }
+            },
+            "routers": http_routers(&names, &["a", "b"]),
+            "services": app_service()
+        } }));
+        assert!(tr.gateway_config.endpoints[0].static_status.is_none());
+        let state = compile_gateway(tr);
+        let [a, b] = &state.config.endpoints[..] else {
+            panic!("two endpoints expected");
+        };
+        let (pa, pb) = (a.pangolin.as_ref().unwrap(), b.pangolin.as_ref().unwrap());
+
+        assert!(Arc::ptr_eq(&pa.ip_allow_lists[0], &pb.ip_allow_lists[0]));
+        assert!(Arc::ptr_eq(&pa.basic_auths[0], &pb.basic_auths[0]));
+        assert!(Arc::ptr_eq(
+            &pa.redirect_regexes[0],
+            &pb.redirect_regexes[0]
+        ));
+        assert!(Arc::ptr_eq(&pa.path_ops[0], &pb.path_ops[0]));
+        assert!(Arc::ptr_eq(&pa.secure_headers[0], &pb.secure_headers[0]));
+        assert!(Arc::ptr_eq(
+            pa.grpc_web_cors.as_ref().unwrap(),
+            pb.grpc_web_cors.as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            a.cors.as_ref().unwrap(),
+            b.cors.as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &a.compression.as_ref().unwrap().excluded_content_types,
+            &b.compression.as_ref().unwrap().excluded_content_types
+        ));
+        assert!(Arc::ptr_eq(
+            &a.set_response_headers,
+            &b.set_response_headers
+        ));
+        assert!(Arc::ptr_eq(
+            &a.remove_response_headers,
+            &b.remove_response_headers
+        ));
+        assert!(Arc::ptr_eq(
+            &a.backends[0].extra_headers,
+            &b.backends[0].extra_headers
+        ));
+        assert!(Arc::ptr_eq(
+            &a.backends[0].remove_request_headers,
+            &b.backends[0].remove_request_headers
+        ));
+        let excluded = |p: &CompiledPangolinEndpoint| match &p.rate_limit_ip_strategy {
+            Some(CompiledIpStrategy::ExcludedIps(nets)) => Arc::clone(nets),
+            other => panic!("unexpected {other:?}"),
+        };
+        assert!(Arc::ptr_eq(&excluded(pa), &excluded(pb)));
+        assert!(
+            Arc::ptr_eq(&pa.in_flight_reqs[0], &pb.in_flight_reqs[0]),
+            "inFlightReq counts all routers together"
+        );
+        assert_eq!(&*a.set_response_headers, [("x-resp", "1")].map(header));
+        assert_eq!(&*a.backends[0].extra_headers, [("x-req", "1")].map(header));
+
+        assert!(!Arc::ptr_eq(&pa.digest_auths[0], &pb.digest_auths[0]));
+        assert!(!Arc::ptr_eq(&pa.forward_auths[0], &pb.forward_auths[0]));
+        assert!(!Arc::ptr_eq(&pa.errors[0], &pb.errors[0]));
+        assert!(!Arc::ptr_eq(
+            a.backends[0].circuit_breaker.as_ref().unwrap(),
+            b.backends[0].circuit_breaker.as_ref().unwrap()
+        ));
+        let limiter = |ep: &crate::config::compiled::CompiledEndpoint| match &ep.rate_limit {
+            Some(crate::middleware::rate_limit::EffectiveRateLimiter::Local(l)) => Arc::clone(l),
+            _ => panic!("local limiter expected"),
+        };
+        assert!(!Arc::ptr_eq(&limiter(a), &limiter(b)));
+    }
+
+    #[tokio::test]
+    async fn redis_and_local_rate_limits_stay_separate_per_router() {
+        use crate::middleware::rate_limit::EffectiveRateLimiter;
+        let redis = json!({ "endpoints": ["127.0.0.1:1"] });
+        let mut routers = http_routers(&["redis"], &["a", "b"]);
+        routers["c"] = http_routers(&["local"], &["c"])["c"].clone();
+        let state = compile_gateway(translate(json!({ "http": {
+            "middlewares": {
+                "redis": { "rateLimit": { "average": 10, "redis": redis } },
+                "local": { "rateLimit": { "average": 10 } }
+            },
+            "routers": routers,
+            "services": app_service()
+        } })));
+        let limits: Vec<_> = state
+            .config
+            .endpoints
+            .iter()
+            .map(|e| &e.rate_limit)
+            .collect();
+        let [Some(EffectiveRateLimiter::Cluster(a)), Some(EffectiveRateLimiter::Cluster(b)), Some(EffectiveRateLimiter::Local(_))] =
+            limits[..]
+        else {
+            panic!("only the middleware with redis settings uses Redis");
+        };
+        assert!(!Arc::ptr_eq(a, b) && !Arc::ptr_eq(a.local(), b.local()));
+    }
+
+    #[test]
+    fn compress_without_a_usable_encoding_disables_compression() {
+        let compressed = |encodings: Value| {
+            let mut tr = translate(json!({ "http": {
+                "middlewares": { "c": { "compress": { "encodings": encodings } } },
+                "routers": http_routers(&["c"], &["r"]),
+                "services": app_service()
+            } }));
+            tr.gateway_config.server.compression = Some(CompressionConfig {
+                enabled: true,
+                ..Default::default()
+            });
+            compile_gateway(tr).config.endpoints[0]
+                .compression
+                .is_some()
+        };
+        assert!(compressed(json!(["zstd", "gzip"])));
+        assert!(!compressed(json!(["zstd"])), "the default does not apply");
+    }
+
+    fn header(
+        (name, value): (&'static str, &'static str),
+    ) -> (http::HeaderName, http::HeaderValue) {
+        (
+            http::HeaderName::from_static(name),
+            http::HeaderValue::from_static(value),
+        )
+    }
+
+    #[test]
+    fn header_middlewares_merge_in_order_and_keep_hsts_on_https() {
+        let mut routers = http_routers(&["one", "two"], &["both"]);
+        routers["both"]["entryPoints"] = json!(["web", "websecure"]);
+        routers["reversed"] = http_routers(&["two", "one"], &["r"])["r"].clone();
+        let tr = translate(json!({ "http": {
+            "middlewares": {
+                "one": { "headers": {
+                    "stsSeconds": 60,
+                    "customRequestHeaders": { "Host": "up.example.com", "X-A": "1", "X-B": "" },
+                    "customResponseHeaders": { "X-Resp": "one" }
+                } },
+                "two": { "headers": {
+                    "customRequestHeaders": { "x-a": "", "x-b": "2" },
+                    "customResponseHeaders": { "x-resp": "two" }
+                } }
+            },
+            "routers": routers,
+            "services": app_service()
+        } }));
+        let endpoint = |suffix: &str| {
+            tr.gateway_config
+                .endpoints
+                .iter()
+                .find(|e| e.path.ends_with(suffix))
+                .unwrap()
+        };
+        let headers = |suffix: &str| endpoint(suffix).precompiled.headers.as_ref().unwrap();
+        let hsts = |suffix: &str| {
+            headers(suffix)
+                .set_response
+                .iter()
+                .any(|(n, _)| n == "strict-transport-security")
+        };
+        assert!(hsts("both@http__https"));
+        assert!(!hsts("both@http__http") && !hsts("reversed@http"));
+
+        let both = headers("both@http__http");
+        assert_eq!(&*both.set_request, [("x-b", "2")].map(header));
+        assert_eq!(&*both.remove_request, ["x-a"]);
+        assert_eq!(&*both.set_response, [("x-resp", "two")].map(header));
+        let reversed = headers("reversed@http");
+        assert_eq!(&*reversed.set_request, [("x-a", "1")].map(header));
+        assert_eq!(&*reversed.remove_request, ["x-b"]);
+        assert_eq!(&*reversed.set_response, [("x-resp", "one")].map(header));
+        assert_eq!(
+            endpoint("reversed@http").backends[0].host_header.as_deref(),
+            Some("up.example.com")
+        );
+    }
+
+    #[test]
+    fn same_middleware_name_in_both_providers_is_not_mixed_up() {
+        let part = |status: u16| {
+            json!({ "http": {
+                "middlewares": { "ip": { "ipAllowList": {
+                    "sourceRange": ["192.0.2.0/24"], "rejectStatusCode": status
+                } } },
+                "routers": http_routers(&["ip"], &["r"]),
+                "services": app_service()
+            } })
+        };
+        let tr = translate_with(part(404), part(403), &opts());
+        let local = std::net::IpAddr::from([127, 0, 0, 1]);
+        let status = |i: usize| {
+            tr.pangolin_extras[i].as_ref().unwrap().ip_allow_lists[0]
+                .check(local, local, false, &http::HeaderMap::new())
+                .unwrap_err()
+                .as_u16()
+        };
+        assert_eq!(tr.route_specs[0].0, "r@file");
+        assert_eq!((status(0), status(1)), (404, 403));
+    }
+
+    #[test]
+    fn invalid_shared_middlewares_log_a_bounded_amount_per_router() {
+        let long = "x".repeat(100_000);
+        let bad_regex = format!("({long}");
+        let middlewares = json!({
+            "redirect": { "redirectRegex": { "regex": bad_regex, "replacement": "" } },
+            "strip": { "stripPrefixRegex": { "regex": [bad_regex] } },
+            "path": { "replacePathRegex": { "regex": bad_regex, "replacement": "" } },
+            "breaker": { "circuitBreaker": { "expression": long } },
+            "ip": { "ipAllowList": { "sourceRange": [long] } },
+            "errors": { "errors": { "status": ["500"], "service": long } },
+            "limit": { "rateLimit": { "average": 1, "period": long } },
+            "compress": { "compress": { "defaultEncoding": long } },
+            "retry": { "retry": { "attempts": 2, "initialInterval": long } },
+            "scheme": { "redirectScheme": { "scheme": long } },
+            "cors": { "headers": { "accessControlAllowOriginListRegex": [bad_regex] } },
+            "inflight": { "inFlightReq": {
+                "amount": 1, "sourceCriterion": { "requestHeaderName": format!("{long} ") + "x" }
+            } },
+            "unknown": { long.as_str(): {} },
+            "plugin": { "plugin": { long.as_str(): {} } }
+        });
+        let names: Vec<String> = middlewares.as_object().unwrap().keys().cloned().collect();
+        for name in &names {
+            let routers = |count: usize| {
+                let names: Vec<String> = (0..count).map(|i| format!("r{i}")).collect();
+                let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                http_routers(&vec![name.as_str(); 100], &names)
+            };
+            let logged = |count: usize| {
+                let http = json!({ "http": {
+                    "middlewares": { name.as_str(): middlewares[name.as_str()] },
+                    "routers": routers(count),
+                    "services": app_service()
+                } });
+                captured_logs(|| {
+                    let out = translate(http);
+                    for ep in &out.gateway_config.endpoints {
+                        assert_eq!(ep.static_status, Some(500), "{name} must fail closed");
+                    }
+                })
+                .len()
+            };
+            let (one, eleven) = (logged(1), logged(11));
+            let per_router = (eleven - one) / 10;
+            assert!(per_router > 0, "{name}: every router must be reported");
+            assert!(
+                per_router < 8 * 1024,
+                "{name}: {per_router} bytes per router"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_shared_services_log_a_bounded_amount_per_router() {
+        let long = "x".repeat(100_000);
+        let many: Vec<Value> = (0..200)
+            .map(|i| json!({ "name": format!("{long}{i}"), "percent": 10 }))
+            .collect();
+        let urls: Vec<Value> = (0..200)
+            .map(
+                |i| json!({ "url": format!("ftp://user:hunter2@{i}/p?key=query-secret&x={long}") }),
+            )
+            .collect();
+        let bad_headers: serde_json::Map<String, Value> = (0..200)
+            .map(|i| (format!("bad header {i}{long}"), json!("v")))
+            .collect();
+        let ok = json!([{ "url": "http://127.0.0.1:1" }]);
+        let services = json!({
+            "urls": { "loadBalancer": { "servers": urls } },
+            "weighted": { "weighted": { "services": many } },
+            "mirroring": { "mirroring": { "service": "app", "mirrors": many } },
+            "primary": { "mirroring": { "service": long } },
+            "failover": { "failover": { "service": long, "fallback": long } },
+            "transport": { "loadBalancer": { "servers": ok, "serversTransport": long } },
+            "health": { "loadBalancer": {
+                "servers": ok,
+                "healthCheck": { "path": "/", "interval": long, "headers": bad_headers }
+            } },
+            "sticky": { "loadBalancer": { "servers": ok, "sticky": { "cookie": {
+                "sameSite": long, "path": long, "domain": long
+            } } } }
+        });
+        for name in services.as_object().unwrap().keys() {
+            let mut http = json!({
+                "services": { name.as_str(): services[name.as_str()] },
+                "routers": http_routers(&[], &["r0", "r1", "r2", "r3", "r4"])
+            });
+            http["services"]["app"] = app_service()["app"].clone();
+            for router in http["routers"].as_object_mut().unwrap().values_mut() {
+                router["service"] = json!(name);
+            }
+            let logs = captured_logs(|| {
+                translate(json!({ "http": http }));
+            });
+            assert!(!logs.is_empty(), "{name}");
+            assert!(!logs.contains("hunter2") && !logs.contains("query-secret"));
+            assert!(logs.len() < 128 * 1024, "{name}: {} bytes", logs.len());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn transport_files_are_read_once_per_reload_and_changes_are_picked_up() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir =
+            std::env::temp_dir().join(format!("axle_shared_transport_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+        let write_identity = || {
+            let id =
+                rcgen::generate_simple_self_signed(vec!["up.example.com".to_string()]).unwrap();
+            std::fs::write(path("cert.pem"), id.cert.pem()).unwrap();
+            std::fs::write(path("key.pem"), id.signing_key.serialize_pem()).unwrap();
+            std::fs::write(path("ca.pem"), id.cert.pem()).unwrap();
+            // Every read of a key with loose permissions is logged, which makes reads countable.
+            let loose = std::fs::Permissions::from_mode(0o644);
+            std::fs::set_permissions(path("key.pem"), loose).unwrap();
+        };
+        write_identity();
+
+        let names: Vec<String> = (0..20).map(|i| format!("r{i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        // Every router has its own `errors` middleware, all served through the same transport.
+        let mut routers = http_routers(&[], &names);
+        let mut errors = json!({});
+        for name in &names {
+            routers[*name]["middlewares"] = json!([name]);
+            errors[*name] =
+                json!({ "errors": { "status": ["500"], "service": "app", "query": "/e" } });
+        }
+        let file = json!({ "http": {
+            "serversTransports": { "mtls": {
+                "rootCAs": [path("ca.pem"), self_signed_pem("inline.example.com")],
+                "certificates": [{ "certFile": path("cert.pem"), "keyFile": path("key.pem") }]
+            } },
+            "middlewares": errors,
+            "routers": routers,
+            "services": { "app": { "loadBalancer": {
+                "serversTransport": "mtls",
+                "servers": [{ "url": "https://127.0.0.1:1" }]
+            } } }
+        } });
+        let reload = |prev: Option<&crate::proxy::l7::GatewayState>| {
+            let tr = translate_with(file.clone(), json!({}), &opts());
+            assert_eq!(tr.gateway_config.endpoints.len(), 20);
+            crate::proxy::l7::GatewayState::from_pangolin(
+                &tr.gateway_config,
+                tr.pangolin_extras,
+                tr.route_specs,
+                prev,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let client = |state: &crate::proxy::l7::GatewayState, i: usize| {
+            Arc::clone(
+                state.config.endpoints[i].backends[0]
+                    .client
+                    .as_ref()
+                    .unwrap(),
+            )
+        };
+
+        let mut first = None;
+        let logs = captured_logs(|| first = Some(reload(None)));
+        let first = first.unwrap();
+        let reads = logs.matches("overly permissive").count();
+        assert!(
+            (1..=4).contains(&reads),
+            "one read each to validate, for the backend's two clients and for the errors client, got {reads}"
+        );
+        assert!(Arc::ptr_eq(&client(&first, 0), &client(&first, 19)));
+
+        let unchanged = reload(Some(&first));
+        assert!(Arc::ptr_eq(&client(&first, 0), &client(&unchanged, 0)));
+        write_identity();
+        let changed = reload(Some(&unchanged));
+        assert!(!Arc::ptr_eq(&client(&unchanged, 0), &client(&changed, 0)));
+
+        std::fs::remove_file(path("ca.pem")).unwrap();
+        let broken = translate_with(file.clone(), json!({}), &opts());
+        for ep in &broken.gateway_config.endpoints {
+            assert_eq!(ep.static_status, Some(500), "the errors service is broken");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -575,6 +1102,35 @@ mod tests {
         assert!(first[&7000] != changed[&7000]);
         assert!(first[&7100] == changed[&7100]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_root_cas_are_charged_once_and_not_to_each_router() {
+        let pem = self_signed_pem("ca.example.com");
+        let names: Vec<String> = (0..400).map(|i| format!("r{i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let statuses = |count: usize| {
+            let out = translate(json!({ "http": {
+                "serversTransports": { "t": { "rootCAs": vec![&pem; count] } },
+                "routers": http_routers(&[], &names),
+                "services": { "app": { "loadBalancer": {
+                    "serversTransport": "t",
+                    "servers": [{ "url": "https://127.0.0.1:1" }]
+                } } }
+            } }));
+            let endpoints = out.gateway_config.endpoints;
+            let shared = |i: usize| endpoints[i].backends.first()?.tls.as_ref()?.ca_pems.first();
+            if let (Some(a), Some(b)) = (shared(0), shared(399)) {
+                assert!(std::ptr::eq(a, b), "copies share the certificates");
+            }
+            endpoints
+                .iter()
+                .map(|e| e.static_status)
+                .collect::<Vec<_>>()
+        };
+        // Together the routers could not afford a copy each.
+        assert_eq!(statuses(2000), vec![None; 400]);
+        assert_eq!(statuses(40_000), vec![Some(503); 400]);
     }
 
     #[test]
@@ -661,6 +1217,139 @@ mod tests {
     }
 
     #[test]
+    fn each_distinct_middleware_problem_is_logged_until_the_limit_is_reported() {
+        let missing: Vec<String> = (0..20).map(|i| format!("missing{i}")).collect();
+        let mut refs = vec!["missing0"; 100];
+        refs.extend(missing.iter().map(String::as_str));
+        let logged = |refs: &[&str]| {
+            captured_logs(|| {
+                translate(json!({ "http": {
+                    "routers": http_routers(refs, &["r"]),
+                    "services": app_service()
+                } }));
+            })
+        };
+        let logs = logged(&refs);
+        assert_eq!(logs.matches("invalid middleware;").count(), 8, "{logs}");
+        for i in 0..8 {
+            assert!(logs.contains(&format!("middleware=missing{i} ")), "{logs}");
+        }
+        assert_eq!(logs.matches("not_shown=12").count(), 1, "{logs}");
+
+        let logs = logged(&refs[..108]);
+        assert_eq!(logs.matches("invalid middleware;").count(), 8, "{logs}");
+        assert!(!logs.contains("not_shown"), "nothing was hidden: {logs}");
+    }
+
+    #[test]
+    fn too_many_header_entries_fail_closed() {
+        let headers = |prefix: &str, count: usize| {
+            let entries: serde_json::Map<String, Value> = (0..count)
+                .map(|i| {
+                    (
+                        format!("X-{prefix}-{i}"),
+                        json!(if i % 2 == 0 { "v" } else { "" }),
+                    )
+                })
+                .collect();
+            let request: serde_json::Map<_, _> =
+                entries.clone().into_iter().skip(count / 2).collect();
+            let response: serde_json::Map<_, _> = entries.into_iter().take(count / 2).collect();
+            json!({ "headers": {
+                "customRequestHeaders": request,
+                "customResponseHeaders": response
+            } })
+        };
+        let status = |refs: &[&str]| {
+            let out = translate(json!({ "http": {
+                "middlewares": {
+                    "max": headers("m", 1024),
+                    "over": headers("o", 1025),
+                    "one": headers("a", 1),
+                    "half": headers("m", 512)
+                },
+                "routers": http_routers(refs, &["r"]),
+                "services": app_service()
+            } }));
+            out.gateway_config.endpoints[0].static_status
+        };
+        assert_eq!(status(&["max"]), None);
+        assert_eq!(status(&["max", "max"]), None, "the same names count once");
+        assert_eq!(status(&["over"]), Some(500));
+        assert_eq!(status(&["max", "one"]), Some(500));
+        assert_eq!(status(&["half", "one"]), None);
+    }
+
+    #[test]
+    fn overlong_values_copied_per_router_are_treated_as_invalid() {
+        let long_host = format!("{}.example.com", "a".repeat(260));
+        let translate_host = |host: &str| {
+            translate(json!({ "http": {
+                "middlewares": { "h": { "headers": { "customRequestHeaders": { "Host": host } } } },
+                "routers": http_routers(&["h"], &["r"]),
+                "services": app_service()
+            } }))
+            .gateway_config
+            .endpoints
+            .remove(0)
+            .backends
+            .remove(0)
+        };
+        let backend = translate_host("up.example.com:8443");
+        assert_eq!(backend.host_header.as_deref(), Some("up.example.com:8443"));
+        let overlong = translate_host(&long_host);
+        let invalid = translate_host("not a host");
+        for backend in [&overlong, &invalid] {
+            assert_eq!(backend.host_header, None);
+            assert!(backend.preserve_host);
+        }
+
+        let limited = |name: &str| {
+            translate(json!({ "http": {
+                "middlewares": { "l": { "rateLimit": {
+                    "average": 1, "sourceCriterion": { "requestHeaderName": name }
+                } } },
+                "routers": http_routers(&["l"], &["r"]),
+                "services": app_service()
+            } }))
+            .gateway_config
+            .endpoints[0]
+                .static_status
+        };
+        assert_eq!(limited(&"x".repeat(256)), None);
+        assert_eq!(limited(&"x".repeat(257)), Some(500));
+        assert_eq!(limited("not a name"), Some(500));
+
+        let health = |settings: Value| {
+            translate(json!({ "http": {
+                "routers": http_routers(&[], &["r"]),
+                "services": { "app": { "loadBalancer": {
+                    "servers": [{ "url": "http://127.0.0.1:1" }],
+                    "healthCheck": settings
+                } } }
+            } }))
+            .gateway_config
+            .endpoints
+            .remove(0)
+            .backends
+            .remove(0)
+            .health_check
+        };
+        let headers: serde_json::Map<String, Value> = (0..10_000)
+            .map(|i| (format!("x-{i:05}"), json!("v")))
+            .chain([("host".to_string(), json!(long_host))])
+            .collect();
+        let hc =
+            health(json!({ "path": "/ok", "hostname": long_host, "headers": headers })).unwrap();
+        assert_eq!(hc.hostname, None);
+        assert_eq!(hc.headers.len(), 8 * 1024 / (7 + 1 + 32));
+        assert!(!hc.headers.contains_key("host"));
+        let path = |len: usize| health(json!({ "path": format!("/{}", "p".repeat(len - 1)) }));
+        assert!(path(2048).is_some());
+        assert!(path(2049).is_none());
+    }
+
+    #[test]
     fn unloadable_client_ca_files_of_tcp_routes_do_not_flood_the_log() {
         let auth = TcpRouteTlsAuth::ClientAuth {
             ca_entries: Arc::new(["/nonexistent/axle-ca.pem".to_string()]),
@@ -681,5 +1370,32 @@ mod tests {
             }
         });
         assert_eq!(logs.matches("mTLS CA bundle invalid").count(), 1, "{logs}");
+    }
+
+    #[test]
+    fn invalid_health_check_headers_log_one_line() {
+        let headers: serde_json::Map<String, Value> = (0..100)
+            .map(|i| (format!("bad header {i:03}"), json!("v")))
+            .chain([
+                ("connection".to_string(), json!("close")),
+                ("x-value".to_string(), json!("a\nb")),
+                ("host".to_string(), json!("not a host")),
+                ("x-good".to_string(), json!("v")),
+            ])
+            .collect();
+        let logs = captured_logs(|| {
+            let mut out = translate(json!({ "http": {
+                "routers": http_routers(&[], &["r"]),
+                "services": { "app": { "loadBalancer": {
+                    "servers": [{ "url": "http://127.0.0.1:1" }],
+                    "healthCheck": { "path": "/", "headers": headers }
+                } } }
+            } }));
+            let backend = out.gateway_config.endpoints.remove(0).backends.remove(0);
+            let sent = backend.health_check.unwrap().headers;
+            assert_eq!(sent.keys().collect::<Vec<_>>(), ["x-good"]);
+        });
+        assert_eq!(logs.matches("healthCheck.headers").count(), 1, "{logs}");
+        assert!(logs.contains("count=103 header=bad header 000"), "{logs}");
     }
 }
