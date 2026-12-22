@@ -667,7 +667,15 @@ impl CompiledHttpMiddlewareChain {
             }
         }
 
-        // Explicit customResponseHeaders (set or removed) win over the shorthand options.
+        // Explicit customResponseHeaders (set or removed) win over the shorthand options, here and
+        // for middlewares earlier in the chain.
+        for key in hdrs.custom_response_headers.keys() {
+            if let Ok(name) = http::header::HeaderName::from_bytes(key.as_bytes()) {
+                for earlier in &mut self.secure_headers {
+                    Arc::make_mut(earlier).drop_ssl_only_header(&name);
+                }
+            }
+        }
         ssl_only.retain(|(name, _)| {
             !hdrs
                 .custom_response_headers

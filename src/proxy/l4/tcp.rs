@@ -76,6 +76,16 @@ impl TcpPassiveHealth {
         }
     }
 
+    #[inline]
+    fn is_ejected(&self, addr: &str, now: Instant) -> bool {
+        self.any_ejected.load(Ordering::Acquire)
+            && self
+                .ejected_until
+                .lock()
+                .get(addr)
+                .is_some_and(|until| *until > now)
+    }
+
     /// Build an ordered candidate list (up to `TCP_FAILOVER_MAX_ATTEMPTS`) starting from
     /// `start_idx`, preferring healthy (non-ejected) servers first and falling back to ejected
     /// servers if all are in cooldown so recovery probing always happens. Acquires the mutex at
@@ -92,10 +102,24 @@ impl TcpPassiveHealth {
         if max_attempts == 0 {
             return candidates;
         }
-        if !self.any_ejected.load(Ordering::Acquire) {
-            for offset in 0..max_attempts {
-                candidates.push((start_idx + offset) % servers.len());
+        // Servers may be listed repeatedly; an attempt must not be spent on the same address twice.
+        let push_distinct = |out: &mut smallvec::SmallVec<[usize; TCP_FAILOVER_MAX_ATTEMPTS]>,
+                             idx: usize| {
+            if out.len() < max_attempts && !out.iter().any(|&c| servers[c] == servers[idx]) {
+                out.push(idx);
             }
+            out.len() < max_attempts
+        };
+        let from_start = || (0..servers.len()).map(|offset| (start_idx + offset) % servers.len());
+        let fill_all = |out: &mut smallvec::SmallVec<[usize; TCP_FAILOVER_MAX_ATTEMPTS]>| {
+            for idx in from_start() {
+                if !push_distinct(out, idx) {
+                    break;
+                }
+            }
+        };
+        if !self.any_ejected.load(Ordering::Acquire) {
+            fill_all(&mut candidates);
             return candidates;
         }
         let mut guard = self.ejected_until.lock();
@@ -103,24 +127,16 @@ impl TcpPassiveHealth {
         if guard.is_empty() {
             self.any_ejected.store(false, Ordering::Release);
             drop(guard);
-            for offset in 0..max_attempts {
-                candidates.push((start_idx + offset) % servers.len());
-            }
+            fill_all(&mut candidates);
             return candidates;
         }
-        for offset in 0..servers.len() {
-            let idx = (start_idx + offset) % servers.len();
-            if !guard.contains_key(servers[idx].as_str()) {
-                candidates.push(idx);
-                if candidates.len() >= max_attempts {
-                    return candidates;
-                }
+        for idx in from_start() {
+            if !guard.contains_key(servers[idx].as_str()) && !push_distinct(&mut candidates, idx) {
+                return candidates;
             }
         }
         if candidates.is_empty() {
-            for offset in 0..max_attempts {
-                candidates.push((start_idx + offset) % servers.len());
-            }
+            fill_all(&mut candidates);
         }
         candidates
     }
@@ -722,6 +738,7 @@ struct TcpDialOptions {
     keep_alive: Option<Duration>,
 }
 
+const MAX_WEIGHTED_REPICKS: usize = 32;
 /// Hard ceiling on the aggregate connect budget when a long `dialTimeout` is configured.
 const TCP_FAILOVER_MAX_BUDGET: Duration = Duration::from_secs(60);
 
@@ -753,9 +770,19 @@ async fn connect_upstream_tcp_failover<'a>(
 ) -> Option<(TcpStream, &'a str)> {
     let per_attempt_timeout = dial.timeout.unwrap_or(TCP_CONNECT_TIMEOUT);
     let keep_alive = dial.keep_alive;
-    let start_idx = targets.starting_index(peer, rr)?;
-    let servers = targets.servers;
     let started = Instant::now();
+    let servers = targets.servers;
+    let mut start_idx = targets.starting_index(peer, rr)?;
+    if targets.weights.is_some() {
+        // Follow the weighted schedule past ejected servers so their share is spread by weight
+        // instead of falling entirely on the next server in the list.
+        for _ in 0..MAX_WEIGHTED_REPICKS {
+            if !health.is_ejected(&servers[start_idx], started) {
+                break;
+            }
+            start_idx = targets.starting_index(peer, rr)?;
+        }
+    }
     let candidates = health.ordered_candidates(servers, start_idx, started);
     let (total_budget, first_attempts_cap) = failover_budget(dial.timeout, candidates.len());
     let total_deadline = started + total_budget;
@@ -1560,6 +1587,56 @@ pub async fn serve_tcp_proxy_listener(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn candidates_are_distinct_addresses() {
+        let servers: Vec<String> = ["a", "a", "a", "a", "b"].map(String::from).to_vec();
+        let health = TcpPassiveHealth::default();
+        let now = Instant::now();
+        assert_eq!(
+            health.ordered_candidates(&servers, 0, now).as_slice(),
+            [0, 4]
+        );
+        health.mark_failed("b", now);
+        assert_eq!(health.ordered_candidates(&servers, 4, now).as_slice(), [0]);
+        assert!(health.is_ejected("b", now) && !health.is_ejected("a", now));
+    }
+
+    #[tokio::test]
+    async fn ejected_weighted_server_share_follows_the_weights() {
+        let mut servers = vec!["127.0.0.1:1".to_string()];
+        let mut listeners = Vec::new();
+        for _ in 0..2 {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            servers.push(l.local_addr().unwrap().to_string());
+            listeners.push(l);
+        }
+        let weights = L4Weights::new(vec![2, 1, 1]);
+        let health = TcpPassiveHealth::default();
+        health.mark_failed_for(&servers[0], Instant::now(), Duration::from_secs(60));
+        let rr = AtomicUsize::new(0);
+        let (_tx, mut shutdown) = watch::channel(false);
+        let mut hits = HashMap::new();
+        for _ in 0..40 {
+            let (_, addr) = connect_upstream_tcp_failover(
+                TcpTargets {
+                    servers: &servers,
+                    weights: Some(&weights),
+                    sticky_ip: false,
+                },
+                "10.0.0.1:1".parse().unwrap(),
+                &rr,
+                &health,
+                TcpDialOptions::default(),
+                &mut shutdown,
+            )
+            .await
+            .unwrap();
+            *hits.entry(addr.to_string()).or_insert(0) += 1;
+        }
+        assert_eq!(hits[&servers[1]], 20, "{hits:?}");
+        assert_eq!(hits[&servers[2]], 20, "{hits:?}");
+    }
+
     #[test]
     fn long_dial_timeout_leaves_budget_for_failover() {
         let s = Duration::from_secs;

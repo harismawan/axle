@@ -328,6 +328,8 @@ fn import_entry_points(root: &Section<'_>, args: &mut Args) -> Result<Vec<EntryP
         .section("metrics")
         .section("prometheus")
         .string("entryPoint");
+    let api_listen = (root.section("api").bool("insecure") == Some(true))
+        .then(|| internal_listen(&eps).to_string());
     let mut encoded_slash: Vec<bool> = Vec::new();
     let mut trusted: Vec<(String, BTreeSet<String>)> = Vec::new();
     let mut proxy_protocol: Vec<(String, BTreeSet<String>)> = Vec::new();
@@ -342,9 +344,13 @@ fn import_entry_points(root: &Section<'_>, args: &mut Args) -> Result<Vec<EntryP
         if !is_http && !is_https {
             if ep.udp {
                 args.value("--udp-entrypoint", format!("{}={}", ep.name, ep.port));
+            } else if api_listen.as_deref() == Some(ep.listen.as_str())
+                || ep.name.eq_ignore_ascii_case("traefik")
+            {
+                // The imported API listener already serves `/metrics` and `/ping` here.
             } else if metrics_ep.as_deref() == Some(ep.name.as_str()) {
                 args.value("--admin-listen", &ep.listen);
-            } else if !ep.name.eq_ignore_ascii_case("traefik") {
+            } else {
                 args.value("--tcp-entrypoint", format!("{}={}", ep.name, ep.port));
             }
             s.finish();
@@ -369,7 +375,12 @@ fn import_entry_points(root: &Section<'_>, args: &mut Args) -> Result<Vec<EntryP
         }
         redirect.finish();
         let tls = http_opts.section("tls");
-        tls.ignore(&["domains"]);
+        if tls.has("domains") {
+            tls.warn(
+                "domains",
+                "not inherited, so these certificates are not requested; set tls.domains on a router",
+            );
+        }
         if tls.has("certResolver") {
             tls.warn(
                 "certResolver",
@@ -633,11 +644,14 @@ fn import_cert_resolvers(root: &Section<'_>, args: &mut Args) {
     }
 }
 
-fn import_api_and_ping(root: &Section<'_>, eps: &[EntryPoint], args: &mut Args) {
-    let internal_listen = eps
-        .iter()
+/// Address of Traefik's internal `traefik` entry point.
+fn internal_listen(eps: &[EntryPoint]) -> &str {
+    eps.iter()
         .find(|e| e.name.eq_ignore_ascii_case("traefik"))
-        .map_or("0.0.0.0:8080", |e| e.listen.as_str());
+        .map_or("0.0.0.0:8080", |e| e.listen.as_str())
+}
+
+fn import_api_and_ping(root: &Section<'_>, eps: &[EntryPoint], args: &mut Args) {
     let api = root.section("api");
     api.ignore(&["debug", "disableDashboardAd"]);
     if api.bool("dashboard") == Some(true) {
@@ -647,7 +661,7 @@ fn import_api_and_ping(root: &Section<'_>, eps: &[EntryPoint], args: &mut Args) 
         );
     }
     if api.bool("insecure") == Some(true) {
-        args.value("--traefik-api-listen", internal_listen);
+        args.value("--traefik-api-listen", internal_listen(eps));
     } else if root.has("api") {
         args.flag("--traefik-api");
     }
@@ -1078,6 +1092,36 @@ certificatesResolvers: {r: {acme: {storage: /le/certs.json, dnsChallenge: {provi
                 "{path}: {:?}",
                 import.warnings
             );
+        }
+    }
+
+    #[test]
+    fn metrics_entry_point_never_collides_with_the_api_listener() {
+        for eps in [
+            "traefik: {address: ':8080'}",
+            "metrics: {address: ':8080'}, traefik: {address: ':8080'}",
+            "metrics: {address: ':8080'}",
+        ] {
+            let ep = eps.split(':').next().unwrap();
+            let import = import_traefik_static_config(&format!(
+                "api: {{insecure: true}}\n\
+                 entryPoints: {{web: {{address: ':80'}}, websecure: {{address: ':443', http: {{tls: {{domains: [{{main: a.example.com}}]}}}}}}, {eps}}}\n\
+                 metrics: {{prometheus: {{entryPoint: {ep}}}}}\n"
+            ))
+            .unwrap();
+            assert!(import
+                .args
+                .iter()
+                .any(|a| a == "--traefik-api-listen=0.0.0.0:8080"));
+            assert!(
+                !import
+                    .args
+                    .iter()
+                    .any(|a| a.starts_with("--admin-listen") || a.starts_with("--tcp-entrypoint")),
+                "{:?}",
+                import.args
+            );
+            assert!(import.warnings.iter().any(|w| w.contains("tls.domains")));
         }
     }
 

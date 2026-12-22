@@ -609,14 +609,30 @@ impl HostHealthPool {
     /// (exceeding the maximum percentage of hosts that may remain ejected via remote signals).
     /// Never emits a cluster event.
     pub fn apply_remote_ejection(&self, host: &str, dur: Duration) -> bool {
+        self.apply_remote_unavailability(host, dur, self.remote_ejection_cap())
+    }
+
+    /// Apply a remote `HostDown`: like [`Self::apply_remote_ejection`], but allowed to last until
+    /// the reporting peer's next probe when probes are rarer than the ejection cap.
+    pub fn apply_remote_host_down(&self, host: &str, dur: Duration) -> bool {
+        let probe_gap = self
+            .health_check
+            .as_ref()
+            .map_or(Duration::ZERO, host_down_ttl);
+        self.apply_remote_unavailability(host, dur, self.remote_ejection_cap().max(probe_gap))
+    }
+
+    fn remote_ejection_cap(&self) -> Duration {
+        self.outlier_detection
+            .as_ref()
+            .map(|od| od.base_ejection_time)
+            .unwrap_or(DEFAULT_REMOTE_EJECTION_CAP)
+    }
+
+    fn apply_remote_unavailability(&self, host: &str, dur: Duration, cap: Duration) -> bool {
         if dur.is_zero() {
             return false;
         }
-        let cap = self
-            .outlier_detection
-            .as_ref()
-            .map(|od| od.base_ejection_time)
-            .unwrap_or(DEFAULT_REMOTE_EJECTION_CAP);
         let effective = dur.min(cap);
         if effective.is_zero() {
             return false;
@@ -938,6 +954,13 @@ impl HostHealthPool {
     }
 }
 
+/// How long peers keep a host out after `HostDown`: until this node's next probe can refresh it.
+fn host_down_ttl(hc: &HealthCheckConfig) -> Duration {
+    hc.interval
+        .max(hc.unhealthy_interval.unwrap_or(hc.interval))
+        .saturating_mul(hc.healthy_threshold.max(1))
+}
+
 /// Fixed-rate schedule that skips missed ticks instead of bursting.
 struct ProbeSchedule {
     next: tokio::time::Instant,
@@ -974,11 +997,7 @@ pub fn spawn_health_check_task(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let unhealthy_interval = hc.unhealthy_interval.unwrap_or(hc.interval);
-        // Peers must keep the ejection until this node's next probe can refresh it.
-        let down_for = hc
-            .interval
-            .max(unhealthy_interval)
-            .saturating_mul(hc.healthy_threshold.max(1));
+        let down_for = host_down_ttl(&hc);
         let mut healthy_due = ProbeSchedule::new(hc.interval);
         let mut unhealthy_due = ProbeSchedule::new(unhealthy_interval);
 
@@ -2284,6 +2303,29 @@ mod tests {
         }
         assert_eq!(healthy_at, [0, 10, 20, 30]);
         assert_eq!(unhealthy_at, [0, 7, 14, 21, 28]);
+    }
+
+    #[test]
+    fn remote_host_down_outlasts_slow_probe_intervals() {
+        let slots = ["a", "b", "c", "d"]
+            .map(|h| Arc::new(HostSlot::new(h.into(), None)))
+            .to_vec();
+        let hc = HealthCheckConfig {
+            path: "/".into(),
+            unhealthy_interval: Some(Duration::from_secs(60)),
+            healthy_threshold: 2,
+            ..Default::default()
+        };
+        let pool = HostHealthPool::new(slots, Some(hc), None);
+        assert!(pool.apply_remote_ejection("a", Duration::from_secs(120)));
+        assert!(pool.apply_remote_host_down("b", Duration::from_secs(120)));
+        let later = pool.now_ms() + 60_000;
+        let hosts = pool.hosts.load();
+        assert!(
+            hosts[0].is_available(later),
+            "HostEject stays capped at 30s"
+        );
+        assert!(!hosts[1].is_available(later));
     }
 
     #[test]

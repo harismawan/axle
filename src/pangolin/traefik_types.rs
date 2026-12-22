@@ -221,9 +221,9 @@ pub struct TraefikHealthCheck {
     pub hostname: Option<String>,
     #[serde(default)]
     pub port: Option<u16>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_number")]
     pub interval: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_number")]
     pub timeout: Option<String>,
     #[serde(default)]
     pub headers: HashMap<String, String>,
@@ -293,15 +293,15 @@ pub struct TraefikTransportCert {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TraefikForwardingTimeouts {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_number")]
     pub dial_timeout: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_number")]
     pub response_header_timeout: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_number")]
     pub idle_conn_timeout: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_number")]
     pub ping_timeout: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_number")]
     pub read_idle_timeout: Option<String>,
 }
 
@@ -381,7 +381,10 @@ where
         "isDevelopment",
     ];
 
-    struct CanonicalKeys<A>(A);
+    struct CanonicalKeys<A> {
+        inner: A,
+        seen: Vec<&'static str>,
+    }
 
     impl<'de, A: serde::de::MapAccess<'de>> serde::de::MapAccess<'de> for CanonicalKeys<A> {
         type Error = A::Error;
@@ -391,13 +394,18 @@ where
             seed: K,
         ) -> Result<Option<K::Value>, Self::Error> {
             use serde::de::IntoDeserializer as _;
-            let Some(key) = self.0.next_key::<String>()? else {
+            let Some(key) = self.inner.next_key::<String>()? else {
                 return Ok(None);
             };
-            let key = KEYS
-                .iter()
-                .find(|k| k.eq_ignore_ascii_case(&key))
-                .map_or(key, |k| k.to_string());
+            let key = match KEYS.iter().find(|k| k.eq_ignore_ascii_case(&key)) {
+                // Reported as an unsupported option, so only this middleware fails closed.
+                Some(k) if self.seen.contains(k) => format!("{k} (duplicate)"),
+                Some(k) => {
+                    self.seen.push(k);
+                    k.to_string()
+                }
+                None => key,
+            };
             seed.deserialize(key.into_deserializer()).map(Some)
         }
 
@@ -405,7 +413,7 @@ where
             &mut self,
             seed: V,
         ) -> Result<V::Value, Self::Error> {
-            self.0.next_value_seed(seed)
+            self.inner.next_value_seed(seed)
         }
     }
 
@@ -433,7 +441,10 @@ where
         fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
             use serde::Deserialize as _;
             TraefikHeadersMiddleware::deserialize(serde::de::value::MapAccessDeserializer::new(
-                CanonicalKeys(map),
+                CanonicalKeys {
+                    inner: map,
+                    seen: Vec::new(),
+                },
             ))
             .map(Some)
         }

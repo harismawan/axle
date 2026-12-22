@@ -1189,6 +1189,9 @@ http:
         publicKey: 'pin-sha256="abc"; max-age=60'
         customBrowserXSSValue: "0"
         contentSecurityPolicyReportOnly: "default-src 'self'"
+    override-sts:
+      headers:
+        customResponseHeaders: {Strict-Transport-Security: ""}
     dev:
       headers:
         isDevelopment: true
@@ -1207,6 +1210,11 @@ http:
       rule: "Host(`app.example.com`)"
       entryPoints: [web]
       middlewares: [secure]
+      service: svc
+    overridden:
+      rule: "Host(`o.example.com`)"
+      entryPoints: [web]
+      middlewares: [secure, override-sts]
       service: svc
     secure-https:
       rule: "Host(`app.example.com`) && PathPrefix(`/s`)"
@@ -1240,6 +1248,16 @@ http:
 "#;
     let cfg: TraefikDynamicConfig = serde_saphyr::from_str(yaml).unwrap();
     let out = translate_pangolin_configs(&cfg, &TraefikDynamicConfig::default(), &test_opts());
+    let as_json: TraefikDynamicConfig = serde_json::from_str(
+        r#"{"http": {"middlewares": {
+            "ci": {"headers": {"STSSECONDS": 5}},
+            "dup": {"headers": {"frameDeny": true, "FrameDeny": true}}
+        }}}"#,
+    )
+    .expect("a duplicate key must not reject the document");
+    let mws = as_json.http.unwrap().middlewares;
+    assert_eq!(mws["ci"].headers.as_ref().unwrap().sts_seconds, Some(5));
+    assert_eq!(mws["dup"].headers.as_ref().unwrap().extra.len(), 1);
     let find = |name: &str| {
         let idx = out
             .route_specs
@@ -1270,6 +1288,14 @@ http:
             .map(String::as_str),
         Some("0")
     );
+
+    let (_, overridden) = find("overridden@file");
+    let names: Vec<_> = overridden.secure_headers[0]
+        .ssl_only_headers_for(&proxied, false, true)
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .collect();
+    assert_eq!(names, ["public-key-pins"]);
 
     let (https_ep, https_pg) = find("secure-https@file");
     assert!(https_ep
@@ -1364,6 +1390,14 @@ fn l4_weighted_fan_out_is_bounded_and_unknown_references_fail() {
             "serversTransport": "nums", "servers": [{"address": "10.0.0.1:1"}]
         }}),
     );
+    services.insert(
+        "wide".into(),
+        json!({"loadBalancer": {"servers": vec![json!({"address": "a:1"}); 2000]}}),
+    );
+    services.insert(
+        "wide-fan-out".into(),
+        json!({"weighted": {"services": vec![json!({"name": "wide"}); 1000]}}),
+    );
     let router = |svc: &str, port: u16| {
         json!({
             "rule": "HostSNI(`*`)", "service": svc, "entryPoints": [format!("tcp-{port}")]
@@ -1376,6 +1410,7 @@ fn l4_weighted_fan_out_is_bounded_and_unknown_references_fail() {
             "missing": router("missing-child", 41003),
             "typo": router("tls-typo", 41004),
             "numeric": router("numeric", 41005),
+            "wide-fan-out": router("wide-fan-out", 41006),
         },
         "services": services,
         "serversTransports": {
@@ -1388,7 +1423,7 @@ fn l4_weighted_fan_out_is_bounded_and_unknown_references_fail() {
     assert!(started.elapsed() < Duration::from_secs(5));
     let ports = &out.l4_state.tcp_ports;
     assert_eq!(ports[&41001].servers, ["10.0.0.1:1"]);
-    for port in [41002, 41003, 41004] {
+    for port in [41002, 41003, 41004, 41006] {
         assert!(!ports.contains_key(&port), "{port} must fail closed");
     }
     let transport = ports[&41005].routes[0].transport.as_ref().unwrap();
@@ -1551,7 +1586,13 @@ http:
     weighted-single:
       weighted: {services: [{name: fo}]}
     weighted-bad:
-      weighted: {services: [{name: primary}, {name: bad-svc}]}
+      weighted: {services: [{name: primary}, {name: mirrored-typo}]}
+    mirrored-typo:
+      mirroring: {service: typo-transport}
+    typo-transport:
+      loadBalancer:
+        serversTransport: nope
+        servers: [{url: "http://10.0.0.1:80"}]
     fo:
       failover: {service: primary, fallback: backup, healthCheck: {}}
     weighted-over-failover:
@@ -1676,4 +1717,38 @@ http:
         assert_eq!(ep(bad).static_status, Some(500), "{bad}");
     }
     assert_eq!(ep("i-webbuf@file").static_status, Some(500));
+}
+
+#[test]
+fn http_service_fan_out_is_bounded() {
+    use serde_json::json;
+    let mut services = serde_json::Map::new();
+    services.insert(
+        "s0".into(),
+        json!({"loadBalancer": {"servers": [{"url": "http://10.0.0.1:80"}]}}),
+    );
+    for level in 1..=8 {
+        let child = json!({"name": format!("s{}", level - 1), "weight": 1});
+        services.insert(
+            format!("s{level}"),
+            json!({"weighted": {"services": vec![child; 10]}}),
+        );
+    }
+    let cfg: TraefikDynamicConfig = serde_json::from_value(json!({"http": {
+        "routers": {
+            "deep": {"rule": "Host(`d.example.com`)", "entryPoints": ["web"], "service": "s8"},
+            "fine": {"rule": "Host(`f.example.com`)", "entryPoints": ["web"], "service": "s2"},
+        },
+        "services": services,
+    }}))
+    .unwrap();
+    let started = std::time::Instant::now();
+    let out = translate_pangolin_configs(&TraefikDynamicConfig::default(), &cfg, &test_opts());
+    assert!(started.elapsed() < Duration::from_secs(10));
+    let status = |name: &str| {
+        let idx = out.route_specs.iter().position(|r| r.0 == name).unwrap();
+        out.gateway_config.endpoints[idx].static_status
+    };
+    assert_eq!(status("deep@http"), Some(503));
+    assert_eq!(status("fine@http"), None);
 }

@@ -792,7 +792,10 @@ async fn handle_request_parts(
                     return None;
                 }
                 let policy = ep.pangolin.as_deref()?.grpc_web_cors.as_ref()?;
-                GrpcWebCors::is_preflight(&parts.headers).then_some((ep, policy))
+                // An origin only the `headers` middleware allows is left to that policy.
+                (GrpcWebCors::is_preflight(&parts.headers)
+                    && (ep.cors.is_none() || policy.allows(&parts.headers)))
+                .then_some((ep, policy))
             }) {
                 let limited = match &ep.rate_limit {
                     Some(rl) => {
@@ -1113,7 +1116,10 @@ async fn handle_request_parts(
             }
         }
         if let Some(policy) = &pg.grpc_web_cors {
-            if grpc_web::detect(&parts.method, &parts.headers).is_some() {
+            let other_cors = matched_ep.is_some_and(|ep| ep.cors.is_some());
+            if grpc_web::detect(&parts.method, &parts.headers).is_some()
+                && (!other_cors || policy.allows(&parts.headers))
+            {
                 policy.apply(&parts.headers, resp.headers_mut(), false);
             }
         }

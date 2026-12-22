@@ -78,6 +78,11 @@ impl CompiledSecureHeaders {
         }))
     }
 
+    /// Forget an SSL-only header that a later `customResponseHeaders` entry sets or removes.
+    pub fn drop_ssl_only_header(&mut self, name: &HeaderName) {
+        self.ssl_only_response_headers.retain(|(n, _)| n != name);
+    }
+
     /// `allowedHosts` check. `hostsProxyHeaders` are only honored from trusted L7 peers so a
     /// direct client cannot bypass the allowlist with a forged `X-Forwarded-Host`.
     pub fn host_allowed(

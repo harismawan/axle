@@ -131,6 +131,18 @@ impl GrpcWebCors {
             .any(|h| h.trim().eq_ignore_ascii_case("x-grpc-web"))
     }
 
+    /// Whether the request's single `Origin` is covered by this policy.
+    pub fn allows(&self, request: &HeaderMap) -> bool {
+        let mut origins = request.get_all(ORIGIN).iter();
+        let (Some(origin), None) = (origins.next(), origins.next()) else {
+            return false;
+        };
+        self.any_origin
+            || origin
+                .to_str()
+                .is_ok_and(|o| self.origins.iter().any(|allowed| allowed == o))
+    }
+
     pub fn apply(&self, request: &HeaderMap, response: &mut HeaderMap, preflight: bool) {
         for name in [
             ACCESS_CONTROL_ALLOW_ORIGIN,

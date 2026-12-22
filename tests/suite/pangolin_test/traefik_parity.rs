@@ -393,11 +393,9 @@ http:
         "content-type,x-grpc-web,x-tenant-id"
     );
     assert_eq!(p.headers()["access-control-allow-credentials"], "true");
-    let p = preflight("content-type").await;
+    let p = preflight("content-type").await.unwrap();
     assert!(
-        p.map_or(true, |r| !r
-            .headers()
-            .contains_key("access-control-allow-origin")),
+        !p.headers().contains_key("access-control-allow-origin"),
         "non gRPC-Web preflights are not answered by the grpcWeb policy"
     );
 

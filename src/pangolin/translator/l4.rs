@@ -156,8 +156,9 @@ type CompiledTcpTransport =
 const MAX_L4_SERVICE_DEPTH: usize = 8;
 /// Distinct server addresses one weighted service may resolve to.
 const MAX_L4_WEIGHTED_TARGETS: usize = 1024;
-/// Services visited while resolving one router, so nested fan-out cannot grow exponentially.
-const MAX_L4_SERVICE_VISITS: usize = 1024;
+/// Services plus nested servers read while resolving one router, so neither nested fan-out nor a
+/// long server list referenced many times can multiply into unbounded work.
+const MAX_L4_RESOLUTION_COST: usize = 65_536;
 
 pub(super) struct ResolvedL4Service {
     pub(super) servers: Vec<String>,
@@ -239,15 +240,14 @@ pub(super) fn merge_weighted_l4_children(
     Ok((servers, weights))
 }
 
-fn count_l4_service_visit(visits: &mut usize, depth: usize) -> Result<(), String> {
-    *visits += 1;
+fn charge_l4_resolution(cost: &mut usize, depth: usize, servers: usize) -> Result<(), String> {
     if depth > MAX_L4_SERVICE_DEPTH {
         return Err("cyclic or overly deep weighted service reference".into());
     }
-    if *visits > MAX_L4_SERVICE_VISITS {
-        return Err(format!(
-            "weighted service references more than {MAX_L4_SERVICE_VISITS} services"
-        ));
+    // A directly referenced load balancer is not multiplied, so its servers are free.
+    *cost += 1 + if depth > 0 { servers } else { 0 };
+    if *cost > MAX_L4_RESOLUTION_COST {
+        return Err("nested weighted services expand to too many servers".into());
     }
     Ok(())
 }
@@ -317,9 +317,13 @@ pub(super) fn resolve_tcp_service(
         ProviderScope,
     ),
     depth: usize,
-    visits: &mut usize,
+    cost: &mut usize,
 ) -> Result<ResolvedL4Service, String> {
-    count_l4_service_visit(visits, depth)?;
+    charge_l4_resolution(
+        cost,
+        depth,
+        svc.load_balancer.as_ref().map_or(0, |lb| lb.servers.len()),
+    )?;
     match (&svc.load_balancer, &svc.weighted) {
         (Some(lb), None) => {
             let live = || lb.servers.iter().filter(|s| !s.address.trim().is_empty());
@@ -360,7 +364,7 @@ pub(super) fn resolve_tcp_service(
                     .ok_or_else(|| format!("references unknown service \"{}\"", entry.name))?;
                 children.push((
                     w,
-                    resolve_tcp_service(file_cfg, http_cfg, reg, child, depth + 1, visits)?,
+                    resolve_tcp_service(file_cfg, http_cfg, reg, child, depth + 1, cost)?,
                 ));
             }
             let Some((_, first)) = children.first() else {
@@ -403,9 +407,13 @@ pub(super) fn resolve_udp_service(
         ProviderScope,
     ),
     depth: usize,
-    visits: &mut usize,
+    cost: &mut usize,
 ) -> Result<ResolvedL4Service, String> {
-    count_l4_service_visit(visits, depth)?;
+    charge_l4_resolution(
+        cost,
+        depth,
+        svc.load_balancer.as_ref().map_or(0, |lb| lb.servers.len()),
+    )?;
     let (servers, weights, sticky) = match (&svc.load_balancer, &svc.weighted) {
         (Some(lb), None) => {
             let servers: Vec<String> = lb
@@ -427,7 +435,7 @@ pub(super) fn resolve_udp_service(
                     .ok_or_else(|| format!("references unknown service \"{}\"", entry.name))?;
                 children.push((
                     w,
-                    resolve_udp_service(file_cfg, http_cfg, child, depth + 1, visits)?,
+                    resolve_udp_service(file_cfg, http_cfg, child, depth + 1, cost)?,
                 ));
             }
             let (servers, weights) = merge_weighted_l4_children(children)?;

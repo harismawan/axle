@@ -372,7 +372,12 @@ struct ServiceResolveCtx<'a> {
     opts: &'a TranslatorOptions,
     host_override: Option<&'a str>,
     clear_host: bool,
+    /// Services plus nested servers still allowed while resolving one router.
+    budget: &'a std::cell::Cell<usize>,
 }
+
+/// Bounds the work nested service references can multiply into, well above any real config.
+const MAX_SERVICE_RESOLUTION_COST: usize = 65_536;
 
 pub(super) fn build_backend_for_service(
     svc: &TraefikHttpService,
@@ -382,11 +387,13 @@ pub(super) fn build_backend_for_service(
     host_override: Option<&str>,
     clear_host: bool,
 ) -> ServicePlan {
+    let budget = std::cell::Cell::new(MAX_SERVICE_RESOLUTION_COST);
     let ctx = ServiceResolveCtx {
         reg,
         opts,
         host_override,
         clear_host,
+        budget: &budget,
     };
     let mut visited = Vec::with_capacity(MAX_SERVICE_RESOLUTION_DEPTH + 1);
     resolve_service_plan(svc, svc_scope, &ctx, 0, &mut visited)
@@ -409,6 +416,21 @@ fn resolve_service_plan(
         return ServicePlan::cyclic_error();
     }
 
+    // A directly referenced load balancer is not multiplied, so its servers are free.
+    let nested_servers = match &svc.load_balancer {
+        Some(lb) if depth > 0 => lb.servers.len(),
+        _ => 0,
+    };
+    let Some(left) = ctx.budget.get().checked_sub(1 + nested_servers) else {
+        warn!(
+            provider = svc_scope.tag(),
+            "nested Traefik HTTP services expand to too many servers; failing closed with 503"
+        );
+        ctx.budget.set(0);
+        return ServicePlan::invalid();
+    };
+    ctx.budget.set(left);
+
     let active_kinds = usize::from(svc.load_balancer.is_some())
         + usize::from(svc.weighted.is_some())
         + usize::from(svc.mirroring.is_some())
@@ -420,7 +442,7 @@ fn resolve_service_plan(
                 "Traefik HTTP service specifies multiple conflicting service types; failing closed with 503"
             );
         }
-        return ServicePlan::status(503);
+        return ServicePlan::invalid();
     }
 
     visited.push(svc_ptr);
@@ -440,7 +462,7 @@ fn resolve_service_plan(
     } else if let Some(failover) = &svc.failover {
         build_failover_plan(failover, svc_scope, ctx, depth, visited)
     } else {
-        ServicePlan::status(503)
+        ServicePlan::invalid()
     };
     visited.pop();
     plan
@@ -533,7 +555,7 @@ pub(super) fn build_load_balancer_plan(
             provider = svc_scope.tag(),
             "loadBalancer mixes h2c:// with http:// or https:// servers; failing closed with 503"
         );
-        return ServicePlan::status(503);
+        return ServicePlan::invalid();
     }
 
     if let Some(rf) = &lb.response_forwarding {
@@ -566,7 +588,7 @@ pub(super) fn build_load_balancer_plan(
                         provider = svc_scope.tag(),
                         "service references unknown HTTP serversTransport; failing closed with 503"
                     );
-                    return ServicePlan::status(503);
+                    return ServicePlan::invalid();
                 }
             }
         },
@@ -615,7 +637,7 @@ pub(super) fn build_load_balancer_plan(
                     provider = t_scope.tag(),
                     "empty entry in serversTransport.rootCAs; failing closed with 503"
                 );
-                return ServicePlan::status(503);
+                return ServicePlan::invalid();
             }
             if entry.contains("-----BEGIN ") {
                 if let Err(e) = crate::tls::load_root_cert_store_from_bytes(
@@ -628,7 +650,7 @@ pub(super) fn build_load_balancer_plan(
                         error = %e,
                         "invalid inline PEM in serversTransport.rootCAs; failing closed with 503"
                     );
-                    return ServicePlan::status(503);
+                    return ServicePlan::invalid();
                 }
                 ca_pems.push(entry.to_string());
             } else {
@@ -637,7 +659,7 @@ pub(super) fn build_load_balancer_plan(
                         provider = t_scope.tag(),
                         "remote @http serversTransport.rootCAs may only contain inline PEM certificates, not local file paths; failing closed with 503"
                     );
-                    return ServicePlan::status(503);
+                    return ServicePlan::invalid();
                 }
                 if let Err(e) = crate::tls::load_root_cert_store(entry, "serversTransport.rootCAs")
                 {
@@ -647,7 +669,7 @@ pub(super) fn build_load_balancer_plan(
                         error = %e,
                         "failed to load @file serversTransport.rootCAs file; failing closed with 503"
                     );
-                    return ServicePlan::status(503);
+                    return ServicePlan::invalid();
                 }
                 ca_files.push(entry.to_string());
             }
@@ -659,7 +681,7 @@ pub(super) fn build_load_balancer_plan(
                     provider = t_scope.tag(),
                     "remote @http serversTransport.certificates is disallowed (local filesystem paths); failing closed with 503"
                 );
-                return ServicePlan::status(503);
+                return ServicePlan::invalid();
             }
             for cert in &t.certificates {
                 let cf = cert.cert_file.trim();
@@ -669,7 +691,7 @@ pub(super) fn build_load_balancer_plan(
                         provider = t_scope.tag(),
                         "serversTransport.certificates entry missing certFile or keyFile; failing closed with 503"
                     );
-                    return ServicePlan::status(503);
+                    return ServicePlan::invalid();
                 }
                 if let Err(e) = read_transport_client_cert_pair(cf, kf) {
                     warn!(
@@ -677,7 +699,7 @@ pub(super) fn build_load_balancer_plan(
                         error = %e,
                         "invalid @file serversTransport.certificates pair; failing closed with 503"
                     );
-                    return ServicePlan::status(503);
+                    return ServicePlan::invalid();
                 }
                 if client_cert_file.is_none() {
                     client_cert_file = Some(cf.to_string());
@@ -697,7 +719,7 @@ pub(super) fn build_load_balancer_plan(
                     provider = svc_scope.tag(),
                     "serversTransport.disableHTTP2=true conflicts with h2c:// backend; failing closed with 503"
                 );
-                return ServicePlan::status(503);
+                return ServicePlan::invalid();
             }
             http1_only = true;
         }
@@ -932,7 +954,7 @@ fn build_weighted_plan(
             provider = svc_scope.tag(),
             "weighted service mixes incompatible child transport/TLS/Host policies; failing closed with 503"
         );
-        return ServicePlan::status(503);
+        return ServicePlan::invalid();
     }
 
     let pool_policy =
@@ -1086,12 +1108,15 @@ fn build_mirroring_plan(
             provider = svc_scope.tag(),
             "mirroring service references unknown primary service; returning 503"
         );
-        return ServicePlan::status(503);
+        return ServicePlan::invalid();
     };
     let mut plan = resolve_service_plan(primary_svc, primary_scope, ctx, depth + 1, visited);
-    if plan.cyclic || plan.backends.is_empty() {
-        return if plan.cyclic {
-            ServicePlan::cyclic_error()
+    if plan.cyclic {
+        return ServicePlan::cyclic_error();
+    }
+    if plan.backends.is_empty() {
+        return if plan.invalid {
+            ServicePlan::invalid()
         } else {
             ServicePlan::status(503)
         };
@@ -1192,7 +1217,7 @@ fn build_failover_plan(
                 provider = svc_scope.tag(),
                 "failover service has neither resolvable primary nor fallback service; returning 503"
             );
-            ServicePlan::status(503)
+            ServicePlan::invalid()
         }
     }
 }
