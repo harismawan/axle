@@ -35,6 +35,10 @@ pub(super) struct CompiledHttpMiddlewareChain {
     pub(super) grpc_web_cors: Option<Arc<GrpcWebCors>>,
     pub(super) any_failed: bool,
     problems: ProblemLog,
+    /// Shared parts already in this chain whose repetition would only repeat work per request.
+    used: std::collections::HashSet<*const ()>,
+    /// Whether a `basicAuth` so far changes the `Authorization` header that later ones read.
+    basic_auth_edits_authorization: bool,
 }
 
 /// Header entries accepted in one `headers` middleware, and in total for one router.
@@ -59,6 +63,13 @@ pub(super) fn compile_router_middlewares(
     for (mw_ref, mw_owner, is_injected) in &flat_mws {
         chain.apply_single_middleware(ctx, mw_ref, *mw_owner, *is_injected);
     }
+    // Whatever a layer sets, its last use decides, so earlier uses of the same layer change nothing.
+    let mut seen = std::collections::HashSet::new();
+    chain.header_layers.reverse();
+    chain
+        .header_layers
+        .retain(|layer| seen.insert(Arc::as_ptr(layer)));
+    chain.header_layers.reverse();
     let headers = ctx.reg.shared.merged_headers(&chain.header_layers);
     if let Some(headers) = chain.check(ctx, "(all headers middlewares)", "headers", headers) {
         chain.headers = headers;
@@ -177,6 +188,11 @@ impl CompiledHttpMiddlewareChain {
         }
     }
 
+    /// Whether `part` is new to this chain. It must be shared, not created for this router.
+    fn first_use<T: ?Sized>(&mut self, part: &Arc<T>) -> bool {
+        self.used.insert(Arc::as_ptr(part).cast())
+    }
+
     /// Unwrap a compile result, failing the router closed on an error.
     fn check<T>(
         &mut self,
@@ -253,8 +269,11 @@ impl CompiledHttpMiddlewareChain {
             let compiled = shared
                 .redirect_regexes
                 .compile(rr, || compile_redirect_regex(rr));
-            let compiled = self.check(ctx, mw_ref, "redirectRegex", compiled);
-            self.redirect_regexes.extend(compiled);
+            if let Some(compiled) = self.check(ctx, mw_ref, "redirectRegex", compiled) {
+                if self.first_use(&compiled) {
+                    self.redirect_regexes.push(compiled);
+                }
+            }
         }
         if let Some(hdrs) = &mw.headers {
             let layer = shared.header_layer(hdrs, ctx.effective_proto, mw_ref);
@@ -313,10 +332,14 @@ impl CompiledHttpMiddlewareChain {
         if let Some(err_mw) = &mw.errors {
             let compiled = shared
                 .errors
-                .compile(err_mw, || compile_errors(ctx, mw_scope, err_mw))
-                .map(|shared| Arc::new(shared.with_own_state(&ctx.opts.server)));
-            let compiled = self.check(ctx, mw_ref, "errors", compiled);
-            self.errors_mws.extend(compiled);
+                .compile(err_mw, || compile_errors(ctx, mw_scope, err_mw));
+            // Only the first match handles a response.
+            if let Some(compiled) = self.check(ctx, mw_ref, "errors", compiled) {
+                if self.first_use(&compiled) {
+                    let own = compiled.with_own_state(&ctx.opts.server);
+                    self.errors_mws.push(Arc::new(own));
+                }
+            }
         }
         if let Some(gw) = &mw.grpc_web {
             self.grpc_web = true;
@@ -547,8 +570,11 @@ impl CompiledHttpMiddlewareChain {
             let list = shared.ip_allow_lists.compile(ip_cfg, || {
                 CompiledIpAllowList::compile(ip_cfg).map(Arc::new)
             });
-            let list = self.check(ctx, mw_ref, "ipAllowList", list);
-            self.ip_allow_lists.extend(list);
+            if let Some(list) = self.check(ctx, mw_ref, "ipAllowList", list) {
+                if self.first_use(&list) {
+                    self.ip_allow_lists.push(list);
+                }
+            }
         }
 
         let allow_users_file = mw_scope == ProviderScope::File;
@@ -556,8 +582,12 @@ impl CompiledHttpMiddlewareChain {
             let compiled = shared.basic_auths.compile(ba, || {
                 CompiledBasicAuth::compile(ba, allow_users_file).map(Arc::new)
             });
-            let compiled = self.check(ctx, mw_ref, "basicAuth", compiled);
-            self.basic_auths.extend(compiled);
+            if let Some(compiled) = self.check(ctx, mw_ref, "basicAuth", compiled) {
+                if self.first_use(&compiled) || self.basic_auth_edits_authorization {
+                    self.basic_auth_edits_authorization |= compiled.edits_authorization();
+                    self.basic_auths.push(compiled);
+                }
+            }
         }
 
         if let Some(da) = &mw.digest_auth {

@@ -53,6 +53,9 @@ pub(super) fn compile_tcp_middlewares(
         return Arc::new([reject("(all middlewares)", "middleware", &error)]);
     }
     let mut out = Vec::with_capacity(mw_refs.len());
+    // Checking one list again for a connection cannot change the outcome. `inFlightConn` is
+    // different: each use counts the connection.
+    let mut used_lists = std::collections::HashSet::new();
     for mw_ref in mw_refs {
         let Some((mw, mw_scope, mw_name)) = reg.resolve_tcp_middleware(mw_ref, owner) else {
             out.push(reject(mw_ref, "middleware", "could not be resolved"));
@@ -77,10 +80,13 @@ pub(super) fn compile_tcp_middlewares(
                 .shared
                 .tcp_ip_allow_lists
                 .compile(list, || compile_tcp_ip_allow_list(&list.source_range));
-            out.push(match nets {
-                Ok(nets) => CompiledTcpMiddleware::IpAllowList(nets),
-                Err(e) => reject(mw_ref, "ipAllowList", &e),
-            });
+            match nets {
+                Ok(nets) if used_lists.insert(Arc::as_ptr(&nets)) => {
+                    out.push(CompiledTcpMiddleware::IpAllowList(nets));
+                }
+                Ok(_) => {}
+                Err(e) => out.push(reject(mw_ref, "ipAllowList", &e)),
+            }
         }
         if let Some(ref ifc) = mw.in_flight_conn {
             matched_any = true;

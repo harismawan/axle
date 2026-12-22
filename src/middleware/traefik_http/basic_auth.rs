@@ -313,6 +313,11 @@ impl CompiledBasicAuth {
         self.header_field.as_ref()
     }
 
+    /// Whether a successful login changes the `Authorization` header seen by later middlewares.
+    pub fn edits_authorization(&self) -> bool {
+        self.remove_header || self.header_field.as_ref() == Some(&AUTHORIZATION)
+    }
+
     #[inline]
     pub fn www_authenticate(&self) -> &HeaderValue {
         &self.www_authenticate

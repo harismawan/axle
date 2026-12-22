@@ -564,10 +564,10 @@ mod tests {
             first.iter().map(|n| n.to_string()).collect::<Vec<_>>(),
             ["10.0.0.0/8", "192.0.2.1/32"]
         );
-        assert!(Arc::ptr_eq(&first, &nets(&mws(7001)[1])));
         assert!(Arc::ptr_eq(&first, &nets(&mws(7002)[0])));
+        assert_eq!(mws(7001).len(), 2, "a repeated list is checked once");
         assert!(matches!(
-            (&mws(7001)[2], &mws(7002)[1]),
+            (&mws(7001)[1], &mws(7002)[1]),
             (CompiledTcpMiddleware::InFlightConn(a), CompiledTcpMiddleware::InFlightConn(b))
                 if Arc::ptr_eq(a, b)
         ));
@@ -595,16 +595,27 @@ mod tests {
                 "rule": "HostSNI(`*`)",
                 "service": "db",
                 "entryPoints": ports.map(|p| format!("tcp-{p}")).collect::<Vec<_>>(),
-                "middlewares": vec!["allow"; count]
+                "middlewares": vec!["both"; count]
             })
         };
         let out = translate(json!({ "tcp": {
-            "middlewares": { "allow": { "ipAllowList": { "sourceRange": ["127.0.0.1"] } } },
+            "middlewares": { "both": {
+                "ipAllowList": { "sourceRange": ["127.0.0.1"] },
+                "ipWhiteList": { "sourceRange": ["127.0.0.0/8"] },
+                "inFlightConn": { "amount": 2000 }
+            } },
             "routers": { "max": router(7001..7011, 1024), "over": router(7011..7021, 1025) },
             "services": { "db": { "loadBalancer": { "servers": [{ "address": "127.0.0.1:1" }] } } }
         } }));
         let mws = |port: u16| &out.l4_state.tcp_ports[&port].routes[0].middlewares;
-        assert_eq!(mws(7001).len(), 1024);
+        let is_limit =
+            |m: &&CompiledTcpMiddleware| matches!(m, CompiledTcpMiddleware::InFlightConn(_));
+        assert_eq!(
+            mws(7001).iter().filter(is_limit).count(),
+            1024,
+            "each use counts"
+        );
+        assert_eq!(mws(7001).len(), 1024 + 2, "each allow list is checked once");
         assert!(Arc::ptr_eq(mws(7001), mws(7010)));
         assert!(out.api_snapshot.tcp_routers["max@http"].error.is_empty());
         for port in 7011..7021 {
@@ -793,6 +804,105 @@ mod tests {
         };
         assert!(compressed(json!(["zstd", "gzip"])));
         assert!(!compressed(json!(["zstd"])), "the default does not apply");
+    }
+
+    #[test]
+    fn repeated_middlewares_run_once_per_request_unless_each_use_matters() {
+        let tr = translate(json!({ "http": {
+            "middlewares": {
+                "all": {
+                    "ipAllowList": { "sourceRange": ["127.0.0.0/8"] },
+                    "ipWhiteList": { "sourceRange": ["127.0.0.0/16"] },
+                    "redirectRegex": { "regex": "^nope$", "replacement": "x" },
+                    "errors": { "status": ["500"], "service": "app", "query": "/e" },
+                    "basicAuth": { "users": ["u:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g="] },
+                    "headers": { "allowedHosts": ["r.example.com"] },
+                    "addPrefix": { "prefix": "/a" },
+                    "digestAuth": { "users": ["u:r:0123456789abcdef0123456789abcdef"] },
+                    "forwardAuth": { "address": "http://127.0.0.1:1/" }
+                },
+                "chain": { "chain": { "middlewares": ["all", "all@http"] } }
+            },
+            "routers": http_routers(&["all", "chain", "all", "chain"], &["r"]),
+            "services": app_service()
+        } }));
+        assert_eq!(tr.gateway_config.endpoints[0].static_status, None);
+        let pg = tr.pangolin_extras[0].as_ref().unwrap();
+        assert_eq!(pg.ip_allow_lists.len(), 2, "two different lists");
+        assert_eq!(pg.redirect_regexes.len(), 1);
+        assert_eq!(pg.errors.len(), 1);
+        assert_eq!(pg.basic_auths.len(), 1);
+        assert_eq!(pg.secure_headers.len(), 1);
+
+        assert_eq!(pg.path_ops.len(), 6, "each use adds the prefix");
+        assert_eq!(pg.digest_auths.len(), 6);
+        assert_eq!(pg.forward_auths.len(), 6);
+    }
+
+    #[test]
+    fn repeated_basic_auth_is_kept_after_the_authorization_header_changes() {
+        let basic = |extra: Value| {
+            let mut settings = json!({ "users": ["u:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g="] });
+            settings
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            json!({ "basicAuth": settings })
+        };
+        let count = |refs: &[&str]| {
+            let tr = translate(json!({ "http": {
+                "middlewares": {
+                    "keep": basic(json!({ "headerField": "X-User" })),
+                    "remove": basic(json!({ "removeHeader": true })),
+                    "replace": basic(json!({ "headerField": "Authorization" }))
+                },
+                "routers": http_routers(refs, &["r"]),
+                "services": app_service()
+            } }));
+            tr.pangolin_extras[0].as_ref().unwrap().basic_auths.len()
+        };
+        assert_eq!(count(&["keep", "keep", "keep"]), 1);
+        assert_eq!(count(&["keep", "keep", "remove"]), 2);
+        assert_eq!(
+            count(&["keep", "remove", "keep"]),
+            3,
+            "the last use answers 401"
+        );
+        assert_eq!(count(&["remove", "remove"]), 2);
+        assert_eq!(count(&["replace", "replace"]), 2);
+    }
+
+    #[test]
+    fn the_last_use_of_a_repeated_headers_middleware_decides() {
+        let headers = |secs: u32| {
+            json!({ "headers": {
+                "stsSeconds": secs,
+                "sslProxyHeaders": { "X-Forwarded-Proto": "https" },
+                "customResponseHeaders": { "X-Resp": secs.to_string() }
+            } })
+        };
+        let tr = translate(json!({ "http": {
+            "middlewares": { "one": headers(1), "two": headers(2) },
+            "routers": http_routers(&["one", "two", "one"], &["r"]),
+            "services": app_service()
+        } }));
+        let set = &tr.gateway_config.endpoints[0]
+            .precompiled
+            .headers
+            .as_ref()
+            .unwrap()
+            .set_response;
+        assert_eq!(&**set, [("x-resp", "1")].map(header));
+        // The headers of later entries replace those of earlier ones.
+        let request = http::HeaderMap::from_iter([header(("x-forwarded-proto", "https"))]);
+        let sent: Vec<_> = tr.pangolin_extras[0]
+            .as_ref()
+            .unwrap()
+            .secure_headers
+            .iter()
+            .map(|s| s.ssl_only_headers_for(&request, false, true)[0].1.clone())
+            .collect();
+        assert_eq!(sent, ["max-age=2", "max-age=1"]);
     }
 
     fn header(
